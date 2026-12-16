@@ -64,7 +64,7 @@ import type { MarkdownMathRuntime } from "../../lib/markdown-math-runtime";
 import { MathClipboardApiContext } from "../../lib/math-clipboard-context";
 import {
   resolveThreadHref,
-  resolveThreadIdText,
+  resolveTranscriptThreadIdText,
   useThreadLinks,
   type ThreadLinkSource,
 } from "../../lib/thread-links";
@@ -345,7 +345,7 @@ function TranscriptCode(props: {
   const inlineText = !isBlockCode && !insideLink ? extractTextContent(props.children) : "";
   const renderState = useContext(MarkdownRenderContext);
   const threadLinkSource = renderState?.threadLinkSource;
-  const threadLink = inlineText ? resolveThreadIdText(inlineText, threadLinks, threadLinkSource) : undefined;
+  const threadLink = inlineText ? resolveTranscriptThreadIdText(inlineText, threadLinks, threadLinkSource) : undefined;
   const candidateUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
   // A thread URL opens only when it names a thread this surface can show.
   // Otherwise the span stays copyable code rather than an inert link.

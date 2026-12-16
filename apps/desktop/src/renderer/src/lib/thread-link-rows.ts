@@ -127,8 +127,18 @@ function cacheRow(
   reads.count += 1;
   pending.set(key, reads);
   settled.delete(key);
-  entry.promise = load().then((row) => {
-    if (reads.latest !== entry) return reads.latest.promise;
+  entry.promise = load().then(async (row) => {
+    while (reads.latest !== entry) {
+      const latest = reads.latest;
+      try {
+        return await latest.promise;
+      } catch (error) {
+        if (reads.latest !== latest) continue;
+        if (!row) throw error;
+        // A failed demand read can leave a valid passive row as the best facts.
+        reads.latest = entry;
+      }
+    }
     entry.expiresAt = Date.now() + (row ? FACTS_TTL_MS : MISSING_TTL_MS);
     rememberSettledRow(settled, key, entry);
     return row;

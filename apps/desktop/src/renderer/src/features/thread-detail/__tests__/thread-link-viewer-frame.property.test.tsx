@@ -302,6 +302,35 @@ describe("thread links that name this machine", () => {
     },
   );
 
+  it.each<WindowKind>(["main", "peer"])(
+    "opens inline thread shorthand on the same owner before and after acceptance (%s window)",
+    async (windowKind) => {
+      const backend = "acp:antigravity";
+      const text = `See \`${backend}:${LOCAL_THREAD_ID}\``;
+      const testCase: Case = {
+        backend,
+        carrier: "pending-copy",
+        label: LOCAL_TITLE,
+        loaded: true,
+        messageId: false,
+        window: windowKind,
+      };
+      const pending = await observe({
+        entry: userMessage("optimistic-1794440546000-abc123", text),
+        source: PEER_SOURCE,
+        testCase,
+      });
+      const accepted = await observe({
+        entry: userMessage("owner-message", text),
+        source: PEER_SOURCE,
+        testCase,
+      });
+
+      expect(accepted.opened).toEqual({ machine: PEER, backend, threadId: LOCAL_THREAD_ID });
+      expect(pending).toEqual(accepted);
+    },
+  );
+
   // Some surfaces hand a chip a link that never went through resolve(), such
   // as a queued message's source thread. In the main window it is still a
   // bare local link, shown by the window itself.

@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION, type NavigationQueryPage, type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { expect, it } from "vitest";
 import type { DesktopApi } from "../desktop-api";
@@ -34,7 +35,8 @@ function linkReads() {
       return read.promise;
     }) satisfies NonNullable<DesktopApi["getNavigationQueryPage"]>,
   };
-  const read = (index: number) => readThreadLinkRow(api, { ...TARGET, threadId: `thread-${index}` }, undefined);
+  const read = (index: number, reason?: "demand") =>
+    readThreadLinkRow(api, { ...TARGET, threadId: `thread-${index}` }, undefined, reason);
   return { api, pending, read, requests };
 }
 
@@ -63,4 +65,34 @@ it("keeps a newer owner title for a pending chip after unrelated results fill th
   fixture.pending[0].resolve(page(OLDER));
 
   await expect(first).resolves.toBe(CURRENT);
+});
+
+it.each([
+  { passiveFirst: false, ownerObserved: false },
+  { passiveFirst: true, ownerObserved: false },
+  { passiveFirst: false, ownerObserved: true },
+  { passiveFirst: true, ownerObserved: true },
+])("preserves chip facts when demand fails (passive first: $passiveFirst, owner observed: $ownerObserved)", async ({ passiveFirst, ownerObserved }) => {
+  const fixture = linkReads();
+  const passive = fixture.read(0);
+  const demand = fixture.read(0, "demand").then((row) => ({ row }), (error: unknown) => ({ error }));
+  const error = new Error("Demand lookup failed");
+
+  if (passiveFirst) {
+    fixture.pending[0].resolve(page(OLDER));
+    await setImmediate();
+    if (ownerObserved) observeThreadLinkRows(fixture.api, [CURRENT], undefined);
+    fixture.pending[1].reject(error);
+  } else {
+    fixture.pending[1].reject(error);
+    await demand;
+    if (ownerObserved) observeThreadLinkRows(fixture.api, [CURRENT], undefined);
+    fixture.pending[0].resolve(page(OLDER));
+  }
+
+  const expected = ownerObserved ? CURRENT : OLDER;
+  await expect(passive).resolves.toBe(expected);
+  await expect(fixture.read(0)).resolves.toBe(expected);
+  expect(await demand).toEqual(passiveFirst && ownerObserved ? { row: CURRENT } : { error });
+  expect(fixture.requests).toHaveLength(2);
 });
