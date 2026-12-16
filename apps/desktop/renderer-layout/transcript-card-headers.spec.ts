@@ -1,6 +1,7 @@
 import { randomInt } from "node:crypto";
 import fc from "fast-check";
 import { expect, test, type Page } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
 import type {
   CardHeaderMeasurement,
   CardHeaderScenario,
@@ -232,4 +233,40 @@ test("keeps every transcript card's time on its header row and elides long label
     }), { seed, numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
   expect(pageErrors).toEqual([]);
+});
+
+test("a failed turn's card passes axe on its accent tint in both themes", async ({ page }) => {
+  // The card paints --accent-soft under its text, so a token floored only
+  // against the flat surfaces can miss here: light --text-muted read 4.47:1
+  // on the time.
+  await open(page);
+  const card = page.locator('[data-card-kind="warningActivity"]');
+  for (const theme of ["dark", "light"] as const) {
+    for (const age of ["today", "older"] as const) {
+      await test.step(`${theme}, ${age}`, async () => {
+        await page.evaluate(async (input) => {
+          window.transcriptCardHeaders.render(input);
+          await document.fonts.ready;
+        }, { ...base, theme, age, summary: "The model connection closed before the response finished." });
+        await expect(card.locator(".transcript-activity__time")).toBeVisible();
+        // Collapsed, then open on the error the operator expands to read. The
+        // disclosure outlives a re-render, so set it rather than toggle it.
+        const toggle = card.locator("[aria-expanded]").first();
+        for (const state of ["collapsed", "expanded"] as const) {
+          const open = String(state === "expanded");
+          if (await toggle.getAttribute("aria-expanded") !== open) await toggle.click();
+          await expect(toggle).toHaveAttribute("aria-expanded", open);
+          if (state === "expanded") {
+            await expect(card.getByText("The model connection closed")).toBeVisible();
+          }
+          const audit = await runAxeAudit(page, '[data-card-kind="warningActivity"]');
+          expect.soft(audit.violations, `${theme} ${age} ${state}`).toEqual([]);
+          expect.soft(
+            audit.incomplete.filter((result) => result.id === "color-contrast"),
+            `${theme} ${age} ${state}: contrast axe could not decide`,
+          ).toEqual([]);
+        }
+      });
+    }
+  }
 });

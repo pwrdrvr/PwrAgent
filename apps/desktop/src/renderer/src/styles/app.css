@@ -46014,6 +46014,14 @@ div.composer-error-row__toggle {
   font-weight: 600;
 }
 
+/* The card's --accent-soft tint sits darker than any flat surface, and light
+   --text-muted is floored only on those (4.61:1 on --bg-panel-hover): it read
+   4.47:1 here. --text-secondary clears 6.4:1 even on the tint over a hovered
+   row. */
+.transcript-activity--warning .transcript-activity__time {
+  color: var(--text-secondary);
+}
+
 .transcript-browser-use:not([data-browser-standalone="true"]) {
   width: min(100%, 760px);
   padding: 8px 10px;
