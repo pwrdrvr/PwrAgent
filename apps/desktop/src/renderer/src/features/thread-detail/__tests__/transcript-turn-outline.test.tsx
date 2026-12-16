@@ -1,8 +1,9 @@
 import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import type { NavigationThreadSummary, ThreadInboxState } from "@pwragent/shared/contracts/navigation";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { announceExplicitMarkRead } from "../../../lib/explicit-mark-read-signal";
+import { announceDirectoriesMarkedRead, announceExplicitMarkRead } from "../../../lib/explicit-mark-read-signal";
 import { TranscriptList } from "../TranscriptList";
 import { useUnreadVisitWatermark } from "../useUnreadVisitWatermark";
 
@@ -215,6 +216,32 @@ it("keeps the visit's watermark through mark-seen and drops it on an explicit Ma
   hook.rerender({ threadKey: "codex:b", inbox: unread });
   expect(hook.result.current).toBe(25);
   hook.rerender({ threadKey: "codex:a", inbox: read });
+  expect(hook.result.current).toBeUndefined();
+});
+
+it("drops the visit's watermark when a project holding the thread is marked read, and only then", () => {
+  const unread: ThreadInboxState = { inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: 25 };
+  const project = { id: "pwragent", kind: "local" as const, label: "PwrAgent", path: "/work/PwrAgent" };
+  const other = { id: "other", kind: "local" as const, label: "Other", path: "/work/Other" };
+  const projectKey = classifyDirectory(project).key;
+  const hook = renderHook(({ threadKey, linked }) => useUnreadVisitWatermark(threadKey, unread, linked), {
+    initialProps: { threadKey: "codex:a", linked: [other, project] as NavigationThreadSummary["linkedDirectories"] },
+  });
+  expect(hook.result.current).toBe(25);
+  // A linked thread is not in the "unlinked" group, nor in another project.
+  act(() => announceDirectoriesMarkedRead(["unlinked"]));
+  expect(hook.result.current).toBe(25);
+  act(() => announceDirectoriesMarkedRead([classifyDirectory({ ...project, id: "x", path: "/work/Elsewhere" }).key]));
+  expect(hook.result.current).toBe(25);
+  act(() => announceDirectoriesMarkedRead([projectKey]));
+  expect(hook.result.current).toBeUndefined();
+
+  // A thread with no project sits in the "unlinked" group.
+  hook.rerender({ threadKey: "codex:b", linked: [] });
+  expect(hook.result.current).toBe(25);
+  act(() => announceDirectoriesMarkedRead([projectKey]));
+  expect(hook.result.current).toBe(25);
+  act(() => announceDirectoriesMarkedRead(["unlinked"]));
   expect(hook.result.current).toBeUndefined();
 });
 

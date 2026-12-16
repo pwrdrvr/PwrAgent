@@ -133,7 +133,7 @@ import {
   resolveThreadOwnerFederationTarget,
 } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
-import { announceExplicitMarkRead } from "../../lib/explicit-mark-read-signal";
+import { announceDirectoriesMarkedRead, announceExplicitMarkRead } from "../../lib/explicit-mark-read-signal";
 import { openEvacuation } from "../federation/evacuation-ui-store";
 import { countArchiveGroup } from "./archive-group-counts";
 import { ordinaryChildCountOf } from "./subthread-trays";
@@ -3314,6 +3314,9 @@ function SidebarContent(props: SidebarProps) {
     if (props.onMarkDirectoriesSeen) {
       const keys = directoryContextMenu.directories.map((directory) => directory.key);
       setDirectoryContextMenu(undefined);
+      // Takes down the "New" line of an open thread in these projects, as a
+      // thread's Mark Read does (`useUnreadVisitWatermark`).
+      announceDirectoriesMarkedRead(keys);
       void revealHoverStableSnapshot(() => props.onMarkDirectoriesSeen!(keys));
       return;
     }

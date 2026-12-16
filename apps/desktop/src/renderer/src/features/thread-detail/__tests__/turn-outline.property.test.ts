@@ -104,6 +104,32 @@ describe("buildTurnOutline", () => {
     }));
   });
 
+  // Scaling: most appends (tool calls, commentary, streamed rows) change no
+  // turn. They must keep the scan's arrays, so the outline downstream skips
+  // its pass over every turn; copying them on each append cost T per row.
+  it("keeps the scan's arrays exactly when an append changes no turn", () => {
+    fc.assert(fc.property(transcriptArb, fc.nat(60), ({ items, rows }, cut) => {
+      const at = Math.min(cut, items.length);
+      const prior = scanTurnOutline(items.slice(0, at), rows.slice(0, at));
+      const resumed = scanTurnOutline(items, rows, prior);
+      const unchanged = JSON.stringify([resumed.turns, resumed.failed]) === JSON.stringify([prior.turns, prior.failed]);
+      expect(resumed.turns === prior.turns && resumed.failed === prior.failed).toBe(unchanged);
+    }));
+  });
+
+  it("keeps the scan's arrays when the same final answer streams in again", () => {
+    const final = (index: number): TranscriptRenderItem => ({
+      type: "entry",
+      entry: { type: "message", role: "assistant", phase: "final", id: `e${index}`, text: "Done", turn: { id: "turn-0" } },
+    });
+    const items = [item("prompt", 0, 0), final(1), item("activity", 2, 0), final(3)];
+    const rows = items.map((_, index) => ({ id: `row-${index}` }));
+    const prior = scanTurnOutline(items.slice(0, 2), rows.slice(0, 2));
+    const resumed = scanTurnOutline(items, rows, prior);
+    expect(resumed.turns).toBe(prior.turns);
+    expect(resumed.turns[0]!.reply).toBe("Done");
+  });
+
   it("takes failures from the thread's failure log", () => {
     const items = [item("prompt", 0, 0), item("reply", 1, 0), item("prompt", 2, 1)];
     const rows = items.map((_, index) => ({ id: `row-${index}` }));

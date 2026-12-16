@@ -121,7 +121,8 @@ export const NO_UNREAD_VISIT: UnreadVisit = { captured: false };
  * - Later summaries change nothing: a reply's read, a read from another
  *   window or peer, Mark Unread, and new work arriving while the operator
  *   watches all leave the line.
- * - An explicit Mark Read of the open thread removes it.
+ * - An explicit Mark Read of the open thread removes it, including one of
+ *   a project it is linked to (`useUnreadVisitWatermark` matches those).
  */
 export function advanceUnreadVisit(visit: UnreadVisit, input: UnreadVisitInput): UnreadVisit {
   if (input.threadKey !== visit.threadKey) {

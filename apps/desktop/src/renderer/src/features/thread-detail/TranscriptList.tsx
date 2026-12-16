@@ -1410,6 +1410,7 @@ export function TranscriptList(props: TranscriptListProps) {
   const visitWatermark = useUnreadVisitWatermark(
     visitThread ? threadSummaryIdentityKey(visitThread) : undefined,
     visitThread?.inbox,
+    visitThread?.linkedDirectories,
   );
   const unreadWatermark = props.unreadWatermark ?? visitWatermark;
   const boundaryCache = useRef<{ items: WorkPhaseRows["items"]; scan: UnreadBoundaryScan }>(undefined);
@@ -1434,13 +1435,15 @@ export function TranscriptList(props: TranscriptListProps) {
   }, [rows, transcriptRenderItems]);
   useLayoutEffect(() => { turnScanCache.current = turnScan; }, [turnScan]);
   const committedTurnOutline = useRef<readonly TurnOutlineItem[]>(undefined);
+  // Keyed on the scan's arrays, not the scan: an append that changes no turn
+  // keeps them, and must not cost a pass over every turn.
+  const { turns: scannedTurns, failed: scannedFailures } = turnScan.scan;
   const turnOutline = useMemo(
-    () => stabilizeTurnOutline(committedTurnOutline.current, finalizeTurnOutline(turnScan.scan, {
-      activeTurnId: props.activeTurnId,
-      failedTurnIds,
-      waitingOnOperator,
-    })),
-    [failedTurnIds, props.activeTurnId, turnScan, waitingOnOperator],
+    () => stabilizeTurnOutline(committedTurnOutline.current, finalizeTurnOutline(
+      { turns: scannedTurns, failed: scannedFailures },
+      { activeTurnId: props.activeTurnId, failedTurnIds, waitingOnOperator },
+    )),
+    [failedTurnIds, props.activeTurnId, scannedFailures, scannedTurns, waitingOnOperator],
   );
   useLayoutEffect(() => { committedTurnOutline.current = turnOutline; }, [turnOutline]);
   const rowPositions = rowSnapshot.positions;

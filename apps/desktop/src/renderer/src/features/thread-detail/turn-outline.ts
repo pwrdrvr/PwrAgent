@@ -152,8 +152,18 @@ export function scanTurnOutline(
   rows: readonly TurnOutlineRow[],
   prior?: TurnOutlineScan,
 ): TurnOutlineScan {
-  const turns = prior ? prior.turns.slice() : [];
-  const failed = prior ? prior.failed.slice() : [];
+  // Copy on write: an earlier render's scan shares these arrays, and most
+  // appends (tool calls, commentary, streamed rows) change no turn, so they
+  // keep both and the outline downstream skips its pass over every turn.
+  let turns = (prior?.turns ?? []) as TurnOutlineItem[];
+  let failed = (prior?.failed ?? []) as boolean[];
+  let owned = !prior;
+  const own = () => {
+    if (owned) return;
+    turns = turns.slice();
+    failed = failed.slice();
+    owned = true;
+  };
   const count = Math.min(items.length, rows.length);
   for (let index = prior?.length ?? 0; index < count; index++) {
     const item = items[index]!;
@@ -163,6 +173,7 @@ export function scanTurnOutline(
       const time = entry.type === "message"
         ? entry.createdAt ?? entry.startedAtMs ?? entry.turn?.startedAt
         : undefined;
+      own();
       turns.push({
         rowIndex: index,
         rowId: rows[index]!.id,
@@ -180,10 +191,14 @@ export function scanTurnOutline(
     for (const entry of entries) {
       const reply = finalAnswerText(entry);
       // A new object: an earlier render's scan shares the old one.
-      if (reply !== undefined) turns[last] = { ...turns[last]!, reply };
+      if (reply !== undefined && reply !== turns[last]!.reply) {
+        own();
+        turns[last] = { ...turns[last]!, reply };
+      }
     }
     if (failed[last]) continue;
     if (entries.some(entryTurnFailed) || (item.type === "turnArtifacts" && item.turn?.status === "failed")) {
+      own();
       failed[last] = true;
     }
   }
@@ -191,7 +206,10 @@ export function scanTurnOutline(
 }
 
 /** The scanned turns with their live, approval and failure state. */
-export function finalizeTurnOutline(scan: TurnOutlineScan, options: TurnOutlineOptions = {}): TurnOutlineItem[] {
+export function finalizeTurnOutline(
+  scan: Pick<TurnOutlineScan, "turns" | "failed">,
+  options: TurnOutlineOptions = {},
+): TurnOutlineItem[] {
   const { turns } = scan;
   if (turns.length === 0) return [];
   let live = -1;
