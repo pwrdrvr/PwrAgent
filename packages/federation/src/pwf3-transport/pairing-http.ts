@@ -37,7 +37,10 @@ export function pairingHttp(identity: Identity, policy: PairingPolicy, now = () 
     }
     const source = request.socket.remoteAddress ?? "";
     limiter.admit(source);
-    if (path === "/v3/fed/pair/info" && request.method === "GET") return fields(3, ["cpace", "sas"]);
+    if (path === "/v3/fed/pair/info" && request.method === "GET") {
+      // Public enrollment inputs. The viewer verifies the CPace proof before pinning.
+      return fields(3, ["cpace", "sas"], identity.id, policy.name, identity.key, policy.ceiling);
+    }
     if (request.method !== "POST" || request.headers["content-type"] !== "application/cbor"
       || (path !== "/v3/fed/pair/cpace" && path !== "/v3/fed/pair/sas")) throw protocol;
     const chunks: Buffer[] = [];

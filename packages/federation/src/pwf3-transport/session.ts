@@ -1,4 +1,4 @@
-import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
@@ -68,7 +68,10 @@ export class Session {
   private rxEpoch = 0;
   private expected = 0n;
   private partial = Buffer.alloc(0);
-  private mux = new Mux();
+  private readonly codec = { zstd: false };
+  private mux = new Mux(this.codec);
+  private lastRequestId = 0;
+  private deliveries = new Map<string, Promise<void>>();
   private inbound = new Credit();
   private writing = false;
   private pending = 0;
@@ -146,7 +149,11 @@ export class Session {
     this.lifetime.abort();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
-    for (const { remove } of this.pendingRpc.values()) remove();
+    for (const [id, rpc] of this.pendingRpc) {
+      rpc.remove();
+      this.dispatchError(id, code);
+    }
+    this.deliveries.clear();
     this.port.close(code);
   }
 
@@ -179,6 +186,7 @@ export class Session {
       this.port.write(crypto.encodeServerAccept(this.server.reply), () => {});
       return;
     }
+    this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
     const { c2s, s2c } = this.keys;
     this.frameTime = this.options.now();
     this.tx = new crypto.RecordCipher(this.client ? c2s : s2c, "send", () => this.frameTime);
@@ -189,11 +197,13 @@ export class Session {
     this.options.ready?.(this);
   }
 
+  // Local request IDs increase for the entire session, even after cancellation.
   request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (this.closed || !this.tx || !uint(remaining) || this.pendingRpc.has(streamId)) throw protocol;
+    if (this.closed || !this.tx || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
     const payload = fields(method, remaining, params);
+    this.lastRequestId = streamId;
     const cancel = () => {
       this.pendingRpc.get(streamId)?.remove();
       if (this.mux.cancelQueued(streamId)) return;
@@ -256,7 +266,7 @@ export class Session {
         this.scheduleFlush();
         return;
       }
-      bytes = unwrap(Pwf3Codec.encode(updated.frame));
+      bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
     this.writing = true;
@@ -291,19 +301,19 @@ export class Session {
       this.expected++;
       // The count-based rotation can land between consecutive fragments.
       if (this.partial.length && this.expected === (1n << 24n) + 1n) {
-        const update = unwrap(Pwf3Codec.decode(part));
+        const update = unwrap(Pwf3Codec.decode(part, this.codec));
         if (update.lane !== 1 || update.frameType !== 7) throw protocol;
         return this.onControl(update);
       }
       const data = this.partial.length ? Buffer.concat([this.partial, part]) : part;
-      const header = unwrap(Pwf3Codec.decodeHeader(data));
+      const header = unwrap(Pwf3Codec.decodeHeader(data, this.codec));
       if (data.length < header.payloadLen + 16) {
         if (part.length !== 65535) throw protocol;
         this.partial = Buffer.from(data);
         return;
       }
       this.partial = Buffer.alloc(0);
-      const frame = unwrap(Pwf3Codec.decode(data));
+      const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (frame.lane === 1) this.onControl(frame);
       else this.deliver(frame, data.length);
     } catch (error) {
@@ -349,27 +359,48 @@ export class Session {
     const error: Pwf3Frame = { lane: 2, streamId, frameType: 3, flags: 0,
       payload: encodeWireError({ code, retryable: wireRetryable[code] }) };
     if (remote) this.send(error);
-    else void this.options.handle(error, this.lifetime.signal, this).catch(() => this.close());
+    else {
+      // A terminal notification must remain deliverable after the session signal aborts.
+      const signal = this.closed ? new AbortController().signal : this.lifetime.signal;
+      void this.notifyError(error, signal).catch(() => this.close());
+    }
+  }
+
+  private async notifyError(frame: Pwf3Frame, signal: AbortSignal) {
+    await this.options.handle(frame, signal, this);
   }
 
   private deliver(frame: Pwf3Frame, size: number) {
     const { lane, streamId } = frame;
     this.inbound.change(lane, streamId, size);
-    this.pending += size;
+    const retained = Math.max(size, frame.payload.length);
+    this.pending += retained;
     if (!this.paused && this.pending >= 2097152) {
       this.paused = true;
       this.port.pause();
     }
-    void this.dispatch(frame).then(() => {
+    // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
+    const key = lane + "/" + streamId;
+    const cancel = lane === 2 && frame.frameType === 4;
+    const previous = cancel ? undefined : this.deliveries.get(key);
+    const run = () => this.closed ? undefined : this.dispatch(frame);
+    const work = previous ? previous.then(run) : this.dispatch(frame);
+    const done = work.then(() => {
       if (this.closed) return;
       this.inbound.change(lane, streamId, -size);
-      this.pending -= size;
+      this.pending -= retained;
       this.send(control(6, lane, streamId, size));
       if (this.paused && this.pending <= 1048576) {
         this.paused = false;
         this.port.resume();
       }
     }).catch(() => this.close(protocol));
+    if (!cancel) {
+      this.deliveries.set(key, done);
+      void done.then(() => {
+        if (this.deliveries.get(key) === done) this.deliveries.delete(key);
+      });
+    }
   }
 
   private async dispatch(frame: Pwf3Frame) {

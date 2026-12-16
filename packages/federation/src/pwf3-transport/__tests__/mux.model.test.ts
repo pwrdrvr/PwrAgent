@@ -92,3 +92,19 @@ it("preserves PTY order while a second stream bypasses a full window", () => {
   mux.credit.change(4, 1, -131072);
   expect([mux.take()?.queued, mux.take()?.queued]).toEqual([8, 9]);
 });
+
+function partialWindow(remaining: number) {
+  const mux = new Mux();
+  for (let i = 1; i <= 8; i++) mux.credit.change(5, i, 524288 - (i === 8 ? remaining : 0));
+  mux.push({ ...request(1), payload: fields("collection.read", 500, Buffer.alloc(65536)) }, 0);
+  mux.push(request(3), 0);
+  expect(mux.take()?.frame.streamId).toBe(3);
+  expect(mux.take()).toBeUndefined();
+  mux.credit.change(5, 1, -524288);
+  expect(mux.take()?.frame.streamId).toBe(1);
+}
+
+it("uses the last KiB of connection credit for a smaller ready RPC", () => partialWindow(1024));
+it("matches eligible streams across partial connection windows", () => {
+  fc.assert(fc.property(fc.integer({ min: 64, max: 65536 }), partialWindow), { numRuns: 10 });
+});

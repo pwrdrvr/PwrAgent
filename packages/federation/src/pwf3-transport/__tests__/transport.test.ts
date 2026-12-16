@@ -2,7 +2,8 @@ import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { Mux, Credit } from "../mux";
+import { decodeWireError } from "../../pwf3/codec";
+import { Mux, Credit, unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
 import { RetrySupervisor } from "../retry";
 
@@ -17,7 +18,7 @@ const viewer = identity("viewer");
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
-function pair(handle: Options["handle"] = async () => {}, scopes = 8191n) {
+function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, features = 3n) {
   const pin = { ...viewer, scopes, revoked: false };
   const close = vi.fn();
   const pause = vi.fn();
@@ -30,7 +31,7 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n) {
       void Promise.resolve().then(done);
     } };
   }
-  const shared = { features: 3n, scopes: 8191n, profiles: new Map([[1, 2]]), now: () => time, handle };
+  const shared = { features, scopes: 8191n, profiles: new Map([[1, 2]]), now: () => time, handle };
   const server: Session = new Session(port(() => client), { ...shared, identity: host, pins: () => [pin] });
   const client: Session = new Session(port(() => server), {
     ...shared, features: 5n, profiles: new Map([[1, 1]]), identity: viewer, pins: () => [host],
@@ -234,4 +235,102 @@ it("keeps queued navigation calls across renewal and drops only revoked PTY writ
     p.server.close();
     p.client.close();
   }
+});
+
+it.each([0n, 1n])("allows compressed frames exactly when negotiated (%s)", async features => {
+  const received: number[] = [];
+  const p = pair(async (frame, _, session) => {
+    received.push(frame.frameType);
+    if (frame.lane === 2 && frame.frameType === 1) {
+      session.send({ ...frame, frameType: 2, flags: 2, payload: fields(true) });
+    }
+  }, 8191n, features);
+  await p.drain();
+  p.client.send({
+    lane: 2, frameType: 1, streamId: 1, flags: 2, payload: fields("collection.read", 500, null),
+  });
+  await p.drain();
+  if (features) {
+    expect(p.close).not.toHaveBeenCalled();
+    expect(received).toEqual([1]);
+    p.server.send({ lane: 4, frameType: 1, streamId: 3, flags: 2, payload: Buffer.alloc(2048) });
+    await p.drain();
+    expect(received).toEqual([1, 1]);
+    p.client.request(5, "collection.read", 500, null, new AbortController().signal);
+    await p.drain();
+    expect(received).toEqual([1, 1, 1, 2]);
+  } else {
+    expect(p.close).toHaveBeenCalledWith(E.ERR_PROTOCOL_VIOLATION);
+    expect(received).toEqual([]);
+  }
+  p.client.close();
+  p.server.close();
+});
+
+it.each(["abort", "timeout"])("refuses stream reuse after %s with a reply in flight", async reason => {
+  const replies: number[] = [];
+  const p = pair(async frame => { if (frame.frameType === 2) replies.push(frame.streamId); });
+  await p.drain();
+  const caller = new AbortController();
+  p.client.request(1, "collection.read", 500, null, caller.signal);
+  await p.drain();
+  p.server.send({ lane: 2, streamId: 1, flags: 0, frameType: 2, payload: fields("late") });
+  if (reason === "abort") caller.abort();
+  else await vi.advanceTimersByTimeAsync(500);
+  expect(() => p.client.request(1, "collection.read", 500, null, new AbortController().signal)).toThrow();
+  await p.drain();
+  expect(replies).toEqual([]);
+});
+
+it("finishes each outstanding call exactly once on disconnect", async () => {
+  const errors: number[][] = [];
+  const p = pair(async frame => {
+    if (frame.frameType === 3) errors.push([frame.streamId, unwrap(decodeWireError(frame.payload)).code]);
+  });
+  await p.drain();
+  for (const id of [1, 3]) p.client.request(id, "collection.read", 100, null, new AbortController().signal);
+  p.client.close();
+  p.client.close();
+  await vi.advanceTimersByTimeAsync(200);
+  expect(errors).toEqual([[1, E.ERR_PEER_DISCONNECTED], [3, E.ERR_PEER_DISCONNECTED]]);
+});
+
+it("serializes PTY handlers per stream without blocking other streams", async () => {
+  const completed: number[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const p = pair(async frame => {
+    if (frame.payload[0] === 1) await gate;
+    completed.push(frame.payload[0]!);
+  });
+  await p.drain();
+  for (const n of [1, 2, 3]) {
+    p.client.send({ lane: 4, streamId: n === 3 ? 3 : 1, flags: 0, frameType: 1, payload: Buffer.of(n) });
+    await p.drain();
+  }
+  expect(completed).toEqual([3]);
+  release();
+  await p.drain();
+  expect(completed).toEqual([3, 1, 2]);
+});
+
+it("delivers a terminal RPC reply only after earlier stream items settle", async () => {
+  const completed: number[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const p = pair(async frame => {
+    if (frame.frameType === 5) await gate;
+    completed.push(frame.frameType);
+  });
+  await p.drain();
+  p.client.request(1, "collection.read", 500, null, new AbortController().signal);
+  await p.drain();
+  for (const frameType of [5, 2]) {
+    p.server.send({ lane: 2, streamId: 1, flags: 0, frameType, payload: fields(true) });
+    await p.drain();
+  }
+  expect(completed).toEqual([1]);
+  release();
+  await p.drain();
+  expect(completed).toEqual([1, 5, 2]);
 });

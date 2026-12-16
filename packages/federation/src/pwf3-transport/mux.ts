@@ -17,7 +17,7 @@ export class Credit {
   private lanes = new Map<number, number>();
   private streams = new Map<string, number>();
 
-  constructor(private readonly changed?: (lane: number, stream: number) => void) {}
+  constructor(private readonly changed?: (lane: number, stream: number, delta: number) => void) {}
 
   streamAllows(lane: number, stream: number, bytes: number) {
     return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= streamLimit;
@@ -37,7 +37,7 @@ export class Credit {
     this.lanes.set(lane, (this.lanes.get(lane) ?? 0) + bytes);
     if (next) this.streams.set(key, next);
     else this.streams.delete(key);
-    this.changed?.(lane, stream);
+    this.changed?.(lane, stream, bytes);
   }
 }
 
@@ -46,6 +46,7 @@ interface Item {
   bytes: Buffer;
   queued: number;
   required: bigint;
+  retained: number;
 }
 
 const order = [2, 4, 3, 5];
@@ -87,15 +88,32 @@ interface Stream {
 class Lane {
   readonly streams = new Map<number, Stream>();
   readonly ready = new Queue<number>();
+  candidate?: Link<number>;
+
+  unlist(stream: Stream) {
+    if (!stream.ready) return;
+    if (this.candidate === stream.ready) this.candidate = stream.ready.next;
+    this.ready.remove(stream.ready);
+    stream.ready = undefined;
+  }
+
   bytes = 0;
   count = 0;
   deficit = 0;
 }
 
 export class Mux {
+  constructor(private readonly codec: { zstd?: boolean } = {}) {}
+
   private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
-  readonly credit = new Credit((lane, id) => this.refresh(lane, id));
+  readonly credit = new Credit((lane, id, delta) => {
+    this.refresh(lane, id);
+    // Replenishment on any stream restores shared connection credit.
+    if (delta < 0) {
+      for (const queue of this.lanes) queue.candidate = queue.ready.first;
+    }
+  });
 
   // Revisit just the changed stream on a debit, WINDOW_UPDATE or head change.
   private refresh(lane: number, id: number) {
@@ -104,20 +122,23 @@ export class Mux {
     if (!stream) return;
     const item = stream.items.first?.value;
     if (item && this.credit.streamAllows(lane, id, item.bytes.length)) {
-      stream.ready ??= queue.ready.append(id);
-    } else if (stream.ready) {
-      queue.ready.remove(stream.ready);
-      stream.ready = undefined;
+      if (!stream.ready) {
+        stream.ready = queue.ready.append(id);
+        queue.candidate ??= stream.ready;
+      }
+    } else {
+      queue.unlist(stream);
     }
     if (!item) queue.streams.delete(id);
   }
 
   push(frame: Pwf3Frame, queued: number, required = 0n) {
-    const bytes = unwrap(Pwf3Codec.encode(frame));
+    const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
     const queue = this.lanes[lane]!;
-    if (queue.bytes + bytes.length > connectionLimit || queue.count >= 4096) throw flow;
-    const item = { frame: unwrap(Pwf3Codec.decode(bytes)), bytes, queued, required };
+    const retained = Math.max(bytes.length, frame.payload.length);
+    if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
+    const item = { frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     const request = lane === 2 && frame.frameType === 1;
     if (request && stream.request) throw protocol;
@@ -125,17 +146,19 @@ export class Mux {
     const link = stream.items.append(item);
     if (request) stream.request = link;
     queue.count++;
-    queue.bytes += bytes.length;
+    queue.bytes += retained;
     this.refresh(lane, streamId);
   }
 
   private remove(stream: Stream, link: Link<Item>) {
     const { lane, streamId } = link.value.frame;
     const queue = this.lanes[lane]!;
+    // The next frame on this stream may be smaller than the one we skipped.
+    if (link === stream.items.first) queue.unlist(stream);
     stream.items.remove(link);
     if (stream.request === link) stream.request = undefined;
     queue.count--;
-    queue.bytes -= link.value.bytes.length;
+    queue.bytes -= link.value.retained;
     this.refresh(lane, streamId);
     return link.value;
   }
@@ -165,10 +188,17 @@ export class Mux {
     while (idle < order.length) {
       const lane = order[this.cursor]!;
       const queue = this.lanes[lane]!;
-      const id = queue.ready.first?.value;
-      const stream = id === undefined ? undefined : queue.streams.get(id);
-      const link = stream?.items.first;
-      if (stream && link && this.credit.allows(lane, link.value.frame.streamId, link.value.bytes.length)) {
+      // Credit only decreases between updates. Skip each oversized head once
+      // until credit returns, without disturbing its place in the ready list.
+      while (queue.candidate) {
+        const id = queue.candidate.value;
+        const head = queue.streams.get(id)!.items.first!;
+        if (this.credit.allows(lane, id, head.value.bytes.length)) break;
+        queue.candidate = queue.candidate.next;
+      }
+      if (queue.candidate) {
+        const stream = queue.streams.get(queue.candidate.value)!;
+        const link = stream.items.first!;
         if (queue.deficit >= link.value.bytes.length) {
           queue.deficit -= link.value.bytes.length;
           return this.remove(stream, link);

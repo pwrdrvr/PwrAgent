@@ -7,7 +7,7 @@ import { createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:cr
 import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { expect, it, vi } from "vitest";
-import { commitSas, newCode, startCpace } from "../../pwf3-crypto/index";
+import { commitSas, newCode, pairingUri, parsePairingUri, startCpace } from "../../pwf3-crypto/index";
 import { decodeCbor } from "../../pwf3/cbor";
 import { pairingHttp } from "../pairing-http";
 import { fields } from "../session";
@@ -52,7 +52,8 @@ async function fixture() {
   async function post(path: string, bytes: Buffer) {
     return call(url + path, { "content-type": "application/cbor" }, bytes);
   }
-  return { viewer, host, code, enroll, url, post, expire() { time = 60000; }, close() {
+  const uri = pairingUri({ peer: host.id, name: host.name, ep: "ws://" + hosts[0] + "/v3/fed/ws", code });
+  return { viewer, host, uri, enroll, url, post, expire() { time = 60000; }, close() {
     handler.close();
     server.close();
     server.closeAllConnections();
@@ -71,7 +72,16 @@ it("pairs once with CPace and checks both signatures", async () => {
   try {
     const v = f.viewer;
     const sid = randomBytes(16);
-    const client = startCpace("viewer", v, f.code, sid, f.host, v);
+    const invite = parsePairingUri(f.uri);
+    const endpoint = new URL("/v3/fed/pair/", invite.ep);
+    endpoint.protocol = "http:";
+    const info = await response(await call(endpoint.href + "info"));
+    expect(info.get(3)).toBe(invite.peer);
+    expect(info.get(4)).toBe(invite.name);
+    const discovered = {
+      id: invite.peer, name: invite.name, key: info.get(5), scopes: BigInt(info.get(6)),
+    };
+    const client = startCpace("viewer", v, invite.code, sid, discovered, v);
     const result = await response(await f.post("cpace", fields(v.id, v.key, v.name, v.scopes, client.share, sid)));
     const finish = client.exchange(result.get(2));
     finish.verify(result.get(3)).fill(0);
