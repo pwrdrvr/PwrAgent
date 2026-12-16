@@ -27,6 +27,10 @@ const execFileAsync = promisify(execFile);
 const MERGE_TRAIN_RETRY_MS = 60 * 60_000;
 const GRAPHQL_COMPATIBILITY_RETRY_MS = 60 * 60_000;
 const DEFERRED_OBSERVATION_TTL_MS = 60_000;
+/** Diff stats are read once per MR head; this many heads stay remembered. */
+const MAX_DIFF_STATS = 512;
+/** How long a head whose diff stats could not be read waits before it is asked again. */
+const DIFF_STATS_RETRY_MS = 10 * 60_000;
 const MAX_DEFERRED_OBSERVATIONS = 64;
 /** Concurrent `glab` subprocesses admitted at once. */
 const API_CONCURRENCY = 3;
@@ -91,6 +95,8 @@ type GitLabApiOptions = {
   poll?: GitLabPollRoute;
   query?: string;
   onStarted?: (startedAt: number) => void;
+  /** Budgeted like a status read, but its failure says nothing about the host. */
+  quiet?: boolean;
 };
 
 export class GitLabBudgetDeferred extends Error {
@@ -174,7 +180,64 @@ export type GitLabMrPayload = {
   /** REST detail includes whether the authenticated user can merge this MR. */
   user?: { can_merge?: boolean | null } | null;
   head_pipeline?: { status?: string; web_url?: string; sha?: string; ref?: string; project_id?: number } | null;
+  /**
+   * GraphQL only: GitLab's REST detail has no line counts. Null when the poll
+   * asked and GitLab had none yet, so the observation needs no read of its own.
+   */
+  diff_stats?: GitLabDiffStats | null;
 };
+
+/** GitLab's `diffStatsSummary` and `commitCount`, under `PrSummary`'s names. */
+export type GitLabDiffStats = {
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  commitCount?: number;
+};
+
+type GitLabDiffStatsNode = {
+  diffHeadSha?: string | null;
+  commitCount?: number | null;
+  diffStatsSummary?: { additions?: number | null; deletions?: number | null; fileCount?: number | null } | null;
+};
+
+function readGitLabCount<K extends keyof GitLabDiffStats>(value: unknown, key: K): Partial<Record<K, number>> {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return {};
+  return { [key]: Math.trunc(value) } as Record<K, number>;
+}
+
+/**
+ * All or nothing, keyed on the line counts. GitLab answers null while it
+ * prepares a new head's diff; a card that showed part of the diff, or a
+ * commit count one read and not the next, would misstate it.
+ */
+export function readGitLabDiffStats(node: GitLabDiffStatsNode): GitLabDiffStats | undefined {
+  const summary = node.diffStatsSummary;
+  const additions = readGitLabCount(summary?.additions, "additions");
+  const deletions = readGitLabCount(summary?.deletions, "deletions");
+  if (additions.additions === undefined || deletions.deletions === undefined) return undefined;
+  return {
+    ...additions,
+    ...deletions,
+    ...readGitLabCount(summary?.fileCount, "changedFiles"),
+    ...readGitLabCount(node.commitCount, "commitCount"),
+  };
+}
+
+function diffStatsKey(host: string, project: string, iid: number, head: string): string {
+  return JSON.stringify([host.toLowerCase(), project.toLowerCase(), iid, head]);
+}
+
+/** The single-MR read for an observation the poll did not supply stats for. */
+export function diffStatsQuery(project: string, iid: number): string {
+  return `query PwrAgentMergeRequestDiffStats {
+    project(fullPath: ${JSON.stringify(project)}) {
+      mergeRequest(iid: ${JSON.stringify(String(iid))}) {
+        diffHeadSha commitCount diffStatsSummary { additions deletions fileCount }
+      }
+    }
+  }`;
+}
 
 type GitLabProjectMergeSettings = {
   mergeTrainsEnabled: boolean;
@@ -209,10 +272,12 @@ type GitLabObservation = {
 
 function compactMrPayload(payload: GitLabMrPayload): GitLabMrPayload {
   const { iid, web_url, state, title, draft, source_branch, target_branch, sha,
-    detailed_merge_status, has_conflicts, created_at, merged_at, closed_at, labels, user, head_pipeline } = payload;
+    detailed_merge_status, has_conflicts, created_at, merged_at, closed_at, labels, user, head_pipeline,
+    diff_stats } = payload;
   return {
     iid, web_url, state, title, draft, source_branch, target_branch, sha,
     detailed_merge_status, has_conflicts, created_at, merged_at, closed_at,
+    ...(diff_stats !== undefined ? { diff_stats: diff_stats && { ...diff_stats } } : {}),
     ...(Array.isArray(labels) ? { labels: labels.filter((label) => typeof label === "string") } : {}),
     ...(typeof user?.can_merge === "boolean" ? { user: { can_merge: user.can_merge } } : {}),
     head_pipeline: head_pipeline ? {
@@ -236,6 +301,8 @@ type GitLabPollNode = {
   createdAt: string;
   mergedAt: string | null;
   closedAt: string | null;
+  commitCount?: number | null;
+  diffStatsSummary?: { additions?: number | null; deletions?: number | null; fileCount?: number | null } | null;
   /** Asked for only in a project a hands-off label rule names. */
   labels?: { nodes?: Array<{ title?: string | null } | null> | null } | null;
   userPermissions?: { canMerge?: boolean | null } | null;
@@ -271,6 +338,8 @@ export function pollQuery(
 ): string {
   // GitLab 19.4 charges an IID-filtered connection by first as well as field
   // cost. The eight-node cap leaves room in its default complexity budget.
+  // Measured on gitlab.com: 67 of 250 points with the diff stats (58 without),
+  // 66 for a labeled four-node page.
   const iids = JSON.stringify(refs.map((ref) => String(ref.number)));
   return `query PwrAgentMergeRequestStatus {
     project(fullPath: ${JSON.stringify(project)}) {
@@ -278,7 +347,8 @@ export function pollQuery(
         pageInfo { hasNextPage endCursor }
         nodes {
           iid webUrl state title draft sourceBranch targetBranch diffHeadSha
-          detailedMergeStatus conflicts createdAt mergedAt closedAt${withLabels
+          detailedMergeStatus conflicts createdAt mergedAt closedAt commitCount
+          diffStatsSummary { additions deletions fileCount }${withLabels
             ? `\n          labels(first: ${GITLAB_POLL_LABELS_FIRST}) { nodes { title } }`
             : ""}
           userPermissions { canMerge }
@@ -327,6 +397,7 @@ function toPolledMr(node: GitLabPollNode, ref: GitLabRef): GitLabMrPayload | und
       sha: pipeline.sha, status, ref: pipeline.ref ?? undefined,
       web_url: pipelineUrl, project_id: projectId ? Number(projectId) : undefined,
     },
+    diff_stats: readGitLabDiffStats(node) ?? null,
   };
 }
 
@@ -421,6 +492,8 @@ export class GitLabPrFetcher {
   private readonly tokens = new Map<string, { at: number; token: string }>();
   private readonly projectMergeSettings = new Map<string, Promise<GitLabProjectMergeSettings | undefined>>();
   private readonly projectMergeSettingsRetryAt = new Map<string, number>();
+  /** Keyed by MR and head: stats change only with a new head. */
+  private readonly diffStats = new Map<string, GitLabDiffStats | { retryAt: number }>();
   private readonly options: GitLabPrFetcherOptions;
 
   constructor(options: GitLabPrFetcherOptions = {}) {
@@ -438,6 +511,7 @@ export class GitLabPrFetcher {
     // A re-check follows a sign-in change; never upload with the previous account's token.
     this.tokens.clear();
     this.graphqlUnavailableUntil.clear();
+    this.diffStats.clear();
     this.deferredObservations = new Map();
     this.projectMergeSettings.clear();
     this.projectMergeSettingsRetryAt.clear();
@@ -638,7 +712,7 @@ export class GitLabPrFetcher {
   }
 
   private async runRead(command: string, host: string, endpoint: string, options: GitLabApiOptions): Promise<unknown> {
-    const { reportFailure, signal, raw, query, includeHeaders } = options;
+    const { reportFailure, signal, raw, query, includeHeaders, quiet } = options;
     try {
       const args = ["api", "--hostname", host, "--method", query ? "POST" : "GET",
         ...(includeHeaders ? ["--include"] : []), ...(query ? ["--raw-field", `query=${query}`] : []), endpoint];
@@ -673,7 +747,7 @@ export class GitLabPrFetcher {
         throw failure;
       }
       const message = `GitLab request failed on ${host}. Check glab login, read_api permission, project access, and connectivity.`;
-      if (reportFailure) this.failures.set(host, message);
+      if (reportFailure && !quiet) this.failures.set(host, message);
       throw new Error(message);
     }
   }
@@ -1101,6 +1175,8 @@ export class GitLabPrFetcher {
             let payload: GitLabMrPayload | undefined;
             try { payload = toPolledMr(node, ref); } catch { continue; }
             if (payload) await accept(ref, async () => ({ payload, fetchedAt: page.fetchedAt }));
+            // The REST detail read below still reuses the stats this page paid for.
+            else this.rememberPolledDiffStats(node, ref);
           }
           if (pending.size === 0) break;
         }
@@ -1171,6 +1247,8 @@ export class GitLabPrFetcher {
     const payload = await this.api<GitLabMrPayload>(ref.host,
       `projects/${encodeURIComponent(`${ref.owner}/${ref.repo}`)}/merge_requests/${ref.number}`,
       { reportFailure: true, includeHeaders: true, poll, onStarted: (at) => { fetchedAt = at; } });
+    // Line counts come only from GraphQL; never trust a REST field by that name.
+    if (payload && typeof payload === "object") delete payload.diff_stats;
     return { payload, fetchedAt };
   }
 
@@ -1200,11 +1278,71 @@ export class GitLabPrFetcher {
     const projectRef = { ...ref, owner: pr.org, repo: pr.repo };
     const settings = await this.readProjectMergeSettings(projectRef.host, `${projectRef.owner}/${projectRef.repo}`, poll);
     const mergeQueue = await this.readMergeTrain(projectRef, pr, settings, poll);
+    // Last, so an optional read never spends budget a status read needed.
+    const diffStats = await this.observeDiffStats(pr, payload, poll);
     return {
       ...pr,
+      ...diffStats,
       ...(settings?.allowedMergeMethods ? { allowedMergeMethods: settings.allowedMergeMethods } : {}),
       ...(mergeQueue ? { mergeQueue } : {}),
     };
+  }
+
+  /**
+   * GitLab's REST detail has no line counts. An observation the poll did not
+   * supply reads them once per head, and every later observation of that
+   * head, from either path, reuses them. Stats are optional: a read that
+   * fails or is out of budget never fails or defers the status observation.
+   */
+  private async observeDiffStats(pr: PrSummary, payload: GitLabMrPayload, poll?: GitLabPollRoute): Promise<GitLabDiffStats> {
+    const head = payload.sha;
+    if (!head) return {};
+    const project = `${pr.org}/${pr.repo}`;
+    const key = diffStatsKey(pr.provider, project, pr.number, head);
+    const known = this.diffStats.get(key);
+    const cached = known && !("retryAt" in known) ? known : undefined;
+    if (payload.diff_stats !== undefined) {
+      // The poll asked. Null is a diff GitLab is still preparing.
+      if (!payload.diff_stats) return cached ?? {};
+      this.rememberDiffStats(key, payload.diff_stats);
+      return payload.diff_stats;
+    }
+    if (cached) return cached;
+    if (known && "retryAt" in known && known.retryAt > Date.now()) return {};
+    const command = poll?.command ?? (await this.discover()).selectedCommand;
+    if (!command || (this.graphqlUnavailableUntil.get(`${command}\0${pr.provider}`) ?? 0) > Date.now()) return {};
+    try {
+      const response = await this.api<{ data?: { project?: { mergeRequest?: GitLabDiffStatsNode | null } | null } }>(
+        pr.provider, "graphql", { reportFailure: true, quiet: true, includeHeaders: true, poll, query: diffStatsQuery(project, pr.number) });
+      const node = response?.data?.project?.mergeRequest;
+      // A head pushed after the status read belongs to the next observation.
+      const stats = node && node.diffHeadSha === head ? readGitLabDiffStats(node) : undefined;
+      if (stats) {
+        this.rememberDiffStats(key, stats);
+        return stats;
+      }
+    } catch (error) {
+      if (gitLabAdmissionDeferred(error) || providerRetryAt(error) !== undefined) return {};
+    }
+    this.rememberDiffStats(key, { retryAt: Date.now() + DIFF_STATS_RETRY_MS });
+    return {};
+  }
+
+  /** A node the poll could not vouch for still carries its head's stats. */
+  private rememberPolledDiffStats(node: GitLabPollNode, ref: GitLabRef): void {
+    const identity = parseGitLabMrUrl(node.webUrl);
+    const stats = readGitLabDiffStats(node);
+    if (!stats || !node.diffHeadSha || !identity || identity.host !== ref.host || identity.number !== ref.number) return;
+    this.rememberDiffStats(diffStatsKey(identity.host, `${identity.owner}/${identity.repo}`, ref.number, node.diffHeadSha), stats);
+  }
+
+  private rememberDiffStats(key: string, value: GitLabDiffStats | { retryAt: number }): void {
+    this.diffStats.delete(key);
+    if (this.diffStats.size >= MAX_DIFF_STATS) {
+      const oldest = this.diffStats.keys().next();
+      if (!oldest.done) this.diffStats.delete(oldest.value);
+    }
+    this.diffStats.set(key, value);
   }
 
   /** One MR read for merge details when a merge or close watch fires. */
