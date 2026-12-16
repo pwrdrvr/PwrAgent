@@ -28,7 +28,8 @@ Grok agent profile), `--config model=<id>,reasoning_effort=<level>`
 (answer permission requests `cancelled`, as a `deny-all` session does),
 `--after session/close,_x.ai/session/delete` (methods called with
 `{ sessionId }` after the answer), and `--list-sessions` (`session/list` for
-the cwd, last).
+the cwd, last). `--image <png or jpeg>` adds an ACP image block to the first
+prompt, after the text block given by `--image-note <text>` when present.
 
 Grok 1.0.44 findings those flags established, which a helper must respect:
 `tools: []` in an agent profile means the default toolset; the MCP meta-tools
@@ -63,6 +64,33 @@ Two things to know before running it:
 - **Output is raw protocol.** The operator home directory and the capture cwd
   are rewritten, but an agent can echo anything it read into a transcript.
   Read a capture before committing it as a fixture.
+
+### OpenCode image blocks for a text-only model
+
+The December 15, 2026 macOS captures ran OpenCode 1.19.6 (`opencode acp`)
+with an isolated home and `OPENCODE_CONFIG` naming one
+`@ai-sdk/openai-compatible` provider on a loopback stub that recorded each
+`/chat/completions` body. The prompt was PwrAgent's shape for a local
+image: the question, a `[Local image: PwrSnap-pwragent-high.png]` text
+block, and a PNG image block. `initialize` advertised
+`promptCapabilities.image: true` in every run.
+
+| Model `modalities.input` | What reached the model after the two text blocks |
+| --- | --- |
+| `["text"]` | The text `ERROR: Cannot read "image" (this model does not support image input). Inform the user.` |
+| No `modalities` | The same error text |
+| `["text", "image"]` | The image as an `image_url` data URL |
+
+OpenCode forwarded PwrAgent's own text block in all three runs, and its
+title request carried the same content. The agent's prompt capabilities say
+nothing about the session's model, so PwrAgent reads the model's
+`modalities` from the config it stages for OpenCode (`supportsImage` on the
+provider model). For a model that cannot view images, the text block becomes
+`[Image attached: <name>. This model cannot view images; ask the operator to
+describe it.]`. A text-only local model that saw only `[Local image: <name>]`
+spent two minutes of a turn running `find /` for the file. Transcript replay
+parses both forms. Raw captures, the stub and the runner are in the ignored
+`apps/desktop/.local/protocol-captures/opencode-text-only-image/`.
 
 ### Client-owned terminal references across a cold load
 

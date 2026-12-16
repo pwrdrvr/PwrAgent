@@ -176,7 +176,13 @@ import {
 } from "../acp/acp-stdio-transport";
 import type { ProviderEnvOverlayResolution } from "../settings/provider-env-overlay-resolver";
 import { mergeProviderCustomModels, type ProviderCustomModel } from "@pwragent/shared/provider-env-overlays";
-import type { OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
+import type { OpenCodeConfigDocument, OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
+import {
+  formatAcpLocalImageLine,
+  formatAcpUnviewableImageNotice,
+  resolveAcpImageInput,
+  type AcpImageInput,
+} from "../acp/acp-image-input";
 import {
   runAcpEphemeralPrompt,
   type AcpEphemeralPromptRequest,
@@ -1467,8 +1473,15 @@ export async function inputToAcpPrompt(
      */
     owner?: ThreadAssetOwner;
     privateStorageRoots?: readonly string[];
+    /**
+     * Whether the turn's model can view images. A model that cannot is told
+     * so in place of the image's name line, which otherwise reads like a
+     * file to go and find.
+     */
+    imageInput?: AcpImageInput;
   },
 ): Promise<AcpPromptPayload | undefined> {
+  const unviewable = options?.imageInput === "unviewable";
   const promptContent: AcpPromptContentBlock[] = [];
   const parts: AppServerThreadMessagePart[] = [];
   const hasPromptText = input.some(
@@ -1511,8 +1524,11 @@ export async function inputToAcpPrompt(
           stagedFileName = path.basename(staged.path);
         }
       }
-      const annotationName = explicitName || (!hasPromptText ? stagedFileName ?? "image.png" : undefined);
-      if (annotationName) {
+      const annotationName = explicitName
+        || (!hasPromptText || unviewable ? stagedFileName ?? "image.png" : undefined);
+      if (unviewable && annotationName) {
+        promptContent.push({ type: "text", text: formatAcpUnviewableImageNotice(annotationName) });
+      } else if (annotationName) {
         promptContent.push({ type: "text", text: `Attached image filename: ${annotationName}` });
       }
       parts.push({ type: "image", ...(annotationName ? { alt: annotationName } : {}), url: replayUrl });
@@ -1522,7 +1538,7 @@ export async function inputToAcpPrompt(
           mimeType: image.mimeType,
           data: image.data,
         });
-      } else {
+      } else if (!unviewable) {
         promptContent.push({ type: "text", text: "[Image attachment]" });
       }
       continue;
@@ -1563,14 +1579,18 @@ export async function inputToAcpPrompt(
           privateStorageRoots: options.privateStorageRoots,
         })).path
       : item.path;
-    if (explicitName || !alreadyOwnedAsset || !hasPromptText) {
-      promptContent.push({ type: "text", text: `[Local image: ${fileName}]` });
+    const namesImage = explicitName || !alreadyOwnedAsset || !hasPromptText || unviewable;
+    if (namesImage) {
+      promptContent.push({
+        type: "text",
+        text: unviewable ? formatAcpUnviewableImageNotice(fileName) : formatAcpLocalImageLine(fileName),
+      });
     }
     // Record the image itself, as the inline-image branch does. A text
     // placeholder here was all a reopened thread could show.
     parts.push({
       type: "image",
-      ...(explicitName || !alreadyOwnedAsset || !hasPromptText ? { alt: fileName } : {}),
+      ...(namesImage ? { alt: fileName } : {}),
       url: toTranscriptImageProtocolUrl(pathToFileURL(imagePath).toString()),
     });
     const fileInfo = await stat(imagePath);
@@ -1831,6 +1851,21 @@ export class AcpBackendAdapter {
   private localAgentSnapshot: AcpInstalledAgentRecord[] = [];
   private readonly invalidatedProviderRegistryIds = new Set<string>();
   private openCodeConfigGeneration = 0;
+  /** The config last resolved for OpenCode, for the generation it was resolved in. */
+  private openCodeLaunchConfig?: { generation: number; config: OpenCodeConfigDocument | undefined };
+
+  /**
+   * Resolves OpenCode's provider config for a launch and keeps the document,
+   * so a turn can read the modalities the running OpenCode was given.
+   */
+  private readonly recordOpenCodeRuntimeConfig = async (): Promise<OpenCodeRuntimeConfig | undefined> => {
+    const generation = this.openCodeConfigGeneration;
+    const resolved = await this.options.resolveOpenCodeRuntimeConfig?.();
+    if (generation === this.openCodeConfigGeneration) {
+      this.openCodeLaunchConfig = { generation, config: resolved?.config };
+    }
+    return resolved;
+  };
 
   constructor(private readonly options: AcpBackendAdapterOptions) {
     this.quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
@@ -1882,7 +1917,7 @@ export class AcpBackendAdapter {
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
                     ...this.providerEnvTransportOptions(agent.backendId, false),
                     ...(this.options.resolveOpenCodeRuntimeConfig
-                      ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+                      ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
                       : {}),
                   })
                 : agent;
@@ -2867,6 +2902,44 @@ export class AcpBackendAdapter {
     return !session.hidden && session.archivedAt === undefined
       && isAgentToolAdvertisedLocally("create_monitor_delegation")
       && this.findSessionOwner(session.backendId, session.sessionId)?.client.supportsJobMonitorControl?.(session.sessionId) === true;
+  }
+
+  /**
+   * Whether the model a thread's next prompt runs on can view an attached
+   * image, from the agent's prompt capabilities, the model's picker option,
+   * and for OpenCode the `modalities` in the config PwrAgent stages for it.
+   */
+  async resolveImageInput(
+    backend: AcpBackendId,
+    threadId: string,
+    model?: string,
+  ): Promise<AcpImageInput> {
+    const agent = this.getInstalledAgent(backend);
+    const targetModel = model?.trim()
+      || (agent ? selectedAcpModel(agent, this.getSession(backend, threadId)) : undefined);
+    const modelOption = targetModel
+      ? this.getLaunchpadOptions(backend)?.models?.find((option) => option.id === targetModel)
+      : undefined;
+    let openCodeConfig: OpenCodeConfigDocument | undefined;
+    if (backend === "acp:opencode" && targetModel && this.options.resolveOpenCodeRuntimeConfig) {
+      if (this.openCodeLaunchConfig?.generation !== this.openCodeConfigGeneration) {
+        await this.recordOpenCodeRuntimeConfig().catch((error: unknown) => {
+          acpBackendAdapterLog.warn("could not resolve OpenCode provider config for image input", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return undefined;
+        });
+      }
+      if (this.openCodeLaunchConfig?.generation === this.openCodeConfigGeneration) {
+        openCodeConfig = this.openCodeLaunchConfig.config;
+      }
+    }
+    return resolveAcpImageInput({
+      runtimeCapabilities: agent?.runtimeCapabilities,
+      model: targetModel,
+      modelOption,
+      openCodeConfig,
+    });
   }
 
   getLaunchpadOptions(
@@ -4328,7 +4401,7 @@ export class AcpBackendAdapter {
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...this.providerEnvTransportOptions(backend, true),
           ...(backend === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
             : {}),
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
@@ -5253,7 +5326,7 @@ export class AcpBackendAdapter {
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...this.providerEnvTransportOptions(agent.backendId, true),
           ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
             : {}),
           ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
             ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }

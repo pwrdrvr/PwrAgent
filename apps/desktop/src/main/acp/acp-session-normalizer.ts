@@ -80,6 +80,7 @@ import {
   parseAcpV2ToolCallContentChunk,
 } from "./acp-protocol-schemas.js";
 import { GROK_ACP_DIALECT, isGrokVendorTaskUpdate } from "./acp-dialects.js";
+import { parseAcpImageLine } from "./acp-image-input.js";
 import {
   AcpBoundedUtf8Buffer,
   type AcpRetainedTerminalSnapshot,
@@ -3680,8 +3681,10 @@ function parseAcpSyntheticImageAnnotation(text: string): string | undefined {
   if (attachedMatch?.[1]?.trim()) {
     return attachedMatch[1].trim();
   }
-  const localMatch = /^\[Local image:\s*(.+)\]$/u.exec(trimmed);
-  return localMatch?.[1]?.trim() || undefined;
+  // `[Image attached: <name>. This model cannot view images; …]`, or
+  // `[Local image: <name>]` from a model that can view it and from older
+  // transcripts.
+  return parseAcpImageLine(trimmed);
 }
 
 function extractAcpSyntheticImageAnnotations(text: string): {

@@ -7,6 +7,17 @@ import {
   type AcpReplayPromptIdentity,
   type AcpReplayTurnOutcome,
 } from "../acp/acp-session-normalizer";
+import { formatAcpLocalImageLine, formatAcpUnviewableImageNotice } from "../acp/acp-image-input";
+
+/**
+ * The line PwrAgent sends beside an image: the inline-paste name, the local
+ * file's name (also every older transcript's form), or the notice for a model
+ * that cannot view images.
+ */
+function imageAnnotation(style: "attached" | "local" | "unviewable", fileName: string): string {
+  if (style === "attached") return `Attached image filename: ${fileName}`;
+  return style === "local" ? formatAcpLocalImageLine(fileName) : formatAcpUnviewableImageNotice(fileName);
+}
 
 describe("ACP user image session/load replay properties", () => {
   it("binds untimestamped replies in recorded turn order across rejected and split prompts", () => {
@@ -45,7 +56,7 @@ describe("ACP user image session/load replay properties", () => {
     const turnGen = fc.record({
       text: fc.option(safeWord, { nil: "" }),
       images: fc.array(safeFile, { minLength: 0, maxLength: 2 }),
-      annotationStyle: fc.constantFrom("attached", "local"),
+      annotationStyle: fc.constantFrom("attached", "local", "unviewable"),
       providerReplaysImageBlock: fc.boolean(),
       providerTimestamps: fc.boolean(),
     }).filter((turn) => turn.text.length > 0 || turn.images.length > 0);
@@ -93,9 +104,7 @@ describe("ACP user image session/load replay properties", () => {
             });
           }
           for (const imageName of turn.images) {
-            const annotation = turn.annotationStyle === "attached"
-              ? `Attached image filename: ${imageName}`
-              : `[Local image: ${imageName}]`;
+            const annotation = imageAnnotation(turn.annotationStyle, imageName);
             normalizer.apply({
               sessionId: "sess-1",
               receivedAt: clock++,
@@ -596,7 +605,7 @@ describe("ACP user image session/load replay properties", () => {
     const turnGen = fc.record({
       text: fc.option(safeWord, { nil: "" }),
       images: fc.array(safeFile, { minLength: 0, maxLength: 2 }),
-      annotationStyle: fc.constantFrom("attached" as const, "local" as const),
+      annotationStyle: fc.constantFrom("attached" as const, "local" as const, "unviewable" as const),
       joined: fc.boolean(),
       legacyDataOverlay: fc.boolean(),
       providerReplaysImageBlock: fc.boolean(),
@@ -628,11 +637,7 @@ describe("ACP user image session/load replay properties", () => {
           const lines: string[] = [];
           if (turn.text) lines.push(turn.text);
           for (const img of turn.images) {
-            lines.push(
-              turn.annotationStyle === "attached"
-                ? `Attached image filename: ${img}`
-                : `[Local image: ${img}]`,
-            );
+            lines.push(imageAnnotation(turn.annotationStyle, img));
           }
           if (turn.joined) {
             normalizer.apply({
@@ -668,9 +673,7 @@ describe("ACP user image session/load replay properties", () => {
                   sessionUpdate: "user_message_chunk",
                   content: {
                     type: "text",
-                    text: turn.annotationStyle === "attached"
-                      ? `Attached image filename: ${img}`
-                      : `[Local image: ${img}]`,
+                    text: imageAnnotation(turn.annotationStyle, img),
                   },
                 },
               });

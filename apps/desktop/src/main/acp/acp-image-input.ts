@@ -1,0 +1,93 @@
+// What an ACP prompt tells the model about an attached image.
+//
+// PwrAgent sends an image as an ACP image block next to a short text line
+// naming it. A model that can view images reads the name beside the picture.
+// A model that cannot gets only the line, so the line itself has to say that
+// the picture is out of reach: `[Local image: shot.png]` reads like a file on
+// disk, and a text-only model went looking for it with `find /`.
+//
+// OpenCode 1.19.6 advertises `promptCapabilities.image: true` whatever model
+// a session runs. For a model whose `modalities.input` lacks `image`, and for
+// one with no `modalities` at all, it replaces the image block with the text
+// `ERROR: Cannot read "image" (this model does not support image input).
+// Inform the user.` and still forwards PwrAgent's text line (captured in
+// apps/desktop/docs/protocol-captures.md, "OpenCode image blocks for a
+// text-only model"). The per-model answer therefore comes from the config
+// PwrAgent stages for OpenCode, not from the agent's capabilities.
+
+import type { BackendAcpRuntimeCapabilities, BackendModelOption } from "@pwragent/shared/contracts/backend";
+import type { OpenCodeConfigDocument } from "./opencode-provider-config.js";
+
+/**
+ * `viewable`: the model receives the image. `unviewable`: it does not, and
+ * must be told so. `unknown`: PwrAgent has no metadata either way and keeps
+ * the plain name line.
+ */
+export type AcpImageInput = "viewable" | "unviewable" | "unknown";
+
+export function resolveAcpImageInput(params: {
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+  /** The model the turn runs on, as the agent names it. */
+  model?: string;
+  /** That model's picker option, when the agent lists one. */
+  modelOption?: Pick<BackendModelOption, "supportsImage">;
+  /** The config document OpenCode was (or will be) launched with. */
+  openCodeConfig?: OpenCodeConfigDocument;
+}): AcpImageInput {
+  if (params.runtimeCapabilities?.agentCapabilities?.prompt?.image === false) {
+    return "unviewable";
+  }
+  if (params.modelOption?.supportsImage === false) {
+    return "unviewable";
+  }
+  const model = params.model?.trim();
+  if (params.openCodeConfig && model) {
+    const slash = model.indexOf("/");
+    const providerId = slash > 0 ? model.slice(0, slash) : undefined;
+    const modelId = slash > 0 ? model.slice(slash + 1) : undefined;
+    const providers = params.openCodeConfig.provider;
+    const provider = providerId && Object.hasOwn(providers, providerId) ? providers[providerId] : undefined;
+    const entry = provider && modelId && Object.hasOwn(provider.models, modelId)
+      ? provider.models[modelId]
+      : undefined;
+    if (entry) {
+      // No `modalities` is text-only to OpenCode, the same as `["text"]`.
+      return entry.modalities?.input.includes("image") ? "viewable" : "unviewable";
+    }
+  }
+  if (params.modelOption?.supportsImage === true) {
+    return "viewable";
+  }
+  return "unknown";
+}
+
+/** The line naming an attached local image for a model that can view it. */
+export function formatAcpLocalImageLine(fileName: string): string {
+  return `[Local image: ${fileName}]`;
+}
+
+/** The line standing in for an image the model cannot view. */
+export function formatAcpUnviewableImageNotice(fileName: string): string {
+  return `[Image attached: ${fileName}. ${UNVIEWABLE_IMAGE_INSTRUCTION}]`;
+}
+
+const UNVIEWABLE_IMAGE_INSTRUCTION =
+  "This model cannot view images; ask the operator to describe it.";
+
+const UNVIEWABLE_IMAGE_NOTICE_PATTERN =
+  /^\[Image attached:\s*(.+)\. This model cannot view images; ask the operator to describe it\.\]$/u;
+
+const LOCAL_IMAGE_LINE_PATTERN = /^\[Local image:\s*(.+)\]$/u;
+
+/**
+ * The file name in a line PwrAgent added for an attached image, in either
+ * the current form or `[Local image: <name>]` from older transcripts.
+ */
+export function parseAcpImageLine(line: string): string | undefined {
+  const trimmed = line.trim();
+  const notice = UNVIEWABLE_IMAGE_NOTICE_PATTERN.exec(trimmed);
+  if (notice) {
+    return notice[1]?.trim() || undefined;
+  }
+  return LOCAL_IMAGE_LINE_PATTERN.exec(trimmed)?.[1]?.trim() || undefined;
+}

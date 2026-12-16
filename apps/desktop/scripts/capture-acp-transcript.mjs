@@ -23,6 +23,7 @@
 // agent can echo anything it read into a transcript.
 import { readAcpClientInfo } from "../src/main/acp/acp-client-info.ts";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 
 function flag(name, fallback) {
@@ -72,6 +73,21 @@ const LIST_SESSIONS = process.argv.includes("--list-sessions");
 // Deny the way PwrAgent's `deny-all` helper sessions do — a `cancelled`
 // outcome — instead of selecting a `reject` option the agent may not offer.
 const DENY_CANCELLED = process.argv.includes("--deny-cancelled");
+// `--image <png or jpeg path>` adds an ACP image block to the first prompt,
+// after the prompt text and after the `--image-note <text>` block when one is
+// given (the note stands in for PwrAgent's attachment placeholder).
+const IMAGE_PATH = flag("image");
+const IMAGE_NOTE = flag("image-note");
+const IMAGE_BLOCKS = IMAGE_PATH
+  ? [
+      ...(IMAGE_NOTE ? [{ type: "text", text: IMAGE_NOTE }] : []),
+      {
+        type: "image",
+        mimeType: /\.jpe?g$/iu.test(IMAGE_PATH) ? "image/jpeg" : "image/png",
+        data: readFileSync(IMAGE_PATH).toString("base64"),
+      },
+    ]
+  : [];
 
 const child = spawn(COMMAND, ARGS, {
   stdio: ["pipe", "pipe", "pipe"],
@@ -252,7 +268,7 @@ try {
   }
   await send("session/prompt", {
     sessionId,
-    prompt: [{ type: "text", text: PROMPT }],
+    prompt: [{ type: "text", text: PROMPT }, ...IMAGE_BLOCKS],
   });
   promptCompleted = true;
   for (const text of THEN_PROMPTS) {

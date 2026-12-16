@@ -109,6 +109,7 @@ import {
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import type { AcpImageInput } from "../acp/acp-image-input";
 import { checkAgentAccessRequest, isAgentAccessRefusalMessage } from "../agent-tools/agent-access-ceiling";
 
 
@@ -8352,6 +8353,19 @@ export class DesktopBackendRegistry {
     );
   }
 
+  /** Image input for an ACP prompt; only a prompt carrying an image asks. */
+  private async resolveAcpImageInput(
+    backend: AcpBackendId,
+    threadId: string,
+    input: readonly AppServerTurnInputItem[],
+    model?: string,
+  ): Promise<AcpImageInput | undefined> {
+    if (!input.some((item) => item.type === "image" || item.type === "localImage")) {
+      return undefined;
+    }
+    return await this.acpBackend.resolveImageInput(backend, threadId, model);
+  }
+
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
@@ -8359,6 +8373,7 @@ export class DesktopBackendRegistry {
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
+      imageInput: await this.resolveAcpImageInput(params.backend, params.threadId, params.input, params.model),
     });
     if (!promptPayload) {
       throw new Error("ACP turns require text or image input");
@@ -18064,6 +18079,7 @@ export class DesktopBackendRegistry {
     const promptPayload = await inputToAcpPrompt(input, {
       owner: { backend: acpBackend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
+      imageInput: await this.resolveAcpImageInput(acpBackend, params.threadId, input),
     });
     if (!promptPayload) {
       throw new Error("ACP steering requires text or image input");
