@@ -231,7 +231,12 @@ export function operatorSearchPath(
   return [...new Set([...installed, ...entries])].join(path.delimiter);
 }
 
-const installedLfsBySearch = new Map<string, string | undefined>();
+/**
+ * The git-lfs each search PATH found. A miss is never kept: the warning it
+ * raises asks the operator to install Git LFS, and Settings' Re-check has to
+ * see that they did. A search is a few stats, and runs once per repository.
+ */
+const installedLfsBySearch = new Map<string, string>();
 
 /**
  * A Git installation's helper directory, where PwrAgent's Git environment puts
@@ -264,7 +269,7 @@ export function installedGitLfs(env: NodeJS.ProcessEnv): string | undefined {
     fromNoShell: (entry) => isPwrAgentGitPath(entry) || isGitHelperDirectory(entry),
   });
   const cached = installedLfsBySearch.get(searchPath);
-  if (cached ? existsSync(cached) : installedLfsBySearch.has(searchPath)) return cached;
+  if (cached && existsSync(cached)) return cached;
   const executable = process.platform === "win32" ? "git-lfs.exe" : "git-lfs";
   let found: string | undefined;
   for (const entry of searchPath.split(path.delimiter)) {
@@ -274,6 +279,10 @@ export function installedGitLfs(env: NodeJS.ProcessEnv): string | undefined {
       found = candidate;
       break;
     }
+  }
+  if (!found) {
+    installedLfsBySearch.delete(searchPath);
+    return undefined;
   }
   if (installedLfsBySearch.size > 32) installedLfsBySearch.clear();
   installedLfsBySearch.set(searchPath, found);
