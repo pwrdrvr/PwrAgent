@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.24 - 2026-12-16
+
+- Threads and Transcripts - Jump between turns using the transcript outline rail, find new replies at the unread marker, and fork a conversation from any earlier assistant reply. Quote selected answers into your draft and use number keys to select question options.
+- Automations and Dreaming - Run bounded workflows with loops from agent tools. See automation savings and draft improvements based on repeated corrections.
+- Factory and Pull Requests - Dispatch agents assigned to project roles, see task lineage in Pricing, resume a thread after review and Auto-fix, and find GitHub PR artifacts and reviews in the inspector.
+- Providers and Skills - Configure environment overrides and custom model IDs for Claude and ACP agents. Choose which harnesses can use each provider, select Daybreak access per Codex thread, and use Token Miser with OpenCode. Bundled skills are available across harnesses.
+- Projects and Worktrees - Move or relink projects across peers, jump to projects from the Project Index, and move a branch out of a shared worktree while choosing which changes to carry over.
+- Settings and Connectivity - Settings reopens where you left it. Configure a global HTTP or SOCKS proxy and bypass it for selected hosts.
+- Reliability - Keep the transcript anchored as it redraws, display relative Markdown images inline, and stop thread launches from getting stuck in Starting.
+
 ## v1.6.23 - 2026-12-14
 
 - Prompts and Automations - Create reusable prompt templates with typed inputs, and run versioned scripts directly from automations.
