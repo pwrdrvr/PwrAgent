@@ -1,15 +1,27 @@
 import { useState } from "react";
 import {
   DEFAULT_NETWORK_PROXY_MODE,
-  NETWORK_PROXY_KINDS,
   PROTECTED_NO_PROXY_HOSTS,
-  applyNetworkProxyEnvironment,
   maskProxyUrlPassword,
-  parseNoProxyEntries,
   validateProxyUrl,
   type NetworkProxyKind,
   type NetworkProxyMode,
 } from "@pwragent/shared/network-proxy";
+import {
+  NETWORK_PROXY_FORM_FIELDS,
+  addBypassEntries,
+  draftBypassEntries,
+  draftFromSaved,
+  draftUrlProblems,
+  liftUrlPassword,
+  planNetworkProxySave,
+  previewNetworkProxyEnvironment,
+  savedFromSnapshot,
+  splitProxyUrl,
+  type NetworkProxyDraft,
+  type NetworkProxySaved,
+  type NetworkProxyUrlKey,
+} from "@pwragent/shared/network-proxy-form";
 import {
   NETWORK_PROXY_PASSWORD_SECRETS,
   type DesktopNetworkSettingsSnapshot,
@@ -29,66 +41,19 @@ import { describeFormSecret } from "./secret-field-state";
 import { useSettingsDraft } from "./useSettingsDraft";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 
-type UrlKey = "httpProxy" | "httpsProxy" | "allProxy";
-type PasswordKey = "httpPassword" | "httpsPassword" | "allPassword";
-type RemoveKey = "httpRemove" | "httpsRemove" | "allRemove";
-
-const FIELDS: ReadonlyArray<{
-  kind: NetworkProxyKind;
-  urlKey: UrlKey;
-  passwordKey: PasswordKey;
-  removeKey: RemoveKey;
-  label: string;
-  envName: string;
-  sub: string;
-  placeholder: string;
-}> = [
-  {
-    kind: "http",
-    urlKey: "httpProxy",
-    passwordKey: "httpPassword",
-    removeKey: "httpRemove",
-    label: "HTTP proxy",
-    envName: "HTTP_PROXY",
-    sub: "Used for plain http:// requests.",
-    placeholder: "http://proxy.example.com:3128",
-  },
-  {
-    kind: "https",
-    urlKey: "httpsProxy",
-    passwordKey: "httpsPassword",
-    removeKey: "httpsRemove",
-    label: "HTTPS proxy",
-    envName: "HTTPS_PROXY",
+const FIELD_COPY: Record<NetworkProxyKind, { sub: string; placeholder: string }> = {
+  http: { sub: "Used for plain http:// requests.", placeholder: "http://proxy.example.com:3128" },
+  https: {
     sub: "Used for https:// requests: model APIs, package registries and Git over HTTPS.",
     placeholder: "http://proxy.example.com:3128",
   },
-  {
-    kind: "all",
-    urlKey: "allProxy",
-    passwordKey: "allPassword",
-    removeKey: "allRemove",
-    label: "SOCKS / all traffic",
-    envName: "ALL_PROXY",
+  all: {
     sub: "For any protocol without its own proxy. socks5h resolves host names through the proxy.",
     placeholder: "socks5h://proxy.example.com:1080",
   },
-];
-
-type ProxyDraft = {
-  mode: NetworkProxyMode;
-  httpProxy: string;
-  httpsProxy: string;
-  allProxy: string;
-  /** Saved entries, comma-joined: the draft holds scalars only. */
-  noProxy: string;
-  httpPassword: string;
-  httpsPassword: string;
-  allPassword: string;
-  httpRemove: boolean;
-  httpsRemove: boolean;
-  allRemove: boolean;
 };
+
+const FIELDS = NETWORK_PROXY_FORM_FIELDS.map((field) => ({ ...field, ...FIELD_COPY[field.kind] }));
 
 const MODE_OPTIONS: Array<{ label: string; meta: string; value: NetworkProxyMode }> = [
   { label: "System", meta: "From your shell", value: "system" },
@@ -110,20 +75,6 @@ const EMPTY_PROXY: DesktopNetworkSettingsSnapshot["proxy"] = {
   inherited: [],
 };
 
-function splitEntries(joined: string): string[] {
-  return joined ? joined.split(",") : [];
-}
-
-type SplitUrl = { url?: string; username?: string; password?: string; error?: string };
-
-/** The URL as it will be saved, and the password typed into it, if any. */
-function splitUrl(raw: string, kind: NetworkProxyKind): SplitUrl {
-  const result = validateProxyUrl(raw, kind);
-  if (!result.ok) return { error: result.error };
-  if (result.empty) return { url: "" };
-  return { url: result.url, username: result.username, password: result.password };
-}
-
 /**
  * Settings → Network & Proxy: the outbound proxy every agent, local MCP
  * server and terminal starts with. Explicit save: the URLs, bypass list and
@@ -137,40 +88,26 @@ export function NetworkSettings(props: {
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
 }) {
   const proxy = props.snapshot.network?.proxy ?? EMPTY_PROXY;
-  const draft = useSettingsDraft<ProxyDraft>({
-    mode: proxy.mode.value,
-    httpProxy: proxy.httpProxy.value,
-    httpsProxy: proxy.httpsProxy.value,
-    allProxy: proxy.allProxy.value,
-    noProxy: proxy.noProxy.value.join(","),
-    httpPassword: "",
-    httpsPassword: "",
-    allPassword: "",
-    httpRemove: false,
-    httpsRemove: false,
-    allRemove: false,
-  });
+  const saved = savedFromSnapshot(proxy);
+  const draft = useSettingsDraft<NetworkProxyDraft>(draftFromSaved(saved));
   const values = draft.values;
   const [addValue, setAddValue] = useState("");
   const [addProblem, setAddProblem] = useState<string>();
-  const [notices, setNotices] = useState<Partial<Record<UrlKey, string>>>({});
+  const [notices, setNotices] = useState<Partial<Record<NetworkProxyUrlKey, string>>>({});
   const [attempted, setAttempted] = useState(false);
   const [saveError, setSaveError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const disabled = props.saving || busy;
-  const entries = splitEntries(values.noProxy);
-
-  const urlProblems = values.mode === "manual"
-    ? Object.fromEntries(FIELDS.map((field) => [field.urlKey, splitUrl(values[field.urlKey], field.kind).error]))
-    : {};
-  const hasProblem = Object.values(urlProblems).some(Boolean);
+  const entries = draftBypassEntries(values);
+  const urlProblems = draftUrlProblems(values);
+  const hasProblem = Object.keys(urlProblems).length > 0;
 
   /** Move a password typed into a URL into its own field. */
   const liftPassword = (field: (typeof FIELDS)[number]) => {
-    const split = splitUrl(values[field.urlKey], field.kind);
-    if (split.password === undefined || split.url === undefined) return;
-    draft.set(field.urlKey, split.url);
-    draft.set(field.passwordKey, split.password);
+    const result = liftUrlPassword(values, field.urlKey);
+    if (!result.lifted) return;
+    draft.set(field.urlKey, result.draft[field.urlKey]);
+    draft.set(field.passwordKey, result.draft[field.passwordKey]);
     setNotices((current) => ({
       ...current,
       [field.urlKey]: "Password moved to its own field. Only the user name stays in the URL.",
@@ -178,59 +115,35 @@ export function NetworkSettings(props: {
   };
 
   const addEntries = () => {
-    const typed = parseNoProxyEntries(addValue);
-    if (typed.invalid.length > 0) {
-      setAddProblem(`Not a host name, domain, IP address or CIDR range: ${typed.invalid.join(", ")}`);
-      return;
-    }
-    const repeated = typed.entries.filter((entry) => entries.includes(entry)).concat(typed.duplicates);
-    // Append only: re-parsing the existing chips would drop a hand-edited one.
-    const added = typed.entries.filter((entry) => !entries.includes(entry));
-    draft.set("noProxy", [...entries, ...added].join(","));
+    const result = addBypassEntries(values, addValue);
+    setAddProblem(result.problem);
+    // The same draft back means the typed text was refused: keep it to fix.
+    if (result.draft === values) return;
+    draft.set("noProxy", result.draft.noProxy);
     setAddValue("");
-    setAddProblem(repeated.length > 0 ? `Already listed: ${repeated.join(", ")}` : undefined);
   };
 
   const save = async (): Promise<boolean> => {
     setAttempted(true);
     setSaveError(undefined);
-    if (hasProblem) return false;
-    const proxyPatch: NonNullable<NonNullable<DesktopSettingsConfigPatch["network"]>["proxy"]> = {};
-    if (values.mode !== proxy.mode.value) proxyPatch.mode = values.mode;
-    const secretWrites: Array<() => Promise<boolean>> = [];
-    for (const field of FIELDS) {
-      const split = splitUrl(values[field.urlKey], field.kind);
-      // Only Manual shows the URLs, so only Manual reports their problems. An
-      // edit left invalid behind another mode is not saved, and neither is
-      // anything that depends on it: writing it as "" would delete the URL.
-      if (split.error !== undefined) continue;
-      const url = split.url ?? "";
-      if (url !== proxy[field.urlKey].value) proxyPatch[field.urlKey] = url;
-      const secret = NETWORK_PROXY_PASSWORD_SECRETS[field.kind];
-      const typedPassword = values[field.passwordKey] || split.password || "";
-      const stored = proxy.passwords[field.kind].configured;
-      if (typedPassword && !split.username) {
-        setSaveError(`${field.label}: add a user name to the URL to save its password.`);
-        return false;
-      }
-      if (typedPassword) {
-        secretWrites.push(() => props.onReplaceSecret(secret, typedPassword));
-      } else if (stored && (values[field.removeKey] || !split.username)) {
-        // No user name left to go with it: a password alone means nothing.
-        secretWrites.push(() => props.onClearSecret(secret));
-      }
+    const plan = planNetworkProxySave(values, saved);
+    if (!plan.ok) {
+      // URL problems are shown beside their fields.
+      if (!hasProblem) setSaveError(plan.error);
+      return false;
     }
-    // Only a list the operator changed is written. Re-parsing the saved list
-    // would rewrite hand-edited entries on an unrelated save.
-    if (values.noProxy !== proxy.noProxy.value.join(",")) proxyPatch.noProxy = entries;
     setBusy(true);
     try {
-      if (Object.keys(proxyPatch).length > 0) {
-        const ok = await props.onWriteConfig({ network: { proxy: proxyPatch } }, setSaveError);
+      if (Object.keys(plan.patch).length > 0) {
+        const ok = await props.onWriteConfig({ network: { proxy: plan.patch } }, setSaveError);
         if (!ok) return false;
       }
-      for (const write of secretWrites) {
-        if (!await write()) {
+      for (const write of plan.secrets) {
+        const secret = NETWORK_PROXY_PASSWORD_SECRETS[write.kind];
+        const ok = write.op === "replace"
+          ? await props.onReplaceSecret(secret, write.value)
+          : await props.onClearSecret(secret);
+        if (!ok) {
           setSaveError("The proxy settings were saved, but a password could not be. Enter it again and save.");
           return false;
         }
@@ -296,12 +209,17 @@ export function NetworkSettings(props: {
             />
           ) : null}
           {values.mode === "manual" ? FIELDS.map((field) => {
-            const split = splitUrl(values[field.urlKey], field.kind);
+            const split = splitProxyUrl(values[field.urlKey], field.kind);
             const problem = attempted || values[field.urlKey] !== proxy[field.urlKey].value
               ? urlProblems[field.urlKey]
               : undefined;
-            const showPassword = Boolean(split.username) || proxy.passwords[field.kind].configured;
+            const inConfig = saved.passwordInConfig[field.kind] && !proxy.passwords[field.kind].configured;
+            const showPassword = Boolean(split.username) || proxy.passwords[field.kind].configured || inConfig;
             const passwordDirty = values[field.passwordKey] !== "";
+            const passwordView = describeFormSecret(
+              inConfig ? { ...proxy.passwords[field.kind], configured: true } : proxy.passwords[field.kind],
+              { dirty: passwordDirty, removing: values[field.removeKey] },
+            );
             const feedbackId = `network-proxy-${field.kind}-feedback`;
             return (
               <SettingsField
@@ -357,10 +275,9 @@ export function NetworkSettings(props: {
                         disabled={disabled || !split.username}
                         removing={values[field.removeKey]}
                         value={values[field.passwordKey]}
-                        view={describeFormSecret(proxy.passwords[field.kind], {
-                          dirty: passwordDirty,
-                          removing: values[field.removeKey],
-                        })}
+                        view={inConfig && !passwordDirty && !values[field.removeKey]
+                          ? { ...passwordView, status: "Saved in config.toml. Type a new one to move it to the keychain." }
+                          : passwordView}
                         onChange={(value) => draft.set(field.passwordKey, value)}
                         onRemove={(remove) => draft.set(field.removeKey, remove)}
                       />
@@ -485,7 +402,7 @@ export function NetworkSettings(props: {
           <SettingsField
             layout="stacked"
             label="Environment"
-            control={<pre className="network-proxy__preview">{previewLines(values, proxy).join("\n")}</pre>}
+            control={<pre className="network-proxy__preview">{previewLines(values, saved).join("\n")}</pre>}
           />
         </div>
       </SettingsSection>
@@ -529,29 +446,16 @@ function describeUrl(kind: NetworkProxyKind, raw: string): string | undefined {
     .join(" · ");
 }
 
-/** The variables a child would get, computed with the shared builder. */
-function previewLines(values: ProxyDraft, proxy: DesktopNetworkSettingsSnapshot["proxy"]): string[] {
-  const inherited = Object.fromEntries(proxy.inherited.map((variable) => [variable.name, variable.value]));
-  const passwords = Object.fromEntries(NETWORK_PROXY_KINDS.map((spec) => {
-    const field = FIELDS.find((candidate) => candidate.kind === spec.kind)!;
-    const has = !values[field.removeKey]
-      && (values[field.passwordKey] !== "" || proxy.passwords[spec.kind].configured);
-    return [spec.kind, has ? "***" : undefined];
-  }));
-  const env = applyNetworkProxyEnvironment({ ...inherited }, {
-    mode: values.mode,
-    httpProxy: values.httpProxy,
-    httpsProxy: values.httpsProxy,
-    allProxy: values.allProxy,
-    noProxy: splitEntries(values.noProxy),
-  }, { passwords, platform: "linux" });
+/** The variables a child would get, computed with the launcher's own builder. */
+function previewLines(values: NetworkProxyDraft, saved: NetworkProxySaved): string[] {
+  if (values.mode === "none") {
+    return ["# Direct: every proxy variable from your shell is removed."];
+  }
+  const env = previewNetworkProxyEnvironment(values, saved);
   const lines: string[] = [];
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]) {
     const value = env[name] ?? env[name.toLowerCase()];
     if (value) lines.push(`${name}=${maskProxyUrlPassword(value)}`);
-  }
-  if (values.mode === "none") {
-    return ["# Direct: every proxy variable from your shell is removed."];
   }
   if (lines.length === 0) {
     return [values.mode === "manual"

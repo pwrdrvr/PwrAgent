@@ -3071,7 +3071,7 @@ export class DesktopSettingsService {
       assertHotCpuCaptureRules(patch.general.hotCpuProfilingCaptureRules);
     }
     if (patch.network?.proxy) {
-      assertNetworkProxyPatch(patch.network.proxy);
+      assertNetworkProxyPatch(patch.network.proxy, this.configStore.read("network").proxy);
     }
     const fileStatus = this.configStore.fileStatus();
     if (fileStatus.kind === "invalid") {
@@ -5398,6 +5398,11 @@ export class DesktopSettingsService {
         allProxy: value(url(proxy?.allProxy, "all"), ""),
         noProxy: value(proxy?.noProxy, []),
         passwords: Object.fromEntries(passwordStates) as DesktopNetworkSettingsSnapshot["proxy"]["passwords"],
+        passwordInConfig: Object.fromEntries(NETWORK_PROXY_KINDS.map((spec) => {
+          const saved = networkProxyUrlFor(resolveNetworkProxySettings(proxy), spec.kind);
+          const result = saved ? validateProxyUrl(saved, spec.kind) : undefined;
+          return [spec.kind, Boolean(result?.ok && !result.empty && result.password !== undefined)];
+        })),
         // What System mode passes on: the login-shell env before PwrAgent's
         // proxy settings apply, never with credentials.
         inherited: describeProxyEnvironment(this.rawHostSpawnEnv ?? this.env),

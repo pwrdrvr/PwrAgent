@@ -174,18 +174,42 @@ describe("network proxy in the host spawn environment", () => {
     expect(file).toContain("# my proxy notes");
     // Scheme and host are case-insensitive; a user name is not.
     expect(file).toContain('http_proxy = "http://Bob@proxy.corp.example:3128"');
-    expect(file).toMatch(/no_proxy = \[\s*"b\.example",?\s*\]/);
+    // Kept as written, without the protected host or the case-insensitive repeat.
+    expect(file).toMatch(/no_proxy = \[\s*"B\.example",?\s*\]/);
     expect(file).not.toContain(PASSWORD);
 
     const snapshot = await service.readSettingsProjection();
     expect(snapshot.network?.proxy).toMatchObject({
       mode: { value: "manual", source: "config" },
       httpProxy: { value: "http://Bob@proxy.corp.example:3128", source: "config" },
-      noProxy: { value: ["b.example"], source: "config" },
+      noProxy: { value: ["B.example"], source: "config" },
       passwords: { https: { configured: true }, http: { configured: false } },
     });
     expect(JSON.stringify(snapshot)).not.toContain(PASSWORD);
     expect(JSON.stringify(snapshot)).not.toContain(encodeURIComponent(PASSWORD));
+  });
+});
+
+describe("host env work budget", () => {
+  // Every provider, terminal, MCP header expansion and directory operation
+  // resolves this env, so its proxy work stays a small constant per call:
+  // no secret reads outside Manual, at most one per proxy kind inside it.
+  it.each([
+    ["system", 0, "[network.proxy]\nmode = \"system\"\n"],
+    ["direct", 0, "[network.proxy]\nmode = \"none\"\n"],
+    ["manual without users", 0, "[network.proxy]\nmode = \"manual\"\nhttps_proxy = \"http://proxy.corp.example:3128\"\n"],
+    ["manual", 1, MANUAL_TOML],
+  ] as const)("%s reads %i proxy secrets per resolve", async (_mode, perCall, toml) => {
+    const { service } = await proxiedService({ toml, password: PASSWORD, shellEnv: false });
+    const store = (service as unknown as { options: { secretStore: MemoryDesktopSecretStore } }).options.secretStore;
+    let reads = 0;
+    const read = store.getSecretSync.bind(store);
+    store.getSecretSync = (name) => {
+      if (name.startsWith("network")) reads += 1;
+      return read(name);
+    };
+    for (let call = 0; call < 10; call += 1) service.readHostSpawnEnvSnapshot();
+    expect(reads).toBe(10 * perCall);
   });
 });
 

@@ -426,7 +426,8 @@ export function applyNetworkProxyEnvironment<T extends ProxyEnvironment>(
       setBothCasings(
         env,
         "NO_PROXY",
-        mergeNoProxyEntries(parseNoProxyEntries(settings.noProxy ?? []).entries).join(","),
+        // Entries are kept as saved: config.toml may hold a hand-edited one.
+        mergeNoProxyEntries(settings.noProxy ?? []).join(","),
         platform,
       );
     }

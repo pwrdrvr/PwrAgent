@@ -181,6 +181,15 @@ describe("NetworkSettings", () => {
     expect(onReplaceSecret).not.toHaveBeenCalled();
   });
 
+  it("says where a password typed into config.toml lives, and previews it", () => {
+    renderPane({
+      httpsProxy: { value: "http://bob@proxy.corp.example:3128", source: "config" },
+      passwordInConfig: { https: true },
+    });
+    expect(screen.getByText("Saved in config.toml. Type a new one to move it to the keychain.")).toBeInTheDocument();
+    expect(screen.getByText(/HTTPS_PROXY=http:\/\/bob:\*\*\*@proxy\.corp\.example:3128/)).toBeInTheDocument();
+  });
+
   it("lists the shell's proxy variables in System mode and previews loopback in front", () => {
     renderPane({
       mode: { value: "system", source: "default" },

@@ -1,6 +1,8 @@
 import {
   DEFAULT_NETWORK_PROXY_MODE,
+  PROTECTED_NO_PROXY_HOSTS,
   isNetworkProxyMode,
+  mergeNoProxyEntries,
   parseNoProxyEntries,
   splitNoProxyInput,
   validateProxyUrl,
@@ -90,10 +92,15 @@ type NetworkProxyPatch = NonNullable<NonNullable<DesktopSettingsConfigPatch["net
 
 /**
  * Refuse a patch the writer would otherwise have to guess about: an invalid
- * URL, a password typed into a URL, or a bypass entry no reader understands.
+ * URL, a password typed into a URL, or a new bypass entry no reader
+ * understands. An entry already in config.toml is kept as written, so a
+ * hand-edited one (`<local>`) never blocks saving the rest of the list.
  * Messages name the field, since they reach the operator as a save error.
  */
-export function assertNetworkProxyPatch(patch: NetworkProxyPatch): void {
+export function assertNetworkProxyPatch(
+  patch: NetworkProxyPatch,
+  current: DesktopNetworkProxyConfig | undefined,
+): void {
   if (patch.mode !== undefined && !isNetworkProxyMode(patch.mode)) {
     throw new Error("Choose System, Manual or Direct for the proxy.");
   }
@@ -107,7 +114,8 @@ export function assertNetworkProxyPatch(patch: NetworkProxyPatch): void {
     }
   }
   if (patch.noProxy !== undefined) {
-    const { invalid } = parseNoProxyEntries(patch.noProxy);
+    const kept = new Set(current?.noProxy ?? []);
+    const invalid = parseNoProxyEntries(patch.noProxy).invalid.filter((entry) => !kept.has(entry));
     if (invalid.length > 0) {
       throw new Error(`Bypass list: not a host name, domain, IP address or CIDR range: ${invalid.join(", ")}`);
     }
@@ -131,7 +139,9 @@ export function networkProxyPatchEdits(patch: NetworkProxyPatch): TomlEdit[] {
       : { op: "delete", path: [...NETWORK_PROXY_TABLE, toml] });
   }
   if (patch.noProxy !== undefined) {
-    const { entries } = parseNoProxyEntries(patch.noProxy);
+    // As written: the form checks typed entries, and the assert above refuses
+    // new invalid ones. Re-parsing here would drop a kept hand-edited entry.
+    const entries = mergeNoProxyEntries(patch.noProxy).slice(PROTECTED_NO_PROXY_HOSTS.length);
     edits.push(entries.length > 0
       ? { op: "set", path: [...NETWORK_PROXY_TABLE, "no_proxy"], value: entries }
       : { op: "delete", path: [...NETWORK_PROXY_TABLE, "no_proxy"] });

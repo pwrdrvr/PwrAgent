@@ -1167,6 +1167,11 @@ export type DesktopNetworkSettingsSnapshot = {
     /** The operator's own entries; the protected loopback hosts are added at launch. */
     noProxy: DesktopSettingsValue<string[]>;
     passwords: Record<NetworkProxyKind, DesktopSettingsSecretState>;
+    /**
+     * URLs whose password was typed into config.toml by hand. Agents receive
+     * it, but the snapshot's URL never carries it.
+     */
+    passwordInConfig?: Partial<Record<NetworkProxyKind, boolean>>;
     /** Proxy variables PwrAgent's login-shell environment carries, credentials hidden. */
     inherited: Array<{ name: string; value: string }>;
   };
