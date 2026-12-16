@@ -1,4 +1,4 @@
-import { Pwf3CollectionId, WireErrorCode, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, WireErrorCode, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { requestMap } from "@pwragent/federation/pwf3-navigation/wire";
@@ -1485,9 +1485,9 @@ describe("app server ipc", () => {
     read.mockClear().mockResolvedValueOnce({ ok: true, value });
     const handle = handlers.get("pwf3:collection.read")!;
     const sender = { sender: { id: 999 } };
-    const result = await handle(sender, encodeCbor(requestMap(request)));
-    expect(result).toMatchObject({ ok: true });
-    expect(decodeCollectionResponse(result.value)).toEqual({ ok: true, value });
+    const result = await handle(sender, encodeCbor(requestMap(request))) as Pwf3IpcResult<Uint8Array>;
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(decodeCollectionResponse(result.value)).toEqual({ ok: true, value });
     expect(read).toHaveBeenCalledExactlyOnceWith({ scope: "remote", instanceId: "window_owner" }, expect.objectContaining(request));
 
     await expect(handle(sender, new Uint8Array([0]))).resolves.toMatchObject({
