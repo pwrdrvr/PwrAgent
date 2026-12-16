@@ -48,6 +48,7 @@ import {
   withTimeout,
 } from "./fixtures/electron-app";
 import {
+  E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV,
   E2E_SHUTDOWN_CIRCUIT_STATE_FILE_ENV,
   resetElectronShutdownCircuit,
 } from "./fixtures/electron-shutdown-policy";
@@ -83,8 +84,11 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
   if (diagnosticsFile) {
     rmSync(diagnosticsFile, { force: true });
   }
+  // Playwright has already cleared test-results/. A CI retry seeds the
+  // first attempt's circuit so one more abnormal close still trips it.
   resetElectronShutdownCircuit(
     process.env[E2E_SHUTDOWN_CIRCUIT_STATE_FILE_ENV],
+    process.env[E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV],
   );
   if (!existsSync(DESKTOP_MAIN_ENTRY)) {
     // `playwright test` invoked without a build. The specs report that far

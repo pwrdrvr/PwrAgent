@@ -1,7 +1,7 @@
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { canRetryAfterShutdown, collectedE2eFilesMatch, describeUnfinishedUnitRun, groupUnitRetries, planE2eRetry, planUnitRetry, unitRetryNamePattern, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { collectedE2eFilesMatch, describeUnfinishedUnitRun, groupUnitRetries, planE2eRetry, planUnitRetry, shutdownRetryRefusal, unitRetryNamePattern, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
 
 const directory = path.resolve(".local/ci/retry");
 const read = (name) => JSON.parse(readFileSync(path.join(directory, name), "utf8"));
@@ -10,6 +10,7 @@ const summary = (line) => {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
 };
 const budget = 20;
+const closedShutdownCircuit = { schemaVersion: 1, consecutiveAbnormalCloses: 0, open: false, forceKilledInStreak: false };
 const plannedE2eFiles = () => {
   const list = process.env.E2E_TEST_LIST;
   return list ? readFileSync(list, "utf8").trimEnd().split("\n") : undefined;
@@ -60,12 +61,20 @@ function prepareE2e() {
   const files = plannedE2eFiles();
   if (files && !collectedE2eFilesMatch(first, files)) throw new Error("The E2E slice did not collect every planned file");
   const plan = planE2eRetry(first, read("e2e-last.json"), budget);
-  const circuit = path.resolve("apps/desktop/test-results/electron-shutdown-circuit.json");
-  if (process.env.PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER === "1" && existsSync(circuit)
-    && !canRetryAfterShutdown(JSON.parse(readFileSync(circuit, "utf8")))) {
-    throw new Error("Electron shutdown was abnormal; the circuit must not be reset for a retry");
+  let circuitLine;
+  if (process.env.PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER === "1") {
+    const circuit = path.resolve("apps/desktop/test-results/electron-shutdown-circuit.json");
+    // The fixture writes the file at the first recorded close; none means no close.
+    const state = existsSync(circuit) ? JSON.parse(readFileSync(circuit, "utf8")) : closedShutdownCircuit;
+    const refusal = shutdownRetryRefusal(state);
+    if (refusal) throw new Error(`Electron shutdown circuit: ${refusal}`);
+    // Playwright clears test-results/ at startup; global setup restores this
+    // through PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE so the retry continues the circuit.
+    writeFileSync(path.join(directory, "e2e-shutdown-circuit-seed.json"), `${JSON.stringify(state)}\n`);
+    circuitLine = `The retry continues the Electron shutdown circuit at ${state.consecutiveAbnormalCloses} consecutive abnormal close(s).`;
   }
   summary(`### E2E retry: ${plan.tests.length} initially failed test(s), budget ${budget}`);
+  if (circuitLine) summary(circuitLine);
   for (const test of plan.tests) summary(`- ${test.name}`);
   // Playwright clears these locations at startup. Preserve the first attempt.
   for (const name of ["test-results", "playwright-report"]) {

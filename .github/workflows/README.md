@@ -91,6 +91,25 @@ stack location when available. The unit step logs those details for the first
 20 failures as Vitest reports them, so they are visible if the step times out
 before Vitest can print its final summary or write the report.
 
+### macOS E2E retry and the shutdown circuit
+
+macOS Desktop E2E lanes run an Electron shutdown circuit: one abnormal close
+(a close of 4 s or more, or one the harness had to force-kill) is tolerated,
+and a second consecutive one stops the lane. The in-lane retry continues that
+circuit rather than starting a new one. `run-retry-failures.mjs e2e-prepare`
+writes the first attempt's `electron-shutdown-circuit.json` to
+`.local/ci/retry/e2e-shutdown-circuit-seed.json`, and the retry step passes it
+as `PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE`. Global setup restores it after
+Playwright clears `test-results/`, so one more abnormal close in the retry
+trips the circuit. A missing or open seed fails the retry's setup.
+
+The retry is refused when the circuit is open, or when the current run of
+abnormal closes includes a force-kill. A slow close finished its graceful
+shutdown; a force-kill means Electron ignored it until its process tree was
+killed, which can leave the runner unfit for another launch. A healthy close
+ends the run, so an earlier force-kill followed by a healthy close does not
+block the retry.
+
 ## Model request impact
 
 The Linux Lint job measures outbound model request bodies for Codex, Claude,

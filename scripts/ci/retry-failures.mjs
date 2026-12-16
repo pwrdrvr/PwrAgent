@@ -94,8 +94,29 @@ export function verifyInitialUnitRun(report) {
     && report.suites.some((suite) => suite.tests.some((test) => test.state === "passed"));
 }
 
+/**
+ * Why the first attempt's Electron shutdown circuit forbids an E2E retry, or
+ * undefined when the retry may continue that circuit. The retry is seeded with
+ * this state, so the one abnormal close a run tolerates stays counted and one
+ * more abnormal close in the retry trips it. A force-kill in the current
+ * streak still refuses: Electron ignored a graceful close until the harness
+ * killed its process tree, and the runner may not be fit for another launch.
+ */
+export function shutdownRetryRefusal(state) {
+  if (state?.schemaVersion !== 1 || !Number.isInteger(state.consecutiveAbnormalCloses)
+    || state.consecutiveAbnormalCloses < 0 || typeof state.open !== "boolean") {
+    return "the circuit state is unreadable";
+  }
+  if (state.open) return "the circuit is open after consecutive abnormal closes";
+  // A state without the field may come from a fixture that did not record it.
+  if (state.consecutiveAbnormalCloses > 0 && state.forceKilledInStreak !== false) {
+    return "the current run of abnormal closes includes a force-killed close";
+  }
+  return undefined;
+}
+
 export function canRetryAfterShutdown(state) {
-  return state?.schemaVersion === 1 && state.consecutiveAbnormalCloses === 0 && state.open === false;
+  return shutdownRetryRefusal(state) === undefined;
 }
 
 export function groupUnitRetries(plan, report) {
