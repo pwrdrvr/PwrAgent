@@ -46,10 +46,11 @@ export class ProductionPolicy {
     return !!this.approval && [2, 3, 4, 5].every(lane => this.handlers.has(lane));
   }
 
-  attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0]) {
+  attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0],
+    forward?: Parameters<typeof realtimeBridge>[1]) {
     if (this.handlers.has(4) || this.handlers.has(5)) throw new Error("Streams already attached");
     const blobs = new BlobBridge(open);
-    const removeIo = this.registerPwf3LaneHandler(4, realtimeBridge(deliver));
+    const removeIo = this.registerPwf3LaneHandler(4, realtimeBridge(deliver, forward));
     const removeBlob = this.registerPwf3LaneHandler(5, blobs.handle);
     return { blobs, dispose() { removeIo(); removeBlob(); } };
   }
@@ -153,7 +154,7 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 40n, profiles: new Map([[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
+      features: 168n, profiles: new Map([[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
       now: () => performance.now(),
       pins,
       subscribePins: listener => {

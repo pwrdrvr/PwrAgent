@@ -138,6 +138,7 @@ export type FederationPtyAckRequest = {
 };
 
 export type FederationPtyCloseRequest = {
+  pwf3StreamId?: number;
   sessionId: string;
   retainHistory?: boolean;
 };
@@ -390,7 +391,7 @@ export class FederationPtyService {
     ];
   }
 
-  async snapshot(peerId: FederationInstanceId, request: FederationPtyCloseRequest): Promise<FederationPtyOpenResponse> {
+  async snapshot(peerId: FederationInstanceId, request: FederationPtyCloseRequest, rawOutput?: RawOutput): Promise<FederationPtyOpenResponse> {
     await this.ready;
     await Promise.all([...this.checkpoints.get(request.sessionId) ?? []]);
     if (this.options.allowOpen?.() === false) throw new Error("Remote shells are disabled.");
@@ -398,6 +399,7 @@ export class FederationPtyService {
     if (record?.peerId === peerId) return { ...record.summary, snapshot: record.snapshot };
     const session = this.requireSession(peerId, request.sessionId);
     if (session.reapReason === "close") throw new Error("Remote terminal session not found for this peer.");
+    if (rawOutput) session.rawOutput = rawOutput;
     if (session.reapReason === "disconnect" && session.reapTimer) {
       clearTimeout(session.reapTimer);
       session.reapTimer = undefined;
@@ -1103,6 +1105,8 @@ export class FederationPtyService {
 export function registerFederationPtyHandlers(params: {
   router: FederationRouter;
   service: FederationPtyService;
+  snapshotRaw?: (via: string, peer: string, request: FederationPtyCloseRequest) => Promise<FederationPtyOpenResponse>;
+  openRelayed?: (via: string, peer: string, request: FederationPtyOpenRequest) => Promise<FederationPtyOpenResponse>;
   openRaw?: (peer: string, request: FederationPtyOpenRequest) => Promise<FederationPtyOpenResponse>;
 }): void {
   const requester = (
@@ -1127,8 +1131,14 @@ export function registerFederationPtyHandlers(params: {
   };
   params.router.registerHandler(FEDERATION_PTY_METHODS.list, (envelope, sourcePeerId) =>
     params.service.list(requester(envelope, sourcePeerId), envelope.params as { backend: AppServerBackendKind; threadId: string }));
-  params.router.registerHandler(FEDERATION_PTY_METHODS.snapshot, (envelope, sourcePeerId) =>
-    params.service.snapshot(requester(envelope, sourcePeerId), envelope.params as FederationPtyCloseRequest));
+  params.router.registerHandler(FEDERATION_PTY_METHODS.snapshot, (envelope, sourcePeerId) => {
+    const peer = requester(envelope, sourcePeerId);
+    const request = envelope.params as FederationPtyCloseRequest;
+    if (request.pwf3StreamId !== undefined && sourcePeerId && params.snapshotRaw) {
+      return params.snapshotRaw(sourcePeerId, peer, request);
+    }
+    return params.service.snapshot(peer, request);
+  });
   params.router.registerHandler(FEDERATION_PTY_METHODS.rename, (envelope, sourcePeerId) => {
     params.service.rename(requester(envelope, sourcePeerId), envelope.params as { sessionId: string; name: string });
     return {};
@@ -1139,6 +1149,9 @@ export function registerFederationPtyHandlers(params: {
       const peer = requester(envelope, sourcePeerId);
       const request = envelope.params as FederationPtyOpenRequest;
       if (request.pwf3StreamId !== undefined) {
+        if (sourcePeerId && sourcePeerId !== peer && params.openRelayed) {
+          return params.openRelayed(sourcePeerId, peer, request);
+        }
         if (sourcePeerId !== peer || !params.openRaw) throw new Error("Direct terminal link required");
         return params.openRaw(peer, request);
       }

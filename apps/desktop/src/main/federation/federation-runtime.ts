@@ -6208,6 +6208,14 @@ export class DesktopFederationRuntime {
     this.releaseWorktreeTerminalOwner = registerWorktreeTerminalOwner(this.ptyService);
     registerFederationPtyHandlers({
       router, service: this.ptyService,
+      snapshotRaw: async (via, peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal session");
+        return this.application.openRaw(peer, request, via);
+      },
+      openRelayed: async (via, peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal relay");
+        return this.application.openRaw(peer, request, via);
+      },
       openRaw: async (peer, request) => {
         if (!this.application) throw new Error("No PWF3 terminal session");
         return this.application.openRaw(peer, request);
@@ -6325,6 +6333,7 @@ export class DesktopFederationRuntime {
                 const peer = this.navigationPeer(id);
                 if (peer?.status !== "connected") return;
                 const stored = this.safeGetStoredPeer(id);
+                if (stored?.status === "disabled" || stored?.status === "rejected") return;
                 return peer.remembered.capabilities.filter(cap => !stored || stored.capabilities.includes(cap));
               },
             },

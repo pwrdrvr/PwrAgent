@@ -52,6 +52,7 @@ export const Pwf3FrameType = {
     TCP_OPEN: 0x03,
     TCP_DATA: 0x04,
     TCP_CLOSE: 0x05,
+    PTY_RESET: 0x06,
   },
   BulkBlob: {
     BLOB_OPEN: 0x01,
@@ -70,6 +71,7 @@ export const Pwf3CoreFeature = {
   CORE_PQ_MLKEM768: 16n,
   CORE_RPC_CANCEL: 32n,
   CORE_BULK_RESUME: 64n,
+  CORE_STREAM_RELAY: 128n,
 } as const;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
