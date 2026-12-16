@@ -1,29 +1,15 @@
 import {
-  Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  WireErrorCode as E, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
+import { denied } from "./policy";
 import { body, readRequest, requestMap, responseMap, uint } from "./wire";
 
 type Result = Pwf3IpcResult<CollectionResponse>;
 export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: Uint8Array) => void) => Result | Promise<Result>;
-
-const rules = {
-  THREAD_LIST: [1n, 1], PROJECT_DIRS: [1n, 1], WORKSPACE_DIRS: [17n, 5],
-  WORKSPACE_BRANCHES: [17n, 5], WORKSPACE_COMMITS: [17n, 5], THREAD_QUEUE: [1n, 2],
-  THREAD_PRS: [17n, 5], THREAD_SUBAGENTS: [1n, 2], THREAD_AUDIT_LOGS: [3n, 2],
-  SCHEDULED_ACTIONS: [1n, 6], THREAD_TODOS: [1n, 3], THREAD_DEPENDENCIES: [1n, 4], PEER_DIRECTORY: [1n, 1],
-} as const satisfies Record<keyof typeof Id, readonly [bigint, number]>;
-
-export function denied(session: Session, id: Id) {
-  const name = (Object.keys(Id) as (keyof typeof Id)[]).find(key => Id[key] === id);
-  if (!name) return E.ERR_INVALID_REQUEST;
-  const [scope, profile] = rules[name];
-  if ((session.scopes & scope) !== scope) return E.ERR_SCOPE_DENIED;
-  if (!session.profiles?.get(profile) || !session.profiles.get(1)) return E.ERR_PROFILE_UNSUPPORTED;
-}
 
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {

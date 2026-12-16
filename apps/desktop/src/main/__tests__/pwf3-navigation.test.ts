@@ -1,0 +1,249 @@
+import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import { Session, type Options } from "@pwragent/federation/pwf3-transport/session";
+import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { LiveCollections } from "../app-server/pwf3-live-collections";
+import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
+import { Pwf3NavigationBridge } from "../federation/pwf3-navigation-bridge";
+
+function identity(id: string) {
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const key = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32);
+  return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
+}
+
+async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = new LiveCollections()) {
+  const host = identity("host");
+  const viewer = identity("viewer");
+  const service = createCollectionService();
+  let pages = 0;
+  const pool = { readCollection(request: CollectionRead, sources: LiveCollections["sources"], peer?: string,
+    page?: (bytes: Uint8Array) => void) {
+    return service.read("federation:" + peer, request, sources, bytes => {
+      pages++;
+      page?.(bytes);
+    });
+  } };
+  function port(target: () => Session) {
+    return { pause() {}, resume() {}, close() {}, write(bytes: Buffer, done: () => void) {
+      queueMicrotask(() => {
+        target().receive(bytes);
+        done();
+      });
+    } };
+  }
+  const ready = Promise.withResolvers<void>();
+  let id = 0;
+  const options: Options = {
+    identity: host, pins: () => [viewer], scopes, features: 15n, now: () => performance.now(),
+    profiles: new Map([1, 2, 3, 4, 5, 6].map(key => [key, 1])),
+    async handle(frame, signal, session) {
+      await (session === client ? clientBridge : serverBridge).handle(frame, signal);
+    },
+  };
+  const server: Session = new Session(port(() => client), { ...options, ready: () => ready.resolve() });
+  const client: Session = new Session(port(() => server), {
+    ...options, identity: viewer, pins: () => [host],
+  }, host);
+  const serverBridge = new Pwf3NavigationBridge(server, pool, owner, () => ++id, publisher);
+  const clientBridge = new Pwf3NavigationBridge(client, pool, new LiveCollections(), () => ++id);
+  await ready.promise;
+  return { owner, service, clientBridge, serverBridge, pages: () => pages,
+    read: (r: CollectionRead) => clientBridge.read(r, 3000, new AbortController().signal),
+    close() {
+      serverBridge.dispose();
+      client.close();
+      server.close();
+    } };
+}
+
+it("matches local owner reads after generated projection changes over encrypted sessions", async () => {
+  const p = await pair();
+  let seq = 0n;
+  try {
+    await fc.assert(fc.asyncProperty(fc.array(fc.nat(20), { maxLength: 12 }), fc.integer({ min: 1, max: 10 }),
+      async (rows, limit) => {
+        const id = Id.THREAD_LIST;
+        p.owner.replace(id, null, rows, ++seq);
+        const request: CollectionRead = { collection_id: id, scope_params: null, page_limit: limit };
+        for (const mode of ["page", "revision", "range", "change"]) {
+          if (mode === "change") p.owner.replace(id, null, [...rows.slice(0, -1), 99], ++seq);
+          const local = p.service.read("federation:viewer", request, p.owner.sources);
+          const remote = await p.read(request);
+          expect(remote).toEqual(local);
+          if (!local.ok) throw new Error("Expected successful read");
+          request.known_rev = mode === "page" ? local.value.collection_rev : undefined;
+          if (local.value.kind === "Page") request.known_baseline = local.value;
+        }
+      }), { numRuns: 8, examples: [[[0, 0], 2]] });
+  } finally {
+    p.close();
+  }
+});
+
+it("pages 100 repositories × 100 branches × 20 commits with one visit per row", async () => {
+  const p = await pair();
+  let visits = 0;
+  let count = 0;
+  let pages = 0;
+  async function scan(id: Id, scope: string, size: number) {
+    const snapshot = projectCollection(Array.from({ length: size }, (_, index) => [scope, index]), 1n);
+    p.owner.publish(id, scope, { ...snapshot, row(index) {
+      visits++;
+      return snapshot.row(index);
+    } });
+    let cursor: Uint8Array | undefined;
+    do {
+      const result = await p.read({ collection_id: id, scope_params: scope, page_limit: 200, cursor });
+      if (!result.ok || result.value.kind !== "Page") throw new Error(result.ok ? result.value.kind : String(result.error.code));
+      pages++;
+      count += result.value.items.length;
+      cursor = result.value.next_cursor;
+    } while (cursor);
+    p.owner.revoke(id, scope);
+  }
+  try {
+    await scan(Id.WORKSPACE_DIRS, "all", 100);
+    for (let i = 0; i < 100; i++) {
+      await scan(Id.WORKSPACE_BRANCHES, String(i), 100);
+      await scan(Id.WORKSPACE_COMMITS, String(i), 100 * 20);
+    }
+    expect(count).toBe(210100);
+    expect(visits).toBe(count);
+    expect(p.pages()).toBe(pages);
+  } finally {
+    p.close();
+  }
+});
+
+it("broadcasts one shared payload per peer and resyncs an epoch gap", async () => {
+  const publisher = new PeerDirectoryPublisher(5n);
+  const p = await pair(publisher);
+  const received: Uint8Array[] = [];
+  try {
+    for (let i = 0; i < 100; i++) publisher.subscribe(payload => received.push(payload));
+    p.clientBridge.directory = { epoch: 4n, seq: 0n, peers: new Map() };
+    const peer = { peerId: "one", displayName: "One", coreFeatures: 1n, domainProfiles: new Map([[1, 1]]), statusFlags: 0 };
+    publisher.change(peer);
+    publisher.change({ ...peer, displayName: "Two" });
+    publisher.flush();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(received.length).toBe(100);
+    expect(new Set(received).size).toBe(1);
+    expect(p.clientBridge.directory).toEqual(publisher.snapshot());
+    publisher.change("one");
+    publisher.flush();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(p.clientBridge.directory).toEqual(publisher.snapshot());
+    expect(p.pages()).toBe(1);
+  } finally {
+    p.close();
+  }
+});
+
+it("fences a delegated thread against origin replacement and cross-peer writes", async () => {
+  const p = await pair(undefined, 15n);
+  try {
+    const thread = p.serverBridge.spawn({ title: "new" });
+    expect(thread.link_origin).toBe("viewer");
+    expect(Reflect.set(thread, "link_origin", "host")).toBe(false);
+    p.serverBridge.guard(thread, {});
+    expect(() => p.clientBridge.guard(thread, {})).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+    expect(() => p.serverBridge.guard(thread, { link_origin: "host" })).toThrow();
+  } finally {
+    p.close();
+  }
+});
+
+it("commits state, revision and resume sequence together and resets a stale resume", async () => {
+  const p = await pair();
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    const request = { collection_id: Id.THREAD_LIST, scope_params: null };
+    p.owner.replace(Id.THREAD_LIST, null, [], 1n);
+    const gate = Promise.withResolvers<void>();
+    const reasons: number[] = [];
+    const slot = {
+      current: { state: [1], rangeRev: new Uint8Array(32), resumeSeq: 1n },
+      async apply(draft: number[]) {
+        draft.push(2);
+        await gate.promise;
+        return { state: draft, rangeRev: new Uint8Array(32).fill(2) };
+      },
+      reset(reason: number) { reasons.push(reason); },
+    };
+    p.clientBridge.events.open(1, request, slot);
+    await tick();
+    p.serverBridge.events.publish(1, 2n, [2]);
+    await tick();
+    expect(slot.current).toEqual({ state: [1], rangeRev: new Uint8Array(32), resumeSeq: 1n });
+    gate.resolve();
+    await tick();
+    expect(slot.current).toEqual({ state: [1, 2], rangeRev: new Uint8Array(32).fill(2), resumeSeq: 2n });
+    p.clientBridge.events.close(1);
+    p.clientBridge.events.open(2, request, slot);
+    await tick();
+    expect(reasons).toEqual([E.ERR_CURSOR_EXPIRED]);
+  } finally {
+    p.close();
+  }
+});
+
+it("denies Git reads without Git scope and preserves numeric deadline and cancellation errors", async () => {
+  const p = await pair(undefined, 1n);
+  try {
+    const request = { collection_id: Id.WORKSPACE_COMMITS, scope_params: null };
+    expect(await p.read(request)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+    expect(await p.clientBridge.read(request, 0, new AbortController().signal))
+      .toMatchObject({ error: { code: E.ERR_DEADLINE_EXCEEDED } });
+    const caller = new AbortController();
+    const result = p.clientBridge.read(request, 1000, caller.signal);
+    caller.abort();
+    expect(await result).toMatchObject({ error: { code: E.ERR_CANCELLED } });
+  } finally {
+    p.close();
+  }
+});
+
+it("reads every live inventory projection and rejects scopes outside the authorized index", async () => {
+  const index = {
+    directories: [{ key: "d", label: "repo", path: "/repo", gitStatus: {
+      branches: ["main"], recentCommits: [{ sha: "12345678", shortSha: "1234", subject: "subject" }],
+    } }],
+    threads: [{ id: "t", title: "title", source: "codex", inbox: { inInbox: false },
+      linkedDirectories: [{ id: "d", path: "/repo" }],
+      queuedTurns: [{ queueEntryId: "q", origin: "manual", displayText: "hello", createdAt: 1 }],
+      prs: [{ org: "example", repo: "project", number: 1 }],
+      subAgents: [{ monitorId: "m", task: "work" }],
+      permissionTransitionLog: [{ id: "a", status: "applied", occurredAt: 2 }],
+      pendingWakes: [{ kind: "scheduled_action", actionId: "s" }],
+    }],
+  } as unknown as NavigationQueryIndex;
+  const owner = new LiveCollections({
+    index: async () => index,
+    peers: () => [{ peerId: "p", displayName: "name", coreFeatures: 1n, domainProfiles: new Map(), statusFlags: 0 }],
+    todos: async () => [{ id: "todo", title: "task", status: "open" }],
+    dependencies: async () => [{ id: "dep", mode: "all", onFailure: "wait" }],
+  });
+  const p = await pair(undefined, 8191n, owner);
+  try {
+    for (const id of Object.values(Id)) {
+      const scope = id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS ? tuple("d") : tuple("t", "codex");
+      const request = { collection_id: id, scope_params: scope };
+      const sources = await owner.forRead(request, new AbortController().signal);
+      const local = p.service.read("federation:viewer", request, sources);
+      const result = await p.read(request);
+      expect(result).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 1 } });
+      expect(result).toEqual(local);
+    }
+    index.threads.length = 0;
+    expect(await p.read({ collection_id: Id.THREAD_TODOS, scope_params: tuple("t", "codex") }))
+      .toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+  } finally {
+    p.close();
+  }
+});

@@ -2,6 +2,7 @@ import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { collectionRule } from "../pwf3-navigation/policy";
 import { Credit, flow, Mux, protocol, unwrap } from "./mux";
 
 type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
@@ -45,6 +46,13 @@ const methods = new Map<string, readonly [bigint, number, number]>([
   ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
 ]);
+
+function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
+  const base = typeof method === "string" ? methods.get(method) : undefined;
+  if (!base || !(params instanceof Map) || (method !== "collection.read" && method !== "collection.subscribe")) return base;
+  const collection = collectionRule(params.get(1));
+  return collection ? [collection[0], collection[1], 1] as const : base;
+}
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
   if (lane === 4) return frameType <= 2 ? 64n : 128n;
@@ -221,7 +229,7 @@ export class Session {
       signal.removeEventListener("abort", cancel);
       this.pendingRpc.delete(streamId);
     };
-    this.pendingRpc.set(streamId, { remove, required: methods.get(method)?.[0] ?? 0n });
+    this.pendingRpc.set(streamId, { remove, required: rpcRule(method, params)?.[0] ?? 0n });
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
@@ -236,11 +244,16 @@ export class Session {
       && (frame.lane !== 1 || !!(this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA));
   }
 
-  send(frame: Pwf3Frame) {
+  send(frame: Pwf3Frame, eventCollection?: number) {
     if (this.closed || !this.tx) return;
     try {
       let required = dataScope(frame);
       if (required === 1n && !this.navigationAllowed(frame)) return;
+      if (frame.lane === 3 && eventCollection !== undefined) {
+        const rule = collectionRule(eventCollection);
+        if (!rule || (this.scopes & rule[0]) !== rule[0] || !this.profiles?.get(rule[1])) return;
+        required = rule[0];
+      }
       if (frame.lane === 2) {
         if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
         if (frame.frameType === 2 || frame.frameType === 5) {
@@ -441,10 +454,14 @@ export class Session {
       if (frameType !== 5) this.pendingRpc.get(streamId)?.remove();
       return this.options.handle(frame, this.lifetime.signal, this);
     }
-    const method = body(frame).get(1);
-    const rule = typeof method === "string" && methods.get(method);
+    const envelope = body(frame);
+    const method = envelope.get(1);
+    const rule = rpcRule(method, envelope.get(3));
     if (!rule || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
+    }
+    if (rule[0] & 1n && !this.profiles?.get(1)) {
+      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
     const { left } = budget(frame, 0);
     if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);

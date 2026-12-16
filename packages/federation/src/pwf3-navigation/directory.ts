@@ -1,10 +1,13 @@
 import type { PeerDirDelta, PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { check, encodeCbor } from "../pwf3/cbor";
+import { CborSizeError, check, encodeCbor } from "../pwf3/cbor";
 import { body, record, seq, string, tuple, uint } from "./wire";
 import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
 
 export function peerRow(peer: PeerDirectoryEntry) {
-  return tuple(peer.peerId, peer.displayName, peer.coreFeatures, peer.domainProfiles, peer.statusFlags);
+  // DetCBOR decodes safe integers to number irrespective of the source type.
+  const features = seq(peer.coreFeatures);
+  return tuple(peer.peerId, peer.displayName, features <= Number.MAX_SAFE_INTEGER ? Number(features) : features,
+    peer.domainProfiles, peer.statusFlags);
 }
 
 export function readPeer(row: DetCbor): PeerDirectoryEntry {
@@ -68,10 +71,19 @@ export class PeerDirectoryPublisher {
     const base = this.sequence;
     this.sequence = seq(base + 1n);
     // A deliberately skipped sequence forces snapshot recovery for oversized bursts.
-    const gap = tuple(this.epoch, this.sequence, this.sequence, [], []);
-    const bytes = upserts.length + removes.length > 200 ? encodeCbor(gap)
-      : encodeCbor(tuple(this.epoch, base, this.sequence, upserts, removes));
-    const payload = bytes.length > 65536 ? encodeCbor(gap) : bytes;
+    let payload: Uint8Array | undefined;
+    try {
+      if (upserts.length + removes.length <= 200) {
+        payload = encodeCbor(tuple(this.epoch, base, this.sequence, upserts, removes));
+      }
+    } catch (error) {
+      if (!(error instanceof CborSizeError)) throw error;
+    }
+    if (!payload || payload.length > 65536) {
+      const skipped = this.sequence;
+      this.sequence = seq(skipped + 1n);
+      payload = encodeCbor(tuple(this.epoch, skipped, this.sequence, [], []));
+    }
     for (const send of this.sinks) send(payload);
   }
 }

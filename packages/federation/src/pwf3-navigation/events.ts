@@ -2,7 +2,7 @@ import { WireErrorCode as E, type CollectionRead, type DetCbor } from "@pwragent
 import { check, encodeCbor } from "../pwf3/cbor";
 import type { Session } from "../pwf3-transport/session";
 import type { Pwf3Frame } from "../pwf3/codec";
-import { denied } from "./rpc";
+import { denied } from "./policy";
 import { body, collection, seq, string, tuple, uint } from "./wire";
 
 type Snapshot<T> = { state: T; rangeRev: Uint8Array; resumeSeq: bigint };
@@ -22,10 +22,11 @@ export class EventStream {
     commit(base: bigint, next: bigint, events: DetCbor[], strings: string[], signal: AbortSignal): Promise<boolean>;
   }>();
 
-  constructor(private readonly session: Session, private readonly latest: (request: CollectionRead) => bigint) {}
+  constructor(private readonly session: Session, private readonly latest: (request: CollectionRead, signal: AbortSignal) => Promise<bigint>) {}
 
   private send(frameType: number, ...values: (DetCbor | undefined)[]) {
-    this.session.send({ lane: 3, streamId: 0, flags: 0, frameType, payload: encodeCbor(tuple(...values)) });
+    this.session.send({ lane: 3, streamId: 0, flags: 0, frameType, payload: encodeCbor(tuple(...values)) },
+      frameType === 1 ? this.feeds.get(uint(values[0]))?.request.collection_id : undefined);
   }
 
   open<T>(id: number, request: CollectionRead, slot: Subscription<T>) {
@@ -73,7 +74,13 @@ export class EventStream {
       const request = { collection_id: collection(m.get(2)), scope_params: m.get(3)! };
       const code = denied(this.session, request.collection_id);
       if (code || this.feeds.size >= 4096) return this.send(5, id, 0, code ?? E.ERR_OVERLOADED_BUSY);
-      const current = this.latest(request);
+      let current: bigint;
+      try {
+        current = await this.latest(request, signal);
+      } catch {
+        return this.send(5, id, 0, E.ERR_SCOPE_DENIED);
+      }
+      if (signal.aborted || denied(this.session, request.collection_id)) return;
       if (m.has(4) && seq(m.get(4)) !== current) return this.send(5, id, current, E.ERR_CURSOR_EXPIRED);
       this.feeds.set(id, { request, current });
       return this.send(3, id, current);
