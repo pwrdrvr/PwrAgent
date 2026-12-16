@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   warn: vi.fn(),
   profile: "",
   shellInput: vi.fn(),
+  emit: (_text: string) => {},
   transcript: "text".repeat(200000),
 }));
 vi.mock("../profile", async importOriginal => ({
@@ -50,7 +51,8 @@ vi.mock("../terminal/integrated-terminal-service", () => ({
   spawnTerminalPty: async () => {
     let echo: (text: string) => void = () => {};
     const exits = new Set<(event: { exitCode: number }) => void>();
-    return { cwd: "/tmp", shell: { file: "/bin/sh", args: [] }, pty: {
+    mocks.emit = text => echo(text);
+    return { startupNotice: "Ready", cwd: "/tmp", shell: { file: "/bin/sh", args: [] }, pty: {
       pid: 0, pause() {}, resume() {}, resize() {}, kill() { for (const listener of exits) listener({ exitCode: 0 }); },
       write(text: string) { mocks.shellInput(text); echo(text); },
       onData(listener: typeof echo) { echo = listener; return { dispose() {} }; },
@@ -208,8 +210,10 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       migrationFailed: boolean;
       migratedGateway?: { id: string };
       client: FederationClientWebSocketClient;
+      router: { getConnection(peer: string): { resourceCheckoutProtocol?: 2 } | undefined };
       pwf3Session?: Session;
       application: ReturnType<typeof bindApplication>;
+      retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
       remotePty: DesktopFederationRuntime["remotePty"];
       onRemotePtyEvent: DesktopFederationRuntime["onRemotePtyEvent"];
@@ -218,7 +222,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
   }
   let gateway = runtime("gateway_one", store);
   let client = runtime("client_one", new FederationStore(viewer));
-  const settings = { allowPortForwarding: true, allowFilePush: true, protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
+  const settings = { allowPortForwarding: true, allowFilePush: first !== "client first", protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
   const configure = (host: boolean, protocolMode: "auto" | "legacy" | "force_legacy" = "auto") => {
     const config = { ...settings, protocolMode, mode: host ? "gateway" as const : "client" as const,
       gatewayEndpoints: host ? [] : [gateway.listenUrl] };
@@ -239,6 +243,12 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     await client.startAfterLeaseAcquired("client", configure(false, first === "client first" ? "auto" : "legacy"));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
+    const checkout = () => [
+      client.router.getConnection("gateway_one")?.resourceCheckoutProtocol,
+      gateway.router.getConnection("client_one")?.resourceCheckoutProtocol,
+    ];
+    const negotiated = checkout();
+    expect(negotiated).toEqual([2, 2]);
     await client.stop();
     await gateway.stop();
     gateway = runtime("gateway_one", store);
@@ -260,6 +270,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
     await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
       .resolves.toEqual({ role: "full" });
+    expect.soft(checkout()).toEqual(negotiated);
     const navigation = client.application.navigation("gateway_one")!;
     await vi.waitFor(() => expect(navigation.directory?.peers.has("gateway_one")).toBe(true));
     const request = { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 };
@@ -287,11 +298,17 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     };
     navigation.events.open(123, request, subscription);
     await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
+    gateway.application.update("client_one", [
+      { id: "temporary", label: "Transient", role: "client", status: "connected", capabilities: [] },
+      { id: "gateway_one", label: "Renamed", role: "gateway", status: "disconnected", capabilities: [] },
+    ]);
     gateway.application.update("client_one", [{
       id: "gateway_one", label: "Renamed", role: "gateway", status: "connected", capabilities: [],
     }]);
     await vi.waitFor(() => expect(subscription.current.state).toBe(1));
     expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed");
+    expect.soft(navigation.directory?.peers.has("temporary")).toBe(false);
+    expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);
     navigation.events.close(123);
     const data = Buffer.alloc(512 * 1024, 17);
     const sha256 = createHash("sha256").update(data).digest("hex");
@@ -306,14 +323,38 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     const terminal = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
     const events = vi.fn();
     const unsubscribe = client.onRemotePtyEvent(events);
-    const { sessionId } = await terminal.open({ ...thread, cols: 80, rows: 25 });
+    const { sessionId, snapshot } = await terminal.open({ ...thread, cols: 80, rows: 25 });
     const dataBase64 = Buffer.from("hello 雪").toString("base64");
     await terminal.input({ sessionId, dataBase64 });
     await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
       kind: "output", params: expect.objectContaining({ sessionId, dataBase64 }),
     })));
     expect(mocks.shellInput).toHaveBeenCalledWith("hello 雪");
+    expect(snapshot!.seq).toBeGreaterThan(0);
+    expect.soft(events).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "output", params: expect.objectContaining({ sessionId, seq: snapshot!.seq + 1 }),
+    }));
+    if (first === "gateway first") {
+      const original = client.pwf3Session!;
+      original.close();
+      await vi.waitFor(() => expect(gateway.router.getConnection("client_one")).toBeUndefined());
+      client.retryHandoffNow("gateway_one");
+      await vi.waitFor(() => expect(client.pwf3Session?.peer).toBe("gateway_one"));
+      expect(client.pwf3Session).not.toBe(original);
+      expect(checkout()).toEqual(negotiated);
+      const after = Buffer.from("after reconnect").toString("base64");
+      await terminal.input({ sessionId, dataBase64: after });
+      await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
+        kind: "output", params: expect.objectContaining({ sessionId, dataBase64: after, seq: snapshot!.seq + 2 }),
+      })));
+    }
     await terminal.close({ sessionId });
+    // Close schedules a reap. The owner can still receive data during grace.
+    const beforeLate = client.pwf3Session;
+    mocks.emit("still running");
+    await client.rpcFor({ scope: "remote", instanceId: "gateway_one" })
+      .request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
+    expect(client.pwf3Session).toBe(beforeLate);
     unsubscribe();
     const server = createServer(socket => socket.pipe(socket));
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

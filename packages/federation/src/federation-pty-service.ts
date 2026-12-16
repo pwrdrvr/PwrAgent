@@ -679,6 +679,9 @@ export class FederationPtyService {
     this.peerEpochs.set(peerId, (this.peerEpochs.get(peerId) ?? 0) + 1);
     for (const session of this.sessionsById.values()) {
       if (session.peerId === peerId) {
+        // A raw stream belongs to one transport. A surviving shell resumes
+        // through the peer's current notification route after its snapshot.
+        session.rawOutput = undefined;
         this.scheduleReap(session, "disconnect");
       }
     }

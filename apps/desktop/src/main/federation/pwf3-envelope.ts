@@ -49,7 +49,7 @@ export class EnvelopeLink {
   readonly client: FederationClientWebSocketClient;
 
   constructor(private readonly session: Session, capabilities: FederationCapability[], private readonly callbacks: Callbacks,
-    private readonly blobs?: BlobBridge) {
+    private readonly blobs?: BlobBridge, resourceCheckoutProtocol?: 2) {
     const signal = session.signal;
     signal.addEventListener("abort", () => {
       for (const item of this.pending.values()) item.reject(new Error("Federation session closed"));
@@ -78,7 +78,7 @@ export class EnvelopeLink {
       return work;
     };
     this.client = {
-      streamBarrier: true, capabilities, navigationQueryProtocol: 2, peerDirectoryPaging: true,
+      streamBarrier: true, capabilities, resourceCheckoutProtocol, navigationQueryProtocol: 2, peerDirectoryPaging: true,
       sessionId: "federation-session:" + Buffer.from(session.sessionBindingId!).toString("hex"),
       close: () => session.close(), sendEnvelope: send, sendEnvelopeWithBackpressure: envelope => enqueue(envelope),
       startReceiving: () => {

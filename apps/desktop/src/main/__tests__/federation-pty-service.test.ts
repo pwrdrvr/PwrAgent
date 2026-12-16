@@ -1179,3 +1179,22 @@ it("keeps raw PTY output separate and decodes split UTF-8 only for the opener", 
   expect(sent.some(item => item.method === "pty.output")).toBe(false);
   service.close("peer-a", { sessionId });
 });
+
+it("resumes notification delivery when the opening raw transport disconnects", async () => {
+  const { service, pty, sent } = createHarness();
+  const raw = vi.fn();
+  const { sessionId } = await service.open("peer-a", OPEN_REQUEST, raw);
+  try {
+    pty.emitData("before");
+    service.notifyPeerDisconnected("peer-a");
+    service.notifyPeerConnected("peer-a");
+    await vi.waitFor(() => expect(sent.some(item => item.method === "pty.output")).toBe(true));
+    pty.emitData("after");
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(sent).toContainEqual(expect.objectContaining({
+      method: "pty.output", params: { sessionId, seq: 2, dataBase64: Buffer.from("after").toString("base64") },
+    }));
+  } finally {
+    await service.disposeAll();
+  }
+});
