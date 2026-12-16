@@ -165,18 +165,91 @@ export async function materializeBundledSkillSet(
   skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS,
   now = Date.now(),
 ): Promise<{ pluginRoot: string; skillRoot: string }> {
+  // Sessions of several harnesses can launch at once. They share one write
+  // of the set rather than each repeating it.
   const pluginRoot = bundledSkillPluginRoot(pwragentRoot, skills);
-  const skillRoot = await materializeBundledSkills(path.join(pluginRoot, "skills"), skills, now);
-  await writeIfChanged(path.join(pluginRoot, ".claude-plugin", "plugin.json"), BUNDLED_SKILL_PLUGIN_MANIFEST, 0o644);
-  await fs.utimes(pluginRoot, now / 1000, now / 1000);
-  const setsRoot = bundledSkillSetsRoot(pwragentRoot);
-  for (const entry of await fs.readdir(setsRoot, { withFileTypes: true })) {
-    const set = path.join(setsRoot, entry.name);
-    if (set === pluginRoot) continue;
-    const stat = await fs.stat(set).catch(() => undefined);
-    if (stat && now - stat.mtimeMs > BUNDLED_SKILL_SET_RETENTION_MS) {
-      await fs.rm(set, { recursive: true, force: true });
+  const running = skillSetWrites.get(pluginRoot);
+  if (running) return await running;
+  const write = writeBundledSkillSet(pwragentRoot, skills, pluginRoot, now);
+  skillSetWrites.set(pluginRoot, write);
+  try {
+    return await write;
+  } finally {
+    skillSetWrites.delete(pluginRoot);
+  }
+}
+
+const skillSetWrites = new Map<string, Promise<{ pluginRoot: string; skillRoot: string }>>();
+
+async function writeBundledSkillSet(
+  pwragentRoot: string,
+  skills: readonly BundledSkill[],
+  pluginRoot: string,
+  now: number,
+): Promise<{ pluginRoot: string; skillRoot: string }> {
+  const skillRoot = path.join(pluginRoot, "skills");
+  const inUse = now / 1000;
+  // Another build may prune this set while it was idle and is being written
+  // again: the prune moves the folder away, so a write that saw unchanged
+  // files would leave them missing. Write again until the folder this write
+  // started in is still the set's folder.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await fs.mkdir(pluginRoot, { recursive: true });
+      const started = await fs.stat(pluginRoot);
+      await fs.utimes(pluginRoot, inUse, inUse);
+      await materializeBundledSkills(skillRoot, skills, now);
+      await writeIfChanged(path.join(pluginRoot, ".claude-plugin", "plugin.json"), BUNDLED_SKILL_PLUGIN_MANIFEST, 0o644);
+      await fs.utimes(pluginRoot, inUse, inUse);
+      const finished = await fs.stat(pluginRoot);
+      if (finished.dev === started.dev && finished.ino === started.ino) break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= MAX_SKILL_SET_WRITES) throw error;
+      continue;
+    }
+    if (attempt >= MAX_SKILL_SET_WRITES) {
+      throw new Error("Another PwrAgent build kept removing this skill set while it was written.");
     }
   }
+  await pruneIdleSkillSets(bundledSkillSetsRoot(pwragentRoot), pluginRoot, now);
   return { pluginRoot, skillRoot };
+}
+
+const MAX_SKILL_SET_WRITES = 3;
+const PRUNED_SET_PREFIX = ".pruned-";
+
+/**
+ * Removes other builds' sets unused for the retention window. A set is first
+ * renamed away, which is atomic, so a build writing it again at that moment
+ * finds its folder replaced rather than half deleted, and is put back if its
+ * build marked it in use meanwhile. A leftover renamed set is debris from an
+ * interrupted prune.
+ */
+async function pruneIdleSkillSets(setsRoot: string, keep: string, now: number): Promise<void> {
+  for (const entry of await fs.readdir(setsRoot, { withFileTypes: true })) {
+    const set = path.join(setsRoot, entry.name);
+    if (set === keep) continue;
+    if (entry.name.startsWith(PRUNED_SET_PREFIX)) {
+      await fs.rm(set, { recursive: true, force: true });
+      continue;
+    }
+    const stat = await fs.stat(set).catch(() => undefined);
+    if (!stat || now - stat.mtimeMs <= BUNDLED_SKILL_SET_RETENTION_MS) continue;
+    const pruned = path.join(setsRoot, `${PRUNED_SET_PREFIX}${entry.name}.${process.pid}.${randomBytes(4).toString("hex")}`);
+    try {
+      await fs.rename(set, pruned);
+    } catch {
+      // Another build pruned it first.
+      continue;
+    }
+    // Its owner may have written it again between the age check and the
+    // rename. Its write marks the set in use, so put a set that is in use back.
+    const moved = await fs.stat(pruned).catch(() => undefined);
+    if (moved && now - moved.mtimeMs <= BUNDLED_SKILL_SET_RETENTION_MS) {
+      // Fails when the owner has already written the set again in its place.
+      const restored = await fs.rename(pruned, set).then(() => true, () => false);
+      if (restored) continue;
+    }
+    await fs.rm(pruned, { recursive: true, force: true });
+  }
 }

@@ -30,6 +30,14 @@ the set in use, and removes another set only after it has gone unused for
 `skills/bundled`; a build leaves that folder to them. The same files serve
 every harness.
 
+A build can resume a set at the moment another build prunes it. The writer
+marks the set in use before it reads anything, and writes the set again when
+the folder it finished in is not the one it started in. The pruner renames a
+set away before deleting it and puts it back when the rename found it in use.
+Concurrent writes in one process share a single write.
+`bundled-skill-set.property.test.ts` pins each of these interleavings and
+generates others.
+
 ## Delivery per harness
 
 | Harness | How the skills load | Index in the capability orientation |
