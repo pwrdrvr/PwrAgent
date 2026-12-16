@@ -33,6 +33,7 @@ import {
   endNativeDragInteraction,
 } from "../native-drag-interaction";
 import { useThreadNavigation as useRealThreadNavigation } from "../useThreadNavigation";
+import { LANDED_START_COLLECTION_GRACE_MS } from "../../features/navigation/pending-thread-starts";
 import { useThreadQueuedMessageIndicators } from "../useThreadQueuedMessageIndicators";
 import type { ThreadActionErrorKind } from "../../features/notifications/thread-action-error-notice";
 function useThreadNavigation(api?: DesktopApi, options?: Parameters<typeof useRealThreadNavigation>[1]) {
@@ -8052,6 +8053,37 @@ describe("useThreadNavigation", () => {
       await act(async () => { await result.current.refresh(); });
       await waitFor(() => expect(result.current.sidebarLaunchpadCreations.map((creation) => creation.threadKey))
         .toEqual(["codex:thread-second"]));
+    });
+
+    it("stops holding a landed launchpad row whose thread never reaches the list", async () => {
+      // The owner files the new thread where this view draws nothing, so no
+      // collection admits it; the row must not stay Starting.
+      const { result, materializations } = renderStartingLaunchpad();
+      await waitFor(() => expect(result.current.selectedThread?.id).toBe("thread-existing"));
+      await act(async () => {
+        await result.current.openDirectoryLaunchpad(result.current.directories[0]!);
+      });
+      let start: Promise<void> | undefined;
+      act(() => {
+        start = result.current.materializeDirectoryLaunchpad(directoryKey);
+      });
+      await waitFor(() => expect(materializations).toHaveLength(1));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        await act(async () => {
+          materializations[0]!.resolve({ backend: "codex", threadId: "thread-hidden", executionMode: "default", workMode: "worktree" });
+          await start;
+        });
+        expect(result.current.sidebarLaunchpadCreations).toEqual([
+          expect.objectContaining({ threadKey: "codex:thread-hidden" }),
+        ]);
+        act(() => { vi.advanceTimersByTime(LANDED_START_COLLECTION_GRACE_MS - 1); });
+        expect(result.current.sidebarLaunchpadCreations).toHaveLength(1);
+        act(() => { vi.advanceTimersByTime(1); });
+        expect(result.current.sidebarLaunchpadCreations).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("returns to the directory's launchpad when no thread could be created", async () => {

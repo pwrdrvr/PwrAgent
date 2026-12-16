@@ -1,4 +1,5 @@
 {
+  "peer-parent-collapsed-project-thread-creation": {"commits": 5, "note": "A peer agent's new thread into a collapsed project, with its parent link and automatic pin. At 100 starts/day, about 7 MB/day. No idle writes.", "observedWalBytes": 74160, "rowsChanged": 5, "statements": 5},
   "project-move-migrate": {"commits": 1, "note": "One project move migrates redirects, launchpad, directory overlay, git status, and thread overlays in a single SQLite transaction.", "observedWalBytes": 37080, "rowsChanged": 7, "statements": 8},
   "savings-evaluation": {"commits": 1, "note": "One scan seals completed studies together", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "savings-track": {"commits": 1, "note": "One operator-confirmed adoption baseline", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

@@ -503,7 +503,7 @@ import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contra
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
-import { type FederationInstanceId, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
+import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   type InspectTokenMiserOutputRequest,
   type InspectTokenMiserOutputResponse,
@@ -11083,6 +11083,25 @@ export class DesktopBackendRegistry {
     }
   }
 
+  /**
+   * Whether a peer-owned parent can render in this owner's list, which takes
+   * a remote pin of it here. Any such pin counts, wherever it files the row:
+   * staying unpinned is the safe side, since a pinned child nested under a
+   * rendered parent would hold a pin no row offers to remove.
+   */
+  private async peerParentMayRenderHere(parent: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    instanceId: string;
+  }): Promise<boolean> {
+    if (typeof this.overlayStore.listRemoteThreadPins !== "function") return true;
+    const pins = await this.overlayStore.listRemoteThreadPins();
+    return pins.some(({ ref }) => ref.backend === parent.backend
+      && ref.threadId === parent.threadId
+      && isRemoteFederationTarget(ref.target)
+      && ref.target.instanceId === parent.instanceId);
+  }
+
   private async prependCreatedThreadPin(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -11274,7 +11293,9 @@ export class DesktopBackendRegistry {
   }): Promise<Pick<StartThreadResponse, "pinnedRank" | "autoPinFailure">> {
     try {
       const parentThreadId = params.parentThreadId?.trim();
-      if (parentThreadId && !params.parentThreadInstanceId) {
+      // A parent named by this owner's own instance id is a local thread.
+      const parentInstanceId = this.ownerRelativeInstanceId(params.parentThreadInstanceId);
+      if (parentThreadId && !parentInstanceId) {
         await this.uncollapseCreatedThreadParentChain({
           backend: params.parentThreadBackend ?? params.backend,
           threadId: parentThreadId,
@@ -11295,8 +11316,16 @@ export class DesktopBackendRegistry {
       // pin while the parent renders, and a top-level row the operator never
       // pinned as soon as it does not. So walk to the top-level ancestor and
       // make *that* row show its tray.
-      if (parentThreadId) {
-        if (params.parentThreadInstanceId) return {};
+      if (parentThreadId && parentInstanceId) {
+        // A peer's thread renders in this owner's list only as a remote pin.
+        // While it does, the child is nested under it (and its group is the
+        // peer's to reveal); otherwise the child is a top-level row here.
+        if (await this.peerParentMayRenderHere({
+          backend: params.parentThreadBackend ?? params.backend,
+          threadId: parentThreadId,
+          instanceId: parentInstanceId,
+        })) return {};
+      } else if (parentThreadId) {
         const parent = { backend: params.parentThreadBackend ?? params.backend, threadId: parentThreadId };
         const indexed = directory ? this.resolveCreatedThreadVisibilityAncestor({ ...parent, directory }) : undefined;
         const ancestor = indexed ?? await this.resolveUnindexedCreatedThreadParent(parent, directoryKey, checkoutGroups);
