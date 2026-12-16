@@ -36,6 +36,8 @@ export function SettingsSwitch(props: {
   /** Read by the Settings search index generator; see `SettingsSearchProps`. */
   searchKeywords?: readonly string[];
   searchRequires?: SettingsSearchRequirement;
+  /** Marks this switch as the next step when a reveal lands on its row. */
+  revealFocus?: boolean;
   onChange: (next: boolean) => void;
 }) {
   // A switch outside a field (a connection row's policy) is a setting of its
@@ -53,6 +55,7 @@ export function SettingsSwitch(props: {
       className={`settings-switch${props.checked ? " is-on" : ""}${
         props.locked ? " is-locked" : ""
       }`}
+      data-reveal-focus={props.revealFocus ? "" : undefined}
       disabled={props.disabled}
       role="switch"
       type="button"

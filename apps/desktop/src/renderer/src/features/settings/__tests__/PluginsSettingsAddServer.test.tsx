@@ -326,7 +326,7 @@ describe("Add server card", () => {
 
     // Start a page-level connection mutation so props.busy becomes true.
     fireEvent.click(within(row).getByRole("button", { name: /Atlassian Rovo - Acme/, expanded: false }));
-    fireEvent.click(within(row).getByRole("switch", { name: /Offer Atlassian Rovo - Acme to threads/i }));
+    fireEvent.click(within(row).getByRole("switch", { name: /Enable Atlassian Rovo - Acme/i }));
 
     const primary = within(card).getByRole("button", { name: "Add & sign in" });
     await waitFor(() => expect(primary).toHaveAttribute("aria-disabled", "true"));

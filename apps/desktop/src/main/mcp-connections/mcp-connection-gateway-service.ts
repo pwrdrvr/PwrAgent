@@ -1170,7 +1170,11 @@ export class McpConnectionGatewayService {
       if (github.account === "token" && !token) {
         throw new McpStdioLaunchError("invalid", "Paste a personal access token.");
       }
-      const connection = this.registry.createGithub({ displayName: request.displayName, github });
+      const connection = this.registry.createGithub({
+        displayName: request.displayName,
+        github,
+        ...newThreadDefault(request),
+      });
       if (token) {
         try {
           await this.stdioSecrets.write(connection.id, { [GITHUB_MCP_TOKEN_ENV]: token });
@@ -1188,7 +1192,11 @@ export class McpConnectionGatewayService {
         throw new Error("Add either a remote URL or a local command, not both.");
       }
       const { launch, secretValues } = await this.prepareStdioLaunch(request.stdio);
-      const connection = this.registry.createStdio({ displayName: request.displayName, launch });
+      const connection = this.registry.createStdio({
+        displayName: request.displayName,
+        launch,
+        ...newThreadDefault(request),
+      });
       try {
         await this.stdioSecrets.write(connection.id, secretValues);
       } catch (error) {
@@ -1231,6 +1239,7 @@ export class McpConnectionGatewayService {
       displayName: request.displayName,
       serverUrl: request.serverUrl,
       authMode,
+      ...newThreadDefault(request),
       ...(preparedHeaders?.headers.length ? { headers: preparedHeaders.headers } : {}),
       ...(preparedOAuth ? { oauthClient: preparedOAuth.config } : {}),
     });
@@ -5624,6 +5633,9 @@ export class McpConnectionGatewayService {
         ...(values.stdio !== undefined ? { stdio: values.stdio as McpStdioLaunchInput } : {}),
         // Validated field by field in prepareGithubSettings.
         ...(values.github !== undefined ? { github: values.github as GithubMcpSettingsInput } : {}),
+        ...(typeof values.selectForNewThreads === "boolean"
+          ? { selectForNewThreads: values.selectForNewThreads }
+          : {}),
       });
     }
     if (operation === "broker/ipc-bearer-token-state") {
@@ -6958,6 +6970,15 @@ export function getMcpConnectionGatewayService(): McpConnectionGatewayService {
 
 export function getExistingMcpConnectionGatewayService(): McpConnectionGatewayService | undefined {
   return mcpConnectionGatewayService;
+}
+
+/** Only an explicit choice is handed on; the registry's default covers the rest. */
+function newThreadDefault(
+  request: Pick<CreateMcpConnectionRequest, "selectForNewThreads">,
+): { selectForNewThreads?: boolean } {
+  return request.selectForNewThreads === undefined
+    ? {}
+    : { selectForNewThreads: request.selectForNewThreads };
 }
 
 function boatToolText(result: { content?: unknown }): string {

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentMcpImportCandidate,
   AuthorizeMcpConnectionResponse,
+  BoatSignInProgress,
   McpConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
@@ -216,7 +217,7 @@ describe("PluginsSettings", () => {
     // put an `On` switch beside a `Not connected` state — both true, and
     // together a promise nothing could keep.
     const availabilitySwitch = row.queryByRole("switch", {
-      name: "Offer PwrGit to threads",
+      name: "Enable PwrGit",
     });
     if (configured) {
       expect(availabilitySwitch).toBeChecked();
@@ -1406,19 +1407,26 @@ describe("PluginsSettings", () => {
      * thread may use the connection at all; the other decides whether a new
      * thread starts with it already chosen.
      */
-    it("keeps selecting for new threads apart from offering to threads", async () => {
+    it("shows Enabled and In new threads on the row, apart from each other", async () => {
       const api = managedApi([managed()]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(openDrawer(await findRow("Datadog")));
-      const offer = row.getByRole("switch", { name: "Offer Datadog to threads" });
+      // Both on the closed row: the switch that decides whether a new thread
+      // gets the server used to wait in the drawer.
+      const article = await findRow("Datadog");
+      expect(
+        article.querySelector(".settings-mcp-row__toggle")?.getAttribute("aria-expanded"),
+      ).toBe("false");
+      const row = within(article);
+      const enabled = row.getByRole("switch", { name: "Enable Datadog" });
       const newThreads = row.getByRole("switch", {
-        name: "Select Datadog for new threads",
+        name: "Turn Datadog on in new threads",
       });
-      expect(offer).toBeChecked();
+      expect(enabled).toBeChecked();
       expect(newThreads).not.toBeChecked();
-      expect(row.getByText("Offer to threads")).toBeInTheDocument();
-      expect(row.getByText("Select for new threads")).toBeInTheDocument();
+      expect(row.getByText("Enabled")).toBeInTheDocument();
+      expect(row.getByText("In new threads")).toBeInTheDocument();
+      expect(row.getByText(/^Off in new threads/)).toBeInTheDocument();
 
       fireEvent.click(newThreads);
       await waitFor(() => {
@@ -1431,7 +1439,7 @@ describe("PluginsSettings", () => {
       // running thread quietly gaining a server.
       expect(
         await screen.findByText(
-          "New threads start with Datadog selected. Existing threads are unchanged.",
+          "New threads start with Datadog on. Existing threads keep their own choice.",
         ),
       ).toBeInTheDocument();
       expect(api.setMcpConnectionEnabled).not.toHaveBeenCalled();
@@ -1637,7 +1645,7 @@ describe("PluginsSettings", () => {
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
       const row = openDrawer(await findLinearRow());
-      expect(within(row).getByText(/Offer this connection to threads/)).toBeInTheDocument();
+      expect(within(row).getByText(/Enable this connection to attach older ones/)).toBeInTheDocument();
       expect(within(row).queryByText(/download through this connection/)).toBeNull();
     });
 
@@ -1655,7 +1663,7 @@ describe("PluginsSettings", () => {
       expect(within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
       })).toBeChecked();
-      expect(within(row).queryByRole("switch", { name: "Offer Linear to threads" })).toBeNull();
+      expect(within(row).queryByRole("switch", { name: "Enable Linear" })).toBeNull();
       expect(within(row).getByText(/Sign in to Linear to attach older ones/)).toBeInTheDocument();
     });
 
@@ -1668,7 +1676,7 @@ describe("PluginsSettings", () => {
 
       const row = openDrawer(await findLinearRow());
       expect(within(row).getByText(/Turn on the managed MCP gateway/)).toBeInTheDocument();
-      expect(within(row).queryByText(/Offer this connection to threads/)).toBeNull();
+      expect(within(row).queryByText(/Enable this connection to attach/)).toBeNull();
     });
 
     it("offers no Linear setting without a Linear connection that reports it", async () => {
@@ -1718,7 +1726,7 @@ describe("PluginsSettings", () => {
       });
     });
 
-    it("says a connection waiting on a sign-in is skipped for now", async () => {
+    it("says a connection waiting on a sign-in needs it, not that new threads get it", async () => {
       const api = managedApi([
         managed({
           selectForNewThreads: true,
@@ -1727,21 +1735,17 @@ describe("PluginsSettings", () => {
       ]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(openDrawer(await findRow("Datadog")));
+      const row = within(await findRow("Datadog"));
       // The preference stands, but seeding skips a connection whose sign-in
-      // stopped working, so the hint must not promise the next thread it.
+      // stopped working, so the row must not promise the next thread it.
       expect(
-        row.getByRole("switch", { name: "Select Datadog for new threads" }),
+        row.getByRole("switch", { name: "Turn Datadog on in new threads" }),
       ).toBeChecked();
-      expect(
-        row.getByText("New threads skip it until it is signed in again."),
-      ).toBeInTheDocument();
-      expect(
-        row.queryByText(/New threads start with it selected/),
-      ).not.toBeInTheDocument();
+      expect(row.getByText(/Authorize this connection again/)).toBeInTheDocument();
+      expect(row.queryByText(/On in every new thread/)).not.toBeInTheDocument();
     });
 
-    it("never shows a parked connection as selected for new threads", async () => {
+    it("keeps a disabled connection's new-thread choice in view, dimmed, for when it comes back", async () => {
       const api = managedApi([
         managed({ enabled: false, selectForNewThreads: true }),
       ]);
@@ -1750,17 +1754,18 @@ describe("PluginsSettings", () => {
         render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
       });
 
-      const row = within(openDrawer(await findRow("Datadog")));
+      const row = within(await findRow("Datadog"));
       const newThreads = row.getByRole("switch", {
-        name: "Select Datadog for new threads",
+        name: "Turn Datadog on in new threads",
       });
-      // The preference is kept for when the connection is offered again, but
-      // a parked connection is not seeded -- `On` here would be a promise the
-      // next thread breaks.
-      expect(newThreads).not.toBeChecked();
+      // Enabling the connection again brings this choice back, so it shows
+      // as stored, dimmed beside the Enabled switch that holds it. Shown off,
+      // it would turn itself on when the connection came back.
+      expect(newThreads).toBeChecked();
       expect(newThreads).toBeDisabled();
-      expect(row.getByText("Offer it to threads first.")).toBeInTheDocument();
-      expect(row.getByText("Parked")).toBeInTheDocument();
+      expect(row.getByRole("switch", { name: "Enable Datadog" })).not.toBeChecked();
+      expect(row.getByText("Disabled")).toBeInTheDocument();
+      expect(row.getByText(/until you enable it again/)).toBeInTheDocument();
     });
   });
 });
@@ -2160,6 +2165,185 @@ describe("PluginsSettings GitHub connection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("a Suggested row set up here", () => {
+    let scrolled: Element[];
+    let originalScrollIntoView: typeof Element.prototype.scrollIntoView;
+    beforeEach(() => {
+      scrolled = [];
+      originalScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function (this: Element) {
+        scrolled.push(this);
+      };
+    });
+    afterEach(() => {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    });
+
+    /** Boat under Suggested until `connected`, then in Installed. */
+    function boatApi(overrides: Partial<Record<string, unknown>> = {}) {
+      const state: { cli: boolean; connected: boolean; signIn?: BoatSignInProgress } = {
+        cli: false,
+        connected: false,
+      };
+      const boat = () => status({
+        id: "builtin:boat",
+        displayName: "Boat",
+        kind: "boat",
+        authMode: "api_key",
+        serverUrl: "https://api.boat.example",
+        enabled: false,
+        configured: state.connected,
+        state: state.connected ? "ready" : "disconnected",
+        boatCliAvailable: state.cli,
+        ...(state.signIn ? { boatSignIn: state.signIn } : {}),
+      });
+      const desktopApi = githubApi({
+        listMcpConnections: vi.fn(async () => ({ connections: [status(), boat()] })),
+        connectBoat: vi.fn(async () => {
+          state.connected = true;
+          return { connectionId: "builtin:boat", connection: boat() };
+        }),
+        // Starting only issues the code; the sign-in ends on Boat's page.
+        startBoatSignIn: vi.fn(async () => {
+          state.signIn = { state: "waiting", method: "github", userCode: "ABCD-1234", expiresAt: Date.now() + 600_000 };
+        }),
+        setMcpConnectionEnabled: vi.fn(async () => undefined),
+        ...overrides,
+      });
+      return { desktopApi, state };
+    }
+
+    /** Reload the list for an unrelated reason, as another switch does. */
+    async function reloadFromElsewhere(): Promise<void> {
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await settleReveal();
+    }
+
+    /** A reveal lands an effect or two after the row does; let it. */
+    async function settleReveal(): Promise<void> {
+      for (let tick = 0; tick < 3; tick += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    }
+
+    function boatRow(): HTMLElement | null {
+      return document.querySelector<HTMLElement>("[data-connection-id='builtin:boat']");
+    }
+
+    // Set up, the row leaves Suggested for its place in Installed, far above.
+    // The key form vanished and the pane stayed put, so nothing on screen said
+    // where Boat went.
+    it("follows Boat up into Installed and lands on its Enabled switch", async () => {
+      const { desktopApi } = boatApi();
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.change(await screen.findByLabelText("Boat API key"), {
+        target: { value: "boat_fixturekey123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Connect with key" }));
+
+      const row = await waitFor(() => {
+        const element = boatRow();
+        expect(element).toHaveClass("settings-mcp-row--revealed");
+        return element!;
+      });
+      expect(scrolled).toContain(row);
+      expect(document.activeElement).toBe(
+        within(row).getByRole("switch", { name: "Enable Boat" }),
+      );
+      expect(
+        screen.getByText(/Turn on Enabled to let threads use it\./),
+      ).toBeInTheDocument();
+    });
+
+    it("leaves the pane alone when a row it was not asked about sets itself up", async () => {
+      const { desktopApi, state } = boatApi();
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+      await screen.findByLabelText("Boat API key");
+
+      // Set up somewhere else, then picked up by a reload this pane made for
+      // its own reasons.
+      state.connected = true;
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await waitFor(() => {
+        expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      });
+      await settleReveal();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+
+    // A rejected key ends the setup started here. Boat set up some other way
+    // later must not pull the pane, and focus, away from what is open then.
+    it("lets go of a setup that failed", async () => {
+      const { desktopApi, state } = boatApi({
+        connectBoat: vi.fn(async () => {
+          throw new Error("Boat rejected that key.");
+        }),
+      });
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.change(await screen.findByLabelText("Boat API key"), {
+        target: { value: "boat_fixturekey123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Connect with key" }));
+      expect(await screen.findByText("Boat rejected that key.")).toBeInTheDocument();
+
+      state.connected = true;
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await waitFor(() => {
+        expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      });
+      await settleReveal();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+
+    it("follows a browser sign-in that completes", async () => {
+      const { desktopApi, state } = boatApi();
+      state.cli = true;
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+      expect(await screen.findByText("ABCD-1234")).toBeInTheDocument();
+
+      state.signIn = undefined;
+      state.connected = true;
+      await reloadFromElsewhere();
+      await waitFor(() => expect(boatRow()).toHaveClass("settings-mcp-row--revealed"));
+      expect(scrolled).toContain(boatRow());
+    });
+
+    // Starting a browser sign-in only fetches the code, so its promise
+    // resolves long before the sign-in can fail. Found by modeling the
+    // follow: a failed or cancelled sign-in kept Boat followed, and Boat set
+    // up later from another window pulled this pane to it.
+    it.each([
+      ["fails", { state: "failed", error: "Boat sign-in expired." } as const],
+      ["is cancelled", undefined],
+    ])("lets go of a browser sign-in that %s", async (_label, ended) => {
+      const { desktopApi, state } = boatApi();
+      state.cli = true;
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+      expect(await screen.findByText("ABCD-1234")).toBeInTheDocument();
+
+      state.signIn = ended;
+      await reloadFromElsewhere();
+      expect(screen.queryByText("ABCD-1234")).not.toBeInTheDocument();
+
+      state.signIn = undefined;
+      state.connected = true;
+      await reloadFromElsewhere();
+      expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
   });
 
   it("offers GitHub for its hosted URL, then tests and adds it with the defaults", async () => {

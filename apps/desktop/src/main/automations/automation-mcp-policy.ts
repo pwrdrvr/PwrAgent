@@ -48,7 +48,7 @@ export function selectAutomationMcpServers(
     else selected.add(server);
   }
   if (unknown.length) {
-    throw new Error(`Automation MCP servers are not configured for the Agent: ${unknown.join(", ")}. Check the Agent's MCP settings, or turn on Offer to threads for a gateway connection in Settings → Plugins & MCPs → MCP Gateway.`);
+    throw new Error(`Automation MCP servers are not configured for the Agent: ${unknown.join(", ")}. Check the Agent's MCP settings, or enable a gateway connection in Settings → Plugins & MCPs → MCP Gateway.`);
   }
   if (ambiguous.length) {
     throw new Error(`Automation MCP server names match multiple connections: ${ambiguous.join(", ")}. Select the exact server identity.`);

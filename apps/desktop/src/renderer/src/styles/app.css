@@ -26217,15 +26217,23 @@ button.stack-display__thread,
   justify-content: flex-end;
 }
 
-/* Offer, the policy switch flipped most, stays on the row itself. */
+/* Enabled and In new threads, the switches that decide whether threads get
+   the connection, stay on the row itself. */
 .settings-mcp-row__offer {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 14px;
   margin-left: 6px;
   padding-left: 12px;
   border-left: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-row__offer-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .settings-mcp-row__offer-label {

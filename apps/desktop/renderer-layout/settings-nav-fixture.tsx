@@ -199,6 +199,13 @@ function checkMcpGatewayInvariants() {
     const control = item.querySelector<HTMLElement>(":scope > [role=switch]");
     if (control) ends.push([item, control]);
   }
+  // A row's own thread switches, Enabled then In new threads: the last ends
+  // the row's header line, wrapped under the name or beside it.
+  for (const main of section.querySelectorAll<HTMLElement>("article.settings-mcp-row .settings-mcp-row__main")) {
+    const switches = main.querySelectorAll<HTMLElement>(".settings-mcp-row__offer [role=switch]");
+    const last = switches[switches.length - 1];
+    if (last) ends.push([main, last]);
+  }
   for (const [row, control] of ends) {
     const style = getComputedStyle(row);
     const rowRight = row.getBoundingClientRect().right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
