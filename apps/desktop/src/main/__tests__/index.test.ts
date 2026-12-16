@@ -863,6 +863,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     refreshProvidersAtStartup: refreshProvidersAtStartupMock,
     scheduleTokenMiserLegacyCleanup: scheduleTokenMiserLegacyCleanupMock,
     setMessagingAgentToolService: setMessagingAgentToolServiceMock,
+    setEmbeddingAgentTool: vi.fn(),
     setMessagingWorkingUpdatesSettings: setMessagingWorkingUpdatesSettingsMock,
     setPwrAgentAppManagementHandler: setPwrAgentAppManagementHandlerMock,
     getAppManagementRuntimeId: vi.fn(() => "fixture-runtime"),
@@ -1048,6 +1049,7 @@ describe("bootstrapApp", async () => {
       return [name];
     });
     const handlers = [
+      "registry.setEmbeddingAgentTool",
       "registry.setCreationNavigationReader",
       "federation.setRemoteProjectService",
       ...coreHandlers,
