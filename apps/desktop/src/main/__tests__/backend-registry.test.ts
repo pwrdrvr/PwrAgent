@@ -117,6 +117,7 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import { type CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
 import { GitDirectoryService } from "../app-server/git-directory-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { loadSidebarNavigationQueryIndex, readCreationNavigationIndex } from "../app-server/navigation-query-source";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { AcpSessionStore } from "../storage/acp-session-store";
@@ -5715,6 +5716,69 @@ describe("DesktopBackendRegistry", () => {
       expect(response).not.toHaveProperty("pinnedRank");
     }
     await registry.close();
+  });
+
+  it.each([
+    { atFinalization: "checking", anotherRoot: false },
+    { atFinalization: "ready", anotherRoot: false },
+    { atFinalization: "ready", anotherRoot: true },
+  ])("uses complete owner coverage at launchpad finalization ($atFinalization, another root: $anotherRoot)", async ({ atFinalization, anotherRoot }) => {
+    const directoryPath = expectedDir(path.join(os.tmpdir(), "pwragent-startup-all-pinned"));
+    const directoryKey = `directory:${directoryPath}`;
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const store = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore").mockReturnValue(overlayStore);
+    const keptRank = String(-(2 ** 40));
+    await overlayStore.setThreadPin({ backend: "codex", threadId: "kept", pinnedRank: keptRank });
+    await overlayStore.setThreadPin({ backend: "codex", threadId: "existing", pinnedRank: "1024" });
+    const threads = ["kept", "existing"].map((id) => ({
+      id, title: id, titleSource: "explicit" as const, source: "codex" as const, updatedAt: 1000,
+      linkedDirectories: [{ id: directoryKey, kind: "local" as const, label: "Project", path: directoryPath }],
+    }));
+    const client = new MockBackendClient({ threads });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
+    registry.markStartupProviderRefreshPending();
+    const remember = vi.spyOn(registry, "rememberNavigationVisibilityIndex");
+    const reading = Promise.withResolvers<void>();
+    registry.setCreationNavigationReader((signal) => {
+      reading.resolve();
+      return readCreationNavigationIndex(registry, signal);
+    });
+    try {
+      const sidebar = await loadSidebarNavigationQueryIndex({ registry, callerReason: "renderer-navigation-query" });
+      expect(sidebar.coverage?.state).toBe("checking");
+      expect(sidebar.directories).toContainEqual(expect.objectContaining({ key: directoryKey }));
+      expect(sidebar.threads.map(({ pinnedRank }) => pinnedRank).sort()).toEqual([keptRank, "1024"]);
+      expect(remember).not.toHaveBeenCalled();
+
+      const allowProjection = Promise.withResolvers<void>();
+      const readGitStatus = overlayStore.readDirectoryGitStatusCache.bind(overlayStore);
+      vi.spyOn(overlayStore, "readDirectoryGitStatusCache").mockImplementation(async () => {
+        await allowProjection.promise;
+        return readGitStatus();
+      });
+      if (anotherRoot) threads.push({ ...threads[0]!, id: "unpinned", title: "Unpinned root" });
+      if (atFinalization === "ready") await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      const starting = registry.startThread({ backend: "codex", cwd: directoryPath, directoryKey });
+      try {
+        expect(await Promise.race([reading.promise.then(() => "reading"), starting.then(() => "started")])).toBe("reading");
+      } finally {
+        allowProjection.resolve();
+        if (atFinalization === "checking") await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      }
+      const response = await starting;
+
+      // Only the complete project can say whether Unpinned is empty.
+      const rank = anotherRoot ? undefined : "0";
+      expect(response.pinnedRank).toBe(rank);
+      const overlays = await overlayStore.getThreadOverlayStates({ backend: "codex", threadIds: ["kept", "existing", response.threadId] });
+      expect([overlays.kept?.pinnedRank, overlays[response.threadId]?.pinnedRank, overlays.existing?.pinnedRank])
+        .toEqual([keptRank, rank, "1024"]);
+    } finally {
+      await registry.close();
+      store.mockRestore();
+      db.close();
+    }
   });
 
   it("bounds SQLite writes when creating a thread in an all-pinned project", async () => {

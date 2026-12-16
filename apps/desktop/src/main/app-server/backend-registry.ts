@@ -1410,6 +1410,11 @@ export class DesktopBackendRegistry {
     string,
     CreatedThreadDirectoryVisibility
   >();
+  private readCreationNavigation?: (signal: AbortSignal) => Promise<{
+    directories: NavigationDirectorySummary[];
+    threads: NavigationThreadSummary[];
+  } | undefined>;
+  private readonly creationVisibilityRows = new WeakMap<NavigationThreadSummary[], ReadonlyMap<string, NavigationThreadSummary>>();
   private navigationDirectoriesByKey = new Map<
     string,
     NavigationDirectorySummary
@@ -4264,6 +4269,10 @@ export class DesktopBackendRegistry {
     this.rememberNavigationVisibilityIndex(snapshot);
   }
 
+  setCreationNavigationReader(read: NonNullable<DesktopBackendRegistry["readCreationNavigation"]>): void {
+    this.readCreationNavigation = read;
+  }
+
   rememberNavigationVisibilityIndex(snapshot: {
     threads: NavigationThreadSummary[];
     directories: NavigationDirectorySummary[];
@@ -4282,19 +4291,7 @@ export class DesktopBackendRegistry {
       }
       return;
     }
-    // Key each thread the way `directory.threadKeys` names it. A remote row
-    // pinned into a local directory is listed there under its federated key,
-    // so keying everything locally made every remote pin invisible to the
-    // visibility facts below — and a directory whose only pins are a peer's
-    // rows would report having none.
-    const threadsByKey = new Map(
-      snapshot.threads.map((thread) => [
-        thread.federation?.ref
-          ? federatedThreadIdentityKey(thread.federation.ref)
-          : buildThreadIdentityKey(thread.source, thread.id),
-        thread,
-      ]),
-    );
+    const threadsByKey = this.creationVisibilityRowsByKey(snapshot.threads);
     this.createdThreadDirectoryVisibility = new Map(snapshot.directories.map((directory) =>
       [directory.key, this.readCreatedThreadDirectoryVisibility(directory, threadsByKey)]));
     this.navigationDirectoriesByKey = new Map(
@@ -4303,6 +4300,17 @@ export class DesktopBackendRegistry {
     // Forge Automation files each thread under the project this complete
     // scan shows it in, worktrees included.
     getProjectForgeAutomationIndex().rememberDirectories(snapshot.directories);
+  }
+
+  private creationVisibilityRowsByKey(threads: NavigationThreadSummary[]): ReadonlyMap<string, NavigationThreadSummary> {
+    const cached = this.creationVisibilityRows.get(threads);
+    if (cached) return cached;
+    // Directory membership names mounted peer pins by their federated key.
+    const rows = new Map(threads.map((thread) => [thread.federation?.ref
+      ? federatedThreadIdentityKey(thread.federation.ref)
+      : buildThreadIdentityKey(thread.source, thread.id), thread]));
+    this.creationVisibilityRows.set(threads, rows);
+    return rows;
   }
 
   private readCreatedThreadDirectoryVisibility(
@@ -11345,12 +11353,25 @@ export class DesktopBackendRegistry {
         });
       }
       const checkoutGroups = this.overlayStore.readProjectCheckoutGroups?.();
-      const { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
+      let { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
       if (!directoryKey) return {};
       // The bounded sidebar uses the saved fold even when the owner has no
       // complete navigation inventory or an old scan is still in flight.
       const overlay = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
-      const collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
+      let collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
+      if (!collapsed && !parentThreadId && params.directoryKey && this.readCreationNavigation) {
+        // A launchpad can open from saved sidebar rows while startup discovery
+        // or a newer owner scan is still running. Empty Unpinned requires a
+        // current owner observation; the saved fold above can stand on its own.
+        const projectKey = directoryKey;
+        const index = await this.readCreationNavigation(AbortSignal.timeout(5_000));
+        const current = index?.directories.find((entry) => entry.key === projectKey || entry.caseAliasKeys?.includes(projectKey));
+        if (!index || !current) return {};
+        directoryKey = current.key;
+        directory = this.readCreatedThreadDirectoryVisibility(current, this.creationVisibilityRowsByKey(index.threads));
+        const saved = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
+        collapsed = saved?.directoryThreadsCollapsed ?? directory.directoryThreadsCollapsed;
+      }
       if (!collapsed && !directory?.hasPinnedTopLevelThread) return {};
 
       // A sub-thread renders inside its group, so what has to be visible is the
