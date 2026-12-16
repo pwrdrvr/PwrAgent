@@ -1323,9 +1323,16 @@ for (const padding of REMOUNT_SCROLLER_PADDINGS) {
         await document.fonts.ready;
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       });
-      const after = (await rowBox(anchoredId))!;
-      expect(after.height).toBeLessThan(before.height);
-      expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(WHOLE_PIXEL_SNAP);
+      // The font's reflow reaches the anchor through ResizeObserver and a
+      // window commit, which a loaded runner can deliver after these frames.
+      await expect.poll(async () => {
+        const after = (await rowBox(anchoredId))!;
+        const drift = after.top - before.top;
+        return {
+          shrank: after.height < before.height,
+          drift: Math.abs(drift) <= WHOLE_PIXEL_SNAP ? "within one pixel snap" : drift,
+        };
+      }).toEqual({ shrank: true, drift: "within one pixel snap" });
     } finally {
       releaseFonts();
     }
