@@ -273,3 +273,21 @@ it("protects recently consulted decisions from a pending archival plan and never
     clock.mockRestore();
   }
 });
+
+it("isolates failed feedback eviction at capacity from unrelated reads and writes", async () => {
+  const read = { action: "read_note", noteId: "one" };
+  const index = { action: "read_index" };
+  const write = { action: "write_note", noteId: "one", content: "useful" };
+  const targets = Array.from({ length: 66 }, (_, i) => ({ ...role, key: "role-" + i }));
+  for (const target of targets) await store.access(target, write, authorize);
+  for (const target of targets.slice(0, 64)) await store.access(target, read, authorize);
+  const first = path.join(root, "roles", "role-0", "memory", "index.md");
+  await rm(first);
+  await symlink(root, first);
+  expect(await store.access(targets[64]!, index, authorize)).toMatchObject({ content: "" });
+  expect(await store.access(targets[64]!, read, authorize)).toMatchObject({ usage: { readCount: 1 } });
+  expect(await store.access(targets[65]!, { action: "write_index", content: "saved" }, authorize)).toMatchObject({ content: "saved" });
+  expect(store["feedback"].size).toBeLessThanOrEqual(64);
+  await store.drainMutations();
+  expect(store["feedback"].size).toBe(0);
+});

@@ -2212,7 +2212,12 @@ export class DesktopBackendRegistry {
     return this.threadInspectionTools.mutateThreadParentV1(request);
   }
 
-  private readonly scopedMemory = new ScopedMemoryStore(undefined, () => this.assertThreadOwnership());
+  private readonly scopedMemory = new ScopedMemoryStore(
+    undefined, () => this.assertThreadOwnership(), undefined,
+    // Feedback can finish during shutdown, while admission is still held.
+    // It must never open or renew a lease on behalf of a passive viewer.
+    () => !this.ownerAdmission || this.ownerAdmission.hasOwnership?.() === true,
+  );
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
   readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject }, preview) => {
@@ -4196,6 +4201,11 @@ export class DesktopBackendRegistry {
     if (refusal) throw new Error(refusal.message);
   }
 
+  async committedHandoffDirectory(backend: AppServerBackendKind, threadId: string) {
+    const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
+    return overlay?.extraLinkedDirectories.find(isHandoffDirectory);
+  }
+
   /**
    * The committed handoff owns the thread's project even while a cached
    * provider summary still names its previous workspace.
@@ -4204,8 +4214,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     threadId: string,
   ): Promise<LinkedDirectorySummary | undefined> {
-    const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
-    const handoff = overlay?.extraLinkedDirectories.find(isHandoffDirectory);
+    const handoff = await this.committedHandoffDirectory(backend, threadId);
     if (handoff) return handoff;
     const pending = this.pendingStartedThreads.get(
       buildThreadIdentityKey(backend, threadId),

@@ -223,3 +223,27 @@ it("budgets exact PWR-847 prefixes and grants no external permission", async () 
     expect(sizes.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(32768);
   }
 });
+
+it("only rewrites bullet pointers and preserves URLs and colon prose on expiry or merge", async () => {
+  const { recallMemory } = await import("../memory-recall");
+  const prose = ["https://example.com", "- https://example.org", "status: continue", "status:ready", "https: documentation"];
+  const index = [...prose, "- https: reference", "* status: plan"].join("\n");
+  const source = { index, archive: "", notes: [note("https", "secure", 0), note("status", "running", 0)] };
+  expect(consolidateMemory(source, now).snapshot.index).toBe(prose.join("\n"));
+  expect((await recallMemory(source, "unrelated", now, true)).content).toBe(prose.join("\n"));
+  source.notes.push(note("web", "secure"), note("task", "running"));
+  expect(consolidateMemory(source, now).snapshot.index).toBe([...prose, "- web: reference", "* task: plan"].join("\n"));
+});
+
+it("treats sentence periods symmetrically and preserves identifier and path punctuation", async () => {
+  const { recallMemory } = await import("../memory-recall");
+  for (const token of ["Neptune", "src/API.ts", "v1.2.3", ".env.local", "../work/file.ts"]) {
+    for (const [suffix, ending] of [[".", ""], ["", "."], ["...", "."]]) {
+      const snapshot = { index: "", archive: "", notes: [
+        note("correct", "Deploy " + token + suffix), note("other", "Deploy " + token + ".bak"),
+      ] };
+      const result = await recallMemory(snapshot, token + ending, now, false);
+      expect(result.hits).toEqual(["correct"]);
+    }
+  }
+});

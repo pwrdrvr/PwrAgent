@@ -49,10 +49,11 @@ export class DesktopAssignedAgents {
   }
 
   private async project(ref: TaskThread) {
-    // Discovery may replace the checkout path with the repository root in
-    // primary.path. Keep the owner's project key across that transition.
-    const summary = this.host.getCachedNavigationThread(ref) ?? await this.host.readMemoryThreadSummary(ref);
-    const primary = summary?.linkedDirectories[0];
+    // A committed move outranks both cold and enriched provider summaries.
+    // Without a move, keep the project key across worktree discovery.
+    const handoff = await this.host.committedHandoffDirectory(ref.backend, ref.threadId);
+    const summary = handoff ? undefined : this.host.getCachedNavigationThread(ref) ?? await this.host.readMemoryThreadSummary(ref);
+    const primary = handoff ?? summary?.linkedDirectories[0];
     const key = summary?.projectKey ?? primary?.worktreePath ?? primary?.path;
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
   }

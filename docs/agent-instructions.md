@@ -323,8 +323,9 @@ the assigned turn and checks it against the current definition on access.
 A new isolated run shares the role's notes. A singleton keeps them on reuse.
 Permanent thread deletion removes its assignment and leaves shared files
 intact. Deleting and recreating a definition gives it a new identity.
-Project memory uses the same owner project key as assigned role dispatch.
-If the key is absent, the primary checkout path identifies the project.
+Project memory and assigned role dispatch follow the committed workspace
+handoff even while the provider reports the old checkout. Otherwise they
+use the owner's project key, falling back to the primary checkout path.
 Discovering a worktree's parent repository keeps that checkout's identity.
 
 The active profile holds one Markdown snapshot under
@@ -334,6 +335,9 @@ a digest of the definition ID to separate same-named project overrides on
 case-insensitive disks. The first section holds the index. Length-delimited
 note and archive sections follow it so a rename can apply a plan atomically.
 Edit through **Thread info → Agent → Memory** to preserve the section lengths.
+Use `- note-id: description` or `* note-id: description` for index references.
+The bullet and the space after the colon distinguish references from URLs
+and plain labels during consolidation and startup recall.
 At dispatch, each backend includes task-specific excerpts from the current
 role and project alongside the private index. The complete encoded block
 fits in 8 KiB, reserving half the payload for thread memory and a quarter
@@ -350,9 +354,11 @@ discards vectors after ranking and keeps lexical matches on failure.
 
 The optional usage section stores counts and last timestamps for note reads
 and selected excerpts. It contains no query text. Listing and previewing
-never count as use. The owner batches hits for up to 30 seconds, folds them
-into the next edit and flushes pending batches on shutdown. A crash can
-lose recent hits. Replacing a note resets its counters.
+never count as use. Only a runtime that already owns the profile records
+hits. A passive read leaves the lease untouched. The owner batches hits
+for up to 30 seconds, folds them into the next edit and flushes pending
+batches before releasing ownership. A crash or failed eviction at the
+64-scope limit can lose recent hits. Replacing a note resets its counters.
 
 An assigned tool allowlist must include `agent_memory`. Agent writes to
 shared memory require Full Access. The operator can protect a note by putting

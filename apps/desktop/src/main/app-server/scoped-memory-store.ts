@@ -173,6 +173,7 @@ function safe(data: string) {
   return data;
 }
 
+const maxPendingScopes = 64;
 type Feedback = { parts: string[]; revision: string; usage: Map<string, MemoryUsage> };
 
 function overlay(snapshot: Stored, feedback?: Feedback) {
@@ -192,6 +193,7 @@ export class ScopedMemoryStore {
     private readonly root = resolveActiveProfilePath("state"),
     private readonly assertOwner: () => void = () => {},
     private readonly embeddings?: MemoryEmbeddingPort,
+    private readonly ownsFeedback: () => boolean = () => true,
   ) {}
 
   private async flush(key: string) {
@@ -207,8 +209,7 @@ export class ScopedMemoryStore {
           const snapshot = decode(raw.content);
           overlay(snapshot, batch);
           const data = safe(encode(snapshot));
-          this.assertOwner();
-          await writeDocument(file, data);
+          if (this.ownsFeedback()) await writeDocument(file, data);
         }
       }
       this.feedback.delete(key);
@@ -247,8 +248,14 @@ export class ScopedMemoryStore {
     const parts = [target.scope + "s", memorySegment(target.key), "memory"];
     const key = path.join(this.root, ...parts);
     const read = isAgentMemoryRead(args);
-    if (this.feedback.size >= 64 && !this.feedback.has(key)) {
-      await this.flush(this.feedback.keys().next().value!);
+    // Never hold two scope locks. A failed batch must not block subsequent
+    // requests, and list/index operations need no space for feedback.
+    if ((args.action === "read_note" || args.action === "recall")
+      && this.feedback.size >= maxPendingScopes && !this.feedback.has(key)) {
+      const [oldest, batch] = this.feedback.entries().next().value!;
+      await this.flush(oldest).catch(() => {
+        if (this.feedback.get(oldest) === batch) this.feedback.delete(oldest);
+      });
     }
     const work = locks.run(key, async (): Promise<AgentMemoryResult> => {
       await authorize();
@@ -262,7 +269,9 @@ export class ScopedMemoryStore {
       overlay(snapshot, this.feedback.get(key));
 
       const record = (ids: string[], kind: "read" | "recall") => {
-        if (!ids.length || !raw?.exists) return;
+        if (!ids.length || !raw?.exists || !this.ownsFeedback()) return;
+        // Concurrent reads can fill the slot between eviction and admission.
+        if (!this.feedback.has(key) && this.feedback.size >= maxPendingScopes) return;
         const selected = new Set(ids);
         const batch = this.feedback.get(key) ?? { parts, revision: raw.revision, usage: new Map<string, MemoryUsage>() };
         const now = Date.now();

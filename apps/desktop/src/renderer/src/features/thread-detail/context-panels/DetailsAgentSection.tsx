@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useId, useState } from "react";
 import type { AgentMemoryArgs } from "@pwragent/shared/contracts/agent-memory";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import { AgentMemoryPanel, type AgentMemoryScope } from "./AgentMemoryPanel";
 import { SaveAgentPresetButton } from "./SaveAgentPresetButton";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -147,6 +148,7 @@ export const DetailsAgentSection = memo(function DetailsAgentSection(props: Deta
         <AgentMemoryPanel key={JSON.stringify([instanceId, source, id])}
           access={accessMemory}
           projectLabel={formatMemoryProjectLabel(props.thread)}
+          projectIdentity={readMemoryProjectIdentity(props.thread)}
           canEdit={!federation || federation.capabilities?.includes("turn_control") === true} />
       ) : null}
       {props.thread.agent && props.desktopApi && !instanceId && !readRendererFederationTarget() ? (
@@ -183,6 +185,18 @@ export const DetailsAgentSection = memo(function DetailsAgentSection(props: Deta
     </section>
   );
 });
+
+/**
+ * Which project's memory the owner serves for this thread, resolved as main
+ * resolves it: a committed handoff's checkout, else the project key, else the
+ * primary checkout. Labels never count, so a rename keeps Project drafts.
+ */
+function readMemoryProjectIdentity(thread: NavigationThreadSummary): string {
+  const handoff = thread.linkedDirectories.find(isWorkspaceHandoffDirectory);
+  if (handoff) return handoff.worktreePath ?? handoff.path;
+  const primary = thread.linkedDirectories[0];
+  return thread.projectKey ?? primary?.worktreePath ?? primary?.path ?? "";
+}
 
 /** The project a thread shares Project memory with, named as its directory row is. */
 function formatMemoryProjectLabel(thread: NavigationThreadSummary): string | undefined {

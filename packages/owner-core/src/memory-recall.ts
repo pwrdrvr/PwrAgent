@@ -1,5 +1,5 @@
 import {
-  clip, escapedClip, memoryActivity, protectedMemory, sanitizeMemory, SHARED_CONTEXT_BYTES, type MemorySnapshot,
+  clip, escapedClip, memoryActivity, memoryPointer, protectedMemory, sanitizeMemory, SHARED_CONTEXT_BYTES, type MemorySnapshot,
 } from "./memory-consolidation";
 
 // Structural consumer of PWR-847. Only a trusted owner may inject an opted-in
@@ -13,7 +13,13 @@ export interface MemoryEmbeddingPort {
 
 type Candidate = { id?: string; text: string; boost: number; score: number; offset: number };
 const words = /[\p{L}\p{N}_./-]+/gu;
-const terms = (value: string) => value.match(words)?.filter((w) => /[\p{L}\p{N}]/u.test(w)) ?? [];
+// Strip sentence endings on both sides without splitting paths or versions.
+function lexicalToken(word: string) {
+  let end = word.length;
+  while (end && word[end - 1] === ".") end--;
+  return word.slice(0, end);
+}
+const terms = (value: string) => value.match(words)?.map(lexicalToken).filter((w) => /[\p{L}\p{N}]/u.test(w)) ?? [];
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 
 function candidates(snapshot: MemorySnapshot, now: number, startup: boolean) {
@@ -34,8 +40,8 @@ function candidates(snapshot: MemorySnapshot, now: number, startup: boolean) {
     notes.push({ id, text, boost, score: 0, offset: 0 });
   }
   const index = sanitizeMemory(snapshot.index).split("\n").filter((line) => {
-    const pointer = /^\s*(?:[-*]\s+)?([a-z0-9][a-z0-9-]{0,63}):/.exec(line);
-    return !pointer || !expired.has(pointer[1]!);
+    const pointer = memoryPointer(line);
+    return !pointer || !expired.has(pointer[2]!);
   });
   const lines = index.filter(Boolean).map((text) => ({ text, boost: protectedMemory(text) ? 1.5 : 1, score: 0, offset: 0 }));
   return { index, items: notes.concat(lines) };
@@ -53,7 +59,7 @@ function lexical(items: Candidate[], query: string) {
     const text = item.id ? item.id + " " + item.text : item.text;
     for (const match of text.matchAll(words)) {
       length++;
-      const token = match[0];
+      const token = lexicalToken(match[0]);
       const term = token.toLowerCase();
       if (!wanted.has(term)) continue;
       if (!counts.size) item.offset = Math.max(0, match.index - (item.id?.length ?? -1) - 1);

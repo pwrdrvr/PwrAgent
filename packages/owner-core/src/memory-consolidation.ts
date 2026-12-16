@@ -68,6 +68,12 @@ function fingerprint(text: string): string {
 // alternatives for the operator, never authorize deleting an entry.
 const exact = (text: string) => text.replaceAll("\r\n", "\n");
 
+// Only the documented Markdown bullet form "- note-id: description"
+// references a note. Plain labels and URI schemes are ordinary index text.
+export function memoryPointer(line: string) {
+  return /^([ \t]*[-*][ \t]+)([a-z0-9][a-z0-9-]{0,63})(?=:[ \t]+)/.exec(line);
+}
+
 function compactIndex(
   index: string, seen: Map<string, string | null>, pointers: Map<string, string | null>,
   suggest: (value: string, file: string) => void,
@@ -88,7 +94,7 @@ function compactIndex(
     if (budget <= 0) continue;
     // The standard index format is "- note-id: description". Keep
     // pointers live when their target was merged into another note.
-    const pointer = /^(\s*(?:[-*]\s+)?)([a-z0-9][a-z0-9-]{0,63})(?=:)/.exec(line);
+    const pointer = memoryPointer(line);
     const target = pointer ? pointers.get(pointer[2]!) : undefined;
     if (target === null) continue;
     const updated = target && pointer ? pointer[1] + target + line.slice(pointer[0].length) : line;

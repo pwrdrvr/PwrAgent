@@ -80,11 +80,17 @@ function formatByteDelta(before: number, after: number): string {
   return delta === 0 ? "No size change" : `${delta < 0 ? "−" : "+"}${formatBytes(Math.abs(delta))}`;
 }
 
-export function AgentMemoryPanel({ access, canEdit, projectLabel }: {
+export function AgentMemoryPanel({ access, canEdit, projectLabel, projectIdentity }: {
   access: AgentMemoryAccess;
   canEdit: boolean;
   /** The project this thread shares Project memory with. */
   projectLabel?: string;
+  /**
+   * Which project's memory the owner serves for this thread. When it changes,
+   * the Project editor starts over: its content, revision, preview and draft
+   * belong to the previous project and must never be saved into the next one.
+   */
+  projectIdentity?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<AgentMemoryScope>("thread");
@@ -118,7 +124,9 @@ export function AgentMemoryPanel({ access, canEdit, projectLabel }: {
           </div>
           {visited.map((entry) => (
             <div key={entry} hidden={entry !== scope}>
-              <MemoryEditor access={access} scope={entry} canEdit={canEdit} open={open && entry === scope} />
+              {/* A new project remounts only the Project editor; Thread and Role drafts stay. */}
+              <MemoryEditor key={entry === "project" ? `project:${projectIdentity ?? ""}` : entry}
+                access={access} scope={entry} canEdit={canEdit} open={open && entry === scope} />
             </div>
           ))}
         </div>
@@ -235,12 +243,17 @@ function MemoryEditor({ access, scope, canEdit, open }: {
     });
   }
 
-  /** Takes the newer revision and leaves the operator's edits in the editor to save or discard. */
+  /**
+   * Takes the newer revision. Edits the operator made stay in the editor to
+   * save or discard; a clean editor (a refused delete) shows the newer text.
+   */
   async function reloadKeepingDraft() {
+    const loaded = file?.content;
     await run(async () => {
       const result = await scoped(selected ? { action: "read_note", noteId: selected } : { action: "read_index" });
       if (!("content" in result)) return;
       setFile(result);
+      setDraft((current) => current === loaded ? result.content : current);
       if (!selected) setUndoRevision(result.undoRevision);
     });
   }
@@ -406,7 +419,11 @@ function MemoryEditor({ access, scope, canEdit, open }: {
           {stale === "file" ? (
             <div className="agent-memory-editor__stale" role="alert">
               <p className="agent-memory-editor__stale-title">This file changed since you opened it.</p>
-              <p className="context-list__meta">Reload takes the newer version. Your edits stay here until you save or discard them.</p>
+              <p className="context-list__meta">
+                {dirty
+                  ? "Reload takes the newer version. Your edits stay here until you save or discard them."
+                  : "Reload shows the newer version."}
+              </p>
               <div className="agent-memory-editor__actions">
                 <button className="context-list__action" type="button" disabled={busy}
                   onClick={() => void reloadKeepingDraft()}>Reload</button>

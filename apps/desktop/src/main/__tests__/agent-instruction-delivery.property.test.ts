@@ -1157,3 +1157,93 @@ it("resolves isolated workers by owner assignment and enforces role and project 
     await expect(registry.accessAgentMemory(owner, { action: "read_index", scope })).rejects.toThrow(/access/);
   }
 });
+
+it("uses the committed handoff for dispatch and memory while both provider summaries still point to the old checkout", async () => {
+  const { root, open } = await createFixture();
+  const { registry, db, overlayStore } = open();
+  const backend = "codex";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId } as const;
+  const stale = registry.getCachedNavigationThread(owner)!;
+  const store = new AssignedAgentStore(db, () => true);
+  const assigned = new DesktopAssignedAgents(registry, store);
+  registry.assignedAgents = assigned;
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  const write = { scope: "project", action: "write_index", content: "previous" } as const;
+  const old = await registry.accessAgentMemory(owner, write);
+  if (!("revision" in old)) throw Error("Missing index revision");
+  const worktreePath = path.join(root, "new");
+  const projectKey = "directory:" + worktreePath;
+  const role = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "project", projectKey, mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low" });
+  await overlayStore.replaceWorkspaceLinkedDirectory({ ...owner,
+    directory: { id: "sibling", label: "Sibling", path: path.join(root, "other"), kind: "local" } });
+  await overlayStore.replaceWorkspaceLinkedDirectory({ ...owner,
+    directory: { id: "pwragent-handoff:new", label: "New", path: root, worktreePath, kind: "worktree" } });
+  const cached = vi.spyOn(registry, "getCachedNavigationThread");
+  vi.spyOn(registry, "readMemoryThreadSummary").mockResolvedValue(stale);
+  for (const summary of [stale, undefined]) {
+    cached.mockReturnValue(summary);
+    expect(await registry.accessAgentMemory(owner, { scope: "project", action: "read_index" })).toMatchObject({ content: "" });
+    await expect(registry.accessAgentMemory(owner, { ...write, revision: old.revision, content: "wrong" })).rejects.toThrow(/changed/);
+    const lookup = (key: string) => assigned.handle("assigned_agent_get", { scope: "project", slug: role.slug, projectKey: key },
+      { ...owner, turnId: "turn", transport: "mcp" });
+    expect(await lookup(projectKey)).toMatchObject({ id: role.id });
+    await expect(lookup("directory:" + root)).rejects.toThrow(/Invalid role project/);
+  }
+});
+
+async function sharedMemoryFixture() {
+  const { root, open } = await createFixture();
+  const { registry, db } = open("active-owner");
+  registry.assignedAgents = new DesktopAssignedAgents(registry, new AssignedAgentStore(db, () => true));
+  const backend = "claude";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const identity = { backend, threadId, scope: "project" } as const;
+  const read = { ...identity, operation: { action: "read_note", noteId: "decision" } } as const;
+  const recall = { ...identity, operation: { action: "recall", query: "Neptune" } } as const;
+  const current = await registry.accessAgentMemorySettings(read);
+  if (!("revision" in current)) throw Error("Expected empty note");
+  await registry.accessAgentMemorySettings({ ...identity,
+    operation: { action: "write_note", noteId: "decision", content: "Neptune", revision: current.revision } });
+  const closeOwner = async () => {
+    await registry.close();
+    registries.splice(registries.indexOf(registry), 1);
+  };
+  return { open, registry, read, recall, closeOwner };
+}
+
+it("drains admitted feedback on real owner shutdown before releasing the profile", async () => {
+  const { open, registry, read, recall, closeOwner } = await sharedMemoryFixture();
+  await registry.accessAgentMemorySettings(read);
+  await registry.accessAgentMemorySettings(recall);
+  await closeOwner();
+  const next = open("next-owner");
+  next.registry.assignedAgents = new DesktopAssignedAgents(next.registry, new AssignedAgentStore(next.db, () => true));
+  next.registry.assertOwnerAdmission();
+  expect(await next.registry.accessAgentMemorySettings(read)).toMatchObject({ usage: { readCount: 2, recallCount: 1 } });
+});
+
+it("never claims the profile or writes SQLite for passive note reads and recall across a flush interval", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { open, read, recall, closeOwner } = await sharedMemoryFixture();
+  await closeOwner();
+  const { registry, db } = open("passive-viewer");
+  registry.assignedAgents = new DesktopAssignedAgents(registry, new AssignedAgentStore(db, () => true));
+  const leases = new AppRuntimeInstanceStore(db);
+  const before = leases.getFederationLease();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const { writes } = await measureSqliteWrites(async () => {
+      expect(await registry.accessAgentMemorySettings(read)).toMatchObject({ content: "Neptune" });
+      expect(await registry.accessAgentMemorySettings(recall)).toMatchObject({ content: "decision: Neptune" });
+      await vi.advanceTimersByTimeAsync(30001);
+      await registry["scopedMemory"].drainMutations();
+    });
+    expect(leases.getFederationLease()).toEqual(before);
+    expect(writes).toMatchObject({ commits: 0, rowsChanged: 0, statements: 0 });
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(open("other-owner").registry.tryAcquireThreadOwnership()).toBe(true);
+});

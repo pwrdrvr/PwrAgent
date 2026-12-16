@@ -490,3 +490,40 @@ it.each(["save", "delete"] as const)("stops offering undo once a %s changes memo
   expect(within(plan).queryByRole("button", { name: "Undo last consolidation" })).toBeNull();
   expect(store.access.mock.calls.some(([operation]) => operation.action === "rollback")).toBe(false);
 });
+
+it("reloads the current note, not a dirty copy of the old one, after a delete meets a newer revision", async () => {
+  let conflicts = 1;
+  const store = createStore((operation, scope) => {
+    if (scope !== "role" || operation.action !== "delete_note" || conflicts-- <= 0) return undefined;
+    // Another machine edited the note first; the owner refuses the delete.
+    store.files.role.notes["deploy-steps"] = "<!-- pinned -->\nTag, publish, then announce.";
+    store.files.role.revision = "role-4";
+    throw new Error(CONFLICT);
+  });
+  await openMemory(store);
+  await switchScope("Role");
+  const picker = screen.getByRole("combobox", { name: "File" }) as HTMLButtonElement;
+  await waitFor(() => expect(picker.disabled).toBe(false));
+  fireEvent.keyDown(picker, { key: "ArrowDown" });
+  fireEvent.click(screen.getByRole("option", { name: "deploy-steps" }));
+  const note = await screen.findByRole("textbox", { name: "deploy-steps" }) as HTMLTextAreaElement;
+  await waitFor(() => expect(note.value).toBe("<!-- pinned -->\nTag, then publish."));
+  fireEvent.click(screen.getByRole("button", { name: "Delete note" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("This file changed since you opened it.");
+  // The editor was clean, so there are no edits to keep.
+  expect(alert.textContent).not.toContain("Your edits stay here");
+  fireEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(note.value).toBe("<!-- pinned -->\nTag, publish, then announce."));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Discard edits" })).toBeNull();
+  expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+
+  // Deleting again names the revision that refused the first attempt.
+  fireEvent.click(screen.getByRole("button", { name: "Delete note" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+  await waitFor(() => expect(store.files.role.notes["deploy-steps"]).toBeUndefined());
+  expect(store.access).toHaveBeenLastCalledWith({ action: "delete_note", noteId: "deploy-steps", revision: "role-4" }, "role");
+});
