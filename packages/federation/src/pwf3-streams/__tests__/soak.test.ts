@@ -18,6 +18,7 @@ it("keeps RPCs and keepalives moving through an opaque relay during 10 MiB and P
   const close = vi.fn();
   const queue: (() => void)[] = [];
   const latency: number[] = [];
+  const keepalive: number[] = [];
   const starts = new Map<number, number>();
   let terminal = 0;
   let committed = false;
@@ -63,8 +64,12 @@ it("keeps RPCs and keepalives moving through an opaque relay during 10 MiB and P
         starts.set(++id, performance.now());
         client.request(id, "collection.read", 10000, null, new AbortController().signal);
       }
+      const start = performance.now();
       vi.advanceTimersByTime(20000);
       await drain();
+      // The relay has drained both directions, including both PONGs. This
+      // bounds the keepalive RTT from above even with application traffic.
+      keepalive.push(performance.now() - start);
     }
     expect(close).not.toHaveBeenCalled();
     expect(committed).toBe(true);
@@ -72,6 +77,7 @@ it("keeps RPCs and keepalives moving through an opaque relay during 10 MiB and P
     expect(terminal).toBe(id * pty.length);
     expect(latency).toHaveLength(id);
     expect(latency.sort((a, b) => a - b)[Math.floor(id * 0.99)]).toBeLessThan(1000);
+    expect(keepalive.sort((a, b) => a - b)[Math.floor(keepalive.length * 0.99)]).toBeLessThan(1000);
     expect(leaked).toBe(false);
   } finally {
     server.close();

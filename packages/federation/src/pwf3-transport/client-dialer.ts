@@ -40,19 +40,24 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
       unsubscribe?.();
-      reject(new Error("Federation handshake closed"));
+      reject(new Error("Unexpected federation auth response (PWF3 handshake closed)"));
       finish();
     }));
-    socket.on("error", reject);
+    let missingProtocol = false;
+    socket.on("error", error => {
+      // Wait for ws to validate the 101 response and Sec-WebSocket-Accept.
+      if (!signal.aborted && missingProtocol && error.message === "Server sent no subprotocol") resolve(undefined);
+      else reject(error);
+    });
     socket.once("unexpected-response", (_, response) => {
       if (!signal.aborted && (response.statusCode === 404 || response.statusCode === 426)) resolve(undefined);
-      else reject(new Error("Federation upgrade refused"));
+      else reject(new Error("Unexpected federation auth response (PWF3 upgrade refused)"));
       response.destroy();
       abort();
     });
     socket.once("upgrade", response => {
       if (!signal.aborted && response.statusCode === 101 && !response.headers["sec-websocket-protocol"]) {
-        resolve(undefined);
+        missingProtocol = true;
       }
     });
     socket.once("open", () => {
