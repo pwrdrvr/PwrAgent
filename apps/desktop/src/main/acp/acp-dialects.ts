@@ -43,9 +43,14 @@ export type AcpDialectUserQuestion = {
 export type AcpDialectExitPlanModeRequest = {
   sessionId: string;
   toolCallId?: string;
-  prompt: string;
-  planSummary?: string;
-  formatResponse: (approved: boolean, feedback?: string) => unknown;
+  /** The plan the agent wrote, as Markdown. */
+  planMarkdown?: string;
+  /**
+   * `accepted` lets the agent leave plan mode and start the work.
+   * `abandoned` closes the request without a decision; `feedback` tells the
+   * agent what happens next.
+   */
+  formatResponse: (outcome: "accepted" | "abandoned", feedback?: string) => unknown;
 };
 
 export type AcpDialectPermissionQuestion = {
@@ -142,18 +147,17 @@ export const GROK_ACP_DIALECT: AcpDialect = {
       return undefined;
     }
     const toolCallId = readText(params.toolCallId ?? params.tool_call_id);
-    const planSummary = readText(params.plan ?? params.summary ?? params.message);
-    const prompt = planSummary
-      ? `Grok wants to exit plan mode and begin execution:\n\n${planSummary}`
-      : "Grok wants to exit plan mode and begin execution.";
+    // Grok sends the plan as `planContent`; older builds used the other names.
+    const planMarkdown = readText(
+      params.planContent ?? params.plan_content ?? params.plan ?? params.summary ?? params.message,
+    );
     return {
       sessionId,
       ...(toolCallId ? { toolCallId } : {}),
-      prompt,
-      ...(planSummary ? { planSummary } : {}),
-      formatResponse: (approved, feedback) => ({
-        outcome: approved ? "accepted" : "rejected",
-        approved,
+      ...(planMarkdown ? { planMarkdown } : {}),
+      formatResponse: (outcome, feedback) => ({
+        outcome,
+        ...(outcome === "accepted" ? { approved: true } : {}),
         ...(feedback?.trim() ? { feedback: feedback.trim() } : {}),
       }),
     };

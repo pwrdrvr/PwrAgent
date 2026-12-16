@@ -81,6 +81,7 @@ import {
 } from "./acp-protocol-schemas.js";
 import { GROK_ACP_DIALECT, isGrokVendorTaskUpdate } from "./acp-dialects.js";
 import { ACP_UNSENT_IMAGE_PLACEHOLDER, parseAcpImageLine } from "./acp-image-input.js";
+import { GrokExitPlanTracker } from "./grok-exit-plan.js";
 import {
   AcpBoundedUtf8Buffer,
   type AcpRetainedTerminalSnapshot,
@@ -709,6 +710,7 @@ export class AcpSessionReplayNormalizer {
   private reasoningSequence = 0;
   private generatedMessageSequence = 0;
   private readonly knownToolCallIds = new Set<string>();
+  private readonly grokExitPlan = new GrokExitPlanTracker();
   /**
    * The tool identity each call declared. Grok opens every call with its
    * internal tool name as the title and sends the descriptive title later,
@@ -1418,6 +1420,18 @@ export class AcpSessionReplayNormalizer {
         }
         this.removeCurrentAgentWaitingActivity();
         this.upsertToolActivity(update, kind, createdAt, toolCallId);
+        // Grok's exit_plan_mode call ends a plan turn: its plan is shown as a
+        // proposed plan the operator approves or revises by replying.
+        const exitPlan = this.grokExitPlan.observe(update.update, toolCallId);
+        if (exitPlan) {
+          this.upsertEntry({
+            type: "plan",
+            id: `grok-exit-plan:${update.sessionId}:${toolCallId}`,
+            createdAt,
+            markdown: exitPlan,
+            steps: [],
+          });
+        }
       } else if (kind === "file" || kind === "terminal") {
         this.endActiveModelResponse(createdAt);
         this.removeCurrentAgentWaitingActivity();

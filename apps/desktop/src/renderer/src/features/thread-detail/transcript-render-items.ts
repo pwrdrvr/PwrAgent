@@ -21,6 +21,7 @@ import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
 import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
 import { isLaunchedTodoEntry } from "./launched-todo-entries";
 import { isRewindMarkerEntry } from "./rewind-marker-entries";
+import { isPlanProposal } from "./plan-review";
 import {
   formatFileEditActivitySummary,
   hasTranscriptFileDiff,
@@ -1325,7 +1326,12 @@ function staysInView(
   entry: AppServerThreadEntry,
   alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
 ): boolean {
-  return Boolean(alwaysVisibleEntryIds?.has(entry.id)) || isAsyncQuestionMessage(entry);
+  // A proposed plan asks the operator for a decision, like an async question,
+  // so a work group never folds it away. Live and replay agree: the rule
+  // reads only the entry.
+  return Boolean(alwaysVisibleEntryIds?.has(entry.id))
+    || isAsyncQuestionMessage(entry)
+    || isPlanProposal(entry);
 }
 
 function isAsyncQuestionMessage(entry: AppServerThreadEntry): boolean {

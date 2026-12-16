@@ -47284,6 +47284,139 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
 }
 
+/* A plan the operator still has to decide on carries the review card's
+   accent frame; a decided or historical plan keeps the neutral frame. */
+.transcript-plan--pending {
+  border-color: var(--accent-border-soft);
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, transparent), transparent 120px),
+    var(--bg-panel-elevated);
+}
+
+.transcript-plan__aside {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.transcript-plan__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+
+.transcript-plan__state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.transcript-plan__state--pending {
+  color: var(--accent-bright);
+}
+
+.transcript-plan__state--approved {
+  color: var(--success-text);
+}
+
+.transcript-plan__state--changes-requested {
+  color: var(--status-warning-text);
+}
+
+.transcript-plan__tool {
+  min-height: 26px;
+  padding: 0 8px;
+  border-color: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.transcript-plan__tool:hover:not([disabled]) {
+  color: var(--text-primary);
+}
+
+.transcript-plan__decision {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.transcript-plan__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.transcript-plan__actions .button {
+  min-height: 30px;
+  font-size: 12px;
+}
+
+.transcript-plan__hint,
+.transcript-plan__status {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.transcript-plan__status--error {
+  color: var(--danger-text);
+}
+
+.transcript-plan__feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.transcript-plan__feedback-label {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.transcript-plan__feedback-input {
+  width: 100%;
+  min-height: 72px;
+  max-height: 240px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-family: var(--font-editor);
+  font-size: var(--transcript-text-size);
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.transcript-plan__feedback-input::placeholder {
+  color: var(--text-muted);
+}
+
+.transcript-plan__feedback-input:focus-visible {
+  border-color: var(--accent-border);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 .transcript-review {
   gap: 12px;
   border-color: var(--accent-border-soft);
