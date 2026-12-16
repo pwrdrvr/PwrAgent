@@ -238,11 +238,16 @@ the host-owned Outpost model proxy) or configured under `[[models.codex.provider
 with `"opencode"` enabled automatically populate OpenCode's staged
 `opencode.json` and appear in remote desktop viewers under the same
 `OC <Provider>` entry (model IDs `<provider>/<model>`, e.g.
-`refuseless/glm-5.3-abliterated`). OpenCode's built-in providers and automatic
-model fetches are disabled on Outposts (`enabled_providers` contains only
-configured/synced Outpost providers, with `OPENCODE_DISABLE_AUTOUPDATE=true`
-and `OPENCODE_DISABLE_MODELS_FETCH=true`), so an airgapped Outpost never stalls
-or exposes cloud free models. OpenCode session storage lives under
+`refuseless/glm-5.3-abliterated`; agents pass `backend: "acp:opencode"` and
+`model: "<provider>/<model>"` to `create_instance_thread`). OpenCode's built-in
+providers and automatic model fetches are disabled on Outposts
+(`enabled_providers` contains only configured/synced Outpost providers, each
+provider sets `whitelist` to its discovered/configured models so built-in
+`models.dev` entries cannot leak in, and `OPENCODE_DISABLE_AUTOUPDATE=true`
+plus `OPENCODE_DISABLE_MODELS_FETCH=true` keep airgapped Outposts from stalling
+or exposing cloud free models). OpenCode catalog snapshots and `pwragent status`
+omit gateway-managed proxy URLs and redact `/ph_...` placeholder segments so
+proxy tokens never leak. OpenCode session storage lives under
 `$HOME/.local/share/opencode` on the Outpost's persisted volume, so threads
 resume across Outpost restarts via `session/load`, while existing Codex threads
 and their history remain untouched.

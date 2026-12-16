@@ -215,6 +215,7 @@ export type OpenCodeModelConfig = {
 export type OpenCodeProviderEntryConfig = {
   name: string;
   npm: typeof OPENCODE_OPENAI_COMPATIBLE_NPM;
+  whitelist?: string[];
   options: {
     baseURL: string;
     apiKey?: string;
@@ -783,9 +784,12 @@ export function buildOpenCodeProviderConfig(
       apiKeyPlaceholder = `{env:${envVar}}`;
     }
 
+    const models = buildProviderModels(provider, readOwnNumber(input.localContextWindows, id));
+    const modelIds = Object.keys(models);
     setOwnProperty(providerMap, id, {
       name: provider.name.trim() || id,
       npm: OPENCODE_OPENAI_COMPATIBLE_NPM,
+      ...(input.outpostPolicy && modelIds.length > 0 ? { whitelist: modelIds } : {}),
       options: {
         baseURL: baseUrl,
         ...(apiKeyPlaceholder ? { apiKey: apiKeyPlaceholder } : {}),
@@ -797,7 +801,7 @@ export function buildOpenCodeProviderConfig(
           Boolean(apiKeyPlaceholder),
         ),
       },
-      models: buildProviderModels(provider, readOwnNumber(input.localContextWindows, id)),
+      models,
     });
   }
 
@@ -1191,6 +1195,23 @@ export function classifyOpenCodeVaultProviderEndpoints(params: {
   }));
 }
 
+function sanitizeOpenCodeCatalogBaseUrl(
+  baseUrl: string,
+  managedByGateway?: string,
+): string | undefined {
+  if (managedByGateway?.trim()) return undefined;
+  try {
+    const parsed = new URL(baseUrl);
+    if (/\/ph_[A-Za-z0-9_-]+(?:\/|$)/u.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/\/ph_[A-Za-z0-9_-]+(?=\/|$)/gu, "/redacted");
+      return parsed.toString().replace(/\/+$/u, "");
+    }
+  } catch {
+    // Fall through to validated string.
+  }
+  return baseUrl;
+}
+
 /**
  * Build OpenCode's in-memory catalog summary (`openCodeModelProviders` and
  * `openCodeSkippedKeys`) for `BackendSummary` without reading any secrets or
@@ -1223,6 +1244,7 @@ export function buildOpenCodeCatalogSummary(params: {
     if (!id) continue;
     const codexState = stateById.get(id);
     const name = provider.name.trim() || id;
+    const sanitizedBaseUrl = sanitizeOpenCodeCatalogBaseUrl(baseUrl, provider.managedByGateway);
     openCodeModelProviders.push({
       id,
       name,
@@ -1236,7 +1258,7 @@ export function buildOpenCodeCatalogSummary(params: {
       ...(codexState?.harnessSupportNote ? { harnessSupportNote: codexState.harnessSupportNote } : {}),
       source: "provider",
       ...(provider.apiKeyId ? { apiKeyId: provider.apiKeyId } : {}),
-      baseUrl,
+      ...(sanitizedBaseUrl ? { baseUrl: sanitizedBaseUrl } : {}),
       label: formatOpenCodeProviderLabel(name),
     });
   }

@@ -16,6 +16,7 @@ import { discoverLocalAcpAgentRecords } from "../acp/acp-instance-discovery";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import {
+  buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
   buildOutpostOpenCodePermissions,
   stageOpenCodeRuntimeConfig,
@@ -353,6 +354,7 @@ describe("Outpost OpenCode backend invariants", () => {
           const expectedContext = contextWindowCap !== undefined
             ? Math.min(1_048_576, contextWindowCap)
             : 1_048_576;
+          expect(built!.config.provider.refuseless.whitelist).toEqual(["glm-5.3-abliterated"]);
           expect(built!.config.provider.refuseless.options).toEqual({
             baseURL: proxyBaseUrl,
           });
@@ -367,6 +369,26 @@ describe("Outpost OpenCode backend invariants", () => {
             supportsImage: false,
             contextWindow: expectedContext,
           });
+          const summary = buildOpenCodeCatalogSummary({
+            providers: [
+              ...providers,
+              {
+                id: "manual-proxy",
+                name: "Manual Proxy",
+                baseUrl: "http://pwragent-outpost-egress:8787/ph_manual_secret_9876/v1",
+                models: ["demo-model"],
+              },
+            ],
+            codexCatalogStates: [],
+            vaultRecords: [],
+            readStandaloneState: () => ({ status: "ready", discoveredCount: 0 }),
+          });
+          const syncedSummary = summary.openCodeModelProviders.find((entry) => entry.id === "refuseless");
+          const manualSummary = summary.openCodeModelProviders.find((entry) => entry.id === "manual-proxy");
+          expect(syncedSummary?.baseUrl).toBeUndefined();
+          expect(manualSummary?.baseUrl).toBe("http://pwragent-outpost-egress:8787/redacted/v1");
+          expect(JSON.stringify(summary)).not.toContain("ph_outpost_placeholder_123456");
+          expect(JSON.stringify(summary)).not.toContain("ph_manual_secret_9876");
         }
       },
     ), { numRuns: 50 });

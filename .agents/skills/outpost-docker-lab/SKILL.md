@@ -201,8 +201,10 @@ before you start a thread. The workspace root is always listed, as
 
 - Find the Outpost's instance id with `list_federation_instances`.
 - Start a thread with `create_instance_thread`: that instance id, the
-  `directory:` project key, backend `codex`, work mode `local`, and execution
-  mode `default` (read-only) or `auto` (workspace-write).
+  `directory:` project key, backend `codex` (or `acp:opencode` when OpenCode is
+  opted in), work mode `local`, execution mode `default` (read-only) or `auto`
+  (workspace-write), and model `@<provider>/<model>` for Codex or
+  `<provider>/<model>` for OpenCode.
 - Queue more turns with `send_message_to_thread` and `delivery: new_turn`.
 - Read results with `read_thread`. The local `list` and `show` commands read
   the same threads inside the container.
@@ -227,7 +229,8 @@ before you start a thread. The workspace root is always listed, as
 4. Run the new image with the same name, options, environment, and volume.
    Read the old container's `-e` settings with
    `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' <container>-before-<change>-<date>`
-   and carry each `PWRAGENT_OUTPOST_*` one over. Images from before approvals
+   and carry each `PWRAGENT_OUTPOST_*` one over (plus `--opencode-bin` or
+   `PWRAGENT_OPENCODE_COMMAND` if OpenCode is enabled). Images from before approvals
    existed never asked; ask the operator before an upgrade starts asking.
 5. Verify: the log shows a passed sandbox check, `federation-status` reports
    the same instance id and a connected gateway, and a short `auto` turn

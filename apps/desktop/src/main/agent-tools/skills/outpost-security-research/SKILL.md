@@ -1,6 +1,6 @@
 ---
 name: outpost-security-research
-description: Set up and operate a contained PwrAgent Outpost in Docker for security research with models you do not trust: no container network, one model reached through host PwrAgent's model proxy, repositories moved by docker exec, and offline dependency installs. Use when asked to run research or abliterated models against code without network access, to add or migrate a model provider behind the host-owned model proxy, or to push a repository into an Outpost. Not when an ordinary thread, Outpost, or sandbox with network access will do.
+description: Set up and operate a contained Docker Outpost (Codex or opt-in OpenCode) for untrusted models: no container network, host-owned model proxy with no keys in the container, repos moved by docker exec, and offline installs. Use when running research or abliterated models without network access, enabling OpenCode on an Outpost, configuring a host model proxy, or pushing a repo into an Outpost. Not when an ordinary thread, Outpost, or sandbox with network access will do.
 ---
 
 # Outpost Security Research
@@ -15,7 +15,7 @@ viewer (desktop) ── gateway ◄───────────────
                                                                    │
           egress container relays only :47833 (gateway) and :8787 (host proxy)
                                                                    │
-          internal network, no route out:  Outpost (Codex, sandbox, volume)
+          internal network, no route out:  Outpost (Codex, optional OpenCode, sandbox, volume)
 ```
 
 Host PwrAgent owns the upstream API key and placeholder token in host Secure
@@ -90,10 +90,13 @@ also install the opt-in OpenCode ACP binary at
 `/opt/outpost-tools/node_modules/.bin/opencode`, then enable it in
 `compose.yaml` with `PWRAGENT_OUTPOST_OPENCODE=on` and
 `PWRAGENT_OPENCODE_COMMAND=/opt/outpost-tools/node_modules/.bin/opencode` (or
-`--opencode-bin`). Synced host-owned model proxies (such as Refuseless) then
-appear in the desktop composer under **OC Refuseless** (`refuseless/<model>`)
-without copying any upstream API key into the container. The image has no
-`git-lfs`: see step 6.
+`--opencode-bin`). OpenCode is recommended for third-party OpenAI-compatible
+proxies (such as Refuseless) because it speaks `/v1/chat/completions`, keeps
+full multi-turn context across turns and Outpost restarts, and applies
+per-model context and compaction limits from `/v1/models` without copying any
+upstream API key into the container. Synced host-owned model proxies appear in
+the desktop composer under **OC <Provider>** (`<provider>/<model>`, e.g.
+`refuseless/glm-5.3-abliterated`). The image has no `git-lfs`: see step 6.
 
 The image runs as `501:20`. On a host whose volume files belong to another
 UID, change `USER` in your copy.
@@ -203,8 +206,10 @@ Configure the credential and proxy once on the host PwrAgent instance:
    - **Authorized Outpost**: select the enrolled contained Outpost peer. Host
      PwrAgent checks this peer's enrollment and revocation status on every HTTP
      request and WebSocket upgrade.
-   - **Upstream base URL**: must serve the OpenAI Responses API (`/v1/responses`)
-     and should serve `/v1/models`. WebSocket upgrades are forwarded too.
+   - **Upstream base URL**: should serve `/v1/models` for discovery and
+     per-model context limits, plus `/v1/responses` for Codex and/or
+     `/v1/chat/completions` for OpenCode (`@ai-sdk/openai-compatible`).
+     WebSocket upgrades are forwarded too.
    - **Upstream API key**: pick the Secure Storage key from step 1.
    - **Host listen address**: `127.0.0.1` and port `8787` (matching `MODEL_PROXY_PORT`
      in `.env`; on Linux, use the Docker bridge gateway IP instead of `127.0.0.1`).
@@ -212,7 +217,9 @@ Configure the credential and proxy once on the host PwrAgent instance:
      **Set custom** if you already have a placeholder to reuse).
    - Click **Save proxy**.
 3. Host PwrAgent saves the proxy configuration, stores the generated placeholder
-   encrypted in host Secure Storage, binds the listener, and displays a one-time
+   encrypted in host Secure Storage, binds the listener, and either
+   automatically syncs the managed provider entry (`managed_by_gateway`) to the
+   authorized Outpost on Federation connect or displays a one-time
    `[[models.codex.providers]]` snippet with a **Copy Outpost config** button.
    If the listener reports an error (missing API key, origin mismatch,
    port conflict `EADDRINUSE`, or locked Keychain), the card surfaces the exact
@@ -220,9 +227,21 @@ Configure the credential and proxy once on the host PwrAgent instance:
 
 ## 5. Add the Model Provider in the Outpost and Verify
 
-Paste the one-time `[[models.codex.providers]]` snippet (or pass the placeholder
-through an ephemeral `PH` variable without printing it) into the Outpost's
-profile `config.toml`:
+When host PwrAgent shares a linked provider via **Settings → Federation →
+Outpost model access**, the gateway automatically provisions the
+`[[models.codex.providers]]` entry (tagged with `managed_by_gateway`) into the
+Outpost's `config.toml` when the Outpost connects, with **no upstream API key
+or `api_key_id`** copied into the container. Both Codex and opt-in OpenCode
+read that same entry (unless restricted by `harnesses`). Neither backend needs
+a real key inside the Outpost: the host-owned proxy authenticates the Outpost
+by its placeholder URL segment plus Federation enrollment, strips any incoming
+`Authorization` header, and injects the real upstream key from host Secure
+Storage.
+
+If you are using an un-synced standalone proxy or an older gateway, paste the
+one-time `[[models.codex.providers]]` snippet (or pass the placeholder through
+an ephemeral `PH` variable without printing it) into the Outpost's profile
+`config.toml`:
 
 ```sh
 docker exec -e PH="$PH" pwragent-outpost sh -c 'cat >> "$PWRAGENT_HOME/profiles/docker/config.toml" <<EOF
@@ -318,13 +337,27 @@ the store only). Never run it on an Outpost that allows Full Access.
 ## 7. Start Research Threads
 
 From any viewer, pick the Outpost's project, choose a model under the custom
-provider, and use Auto: a writable workspace with no network. Agents start
-threads with `create_instance_thread`, passing the model as
-`@<provider>/<model>`.
+provider, and pick Default (read-only) or Auto (writable workspace with no
+network):
 
-Expect two quirks. Codex has no metadata for custom models, so it warns once
-and uses fallback limits. The thread-naming helper uses a default model the
-Outpost cannot reach, so new threads stay untitled.
+- **OpenCode (recommended when opted in for third-party proxies like
+  Refuseless):** pick the model under **OC <Provider>** in the desktop
+  composer. Agents start threads with `create_instance_thread`, passing
+  `backend: "acp:opencode"` and `model: "<provider>/<model>"` (for example
+  `refuseless/glm-5.3-abliterated`). OpenCode reads `/v1/models` metadata from
+  the proxy for accurate context and compaction limits, retains conversation
+  state across turns and Outpost restarts (stored under
+  `$HOME/.local/share/opencode` on the Outpost volume), and disables built-in
+  cloud providers, online plugin fetches, and auto-updates so airgapped
+  containers never stall.
+- **Codex (default backend):** pick the model under the custom provider. Agents
+  start threads with `create_instance_thread`, passing `backend: "codex"` and
+  `model: "@<provider>/<model>"`. Expect two Codex quirks on custom proxies:
+  Codex has no metadata for custom models (so it warns once and uses fallback
+  limits), some non-OpenAI Responses proxies lose context across turns on
+  Codex, and the OpenAI thread-naming helper cannot reach OpenAI on an
+  airgapped Outpost (so new threads keep a prompt-derived title). Existing
+  Codex threads remain intact and readable when OpenCode is enabled.
 
 ## 8. Move Work Out
 
@@ -357,6 +390,19 @@ docker compose start outpost
   (`auth.json`, `.credentials.json`, `secrets/`) and the files only Codex
   reads (`config.toml`, `sessions/`, `archived_sessions/`, `history.jsonl`,
   `session_index.jsonl`, `log/`), and leave the rest read-only.
+- When opt-in OpenCode (`PWRAGENT_OUTPOST_OPENCODE=on`) is enabled, PwrAgent
+  isolates each execution mode into its own OpenCode process with a staged
+  secret-free `opencode.json` that restricts `enabled_providers` and per-provider
+  `whitelist` to configured/synced Outpost providers and models, omits online
+  plugin fetches, and enforces Outpost permission rules: `$PWRAGENT_HOME/profiles`
+  and `$CODEX_HOME` are denied for `read`/`edit`, `external_directory` is
+  denied in Default and Auto, `edit` is denied in Default, and `webfetch`,
+  `websearch`, and `codesearch` are denied whenever `agent_network` is off.
+  Because OpenCode does not wrap `bash` in bubblewrap, `bash` is set to `ask`
+  when `PWRAGENT_OUTPOST_APPROVALS=ask` and `deny` when `approvals=never` (and
+  `allow` only when `full-access` is explicitly permitted). `pwragent status`
+  and Federation snapshots omit gateway-managed proxy URLs and redact
+  `/ph_...` placeholder segments.
 - Everything else on the volume is readable, including every pushed
   repository.
 - The Outpost's federation role is contained: the gateway refuses requests it
