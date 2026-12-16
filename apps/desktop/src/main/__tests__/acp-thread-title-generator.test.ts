@@ -268,6 +268,7 @@ describe("AcpThreadTitleGenerator", () => {
           backend: "acp:opencode",
           model,
           providers: [{ id: "flint", baseUrl: "http://127.0.0.1:18081/v1", local: true }],
+          vaultProviders: [],
         }),
       });
       await expect(generator.generateTitle(params)).resolves.toEqual({
@@ -286,7 +287,7 @@ describe("AcpThreadTitleGenerator", () => {
       await fc.assert(fc.asyncProperty(modelArb, modelArb, fc.boolean(), async (parent, started, localConfigured) => {
         const providers = localConfigured ? [flintProvider, remoteProvider] : [remoteProvider];
         const mayBeLocal = (model: string | undefined) =>
-          acpModelMayRunOnLocalProvider({ backend: "acp:opencode", model, providers });
+          acpModelMayRunOnLocalProvider({ backend: "acp:opencode", model, providers, vaultProviders: [] });
         const sendControlPrompt = vi.fn(async () => ({ text: '{"title":"Named"}' }));
         const generator = new AcpThreadTitleGenerator({
           backend,

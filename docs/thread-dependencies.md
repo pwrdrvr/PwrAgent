@@ -758,17 +758,26 @@ then for the build of the merge commit (the squash commit for a squash
 merge) on the branch it merged into. Until the merge it reads exactly as
 `pr_merged`. After it, the owner asks the forge once for the merge commit and
 base branch (`PullRequestTerminalDetails`, cached per merge) and reads every
-check on that commit from the main process, on the `ci_run` cadence: every
-30 s for ten minutes, then every 2 min. GitHub reads the latest check runs
+check on that commit from the main process every minute for ten minutes,
+then every 2 min. GitHub reads the latest check runs
 (up to 300) and the combined commit statuses; GitLab reads the pipelines for
 the commit on the target branch, one check each.
 
 The checks decide the outcome once none is queued or running:
 
 - Any failed check (failure, timed out, startup failure, action required,
-  error, or an unknown conclusion) fails the wait. The wake lists each failed
-  check with its link and asks the agent to investigate a combination with
-  earlier merges, fixing only in a new PR it was already authorized to make.
+  error, or an unknown conclusion) fails the wait. The notice groups linked
+  failed checks by GitHub Actions run when identified and lists checks whose
+  workflow is unknown. A settled failure can read one page of workflow runs
+  for that SHA through the shared read cache to add names and trigger events.
+  This lookup runs outside the serial polling loop and has 750 ms to enrich
+  the report before it uses the available job and run links. The commit checks
+  decide the outcome.
+- The wake asks the agent to verify aggregate checks against their linked job
+  evidence and report what failed in each run. If the PR head passed, the
+  agent compares the relevant workflow on the head, the observed target-branch
+  commit, and the previous target-branch build. It labels unconfirmed causes
+  as hypotheses and repairs only in a new PR it was already authorized to make.
 - Cancelled checks with nothing failed mean a newer push to the branch
   replaced the build. The owner then follows the build of the branch head,
   when that head contains the merge commit (GitHub's compare reports it

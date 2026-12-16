@@ -1816,6 +1816,8 @@ jobs:
         # E2E keeps GPU coverage. test:e2e builds apps/desktop/out first.
         # The shutdown circuit is macOS-lane-only: two consecutive closes at
         # or above 4s (or requiring force-kill) stop this shard after cleanup.
+        # The retry below continues this circuit; see
+        # .github/workflows/README.md#macos-e2e-retry-and-the-shutdown-circuit.
         id: e2e-tests
         continue-on-error: true
         env:
@@ -1854,12 +1856,15 @@ jobs:
         run: node scripts/ci/run-retry-failures.mjs e2e-prepare
 
       - name: Retry failed E2E tests
+        # The selection step wrote the first attempt's shutdown circuit as the
+        # seed; global setup restores it so the retry cannot start a new one.
         id: e2e-retry
         if: steps.e2e-tests.outcome == 'failure'
         continue-on-error: true
         env:
           PWRAGENT_E2E_DISABLE_GPU: "1"
           PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER: "1"
+          PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-shutdown-circuit-seed.json
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/e2e-retry.json
           PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-last.json
         run: >-

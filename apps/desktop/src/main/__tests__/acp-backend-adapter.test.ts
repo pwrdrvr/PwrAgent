@@ -34,6 +34,7 @@ import * as antigravityUsageCooldown from "../acp/antigravity-usage-cooldown";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
 import { isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
 import { resolvePwragentRoot } from "../profile";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
@@ -1134,6 +1135,10 @@ describe("AcpBackendAdapter", () => {
     const ensureBridgeStarted = vi.fn(async () => {});
     const resolveOpenCodeSkillRoots = vi.fn(async () => ["/fixture/pwragent/skills"]);
     const resolveProviderEnvOverlay = vi.fn(async () => ({ problems: [] }));
+    const resolveOpenCodeRuntimeConfig = vi.fn(() => buildOpenCodeProviderConfig({
+      providers: [{ id: "fixture", name: "Fixture", baseUrl: "http://127.0.0.1:8080/v1", models: ["text"] }],
+      providerKeys: {},
+    }));
     const adapter = createTestAcpBackendAdapter({
       acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
       captureStores: [],
@@ -1141,6 +1146,7 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({}),
       resolveBaseEnv: () => ({}),
       resolveProviderEnvOverlay,
+      resolveOpenCodeRuntimeConfig,
       opencodeTokenMiserHook: { bridgeDescriptorPath: "/fixture/token-miser-bridge.json", ensureBridgeStarted },
       resolveOpenCodeSkillRoots,
     });
@@ -1158,6 +1164,9 @@ describe("AcpBackendAdapter", () => {
       expect(resolveOpenCodeSkillRoots).toHaveBeenCalledOnce();
       expect(resolveProviderEnvOverlay).toHaveBeenCalledExactlyOnceWith("acp:opencode");
       expect(spawn).toHaveBeenCalledOnce();
+      await expect(adapter.resolveImageInput("acp:opencode", "thread", "fixture/text", { useRecordedConfig: true }))
+        .resolves.toBe("unviewable");
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledOnce();
     } finally {
       await adapter.close();
     }

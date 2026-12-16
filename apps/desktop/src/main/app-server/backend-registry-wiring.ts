@@ -4,8 +4,10 @@ import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
+  classifyOpenCodeVaultProviderEndpoints,
   classifyOpenCodeVaultRecords,
   probeLocalContextWindows,
+  probeLocalVaultContextWindows,
   resolveOpenCodeStandaloneVaultTarget,
   type OpenCodeRuntimeConfig,
   type OpenCodeVaultProviderInput,
@@ -526,6 +528,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     ?? (() => settingsService?.resolveCodexLocalModelIds?.() ?? []);
   const resolveCodexModelProvidersFn = options?.resolveCodexModelProviders
     ?? (() => settingsService?.resolveCodexModelProviders?.() ?? []);
+  // Classified against the same configured providers the OpenCode runtime
+  // config uses, so both agree on each vault entry's id.
+  const resolveOpenCodeVaultProvidersFn = options?.resolveOpenCodeVaultProviders
+    ?? (() => classifyOpenCodeVaultProviderEndpoints({
+      records: settingsService?.readApiKeyRecords?.() ?? [],
+      coveredProviders: resolveCodexModelProvidersFn(),
+    }));
   const resolveCodexModelProviderKeysFn = options?.resolveCodexModelProviderKeys
     ?? (async () => await settingsService?.resolveCodexModelProviderKeys?.() ?? {});
   const resolveCodexFastAllowedFn =
@@ -1961,6 +1970,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                     backend,
                     model,
                     providers: ports.resolveCodexModelProvidersFn(),
+                    vaultProviders: ports.resolveOpenCodeVaultProvidersFn(),
                   }),
                   localModelFallback: codexTitleGenerator,
                 });
@@ -2554,6 +2564,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveProviderThreadModelMigrationsFn,
     resolveCodexLocalModelIdsFn,
     resolveCodexModelProvidersFn,
+    resolveOpenCodeVaultProvidersFn,
     resolveCodexModelProviderKeysFn,
     resolveCodexFastAllowedFn,
     resolvePdfAnalysisEnabledFn,
@@ -2700,11 +2711,16 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
   const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
   const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
-  const [providerKeys, rawVaultEntries, localContextWindows] = await Promise.all([
+  const rawVaultEntriesRead = params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => [])
+    ?? Promise.resolve([]);
+  const [providerKeys, rawVaultEntries, providerWindows, vaultWindows] = await Promise.all([
     params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
-    params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+    rawVaultEntriesRead,
     probeLocalContextWindows(openCodeProviders, params.probeLocalContextWindow),
+    rawVaultEntriesRead.then((entries) => probeLocalVaultContextWindows(entries, params.probeLocalContextWindow)),
   ]);
+  // Vault ids never repeat a configured provider's id.
+  const localContextWindows = { ...providerWindows, ...vaultWindows };
   const beforeOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
   const resolvedOpenCodeProviders = await Promise.all(
     openCodeProviders.map((provider) =>

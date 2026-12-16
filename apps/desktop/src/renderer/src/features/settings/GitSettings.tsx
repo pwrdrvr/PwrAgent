@@ -104,7 +104,7 @@ const DEFAULT_MERGE_METHOD_VALUE = {
 
 const FORGE_TOOL_GROUP_SUBS: Record<ForgeAgentToolGroup, string> = {
   read: "Pull requests, diffs, files, reviews, review threads, issues, CI runs and logs.",
-  pull_requests: "Open, edit, close and reopen pull and merge requests, mark ready or draft, labels, attachments.",
+  pull_requests: "Open, edit, close and reopen pull and merge requests, mark ready or draft, labels, attachments, PR artifacts.",
   comments: "Comment, reply to review comments, comment-only reviews, resolve threads.",
   issues: "Open, edit, close and label issues.",
   ci: "Rerun failed GitHub Actions jobs and their dependents, or failed and canceled GitLab pipeline jobs.",

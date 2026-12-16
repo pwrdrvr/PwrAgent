@@ -8,7 +8,7 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildAgentToolStdioServer } from "../agent-tool-mcp-stdio";
-import { ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS } from "../antigravity-mcp-catalog";
+import { ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS, CALL_PWRAGENT_TOOL } from "../antigravity-mcp-catalog";
 import { buildMcpGatewayToolDefinitions } from "../pwragent-mcp-gateway-tools";
 import { McpGatewayToolService, type McpGatewayToolServiceOptions } from "../../mcp-connections/mcp-gateway-tool-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -34,12 +34,187 @@ import { searchPwrAgentTools } from "../pwragent-tool-search";
 import { createStarMapAgentToolsHandler } from "../../star-map/star-map-agent-tools-service";
 import { TestTokenMiserStore } from "../../__tests__/token-miser-test-store";
 import { TokenMiserFocusedSummaries } from "../../token-miser/token-miser-focused";
+import { ForgeCiClient } from "../../pr-status/forge-ci-client";
+import { ForgeReadService } from "../../pr-status/forge-read-service";
+import type { ForgeRepository } from "../../pr-status/forge-tool-contract";
+import { formatOpenCodeCiRunText } from "../opencode-ci-run-text";
 
 describe("AgentToolMcpServer", () => {
   const openServers: AgentToolMcpServer[] = [];
 
   afterEach(async () => {
     await Promise.all(openServers.splice(0).map(async (server) => server.close()));
+  });
+
+  it("delivers a readable OpenCode CI run page with every job and a usable continuation", async () => {
+    // OpenCode 1.19.6 joins MCP text blocks and limits the result to 50 KiB and 2,000 lines.
+    const maxBytes = 50 * 1024;
+    const repository: ForgeRepository = { provider: "github", host: "github.com", owner: "fixture", repo: "project" };
+    const runId = 42;
+    const runUrl = `https://github.com/fixture/project/actions/runs/${runId}`;
+    const failedJobId = 199;
+    const failedJobUrl = `https://github.com/fixture/project/actions/jobs/${failedJobId}`;
+    const run = { id: runId, name: "Desktop CI", status: "completed", conclusion: "failure", html_url: runUrl, head_sha: "a".repeat(40) };
+    const jobs = Array.from({ length: 101 }, (_, index) => {
+      const id = 100 + index;
+      const conclusion = id === failedJobId ? "failure" : "success";
+      return {
+        id, name: `Desktop tests ${index}`, run_id: runId, status: "completed", conclusion,
+        steps: Array.from({ length: 12 }, (_, step) => ({
+          number: step + 1, name: step === 0 ? "Run test shard" : `Collect CI metadata ${step}`,
+          status: "completed", conclusion: step === 0 ? conclusion : "success",
+        })),
+      };
+    });
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/repos/fixture/project/actions/runs/${runId}`) return Response.json(run);
+      if (url.pathname === `/repos/fixture/project/actions/runs/${runId}/jobs`) {
+        const perPage = Number(url.searchParams.get("per_page"));
+        const start = (Number(url.searchParams.get("page")) - 1) * perPage;
+        return Response.json({ jobs: jobs.slice(start, start + perPage) });
+      }
+      if (url.pathname === `/repos/fixture/project/actions/jobs/${failedJobId}`) return Response.json(jobs[99]);
+      if (url.pathname === `/repos/fixture/project/actions/jobs/${failedJobId}/logs`) return new Response("ERROR fixture test shard failed");
+      throw new Error(`Unexpected fixture request: ${url.pathname}`);
+    });
+    const ci = new ForgeCiClient({ fetch: fetcher, githubToken: async () => "fixture-token", gitlab: { readApi: vi.fn() }, enabled: () => true, takeToken: () => true });
+    const service = new ForgeReadService({ ci, enabled: () => true, refresh: vi.fn() });
+    const prAutomation = {
+      backgroundPollingEnabled: true,
+      autoFixAllowed: true,
+      autoFixEnabled: true,
+      autoFixActive: false,
+      guidance: "An older eligible thread owns monitoring for this PR. Do not duplicate monitoring.",
+    };
+    const catalogs = resolveAgentToolCatalogs({
+      forgeReadHandler: async (operation, args, context) => {
+        const result = await service.execute(operation, args, {
+          remotes: [repository], attached: [], observations: [],
+        }) as Record<string, unknown>;
+        return { ...result, backend: args.backend ?? context.backend, threadId: args.threadId ?? context.threadId, prAutomation };
+      },
+    });
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => catalogs,
+      resolveCallContext: ({ backend }) => ({ backend, threadId: "thread", turnId: "turn" }),
+    });
+    openServers.push(server);
+    const openCode = await connectClient(await server.registerClient({ backend: "acp:opencode", threadId: "thread" }));
+    const fullClient = await connectClient(await server.registerClient({ backend: "claude", threadId: "thread" }));
+    const textOf = (result: Awaited<ReturnType<Client["callTool"]>>) => CallToolResultSchema.parse(result).content
+      .flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+    const callOpenCode = (toolName: string, args: Record<string, unknown>) => openCode.callTool({
+      name: CALL_PWRAGENT_TOOL, arguments: { toolName, arguments: args },
+    });
+    const target = { backend: "codex", threadId: "fixture-ci-thread" };
+    const args = { ...target, runId, perPage: 100 };
+    try {
+      const full = await fullClient.callTool({ name: "get_ci_run", arguments: args });
+      const fullText = textOf(full);
+      expect(Buffer.byteLength(fullText)).toBeGreaterThan(maxBytes);
+      expect(JSON.parse(fullText)).toEqual(full.structuredContent);
+      expect(full.structuredContent).toMatchObject({ jobs: expect.arrayContaining([
+        expect.objectContaining({ id: failedJobId, steps: expect.arrayContaining([expect.objectContaining({ number: 12 })]) }),
+      ]), nextPage: 2 });
+
+      const readPage = async (pageArgs: typeof args & { page?: number }) => {
+        const result = await callOpenCode("get_ci_run", pageArgs);
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          jobs: expect.arrayContaining([expect.objectContaining({ steps: expect.arrayContaining([
+            expect.objectContaining({ number: 12 }),
+          ]) })]),
+          perPage: 100,
+        });
+        const text = textOf(result);
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(maxBytes);
+        expect(text.split("\n").length).toBeLessThanOrEqual(2_000);
+        return JSON.parse(text);
+      };
+      const first = await readPage(args);
+      expect(first).toMatchObject({
+        ...target, prAutomation,
+        run: { id: runId, name: run.name, status: run.status, conclusion: run.conclusion, url: runUrl, headSha: run.head_sha },
+        page: 1, perPage: 100, nextPage: 2,
+        failedJobs: [{ id: failedJobId, url: failedJobUrl, failedSteps: [{ name: "Run test shard" }] }],
+      });
+      const next = await readPage({ ...target, runId: first.run.id, page: first.nextPage, perPage: first.perPage });
+      expect(next).toMatchObject({ page: 2, nextPage: null, failedJobs: [] });
+      expect([...first.jobs, ...next.jobs].map((job) => job.id)).toEqual(jobs.map((job) => job.id));
+
+      const log = await callOpenCode("read_ci_job_log", { ...target, jobId: first.failedJobs[0].id });
+      expect(JSON.parse(textOf(log))).toMatchObject({ log: { sourceUrl: failedJobUrl, text: "ERROR fixture test shard failed" } });
+    } finally {
+      await Promise.all([openCode.close(), fullClient.close()]);
+    }
+  });
+
+  it("preserves every GitLab failure's allowFailure flag on a bounded federated page", () => {
+    const fixtureText = "失敗\n\"".repeat(200);
+    const jobs = Array.from({ length: 100 }, (_, id) => ({
+      id: id + 1,
+      name: fixtureText,
+      url: `https://gitlab.example.test/fixture/project/-/jobs/${id + 1}`,
+      status: "failed",
+      allowFailure: id % 2 === 0,
+      failureReason: fixtureText,
+      failedSteps: [],
+    }));
+    const page = {
+      ownerInstanceId: "fixture-owner",
+      result: {
+        run: { id: 42, name: fixtureText, status: "failed" }, jobs, failedJobs: jobs, page: 1, perPage: 100, nextPage: 2,
+        backend: "codex", threadId: "fixture-remote-thread",
+        prAutomation: {
+          backgroundPollingEnabled: true, autoFixAllowed: true, autoFixEnabled: true, autoFixActive: true,
+          guidance: "The inspected thread owns monitoring. " + fixtureText.repeat(10),
+        },
+      },
+    };
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(50 * 1024);
+    const text = formatOpenCodeCiRunText(page);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(50 * 1024);
+    const summary = JSON.parse(text) as {
+      result: { jobs: typeof jobs; failedJobs: typeof jobs; detail: string; prAutomation: typeof page.result.prAutomation };
+    };
+    expect(summary).toMatchObject({
+      ownerInstanceId: "fixture-owner",
+      result: { run: { id: 42, status: "failed" }, nextPage: 2, perPage: 100 },
+    });
+    expect(summary.result.jobs.map((job) => job.id)).toEqual(jobs.map((job) => job.id));
+    expect(summary.result.jobs.map((job) => job.url)).toEqual(jobs.map((job) => job.url));
+    expect(summary.result.failedJobs.map((job) => job.id)).toEqual(jobs.map((job) => job.id));
+    for (const list of [summary.result.jobs, summary.result.failedJobs]) {
+      expect(list.map((job) => job.allowFailure)).toEqual(jobs.map((job) => job.allowFailure));
+    }
+    expect(summary.result.failedJobs.filter((job) => job.failureReason?.startsWith("失敗"))).toHaveLength(jobs.length);
+    expect(summary.result).toMatchObject({
+      backend: "codex", threadId: "fixture-remote-thread",
+      prAutomation: { autoFixActive: true, guidance: expect.stringMatching(/^The inspected thread owns monitoring.*…$/s) },
+    });
+    expect(summary.result.detail).toContain("use get_thread_status");
+    expect(summary.result.detail).toContain("pass ownerInstanceId as instanceId");
+  });
+
+  it("preserves a failed step for every job on a dense GitHub matrix page", () => {
+    const jobs = Array.from({ length: 100 }, (_, index) => ({
+      id: 100 + index,
+      name: `Desktop test matrix / shard ${index} (${"x64 Linux release ".repeat(8)})`,
+      url: `https://github.example.test/${"fixture-organization".repeat(3)}/${"fixture-project".repeat(3)}/actions/jobs/${100 + index}`,
+      status: "completed",
+      conclusion: "failure",
+      failedSteps: [{ number: 2, name: `Run test shard ${index}`, conclusion: "failure" }],
+      steps: [{ number: 3, name: "Collect artifacts", conclusion: "success" }],
+    }));
+    const page = { run: { id: 42 }, page: 1, perPage: 100, nextPage: 2, jobs, failedJobs: jobs };
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(50 * 1024);
+    const text = formatOpenCodeCiRunText(page);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(48 * 1024);
+    const summary = JSON.parse(text) as { jobs: typeof jobs; failedJobs: typeof jobs };
+    expect(summary.jobs.map(({ id, url }) => ({ id, url }))).toEqual(jobs.map(({ id, url }) => ({ id, url })));
+    expect(summary.failedJobs.map(({ id, failedSteps }) => ({ id, failedSteps })))
+      .toEqual(jobs.map(({ id, failedSteps }) => ({ id, failedSteps })));
   });
 
   it("keeps orientation in sync with changes to forge visibility", () => {

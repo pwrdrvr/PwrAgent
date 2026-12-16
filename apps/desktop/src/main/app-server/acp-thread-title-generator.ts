@@ -40,6 +40,26 @@ export type AcpThreadTitleGeneratorOptions = {
   localModelFallback?: ThreadTitleGenerator;
 };
 
+/**
+ * Where a title request goes before any helper session starts:
+ * - `local-fallback`: the thread's model runs locally, so another generator names it.
+ * - `acp`: a helper session on the agent names it.
+ * - `after-session-start`: the thread's model is not known yet and the agent
+ *   may start on a local model; the helper session's model decides.
+ * The registry's title sub-agent record follows the same route, so it never
+ * names a runtime the generator did not use.
+ */
+export type AcpTitleHelperRoute = "local-fallback" | "acp" | "after-session-start";
+
+export function routeAcpTitleHelper(
+  parentModel: string | undefined,
+  modelRunsLocally: ((model: string | undefined) => boolean) | undefined,
+): AcpTitleHelperRoute {
+  if (!modelRunsLocally) return "acp";
+  if (parentModel) return modelRunsLocally(parentModel) ? "local-fallback" : "acp";
+  return modelRunsLocally(undefined) ? "after-session-start" : "acp";
+}
+
 export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
   private readonly backend: AcpBackendId;
   private readonly resolveUsageAccountKey?: () => Promise<string | undefined>;
@@ -82,7 +102,8 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
 
     const parentSession = this.getSession(this.backend, threadId);
     const parentModel = resolveAcpTitleModel(parentSession?.acpRuntime);
-    if (parentModel && this.modelRunsLocally?.(parentModel)) {
+    const route = routeAcpTitleHelper(parentModel, this.modelRunsLocally);
+    if (route === "local-fallback") {
       return await this.generateWithoutLocalModel(params);
     }
 
@@ -178,7 +199,7 @@ function parseAcpTitleObject(text: string): unknown {
   return parseAcpJsonAnswer(text) ?? {};
 }
 
-function resolveAcpTitleModel(
+export function resolveAcpTitleModel(
   runtime: BackendAcpSessionRuntimeState | undefined,
 ): string | undefined {
   return runtime?.currentModelId ?? runtime?.configValues?.model;

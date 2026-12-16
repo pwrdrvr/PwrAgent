@@ -686,4 +686,185 @@ describe("PullRequestsPanel", () => {
       expect(screen.queryByText("Wakes this thread")).toBeNull();
     });
   });
+
+  describe("GitHub Pull Request Artifacts section", () => {
+    it("loads artifacts strictly on demand, shows count and browser links without rendering raw HTML, and opens GitHub URLs externally", async () => {
+      const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+      const listPullRequestArtifacts = vi.fn<NonNullable<DesktopApi["listPullRequestArtifacts"]>>(async () => ({
+        ok: true,
+        hasMore: false,
+        artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+        artifacts: [
+          {
+            number: 1,
+            name: "Visual Diff Report",
+            type: "embedded_html",
+            creator: "octocat",
+            url: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/1",
+          },
+          {
+            number: 2,
+            name: "PwrAgent Code Review",
+            type: "generic",
+            creator: "huntharo",
+            url: "https://evil.example/should-be-sanitized",
+          },
+        ],
+      }));
+
+      render(
+        <PullRequestsPanel
+          desktopApi={{ listPullRequestArtifacts }}
+          thread={threadWithPrs([{
+            provider: "github.com",
+            org: "pwrdrvr",
+            repo: "PwrAgent",
+            number: 5489,
+            title: "Add PR artifacts",
+            state: "passing",
+            checkState: "passing",
+            lifecycleState: "open",
+            reviewState: "ready_for_review",
+            url: "https://github.com/pwrdrvr/PwrAgent/pull/5489",
+          }])}
+        />,
+      );
+
+      // Opening the Pull requests panel must NEVER auto-fetch artifacts (zero background fanout).
+      expect(listPullRequestArtifacts).not.toHaveBeenCalled();
+
+      // Direct "Open tab" button works even before listing.
+      fireEvent.click(screen.getByRole("button", { name: /Open tab on GitHub for #5489 artifacts/ }));
+      expect(openSpy).toHaveBeenLastCalledWith(
+        "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      // Expanding the Artifacts disclosure fetches once on demand and displays the count.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+      });
+      expect(listPullRequestArtifacts).toHaveBeenCalledTimes(1);
+      expect(await screen.findByRole("button", { name: "Artifacts (2)" })).toHaveAttribute("aria-expanded", "true");
+      expect(document.querySelector("iframe")).toBeNull();
+
+      // Clicking each artifact opens its sanitized HTTPS GitHub URL in the system browser.
+      fireEvent.click(screen.getByRole("button", { name: /Visual Diff Report/ }));
+      expect(openSpy).toHaveBeenLastCalledWith(
+        "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/1",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /PwrAgent Code Review/ }));
+      expect(openSpy).toHaveBeenLastCalledWith(
+        "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/2",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      // Refresh triggers a single explicit re-read.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh artifacts for #5489" }));
+      });
+      expect(listPullRequestArtifacts).toHaveBeenCalledTimes(2);
+    });
+
+    it("surfaces Feature Preview or API errors cleanly with a Retry button", async () => {
+      let attempt = 0;
+      const listPullRequestArtifacts = vi.fn<NonNullable<DesktopApi["listPullRequestArtifacts"]>>(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return {
+            ok: false,
+            code: "not_found",
+            message: "Enable Feature preview → Pull Request Artifacts on GitHub.",
+            artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+          };
+        }
+        return {
+          ok: true,
+          hasMore: false,
+          artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+          artifacts: [],
+        };
+      });
+
+      render(
+        <PullRequestsPanel
+          desktopApi={{ listPullRequestArtifacts }}
+          thread={threadWithPrs([{
+            provider: "github.com",
+            org: "pwrdrvr",
+            repo: "PwrAgent",
+            number: 5489,
+            state: "passing",
+            checkState: "passing",
+            lifecycleState: "open",
+            url: "https://github.com/pwrdrvr/PwrAgent/pull/5489",
+          }])}
+        />,
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent("Feature preview → Pull Request Artifacts");
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      });
+      expect(await screen.findByText("No artifacts published for this PR yet.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Artifacts (0)" })).toBeInTheDocument();
+    });
+
+    it("omits the Artifacts section on GitLab merge requests and hides IPC listing for remote peer threads", () => {
+      const listPullRequestArtifacts = vi.fn();
+      render(
+        <PullRequestsPanel
+          desktopApi={{ listPullRequestArtifacts }}
+          thread={threadWithPrs([{
+            provider: "gitlab.com",
+            org: "pwrdrvr",
+            repo: "PwrAgent",
+            number: 18,
+            state: "passing",
+            checkState: "passing",
+            lifecycleState: "open",
+            url: "https://gitlab.com/pwrdrvr/PwrAgent/-/merge_requests/18",
+          }])}
+        />,
+      );
+      expect(document.querySelector("[data-pr-artifacts-section]")).toBeNull();
+
+      cleanup();
+
+      render(
+        <PullRequestsPanel
+          desktopApi={{ listPullRequestArtifacts }}
+          thread={{
+            ...threadWithPrs([{
+              provider: "github.com",
+              org: "pwrdrvr",
+              repo: "PwrAgent",
+              number: 5489,
+              state: "passing",
+              checkState: "passing",
+              lifecycleState: "open",
+              url: "https://github.com/pwrdrvr/PwrAgent/pull/5489",
+            }]),
+            federation: {
+              instanceLabel: "Laptop",
+              ref: { backend: "codex", threadId: "thread-1", target: { scope: "remote", instanceId: "peer-1" } },
+            },
+          }}
+        />,
+      );
+      // Remote peer cards still offer direct external link, without local IPC toggle.
+      expect(screen.getByRole("button", { name: /Open tab on GitHub for #5489 artifacts/ })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Artifacts" })).toBeNull();
+      expect(listPullRequestArtifacts).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -43,6 +43,7 @@ function resolverFor(
     host: () => ({
       resolveTaskMonitorModelsFn: () => (choice ? { "acp:opencode": choice } : {}),
       resolveCodexModelProvidersFn: () => [flint, refuseless],
+      resolveOpenCodeVaultProvidersFn: () => [],
       resolveHelperModelSettingsFn: () => ({ helpers: {} }),
       readCodexDefaultModelsOnce: readCodexModels,
     }),
@@ -121,6 +122,7 @@ describe("task monitor model for an OpenCode parent", () => {
           backend: "acp:opencode",
           model: result.runtimeModel,
           providers: [flint, refuseless],
+          vaultProviders: [],
         })).toBe(false);
       },
     ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });

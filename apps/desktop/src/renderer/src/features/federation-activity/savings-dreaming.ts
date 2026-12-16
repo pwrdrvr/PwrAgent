@@ -22,6 +22,8 @@ export type DreamingProposal = {
   slug: string;
   evidence?: string;
   draft?: string;
+  reviewOnly?: boolean;
+  file?: string;
 };
 
 /**
@@ -32,7 +34,20 @@ export type DreamingProposal = {
  * evidence alone.
  */
 export function dreamingProposal(todo: ThreadTodo): DreamingProposal | undefined {
-  if (todo.status !== "open" || !todo.key?.startsWith(DREAMING_CARD_KEY_PREFIX)) return undefined;
+  if (todo.status !== "open" || !todo.key) return undefined;
+  if (/^correction-[a-f0-9]{64}$/.test(todo.key) && !todo.action) {
+    const detail = todo.detail ?? "";
+    const split = detail.indexOf("\n\n--- ");
+    const draft = split < 0 ? undefined : detail.slice(split + 2);
+    const file = draft?.match(/^\+\+\+ b\/(.+)$/m)?.[1];
+    const rule = draft?.trimEnd().split("\n").at(-1)?.replace(/^\+(?:- )?/, "").replaceAll("**", "");
+    const target = todo.title.match(/^Review (.+?) · /)?.[1];
+    return {
+      id: todo.id, kind: target ? target[0]!.toUpperCase() + target.slice(1) : "Correction",
+      slug: rule || todo.title, reviewOnly: true, file, draft, evidence: detail.split("\n", 1)[0],
+    };
+  }
+  if (!todo.key.startsWith(DREAMING_CARD_KEY_PREFIX)) return undefined;
   const match = /^Review (.+) for (\S+)$/.exec(todo.title);
   const kind = match ? proposalKinds.get(match[1]!) : undefined;
   const marker = " Test this draft with ";

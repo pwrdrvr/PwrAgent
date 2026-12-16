@@ -3,7 +3,7 @@ import axe from "axe-core";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppUpdateCheckResult, AppUpdateStatus } from "../../../../shared/app-metadata";
@@ -229,7 +229,7 @@ describe("App shell overlay interaction & accessibility invariants", () => {
         onDismissDurable={vi.fn()}
       />,
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Profile updated");
+    expect(within(noticeView.container).getByRole("status")).toHaveTextContent("Profile updated");
     await assertAllowedRoles(noticeView.container, "AppNoticeToast");
     noticeView.unmount();
 
@@ -251,15 +251,16 @@ describe("App shell overlay interaction & accessibility invariants", () => {
         preferencesLoaded
       />,
     );
-    expect(await screen.findByRole("alert")).toHaveTextContent("Unsupported config setting");
+    expect(await within(warningView.container).findByRole("alert")).toHaveTextContent("Unsupported config setting");
     await assertAllowedRoles(warningView.container, "CodexConfigWarningBanner");
     warningView.unmount();
 
-    const renderUpdateBranch = (status: AppUpdateStatus) => {
+    const renderUpdateBranch = async (status: AppUpdateStatus) => {
       let emitStatus: ((next: AppUpdateStatus) => void) | undefined;
       let emitResult: ((next: AppUpdateCheckResult) => void) | undefined;
+      const snapshot = Promise.withResolvers<AppUpdateStatus>();
       const desktopApi = {
-        readAppUpdateStatus: vi.fn(async () => status),
+        readAppUpdateStatus: vi.fn(() => snapshot.promise),
         onAppUpdateStatus: vi.fn((cb: (next: AppUpdateStatus) => void) => {
           emitStatus = cb;
           return vi.fn();
@@ -278,6 +279,10 @@ describe("App shell overlay interaction & accessibility invariants", () => {
           dismissNotice={vi.fn()}
         />,
       );
+      // Flush the snapshot and its follow-up effects before inspecting the banner.
+      await act(async () => {
+        snapshot.resolve(status);
+      });
       return {
         view,
         desktopApi,
@@ -286,21 +291,19 @@ describe("App shell overlay interaction & accessibility invariants", () => {
       };
     };
 
-    const progress = renderUpdateBranch({ status: "idle" });
-    await waitFor(() => {
-      expect(progress.desktopApi.onAppUpdateCheckResult).toHaveBeenCalledTimes(1);
-    });
+    const progress = await renderUpdateBranch({ status: "idle" });
+    expect(progress.desktopApi.onAppUpdateCheckResult).toHaveBeenCalledTimes(1);
     act(() => {
       progress.emitResult({ status: "checking" });
       progress.emitStatus({ status: "downloading", version: "1.2.3", percent: 42 });
     });
-    expect(await screen.findByRole("status")).toBeInTheDocument();
+    expect(within(progress.view.container).getByRole("status")).toBeInTheDocument();
     expect(progress.view.container.querySelector(".app-update-banner--progress")).not.toBeNull();
     await assertAllowedRoles(progress.view.container, "AppUpdateBanner (progress)");
     progress.view.unmount();
 
-    const offered = renderUpdateBranch({ status: "downloaded", version: "1.2.3" });
-    expect(await screen.findByRole("status")).toHaveTextContent("Restart to update to v1.2.3.");
+    const offered = await renderUpdateBranch({ status: "downloaded", version: "1.2.3" });
+    expect(within(offered.view.container).getByRole("status")).toHaveTextContent("Restart to update to v1.2.3.");
     await assertAllowedRoles(offered.view.container, "AppUpdateBanner (offered)");
     offered.view.unmount();
   });

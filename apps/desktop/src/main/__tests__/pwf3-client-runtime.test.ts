@@ -1,0 +1,106 @@
+import { generateKeyPairSync } from "node:crypto";
+import { expect, it, vi } from "vitest";
+import { generateFederationNoiseStaticKeyPair } from "../federation/federation-noise";
+import { DesktopFederationRuntime } from "../federation/federation-runtime";
+
+const mocks = vi.hoisted(() => ({
+  meta: new Map<string, string>(),
+  dial: vi.fn(),
+  protocolMode: undefined as string | undefined,
+  noise: vi.fn(),
+}));
+vi.mock("@pwragent/federation/pwf3-transport/client-dialer", () => ({ dial: mocks.dial }));
+vi.mock("../state/app-state", () => ({
+  getAppStateDb: () => ({ getOrInsertMeta: (key: string) => mocks.meta.get(key), getMeta: (key: string) => mocks.meta.get(key) ?? "" }),
+  isAppStateInitialized: () => true,
+}));
+vi.mock("../settings/desktop-settings-singleton", () => ({
+  getDesktopSettingsService: () => ({
+    readFederationConfig: () => ({ protocolMode: mocks.protocolMode }),
+    resolveFederationCloudflareCredentials: async () => ({}),
+    getOrCreateFederationIdentityKeyPair: async () => ({}),
+    getOrCreateFederationNoiseStaticKeyPair: mocks.noise,
+  }),
+}));
+
+it.each(["connected", "credentials", "handshake"])("publishes only current, router-ready connections (%s)", async phase => {
+  const endpoint = "wss://gateway.example";
+  const noise = generateFederationNoiseStaticKeyPair();
+  mocks.meta.set("federation_instance_id", "pwr_client-under-test");
+  mocks.meta.set("federation_gateway_instance_id", "gateway_one");
+  mocks.meta.set("federation_gateway_public_key_pem",
+    generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString());
+  mocks.meta.set("federation_gateway_noise_public_key", noise.publicKeyBase64);
+  const session = { close: vi.fn() };
+  const client = {
+    sessionId: "federation-session:test", capabilities: [], startReceiving: vi.fn(), sendEnvelope: vi.fn(), close: vi.fn(),
+  };
+  const registerConnection = vi.fn();
+  const syncDesiredEventSubscriptions = vi.fn();
+  const replayRelayedEventSubscriptions = vi.fn();
+  const runtime = new DesktopFederationRuntime() as unknown as {
+    walkEpoch: number;
+    connectClient(endpoint: string): Promise<void>;
+    client?: unknown;
+    lastConnectedAt?: number;
+    lastConnectionError?: string;
+    pwf3Session?: unknown;
+  };
+  Object.assign(runtime, {
+    stopping: false, configuredEndpoints: [endpoint], lastConnectionError: "previous",
+    store: () => ({ appendAudit: vi.fn() }),
+    router: { registerConnection, getConnection: vi.fn() },
+    pwf3Config: { keys: { loadOrCreate: async () => ({}) }, adaptClient: () => client },
+    syncDesiredEventSubscriptions, replayRelayedEventSubscriptions,
+    publishPeerStatus: vi.fn(), broadcastCelestialIcons: vi.fn(), recordClientConnection: vi.fn(),
+    shortNames: { announce: vi.fn() },
+  });
+  mocks.noise.mockImplementation(async () => {
+    if (phase === "credentials") runtime.walkEpoch++;
+    return noise;
+  });
+  mocks.dial.mockReset().mockImplementation(async () => {
+    if (phase === "handshake") runtime.walkEpoch++;
+    return { session, closed: new Promise<void>(() => {}) };
+  });
+  await runtime.connectClient(endpoint);
+  if (phase === "connected") {
+    expect(runtime.client).toBe(client);
+    expect(registerConnection).toHaveBeenCalledOnce();
+    expect(syncDesiredEventSubscriptions).toHaveBeenCalledOnce();
+    expect(replayRelayedEventSubscriptions).toHaveBeenCalledOnce();
+    expect(client.startReceiving).toHaveBeenCalledOnce();
+    expect(runtime.lastConnectionError).toBeUndefined();
+    expect(runtime.lastConnectedAt).toBeGreaterThan(0);
+  } else {
+    expect(runtime.pwf3Session).toBeUndefined();
+    expect(registerConnection).not.toHaveBeenCalled();
+    if (phase === "credentials") expect(mocks.dial).not.toHaveBeenCalled();
+    else expect(session.close).toHaveBeenCalledOnce();
+  }
+});
+
+it.each(["legacy", "force_legacy", "experimental_v3"])("checks %s before accessing an outbound carrier", async protocolMode => {
+  mocks.protocolMode = protocolMode;
+  const keys = generateKeyPairSync("ed25519");
+  const pem = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const loadOrCreate = vi.fn(async () => ({}));
+  const carrier = { keys: { loadOrCreate }, adaptClient: vi.fn() };
+  const runtime = new DesktopFederationRuntime() as unknown as {
+    connectPwf3(options: object, epoch: number, generation: number): Promise<unknown>;
+  };
+  Object.assign(runtime, {
+    stopping: false, walkEpoch: 1, connectionGeneration: 1,
+    productionCarrier: carrier,
+    pwf3Config: protocolMode === "force_legacy" ? carrier : undefined,
+  });
+  mocks.dial.mockReset().mockResolvedValue(undefined);
+  try {
+    await runtime.connectPwf3({ gatewayInstanceId: "gateway", gatewayPublicKeyPem: pem }, 1, 1);
+    const calls = protocolMode === "experimental_v3" ? 1 : 0;
+    expect(loadOrCreate).toHaveBeenCalledTimes(calls);
+    expect(mocks.dial).toHaveBeenCalledTimes(calls);
+  } finally {
+    mocks.protocolMode = undefined;
+  }
+});

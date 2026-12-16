@@ -1,3 +1,4 @@
+import { correctionTargets } from "@pwragent/shared/dreaming-corrections";
 import { defineScript } from "@pwragent/owner-core/script-registry";
 
 export const dreamingScripts = [
@@ -10,11 +11,10 @@ export const dreamingScripts = [
   }`),
   defineScript({
     slug: "dreaming-scan", name: "Find recurring spend",
-    description: "Rank repeated work from seven days of cost and token counters.",
+    description: "Rank repeated corrections and work from the past seven days.",
   }, `export default function(ctx) {
-    const inputs = ctx.input.signals.filter(s => s.runs >= 2 && (s.micros >= 500000 || s.tokens >= 20000))
-      .sort((a, b) => b.micros - a.micros || b.tokens - a.tokens)
-      .slice(0, 8);
+    const inputs = ctx.input.signals.filter(s => s.runs >= 2 && (s.source === "correction"
+      ? s.citations.length >= 2 : s.micros >= 500000 || s.tokens >= 20000)).slice(0, 8);
     return { inputs, count: inputs.length };
   }`),
   defineScript({
@@ -26,7 +26,9 @@ export const dreamingScripts = [
     for (const [index, row] of results.entries()) {
       if (!row.ok || row.index !== index || !inputs[index]) continue;
       const choice = row.answers?.[0]?.choice;
-      if (["script_candidate", "routing_rule_candidate", "workflow_patch_candidate"].includes(choice)) {
+      const allowed = inputs[index].source === "correction" ? ${JSON.stringify(correctionTargets)}
+        : ["script_candidate", "routing_rule_candidate", "workflow_patch_candidate"];
+      if (allowed.includes(choice)) {
         proposals.push({ ...inputs[index], choice });
       }
     }

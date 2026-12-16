@@ -1,3 +1,4 @@
+import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -20,6 +21,8 @@ import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automatio
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
+import { dreamingBatch } from "./dreaming-corrections";
+import { correctionCards } from "./dreaming-targets";
 import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
 import { builtinWorkflows, workflowPrompts } from "./builtin-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
@@ -30,6 +33,7 @@ type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation
 
 export class WorkflowService {
   private stopped = false;
+  private previewTail?: { started: boolean; result: Promise<DreamingResult> };
   private readonly active = new Map<string, WorkflowEngine>();
   private readonly terminals = new Map<string, Set<TerminalListener>>();
   private unsubscribeTerminals?: () => void;
@@ -71,10 +75,38 @@ export class WorkflowService {
     };
   }
 
+  private async previewDreaming(): Promise<DreamingResult> {
+    const savings = this.store.savings();
+    const result = await readDreaming(savings, true);
+    const batch = await dreamingBatch(this.host, savings, Date.now(), AbortSignal.timeout(30_000), result.preview!.candidates);
+    const candidates = batch.map(item => "rule" in item ? {
+      slug: draftRule(item.rule)!.replaceAll("**", ""), source: item.source, runs: item.runs, tokens: 0, micros: 0,
+    } : item);
+    return { ...result, preview: { candidates, estimatedUsd: batch.length / 1000,
+      sampled: result.preview!.sampled || batch.some(item => "rule" in item) } };
+  }
+
   async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined): Promise<DreamingResult> {
     workflowCheck(!this.stopped, "owner stopped");
+    if (request.action === "preview") {
+      // Serialize the entire preview, including provider reads after the
+      // savings worker exits. Late callers share the next fresh snapshot.
+      const tail = this.previewTail;
+      if (tail && !tail.started) return structuredClone(await tail.result);
+      const start = () => {
+        scan.started = true;
+        workflowCheck(!this.stopped, "owner stopped");
+        return this.previewDreaming();
+      };
+      const result = (tail?.result ?? Promise.resolve()).then(start, start).finally(() => {
+        if (this.previewTail === scan) this.previewTail = undefined;
+      });
+      const scan = { started: false, result };
+      this.previewTail = scan;
+      return result;
+    }
     const savings = this.store.savings();
-    if (request.action === "status" || request.action === "preview") return readDreaming(savings, request.action === "preview");
+    if (request.action === "status") return readDreaming(savings);
     workflowCheck(request.action === "run" || request.action === "test" || request.action === "track", "action");
     const { backend, threadId } = request.actor;
     workflowCheck(isAppServerBackendKind(backend) && typeof threadId === "string" && threadId.length > 0, "agent");
@@ -208,7 +240,9 @@ export class WorkflowService {
               const { preview, evaluations } = await readDreaming(savings, true);
               signal.throwIfAborted();
               if (step.slug === "dreaming") savings.finishStudies(evaluations, started);
-              input = { signals: preview!.candidates };
+              const signals = step.slug === "dreaming"
+                ? await dreamingBatch(this.host, savings, started, signal, preview!.candidates) : preview!.candidates;
+              input = { signals };
             }
             if (node.slug === "workflow-preflight") {
               workflowCheck(typeof args.prUrl === "string" && args.prUrl, "PR URL");
@@ -219,7 +253,11 @@ export class WorkflowService {
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
             const output = await this.scripts.workflow(actor, node.slug, input, signal);
-            return node.slug === "dreaming-select" ? dreamingCards(output, actor, this.draftEnvironment()) : output;
+            if (node.slug !== "dreaming-select") return output;
+            const drafts = await dreamingCards(output, actor, this.draftEnvironment());
+            if (step.slug !== "dreaming") return drafts;
+            const corrections = await correctionCards(output, this.host, actor, signal);
+            return { cards: [...drafts.cards, ...corrections] };
           }
           case "decision": {
             const request = step.slug === "dreaming" && step.node === "classify"
@@ -227,6 +265,11 @@ export class WorkflowService {
             return this.host.callScriptTool(actor, "decisions_invoke", request, signal);
           }
           case "tool":
+            if (step.slug === "dreaming" && node.name === "add_todo" && typeof args.key === "string"
+              && args.key.startsWith("correction-")) {
+              if (this.store.savings().correctionOutcomes([args.key]).length) return { duplicate: true };
+              delete args.action;
+            }
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {

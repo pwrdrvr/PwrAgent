@@ -42,6 +42,7 @@ function makeSnapshot(overrides?: Partial<DesktopSettingsSnapshot["federation"]>
     },
     federation: {
       mode: { value: "gateway", source: "config" },
+      protocolMode: { value: "legacy", source: "default" },
       memberRole: { value: "full", source: "default" },
       instanceLabel: { value: "Host Mac", source: "config" },
       instanceNotes: { value: "", source: "default" },
