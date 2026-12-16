@@ -4758,7 +4758,7 @@ export class DesktopFederationRuntime {
     // upstream route and rejects outstanding RPCs. A send in that interval
     // still belongs to the link being replaced and must resume from a checkpoint.
     const upstreamSignal = () => {
-      const nextHop = this.nextHopPeerId(target.instanceId) ?? target.instanceId;
+      const nextHop = this.router?.getConnection(target.instanceId) ? target.instanceId : this.nextHopPeerId(target.instanceId);
       return nextHop === this.gatewayInstanceId ? this.pwf3Session?.signal : undefined;
     };
     const isConnected = () => !upstreamSignal()?.aborted && this.supportsResumableBlobs(target.instanceId)
