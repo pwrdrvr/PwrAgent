@@ -837,6 +837,17 @@ describe("federation backend bridge", () => {
       await expect(client.accessAgentMemory(write)).rejects.toThrow();
     }
     expect(accessAgentMemory.mock.calls).toEqual(canWrite ? [[read], [write]] : [[read]]);
+    for (const scope of ["role", "project"] as const) {
+      const preview = { ...identity, scope, operation: { action: "consolidate", dryRun: true } } as const;
+      const apply = { ...identity, scope, operation: { action: "consolidate", dryRun: false, revision: "revision" } } as const;
+      await client.accessAgentMemory(preview);
+      expect(accessAgentMemory).toHaveBeenLastCalledWith(preview);
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readAgentMemory, params: apply })).rejects.toThrow();
+      if (canWrite) {
+        await client.accessAgentMemory(apply);
+        expect(accessAgentMemory).toHaveBeenLastCalledWith(apply);
+      } else await expect(client.accessAgentMemory(apply)).rejects.toThrow();
+    }
   });
 
   it("fails closed with an actionable explanation on older owners", async () => {

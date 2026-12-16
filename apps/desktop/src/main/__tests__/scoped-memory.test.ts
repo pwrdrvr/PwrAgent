@@ -59,7 +59,9 @@ it("rejects secret writes, keeps scopes separate, previews without writes and re
   await expect(store.access(role, apply, authorize)).rejects.toThrow(/changed/);
   const next = await store.access(role, preview, authorize);
   if (!("revision" in next)) throw Error("Missing preview");
-  await store.access(role, { ...apply, revision: next.revision }, authorize);
+  const applied = await store.access(role, { ...apply, revision: next.revision }, authorize);
+  if (!("revision" in applied)) throw Error("Expected applied index");
+  expect(applied.revision).toBe((await store.access(role, read, authorize) as { revision: string }).revision);
   expect(await store.access(role, read, authorize)).toMatchObject({ content: "One" });
   expect(await store.access(role, preview, authorize)).toMatchObject({ plan: { changes: [] } });
 });
@@ -120,4 +122,17 @@ it.each(["EEXIST", "EACCES"])("rechecks a raced directory but propagates other m
   } finally {
     create.mockReset();
   }
+});
+
+
+it("preserves locked notes and pinned index lines on agent edits", async () => {
+  for (const args of [
+    { action: "write_note", noteId: "n", content: "<!-- locked -->\nDo this" },
+    { action: "write_index", content: "N\n<!-- pinned --> keep" },
+  ]) {
+    await expect(store.access(role, args, authorize)).rejects.toThrow(/operator/);
+    await store.access(role, args, authorize, true);
+    await expect(store.access(role, { ...args, content: "replace" }, authorize)).rejects.toThrow(/operator/);
+  }
+  await expect(store.access(role, { action: "delete_note", noteId: "n" }, authorize)).rejects.toThrow(/operator/);
 });

@@ -309,3 +309,42 @@ Permanent deletion removes the owning thread's files. Clearing the Agent
 designation suspends memory access until the thread is designated again.
 A federated settings viewer reads and saves through explicit requests to the
 owner. The files are excluded from synchronization and handoff bundles.
+
+### Shared role and project memory
+
+The same owner request can select `role` or `project`. Omitting the scope
+keeps the thread-only behavior. A role is the assigned definition, independent
+of the thread's display name. PwrAgent records the binding before starting
+the assigned turn and checks it against the current definition on access.
+A new isolated run shares the role's notes. A singleton keeps them on reuse.
+Deleting and recreating a definition gives it a new identity. Project memory
+uses the primary project from the owner's thread metadata.
+
+The active profile holds one Markdown snapshot under
+`state/roles/<qualified-slug>/memory/index.md` or
+`state/projects/<project-key-hash>/memory/index.md`. Role slugs include
+a digest of the definition ID to separate same-named project overrides on
+case-insensitive disks. The first section holds the index. Length-delimited
+note and archive sections follow it so a rename can apply a plan atomically.
+Edit through **Thread info → Agent → Memory** to preserve the section lengths.
+The prompt reads only the first section. When shared memory is present,
+the complete encoded block fits in 8 KiB, reserving half the payload for
+thread memory and a quarter each for role and project memory. Read the
+full indexes with `agent_memory` on demand.
+
+An assigned tool allowlist must include `agent_memory`. Agent writes to
+shared memory require Full Access. The operator can protect a note by putting
+`<!-- pinned -->` or `<!-- locked -->` on its first line. The same markers
+protect individual index lines. Writes containing recognized credentials
+are rejected. Consolidation redacts recognized credentials before compaction,
+including in protected text.
+
+The built-in `memory-consolidate` script defaults to
+`{"scope":"project","dryRun":true}`. A preview returns a revision and file
+changes. Pass that revision and `"dryRun":false` to apply exactly the
+previewed plan. Unattended runs can apply the current plan without a revision.
+The owner merges case, spacing and trailing punctuation variants, preferring
+protected notes and then newer notes. Unprotected notes expire 90 days after
+the last edit. Their first lines become summaries in a rolling 16 KiB archive.
+The script calls no model and creates no thread. It skips the script history
+journal so the plan stays out of SQLite.
