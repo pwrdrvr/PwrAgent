@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.25 - 2026-12-16
+
+- Plan Review - Approve a proposed plan, request changes, copy it, or save it to the workspace directly from its transcript card.
+- Pull Request Artifacts - See artifact links as inline chips and browse related artifacts from a preview shelf beneath completed replies.
+- Providers - Configure gateway headers for Codex and OpenCode, and opt in to shared Codex history across authentication profiles. Improve OpenCode turn handling and local references, and settle Antigravity turns after Stop.
+- Federation - Connect over PWF3 and migrate trusted peers from the previous protocol.
+- Threads and Factory - Keep prompt recall in the current thread, recognize provider-prefixed thread IDs as clickable chips, and let Factory coordinators list and resolve to-dos in their local descendant threads.
+
 ## v1.6.24 - 2026-12-16
 
 - Threads and Transcripts - Jump between turns using the transcript outline rail, find new replies at the unread marker, and fork a conversation from any earlier assistant reply. Quote selected answers into your draft and use number keys to select question options.
