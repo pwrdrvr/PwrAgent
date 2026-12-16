@@ -1016,20 +1016,46 @@ export function isLocalCodexModelProvider(
 }
 
 /**
- * Whether an ACP thread's model is served by a local provider. Only OpenCode
- * runs PwrAgent's configured providers, as `<providerId>/<modelId>`; every
- * other ACP agent calls its own service.
+ * A standalone API-key vault entry OpenCode runs as its own provider, under
+ * the id `classifyOpenCodeVaultRecords` gave it, at its target base URL.
  */
-export function acpModelRunsOnLocalProvider(params: {
+export type OpenCodeVaultProviderEndpoint = {
+  id: string;
+  baseUrl: string;
+};
+
+/**
+ * Whether a vault entry's server is local. A vault entry cannot be declared
+ * `local` or Bonsai, so only a loopback URL makes it one.
+ */
+export function isLocalOpenCodeVaultProvider(entry: Pick<OpenCodeVaultProviderEndpoint, "baseUrl">): boolean {
+  return isLoopbackCodexBaseUrl(entry.baseUrl);
+}
+
+type AcpLocalProviderSources<Provider> = {
+  providers: readonly Provider[];
+  /** OpenCode's standalone vault providers; their ids never repeat a configured provider's. */
+  vaultProviders: readonly OpenCodeVaultProviderEndpoint[];
+};
+
+/**
+ * Whether an ACP thread's model is served by a local provider. Only OpenCode
+ * runs PwrAgent's configured providers and standalone vault entries, as
+ * `<providerId>/<modelId>`; every other ACP agent calls its own service.
+ */
+export function acpModelRunsOnLocalProvider(params: AcpLocalProviderSources<
+  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl">
+> & {
   backend: string;
   model: string | undefined;
-  providers: readonly Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl">[];
 }): boolean {
   if (params.backend !== "acp:opencode") return false;
   const providerId = openCodeProviderIdOfModel(params.model);
   if (!providerId) return false;
   const provider = params.providers.find((entry) => entry.id.trim() === providerId);
-  return provider !== undefined && isLocalCodexModelProvider(provider);
+  if (provider) return isLocalCodexModelProvider(provider);
+  const vaultProvider = params.vaultProviders.find((entry) => entry.id.trim() === providerId);
+  return vaultProvider !== undefined && isLocalOpenCodeVaultProvider(vaultProvider);
 }
 
 /**
@@ -1037,15 +1063,17 @@ export function acpModelRunsOnLocalProvider(params: {
  * PwrAgent cannot name yet (before the agent reports one) counts when
  * OpenCode runs any local provider, since the agent then picks its default.
  */
-export function acpModelMayRunOnLocalProvider(params: {
+export function acpModelMayRunOnLocalProvider(params: AcpLocalProviderSources<
+  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses">
+> & {
   backend: string;
   model: string | undefined;
-  providers: readonly Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses">[];
 }): boolean {
   if (params.backend !== "acp:opencode") return false;
   if (params.model?.trim()) return acpModelRunsOnLocalProvider(params);
   return params.providers.some((provider) =>
-    providerRunsOnHarness(provider, "opencode") && isLocalCodexModelProvider(provider));
+    providerRunsOnHarness(provider, "opencode") && isLocalCodexModelProvider(provider))
+    || params.vaultProviders.some(isLocalOpenCodeVaultProvider);
 }
 
 export function codexProviderContextWindow(provider: CodexModelProviderSettings, model: CodexProviderCatalogModel): number {

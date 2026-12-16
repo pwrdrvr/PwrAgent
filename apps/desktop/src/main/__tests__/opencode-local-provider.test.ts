@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import {
   buildOpenCodeProviderConfig,
@@ -36,6 +37,33 @@ const remote: CodexModelProviderSettings = {
   name: "Refuseless",
   baseUrl: "https://api.refuseless.com/v1",
   models: ["glm-5"],
+};
+
+// A local server saved only as a standalone `custom` API key, never as a
+// configured provider. OpenCode runs it under the id classification gave it.
+function vaultRecord(overrides: Partial<ApiKeyRecord> & Pick<ApiKeyRecord, "id" | "name">): ApiKeyRecord {
+  return {
+    provider: "custom",
+    fingerprint: "sk-…1234",
+    valueSha256Prefix: "abcdef12",
+    allowedFeatures: ["codex_model_provider"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+const lmStudioRecord = vaultRecord({ id: "k-lmstudio", name: "LM Studio", baseUrl: "http://127.0.0.1:1234/v1" });
+const lmStudioVault = {
+  record: lmStudioRecord,
+  secret: "lm-studio",
+  providerId: "lm-studio",
+  discoveredModels: [{ id: "qwen3-coder" }],
+};
+const remoteVault = {
+  record: vaultRecord({ id: "k-gateway", name: "Gateway", baseUrl: "https://gateway.example.com/v1" }),
+  secret: "sk-gateway",
+  providerId: "gateway",
+  discoveredModels: [{ id: "glm-5" }],
 };
 
 describe("OpenCode config for a local provider", () => {
@@ -78,6 +106,40 @@ describe("OpenCode config for a local provider", () => {
     expect(built?.config).not.toHaveProperty("agent");
   });
 
+  // Counterexample: a loopback `custom` vault entry was treated as remote, so
+  // OpenCode titled its sessions on it and its models had no context limit.
+  it("treats a loopback vault entry as a local provider", () => {
+    const built = buildOpenCodeProviderConfig({
+      providers: [remote],
+      providerKeys: {},
+      vaultEntries: [lmStudioVault, remoteVault],
+    });
+    expect(built?.config.agent).toEqual({ title: { disable: true } });
+    expect(built?.config.provider["lm-studio"]?.models["qwen3-coder"]?.limit)
+      .toEqual({ context: 65_536, output: 16_384 });
+    expect(built?.config.provider.gateway?.models["glm-5"]?.limit).toBeUndefined();
+  });
+
+  it("sizes a loopback vault entry from the window its server reported", () => {
+    const built = buildOpenCodeProviderConfig({
+      providers: [],
+      providerKeys: {},
+      vaultEntries: [lmStudioVault],
+      localContextWindows: { "lm-studio": 32_768 },
+    });
+    expect(built?.config.provider["lm-studio"]?.models["qwen3-coder"]?.limit)
+      .toEqual({ context: 32_768, output: 8_192 });
+  });
+
+  it("leaves OpenCode's title agent alone when every vault entry is remote", () => {
+    const built = buildOpenCodeProviderConfig({
+      providers: [remote],
+      providerKeys: {},
+      vaultEntries: [remoteVault],
+    });
+    expect(built?.config).not.toHaveProperty("agent");
+  });
+
   describe("staged to disk", () => {
     let tempRoot: string | undefined;
     afterEach(async () => {
@@ -109,6 +171,18 @@ describe("resolveOpenCodeRuntimeConfigFromSettings", () => {
     expect(probe).toHaveBeenCalledTimes(1);
     expect(probe).toHaveBeenCalledWith("http://127.0.0.1:18081/v1");
     expect(runtime?.config.provider.flint?.models.flint?.limit?.context).toBe(49_152);
+  });
+
+  it("asks a loopback vault entry's server for its window", async () => {
+    const probe = vi.fn(async () => 24_576);
+    const runtime = await resolveOpenCodeRuntimeConfigFromSettings({
+      resolveCodexModelProviders: () => [remote],
+      resolveCodexModelProviderKeys: async () => ({}),
+      resolveEligibleOpenCodeVaultEntries: async () => [lmStudioVault, remoteVault],
+    }, { probeLocalContextWindow: probe });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledWith("http://127.0.0.1:1234/v1");
+    expect(runtime?.config.provider["lm-studio"]?.models["qwen3-coder"]?.limit?.context).toBe(24_576);
   });
 
   it("falls back to the local default when the probe fails", async () => {

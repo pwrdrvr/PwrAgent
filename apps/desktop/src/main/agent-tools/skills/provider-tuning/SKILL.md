@@ -36,7 +36,9 @@ supports_image = false        # the model cannot read images
 
 A provider counts as local when `local = true`, when it is a Bonsai bridge,
 or when `base_url` is a loopback address (`localhost`, `127.x`, `::1`). A
-server on another machine on the LAN needs `local = true`.
+server on another machine on the LAN needs `local = true`. A server saved
+only as a `custom` API key counts as local when its base URL is loopback;
+such a key cannot be marked local, so add a LAN server as a provider.
 
 ## What PwrAgent already does for a local provider
 

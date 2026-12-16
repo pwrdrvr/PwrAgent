@@ -25,7 +25,10 @@ import type { ArchiveCleanupCheckpointStorage, TaskMonitorWakeStorage } from "..
 import type { RestartDispatchPlanOptions } from "./restart-continuation-gate";
 import type { CodexModelProviderCatalog } from "./codex-model-provider-catalog";
 import type { CodexProviderCatalogRetry, CodexProviderCatalogRetryTimer } from "./codex-provider-catalog-retry";
-import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
+import type {
+  CodexModelProviderSettings,
+  OpenCodeVaultProviderEndpoint,
+} from "@pwragent/shared/codex-model-providers";
 import type { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import type { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import type { RetainedOwnerThreadStorage } from "@pwragent/owner-core/retained-owner-thread-storage";
@@ -180,6 +183,8 @@ export type DesktopBackendRegistryOptions = {
   resolveCodexFastAllowed?: () => boolean;
   resolveCodexLocalModelIds?: () => string[];
   resolveCodexModelProviders?: () => CodexModelProviderSettings[];
+  /** Standalone vault entries OpenCode runs as providers, by classified id. */
+  resolveOpenCodeVaultProviders?: () => OpenCodeVaultProviderEndpoint[];
   resolveCodexModelProviderKeys?: () => Promise<Record<string, string>>;
   /** Test seam for provider model discovery; never the network in Vitest. */
   codexModelProviderFetch?: (input: string, init?: RequestInit) => Promise<Response>;
@@ -283,6 +288,7 @@ export interface RegistryDependencies {
   >;
   resolveCodexLocalModelIdsFn: () => string[];
   resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
+  resolveOpenCodeVaultProvidersFn: () => OpenCodeVaultProviderEndpoint[];
   resolveCodexModelProviderKeysFn: () => Promise<Record<string, string>>;
   resolveCodexFastAllowedFn: () => boolean;
   resolvePdfAnalysisEnabledFn: () => boolean;

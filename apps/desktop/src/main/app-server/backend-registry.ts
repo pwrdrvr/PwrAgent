@@ -190,13 +190,14 @@ import {
   type OpenPrBaseHint,
 } from "../../shared/pull-request-publication";
 import {
-  acpModelRunsOnLocalProvider,
+  acpModelMayRunOnLocalProvider,
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
   providerRunsOnHarness,
   withCodexProviderSnapshotRates,
   parseCodexProviderModelId,
   type CodexModelProviderSettings,
+  type OpenCodeVaultProviderEndpoint,
 } from "@pwragent/shared/codex-model-providers";
 import {
   isThreadLockRefusal,
@@ -594,6 +595,7 @@ import {
   type AcpRuntimeClient,
   type AcpSessionMetadata,
 } from "./acp-backend-adapter";
+import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
 import {
   CodexThreadBusyBeforeStartError,
@@ -2300,6 +2302,7 @@ export class DesktopBackendRegistry {
   private readonly resolveCodexFastAllowedFn: () => boolean;
   private readonly resolveCodexLocalModelIdsFn: () => string[];
   private readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
+  private readonly resolveOpenCodeVaultProvidersFn: () => OpenCodeVaultProviderEndpoint[];
   private readonly resolveCodexModelProviderKeysFn: () => Promise<Record<string, string>>;
   private readonly codexModelProviderCatalog: CodexModelProviderCatalog;
   private readonly codexProviderCatalogRetry: CodexProviderCatalogRetry;
@@ -2428,12 +2431,7 @@ export class DesktopBackendRegistry {
   ) {
     this.routingTools = dependencies.routingTools;
     this.context = dependencies.context;
-    this.context.turnState.onTurnUnregistered((key) => {
-      this.jobMonitorCreationDeferredTurns.delete(key);
-      this.codexCheckoutDeclarations.delete(key);
-      this.blockingCheckoutTurns.get(key)?.abort();
-      this.blockingCheckoutTurns.delete(key);
-    });
+    this.context.turnState.onTurnUnregistered((key) => this.forgetUnregisteredTurn(key));
     this.turnEventObservers = dependencies.turnEventObservers;
     this.ownerAdmission = dependencies.ownerAdmission;
     this.configStore = dependencies.configStore;
@@ -2461,6 +2459,7 @@ export class DesktopBackendRegistry {
     this.resolveProviderThreadModelMigrationsFn = dependencies.resolveProviderThreadModelMigrationsFn;
     this.resolveCodexLocalModelIdsFn = dependencies.resolveCodexLocalModelIdsFn;
     this.resolveCodexModelProvidersFn = dependencies.resolveCodexModelProvidersFn;
+    this.resolveOpenCodeVaultProvidersFn = dependencies.resolveOpenCodeVaultProvidersFn;
     this.resolveCodexModelProviderKeysFn = dependencies.resolveCodexModelProviderKeysFn;
     this.resolveCodexFastAllowedFn = dependencies.resolveCodexFastAllowedFn;
     this.resolvePdfAnalysisEnabledFn = dependencies.resolvePdfAnalysisEnabledFn;
@@ -2620,6 +2619,14 @@ export class DesktopBackendRegistry {
         message: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
+  private forgetUnregisteredTurn(key: string): void {
+    this.jobMonitorCreationDeferredTurns.delete(key);
+    this.codexCheckoutDeclarations.delete(key);
+    this.blockingCheckoutTurns.get(key)?.abort();
+    this.blockingCheckoutTurns.delete(key);
   }
 
   /** Callback ports for composition only; feature modules use RegistryContext. */
@@ -2831,6 +2838,7 @@ export class DesktopBackendRegistry {
       get resolveCodexLocalModelIdsFn() { return current().resolveCodexLocalModelIdsFn; },
       get resolveCodexModelProviderKeysFn() { return current().resolveCodexModelProviderKeysFn; },
       get resolveCodexModelProvidersFn() { return current().resolveCodexModelProvidersFn; },
+      get resolveOpenCodeVaultProvidersFn() { return current().resolveOpenCodeVaultProvidersFn; },
       resolveCodexThreadExecutionModeForActiveTurn: (...args: Parameters<typeof this.resolveCodexThreadExecutionModeForActiveTurn>) => this.resolveCodexThreadExecutionModeForActiveTurn(...args),
       resolveCodexAgentToolsMcpResumeConfig: (...args: Parameters<typeof this.resolveCodexAgentToolsMcpResumeConfig>) => this.resolveCodexAgentToolsMcpResumeConfig(...args),
       resolveCodexToolCallExecutionMode: (...args: Parameters<typeof this.resolveCodexToolCallExecutionMode>) => this.resolveCodexToolCallExecutionMode(...args),
@@ -25634,13 +25642,21 @@ export class DesktopBackendRegistry {
       (typeof session?.acpRuntime?.configValues?.model === "string"
         ? session.acpRuntime.configValues.model
         : undefined);
-    // A thread on a local model is named by the Codex title helper instead.
-    if (acpModelRunsOnLocalProvider({
+    // The generator's own route (`routeAcpTitleHelper`, with the predicate
+    // the wiring gives it): a thread on a local model is named by the Codex
+    // title helper; an unknown model is settled once the helper session
+    // starts, and the result then records the runtime that ran.
+    const route = routeAcpTitleHelper(model, (candidate) => acpModelMayRunOnLocalProvider({
       backend: params.backend,
-      model,
+      model: candidate,
       providers: this.resolveCodexModelProvidersFn(),
-    })) {
+      vaultProviders: this.resolveOpenCodeVaultProvidersFn(),
+    }));
+    if (route === "local-fallback") {
       return await codexTitleRuntime();
+    }
+    if (route === "after-session-start") {
+      return {};
     }
     const reasoningEffort =
       params.backend === "acp:grok"
