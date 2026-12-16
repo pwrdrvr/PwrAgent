@@ -1,5 +1,5 @@
 // Standalone macOS proof. Only a disposable Simulator receives the test CA.
-// Bundle into .local as described in apps/iphone/README.md.
+// Bundle into .local as described in apps/ios/README.md.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -252,16 +252,16 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     response.resume();
   }
   assert.equal(origins, 0);
-  const app = join(dir, "iphone");
+  const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Info.plist", "PwrAgent.xcodeproj"]) {
-    cpSync(resolve("apps/iphone", name), join(app, name), { recursive: true });
+  for (const name of ["Web", "PwrAgent.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+    cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
   }
   const page = join(app, "Web/index.html");
   writeFileSync(page, readFileSync(page, "utf8").replace("connect-src 'none'", "connect-src " + endpoint));
   // Use the real native client, PKCE, callback listener and Keychain. Only the
   // disposable target maps Access to local TLS and replaces the browser click.
-  const swift = readFileSync("apps/iphone/Access.swift", "utf8")
+  const swift = readFileSync("apps/ios/Access.swift", "utf8")
     .replace('let origin = "https://" + host', 'let origin = "' + edge + '"')
     .replace('url.port == nil,', 'url.port == ' + proxy.address().port + ',')
     .replace("url.host == host || url.host == team", 'url.host == "127.0.0.1"')
@@ -279,7 +279,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     `);
   assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
   writeFileSync(join(app, "Access.swift"), swift);
-  buildSync({ entryPoints: ["apps/iphone/client.ts"], bundle: true, platform: "browser", target: "safari18",
+  buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
     outfile: join(app, "Web/client.js"), banner: { js: `
       const RealSocket = WebSocket;
       window.WebSocket = class { constructor() { throw Error("Unexpected browser socket"); } };
@@ -338,12 +338,15 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const output = join(dir, "DerivedData");
   tool("xcodebuild", "-quiet", "-project", join(app, "PwrAgent.xcodeproj"), "-scheme", "PwrAgent", "-configuration",
     "Debug", "-destination", "id=" + device, "-derivedDataPath", output, "-jobs", "4", "build");
-  sim("install", device, join(output, "Build/Products/Debug-iphonesimulator/PwrAgent.app"));
-  sim("launch", device, "com.pwrdrvr.pwragent.mobile");
+  const product = join(output, "Build/Products/Debug-iphonesimulator/PwrAgent.app");
+  const bundleId = tool("plutil", "-extract", "CFBundleIdentifier", "raw", join(product, "Info.plist"));
+  assert.equal(bundleId, "org.example.PwrAgent.Simulator");
+  sim("install", device, product);
+  sim("launch", device, bundleId);
   const timer = setTimeout(() => { capture("failure"); result.reject(new Error("Simulator did not finish")); }, 45000);
   try { await result.promise; } finally {
     clearTimeout(timer);
-    sim("terminate", device, "com.pwrdrvr.pwragent.mobile");
+    sim("terminate", device, bundleId);
     raw.close();
   }
   assert.ok(origins >= 3);

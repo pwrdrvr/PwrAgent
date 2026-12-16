@@ -6,16 +6,37 @@ Access application. Access authenticates the phone before the WebSocket
 upgrade enters the tunnel. PWF3 then authenticates the approved device and
 encrypts its session with the computer. Ad hoc Federation stays independent.
 
-## Try it from this checkout
+## Build with your own Apple identity
 
-1. On a Mac, run `pnpm install` at the repository root. Open
-   [PwrAgent.xcodeproj](PwrAgent.xcodeproj) in Xcode. Select the PwrAgent
-   scheme, your signing team and an iPhone running iOS 18 or newer. Run the app.
+Run `pnpm install` at the repository root. The iOS Simulator builds from a
+clean checkout with a separate example bundle ID and no Apple team.
+For an iPhone, sign in to Xcode with your Apple account, then run this once
+per checkout from the repository root.
+
+```sh
+cp -n apps/ios/Signing.local.xcconfig.example apps/ios/Signing.local.xcconfig
+```
+
+Edit the ignored `Signing.local.xcconfig` file. Set `DEVELOPMENT_TEAM` to
+your Apple team ID and `PRODUCT_BUNDLE_IDENTIFIER` to a unique reverse-DNS
+identifier under your control. Both Debug and Release use this file for
+device builds. Xcode manages provisioning automatically. Keep signing changes
+out of the shared project and keep certificates and private keys in Keychain.
+
+Keep the same team and bundle ID for updates. A different ID installs a
+separate app that needs its own pairing. If another build handles the same
+`pwragent-mobile` links, paste the pairing link into the intended build and
+compare the code on the computer. Forks should use their own identity and
+branding. See Apple's [bundle ID guidance](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleidentifier)
+and [Xcode configuration files](https://developer.apple.com/documentation/xcode/adding-a-build-configuration-file-to-your-project).
+
+## Pair a phone
+
+1. Open [PwrAgent.xcodeproj](PwrAgent.xcodeproj) in Xcode. Select the PwrAgent
+   scheme and an iPhone running iOS 18 or newer. Run the app.
    Xcode bundles the local TypeScript client using the worktree's esbuild.
    [Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
-   is required for development builds. The bundle ID
-   `com.pwrdrvr.pwragent.mobile` replaces a previously installed prototype
-   with that ID. Use a distinct ID for a separate installation.
+   is required for development builds.
 2. Run the desktop from this branch on the computer that owns your threads.
    Under **Settings → Federation → Cloudflare Access**, use an online gateway
    set up on this profile with **Sign in with an identity**. First-time users
@@ -147,6 +168,7 @@ mkdir -p .local
 pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node --format=cjs --outfile=.local/connect-iphone.cjs
 node --test .local/connect-iphone.cjs
 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
+  scripts/connect-ios.test.mjs \
   apps/desktop/src/main/__tests__/connect- \
   apps/desktop/src/renderer/src/features/settings/__tests__/ConnectSetup.test.tsx
 ```

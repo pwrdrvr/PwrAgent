@@ -1,6 +1,6 @@
 # Alternative managed directory experiment
 
-The desktop now uses [personal Connect for iPhone](../../../apps/iphone/README.md).
+The desktop now uses [personal Connect for iPhone](../../../apps/ios/README.md).
 It reuses an owner-managed Cloudflare Access gateway and requires no Worker,
 Durable Object or shared tunnel account. Do not deploy this experiment to
 enable phone pairing.

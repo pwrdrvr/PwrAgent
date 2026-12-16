@@ -13,6 +13,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		EBF923DB13C100F00FAF0855 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		8447C3EBF22B7656A57BF72F /* Web */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder; path = Web; sourceTree = "<group>"; };
 		D10C84D45E67031A0504B267 /* PwrAgent.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PwrAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PwrAgent.swift; sourceTree = "<group>"; };
@@ -38,6 +39,7 @@
 				9701A44F12537B80AD6F070E /* Frameworks */,
 				E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */,
 				992E9AF28388D8494981BBC4 /* Access.swift */,
+				EBF923DB13C100F00FAF0855 /* Signing.xcconfig */,
 				E4DF87FCFF176F760C3177C7 /* Info.plist */,
 				8447C3EBF22B7656A57BF72F /* Web */,
 			);
@@ -164,16 +166,15 @@
 /* Begin XCBuildConfiguration section */
 		027CDD522EEF77AFABFF6234 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = EBF923DB13C100F00FAF0855 /* Signing.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = T44CNHC4UH;
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = com.pwrdrvr.pwragent.mobile;
 				SDKROOT = iphoneos;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
@@ -245,16 +246,15 @@
 		};
 		8D5F0879DC9E1D7185370693 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = EBF923DB13C100F00FAF0855 /* Signing.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = T44CNHC4UH;
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = com.pwrdrvr.pwragent.mobile;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;

@@ -8,7 +8,7 @@ security boundary remains authoritative.
 Federation is disabled by default. An operator explicitly enables a gateway,
 enrolls each client with a short-lived invite, and can revoke an enrolled peer.
 
-[Connect for iPhone](../apps/iphone/README.md) requires a Cloudflare Access
+[Connect for iPhone](../apps/ios/README.md) requires a Cloudflare Access
 gateway with Managed OAuth. Access checks the initial WebSocket upgrade and
 every reconnect before forwarding through the tunnel. On activation and
 restore the owner checks both HTTP and WebSocket admission at the exact

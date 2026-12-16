@@ -205,13 +205,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const signal = begin(host.label, home);
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
-  let next: Cursor | undefined;
-  let retry: ReturnType<typeof setTimeout>;
-  let update: ReturnType<typeof setTimeout>;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let update: ReturnType<typeof setTimeout> | undefined;
   let pending: Pending | undefined;
   let resolving = false, stale = false;
   let pairing = invite;
-  let pageRows: HTMLElement[] = [];
+  const displayed = new Set<string>();
+  let more: HTMLButtonElement | undefined;
   const draftKey = (thread: Thread) => JSON.stringify([host.id, thread.backend, thread.id]);
   const same = (thread: Thread) => selected && draftKey(thread) === draftKey(selected);
   if (invite) content.append(element("h1", "Compare on your computer"), element("code", invite.code),
@@ -308,11 +308,22 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     } finally { submitting = false; }
   }
 
+  function clearUpdate() {
+    clearTimeout(update);
+    update = undefined;
+  }
+
+  function clearPage() {
+    displayed.clear();
+    more = undefined;
+    content.replaceChildren();
+  }
+
   function select(thread?: Thread) {
     revision++;
+    clearUpdate();
     selected = thread;
-    pageRows = [];
-    content.replaceChildren();
+    clearPage();
     title.textContent = thread?.title ?? host.label;
     back.onclick = thread ? () => select() : home;
     editor.value = thread ? drafts.get(draftKey(thread)) ?? "" : "";
@@ -334,7 +345,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   async function load(cursor?: Cursor) {
     if (signal.aborted || !viewer) return;
-    if (loading) { dirty = true; return; }
+    if (loading) {
+      // A second tap on the in-flight cursor must not reset paged history.
+      if (!cursor) dirty = true;
+      return;
+    }
+    if (!cursor) clearUpdate();
     loading = true;
     dirty = false;
     const version = ++revision;
@@ -364,13 +380,24 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         node.append(element("small", backend));
         return node;
       });
-      const all = !cursor ? incoming : thread ? [...incoming, ...pageRows] : [...pageRows, ...incoming];
-      pageRows = [...new Map(all.map(node => [node.dataset.key, node])).values()];
-      next = page.get(thread ? 2 : 7) as Cursor | undefined;
-      content.replaceChildren(...pageRows);
-      if (!pageRows.length) content.append(element("p", thread ? "No messages yet." : "No local threads."));
+      // A cursor extends the current view. Never detach or walk all the
+      // previously displayed nodes just to add one page.
+      if (!cursor) clearPage();
+      more?.remove();
+      more = undefined;
+      const pageNodes = document.createDocumentFragment();
+      for (const node of incoming) {
+        const key = node.dataset.key!;
+        if (displayed.has(key)) continue;
+        displayed.add(key);
+        pageNodes.append(node);
+      }
+      if (thread) content.prepend(pageNodes);
+      else content.append(pageNodes);
+      if (!displayed.size) content.append(element("p", thread ? "No messages yet." : "No local threads."));
+      const next = page.get(thread ? 2 : 7) as Cursor | undefined;
       if (next) {
-        const more = button(thread ? "Earlier messages" : "More threads", () => void load(next));
+        more = button(thread ? "Earlier messages" : "More threads", () => void load(next));
         if (thread) content.prepend(more); else content.append(more);
       }
       footer.hidden = !thread || page.get(3) !== true;
@@ -396,8 +423,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       send.disabled = true;
     }
     if (loading) { dirty = true; return; }
-    clearTimeout(update);
+    // Coalesce from the first event. A busy owner may never be quiet for 400 ms.
+    if (update !== undefined) return;
     update = setTimeout(() => {
+      update = undefined;
       if (content.scrollHeight - content.scrollTop - content.clientHeight > 100) {
         status.textContent = "New activity · Refresh for latest";
       } else void load();
@@ -405,13 +434,18 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   refresh.onclick = () => void load();
   function offline() {
-    if (signal.aborted) return;
+    // A failed Keychain read can close the socket and also reject dial().
+    if (signal.aborted || retry !== undefined) return;
+    clearUpdate();
     revision++;
     viewer = undefined;
     footer.hidden = refresh.hidden = true;
-    if (!pairing) content.replaceChildren();
+    if (!pairing) clearPage();
     status.textContent = pairing ? "Waiting for approval…" : "Offline · Reconnecting…";
-    retry = setTimeout(() => void dial(), pairing ? 1500 : Math.min(30000, 1000 * 2 ** Math.min(5, attempts)));
+    retry = setTimeout(() => {
+      retry = undefined;
+      void dial();
+    }, pairing ? 1500 : Math.min(30000, 1000 * 2 ** Math.min(5, attempts)));
   }
   function signInRequired() {
     if (signal.aborted) return;
