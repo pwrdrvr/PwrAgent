@@ -50,6 +50,7 @@ import { bonsaiNativeMcpOverrides } from "../codex-app-server/bonsai-runtime";
 import { createProviderRuntimeResourceController } from "../codex-app-server/portable-provider-runtime";
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
+  acpModelRunsOnLocalProvider,
   codexModelProviderApiKeyEnv,
   filterProvidersForHarness,
   providerRunsOnHarness,
@@ -146,7 +147,10 @@ import { userHomeWorktreesRoot } from "../settings/desktop-config";
 import { WORKTREE_FOLDER_MARKER } from "../settings/worktree-folder-check";
 import { WorktreeContainerService } from "./worktree-container-service";
 import { createCompositeJsonRpcObserver, createProtocolLogObserverFromEnv } from "./protocol-log-observer";
-import { ThreadTitleGenerationService } from "@pwragent/owner-core/thread-title-generation-service";
+import {
+  ThreadTitleGenerationService,
+  type ThreadTitleGenerator,
+} from "@pwragent/owner-core/thread-title-generation-service";
 import { AcpThreadTitleGenerator } from "./acp-thread-title-generator";
 import { ensureAcpHelperWorkspace } from "../acp/acp-capability-probe";
 import { getDesktopConfigStore, getDesktopSettingsService } from "../settings/desktop-settings-singleton";
@@ -1818,6 +1822,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const createScratchProjectDirectory =
     options?.createScratchProjectDirectory ?? defaultCreateScratchProjectDirectory;
   createScheduledThreadActionFn = options?.createScheduledThreadAction;
+  const codexTitleGenerator: ThreadTitleGenerator | undefined =
+    openAiProviderEnabled && codexClient.generateTitle
+      ? {
+          generateTitle: (params) =>
+            ports.codexClient.generateTitle!(params),
+        }
+      : undefined;
   threadTitleGenerationService =
     options?.threadTitleGenerationService === null
       ? undefined
@@ -1826,12 +1837,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ? createReplayThreadTitleService()
           : new ThreadTitleGenerationService({
               generators: {
-                codex: openAiProviderEnabled && codexClient.generateTitle
-                  ? {
-                      generateTitle: (params) =>
-                        ports.codexClient.generateTitle!(params),
-                    }
-                  : undefined,
+                codex: codexTitleGenerator,
               },
               generatorResolver: (backend) => {
                 if (!isAcpBackendId(backend)) {
@@ -1867,6 +1873,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                     ports.acpBackend.getClient(acpBackend),
                   getSession: (acpBackend, threadId) =>
                     ports.acpBackend.getSession(acpBackend, threadId),
+                  modelRunsLocally: (model) => acpModelRunsOnLocalProvider({
+                    backend,
+                    model,
+                    providers: ports.resolveCodexModelProvidersFn(),
+                  }),
+                  localModelFallback: codexTitleGenerator,
                 });
               },
             }));

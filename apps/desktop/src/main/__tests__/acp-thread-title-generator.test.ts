@@ -163,4 +163,66 @@ describe("AcpThreadTitleGenerator", () => {
       prompt: "Name this thread",
     });
   });
+
+  // Counterexample from a live session: the title helper opened a second
+  // OpenCode session on the thread's Flint model. Flint answers one request at
+  // a time, so the helper waited behind the turn and then evicted its prompt
+  // cache, and the next turn reprocessed 22K tokens.
+  describe("on a thread whose model runs locally", () => {
+    const backend = "acp:opencode" as AcpBackendId;
+    const params = {
+      backend,
+      prompt: "Name this thread",
+      promptVersion: "thread-title-v3",
+      schema: { type: "object" },
+      schemaName: "thread_title",
+      threadId: "ses_flint",
+      timeoutMs: 20_000,
+    };
+    const parentSession = () => ({
+      backendId: backend,
+      sessionId: "ses_flint",
+      cwd: "/repo/project",
+      title: "Untitled thread",
+      createdAt: 1000,
+      updatedAt: 1000,
+      executionMode: "default" as const,
+      acpRuntime: { currentModelId: "flint/flint" },
+      status: "idle" as const,
+    });
+
+    it("names it with the fallback and never opens a session on that model", async () => {
+      const getClient = vi.fn();
+      const fallback = { generateTitle: vi.fn(async () => ({ status: "ok" as const, object: { title: "Flint check" }, model: "gpt-6-luna" })) };
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient,
+        getSession: parentSession,
+        modelRunsLocally: (model) => model === "flint/flint",
+        localModelFallback: fallback,
+      });
+      await expect(generator.generateTitle(params)).resolves.toEqual({
+        status: "ok",
+        object: { title: "Flint check" },
+        model: "gpt-6-luna",
+      });
+      expect(fallback.generateTitle).toHaveBeenCalledWith(params);
+      expect(getClient).not.toHaveBeenCalled();
+    });
+
+    it("keeps the prompt-derived title when no remote helper is available", async () => {
+      const getClient = vi.fn();
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient,
+        getSession: parentSession,
+        modelRunsLocally: () => true,
+      });
+      await expect(generator.generateTitle(params)).resolves.toEqual({
+        status: "unavailable",
+        reason: "acp:opencode_title_generator_local_model",
+      });
+      expect(getClient).not.toHaveBeenCalled();
+    });
+  });
 });

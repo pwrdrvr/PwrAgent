@@ -79,6 +79,10 @@ import {
   type DesktopHelperModelSettings,
   type DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
+import {
+  acpModelRunsOnLocalProvider,
+  type CodexModelProviderSettings,
+} from "@pwragent/shared/codex-model-providers";
 import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
 import {
   assertDesktopProviderAutomationAllowed,
@@ -364,6 +368,7 @@ export interface SubAgentMonitorServiceHost extends Pick<RegistryHostPorts,
   readonly registrySessionStartedAt: number;
   readonly resolveHelperModelSettingsFn: () => DesktopHelperModelSettings;
   readonly resolveTaskMonitorModelsFn: () => Record<string, DesktopTaskMonitorModelChoice>;
+  readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
   readonly runtimeInstanceId: string;
   readonly shutdownRequested: boolean;
   readonly stoppingRunningTurnsForShutdown: boolean;
@@ -5345,7 +5350,7 @@ export class SubAgentMonitorService {
    * Where a monitor runs and on which model. A Codex parent's monitor runs on
    * the Helper model. Another provider's runs on its own lightweight model
    * (Automatic), on a model the operator chose for that provider, or on the
-   * Helper model when the operator chose it.
+   * Helper model when the operator chose it or that model runs locally.
    */
   private async resolveTaskMonitorModelSettings(params: {
     backend: AppServerBackendKind;
@@ -5362,16 +5367,24 @@ export class SubAgentMonitorService {
       ? undefined
       : this.host().resolveTaskMonitorModelsFn()[params.backend];
     if (choice?.source !== "helper" && isAcpBackendId(params.backend)) {
-      return {
-        monitorBackend: params.backend,
-        ...this.resolveAcpTaskMonitorModelSettings({
-          ...params,
-          backend: params.backend,
-          // The operator's choice outranks the agent's request.
-          preferredModel: choice?.model ?? params.preferredModel,
-          preferredReasoningEffort: choice?.reasoningEffort ?? params.preferredReasoningEffort,
-        }),
-      };
+      const acpSettings = this.resolveAcpTaskMonitorModelSettings({
+        ...params,
+        backend: params.backend,
+        // The operator's choice outranks the agent's request.
+        preferredModel: choice?.model ?? params.preferredModel,
+        preferredReasoningEffort: choice?.reasoningEffort ?? params.preferredReasoningEffort,
+      });
+      // A local server answers one request at a time: a monitor there waits
+      // behind the parent's turn and evicts its prompt cache. It runs on the
+      // Helper model instead.
+      const runsLocally = acpModelRunsOnLocalProvider({
+        backend: params.backend,
+        model: acpSettings.runtimeModel ?? acpSettings.preferredModel,
+        providers: this.host().resolveCodexModelProvidersFn(),
+      });
+      if (!runsLocally) {
+        return { monitorBackend: params.backend, ...acpSettings };
+      }
     }
     if (choice?.source !== "helper" && params.backend === "claude") {
       return {

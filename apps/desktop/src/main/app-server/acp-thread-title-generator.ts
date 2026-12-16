@@ -29,6 +29,14 @@ export type AcpThreadTitleGeneratorOptions = {
     backend: AcpBackendId,
     threadId: string,
   ) => AcpSessionMetadata | undefined;
+  /**
+   * Whether the thread's model is served by a local provider. A title helper
+   * there opens a second session on a server that answers one request at a
+   * time: it waits behind the turn, then evicts the thread's prompt cache.
+   */
+  modelRunsLocally?: (model: string) => boolean;
+  /** Names a thread whose model runs locally; without it, the prompt-derived title stays. */
+  localModelFallback?: ThreadTitleGenerator;
 };
 
 export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
@@ -46,6 +54,8 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
     backend: AcpBackendId,
     threadId: string,
   ) => AcpSessionMetadata | undefined;
+  private readonly modelRunsLocally?: (model: string) => boolean;
+  private readonly localModelFallback?: ThreadTitleGenerator;
 
   constructor(options: AcpThreadTitleGeneratorOptions) {
     this.backend = options.backend;
@@ -54,6 +64,8 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
     this.helperSession = options.helperSession;
     this.getClient = options.getClient;
     this.getSession = options.getSession;
+    this.modelRunsLocally = options.modelRunsLocally;
+    this.localModelFallback = options.localModelFallback;
   }
 
   async generateTitle(
@@ -67,9 +79,19 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
       };
     }
 
+    const parentSession = this.getSession(this.backend, threadId);
+    const parentModel = resolveAcpTitleModel(parentSession?.acpRuntime);
+    if (parentModel && this.modelRunsLocally?.(parentModel)) {
+      return this.localModelFallback
+        ? await this.localModelFallback.generateTitle(params)
+        : {
+            status: "unavailable",
+            reason: `${this.backend}_title_generator_local_model`,
+          };
+    }
+
     try {
       const accountKey = await this.resolveUsageAccountKey?.();
-      const parentSession = this.getSession(this.backend, threadId);
       const cwd = parentSession?.cwd;
       if (
         !cwd
@@ -91,13 +113,12 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
       }
       // Carry model selection, never the parent's permission mode or other
       // runtime options (which can include auto-approval settings).
-      const model = resolveAcpTitleModel(parentSession?.acpRuntime);
       const helperSession = await client.startSession({
         cwd,
         executionMode: "default",
         approvalPolicy: "deny-all",
         title: "Name this thread",
-        ...(model ? { acpRuntime: { currentModelId: model } } : {}),
+        ...(parentModel ? { acpRuntime: { currentModelId: parentModel } } : {}),
         hidden: true,
         mcpServers: this.helperSession?.mcpServers ?? "none",
         ...(this.helperSession?.sessionMeta

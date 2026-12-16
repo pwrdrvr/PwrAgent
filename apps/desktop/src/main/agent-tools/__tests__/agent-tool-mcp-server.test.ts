@@ -574,6 +574,7 @@ describe("AgentToolMcpServer", () => {
         expect.objectContaining({ uri: "skill://tool-guide/SKILL.md" }),
         expect.objectContaining({ uri: "skill://outpost-security-research/SKILL.md" }),
         expect.objectContaining({ uri: "skill://factory-project-setup/SKILL.md" }),
+        expect.objectContaining({ uri: "skill://provider-tuning/SKILL.md" }),
       ]);
       const { resources } = await client.listResources();
       // Every file a skill names is listed, and nothing else.
@@ -599,7 +600,7 @@ describe("AgentToolMcpServer", () => {
         digests.set(resource.uri, `sha256:${createHash("sha256").update(content.text, "utf8").digest("hex")}`);
       }
       const skillFiles = resources.filter((resource) => resource.uri.endsWith("/SKILL.md"));
-      expect(skillFiles).toHaveLength(4);
+      expect(skillFiles).toHaveLength(5);
       for (const resource of skillFiles) {
         const result = await client.request({
           method: "skills/get", params: { uri: resource.uri },
@@ -628,8 +629,12 @@ describe("AgentToolMcpServer", () => {
         expect(listed.skills).toContainEqual(manifest);
         const body = content.text.split("\n---\n")[1].trim();
         // The compatibility facade uses the same authored workflow bodies,
-        // and never the operator setup skill.
-        if (resource.name === "outpost-security-research" || resource.name === "factory-project-setup") {
+        // and never the operator setup skills.
+        if (
+          resource.name === "outpost-security-research"
+          || resource.name === "factory-project-setup"
+          || resource.name === "provider-tuning"
+        ) {
           expect(PWRAGENT_TOOL_GUIDE).not.toContain(body);
         } else {
           expect(PWRAGENT_TOOL_GUIDE).toContain(body);
