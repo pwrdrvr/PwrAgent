@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import factoryProjectSetup from "./skills/factory-project-setup/SKILL.md?raw";
 import waitingOnWork from "./skills/waiting-on-work/SKILL.md?raw";
 import toolGuide from "./skills/tool-guide/SKILL.md?raw";
@@ -39,6 +40,17 @@ function supportingFile(path: string, source: string): BundledSkillFile {
   return { path, text: canonicalText(source), mimeType, executable };
 }
 
+/**
+ * The name a harness loads the skill under. Harnesses key skills by name
+ * across every folder they scan, and OpenCode 1.19.6 keeps the copy from a
+ * config path over the operator's `~/.agents/skills` or `~/.claude/skills`
+ * one, so an unprefixed name could shadow the operator's own skill. MCP
+ * `skill://` URIs keep the plain name.
+ */
+export function nativeSkillName(name: string): string {
+  return name.startsWith("pwragent-") ? name : `pwragent-${name}`;
+}
+
 function digestOf(text: string): string {
   return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 }
@@ -62,8 +74,18 @@ function bundledSkill(source: string, supportingFiles: readonly BundledSkillFile
     size: Buffer.byteLength(file.text, "utf8"),
   }));
   const [skillFile] = withUris;
+  const nativeName = nativeSkillName(name);
   return {
     name,
+    /** The same files as written to disk for a harness, under `nativeName`. */
+    native: {
+      name: nativeName,
+      files: files.map(({ path: filePath, text: fileText, executable }) => ({
+        path: filePath,
+        text: filePath === "SKILL.md" ? fileText.replace(`---\nname: ${name}\n`, `---\nname: ${nativeName}\n`) : fileText,
+        executable,
+      })),
+    },
     entry: {
       uri: skillFile.uri,
       frontmatter: { name, description },
@@ -114,15 +136,63 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
 ];
 
 /**
- * Skills Codex loads from disk. Codex reaches PwrAgent through dynamic tools,
- * not this MCP server, so it gets these as files under an extra skill root.
- * The workflow skills already reach it through `read_tool_guide`.
+ * Skills each harness loads from disk as its own native skills: Codex through
+ * an extra skill root, Claude Code through a local plugin, and OpenCode through
+ * a skills path. Every bundled skill goes to every harness; see
+ * docs/bundled-agent-skills.md for the rule.
  */
-export const PWRAGENT_CODEX_SKILLS = [
-  OUTPOST_SECURITY_RESEARCH_SKILL,
-  FACTORY_PROJECT_SETUP_SKILL,
-  PROVIDER_TUNING_SKILL,
-];
+export const PWRAGENT_NATIVE_SKILLS: readonly BundledSkill[] = PWRAGENT_WORKFLOW_SKILLS;
+
+/**
+ * Backends whose PwrAgent threads load the bundled skills natively. Every
+ * other agent gets `buildPwrAgentSkillListing` instead.
+ */
+const NATIVE_SKILL_BACKENDS: ReadonlySet<string> = new Set(["codex", "claude", "acp:opencode"]);
+
+export function loadsPwrAgentSkillsNatively(backend: string): boolean {
+  return NATIVE_SKILL_BACKENDS.has(backend);
+}
+
+/**
+ * How a session's harness received the bundled skills: `native` when it
+ * loaded them, `listed` when they were written but not loaded, `none` when
+ * the session gets no skill index.
+ */
+export type PwrAgentSkillDelivery = "native" | "listed" | "none";
+
+/** The one line a harness that lists native skills itself needs. */
+export const PWRAGENT_NATIVE_SKILLS_LINE =
+  "PwrAgent's workflow skills are installed as native skills; load one when its description matches the task.";
+
+/**
+ * The skill index for a Codex App Server: one line when it registered the
+ * skill roots, the listing when they were written but not registered (a Codex
+ * without `skills/extraRoots/set`), and nothing when none were written.
+ */
+export function codexSkillIndex(
+  skillRoots: { roots: readonly string[]; registered: boolean } | undefined,
+): string | undefined {
+  if (!skillRoots) return undefined;
+  if (skillRoots.registered) return PWRAGENT_NATIVE_SKILLS_LINE;
+  const [root] = skillRoots.roots;
+  return root ? buildPwrAgentSkillListing(root) : undefined;
+}
+
+/**
+ * The skill index for a harness that cannot load skills natively: each
+ * skill's name, description and absolute SKILL.md path under `root`, where
+ * the files have been written. Agents such as Gemini CLI and Qwen Code read
+ * files only inside the session's workspace, and Antigravity's sandbox cannot
+ * read the PwrAgent root, so each entry also names its MCP resource.
+ */
+export function buildPwrAgentSkillListing(root: string, skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS): string {
+  return [
+    "PwrAgent skills: when a description matches the task, read that skill's SKILL.md before acting."
+      + " If the file is outside the folders you can read, read its skill:// resource from the pwragent MCP server.",
+    ...skills.map((skill) =>
+      `- ${skill.native.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.native.name, "SKILL.md")}; ${skill.entry.uri})`),
+  ].join("\n");
+}
 
 // Tools-only clients can still load the same authored guidance. Keep the
 // read_tool_guide response envelope and both its text and structured surfaces.

@@ -29,7 +29,7 @@ import { CAPABILITY_PROMPT_TOOLS } from "../pwragent-capability-orientation";
 import { resolveAgentToolCatalogs, resolveParentMcpLookup, type ResolvedAgentToolCatalog } from "../agent-tool-catalog-registry";
 import { buildPwrAgentMessagingPdfToolRouter } from "../pwragent-messaging-agent-tools";
 import { buildPwrAgentToolGuideDefinition, PWRAGENT_TOOL_GUIDE } from "../pwragent-tool-guide";
-import { PWRAGENT_SKILLS_EXTENSION } from "../pwragent-workflow-skills";
+import { buildPwrAgentSkillListing, PWRAGENT_NATIVE_SKILLS_LINE, PWRAGENT_SKILLS_EXTENSION } from "../pwragent-workflow-skills";
 import { searchPwrAgentTools } from "../pwragent-tool-search";
 import { createStarMapAgentToolsHandler } from "../../star-map/star-map-agent-tools-service";
 import { TestTokenMiserStore } from "../../__tests__/token-miser-test-store";
@@ -117,6 +117,31 @@ describe("AgentToolMcpServer", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it.each([
+    ["claude", "native"],
+    ["acp:opencode", "native"],
+    ["acp:grok", "listed"],
+    ["acp:antigravity", "listed"],
+  ] as const)("indexes the bundled skills for %s as %s", async (backend, delivery) => {
+    const tool = (name: string): AgentToolDefinition => ({
+      namespace: "pwragent", name, description: "test", inputSchema: { type: "object" },
+      dispatch: async () => agentToolSuccess({}),
+    });
+    const root = "/fixture/pwragent/skills/bundled";
+    const resolveBundledSkillRoot = vi.fn(async () => root);
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => [{ id: "thread_orchestration", router: new AgentToolRouter([tool("handoff_task"), tool("read_tool_guide")]) }],
+      resolveCallContext: () => ({ backend, threadId: "thread", turnId: "turn" }),
+      resolveBundledSkillRoot,
+    });
+    openServers.push(server);
+    const registration = await server.registerClient({ backend, threadId: "thread" });
+    const orientation = await registration.readCapabilityOrientation?.();
+    expect(orientation?.includes(PWRAGENT_NATIVE_SKILLS_LINE)).toBe(delivery === "native");
+    expect(orientation?.includes(buildPwrAgentSkillListing(root))).toBe(delivery === "listed");
+    expect(resolveBundledSkillRoot).toHaveBeenCalledTimes(delivery === "listed" ? 1 : 0);
   });
 
   it("credits a catalog listing only to the registration that received it", async () => {

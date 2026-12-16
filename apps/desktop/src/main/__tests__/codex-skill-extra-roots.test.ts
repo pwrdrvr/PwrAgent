@@ -53,21 +53,25 @@ describe("Codex skill extra roots", () => {
         "initialize", "initialized", "skills/extraRoots/set", "thread/list",
       ]);
       expect(sent[2].params).toEqual({ extraRoots: ["/fixture/skills/bundled"] });
+      expect(client.readSkillExtraRoots()).toEqual({ roots: ["/fixture/skills/bundled"], registered: true });
     } finally {
       await client.close();
     }
   });
 
+  // The skill index names the skills as loaded only when they were registered,
+  // and lists the written files otherwise.
   it("starts a Codex that lacks the method, and one whose roots could not be prepared", async () => {
-    for (const [options, env] of [
-      [{ resolveSkillExtraRoots: () => ["/fixture/skills/bundled"] }, { FAIL_EXTRA_ROOTS: "1" }],
-      [{ resolveSkillExtraRoots: async () => { throw new Error("disk full"); } }, {}],
+    for (const [options, env, roots] of [
+      [{ resolveSkillExtraRoots: () => ["/fixture/skills/bundled"] }, { FAIL_EXTRA_ROOTS: "1" }, { roots: ["/fixture/skills/bundled"], registered: false }],
+      [{ resolveSkillExtraRoots: async () => { throw new Error("disk full"); } }, {}, undefined],
     ] as const) {
       const { client, sent, log } = connect(options, env);
       try {
         await expect(client.listThreads({ enrichDirectories: false })).resolves.toEqual([]);
         expect(sent.map((entry) => entry.method)).toContain("thread/list");
         expect(log.warn).toHaveBeenCalledWith("codex skill roots not registered", expect.any(Object));
+        expect(client.readSkillExtraRoots()).toEqual(roots);
       } finally {
         await client.close();
       }

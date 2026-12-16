@@ -207,6 +207,8 @@ export type ForgeWriteApprovalNotes = {
 };
 
 export type BackendClient = {
+  /** The bundled skill roots this App Server was given, and whether it registered them. */
+  readSkillExtraRoots?(): { roots: readonly string[]; registered: boolean } | undefined;
   listBackgroundTerminals?(threadId: string): Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?(threadId: string, processId: string): Promise<boolean>;
   cleanBackgroundTerminals?(threadId: string): Promise<boolean>;

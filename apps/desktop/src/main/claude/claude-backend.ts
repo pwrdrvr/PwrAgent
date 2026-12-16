@@ -162,6 +162,12 @@ export type ClaudeBackendOptions = {
   findSkillFiles?: (params: { cwd: string; env: NodeJS.ProcessEnv; names: readonly string[] }) => Promise<Map<string, ClaudeSkillFile>>;
   readMcpServers?: (params: { executable: string; env: NodeJS.ProcessEnv; cwd: string }) => Promise<McpServerStatus[]>;
   resolveEnv?: () => Promise<NodeJS.ProcessEnv>;
+  /**
+   * Writes the local plugin that carries PwrAgent's bundled skills and returns
+   * its folder. Only a session launched for a turn that asks for the skills
+   * loads it, so the operator's other Claude Code sessions never see them.
+   */
+  resolveSkillPlugin?: () => Promise<string>;
   /** The operator's Claude context window setting; Claude Code's default when absent. */
   readContextWindow?: () => ClaudeContextWindowPreference | undefined;
   emit: (event: AgentEvent) => Promise<void>;
@@ -625,6 +631,8 @@ type ClaudeSessionConfig = {
   mcpServers?: Options["mcpServers"];
   mcpKey: string;
   strictMcpConfig?: boolean;
+  /** The plugin with PwrAgent's bundled skills the process loads, if any. */
+  skillPlugin?: string;
   /** The agent tool catalog PwrAgent's MCP server listed when the process started. */
   agentToolCatalogKey?: string;
   routedApiKeyId?: string;
@@ -754,6 +762,11 @@ type ClaudeTurnParams = {
   mcpServers?: Options["mcpServers"];
   strictMcpConfig?: boolean;
   /**
+   * The plugin with PwrAgent's bundled skills, from `prepareSkillPlugin`,
+   * for a thread that has the tools they drive.
+   */
+  skillPlugin?: string;
+  /**
    * Names the agent tool catalog PwrAgent's MCP server lists now, such as a
    * federation member's role. Claude lists a server's tools when it connects
    * and keeps the list, so a change relaunches the session.
@@ -806,6 +819,7 @@ function claudeSessionConfig(
     mcpServers: params.mcpServers,
     mcpKey: JSON.stringify(params.mcpServers ?? {}),
     strictMcpConfig: params.strictMcpConfig,
+    skillPlugin: params.skillPlugin,
     agentToolCatalogKey: params.agentToolCatalogKey,
     routedApiKeyId: params.routedApiKeyId,
     jobMonitorCreationEnabled: params.jobMonitorCreationEnabled,
@@ -989,6 +1003,20 @@ export class ClaudeBackend {
       if (this.installation.authMethod === "gateway") return;
     }
     await discovery.models;
+  }
+
+  /**
+   * Writes the plugin with PwrAgent's bundled skills and returns its folder,
+   * or nothing when it cannot be written: a turn never fails on it. The caller
+   * tells the agent about the skills by whether a folder came back.
+   */
+  async prepareSkillPlugin(): Promise<string | undefined> {
+    try {
+      return await this.options.resolveSkillPlugin?.();
+    } catch (error) {
+      claudeBackendLog.warn("Could not write the PwrAgent skills plugin", { error: error instanceof Error ? error.message : String(error) });
+      return undefined;
+    }
   }
 
   private async discoverInstallation(): Promise<void> {
@@ -1998,6 +2026,7 @@ export class ClaudeBackend {
       }
       const sdkOptions: Options = {
         ...claudeHarnessOptions(executable, launchEnv),
+        ...(config.skillPlugin ? { plugins: [{ type: "local", path: config.skillPlugin }] } : {}),
         cwd: session.cwd,
         ...(resumedSdkSessionId
           ? {
@@ -2290,6 +2319,12 @@ export class ClaudeBackend {
       });
     }
     if (config.strictMcpConfig !== live.config.strictMcpConfig) return false;
+    if (config.skillPlugin !== live.config.skillPlugin) {
+      if (!keepTasks) return false;
+      claudeBackendLog.info("Deferring PwrAgent skills until the session relaunches", {
+        threadId: live.session.thread.id, taskCount: live.tasks.active().length,
+      });
+    }
     // The server's URL stays the same, so setMcpServers would keep Claude's
     // listing. PwrAgent refuses an unlisted call meanwhile.
     if (config.agentToolCatalogKey !== live.config.agentToolCatalogKey) {

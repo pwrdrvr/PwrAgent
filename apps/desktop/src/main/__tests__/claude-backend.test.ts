@@ -476,6 +476,28 @@ describe("Claude SDK backend", () => {
     await f.backend.close();
   });
 
+  it("loads PwrAgent's skills plugin only for a turn that carries it", async () => {
+    const f = await fixture();
+    const withSkills = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId: withSkills.threadId, input: [{ type: "text", text: "Hi" }], skillPlugin: "/fixture/pwragent/skills" });
+    await f.waitForTurn();
+    const without = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId: without.threadId, input: [{ type: "text", text: "Hi" }] });
+    await f.waitForTurn();
+    expect(f.queries[f.queries.length - 2].plugins).toEqual([{ type: "local", path: "/fixture/pwragent/skills" }]);
+    expect(f.queries[f.queries.length - 1].plugins).toBeUndefined();
+  });
+
+  // The registry tells the agent the skills are loaded only when this returns a folder.
+  it("prepares the skills plugin, or returns nothing when it cannot be written", async () => {
+    const f = await fixture();
+    const resolveSkillPlugin = vi.fn(async () => "/fixture/pwragent/skills");
+    await expect(f.openBackend({ ...f.backendOptions, resolveSkillPlugin }).prepareSkillPlugin()).resolves.toBe("/fixture/pwragent/skills");
+    await expect(f.openBackend({ ...f.backendOptions, resolveSkillPlugin: async () => { throw new Error("read-only root"); } }).prepareSkillPlugin())
+      .resolves.toBeUndefined();
+    await expect(f.backend.prepareSkillPlugin()).resolves.toBeUndefined();
+  });
+
   it("lets PwrAgent's gateway and forge policy ask for their own calls when PwrAgent's server is attached", async () => {
     const f = await fixture();
     const pwragent = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseDesktopSettingsToml } from "../../settings/desktop-config";
-import { PWRAGENT_CODEX_SKILLS, PWRAGENT_WORKFLOW_SKILLS } from "../pwragent-workflow-skills";
+import { PWRAGENT_NATIVE_SKILLS, PWRAGENT_WORKFLOW_SKILLS } from "../pwragent-workflow-skills";
 
 // The skill tells agents which settings fix a local provider. Every key in
 // its example must be one the profile config reader actually applies, or an
@@ -9,9 +9,9 @@ import { PWRAGENT_CODEX_SKILLS, PWRAGENT_WORKFLOW_SKILLS } from "../pwragent-wor
 const skill = PWRAGENT_WORKFLOW_SKILLS.find((entry) => entry.name === "provider-tuning");
 
 describe("provider-tuning skill", () => {
-  it("is served to MCP clients and written for Codex", () => {
+  it("is served to MCP clients and written for every harness", () => {
     expect(skill).toBeDefined();
-    expect(PWRAGENT_CODEX_SKILLS.map((entry) => entry.name)).toContain("provider-tuning");
+    expect(PWRAGENT_NATIVE_SKILLS.map((entry) => entry.name)).toContain("provider-tuning");
   });
 
   it("documents only provider keys the config reader applies", () => {

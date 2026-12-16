@@ -1,6 +1,6 @@
 ---
 name: waiting-on-work
-description: Use when waiting for CI, another PwrAgent thread, a time, or a long job to finish, including Auto-fix PR coordination.
+description: Wait for CI, another PwrAgent thread, a time, or a long job to finish, including Auto-fix PR coordination. Use when work must wait on something that finishes later. Not when the result is already available or a short command finishes within this turn.
 ---
 
 # Waiting on work
