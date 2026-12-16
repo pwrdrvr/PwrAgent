@@ -181,6 +181,16 @@ describe("acpModelRunsOnLocalProvider", () => {
     expect(isLocalCodexModelProvider({ baseUrl: "http://localhost:11434/v1" })).toBe(true);
     expect(isLocalCodexModelProvider({ baseUrl: "http://192.168.1.20:8000/v1" })).toBe(false);
     expect(isLocalCodexModelProvider({ baseUrl: "http://192.168.1.20:8000/v1", local: true })).toBe(true);
+    // A gateway-managed Outpost proxy reached via a loopback TCP relay is remote unless explicitly marked local.
+    expect(isLocalCodexModelProvider({
+      baseUrl: "http://127.0.0.1:47830/ph_proxy_token/v1",
+      managedByGateway: "pwr_m5_gateway",
+    })).toBe(false);
+    expect(isLocalCodexModelProvider({
+      baseUrl: "http://127.0.0.1:47830/ph_proxy_token/v1",
+      managedByGateway: "pwr_m5_gateway",
+      local: true,
+    })).toBe(true);
   });
 
   // OpenCode is the one backend that runs the operator's configured

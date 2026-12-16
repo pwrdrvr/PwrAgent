@@ -6361,7 +6361,7 @@ describe("SettingsScreen", () => {
     );
 
     const panel = screen.getByRole("heading", { name: "Git" }).closest("section")!;
-    const warning = within(panel).queryByText(/Git LFS is not installed outside PwrAgent/);
+    const warning = within(panel).queryByText(/PwrAgent found no git-lfs on your own PATH/);
     if (installedLfs) {
       expect(warning).toBeNull();
       return;
@@ -13178,6 +13178,21 @@ describe("SettingsScreen search", () => {
     expect(slash.defaultPrevented).toBe(false);
     expect(input).toHaveFocus();
     input.remove();
+
+    // Pressed in a popover open over Settings, such as the surface picker's
+    // panel, `/` stays with it: moving focus out left the panel open over
+    // the sheet with focus behind it.
+    const popover = document.createElement("div");
+    popover.setAttribute("role", "dialog");
+    const action = document.createElement("button");
+    popover.append(action);
+    document.body.append(popover);
+    action.focus();
+    const inPopover = createEvent.keyDown(action, { key: "/" });
+    fireEvent(action, inPopover);
+    expect(inPopover.defaultPrevented).toBe(false);
+    expect(action).toHaveFocus();
+    popover.remove();
 
     exit.focus();
     rerender(

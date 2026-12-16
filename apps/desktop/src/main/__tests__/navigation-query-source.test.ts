@@ -102,8 +102,9 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
     registry, finish, listThreads, listeners, rememberNavigationVisibilityIndex, rememberDirectoryScope, navigationDirectoryScope,
     read: (backend?: AppServerBackendScope) => loadLocalNavigationQueryIndex({ registry, backend, callerReason: "source-event-regression" }),
     refresh: () => loadLocalNavigationQueryIndex({ registry, callerReason: "source-event-regression", refreshProviders: true }),
-    emit: (method: string) => {
+    emit: (method: string, ingress = false) => {
       const event = { backend: "codex", notification: { method, params: { threadId: "thread" } } } as AgentEvent;
+      if (ingress) navigationDirectoryScope.invalidate(event);
       for (const listener of listeners) listener(event);
     },
   };
@@ -2285,13 +2286,13 @@ it("isolates local owner listing and stack projection from remote pin and peer-s
             step += 1;
             if (kind === "remote-pin") {
               pinTitle = `Viewer pin v${step}`;
-              source.emit("navigation/remoteThreadPins/changed");
+              source.emit("navigation/remoteThreadPins/changed", true);
             } else if (kind === "peer-disconnect") {
               peerOnline = false;
-              source.emit("federation/peerStatus/changed");
+              source.emit("federation/peerStatus/changed", true);
             } else if (kind === "peer-reconnect") {
               peerOnline = true;
-              source.emit("federation/peerStatus/changed");
+              source.emit("federation/peerStatus/changed", true);
             } else {
               expectedLocalRebuilds += 1;
               source.emit("thread/name/updated");
@@ -2307,7 +2308,7 @@ it("isolates local owner listing and stack projection from remote pin and peer-s
           expect(materialize).toHaveBeenCalledTimes(expectedLocalRebuilds);
           expect(stackReads).toHaveBeenCalledTimes(expectedLocalRebuilds);
         },
-      ), { numRuns: 5 });
+      ), { numRuns: 5, examples: [[["remote-pin", "remote-pin", "remote-pin", "remote-pin"]]] });
     } finally {
       stackReads.mockRestore();
       vi.useRealTimers();

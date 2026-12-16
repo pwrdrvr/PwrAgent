@@ -117,6 +117,8 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import { type CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
 import { GitDirectoryService } from "../app-server/git-directory-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { loadSidebarNavigationQueryIndex, readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "../app-server/navigation-query-source";
+import { appendViewerNavigationPins, loadViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { AcpSessionStore } from "../storage/acp-session-store";
@@ -5715,6 +5717,127 @@ describe("DesktopBackendRegistry", () => {
       expect(response).not.toHaveProperty("pinnedRank");
     }
     await registry.close();
+  });
+
+  it.each([
+    { scenario: "startup checking", checking: true },
+    { scenario: "startup ready" },
+    { scenario: "another native root", anotherRoot: true },
+    { scenario: "a mounted peer root without a local rank", peerRoot: true },
+    { scenario: "a mounted peer root with a local rank", peerRoot: true, peerRank: "2048" },
+    { scenario: "a mounted peer supplies the only pin", peerRoot: true, peerRank: "1024", noLocalPins: true },
+    { scenario: "overlapping starts", concurrent: true, checking: true },
+    { scenario: "no project pins during startup checking", noLocalPins: true, checking: true },
+    { scenario: "coverage times out", timeout: true, checking: true },
+  ])("places a launchpad root with $scenario", async ({ checking, anotherRoot, peerRoot, peerRank, concurrent, noLocalPins, timeout }) => {
+    const directoryPath = expectedDir(path.join(os.tmpdir(), "pwragent-startup-all-pinned"));
+    const directoryKey = `directory:${directoryPath}`;
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const store = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore").mockReturnValue(overlayStore);
+    const keptRank = String(-(2 ** 40));
+    if (!noLocalPins) {
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "kept", pinnedRank: keptRank });
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "existing", pinnedRank: "1024" });
+    }
+    const threads = ["kept", "existing"].map((id) => ({
+      id, title: id, titleSource: "explicit" as const, source: "codex" as const, updatedAt: 1000,
+      linkedDirectories: [{ id: directoryKey, kind: "local" as const, label: "Project", path: directoryPath }],
+    }));
+    if (noLocalPins) {
+      // A pin elsewhere does not justify a project inventory wait.
+      const pathElsewhere = expectedDir(path.join(os.tmpdir(), "pwragent-startup-other-project"));
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "elsewhere", pinnedRank: keptRank });
+      overlayStore.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled" }], settled: true, at: 1000 });
+      threads.splice(0, threads.length, { ...threads[0]!, id: "settled" }, {
+        ...threads[0]!, id: "elsewhere", linkedDirectories: [{
+          id: `directory:${pathElsewhere}`, kind: "local", label: "Elsewhere", path: pathElsewhere,
+        }],
+      });
+    }
+    const peerRef = buildFederatedThreadRef({ backend: "codex", threadId: "peer-root", instanceId: "peer" });
+    const peer: NavigationThreadSummary = {
+      ...threads[0]!, id: peerRef.threadId, inbox: { inInbox: false }, pinnedRank: "8192",
+      linkedDirectories: [{ id: directoryKey, kind: "local", label: "Project", path: directoryPath }],
+      federation: { ref: peerRef, instanceLabel: "Peer" },
+    };
+    if (peerRoot) {
+      await overlayStore.addRemoteThreadPin({ ref: peerRef, instanceLabel: "Peer", summary: peer, pinnedVia: "child" });
+      if (peerRank) await overlayStore.setRemoteThreadLocalPin({ ref: peerRef, pinnedRank: peerRank });
+    }
+    const readViewer = async () => {
+      const pins = await loadViewerNavigationPins(overlayStore, {
+        resolvePinnedThreads: async (mounted) => ({ threads: mounted.length ? [peer] : [], archived: [], refreshed: [] }),
+      }, { reconcileMounts: false });
+      return (index: Awaited<ReturnType<typeof loadSidebarNavigationQueryIndex>>) => pins.length ? appendViewerNavigationPins(index, pins) : index;
+    };
+    const viewerPins = { source: {}, prepare: readViewer, appendsPins: true as const };
+    const client = new MockBackendClient({ threads });
+    if (concurrent) {
+      let starts = 0;
+      vi.spyOn(client, "startThread").mockImplementation(async () => {
+        const threadId = `new-${++starts}`;
+        threads.push({ ...threads[0]!, id: threadId, title: threadId });
+        return { threadId };
+      });
+    }
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
+    registry.markStartupProviderRefreshPending();
+    const remember = vi.spyOn(registry, "rememberNavigationVisibilityIndex");
+    const reading = Promise.withResolvers<void>();
+    let reads = 0;
+    registry.setCreationNavigationReader((signal) => {
+      if (++reads === (concurrent ? 2 : 1)) reading.resolve();
+      if (timeout) return Promise.reject(new DOMException("Inventory timed out", "TimeoutError"));
+      return readCreationNavigationIndex(registry, signal, viewerPins);
+    }, (signal) => readPublishedCreationNavigationIndex(registry, signal, viewerPins));
+    try {
+      const sidebar = await loadSidebarNavigationQueryIndex({ registry, callerReason: "renderer-navigation-query", viewerPins });
+      expect(sidebar.coverage?.state).toBe("checking");
+      const project = sidebar.directories.find(({ key }) => key === directoryKey);
+      expect(project).toBeDefined();
+      expect(sidebar.threads.filter(({ federation, id, pinnedRank }) =>
+        !federation && pinnedRank && project?.threadKeys.includes(buildThreadIdentityKey("codex", id)))
+        .map(({ pinnedRank }) => pinnedRank).sort()).toEqual(noLocalPins ? [] : [keptRank, "1024"]);
+      if (peerRoot) {
+        expect(project?.threadKeys).toContain(federatedThreadIdentityKey(peerRef));
+        expect(sidebar.threads.find(({ id }) => id === peerRef.threadId)?.pinnedRank).toBe(peerRank);
+      }
+      expect(remember).not.toHaveBeenCalled();
+
+      const allowProjection = Promise.withResolvers<void>();
+      const readGitStatus = overlayStore.readDirectoryGitStatusCache.bind(overlayStore);
+      vi.spyOn(overlayStore, "readDirectoryGitStatusCache").mockImplementation(async () => {
+        await allowProjection.promise;
+        return readGitStatus();
+      });
+      if (anotherRoot) threads.push({ ...threads[0]!, id: "unpinned", title: "Unpinned root" });
+      if (!checking) await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      const start = () => registry.startThread({ backend: "codex", cwd: directoryPath, directoryKey });
+      const starting = Promise.all(concurrent ? [start(), start()] : [start()]);
+      let first: "reading" | "started";
+      try {
+        first = await Promise.race([reading.promise.then(() => "reading" as const), starting.then(() => "started" as const)]);
+      } finally {
+        allowProjection.resolve();
+        if (checking) await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      }
+      const responses = await starting;
+
+      // Only a project with a known pin needs an inventory before placement.
+      const noPins = noLocalPins && !peerRank;
+      expect(first).toBe(noPins ? "started" : "reading");
+      expect(responses.every(({ autoPinFailure }) => autoPinFailure === undefined)).toBe(true);
+      const ranks = anotherRoot || (peerRoot && !peerRank) || noPins || timeout ? [undefined] : concurrent ? ["-1024", "0"] : ["0"];
+      expect(responses.map(({ pinnedRank }) => pinnedRank).sort()).toEqual(ranks);
+      const overlays = await overlayStore.getThreadOverlayStates({ backend: "codex", threadIds: ["kept", "existing", ...responses.map(({ threadId }) => threadId)] });
+      expect([overlays.kept?.pinnedRank, overlays.existing?.pinnedRank]).toEqual(noLocalPins ? [undefined, undefined] : [keptRank, "1024"]);
+      expect(responses.map(({ threadId }) => overlays[threadId]?.pinnedRank).sort()).toEqual(ranks);
+    } finally {
+      await registry.close();
+      store.mockRestore();
+      db.close();
+    }
   });
 
   it("bounds SQLite writes when creating a thread in an all-pinned project", async () => {
@@ -12868,6 +12991,202 @@ command = "pnpm dev"
     }));
 
     await registry.close();
+  });
+
+  type PermissionArrival = "waiting" | "during cancel" | "before terminal" | "after terminal";
+
+  async function replayAntigravityStop(orderedArrivals: readonly PermissionArrival[], options: {
+    startSuccessor?: boolean;
+    stopAtStart?: boolean;
+    holdImages?: boolean;
+    holdCancelWrite?: boolean;
+    permissionQuestion?: boolean;
+  } = {}) {
+    const backend = "acp:antigravity";
+    const providerSessionId = "agy-stop-permission";
+    let prompt = Promise.withResolvers<unknown>();
+    let prompting = Promise.withResolvers<void>();
+    const providerTerminal = Promise.withResolvers<void>();
+    const earlyStop = Promise.withResolvers<unknown>();
+    const cancelWriteStarted = Promise.withResolvers<void>();
+    const cancelWrite = Promise.withResolvers<void>();
+    const imageWork = Promise.withResolvers<AgentEvent>();
+    const wire: string[] = [];
+    let cardPublished = Promise.withResolvers<void>();
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentInfo: { version: "1.5.15" }, agentCapabilities: { loadSession: true } },
+      "session/new": { sessionId: providerSessionId },
+    });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method !== "session/prompt") return await request(method, params, timeout);
+      wire.push(method);
+      prompting.resolve();
+      return await prompt.promise;
+    });
+    const permission = (id: number) => {
+      const response = transport.emitRequest("session/request_permission", {
+        ...(options.permissionQuestion ? { session_id: providerSessionId } : { sessionId: providerSessionId }),
+        toolCall: { toolCallId: options.permissionQuestion ? `interaction_${id}` : `command-${id}`, title: "List files", kind: "execute" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }, id);
+      void response.catch(() => undefined);
+      return response;
+    };
+    const replies: Promise<unknown>[] = [];
+    const arrive = (at: PermissionArrival) => {
+      for (const [index, arrival] of orderedArrivals.entries()) {
+        if (arrival === at) replies.push(permission(index + 1));
+      }
+    };
+    const notify = transport.notify.bind(transport);
+    vi.spyOn(transport, "notify").mockImplementation(async (method, params) => {
+      if (method === "session/cancel") {
+        wire.push(method);
+        arrive("during cancel");
+        cancelWriteStarted.resolve();
+        if (options.holdCancelWrite) await cancelWrite.promise;
+      }
+      await notify(method, params);
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{
+        ...createKimiAgentRecord(backend), registryId: "antigravity", name: "Antigravity", version: "1.5.15",
+      }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+      const notice = event.notification;
+      if (options.stopAtStart && notice.method === "turn/started") {
+        const { threadId, turnId } = notice.params;
+        if (!turnId) throw new Error("Missing started turn identity");
+        earlyStop.resolve(registry.interruptTurn({ backend, threadId, turnId }));
+      }
+      if (notice.method === "item/commandExecution/requestApproval") cardPublished.resolve();
+      if (notice.method === "turn/cancelled" && !notice.params.acpPromptSettling) providerTerminal.resolve();
+    });
+    let finishImages: (() => void) | undefined;
+    const materialize = options.holdImages
+      ? vi.spyOn(transcriptImageProtocol, "materializeTranscriptImageEventForRenderer").mockReturnValueOnce(imageWork.promise)
+      : undefined;
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const identity = { backend, threadId } as const;
+      const { turnId } = await registry.startTurn({ ...identity, input: [{ type: "text", text: "List files" }] });
+      await prompting.promise;
+      if (materialize) {
+        desktopNotificationServiceMock.notifyApproval.mockClear();
+        const imageEvent: AgentEvent = { backend, notification: {
+          method: "item/completed", params: { threadId, turnId,
+            item: { type: "imageView", id: "held-image", path: "/tmp/screenshot.png" } },
+        } };
+        finishImages = () => imageWork.resolve(imageEvent);
+        const imagePublished = registry.publishLocalEvent(imageEvent);
+        void imagePublished.catch(() => undefined);
+        await waitForCondition(() => materialize.mock.calls.length === 1);
+      }
+      arrive("waiting");
+      if (options.holdImages) {
+        await waitForCondition(() => Boolean(registry.getPendingRequestForThread(identity)));
+      } else if (orderedArrivals.includes("waiting")) {
+        await cardPublished.promise;
+      }
+      if (options.stopAtStart) {
+        await earlyStop.promise;
+        expect(wire).toEqual(["session/prompt", "session/cancel"]);
+      } else {
+        const stopping = registry.interruptTurn({ ...identity, turnId });
+        void stopping.catch(() => undefined);
+        if (options.holdCancelWrite) {
+          await cancelWriteStarted.promise;
+          expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "active" });
+          cancelWrite.resolve();
+        }
+        if (options.holdImages) {
+          await waitForCondition(() => events.some(({ notification }) => notification.method === "serverRequest/resolved"));
+          expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+          finishImages?.();
+        }
+        await stopping;
+      }
+      arrive("before terminal");
+      // Let the request publish or settle before sampling the owner. In the
+      // waiting cases, the prompt stays open until the permission is answered.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+      await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
+      expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "idle" });
+      prompt.resolve({ stopReason: "cancelled" });
+      await providerTerminal.promise;
+      arrive("after terminal");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+      expect(events.filter(({ notification }) => notification.method === "item/commandExecution/requestApproval"
+        || notification.method === "item/tool/requestUserInput"))
+        .toHaveLength(options.holdImages ? 0 : orderedArrivals.filter((arrival) => arrival === "waiting").length);
+      if (options.holdImages) expect(desktopNotificationServiceMock.notifyApproval).not.toHaveBeenCalled();
+      await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
+      expect(registry.getActiveTurnForThread(identity)).toBeUndefined();
+
+      if (options.startSuccessor) {
+        prompt = Promise.withResolvers();
+        prompting = Promise.withResolvers();
+        cardPublished = Promise.withResolvers();
+        const successor = await registry.startTurn({ ...identity, input: [{ type: "text", text: "Try again" }] });
+        await prompting.promise;
+        await expect(registry.interruptTurn({ ...identity, turnId })).rejects.toThrow(/expected turn/);
+        expect(registry.getActiveTurnForThread(identity)?.turnId).toBe(successor.turnId);
+        const answer = permission(1);
+        await cardPublished.promise;
+        expect(registry.getPendingRequestForThread(identity)?.params.turnId).toBe(successor.turnId);
+        await registry.submitServerRequest({ ...identity, turnId: successor.turnId, requestId: "1", response: { decision: "accept" } });
+        await expect(answer).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      }
+    } finally {
+      finishImages?.();
+      cancelWrite.resolve();
+      prompt.resolve({ stopReason: "cancelled" });
+      await registry.close();
+      materialize?.mockRestore();
+    }
+  }
+
+  it.each(["waiting", "during cancel", "after terminal"] as const)("cancels Antigravity permission %s without leaving an approval card", async (when) => {
+    await replayAntigravityStop([when]);
+  });
+
+  it("keeps Antigravity idle while cancellation settles and accepts a fresh approval on the next turn", async () => {
+    await replayAntigravityStop(["before terminal"], { startSuccessor: true });
+  });
+
+  it("delivers Stop when the first Antigravity start notification is observed", async () => {
+    await replayAntigravityStop(["during cancel"], { stopAtStart: true });
+  });
+
+  it("suppresses withdrawn ACP approvals behind transcript image work", async () => {
+    await replayAntigravityStop(["waiting"], { holdImages: true });
+  });
+
+  it("cancels Antigravity questionnaires sent with the snake-case session ID", async () => {
+    await replayAntigravityStop(["during cancel"], { permissionQuestion: true });
+  });
+
+  it("keeps Antigravity active until the Stop write completes", async () => {
+    await replayAntigravityStop([], { holdCancelWrite: true });
+  });
+
+  it("models Antigravity permissions arriving before, during, and after Stop", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.constantFrom<PermissionArrival>("waiting", "during cancel", "before terminal", "after terminal"), { maxLength: 6 }),
+      fc.boolean(),
+      (arrivals, startSuccessor) => replayAntigravityStop(arrivals, { startSuccessor }),
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
 
   it("steers an active Antigravity turn and passes prompt and parts for live user-message publication", async () => {

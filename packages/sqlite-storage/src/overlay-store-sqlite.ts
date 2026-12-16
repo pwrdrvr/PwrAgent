@@ -2440,6 +2440,39 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return this.withUnwrittenPrsFetchedAt(threadKey, this.getThread(threadKey));
   }
 
+  /** Keep a multi-hop parent lookup on one SQLite snapshot, including across
+   * writes by other profile owners. Do not hydrate or migrate full overlays. */
+  readThreadParentSnapshot<T>(inspect: (lookup: (ref: OwnerThreadIdentity) => Pick<
+    ThreadOverlayState, "backend" | "threadId" | "parentThreadId" | "parentThreadBackend"
+      | "parentThreadInstanceId" | "archiveTombstonedAt"
+  > | undefined) => T): T {
+    const db = this.stateDb.raw;
+    const read = db.prepare(`
+      SELECT json_extract(payload, '$.backend') AS backend,
+             json_extract(payload, '$.threadId') AS threadId,
+             json_extract(payload, '$.parentThreadId') AS parentThreadId,
+             json_extract(payload, '$.parentThreadBackend') AS parentThreadBackend,
+             json_extract(payload, '$.parentThreadInstanceId') AS parentThreadInstanceId,
+             json_extract(payload, '$.archiveTombstonedAt') AS archiveTombstonedAt
+      FROM threads WHERE thread_id = ?
+    `);
+    return db.transaction(() => inspect(({ backend, threadId }) => {
+      const key = encodeThreadIdentityKeyForStorage(buildThreadIdentityKey(backend, threadId));
+      const row = read.get(key) as {
+        backend: ThreadOverlayState["backend"]; threadId: string;
+        parentThreadId: string | null; parentThreadBackend: ThreadOverlayState["backend"] | null;
+        parentThreadInstanceId: string | null; archiveTombstonedAt: number | null;
+      } | undefined;
+      return row && {
+        backend: row.backend, threadId: row.threadId,
+        parentThreadId: row.parentThreadId ?? undefined,
+        parentThreadBackend: row.parentThreadBackend ?? undefined,
+        parentThreadInstanceId: row.parentThreadInstanceId ?? undefined,
+        archiveTombstonedAt: row.archiveTombstonedAt ?? undefined,
+      };
+    }))();
+  }
+
   readThreadSettlementPlacement(params: { backend: ThreadOverlayState["backend"]; threadId: string }): Pick<
     ThreadOverlayState, "settledAt" | "pinnedRank" | "parentThreadId" | "parentThreadBackend" | "parentThreadInstanceId"
   > | undefined {

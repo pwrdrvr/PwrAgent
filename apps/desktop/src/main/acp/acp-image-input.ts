@@ -57,6 +57,20 @@ export function resolveAcpImageInput(params: {
   return "unknown";
 }
 
+function findOpenCodeModelEntry(
+  config: OpenCodeConfigDocument | undefined,
+  model: string | undefined,
+) {
+  const trimmed = model?.trim();
+  if (!config || !trimmed) return undefined;
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0) return undefined;
+  const providerId = trimmed.slice(0, slash);
+  const modelId = trimmed.slice(slash + 1);
+  const provider = Object.hasOwn(config.provider, providerId) ? config.provider[providerId] : undefined;
+  return provider && Object.hasOwn(provider.models, modelId) ? provider.models[modelId] : undefined;
+}
+
 /**
  * Whether OpenCode gives `<provider>/<model>` image input under `config`, or
  * undefined when the config does not define that model.
@@ -65,33 +79,48 @@ function openCodeModelSupportsImage(
   config: OpenCodeConfigDocument | undefined,
   model: string | undefined,
 ): boolean | undefined {
-  const trimmed = model?.trim();
-  if (!config || !trimmed) return undefined;
-  const slash = trimmed.indexOf("/");
-  if (slash <= 0) return undefined;
-  const providerId = trimmed.slice(0, slash);
-  const modelId = trimmed.slice(slash + 1);
-  const provider = Object.hasOwn(config.provider, providerId) ? config.provider[providerId] : undefined;
-  const entry = provider && Object.hasOwn(provider.models, modelId) ? provider.models[modelId] : undefined;
+  const entry = findOpenCodeModelEntry(config, model);
   // No `modalities` is text-only to OpenCode, the same as `["text"]`.
   return entry ? entry.modalities?.input.includes("image") === true : undefined;
 }
 
 /**
- * Marks each OpenCode model the config defines with whether it takes images,
- * so the composer refuses an image for a text-only model the way it does for
- * an agent without image prompts. Models the config does not define are left
+ * Context window (`limit.context`) configured for `<provider>/<model>` in
+ * OpenCode's staged config, or undefined when the config does not specify one.
+ */
+export function openCodeModelContextWindow(
+  config: OpenCodeConfigDocument | undefined,
+  model: string | undefined,
+): number | undefined {
+  const context = findOpenCodeModelEntry(config, model)?.limit?.context;
+  return typeof context === "number" && Number.isFinite(context) && context > 0 ? context : undefined;
+}
+
+/**
+ * Marks each OpenCode model the config defines with whether it takes images
+ * and its configured context window, so the composer and remote viewers see
+ * accurate capabilities and limits. Models the config does not define are left
  * as they are.
  */
-export function withOpenCodeModelImageSupport<T extends Pick<BackendModelOption, "id" | "supportsImage">>(
+export function withOpenCodeModelImageSupport<
+  T extends Pick<BackendModelOption, "id" | "supportsImage" | "contextWindow">,
+>(
   models: readonly T[],
   config: OpenCodeConfigDocument | undefined,
 ): T[] {
   return models.map((model) => {
     const supportsImage = openCodeModelSupportsImage(config, model.id);
-    return supportsImage === undefined || model.supportsImage === supportsImage
-      ? model
-      : { ...model, supportsImage };
+    const contextWindow = model.contextWindow === undefined
+      ? openCodeModelContextWindow(config, model.id)
+      : undefined;
+    const needsImage = supportsImage !== undefined && model.supportsImage !== supportsImage;
+    const needsContext = contextWindow !== undefined;
+    if (!needsImage && !needsContext) return model;
+    return {
+      ...model,
+      ...(needsImage ? { supportsImage } : {}),
+      ...(needsContext ? { contextWindow } : {}),
+    };
   });
 }
 

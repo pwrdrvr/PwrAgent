@@ -182,10 +182,13 @@ import {
   acpImageInputUnviewable,
   formatAcpLocalImageLine,
   formatAcpUnviewableImageNotice,
+  openCodeModelContextWindow,
   resolveAcpImageInput,
   withOpenCodeModelImageSupport,
   type AcpImageInput,
 } from "../acp/acp-image-input";
+import { canonicalOutpostPath } from "../headless/outpost-codex-sandbox";
+import type { OwnerRuntimePolicy } from "../owner-runtime-policy";
 import {
   runAcpEphemeralPrompt,
   type AcpEphemeralPromptRequest,
@@ -246,11 +249,15 @@ const GROK_PERMISSION_MODE_FLAG = "--permission-mode";
 const GROK_ALWAYS_APPROVE_FLAG = "--always-approve";
 const GROK_AUTO_ACCESS_SLOT = "grok-auto";
 const GROK_FULL_ACCESS_SLOT = "grok-full-access";
+const OPENCODE_AUTO_ACCESS_SLOT = "opencode-auto";
+const OPENCODE_FULL_ACCESS_SLOT = "opencode-full-access";
 type AcpClientSlot =
   | AcpBackendId
   | typeof ANTIGRAVITY_FULL_ACCESS_SLOT
   | typeof GROK_AUTO_ACCESS_SLOT
-  | typeof GROK_FULL_ACCESS_SLOT;
+  | typeof GROK_FULL_ACCESS_SLOT
+  | typeof OPENCODE_AUTO_ACCESS_SLOT
+  | typeof OPENCODE_FULL_ACCESS_SLOT;
 
 /** A transcript read at least this slow logs where its time went. */
 const SLOW_ACP_REPLAY_READ_MS = 250;
@@ -265,15 +272,17 @@ type AcpReplayReadTiming = {
   loadWaitMs?: number;
 };
 
-function usesMultiSlotAccess(backend: AcpBackendId): boolean {
-  return backend === "acp:antigravity" || backend === "acp:grok";
+function usesMultiSlotAccess(backend: AcpBackendId, runtimePolicy?: OwnerRuntimePolicy): boolean {
+  return backend === "acp:antigravity"
+    || backend === "acp:grok"
+    || (backend === "acp:opencode" && runtimePolicy !== undefined);
 }
 
 function multiSlotOwnerKey(backend: AcpBackendId, sessionId: string): string {
   return `${backend}:${sessionId}`;
 }
 
-function acpClientSlot(backend: AcpBackendId, mode: ThreadExecutionMode): AcpClientSlot {
+function acpClientSlot(backend: AcpBackendId, mode: ThreadExecutionMode, runtimePolicy?: OwnerRuntimePolicy): AcpClientSlot {
   if (backend === "acp:antigravity" && mode === "full-access") {
     return ANTIGRAVITY_FULL_ACCESS_SLOT;
   }
@@ -281,13 +290,29 @@ function acpClientSlot(backend: AcpBackendId, mode: ThreadExecutionMode): AcpCli
     if (mode === "auto") return GROK_AUTO_ACCESS_SLOT;
     if (mode === "full-access") return GROK_FULL_ACCESS_SLOT;
   }
+  if (backend === "acp:opencode" && runtimePolicy) {
+    if (mode === "auto") return OPENCODE_AUTO_ACCESS_SLOT;
+    if (mode === "full-access") return OPENCODE_FULL_ACCESS_SLOT;
+  }
   return backend;
 }
 
 function backendForClientSlot(slot: AcpClientSlot): AcpBackendId {
   if (slot === ANTIGRAVITY_FULL_ACCESS_SLOT) return "acp:antigravity";
   if (slot === GROK_AUTO_ACCESS_SLOT || slot === GROK_FULL_ACCESS_SLOT) return "acp:grok";
+  if (slot === OPENCODE_AUTO_ACCESS_SLOT || slot === OPENCODE_FULL_ACCESS_SLOT) return "acp:opencode";
   return slot;
+}
+
+const openCodeOutpostProcessModes = new WeakMap<AcpInstalledAgentRecord, ThreadExecutionMode>();
+
+function withOpenCodeOutpostAccess(
+  agent: AcpInstalledAgentRecord,
+  mode: ThreadExecutionMode,
+): AcpInstalledAgentRecord {
+  const copy = { ...agent };
+  openCodeOutpostProcessModes.set(copy, mode);
+  return copy;
 }
 
 function withAntigravityAccess(agent: AcpInstalledAgentRecord, mode: ThreadExecutionMode): AcpInstalledAgentRecord {
@@ -348,9 +373,11 @@ export function grokExecutionModeFromArgs(args: readonly string[]): ThreadExecut
 function withAcpProcessAccess(
   agent: AcpInstalledAgentRecord,
   mode: ThreadExecutionMode,
+  runtimePolicy?: OwnerRuntimePolicy,
 ): AcpInstalledAgentRecord {
   if (agent.backendId === "acp:antigravity") return withAntigravityAccess(agent, mode);
   if (agent.backendId === "acp:grok") return withGrokAccess(agent, mode);
+  if (agent.backendId === "acp:opencode" && runtimePolicy) return withOpenCodeOutpostAccess(agent, mode);
   return agent;
 }
 
@@ -434,8 +461,10 @@ export type LocalAcpDiscovery = () => Promise<AcpInstalledAgentRecord[]>;
 export function createLocalAcpAgentDiscovery(params: {
   configStore: Pick<DesktopConfigStore, "read">;
   resolveEnv?: () => Promise<NodeJS.ProcessEnv>;
+  runtimePolicy?: OwnerRuntimePolicy;
 }): LocalAcpDiscovery {
   return async () => {
+    const policy = params.runtimePolicy;
     // Chat-launch discovery runs through the kit's multi-install discovery
     // (same as the settings path), so the binary that launches is the
     // resolved active install (override → picked → first) and every agent's
@@ -443,26 +472,41 @@ export function createLocalAcpAgentDiscovery(params: {
     // Read and parse provider settings once for discovery.
     const providers = params.configStore.read("providers");
     const preferences: Record<string, AcpAgentPreference> = {};
+    const pinnedCommands: Record<string, string> = {};
     const enabledRegistryIds = ACP_LOCAL_AGENT_STRATEGIES
-      .map((strategy) => strategy.id)
-      .filter((registryId) => acpProviderEnabledFromSnapshot(providers, registryId));
-    for (const registryId of enabledRegistryIds) {
-      const override = acpProviderCommandOverrideFromSnapshot(
-        providers,
-        registryId,
-      );
-      if (override) {
-        preferences[registryId] = { overridePath: override };
+      .filter((strategy) =>
+        policy
+          ? policy.enabledBackends.includes(strategy.backendId as AppServerBackendKind)
+          : acpProviderEnabledFromSnapshot(providers, strategy.id),
+      )
+      .map((strategy) => strategy.id);
+    if (enabledRegistryIds.length === 0) {
+      return [];
+    }
+    if (policy) {
+      if (enabledRegistryIds.includes("opencode") && policy.opencodeCommand) {
+        pinnedCommands.opencode = policy.opencodeCommand;
+      }
+    } else {
+      for (const registryId of enabledRegistryIds) {
+        const override = acpProviderCommandOverrideFromSnapshot(
+          providers,
+          registryId,
+        );
+        if (override) {
+          preferences[registryId] = { overridePath: override };
+        }
       }
     }
     const isPackaged = app?.isPackaged;
-    const fixtureDiscovery = resolveE2eAcpDiscoveryOptions(isPackaged);
+    const fixtureDiscovery = policy ? undefined : resolveE2eAcpDiscoveryOptions(isPackaged);
     const env = fixtureDiscovery?.env ?? await params.resolveEnv?.();
     const records = await discoverLocalAcpAgentRecords({
       enabledRegistryIds,
-      useManagedGrok: true,
-      useManagedAntigravity: true,
-      useManagedOpenCode: true,
+      useManagedGrok: !policy,
+      useManagedAntigravity: !policy,
+      useManagedOpenCode: !policy,
+      ...(Object.keys(pinnedCommands).length > 0 ? { pinnedCommands } : {}),
       antigravitySelectionConfigPath: getAppStateMode() === "bootstrap"
         ? resolveBootstrapProfilePath("config.toml")
         : resolveActiveProfilePath("config.toml"),
@@ -584,8 +628,12 @@ export type AcpBackendAdapterOptions = {
   createAcpTransport?: AcpTransportFactory;
   /** Resolve the base process environment (e.g. hydrated interactive login-shell env on macOS) for ACP transports and client terminals. */
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  /** Host policy on an Outpost (desktop leaves this unset). */
+  runtimePolicy?: OwnerRuntimePolicy;
   /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
-  resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  resolveOpenCodeRuntimeConfig?: (context?: {
+    executionMode?: ThreadExecutionMode;
+  }) => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
   /** An agent's Settings environment rows with vault keys read, added to each process it starts. */
   resolveProviderEnvOverlay?: (backend: AcpBackendId) => Promise<ProviderEnvOverlayResolution>;
   /** Changes whenever an agent's Settings environment would; holds no secret. */
@@ -902,6 +950,7 @@ export function buildAcpCapabilities(
 
 export function describeInstalledAcpBackend(
   agent: AcpInstalledAgentRecord,
+  runtimePolicy?: OwnerRuntimePolicy,
 ): BackendSummary {
   const runtimeCapabilities = acpRuntimeCapabilitiesForAgent(agent);
   const actionRequired = acpDiscoveryActionRequiredMessage(agent.registryId, agent.lastDiscoveryError);
@@ -972,7 +1021,7 @@ export function describeInstalledAcpBackend(
       effectiveAcpAgentCapabilities(agent),
       runtimeCapabilities,
     ),
-    executionModes: buildAcpExecutionModes(agent, available, unavailableReason),
+    executionModes: buildAcpExecutionModes(agent, available, unavailableReason, runtimePolicy),
     launchpadOptions: buildAcpLaunchpadOptions(
       runtimeCapabilities,
       agent.registryId,
@@ -1134,7 +1183,31 @@ function buildAcpExecutionModes(
   agent: AcpInstalledAgentRecord,
   available: boolean,
   unavailableReason: string | undefined,
+  runtimePolicy?: OwnerRuntimePolicy,
 ): BackendSummary["executionModes"] {
+  if (agent.registryId === "opencode" && runtimePolicy) {
+    return [
+      {
+        mode: "default",
+        label: "Default Access",
+        available,
+        isDefault: true,
+        unavailableReason,
+      },
+      {
+        mode: "auto",
+        label: "Auto",
+        available,
+        unavailableReason,
+      },
+      {
+        mode: "full-access",
+        label: "Full Access",
+        available,
+        unavailableReason,
+      },
+    ];
+  }
   // Kimi exposes /yolo, Grok exposes /always-approve on|off. Both flip the
   // session-wide approval policy via slash command; the registry treats them
   // identically at this layer (the per-agent slash command text + response
@@ -1236,6 +1309,7 @@ export function buildAcpLaunchpadOptions(
           id: model.id,
           label: model.label,
           current: runtimeCapabilities.models?.currentModelId === model.id,
+          ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
           defaultReasoningEffort:
             model.defaultReasoningEffort ?? (isGrok45 ? "high" : undefined),
           reasoningEfforts:
@@ -1873,11 +1947,15 @@ export class AcpBackendAdapter {
 
   /**
    * Resolves OpenCode's provider config for a launch and keeps the document,
-   * so a turn can read the modalities the running OpenCode was given.
+   * so a turn can read the modalities and context limits the running OpenCode was given.
    */
-  private readonly recordOpenCodeRuntimeConfig = async (): Promise<OpenCodeRuntimeConfig | undefined> => {
+  private readonly recordOpenCodeRuntimeConfig = async (
+    executionMode?: ThreadExecutionMode,
+  ): Promise<OpenCodeRuntimeConfig | undefined> => {
     const generation = this.openCodeConfigGeneration;
-    const resolved = await this.options.resolveOpenCodeRuntimeConfig?.();
+    const resolved = await this.options.resolveOpenCodeRuntimeConfig?.(
+      executionMode ? { executionMode } : undefined,
+    );
     if (generation === this.openCodeConfigGeneration) {
       this.openCodeLaunchConfig = { generation, config: resolved?.config };
     }
@@ -1935,7 +2013,14 @@ export class AcpBackendAdapter {
                     ...this.providerEnvTransportOptions(agent.backendId, false),
                     providerEnvRevision: this.options.providerEnvRevision?.(agent.backendId),
                     ...(this.options.resolveOpenCodeRuntimeConfig
-                      ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
+                      ? {
+                          resolveOpenCodeRuntimeConfig: () => this.recordOpenCodeRuntimeConfig(
+                            this.options.runtimePolicy?.executionModes[0] ?? "default",
+                          ),
+                        }
+                      : {}),
+                    ...(agent.backendId === "acp:opencode" && this.options.runtimePolicy
+                      ? { enforceOpenCodeRuntimeConfig: true }
                       : {}),
                   })
                 : agent;
@@ -1989,7 +2074,7 @@ export class AcpBackendAdapter {
     }
     const summaries: BackendSummary[] = [];
     for (const agent of enabledAgents) {
-      const summary = describeInstalledAcpBackend(agent);
+      const summary = describeInstalledAcpBackend(agent, this.options.runtimePolicy);
       if (agent.registryId === "antigravity") {
         const refresh = this.updateAntigravityQuotaSelection(agent, summary.available, refreshAntigravityQuota);
         if (refresh) {
@@ -2334,10 +2419,22 @@ export class AcpBackendAdapter {
   /**
    * Mark staged OpenCode third-party provider / API key configuration stale so
    * the next idle OpenCode client lookup replaces the pooled process with a
-   * freshly staged `opencode.json` and secret environment.
+   * freshly staged `opencode.json` and secret environment, and trigger a
+   * background capability re-probe when OpenCode is installed so newly added
+   * or synced providers (such as Outpost model proxies) surface immediately.
    */
   invalidateOpenCodeRuntimeConfig(): void {
     this.openCodeConfigGeneration += 1;
+    if (!this.options.runtimePolicy) return;
+    const agent = this.getInstalledAgent("acp:opencode");
+    if (
+      agent
+      && agent.installStatus === "installed"
+      && agent.launchDescriptor
+      && (this.isAcpAgentEnabled?.(agent.registryId) ?? true)
+    ) {
+      this.probeChangedRuntimesInBackground([agent], true);
+    }
   }
 
   private clientLaunchIdentity(agent: AcpInstalledAgentRecord): string {
@@ -2346,9 +2443,12 @@ export class AcpBackendAdapter {
     // identity, so the next idle lookup replaces the pooled process.
     const envRevision = this.options.providerEnvRevision?.(agent.backendId);
     const withEnv = envRevision ? `${base}#env:${envRevision}` : base;
-    return agent.backendId === "acp:opencode"
-      ? `${withEnv}#opencode-cfg:${this.openCodeConfigGeneration}`
-      : withEnv;
+    if (agent.backendId !== "acp:opencode") {
+      return withEnv;
+    }
+    const mode = openCodeOutpostProcessModes.get(agent);
+    const withMode = mode ? `${withEnv}#opencode-mode:${mode}` : withEnv;
+    return `${withMode}#opencode-cfg:${this.openCodeConfigGeneration}`;
   }
 
   async archiveCleanupBackendIds(): Promise<AcpBackendId[]> {
@@ -2442,7 +2542,7 @@ export class AcpBackendAdapter {
       subAgentState.flushTimer = undefined;
     }
     this.deleteSubAgentSession(subAgentKey);
-    if (usesMultiSlotAccess(backendId)) {
+    if (usesMultiSlotAccess(backendId, this.options.runtimePolicy)) {
       this.setMultiSlotSessionOwner(backendId, sessionId);
     }
   }
@@ -2461,7 +2561,7 @@ export class AcpBackendAdapter {
       subAgentState.flushTimer = undefined;
     }
     this.deleteSubAgentSession(subAgentKey);
-    if (usesMultiSlotAccess(backendId)) {
+    if (usesMultiSlotAccess(backendId, this.options.runtimePolicy)) {
       this.setMultiSlotSessionOwner(backendId, sessionId);
     }
   }
@@ -2536,7 +2636,7 @@ export class AcpBackendAdapter {
       ...(params.title ? { title: params.title } : {}),
       executionMode,
     });
-    if (usesMultiSlotAccess(params.backend)) {
+    if (usesMultiSlotAccess(params.backend, this.options.runtimePolicy)) {
       const ownerEntry = this.findSessionOwner(params.backend, params.sourceThreadId);
       if (ownerEntry) {
         this.setMultiSlotSessionOwner(params.backend, forked.sessionId, ownerEntry);
@@ -2680,6 +2780,41 @@ export class AcpBackendAdapter {
     });
   }
 
+  async moveOpenCodeOutpostSession(
+    sessionId: string,
+    executionMode: ThreadExecutionMode,
+  ): Promise<void> {
+    const policy = this.options.runtimePolicy;
+    if (!policy) {
+      throw new Error("OpenCode execution mode transitions are only managed on an Outpost.");
+    }
+    if (!policy.executionModes.includes(executionMode)) {
+      throw new Error(
+        executionMode === "full-access"
+          ? "Full access is unavailable on this Outpost."
+          : `Execution mode ${executionMode} is unavailable on this Outpost.`,
+      );
+    }
+    const backend: AcpBackendId = "acp:opencode";
+    await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
+      const session = this.getSession(backend, sessionId);
+      if (!session) throw new Error(`ACP session not found: ${sessionId}`);
+      if (session.archivedAt) throw new Error("Restore the OpenCode thread before changing its access.");
+      using lease = await this.acquireMultiSlotClientForSessionLocked(session, executionMode);
+      const target = lease.client;
+      if (target.supportsSessionLoad?.() !== true) {
+        throw new Error("This OpenCode runtime cannot load the session in another process.");
+      }
+      await target.loadSession(this.getSession(backend, sessionId) ?? session);
+      const current = this.getSession(backend, sessionId) ?? session;
+      this.upsertSession({
+        ...current,
+        executionMode,
+        updatedAt: Math.max(current.updatedAt, Date.now()),
+      });
+    });
+  }
+
   async rebindAntigravityWorkspace(client: AcpRuntimeClient, session: AcpSessionMetadata): Promise<AcpSessionMetadata> {
     return await this.environmentClientLocks.run(JSON.stringify([session.backendId, session.sessionId]), async () => {
       if (client !== this.findSessionOwner("acp:antigravity", session.sessionId)?.client || !client.rebindAntigravityWorkspace) {
@@ -2809,17 +2944,12 @@ export class AcpBackendAdapter {
     if (session.requiresAgentSessionRebind) throw new Error("The original ACP session identity is unavailable.");
     const key = JSON.stringify([backend, sessionId]);
     const previous = this.environmentClients.get(key);
-    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode);
-    if (!agent.launchDescriptor) throw new Error(`ACP backend ${backend} has no launch descriptor`);
-    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
-    const configuredAgent = {
-      ...agent,
-      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, previous?.shellEnvironment, baseEnv),
-    };
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode, this.options.runtimePolicy);
+    const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, previous?.shellEnvironment);
     const client = this.createAcpClient(configuredAgent);
     const entry: AcpClientEntry = {
       client,
-      launchIdentity: acpAgentLaunchIdentity(configuredAgent),
+      launchIdentity: this.clientLaunchIdentity(configuredAgent),
       promise: Promise.resolve(client),
       supportsSessionLoad: true,
     };
@@ -2831,7 +2961,7 @@ export class AcpBackendAdapter {
         if (client.supportsArchivedSessionRestore?.({ attemptingRestore: true }) !== true) {
           throw new Error("This ACP provider cannot reload the archived session.");
         }
-        if (backend === "acp:antigravity" || backend === "acp:grok") {
+        if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
           await this.claimMultiSlotSession(backend, sessionId, entry);
         }
         await client.ensureSession(session);
@@ -2852,7 +2982,7 @@ export class AcpBackendAdapter {
       throw error;
     }
     if (!previous?.entry) return;
-    if (usesMultiSlotAccess(backend)) {
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
       // The claim moved this session; other sessions may still use that front.
       await this.releaseEnvironmentFront(previous.entry);
     } else {
@@ -3130,7 +3260,7 @@ export class AcpBackendAdapter {
     timing: AcpReplayReadTiming,
   ): Promise<AppServerThreadReplay> {
     this.replayKit ??= await loadAcpReplayKit();
-    if (usesMultiSlotAccess(backend)) {
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
       const lockRequestedAt = performance.now();
       return await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
         timing.lockWaitMs = Math.round(performance.now() - lockRequestedAt);
@@ -3397,7 +3527,7 @@ export class AcpBackendAdapter {
           : "Grok";
       throw new Error(`The ${label} turn finished before steering was accepted`);
     }
-    const owner = usesMultiSlotAccess(params.backend)
+    const owner = usesMultiSlotAccess(params.backend, this.options.runtimePolicy)
       ? this.findSessionOwner(params.backend, params.sessionId)
       : undefined;
     using lease = owner
@@ -3448,7 +3578,7 @@ export class AcpBackendAdapter {
     if (this.closed) {
       throw new Error("ACP backend adapter is closed");
     }
-    const slot = acpClientSlot(backend, mode);
+    const slot = acpClientSlot(backend, mode, this.options.runtimePolicy);
     const resolving = this.acpClientResolutions.get(slot);
     if (resolving) {
       return await resolving;
@@ -3479,10 +3609,38 @@ export class AcpBackendAdapter {
       throw new Error(`ACP backend ${agent.backendId} has no launch descriptor`);
     }
     const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
-    return {
+    const configured: AcpInstalledAgentRecord = {
       ...agent,
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
     };
+    const openCodeMode = openCodeOutpostProcessModes.get(agent);
+    if (openCodeMode) {
+      openCodeOutpostProcessModes.set(configured, openCodeMode);
+    }
+    return configured;
+  }
+
+  private assertOutpostWorkspaceAllowed(directories: readonly (string | undefined)[]): void {
+    const policy = this.options.runtimePolicy;
+    if (!policy) return;
+    const refusedRoots = [...policy.codexProtectedRoots, ...policy.codexReadOnlyRoots];
+    for (const raw of directories) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const candidate = canonicalOutpostPath(raw.trim());
+      const candidatePrefix = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
+      for (const refused of refusedRoots) {
+        if (/[*?[\]]/u.test(refused)) continue;
+        const normalized = canonicalOutpostPath(refused);
+        const normalizedPrefix = normalized.endsWith(path.sep) ? normalized : normalized + path.sep;
+        if (
+          candidate === normalized
+          || candidate.startsWith(normalizedPrefix)
+          || normalized.startsWith(candidatePrefix)
+        ) {
+          throw new Error("This Outpost refuses a working directory inside or containing its own state or Codex home.");
+        }
+      }
+    }
   }
 
   async acquireClientForNewSession(
@@ -3491,6 +3649,14 @@ export class AcpBackendAdapter {
     cwd: string | undefined,
     shellEnvironment?: Record<string, string>,
   ): Promise<AcpNewSessionLease> {
+    if (this.options.runtimePolicy && !this.options.runtimePolicy.executionModes.includes(executionMode)) {
+      throw new Error(
+        executionMode === "full-access"
+          ? "Full access is unavailable on this Outpost."
+          : `Execution mode ${executionMode} is unavailable on this Outpost.`,
+      );
+    }
+    this.assertOutpostWorkspaceAllowed([cwd]);
     const withSessionLease = (
       entry: AcpClientEntry,
       lease: AcpClientLease,
@@ -3514,8 +3680,8 @@ export class AcpBackendAdapter {
       };
     };
 
-    if (usesMultiSlotAccess(backend) && shellEnvironment) {
-      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy) && shellEnvironment) {
+      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode, this.options.runtimePolicy);
       const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, shellEnvironment);
       const workspaceCwd = backend === "acp:antigravity" && cwd && this.canShareAntigravityWorkspace()
         ? antigravityWorkspaceFrontCwd(configuredAgent, cwd)
@@ -3537,7 +3703,7 @@ export class AcpBackendAdapter {
       );
     }
     if (backend === "acp:antigravity" && cwd && this.canShareAntigravityWorkspace()) {
-      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
+      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode, this.options.runtimePolicy);
       const workspaceCwd = antigravityWorkspaceFrontCwd(agent, cwd);
       if (workspaceCwd) {
         const { entry, lease } = await this.acquireEnvironmentFront(agent, workspaceCwd);
@@ -3545,8 +3711,8 @@ export class AcpBackendAdapter {
       }
     }
     const client = await this.getClient(backend, executionMode);
-    if (usesMultiSlotAccess(backend)) {
-      const entry = this.acpClients.get(acpClientSlot(backend, executionMode));
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
+      const entry = this.acpClients.get(acpClientSlot(backend, executionMode, this.options.runtimePolicy));
       if (entry && entry.client === client && !entry.disposalStarted) {
         return withSessionLease(entry, this.leaseClient(client, entry));
       }
@@ -3613,7 +3779,7 @@ export class AcpBackendAdapter {
     if (!session) {
       throw new Error(`ACP session not found: ${sessionId}`);
     }
-    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode);
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode, this.options.runtimePolicy);
     const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, shellEnvironment);
     const launchIdentity = this.clientLaunchIdentity(configuredAgent);
     const workspaceCwd = this.scopedWorkspaceCwd(configuredAgent, session, forceWorker);
@@ -3625,7 +3791,7 @@ export class AcpBackendAdapter {
       && !previousEntry.disposalStarted) {
       return;
     }
-    if (usesMultiSlotAccess(backend)) {
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
       await this.joinEnvironmentFrontLocked({
         session, previous, environmentKey, shellEnvironment, configuredAgent, workspaceCwd, forceWorker,
         executionMode: executionMode ?? session.executionMode, loadOptions,
@@ -3933,7 +4099,7 @@ export class AcpBackendAdapter {
     forceWorker = false,
   ): Promise<AcpClientLease> {
     const key = JSON.stringify([backend, sessionId]);
-    if (usesMultiSlotAccess(backend)) {
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
       return await this.environmentClientLocks.run(key, async () => {
         const session = this.getSession(backend, sessionId);
         if (!session) throw new Error(`ACP session not found: ${sessionId}`);
@@ -4039,7 +4205,7 @@ export class AcpBackendAdapter {
   ): Promise<AcpClientLease> {
     const { backendId: backend, sessionId } = session;
     if (backend === "acp:antigravity" && !forceWorker) {
-      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
+      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode, this.options.runtimePolicy);
       const workspaceCwd = this.scopedWorkspaceCwd(agent, session, false);
       if (workspaceCwd) {
         const { entry, lease } = await this.acquireEnvironmentFront(agent, workspaceCwd, sessionId);
@@ -4072,9 +4238,9 @@ export class AcpBackendAdapter {
     executionMode: ThreadExecutionMode,
   ): Promise<AcpClientLease> {
     const client = await this.getClient(backend, executionMode);
-    const entry = this.acpClients.get(acpClientSlot(backend, executionMode));
+    const entry = this.acpClients.get(acpClientSlot(backend, executionMode, this.options.runtimePolicy));
     if (!entry || entry.client !== client || entry.disposalStarted) {
-      const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
+      const label = backend === "acp:antigravity" ? "Antigravity" : backend === "acp:opencode" ? "OpenCode" : "Grok";
       throw new Error(`${label}'s process changed while opening the session. Try again.`);
     }
     await this.claimMultiSlotSession(backend, sessionId, entry);
@@ -4089,7 +4255,7 @@ export class AcpBackendAdapter {
     const source = this.findSessionOwner(backend, sessionId);
     if (source === target) return;
     if (this.closed) throw new Error("ACP backend adapter is closed");
-    const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
+    const label = backend === "acp:antigravity" ? "Antigravity" : backend === "acp:opencode" ? "OpenCode" : "Grok";
     const lease = source?.leases?.get(sessionId);
     if (lease && source && !source.disposalStarted && !source.client.disconnected) {
       lease.drained ??= Promise.withResolvers<void>();
@@ -4124,7 +4290,7 @@ export class AcpBackendAdapter {
   }
 
   private async resolveClient(backend: AcpBackendId, mode: ThreadExecutionMode, slot: AcpClientSlot): Promise<AcpRuntimeClient> {
-    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), mode);
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), mode, this.options.runtimePolicy);
     if (this.closed) {
       throw new Error("ACP backend adapter is closed");
     }
@@ -4505,7 +4671,14 @@ export class AcpBackendAdapter {
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...this.providerEnvTransportOptions(backend, true),
           ...(backend === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-            ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
+            ? {
+                resolveOpenCodeRuntimeConfig: () => this.recordOpenCodeRuntimeConfig(
+                  this.options.runtimePolicy?.executionModes[0] ?? "default",
+                ),
+              }
+            : {}),
+          ...(backend === "acp:opencode" && this.options.runtimePolicy
+            ? { enforceOpenCodeRuntimeConfig: true }
             : {}),
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
@@ -4622,17 +4795,40 @@ export class AcpBackendAdapter {
         const discoveredBackendIds = new Set(
           discovery.agents.map((agent) => agent.backendId),
         );
-        this.probeChangedRuntimesInBackground(
-          agents.filter(
-            (agent) =>
-              discoveredBackendIds.has(agent.backendId)
-              && (this.isAcpAgentEnabled?.(agent.registryId) ?? true)
-              && shouldProbeAcpCapabilitiesAfterRuntimeChange(
-                agent,
-                recordedBackendIds.has(agent.backendId),
-              ),
-          ),
-        );
+        const standardProbes: AcpInstalledAgentRecord[] = [];
+        const outpostOpenCodeProbes: AcpInstalledAgentRecord[] = [];
+        for (const agent of agents) {
+          if (
+            !discoveredBackendIds.has(agent.backendId)
+            || !(this.isAcpAgentEnabled?.(agent.registryId) ?? true)
+          ) {
+            continue;
+          }
+          if (
+            this.options.runtimePolicy
+            && agent.backendId === "acp:opencode"
+            && agent.installStatus === "installed"
+            && agent.launchDescriptor !== undefined
+          ) {
+            // A headless Outpost has no Settings UI to trigger the first
+            // capability probe, and its provider catalog may have changed
+            // while stopped. Probe the opted-in OpenCode runtime on startup.
+            outpostOpenCodeProbes.push(agent);
+          } else if (
+            shouldProbeAcpCapabilitiesAfterRuntimeChange(
+              agent,
+              recordedBackendIds.has(agent.backendId),
+            )
+          ) {
+            standardProbes.push(agent);
+          }
+        }
+        if (standardProbes.length > 0) {
+          this.probeChangedRuntimesInBackground(standardProbes);
+        }
+        if (outpostOpenCodeProbes.length > 0) {
+          this.probeChangedRuntimesInBackground(outpostOpenCodeProbes, true);
+        }
       }
       return agents;
     }
@@ -4747,15 +4943,24 @@ export class AcpBackendAdapter {
       const before = readCurrentRuntime();
       if (!before) return;
       const antigravity = agent.backendId === "acp:antigravity";
+      const opencode = agent.backendId === "acp:opencode";
+      const openCodeGeneration = opencode ? this.openCodeConfigGeneration : undefined;
       const revision = this.antigravityCatalogRevision;
       if (antigravity) this.probingAntigravity = true;
-      if (catalogDrift) this.nextAntigravityCatalogProbeAt = Date.now() + ANTIGRAVITY_CATALOG_REPROBE_INTERVAL_MS;
+      if (antigravity && catalogDrift) this.nextAntigravityCatalogProbeAt = Date.now() + ANTIGRAVITY_CATALOG_REPROBE_INTERVAL_MS;
       const signal = catalogDrift
         ? AbortSignal.any([this.capabilityProbeShutdown.signal, AbortSignal.timeout(ANTIGRAVITY_CATALOG_REPROBE_TIMEOUT_MS)])
         : this.capabilityProbeShutdown.signal;
       const probed = await probe(before, () => !signal.aborted && readCurrentRuntime() !== undefined, signal);
-      if (catalogDrift && (signal.aborted || probed.lastDiscoveryError)) this.lastAntigravityCatalogGap = undefined;
+      if (antigravity && catalogDrift && (signal.aborted || probed.lastDiscoveryError)) this.lastAntigravityCatalogGap = undefined;
       if (signal.aborted) return;
+      if (opencode && openCodeGeneration !== this.openCodeConfigGeneration) {
+        const latest = this.acpAgentStore?.getInstalledAgent(agent.backendId);
+        if (latest && latest.installStatus === "installed" && latest.launchDescriptor) {
+          this.pendingCapabilityProbes.set(latest.backendId, { agent: latest, catalogDrift: true });
+        }
+        return;
+      }
       const current = readCurrentRuntime();
       if (!current || probed === before || current.lastDiscoveredAt !== before.lastDiscoveredAt
         || current.lastDiscoveryError !== before.lastDiscoveryError) return;
@@ -4873,9 +5078,14 @@ export class AcpBackendAdapter {
       current,
       this.getSession(agent.backendId, sessionId),
     );
-    return current.runtimeCapabilities?.models?.availableModels.find(
+    const modelWindow = current.runtimeCapabilities?.models?.availableModels.find(
       (model) => model.id === modelId,
     )?.contextWindow;
+    if (modelWindow !== undefined) return modelWindow;
+    if (agent.backendId === "acp:opencode") {
+      return openCodeModelContextWindow(this.openCodeLaunchConfig?.config, modelId);
+    }
+    return undefined;
   }
 
   private mergeAndPersistDiscoveredAgents(
@@ -5118,12 +5328,14 @@ export class AcpBackendAdapter {
     backend: AcpBackendId,
     sessionId: string,
   ): AcpClientEntry | undefined {
-    if (usesMultiSlotAccess(backend)) {
+    if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
       const claimed = this.multiSlotSessionOwners.get(multiSlotOwnerKey(backend, sessionId));
       if (claimed) return claimed;
       const extraSlots: AcpClientSlot[] = backend === "acp:antigravity"
         ? [ANTIGRAVITY_FULL_ACCESS_SLOT]
-        : [GROK_AUTO_ACCESS_SLOT, GROK_FULL_ACCESS_SLOT];
+        : backend === "acp:opencode"
+          ? [OPENCODE_AUTO_ACCESS_SLOT, OPENCODE_FULL_ACCESS_SLOT]
+          : [GROK_AUTO_ACCESS_SLOT, GROK_FULL_ACCESS_SLOT];
       for (const slot of extraSlots) {
         const entry = this.acpClients.get(slot);
         if (entry?.client.ownsSession?.(sessionId) === true) return entry;
@@ -5329,11 +5541,15 @@ export class AcpBackendAdapter {
       antigravityPlainVersion: agent.version,
     } : agent.launchDescriptor;
     const grok = agent.backendId === "acp:grok";
+    const opencodeOutpost = agent.backendId === "acp:opencode" && this.options.runtimePolicy !== undefined;
     const fullAccess = antigravity && agent.launchDescriptor.args.includes(ANTIGRAVITY_FULL_ACCESS_FLAG);
     const grokProcessMode = grok ? grokExecutionModeFromArgs(agent.launchDescriptor.args) : undefined;
+    const opencodeProcessMode = opencodeOutpost
+      ? (openCodeOutpostProcessModes.get(agent) ?? this.options.runtimePolicy?.executionModes[0] ?? "default")
+      : undefined;
     const acpCapture = createProtocolCaptureFromEnv({
       backend: agent.backendId,
-      backendInstance: grokProcessMode ?? (fullAccess ? "full-access" : "default"),
+      backendInstance: grokProcessMode ?? opencodeProcessMode ?? (fullAccess ? "full-access" : "default"),
     });
     if (acpCapture) {
       this.captureStores.push(acpCapture.store);
@@ -5347,7 +5563,10 @@ export class AcpBackendAdapter {
       ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
       ...this.providerEnvTransportOptions(agent.backendId, true),
       ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-        ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
+        ? { resolveOpenCodeRuntimeConfig: () => this.recordOpenCodeRuntimeConfig(opencodeProcessMode) }
+        : {}),
+      ...(opencodeOutpost
+        ? { enforceOpenCodeRuntimeConfig: true }
         : {}),
       ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
         ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }
@@ -5397,6 +5616,23 @@ export class AcpBackendAdapter {
             throw new Error("The Grok session belongs to a different process. Try again.");
           }
         },
+      } : {}),
+      ...(opencodeOutpost ? {
+        processExecutionMode: opencodeProcessMode,
+        denyPermissions: this.options.runtimePolicy?.approvals === "never" && opencodeProcessMode !== "full-access",
+        assertSessionOwner: (sessionId: string) => {
+          const ownerKey = multiSlotOwnerKey("acp:opencode", sessionId);
+          const owner = this.multiSlotSessionOwners.get(ownerKey);
+          if (this.closed || this.multiSlotTransfers.has(ownerKey) || (owner && owner.client !== client)) {
+            throw new Error("The OpenCode session belongs to a different process. Try again.");
+          }
+        },
+      } : {}),
+      ...(this.options.runtimePolicy ? {
+        refusedWorkspaceRoots: [
+          ...this.options.runtimePolicy.codexProtectedRoots,
+          ...this.options.runtimePolicy.codexReadOnlyRoots,
+        ],
       } : {}),
       agentDisplayName: agent.name,
       initialRuntimeCapabilities: acpRuntimeCapabilitiesForAgent(agent),

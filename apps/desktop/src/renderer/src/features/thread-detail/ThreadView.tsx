@@ -165,6 +165,7 @@ import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
 import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
+import { usePlanReviewHandlers } from "./usePlanReviews";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
   describeLaunchpadMachineOffline,
@@ -2251,9 +2252,9 @@ export function ThreadView(props: ThreadViewProps) {
 
   const {
     asyncQuestionReply,
-    dismissedAsyncQuestionMessageIds,
     threadSentAsyncQuestionAnswers,
     handleAnswerAsyncQuestions,
+    transcriptQuestionProps,
     todoReviewRequest,
     startTodoReview,
     runReviewAgain,
@@ -2263,7 +2264,6 @@ export function ThreadView(props: ThreadViewProps) {
     handleReviewStarted,
     doTodoHere,
     handleReplySubmissionSettled,
-    handleAsyncQuestionsDismissedChange,
   } = useThreadQuestionReplies(props, setPendingRequestError);
   const retryMcpSignIn = useEventCallback((threadOwnerKey: string) =>
     threadOwnerKey === mcpThreadOwnerKey
@@ -3737,12 +3737,11 @@ export function ThreadView(props: ThreadViewProps) {
               onLoadOlder={loadOlderTranscript}
               onLinkedMessageHandled={props.onLinkedMessageHandled}
               onOpenImage={openImageGallery}
-              dismissedAsyncQuestionMessageIds={dismissedAsyncQuestionMessageIds}
               sentAsyncQuestionAnswers={threadSentAsyncQuestionAnswers}
               onAnswerAsyncQuestions={
                 props.composerDisabled ? undefined : handleAnswerAsyncQuestions
               }
-              onAsyncQuestionsDismissedChange={handleAsyncQuestionsDismissedChange}
+              {...transcriptQuestionProps}
               onExpandedActivityIdsChange={
                 props.onExpandedTranscriptActivityIdsChange
               }
@@ -5016,6 +5015,7 @@ function useThreadQuestionReplies(
     text: string;
     busyBehavior?: "queue";
     reviewFix?: boolean;
+    collaborationMode?: AppServerCollaborationModeRequest;
   }>();
   // Dismissing Codex's async questions only hides their controls, so it is
   // this window's choice for the session, as skipping is in Codex's own UI.
@@ -5076,6 +5076,7 @@ function useThreadQuestionReplies(
     text: string,
     busyBehavior?: "queue",
     reviewFix?: boolean,
+    collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
     // One answer at a time: the composer applies only the newest submission.
     if (
@@ -5102,6 +5103,7 @@ function useThreadQuestionReplies(
         text,
         busyBehavior,
         ...(reviewFix ? { reviewFix: true } : {}),
+        ...(collaborationMode ? { collaborationMode } : {}),
       });
     });
   });
@@ -5296,11 +5298,23 @@ function useThreadQuestionReplies(
       });
     },
   );
+  // A proposed plan is answered by a reply too (see usePlanReviewHandlers).
+  const planReviewHandlers = usePlanReviewHandlers({
+    thread: selectedThread,
+    composerDisabled: props.composerDisabled,
+    savePlanToWorkspace: props.desktopApi?.savePlanToWorkspace,
+    answer: handleAnswerAsyncQuestions,
+  });
   return {
     asyncQuestionReply,
-    dismissedAsyncQuestionMessageIds,
     threadSentAsyncQuestionAnswers,
     handleAnswerAsyncQuestions,
+    // The transcript's question and plan controls, spread onto TranscriptList.
+    transcriptQuestionProps: {
+      dismissedAsyncQuestionMessageIds,
+      onAsyncQuestionsDismissedChange: handleAsyncQuestionsDismissedChange,
+      planReview: planReviewHandlers,
+    },
     todoReviewRequest,
     startTodoReview,
     runReviewAgain,
@@ -5310,7 +5324,6 @@ function useThreadQuestionReplies(
     handleReviewStarted,
     doTodoHere,
     handleReplySubmissionSettled,
-    handleAsyncQuestionsDismissedChange,
   };
 }
 

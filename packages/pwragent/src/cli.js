@@ -10,7 +10,7 @@ const commands = new Set(["status", "list", "show", "factory-board", "factory-ad
   "federation-status", "federation-join", "federation-invite", "federation-leave", "federation-revoke", "outpost-model-proxy-status"]);
 const help = `PwrAgent Outpost (Linux/macOS, Node 24+)
 
-  pwragent serve --workspace /projects --codex-home /codex-home --codex-bin /path/to/codex
+  pwragent serve --workspace /projects --codex-home /codex-home --codex-bin /path/to/codex [--opencode-bin /path/to/opencode]
   pwragent status | list | --version
   pwragent COMMAND --params-file /request.json
 
@@ -24,7 +24,8 @@ serve runs in the foreground. Use systemd or a container to own its lifetime.
 export async function main(args) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: {
     help: { type: "boolean", short: "h" }, version: { type: "boolean" }, profile: { type: "string" },
-    workspace: { type: "string" }, "codex-home": { type: "string" }, "codex-bin": { type: "string" }, "params-file": { type: "string" },
+    workspace: { type: "string" }, "codex-home": { type: "string" }, "codex-bin": { type: "string" },
+    "opencode-bin": { type: "string" }, "params-file": { type: "string" },
   } });
   if (values.version || positionals[0] === "version") { console.log(formatVersion(packageVersion())); return 0; }
   if (values.help || !positionals.length) { console.log(help); return 0; }
@@ -38,7 +39,7 @@ export async function main(args) {
   process.env.PWRAGENT_HOME = root;
   process.env.PWRAGENT_PROFILE = profile;
   const directory = path.join(root, "profiles", profile, "state", "headless");
-  if (command === "serve") return serve({ directory, workspace: values.workspace, home: values["codex-home"], command: values["codex-bin"], profile });
+  if (command === "serve") return serve({ directory, workspace: values.workspace, home: values["codex-home"], command: values["codex-bin"], opencodeCommand: values["opencode-bin"], profile });
   let params = {};
   if (values["params-file"]) {
     const file = values["params-file"];

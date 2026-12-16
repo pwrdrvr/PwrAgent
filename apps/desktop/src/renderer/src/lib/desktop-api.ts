@@ -1,4 +1,5 @@
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../../../shared/plan-workspace-save";
 import type {
   SavedPrompt,
   SavedPromptDeleteRequest,
@@ -2203,6 +2204,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readMarkdownFile?: (
     request: ReadMarkdownFileRequest
   ) => Promise<ReadMarkdownFileResponse>;
+  /** Saves a proposed plan into its local thread's working folder. */
+  savePlanToWorkspace?: (
+    request: SavePlanToWorkspaceRequest
+  ) => Promise<SavePlanToWorkspaceResponse>;
   readHtmlPreviewAssets?: (
     request: ReadHtmlPreviewAssetsRequest
   ) => Promise<ReadHtmlPreviewAssetsResponse>;

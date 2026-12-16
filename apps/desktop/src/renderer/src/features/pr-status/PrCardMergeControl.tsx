@@ -92,8 +92,11 @@ export function PrCardMergeControl(props: PrCardMerge & {
   stack?: CompactStackMembership;
   /** The card's height changed, so it must be placed again, keeping `keep` in place. */
   onLayoutChange: (keep?: TooltipKeep) => void;
+  /** Keep controls in the Tab order and exposed to assistive tech (paged artifact card). */
+  interactive?: boolean;
 }) {
-  const { pr, service, onLayoutChange } = props;
+  const { pr, service, onLayoutChange, interactive = false } = props;
+  const buttonTabIndex = interactive ? 0 : -1;
   const offer = usePullRequestMergeOffer(pr, props.thread, service);
   // GitHub's asynchronous merge lands the open layers below, queued or not.
   const stackPlan = offer.kind === "merge" || offer.kind === "queue"
@@ -155,7 +158,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
       <>
         <button
           type="button"
-          tabIndex={-1}
+          tabIndex={buttonTabIndex}
           className="button thread-todo-card__button thread-todo-card__button--quiet"
           onClick={() => step({ kind: "idle" })}
         >
@@ -163,7 +166,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
         </button>
         <button
           type="button"
-          tabIndex={-1}
+          tabIndex={buttonTabIndex}
           className="button button--primary thread-todo-card__button"
           onClick={() => run(confirm.method, confirm.remember)}
         >
@@ -209,7 +212,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
     control = (
       <button
         type="button"
-        tabIndex={-1}
+        tabIndex={buttonTabIndex}
         className="button button--primary thread-todo-card__button"
         onClick={() => step({ kind: "confirm", method: "squash", remember: false })}
       >
@@ -222,7 +225,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
     control = (
       <button
         type="button"
-        tabIndex={-1}
+        tabIndex={buttonTabIndex}
         className="button button--primary thread-todo-card__button"
         onClick={() => step({ kind: "confirm", method: offer.method, remember: false })}
       >
@@ -237,7 +240,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
         <div className="todo-split__pill">
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={buttonTabIndex}
             className="todo-split__chevron"
             aria-label="Merge options"
             aria-expanded={open}
@@ -247,7 +250,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
           </button>
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={buttonTabIndex}
             className="todo-split__primary"
             onClick={() => step({ kind: "confirm", method: offer.method, remember: false })}
           >
@@ -264,7 +267,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
     // 290px of the card's 256.
     <div
       className="pr-status-card__actions pr-status-card__actions--merge"
-      aria-hidden="true"
+      aria-hidden={interactive ? undefined : "true"}
     >
       {question}
       {control ? <div ref={mergeRowRef} className="pr-status-card__merge-row">{control}</div> : null}
@@ -275,7 +278,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
             <button
               key={method}
               type="button"
-              tabIndex={-1}
+              tabIndex={buttonTabIndex}
               className="pr-status-card__method"
               onClick={() => step({ kind: "confirm", method, remember: true })}
             >

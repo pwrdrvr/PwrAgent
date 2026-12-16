@@ -608,6 +608,9 @@ export function forgeToolApprovalMessage(
       : `Allow the agent to rerun failed jobs and their dependents in GitHub Actions run ${args.runId}?`;
     case "create_pull_request": return `Allow the agent to open a ${request} on ${forge}?`;
     case "create_pull_request_stack": return "Allow the agent to register these pull requests as a GitHub stack? Merging a layer on GitHub can also merge the open layers below it.";
+    case "publish_stack_layer": return gitlab && args.parentNumber
+      ? `Allow the agent to rebase, retarget and push merge request${pr} above !${args.parentNumber} on GitLab?`
+      : `Allow the agent to publish the stack layer for ${request}${pr} on ${forge}?`;
     case "update_pull_request": return `Allow the agent to edit ${request}${pr} on ${forge}?`;
     case "publish_pull_request_artifact": return `Allow the agent to publish artifact${args.artifactName ? ` "${args.artifactName}"` : ""} on ${request}${pr} on ${forge}?`;
     case "delete_pull_request_artifact": return `Allow the agent to permanently delete artifact${args.artifactNumber ? ` #${args.artifactNumber}` : args.artifactName ? ` "${args.artifactName}"` : ""} on ${request}${pr} on ${forge}?`;

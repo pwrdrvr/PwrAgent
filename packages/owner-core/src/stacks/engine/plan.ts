@@ -117,9 +117,21 @@ export async function planStack(git: StackGit, store: CatalogStore, commonDir: s
   let stack: GhStack;
   if (operation.kind === "adopt") {
     stack = structuredClone(operation.stack);
-    assertAdoptable(before, stack, operation.repository);
+    const extension = operation.extend;
+    if (extension) {
+      const index = after.stacks.findIndex((candidate) => stackRoot(candidate) === extension);
+      const prior = before.stacks[index];
+      if (!prior || stackRoot(stack) !== extension || stack.branches[prior.branches.length]?.branch !== operation.from
+        || JSON.stringify({ ...stack, branches: stack.branches.slice(0, prior.branches.length) }) !== JSON.stringify(prior)) {
+        throw new Error("The tracked stack changed before adding the upper layer");
+      }
+      assertAdoptable({ ...before, stacks: before.stacks.filter((_, position) => position !== index) }, stack, operation.repository);
+      after.stacks[index] = stack;
+    } else {
+      assertAdoptable(before, stack, operation.repository);
+      after.stacks.push(stack);
+    }
     after.repository ||= operation.repository;
-    after.stacks.push(stack);
   } else {
     const match = after.stacks.find(candidate => stackRoot(candidate) === operation.root);
     if (!match) throw new Error("The stack is no longer tracked");
@@ -167,7 +179,7 @@ export async function planStack(git: StackGit, store: CatalogStore, commonDir: s
   } else if (operation.kind === "sync") {
     await sync(git, plan, stack, operation);
   } else {
-    const from = operation.kind === "restack" ? operation.from : undefined;
+    const from = operation.kind === "restack" || operation.kind === "adopt" ? operation.from : undefined;
     const first = from === undefined ? 0 : stack.branches.findIndex(layer => layer.branch === from);
     if (first < 0) throw new Error("The starting branch is no longer in this stack");
     const stop = operation.kind === "restack" ? operation.stopBefore : undefined;

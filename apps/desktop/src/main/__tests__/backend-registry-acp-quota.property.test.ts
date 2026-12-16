@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
+import { AcpAgentClient } from "../acp/acp-client";
 import { AcpQuotaHolds, acpQuotaDelayMs } from "../acp/acp-quota-holds";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
@@ -417,15 +418,9 @@ describe("ACP account quota holds", () => {
     const sameThreadDelivered = Promise.withResolvers<void>();
     const scheduledHeld = Promise.withResolvers<void>();
     const firstRetrySettled = Promise.withResolvers<void>();
-    let respondDuringDispatch: (() => void) | undefined;
     const expectedTerminal = backend === "acp:antigravity" ? "turn/completed" : "turn/failed";
     registry.onEvent(({ backend: owner, notification }) => {
       if (owner !== backend) return;
-      if (notification.method === "turn/started" && respondDuringDispatch) {
-        const respond = respondDuringDispatch;
-        respondDuringDispatch = undefined;
-        respond();
-      }
       if (notification.method === expectedTerminal) settling.resolve();
       if (notification.method === "thread/turnQueue/updated" && notification.params.status === "started"
         && notification.params.queueEntryId === "same-thread") {
@@ -502,12 +497,23 @@ describe("ACP account quota holds", () => {
       const submitSecond = () => registry.submitTurn({
         backend, threadId: second.threadId, input, queueEntryId: "after-quota", origin: "automation",
       });
-      let pending: ReturnType<typeof submitSecond> | undefined;
+      let queuedDuringDispatch: Awaited<ReturnType<typeof submitSecond>> | undefined;
       if (options.dispatchRace) {
-        // Publish the quota rejection between queue admission and the second
-        // turn's ACP session/prompt request.
-        respondDuringDispatch = finishFirstPrompt;
-        pending = submitSecond();
+        // Antigravity publishes turn/started at dispatch. Use prompt preparation
+        // to settle the first turn after admission and before the second write.
+        const startPrompt = AcpAgentClient.prototype.startPrompt;
+        using start = vi.spyOn(AcpAgentClient.prototype, "startPrompt").mockImplementationOnce(function (this: AcpAgentClient, params) {
+          return startPrompt.call(this, {
+            ...params,
+            readAgentMemory: async () => {
+              finishFirstPrompt();
+              await settling.promise;
+              return undefined;
+            },
+          });
+        });
+        queuedDuringDispatch = await submitSecond();
+        expect(start).toHaveBeenCalledWith(expect.objectContaining({ sessionId: second.threadId }));
       } else if (scheduled) {
         const { writes } = await measureSqliteWrites(async () => {
           finishFirstPrompt();
@@ -535,7 +541,7 @@ describe("ACP account quota holds", () => {
         await sameThreadDelivered.promise;
         account = "first-account";
       }
-      const queued = await (pending ?? submitSecond());
+      const queued = queuedDuringDispatch ?? await submitSecond();
       expect(queued.status).toBe("queued");
       await registry.submitTurn({
         backend, threadId: second.threadId, input, queueEntryId: "another-automation", origin: "automation",

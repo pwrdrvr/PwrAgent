@@ -35,6 +35,7 @@ import {
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
   MARKDOWN_FILE_VIEWER_OPEN_CHANNEL,
@@ -56,8 +57,14 @@ import { resolveFilePullThread } from "../../federation/federation-file-pull";
 import {
   isThreadWorkspaceFile,
   resolveTranscriptFiles,
+  transcriptRelativeLinkBase,
   transcriptThreadDirectories,
 } from "../../transcript-files";
+import { savePlanMarkdown } from "../../plan-workspace-save";
+import type {
+  SavePlanToWorkspaceRequest,
+  SavePlanToWorkspaceResponse,
+} from "../../../shared/plan-workspace-save";
 import {
   checkHostFilePathSafety,
   readSafeRegularFileBounded,
@@ -253,6 +260,31 @@ async function readsThreadWorkspaceFile(
   }
 }
 
+/** Saves a proposed plan into the working folder of a thread on this machine. */
+async function savePlanToWorkspace(
+  request: SavePlanToWorkspaceRequest,
+): Promise<SavePlanToWorkspaceResponse> {
+  if (
+    !request
+    || typeof request.backend !== "string"
+    || typeof request.threadId !== "string"
+    || typeof request.markdown !== "string"
+  ) {
+    return { ok: false, error: "The plan could not be saved." };
+  }
+  const thread = await getDesktopBackendRegistry()
+    .resolveThread({ backend: request.backend, threadId: request.threadId })
+    .catch(() => undefined);
+  if (!thread) {
+    return { ok: false, error: "Save the plan on the machine that runs this thread." };
+  }
+  const root = transcriptRelativeLinkBase(thread);
+  if (!root) {
+    return { ok: false, error: "This thread has no working folder." };
+  }
+  return await savePlanMarkdown(root, request.markdown);
+}
+
 async function openApplication(
   request: OpenDesktopApplicationRequest,
 ): Promise<OpenDesktopApplicationResponse> {
@@ -346,6 +378,15 @@ export function registerApplicationIpcHandlers(): void {
       _event,
       request: ReadMarkdownFileRequest,
     ): Promise<ReadMarkdownFileResponse> => readMarkdownFile(request),
+  );
+
+  ipcMain.removeHandler(PLAN_SAVE_TO_WORKSPACE_CHANNEL);
+  ipcMain.handle(
+    PLAN_SAVE_TO_WORKSPACE_CHANNEL,
+    async (
+      _event,
+      request: SavePlanToWorkspaceRequest,
+    ): Promise<SavePlanToWorkspaceResponse> => savePlanToWorkspace(request),
   );
 
   ipcMain.removeHandler(HTML_PREVIEW_ASSETS_READ_CHANNEL);

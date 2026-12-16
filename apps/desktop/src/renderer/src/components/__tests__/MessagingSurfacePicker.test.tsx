@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { Profiler } from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessagingSurfacePicker, placePanel } from "../MessagingSurfacePicker";
@@ -211,6 +212,53 @@ describe("MessagingSurfacePicker", () => {
     fireEvent.click(screen.getByRole("button", { name: CLOSED_LABEL }));
     fireEvent.pointerDown(document.body);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("steers its rows from the search field, never as Tab stops", () => {
+    setup();
+    // The search field's arrows move `aria-activedescendant`. A row that was
+    // also a Tab stop put DOM focus and the field's cursor on two different
+    // rows, and an overflowing lane without -1 is a Tab stop in Chromium.
+    expect(screen.getByRole("listbox")).toHaveAttribute("tabindex", "-1");
+    for (const option of screen.getAllByRole("option")) {
+      expect(option).toHaveAttribute("tabindex", "-1");
+    }
+    // A press on a row, a heading or the scrollbar leaves focus in the field;
+    // the manual-entry action, a real Tab stop, may take it.
+    expect(fireEvent.mouseDown(screen.getByRole("option", { name: /Meadow/ }))).toBe(false);
+    expect(fireEvent.mouseDown(screen.getByRole("listbox"))).toBe(false);
+    expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Enter an ID manually..." }))).toBe(true);
+  });
+
+  it("does no work per scroll unless the trigger moved", () => {
+    // Work budget. Every scroll in the window reaches the panel's listener
+    // while it is open. Scrolling the panel's own list used to measure the
+    // trigger and commit every row on each scroll event, and so did a pane
+    // scroll that left the trigger where it was: 20 events over 400 rows was
+    // 8,000 row renders.
+    let commits = 0;
+    const many = Array.from({ length: 40 }, (_, i) => ({
+      value: `c${i}`, label: `Channel ${i}`, kind: "channel" as const,
+    }));
+    render(
+      <Profiler id="picker" onRender={() => { commits++; }}>
+        <MessagingSurfacePicker fieldLabel="Surface" value="" options={many} filterConversations onChange={vi.fn()} />
+      </Profiler>,
+    );
+    const trigger = screen.getByRole("button", { name: CLOSED_LABEL });
+    fireEvent.click(trigger);
+    const measure = vi.spyOn(trigger, "getBoundingClientRect");
+
+    let before = commits;
+    for (let i = 0; i < 20; i++) fireEvent.scroll(screen.getByRole("listbox"));
+    expect({ measured: measure.mock.calls.length, commits: commits - before }).toEqual({ measured: 0, commits: 0 });
+
+    before = commits;
+    for (let i = 0; i < 20; i++) fireEvent.scroll(window);
+    expect(measure).toHaveBeenCalledTimes(20);
+    // An unchanged placement keeps its object, so React bails out. It may
+    // render once before it can tell; it never commits once per event.
+    expect(commits - before).toBeLessThanOrEqual(1);
   });
 
   it("keeps manual entry available after an empty search", () => {

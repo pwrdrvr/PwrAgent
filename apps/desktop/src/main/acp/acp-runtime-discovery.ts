@@ -27,6 +27,7 @@ export async function discoverAcpRuntimeCapabilities(
     baseEnv?: NodeJS.ProcessEnv;
     resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
     resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    enforceOpenCodeRuntimeConfig?: boolean;
     resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
     now?: () => number;
     requestTimeoutMs?: number;
@@ -57,6 +58,9 @@ export async function discoverAcpRuntimeCapabilities(
       ...(options.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
       ...(options.resolveOpenCodeRuntimeConfig
         ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+        : {}),
+      ...(options.enforceOpenCodeRuntimeConfig
+        ? { enforceOpenCodeRuntimeConfig: true }
         : {}),
       ...(options.resolveProviderEnvOverlay
         ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }

@@ -456,19 +456,7 @@ export class GitlabPrToolClient {
         const mr = await readMergeRequest(args.number!);
         const base = str(mr.target_branch, 255);
         if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of merge request !${args.number}.`);
-        await assertStackMergeAllowed({
-          repository: r, catalogs: [],
-          candidate: { number: args.number!, base },
-          readMerged: async () => false,
-          findParent: async (branch) => {
-            const params = new URLSearchParams({ source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: "100" });
-            const rows = items(await get(`/merge_requests?${params}`));
-            const childCreated = Date.parse(str(mr.created_at, 64) ?? "");
-            return num(rows.find((row) => (row.state === "opened" || (row.state === "merged"
-              && Date.parse(str(row.merged_at, 64) ?? "") >= childCreated)) && row.source_branch === branch
-              && row.source_project_id !== undefined && row.source_project_id === mr.target_project_id)?.iid);
-          },
-        });
+        await assertGitLabStackMergeAllowed(r, args.number!, mr, ctx.stackCatalogs ?? [], get);
         // A project with merge trains takes no direct merge: the MR joins
         // the train, which merges it with the project's method. A project
         // whose setting cannot be read merges as before.
@@ -533,4 +521,4 @@ export class GitlabPrToolClient {
     }
   }
 }
-import { assertStackMergeAllowed } from "../stacks/stack-merge-guard";
+import { assertGitLabStackMergeAllowed } from "../stacks/gitlab-stack-merge";

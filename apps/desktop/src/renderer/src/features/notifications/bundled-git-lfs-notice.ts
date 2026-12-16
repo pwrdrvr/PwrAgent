@@ -18,7 +18,7 @@ export function buildBundledGitLfsNotice(params: {
     facts: [{ label: "Repository", value: params.event.repositoryPath }],
     id: "bundled-git-lfs-advisory",
     message:
-      "PwrAgent's bundled Git LFS set this repository up. Git outside PwrAgent has no git-lfs, so `git push` from your own terminal will fail there until you install Git LFS.",
+      "PwrAgent's bundled Git LFS set this repository up. PwrAgent found no git-lfs on your own PATH, so `git push` from your own terminal may fail there until Git LFS is installed.",
     onDismiss: params.onDismiss,
     title: "Git LFS set up in this repository",
     tone: "warning",

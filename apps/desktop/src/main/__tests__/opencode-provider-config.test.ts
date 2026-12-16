@@ -19,6 +19,7 @@ import {
   resolveOpenCodeRuntimeConfigFromSettings,
   stageOpenCodeRuntimeConfig,
 } from "../acp/opencode-provider-config";
+import { OPENCODE_SESSION_PLUGIN_FILENAME } from "../acp/opencode-session-plugin";
 import { acpAgentCapabilitiesForRegistryId } from "../acp/acp-agent-capabilities";
 import { AcpAgentClient } from "../acp/acp-client";
 import { AcpSessionStore } from "../storage/acp-session-store";
@@ -646,8 +647,10 @@ describe("opencode-provider-config", () => {
       const parsedConfig = JSON.parse(await readFile(configPath!, "utf8")) as {
         plugin?: string[];
       };
-      expect(parsedConfig.plugin).toHaveLength(1);
-      expect(parsedConfig.plugin![0]).toContain(OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
+      expect(parsedConfig.plugin).toEqual([
+        expect.stringContaining(OPENCODE_SESSION_PLUGIN_FILENAME),
+        expect.stringContaining(OPENCODE_TOKEN_MISER_PLUGIN_FILENAME),
+      ]);
       const pluginPath = path.join(path.dirname(configPath!), OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
       const pluginSource = await readFile(pluginPath, "utf8");
       expect(pluginSource).toContain("/v1/opencode/pre-tool-use");

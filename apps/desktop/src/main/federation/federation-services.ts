@@ -227,6 +227,18 @@ export class FederationServices {
     return { streamId: stream.streamId };
   }
 
+  async openRaw(peerId: string, leaseId: string, port: number) {
+    const lease = this.getLease(peerId, leaseId);
+    if (lease.service.port !== port) throw new Error("Mismatched service port");
+    const { streamId } = await this.open(peerId, leaseId);
+    const stream = this.getStream(peerId, streamId);
+    return {
+      socket: stream.socket,
+      check: () => { this.getStream(peerId, streamId).touchedAt = this.now(); },
+      close: () => this.close(peerId, streamId),
+    };
+  }
+
   /** Open a windowed stream under the viewer's stream id and start pushing service output. */
   async openStream(peerId: string, input: ServiceStreamOpen): Promise<ServiceStreamOpened> {
     const link = this.link;

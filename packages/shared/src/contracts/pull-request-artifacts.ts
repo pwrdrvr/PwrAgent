@@ -1,4 +1,5 @@
 import { canonicalForgeHost } from "../forge-hosts";
+import { FORGE_PRODUCTS } from "../forge-product";
 import { pullRequestUrlForge } from "../pull-request-merge-offer";
 import type { PrSummary } from "./navigation";
 
@@ -18,6 +19,21 @@ export type ParsedGithubPullRequestArtifactTarget = {
   number: number;
   artifactsTabUrl: string;
 };
+
+export type ParsedPullRequestArtifactLink =
+  | {
+      kind: "item";
+      pr: PullRequestArtifactTarget;
+      artifactNumber: number;
+      artifactsTabUrl: string;
+      url: string;
+    }
+  | {
+      kind: "tab";
+      pr: PullRequestArtifactTarget;
+      artifactsTabUrl: string;
+      url: string;
+    };
 
 /**
  * Metadata for one GitHub Pull Request Artifact shown in the desktop UI.
@@ -219,4 +235,100 @@ export function sanitizePullRequestArtifactUrl(
 /** Returns true when `value` is `""` (unassociated) or a 40/64-char hex commit SHA. */
 export function isValidArtifactCommitOid(value: unknown): value is string {
   return typeof value === "string" && (value === "" || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(value));
+}
+
+const POSITIVE_INT_SEGMENT = /^[1-9]\d*$/;
+
+/**
+ * Parses a GitHub Pull Request Artifact item URL (`.../pull/<N>/artifacts/<K>`)
+ * or Artifacts tab URL (`.../pull/<N>/artifacts`).
+ *
+ * Uses the same HTTPS/host/segment safety rules as `parseGithubPullRequestArtifactTarget`.
+ * Any other PR sub-path (`/files`, `/commits`, `/artifacts/1/extra`, `/artifacts/0`,
+ * `/artifacts/abc`) returns `undefined` so callers keep the ordinary PR chip.
+ */
+export function parsePullRequestArtifactUrl(
+  href: string,
+): ParsedPullRequestArtifactLink | undefined {
+  if (typeof href !== "string" || hasControlChar(href)) return undefined;
+  const trimmed = href.trim();
+  if (!trimmed) return undefined;
+  const match = HTTPS_PATH_URL_PATTERN.exec(trimmed);
+  if (!match) return undefined;
+  const host = canonicalForgeHost(match[1]);
+  if (!host || host === FORGE_PRODUCTS.gitlab.saasHost) return undefined;
+
+  const rawPath = match[2]!;
+  const normalizedPath = rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
+  const rawSegments = normalizedPath.slice(1).split("/");
+  if (rawSegments.length !== 5 && rawSegments.length !== 6) return undefined;
+  if (rawSegments[2] !== "pull" || rawSegments[4] !== "artifacts") return undefined;
+
+  const prNumberText = rawSegments[3]!;
+  if (!POSITIVE_INT_SEGMENT.test(prNumberText)) return undefined;
+  const prNumber = Number(prNumberText);
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) return undefined;
+
+  const org = decodeSafePathSegment(rawSegments[0]!);
+  const repo = decodeSafePathSegment(rawSegments[1]!);
+  if (!org || !repo) return undefined;
+
+  const prUrl = `https://${host}/${encodeURIComponent(org)}/${encodeURIComponent(repo)}/pull/${prNumber}`;
+  const pr: PullRequestArtifactTarget = {
+    provider: host,
+    org,
+    repo,
+    number: prNumber,
+    url: prUrl,
+  };
+  const parsedTarget = parseGithubPullRequestArtifactTarget(pr);
+  if (!parsedTarget) return undefined;
+
+  if (rawSegments.length === 5) {
+    return {
+      kind: "tab",
+      pr,
+      artifactsTabUrl: parsedTarget.artifactsTabUrl,
+      url: parsedTarget.artifactsTabUrl,
+    };
+  }
+
+  const artifactNumberText = rawSegments[5]!;
+  if (!POSITIVE_INT_SEGMENT.test(artifactNumberText)) return undefined;
+  const artifactNumber = Number(artifactNumberText);
+  if (!Number.isSafeInteger(artifactNumber) || artifactNumber < 1) return undefined;
+
+  const itemUrl = githubPullRequestArtifactItemUrl(pr, artifactNumber);
+  if (!itemUrl) return undefined;
+
+  return {
+    kind: "item",
+    pr,
+    artifactNumber,
+    artifactsTabUrl: parsedTarget.artifactsTabUrl,
+    url: itemUrl,
+  };
+}
+
+/**
+ * Case-insensitive PR identity key shared by the artifacts store and shelf:
+ * `lower(host)/lower(org)/lower(repo)#N`.
+ */
+export function pullRequestArtifactPrKey(pr: PullRequestArtifactTarget): string | undefined {
+  const parsed = parseGithubPullRequestArtifactTarget(pr);
+  if (!parsed) return undefined;
+  return `${parsed.host.toLowerCase()}/${parsed.org.toLowerCase()}/${parsed.repo.toLowerCase()}#${parsed.number}`;
+}
+
+/**
+ * Case-insensitive artifact link identity key:
+ * `lower(host)/lower(org)/lower(repo)#N/K` for an item, or
+ * `lower(host)/lower(org)/lower(repo)#N` for the tab.
+ */
+export function pullRequestArtifactKey(link: ParsedPullRequestArtifactLink): string {
+  const host = canonicalForgeHost(link.pr.provider)
+    ?? parseGithubPullRequestArtifactTarget(link.pr)?.host
+    ?? link.pr.provider.toLowerCase();
+  const base = `${host.toLowerCase()}/${link.pr.org.toLowerCase()}/${link.pr.repo.toLowerCase()}#${link.pr.number}`;
+  return link.kind === "item" ? `${base}/${link.artifactNumber}` : base;
 }

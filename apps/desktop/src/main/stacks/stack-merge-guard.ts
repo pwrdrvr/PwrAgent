@@ -5,7 +5,7 @@ import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-co
 import { githubStackBlock, readGithubStackParents, type GithubStackGraphql, type GithubStackPull } from "./github-stack-evidence";
 import { parseGithubForgeStack, recordGithubForgeStack } from "./github-forge-stacks";
 
-export function githubStackRepository(repository: ForgeRepository): string {
+export function stackRepositoryKey(repository: ForgeRepository): string {
   return `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
 }
 
@@ -40,7 +40,7 @@ export async function assertStackMergeAllowed(input: {
   // Separate clones can carry overlapping catalogs for the same repository.
   const merged = new Set<number>();
   for (const catalog of input.catalogs) {
-    if (input.repository.provider !== "github" || catalog.repository.toLowerCase() !== githubStackRepository(input.repository)) continue;
+    if (catalog.repository.toLowerCase() !== stackRepositoryKey(input.repository)) continue;
     for (const stack of catalog.stacks) {
       const position = stack.branches.findIndex((branch) =>
         branch.pullRequest?.number === candidate.number

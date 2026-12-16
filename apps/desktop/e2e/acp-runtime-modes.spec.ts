@@ -649,7 +649,7 @@ test("renders ACP-native runtime modes and keeps live mode chrome in sync", asyn
   });
 
   try {
-    await app.window.getByRole("button", { name: /ACP Yolo Thread/i }).click();
+    await app.window.getByRole("button", { name: "ACP Yolo Thread", exact: true }).click();
 
     await expect(
       app.window.getByRole("heading", { level: 2, name: "ACP Yolo Thread" }),

@@ -11,10 +11,26 @@ import { checkCodexSandbox } from "./sandbox-preflight.js";
 // `on-failure` policies restart, where a clean 0 would leave the Outpost down.
 export const RESTART_EXIT_CODE = 75;
 
-export async function serve({ directory, workspace, home, command, profile }) {
+export async function serve({ directory, workspace, home, command, opencodeCommand, profile }) {
   if (!["linux", "darwin"].includes(process.platform)) throw new Error("Headless currently supports Linux and macOS only");
   for (const value of [workspace, home, command]) {
     if (!value || !path.isAbsolute(value)) throw new Error("serve requires absolute --workspace, --codex-home and --codex-bin paths");
+  }
+  if (opencodeCommand !== undefined) {
+    if (!opencodeCommand || !path.isAbsolute(opencodeCommand)) {
+      throw new Error("--opencode-bin must be an absolute path");
+    }
+    if (!statSync(opencodeCommand).isFile()) {
+      throw new Error("--opencode-bin must point to a file");
+    }
+  } else if (process.env.PWRAGENT_OPENCODE_COMMAND?.trim()) {
+    const configured = process.env.PWRAGENT_OPENCODE_COMMAND.trim();
+    if (!path.isAbsolute(configured)) {
+      throw new Error("PWRAGENT_OPENCODE_COMMAND must be an absolute path");
+    }
+    if (!statSync(configured).isFile()) {
+      throw new Error("PWRAGENT_OPENCODE_COMMAND must point to a file");
+    }
   }
   workspace = realpathSync(workspace);
   home = realpathSync(home);
@@ -37,6 +53,9 @@ export async function serve({ directory, workspace, home, command, profile }) {
   process.env.CODEX_HOME = home;
   process.env.PWRAGENT_CODEX_HOME = home;
   process.env.PWRAGENT_CODEX_COMMAND = command;
+  if (opencodeCommand !== undefined) {
+    process.env.PWRAGENT_OPENCODE_COMMAND = opencodeCommand;
+  }
   const owner = await import("../dist/index.js");
   // The OS releases this lock when its holder exits, so a replacement
   // container (PID 1 again) starts without manual cleanup.

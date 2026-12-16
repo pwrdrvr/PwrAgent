@@ -766,7 +766,7 @@ export const DESKTOP_HOT_CPU_PROFILE_TRIGGER_MODE_DEFAULT: DesktopHotCpuProfileT
   "sustained";
 export const DESKTOP_HOT_CPU_PROFILE_SLOWBURN_THRESHOLD_DEFAULT_PERCENT = 15;
 
-export const DESKTOP_FEDERATION_PROTOCOL_MODES = ["legacy", "experimental_v3", "force_legacy"] as const;
+export const DESKTOP_FEDERATION_PROTOCOL_MODES = ["legacy", "experimental_v3", "auto", "force_legacy"] as const;
 export type DesktopFederationProtocolMode = (typeof DESKTOP_FEDERATION_PROTOCOL_MODES)[number];
 export const DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT: DesktopFederationProtocolMode = "legacy";
 
@@ -1463,6 +1463,28 @@ export type DesktopCodexAuthProfileDiscoverySnapshot = {
   profileRoot: string;
   effectiveCodexHome: string;
   profiles: DesktopCodexAuthProfileCandidate[];
+  error?: string;
+};
+
+/**
+ * What one shared folder looks like in a Codex auth profile's home when
+ * shared history is on. `kept-*`: the folder slot holds something PwrAgent
+ * did not make (that account's own history, a file, or a link elsewhere),
+ * so PwrAgent leaves it alone.
+ */
+export type DesktopCodexAuthOverlayEntryState =
+  | "linked"
+  | "missing"
+  | "kept-directory"
+  | "kept-file"
+  | "kept-link";
+
+export type DesktopCodexAuthOverlayProfileStatus = {
+  profile: string;
+  displayName: string;
+  codexHome: string;
+  entries: Array<{ name: string; state: DesktopCodexAuthOverlayEntryState }>;
+  /** Why the last link or unlink pass for this home failed, without secrets. */
   error?: string;
 };
 
@@ -2165,6 +2187,13 @@ export type DesktopSettingsSnapshot = {
       providers?: DesktopCodexModelProvider[];
       discovery: DesktopCodexDiscoverySnapshot;
       profiles: DesktopCodexAuthProfileDiscoverySnapshot;
+      /**
+       * `[models.codex] auth_overlay`: auth-profile homes link their session
+       * history and state folders to the default Codex home.
+       */
+      authOverlay?: DesktopSettingsValue<boolean>;
+      /** One row per auth-profile home other than the default home. */
+      authOverlayStatus?: DesktopCodexAuthOverlayProfileStatus[];
     };
   };
   acpAgents: {
@@ -2618,7 +2647,10 @@ export type DesktopSettingsConfigPatch = {
     providerEnvOverlays?: ProviderEnvOverlays;
     codex?: {
       path?: string;
+      /** The Codex auth profile (which Codex home). Saved as `auth_profile`. */
       profile?: string;
+      /** Shared session history across auth-profile homes. */
+      authOverlay?: boolean;
       allowFast?: boolean;
       managedBuilds?: boolean;
       /** Which pwrdrvr/codex track the managed runtime follows. */

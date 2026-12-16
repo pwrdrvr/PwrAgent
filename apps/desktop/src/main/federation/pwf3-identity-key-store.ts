@@ -21,7 +21,7 @@ export class Pwf3IdentityKeyStore implements KeyStore {
 
   private async load(): Promise<Identity> {
     const state = this.store.describe();
-    if (!state.available || !state.encrypted || state.backend !== "safeStorage") {
+    if (!state.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) {
       throw new Error("PWF3 requires OS secret storage");
     }
     const slot = "federationInstancePrivateKey";

@@ -16,6 +16,7 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { sourceBadge } from "./settings-fields";
+import { FederationProtocolSettings } from "./FederationProtocolSettings";
 import { ResearchHarnessSettings } from "./ResearchHarnessSettings";
 import {
   TokenMiserLegacySettings,
@@ -174,6 +175,12 @@ export function ExperimentalSettings(props: {
           />
         </div>
       </SettingsSection>
+
+      <FederationProtocolSettings
+        saving={props.saving}
+        snapshot={props.snapshot}
+        onWriteConfig={props.onWriteConfig}
+      />
 
       <SettingsSectionGroup
         groupId="experimental-discontinued"

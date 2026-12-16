@@ -822,6 +822,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     stopRunningTurnsForShutdown: vi.fn(async () => undefined),
   })),
   getDesktopBackendRegistry: vi.fn(() => ({
+    setCreationNavigationReader: vi.fn(),
     setFactoryPoolPathLookup: vi.fn(),
     setForgeReadHandlers: vi.fn(),
     setForgePrToolHandler: vi.fn(),
@@ -1047,6 +1048,7 @@ describe("bootstrapApp", async () => {
       return [name];
     });
     const handlers = [
+      "registry.setCreationNavigationReader",
       "federation.setRemoteProjectService",
       ...coreHandlers,
       "registry.setThreadAutoCompactionReader",

@@ -232,9 +232,9 @@ export function GitToolSection(props: {
                 ) : null}
                 {lfsMissingOutsidePwrAgent ? (
                   <span className="settings-pathrow__path settings-gh-status__reason settings-warning">
-                    Git LFS is not installed outside PwrAgent. In a repository
+                    PwrAgent found no git-lfs on your own PATH. In a repository
                     where PwrAgent sets Git LFS up, <code>git push</code> from
-                    your own terminal fails until you install Git LFS.
+                    your own terminal may fail until Git LFS is installed.
                   </span>
                 ) : null}
                 {xcodeLicenseCandidate ? (

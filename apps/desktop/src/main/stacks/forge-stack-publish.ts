@@ -1,14 +1,26 @@
 import { branchRef, isOid, type StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import type { GhStack } from "@pwragent/shared/stacks/catalog";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
-import { parseGitHubRemote } from "../pr-status/git-remote";
+import { createScopedSshResolver, parseGitHubRemote, resolveForgeRemoteUrl } from "../pr-status/git-remote";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import type { GithubStackPull } from "./github-stack-evidence";
 
 type Pull = GithubStackPull;
 type ReadGithub = ForgeCiClient["requestGithub"];
 
-export async function readStackPublishHead(
+export type StackPublishTarget = {
+  remoteHead: string;
+  merged?: { number: number; head: string; commit: string };
+  parentHead?: string;
+  retarget(): Promise<void>;
+  verifyPublished?(head: string): Promise<string>;
+};
+
+export type ReadStackPublishTarget = (
+  stack: GhStack, index: number, number: number, observedParent?: number, expectedHead?: string,
+) => Promise<StackPublishTarget>;
+
+export async function readGithubStackPublishHead(
   repository: ForgeRepository, number: number, request: ReadGithub, signal?: AbortSignal,
 ): Promise<string> {
   const path = "repos/" + encodeURIComponent(repository.owner) + "/" + encodeURIComponent(repository.repo);
@@ -20,9 +32,15 @@ export async function readStackPublishHead(
   return head;
 }
 
-export async function stackPublishRemote(git: StackGit, repository: ForgeRepository): Promise<string> {
-  const matches = (url: string) => {
+export async function stackPublishRemote(git: StackGit, repository: ForgeRepository,
+  resolveSsh?: Parameters<typeof createScopedSshResolver>[0]): Promise<string> {
+  const resolve = createScopedSshResolver(resolveSsh);
+  const matches = async (url: string) => {
     if (/[\r\n]/.test(url)) return false;
+    if (repository.provider === "gitlab") {
+      const parsed = await resolveForgeRemoteUrl(url, resolve);
+      return parsed?.host === repository.host.toLowerCase() && parsed.owner === repository.owner && parsed.repo === repository.repo;
+    }
     const parsed = parseGitHubRemote(url);
     return parsed && `${parsed.host}/${parsed.owner}/${parsed.repo}`.toLowerCase()
       === `${repository.host}/${repository.owner}/${repository.repo}`.toLowerCase();
@@ -31,12 +49,12 @@ export async function stackPublishRemote(git: StackGit, repository: ForgeReposit
     if (!/^[\w][\w.-]*$/.test(remote)) continue;
     const fetch = (await git.output(["remote", "get-url", "--all", remote])).trim();
     const push = (await git.output(["remote", "get-url", "--push", "--all", remote])).trim();
-    if (matches(fetch) && matches(push)) return remote;
+    if (await matches(fetch) && await matches(push)) return remote;
   }
-  throw new Error("No single fetch and push destination matches the stack's GitHub repository");
+  throw new ForgeReadError("ambiguous_repository", "No single fetch and push destination matches the stack repository");
 }
 
-export async function readStackPublishTarget(
+export async function readGithubStackPublishTarget(
   repository: ForgeRepository, stack: GhStack, index: number, number: number, request: ReadGithub, signal?: AbortSignal,
   observedParent?: number, expectedHead?: string,
 ) {
@@ -92,12 +110,12 @@ export async function readStackPublishTarget(
   };
 }
 
-export async function readStackTrunk(git: StackGit, remote: string, trunk: string, fetch = false): Promise<string> {
-  const ref = branchRef(trunk);
+export async function readStackRemoteBranch(git: StackGit, remote: string, branch: string, fetch = false): Promise<string> {
+  const ref = branchRef(branch);
   await git.output(["check-ref-format", ref]);
   const output = await git.output(["ls-remote", "--refs", "--exit-code", "--", remote, ref]);
   const [tip, name] = output.trimEnd().split("\t");
-  if (!isOid(tip) || name !== ref) throw new Error(`Could not verify remote trunk ${trunk}`);
+  if (!isOid(tip) || name !== ref) throw new Error(`Could not verify remote branch ${branch}`);
   if (fetch) await git.output(["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, tip]);
   return tip;
 }

@@ -36,6 +36,7 @@ import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
 import { isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
+import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
 import { resolvePwragentRoot } from "../profile";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
@@ -1128,6 +1129,44 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
+  it("requires Outpost OpenCode launch config for the requested execution mode", async () => {
+    const childProcess = ChildProcess.prototype as unknown as { spawn(options: unknown): unknown };
+    using spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+      throw new Error("fixture stops before launching the CLI");
+    });
+    const command = path.resolve("fixture-opencode");
+    const resolveOpenCodeRuntimeConfig = vi.fn(async () => undefined);
+    const adapter = createTestAcpBackendAdapter({
+      runtimePolicy: createOutpostRuntimePolicy({
+        PWRAGENT_OUTPOST_OPENCODE: "on",
+        PWRAGENT_OPENCODE_COMMAND: command,
+        PWRAGENT_OUTPOST_EXECUTION_MODES: "default,auto",
+      }),
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [],
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      resolveBaseEnv: () => ({ OPENCODE_CONFIG: path.resolve("fixture-unmanaged-opencode.json") }),
+      resolveOpenCodeRuntimeConfig,
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      launchDescriptor: {
+        backendId: "acp:opencode", registryId: "opencode", distributionKind: "local", command, args: ["acp"], env: {},
+      },
+    });
+    try {
+      await expect(adapter.getClient("acp:opencode", "auto"))
+        .rejects.toThrow("Outpost OpenCode requires a staged runtime policy configuration.");
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledExactlyOnceWith({ executionMode: "auto" });
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+    }
+  });
+
   it.skipIf(process.platform === "win32")("applies OpenCode startup configuration through the default ACP transport", async () => {
     const childProcess = ChildProcess.prototype as unknown as { spawn(options: unknown): unknown };
     using spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {

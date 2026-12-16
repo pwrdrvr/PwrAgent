@@ -18,7 +18,8 @@ describe("buildBundledGitLfsNotice", () => {
       tone: "warning",
     });
     expect(notice.message).toMatch(/git push/);
-    expect(notice.message).toMatch(/install Git LFS/);
+    expect(notice.message).toMatch(/found no git-lfs on your own PATH/);
+    expect(notice.message).toMatch(/until Git LFS is installed/);
     expect(notice.actions?.map((action) => action.label)).toEqual([
       "Open Git settings",
     ]);

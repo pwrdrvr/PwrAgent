@@ -61,7 +61,11 @@ export class NavigationDirectoryScope {
     }
     const sourceMethod = method === "navigation/invalidated"
       ? (event.notification.params as { sourceMethod?: unknown }).sourceMethod : method;
-    if (sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;
+    // This scope certifies native owner membership. Viewer mounts have their
+    // own invalidation path and never change the native directory inventory.
+    if (sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      || sourceMethod === "navigation/remoteThreadPins/changed"
+      || sourceMethod === "federation/peerStatus/changed") return;
     if (method !== NAVIGATION_DIRECTORY_SET_CHANGED_METHOD
       && !(navigationQueryEventRequiresRefresh(method, event.notification.params)
         && navigationInvalidationMayChangeMembership(sourceMethod))) return;

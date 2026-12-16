@@ -73,7 +73,7 @@ import { countAgentTools, filterAdvertisedAgentTools, isAgentToolCallAllowed } f
 import { isAgentToolAdvertisedLocally, localAgentToolAllowlist, localAgentToolRefusal, localMemberRole } from "../member-containment";
 import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-admission";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
-import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOwnerHostServices } from "../owner-host";
+import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
 import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
@@ -1248,6 +1248,11 @@ type JoinedSubmissionResult =
   | ThreadTurnQueueImmediateSubmissionResult
   | Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>;
 
+type CreationNavigationIndex = {
+  directories: NavigationDirectorySummary[];
+  threads: NavigationThreadSummary[];
+};
+
 function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): number {
   if (mode === "full-access") {
     return 2;
@@ -1412,6 +1417,10 @@ export class DesktopBackendRegistry {
     string,
     CreatedThreadDirectoryVisibility
   >();
+  private readCreationNavigation?: (signal: AbortSignal) => Promise<CreationNavigationIndex | undefined>;
+  private readPublishedCreationNavigation?: DesktopBackendRegistry["readCreationNavigation"];
+  private readonly pendingCreationPlacement = new Set<string>();
+  private readonly creationVisibilityRows = new WeakMap<NavigationThreadSummary[], ReadonlyMap<string, NavigationThreadSummary>>();
   private navigationDirectoriesByKey = new Map<
     string,
     NavigationDirectorySummary
@@ -1459,6 +1468,7 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new PendingServerRequests();
+  private readonly pendingRequestNotificationKeys = new WeakMap<AppServerNotification, string>();
   /** Requests an answer is being applied to; a second answer is refused. */
   private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
@@ -3990,7 +4000,7 @@ export class DesktopBackendRegistry {
     overlay?: ThreadOverlayState;
   }): Promise<ThreadExecutionMode> {
     const { backend, threadId, turnId, overlay } = params;
-    if (backend === "acp:antigravity" || backend === "acp:grok") {
+    if (this.usesMultiSlotAcpExecutionModes(backend)) {
       return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
     }
     return (
@@ -4272,6 +4282,14 @@ export class DesktopBackendRegistry {
     this.rememberNavigationVisibilityIndex(snapshot);
   }
 
+  setCreationNavigationReader(
+    read: NonNullable<DesktopBackendRegistry["readCreationNavigation"]>,
+    readPublished: NonNullable<DesktopBackendRegistry["readPublishedCreationNavigation"]>,
+  ): void {
+    this.readCreationNavigation = read;
+    this.readPublishedCreationNavigation = readPublished;
+  }
+
   rememberNavigationVisibilityIndex(snapshot: {
     threads: NavigationThreadSummary[];
     directories: NavigationDirectorySummary[];
@@ -4290,19 +4308,7 @@ export class DesktopBackendRegistry {
       }
       return;
     }
-    // Key each thread the way `directory.threadKeys` names it. A remote row
-    // pinned into a local directory is listed there under its federated key,
-    // so keying everything locally made every remote pin invisible to the
-    // visibility facts below — and a directory whose only pins are a peer's
-    // rows would report having none.
-    const threadsByKey = new Map(
-      snapshot.threads.map((thread) => [
-        thread.federation?.ref
-          ? federatedThreadIdentityKey(thread.federation.ref)
-          : buildThreadIdentityKey(thread.source, thread.id),
-        thread,
-      ]),
-    );
+    const threadsByKey = this.creationVisibilityRowsByKey(snapshot.threads);
     this.createdThreadDirectoryVisibility = new Map(snapshot.directories.map((directory) =>
       [directory.key, this.readCreatedThreadDirectoryVisibility(directory, threadsByKey)]));
     this.navigationDirectoriesByKey = new Map(
@@ -4311,6 +4317,23 @@ export class DesktopBackendRegistry {
     // Forge Automation files each thread under the project this complete
     // scan shows it in, worktrees included.
     getProjectForgeAutomationIndex().rememberDirectories(snapshot.directories);
+  }
+
+  private creationVisibilityRowsByKey(threads: NavigationThreadSummary[]): ReadonlyMap<string, NavigationThreadSummary> {
+    const cached = this.creationVisibilityRows.get(threads);
+    if (cached) return cached;
+    // Directory membership names mounted peer pins by their federated key.
+    const rows = new Map(threads.map((thread) => [thread.federation?.ref
+      ? federatedThreadIdentityKey(thread.federation.ref)
+      : buildThreadIdentityKey(thread.source, thread.id), thread]));
+    this.creationVisibilityRows.set(threads, rows);
+    return rows;
+  }
+
+  private creationDirectoryFromIndex(index: CreationNavigationIndex | undefined, directoryKey: string): CreatedThreadDirectoryVisibility | undefined {
+    const directory = index?.directories.find((entry) => entry.key === directoryKey || entry.caseAliasKeys?.includes(directoryKey));
+    if (!index || !directory) return undefined;
+    return this.readCreatedThreadDirectoryVisibility(directory, this.creationVisibilityRowsByKey(index.threads));
   }
 
   private readCreatedThreadDirectoryVisibility(
@@ -5054,7 +5077,8 @@ export class DesktopBackendRegistry {
       const projected = this.withObservedThreadName({
         ...thread,
         ...(thread.source === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: thread.source === "acp:antigravity" || thread.source === "acp:grok" ? thread.executionMode
+        executionMode: this.usesMultiSlotAcpExecutionModes(thread.source)
+          ? thread.executionMode
           : thread.source === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
@@ -5725,7 +5749,7 @@ export class DesktopBackendRegistry {
       thread: this.withObservedThreadName({
         ...thread,
         ...(ref.backend === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: ref.backend === "acp:antigravity" || ref.backend === "acp:grok" ? thread.executionMode
+        executionMode: this.usesMultiSlotAcpExecutionModes(ref.backend) ? thread.executionMode
           : ref.backend === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
@@ -7896,7 +7920,7 @@ export class DesktopBackendRegistry {
               backend: backendId,
               threadId: thread.id,
             });
-        const executionMode = backendId === "acp:antigravity" || backendId === "acp:grok"
+        const executionMode = this.usesMultiSlotAcpExecutionModes(backendId)
           ? thread.executionMode
           : this.latestAppliedExecutionModeFromOverlay(overlay) ?? thread.executionMode;
         const cwd = resolveThreadWorkspaceCwd(
@@ -8179,7 +8203,11 @@ export class DesktopBackendRegistry {
     executionMode: ThreadExecutionMode;
     managedReviewLedgerAvailable?: boolean;
   }> {
-    if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+    if (
+      params.executionMode === "auto"
+      && params.backend !== "acp:grok"
+      && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+    ) {
       throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
     const lease = await this.acpBackend.acquireClientForNewSession(
@@ -8312,8 +8340,7 @@ export class DesktopBackendRegistry {
     // Antigravity/Grok access is the process its client runs, as permission
     // requests also treat it.
     if (
-      backend === "acp:antigravity"
-      || backend === "acp:grok"
+      this.usesMultiSlotAcpExecutionModes(backend)
       || this.usesSlashControlledAcpExecutionModes(backend)
     ) {
       return requested;
@@ -8351,18 +8378,19 @@ export class DesktopBackendRegistry {
               throw new Error("Antigravity cannot apply a lower access mode for one turn. Switch the thread to Default Access first.");
             }
           }
-        } else if (params.backend === "acp:grok") {
+        } else if (params.backend === "acp:grok" || this.usesOutpostOpenCodeExecutionModes(params.backend)) {
           await this.flushQueuedExecutionModeLocked(params.threadId, params.backend, reservedStart !== undefined);
           const applied = this.acpBackend.getSession(params.backend, params.threadId)?.executionMode;
           const queuedMode = this.queuedExecutionModes.get(key)?.mode;
+          const label = params.backend === "acp:grok" ? "Grok Build" : "OpenCode";
           if (queuedMode && executionModePrivilegeRank(queuedMode) < executionModePrivilegeRank(applied)) {
-            throw new Error("Grok Build must finish switching to a lower access mode before starting another turn.");
+            throw new Error(`${label} must finish switching to a lower access mode before starting another turn.`);
           }
           if (
             reservedStart?.executionMode
             && executionModePrivilegeRank(reservedStart.executionMode) < executionModePrivilegeRank(applied)
           ) {
-            throw new Error("Grok Build cannot apply a lower access mode for one turn. Switch the thread's access mode first.");
+            throw new Error(`${label} cannot apply a lower access mode for one turn. Switch the thread's access mode first.`);
           }
         }
         return await this.startAcpTurnLocked(params);
@@ -8563,16 +8591,17 @@ export class DesktopBackendRegistry {
       },
     });
 
-    // Grok can start its own turn while the operator prompt is being prepared.
-    // Publish the operator start at dispatch, when the client owns the turn.
-    const grok = params.backend === "acp:grok";
-    if (!grok) await publishStarted();
+    // Grok can start its own turn during preparation. Antigravity can receive
+    // Stop as soon as this event is visible. Publish at dispatch so both paths
+    // have a client-owned prompt to target.
+    const publishAtDispatch = params.backend === "acp:grok" || params.backend === "acp:antigravity";
+    if (!publishAtDispatch) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
-        ...(grok ? { publishStarted } : {}),
+        ...(publishAtDispatch ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -8590,7 +8619,7 @@ export class DesktopBackendRegistry {
         }
         throw error;
       }
-      if (grok) await publishStarted();
+      if (publishAtDispatch) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -8613,7 +8642,7 @@ export class DesktopBackendRegistry {
       throw error;
     }
     // Runtime clients that acknowledge dispatch directly also need an owner start.
-    if (grok && !startPublication) await publishStarted();
+    if (publishAtDispatch && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -11174,11 +11203,14 @@ export class DesktopBackendRegistry {
     created: { backend: AppServerBackendKind; threadId: string },
   ): Promise<boolean> {
     const now = Date.now();
-    const isCreated = (row: CreatedThreadVisibilityRow): boolean =>
-      !row.remote && row.backend === created.backend && row.threadId === created.threadId;
+    // A provider can publish sibling roots before either launch chooses a slot.
+    const unfinished = new Set(this.pendingCreationPlacement);
+    unfinished.add(buildThreadIdentityKey(created.backend, created.threadId));
+    const awaitsPlacement = (row: CreatedThreadVisibilityRow): boolean =>
+      !row.remote && unfinished.has(buildThreadIdentityKey(row.backend, row.threadId));
     const localRowsByBackend = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
     const queueLocalOverlay = (threadKey: string, row: CreatedThreadVisibilityRow): void => {
-      if (row.remote || isCreated(row)) return;
+      if (row.remote || awaitsPlacement(row)) return;
       let byKey = localRowsByBackend.get(row.backend);
       if (!byKey) {
         byKey = new Map();
@@ -11202,8 +11234,7 @@ export class DesktopBackendRegistry {
         else if (row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
         continue;
       }
-      // The provider can list the new root before creation finishes.
-      if (isCreated(row)) continue;
+      if (awaitsPlacement(row)) continue;
       localRootKeys.add(threadKey);
       queueLocalOverlay(threadKey, row);
     }
@@ -11261,7 +11292,7 @@ export class DesktopBackendRegistry {
       const localChildrenToLoad = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
       const childrenOfSettledParents: Array<[string, CreatedThreadVisibilityRow]> = [];
       for (const [threadKey, row] of childEntries) {
-        if (!row.parentKey || isCreated(row)) continue;
+        if (!row.parentKey || awaitsPlacement(row)) continue;
         const parent = directory.rowsByThreadKey.get(row.parentKey);
         if (!parent || !isRowSettled(row.parentKey, parent)) continue;
         if (row.remote) {
@@ -11354,12 +11385,32 @@ export class DesktopBackendRegistry {
         });
       }
       const checkoutGroups = this.overlayStore.readProjectCheckoutGroups?.();
-      const { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
+      let { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
       if (!directoryKey) return {};
       // The bounded sidebar uses the saved fold even when the owner has no
       // complete navigation inventory or an old scan is still in flight.
       const overlay = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
-      const collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
+      let collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
+      if (!collapsed && !parentThreadId && params.directoryKey && this.readCreationNavigation) {
+        // A launchpad can open from saved sidebar rows while startup discovery
+        // or a newer owner scan is still running. Empty Unpinned requires a
+        // current owner observation; the saved fold above can stand on its own.
+        const signal = AbortSignal.timeout(5_000);
+        try {
+          if (!directory?.hasPinnedTopLevelThread) {
+            const published = await this.readPublishedCreationNavigation?.(signal);
+            if (!this.creationDirectoryFromIndex(published, directoryKey)?.hasPinnedTopLevelThread) return {};
+          }
+          directory = this.creationDirectoryFromIndex(await this.readCreationNavigation(signal), directoryKey);
+        } catch {
+          // Unavailable inventory leaves placement unknown. No pin was attempted.
+          return {};
+        }
+        if (!directory) return {};
+        directoryKey = directory.key;
+        const saved = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
+        collapsed = saved?.directoryThreadsCollapsed ?? directory.directoryThreadsCollapsed;
+      }
       if (!collapsed && !directory?.hasPinnedTopLevelThread) return {};
 
       // A sub-thread renders inside its group, so what has to be visible is the
@@ -11402,6 +11453,8 @@ export class DesktopBackendRegistry {
         threadId: params.threadId,
       });
       return { autoPinFailure: { message } };
+    } finally {
+      this.pendingCreationPlacement.delete(buildThreadIdentityKey(params.backend, params.threadId));
     }
   }
 
@@ -12044,10 +12097,11 @@ export class DesktopBackendRegistry {
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
+        const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
+        this.pendingCreationPlacement.add(pendingThreadKey);
         // Before the thread can reach a list, so its starting row hands over.
         await pending?.land(threadId, codexEnvironmentStartupFailure);
         const startedAt = Date.now();
-        const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
         gitBranch = cwd ? await readCurrentGitBranch(cwd).catch(() => undefined) : undefined;
         this.pendingStartedThreads.set(
           pendingThreadKey,
@@ -12607,11 +12661,13 @@ export class DesktopBackendRegistry {
       }
     }
     if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
+    this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
     try {
       const forkedAt = Date.now();
       gitBranch = cwd ? await readCurrentGitBranch(cwd).catch(() => undefined) : undefined;
-      this.pendingStartedThreads.set(buildThreadIdentityKey(backend, result.threadId), {
+      this.pendingStartedThreads.set(pendingThreadKey, {
         id: result.threadId,
         source: backend,
         title: "Forked thread",
@@ -12759,7 +12815,8 @@ export class DesktopBackendRegistry {
       });
       this.invalidateThreadListCache(backend, true, result.threadId, cwd ? [cwd] : []);
     } catch (error) {
-      this.pendingStartedThreads.delete(buildThreadIdentityKey(backend, result.threadId));
+      this.pendingCreationPlacement.delete(pendingThreadKey);
+      this.pendingStartedThreads.delete(pendingThreadKey);
       await preparedWorkspace.rollback?.();
       request.onPreparedWorkspaceRollback?.(undefined);
       throw error;
@@ -16939,9 +16996,10 @@ export class DesktopBackendRegistry {
     using lease = params.backend === "acp:antigravity"
       ? undefined
       : await this.acpBackend.acquireClientForSession(params.backend, params.threadId);
-    if (validateActiveTurn) {
+    if (validateActiveTurn || params.backend === "acp:antigravity") {
       const active = this.getActiveTurnForThread(params);
       if (!active) {
+        if (!validateActiveTurn) return params;
         throw new ActiveTurnControlPreconditionError(
           "no_active_turn",
           `Thread ${params.threadId} has no active turn.`,
@@ -18264,7 +18322,7 @@ export class DesktopBackendRegistry {
     params: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> {
     this.assertOrdinaryThread(params.backend, params.threadId);
-    const locks = params.backend === "acp:antigravity" || params.backend === "acp:grok"
+    const locks = this.usesMultiSlotAcpExecutionModes(params.backend)
       ? this.acpSessionPromptLocks : this.executionModeSelectionLocks;
     return await locks.run(
       executionModeQueueKey(params.backend, params.threadId),
@@ -18283,7 +18341,11 @@ export class DesktopBackendRegistry {
       return params;
     }
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+      if (
+        params.executionMode === "auto"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
         throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
@@ -18291,6 +18353,7 @@ export class DesktopBackendRegistry {
         (
           params.backend === "acp:antigravity"
           || params.backend === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(params.backend)
           || this.usesSlashControlledAcpExecutionModes(params.backend)
         )
       ) {
@@ -18459,7 +18522,7 @@ export class DesktopBackendRegistry {
       };
     }
 
-    if (params.backend === "acp:grok") {
+    if (params.backend === "acp:grok" || this.usesOutpostOpenCodeExecutionModes(params.backend)) {
       // Caller (`setThreadExecutionMode`) already holds `acpSessionPromptLocks`
       // for `queueKey`, serializing with `startAcpTurn` and `flushQueuedExecutionModeIfPresent`.
       if (existingQueue?.mode === params.executionMode) {
@@ -18877,13 +18940,28 @@ export class DesktopBackendRegistry {
     return this.usesKimiSlashExecutionModes(backend);
   }
 
+  private usesOutpostOpenCodeExecutionModes(
+    backend: AppServerBackendKind,
+  ): backend is "acp:opencode" {
+    return backend === "acp:opencode" && getOptionalOwnerHostServices()?.runtimePolicy !== undefined;
+  }
+
+  private usesMultiSlotAcpExecutionModes(
+    backend: AppServerBackendKind,
+  ): backend is AcpBackendId {
+    return (
+      backend === "acp:antigravity"
+      || backend === "acp:grok"
+      || this.usesOutpostOpenCodeExecutionModes(backend)
+    );
+  }
+
   private backendUsesQueuedExecutionModes(
     backend: AppServerBackendKind,
   ): boolean {
     return (
       backend === "codex"
-      || backend === "acp:antigravity"
-      || backend === "acp:grok"
+      || this.usesMultiSlotAcpExecutionModes(backend)
       || this.usesSlashControlledAcpExecutionModes(backend)
     );
   }
@@ -18893,7 +18971,7 @@ export class DesktopBackendRegistry {
     threadId: string,
   ): Promise<ThreadExecutionMode> {
     if (backend === "claude") return this.claudeBackend.executionMode(threadId);
-    if (backend === "acp:antigravity" || backend === "acp:grok") {
+    if (this.usesMultiSlotAcpExecutionModes(backend)) {
       return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
     }
     if (backend === "codex") {
@@ -19083,7 +19161,11 @@ export class DesktopBackendRegistry {
     },
   ): Promise<SetThreadExecutionModeResponse> {
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+      if (
+        params.executionMode === "auto"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
         throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
@@ -19091,6 +19173,7 @@ export class DesktopBackendRegistry {
         (
           params.backend === "acp:antigravity"
           || params.backend === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(params.backend)
           || this.usesSlashControlledAcpExecutionModes(params.backend)
         )
       ) {
@@ -19269,6 +19352,21 @@ export class DesktopBackendRegistry {
           },
         });
       }
+    } else if (this.usesOutpostOpenCodeExecutionModes(params.backend)) {
+      await this.acpBackend.moveOpenCodeOutpostSession(params.threadId, params.executionMode);
+      const updatedSession = this.acpBackend.getSession(params.backend, params.threadId);
+      if (updatedSession?.acpRuntime) {
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: params.threadId,
+              acpRuntime: updatedSession.acpRuntime,
+            },
+          },
+        });
+      }
     } else {
       await this.applyAcpAccessControlPrompt(params, previousApplied);
       const updatedAt = Date.now();
@@ -19318,7 +19416,13 @@ export class DesktopBackendRegistry {
   ): Promise<SetThreadExecutionModeResponse> {
     const updatedAt = Date.now();
     const handleProjectionError = (error: unknown) => {
-      if (params.backend !== "acp:antigravity" && params.backend !== "acp:grok") throw error;
+      if (
+        params.backend !== "acp:antigravity"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
+        throw error;
+      }
       // The route and applied mode are already committed in session storage.
       // Publish them even if a secondary overlay write fails.
       backendRegistryLog.warn("Could not persist the ACP access overlay", {
@@ -19671,7 +19775,7 @@ export class DesktopBackendRegistry {
     threadId: string,
     backend: AppServerBackendKind = "codex",
   ): Promise<void> {
-    if (backend === "acp:antigravity" || backend === "acp:grok") {
+    if (this.usesMultiSlotAcpExecutionModes(backend)) {
       await this.acpSessionPromptLocks.run(
         executionModeQueueKey(backend, threadId),
         () => this.flushQueuedExecutionModeLocked(threadId, backend),
@@ -19696,7 +19800,7 @@ export class DesktopBackendRegistry {
     const queue = this.queuedExecutionModes.get(queueKey);
     if (!queue) return;
     if (
-      (backend === "acp:antigravity" || backend === "acp:grok")
+      this.usesMultiSlotAcpExecutionModes(backend)
       && this.threadHasActiveTurn(threadId, backend, ownsStartReservation)
     ) {
       return;
@@ -19763,7 +19867,7 @@ export class DesktopBackendRegistry {
       }
       // A downgrade holds the next prompt until it succeeds or the operator
       // cancels it. A failed transfer cannot authorize another privileged turn.
-      const downgrade = (queue.backend === "acp:antigravity" || queue.backend === "acp:grok")
+      const downgrade = this.usesMultiSlotAcpExecutionModes(queue.backend)
         && executionModePrivilegeRank(queue.mode)
           < executionModePrivilegeRank(this.acpBackend.getSession(queue.backend, threadId)?.executionMode);
       if (attempts >= MAX_QUEUE_FLUSH_ATTEMPTS && !downgrade) {
@@ -20711,7 +20815,7 @@ export class DesktopBackendRegistry {
     // one interaction card. Restore the remaining request after removing the
     // answered card so it stays actionable without leaving the thread.
     if (remainingRequest && this.getPendingRequestForThread(params) === remainingRequest) {
-      await this.emit({ backend: params.backend, notification: remainingRequest });
+      await this.emitPendingServerRequest(params.backend, remainingRequest);
     }
     if (recordedQuestionnaire) {
       await this.emit({
@@ -25889,6 +25993,7 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
       const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
       if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
@@ -26389,10 +26494,8 @@ export class DesktopBackendRegistry {
       requestId: routedRequest.params.requestId,
     });
 
-    const cancellation = { action: "cancel" as const, content: null, _meta: null };
-    if (signal?.aborted) return request.method === "mcpServer/elicitation/request"
-      ? cancellation : { decision: "cancel" };
-    let cancelElicitation: (() => void) | undefined;
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
+    let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
@@ -26406,16 +26509,13 @@ export class DesktopBackendRegistry {
         reject,
       };
       this.pendingServerRequests.set(key, pending);
-      if (signal && request.method === "mcpServer/elicitation/request") {
-        cancelElicitation = () => {
+      if (signal) {
+        cancelRequest = () => {
           if (this.pendingServerRequests.get(key) !== pending) return;
-          void this.submitServerRequest({
-            backend: routedBackend, threadId: routedRequest.params.threadId,
-            turnId: routedRequest.params.turnId ?? undefined, requestId: routedRequest.params.requestId,
-            response: cancellation,
-          }).catch((error) => backendRegistryLog.warn("Could not withdraw elicitation", { error: String(error) }));
+          void this.settlePendingRequests(new Set([key]), buildHeadlessAutomationRequestCancelResponse(request))
+            .catch((error) => backendRegistryLog.warn("Could not publish server request withdrawal", { error: String(error) }));
         };
-        signal.addEventListener("abort", cancelElicitation, { once: true });
+        signal.addEventListener("abort", cancelRequest, { once: true });
       }
 
       void (async () => {
@@ -26425,10 +26525,7 @@ export class DesktopBackendRegistry {
           await this.publishCodexNativeSubAgentCard(key, pending, request.params.threadId, subAgentOwnerThreadId);
           return;
         }
-        await this.emit({
-          backend: routedBackend,
-          notification: pending.notification as AppServerNotification,
-        });
+        await this.emitPendingServerRequest(routedBackend, pending.notification);
       })().catch((error) => {
         backendRegistryLog.error(
           "failed to publish pending server request; keeping request pending",
@@ -26442,7 +26539,7 @@ export class DesktopBackendRegistry {
         );
       });
     }).finally(() => {
-      if (cancelElicitation) signal?.removeEventListener("abort", cancelElicitation);
+      if (cancelRequest) signal?.removeEventListener("abort", cancelRequest);
     });
     if (backend === "codex") {
       this.discardCodexCommandSlotIfRejected(request, response);
@@ -26500,7 +26597,7 @@ export class DesktopBackendRegistry {
       pending.notification = { ...pending.notification, params: { ...pending.notification.params, subAgent: origin } };
     }
     if (this.pendingServerRequests.latestFor(pending.backend, ownerThreadId) !== pending) return;
-    await this.emit({ backend: pending.backend, notification: pending.notification as AppServerNotification });
+    await this.emitPendingServerRequest(pending.backend, pending.notification);
   }
 
   /**
@@ -29977,7 +30074,7 @@ export class DesktopBackendRegistry {
         notification.params.threadId,
       );
     } else if (isAcpBackendId(event.backend)) {
-      if (event.backend === "acp:antigravity" || event.backend === "acp:grok") {
+      if (this.usesMultiSlotAcpExecutionModes(event.backend)) {
         // The prompt admission lock may still be held by a failed dispatch.
         void this.flushQueuedExecutionModeIfPresent(notification.params.threadId, event.backend);
       } else if (this.usesSlashControlledAcpExecutionModes(event.backend)) {
@@ -30127,7 +30224,7 @@ export class DesktopBackendRegistry {
           });
         }
         if (isAcpBackendId(event.backend)) {
-          if (event.backend === "acp:antigravity" || event.backend === "acp:grok") {
+          if (this.usesMultiSlotAcpExecutionModes(event.backend)) {
             void this.flushQueuedExecutionModeIfPresent(event.notification.params.threadId, event.backend);
           } else if (this.usesSlashControlledAcpExecutionModes(event.backend)) {
             await this.flushQueuedExecutionModeIfPresent(
@@ -30246,9 +30343,15 @@ export class DesktopBackendRegistry {
     // A provider or listener may already have published a newer card.
     for (const pending of uncovered.values()) {
       if (this.pendingServerRequests.latestFor(pending.backend, pending.notification.params.threadId) === pending) {
-        await this.emit({ backend: pending.backend, notification: pending.notification });
+        await this.emitPendingServerRequest(pending.backend, pending.notification);
       }
     }
+  }
+
+  private async emitPendingServerRequest(backend: AppServerBackendKind, notification: AppServerPendingRequestNotification): Promise<void> {
+    const { threadId, requestId } = notification.params;
+    this.pendingRequestNotificationKeys.set(notification, buildPendingRequestKey({ backend, threadId, requestId }));
+    await this.emit({ backend, notification });
   }
 
   private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
@@ -30309,6 +30412,8 @@ export class DesktopBackendRegistry {
 
   private async observeTurnNotifications(delivery: TurnEventDelivery): Promise<void> {
     const { event } = delivery;
+    const requestKey = this.pendingRequestNotificationKeys.get(event.notification);
+    if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== event.notification) return;
     this.notifyForAttentionRequired(event);
     await this.notifyForTerminalOutcome(event);
   }
@@ -30339,7 +30444,12 @@ export class DesktopBackendRegistry {
    * semantics and likewise belong only at the listener boundary.
    */
   private async emitToListeners(event: AgentEvent): Promise<void> {
+    const { notification } = event;
+    const requestKey = this.pendingRequestNotificationKeys.get(notification);
     for (const listener of this.eventListeners) {
+      // Image work and earlier listeners can yield while an answer or Stop
+      // withdraws the card. Compare the object in case its ID was reused.
+      if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== notification) return;
       try {
         await listener(event);
       } catch (error) {

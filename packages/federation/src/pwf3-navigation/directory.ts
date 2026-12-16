@@ -27,6 +27,15 @@ export function readDelta(payload: Uint8Array): PeerDirDelta {
     upserts: upserts.map(readPeer), removes: removes.map(string) };
 }
 
+function unchanged(a: PeerDirectoryEntry, b: PeerDirectoryEntry) {
+  if (a.displayName !== b.displayName || a.statusFlags !== b.statusFlags
+    || a.coreFeatures !== b.coreFeatures || a.domainProfiles.size !== b.domainProfiles.size) return false;
+  for (const [domain, profile] of a.domainProfiles) {
+    if (b.domainProfiles.get(domain) !== profile) return false;
+  }
+  return true;
+}
+
 // One publisher per visibility cohort. Encode once, then fan out the same bytes.
 export class PeerDirectoryPublisher {
   private timer?: ReturnType<typeof setTimeout>;
@@ -46,14 +55,36 @@ export class PeerDirectoryPublisher {
     return { epoch: this.epoch, seq: this.sequence, peers: structuredClone(this.peers) };
   }
 
+  // Readers must see only flushed revisions. Inventory reconciliation also
+  // needs the edits already scheduled for the next revision.
+  desiredPeers() {
+    const peers = new Map(this.peers);
+    for (const [id, peer] of this.pending) {
+      if (peer) peers.set(id, peer);
+      else peers.delete(id);
+    }
+    return peers;
+  }
+
   subscribe(send: (payload: Uint8Array) => void) {
     this.sinks.add(send);
     return () => this.sinks.delete(send);
   }
 
   change(peer: PeerDirectoryEntry | string) {
-    if (typeof peer === "string") this.pending.set(peer, null);
-    else this.pending.set(peer.peerId, structuredClone(peer));
+    // Keep only net edits. A peer that briefly appeared during this batch
+    // must not leave a tombstone for every subsequent inventory to visit.
+    const id = typeof peer === "string" ? peer : peer.peerId;
+    const published = this.peers.get(id);
+    if (typeof peer === "string" ? !published : published && unchanged(published, peer)) {
+      this.pending.delete(id);
+      if (!this.pending.size) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      return;
+    }
+    this.pending.set(id, typeof peer === "string" ? null : structuredClone(peer));
     this.timer ??= setTimeout(() => this.flush(), 100);
   }
 

@@ -23,7 +23,7 @@ import {
   threadTodoSteps,
 } from "@pwragent/shared/contracts/thread-todos";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
-import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import {
   MAX_HANDS_OFF_RULE_TEXT,
   normalizeHandsOffRepository,
@@ -86,11 +86,23 @@ type ThreadTodoToolContext = {
   bypassMergeOfferGate?: boolean;
 };
 
-/**
- * The calling thread comes from the tool call context, never from the
- * arguments, so a thread can only raise and resolve its own cards.
- */
+type TodoOwner = Pick<ThreadTodoToolContext, "backend" | "threadId">;
+
+export type LegacyParentResolver = (child: TodoOwner, parentId: string) => AppServerBackendKind | undefined;
+
+const OWNER_PROPERTIES = {
+  backend: { type: "string", description: "Local descendant's provider. Supply with threadId." },
+  threadId: { type: "string", description: "Local descendant's thread ID. Supply with backend." },
+};
+const OWNER_GUIDANCE =
+  "Defaults to this thread. Coordinators can pass backend and threadId together for one local child or deeper descendant without waking it.";
+
 export type PwrAgentThreadTodoHandler = {
+  loadLegacyParentResolver?: () => Promise<LegacyParentResolver>;
+  readParentSnapshot?: <T>(inspect: (lookup: (owner: TodoOwner) => Pick<
+    ThreadOverlayState, "backend" | "threadId" | "parentThreadId" | "parentThreadBackend"
+      | "parentThreadInstanceId" | "archiveTombstonedAt"
+  > | undefined) => T) => T;
   reviews?: PwrAgentThreadReviewHandler;
   /** Returns IDs whose import failed and may be retried with a later read. */
   importReviews?: (context: ThreadTodoToolContext, entries: AppServerThreadReviewEntry[]) => readonly string[] | void;
@@ -169,6 +181,60 @@ export function buildPwrAgentThreadTodoToolDefinitions(
   }));
 }
 
+async function withTodoOwner<T>(
+  args: Record<string, unknown>,
+  caller: TodoOwner,
+  handler: PwrAgentThreadTodoHandler,
+  use: (owner: TodoOwner) => T | Promise<T>,
+): Promise<T> {
+  if ("instanceId" in args) {
+    throw new ThreadTodoError("invalid_arguments", "To-do targets must be local. Remote instances are unsupported.");
+  }
+  if (!("backend" in args) && !("threadId" in args)) return use(caller);
+  const { backend, threadId } = args;
+  if (typeof backend !== "string" || !isAppServerBackendKind(backend)
+    || typeof threadId !== "string" || !threadId.trim()) {
+    throw new ThreadTodoError("invalid_arguments", "Supply a valid backend and threadId together.");
+  }
+  const target = { backend, threadId };
+  const isCaller = (owner: TodoOwner) => owner.backend === caller.backend && owner.threadId === caller.threadId;
+  if (isCaller(target)) return use(caller);
+  if (args.resolution === "sent_here") {
+    throw new ThreadTodoError("invalid_arguments", "sent_here applies only to the calling thread.");
+  }
+
+  // Never stitch together links from different placements. If a legacy
+  // lookup must await providers, restart from the target on a fresh snapshot.
+  const check = (resolveLegacy?: LegacyParentResolver) => handler.readParentSnapshot?.((lookup) => {
+    const visited = new Set<string>();
+    let owner: TodoOwner = target;
+    let found = false;
+    while (visited.size < 128) {
+      const key = JSON.stringify([owner.backend, owner.threadId]);
+      if (visited.has(key)) break;
+      visited.add(key);
+      // Continue above the caller so a cycle through it cannot confer access.
+      found ||= isCaller(owner);
+      const row = lookup(owner);
+      if (row && (row.backend !== owner.backend || row.threadId !== owner.threadId
+        || row.archiveTombstonedAt !== undefined)) break;
+      // Detachment retains handoff provenance. Only current local links count.
+      if (!row?.parentThreadId || row.parentThreadInstanceId) return found;
+      if (!row.parentThreadBackend && !resolveLegacy) return "legacy";
+      const parentBackend = row.parentThreadBackend ?? resolveLegacy?.(owner, row.parentThreadId);
+      if (!parentBackend) break;
+      owner = { backend: parentBackend, threadId: row.parentThreadId };
+    }
+    return false;
+  });
+  let allowed = check();
+  if (allowed === "legacy" && handler.loadLegacyParentResolver) {
+    allowed = check(await handler.loadLegacyParentResolver());
+  }
+  if (allowed === true) return use(target);
+  throw new ThreadTodoError("not_found", "Target must be this thread or a verified local descendant.");
+}
+
 async function dispatchOperation(
   operation: PwrAgentThreadTodoOperationName,
   args: Record<string, unknown>,
@@ -209,7 +275,7 @@ async function dispatchOperation(
           message: "list_todos status must be open, done, dismissed or all.",
         });
       }
-      const todos = await handler.list(context, status);
+      const todos = await withTodoOwner(args, context, handler, (owner) => handler.list(owner, status));
       return agentToolSuccess({ todos: todos.map(summarizeTodo) });
     }
     case "resolve_todo": {
@@ -246,13 +312,13 @@ async function dispatchOperation(
           message: "resolve_todo resolution applies only to done.",
         });
       }
-      const todo = await handler.resolve(context, {
+      const todo = await withTodoOwner(args, context, handler, (owner) => handler.resolve(owner, {
         ...(id ? { id } : {}),
         ...(key ? { key } : {}),
         status,
         ...(args.resolution === "sent_here" ? { resolution: "sent_here" as const } : {}),
         ...(args.allowOpenItems === true ? { allowOpenItems: true } : {}),
-      });
+      }));
       return agentToolSuccess({ todo: summarizeTodo(todo) });
     }
   }
@@ -751,10 +817,12 @@ function descriptionForOperation(operation: PwrAgentThreadTodoOperationName): st
         "Set backend to change the destination provider. Also set model and reasoningEffort for that provider. Clear them with empty strings to use its defaults.",
       ].join(" ");
     case "list_todos":
-      return ["List this thread's to-do cards. Defaults to open cards.", CLAIM_GUIDANCE].join(" ");
+      return ["List to-do cards. Defaults to open cards.", OWNER_GUIDANCE, CLAIM_GUIDANCE].join(" ");
     case "resolve_todo":
       return [
-        "Mark one of this thread's to-do cards done or dismissed, by id or key.",
+        "Mark a to-do card done or dismissed by id or key.",
+        OWNER_GUIDANCE,
+        "Use resolution sent_here only on your own cards.",
         "Use it when a card no longer applies.",
         CLAIM_GUIDANCE,
         "Otherwise the card stays open while you work, and the operator can start or dismiss it again.",
@@ -993,6 +1061,7 @@ function inputSchemaForOperation(
         type: "object",
         additionalProperties: false,
         properties: {
+          ...OWNER_PROPERTIES,
           status: {
             type: "string",
             enum: ["open", "done", "dismissed", "all"],
@@ -1004,6 +1073,7 @@ function inputSchemaForOperation(
         type: "object",
         additionalProperties: false,
         properties: {
+          ...OWNER_PROPERTIES,
           id: { type: "string" },
           key: { type: "string" },
           status: {

@@ -9,6 +9,7 @@ import {
   probeLocalContextWindows,
   probeLocalVaultContextWindows,
   resolveOpenCodeStandaloneVaultTarget,
+  type OpenCodeOutpostPolicyInput,
   type OpenCodeRuntimeConfig,
   type OpenCodeVaultProviderInput,
 } from "../acp/opencode-provider-config";
@@ -30,7 +31,7 @@ import { RegistryTurnState } from "./registry-turn-state";
 import { ThreadMaintenanceToolScans } from "../agent-tools/thread-maintenance-tool-scans";
 import type { RegistryContext } from "./registry-context";
 import { getMainLogger } from "../log";
-import { applicationHost as app, getOwnerHostServices } from "../owner-host";
+import { applicationHost as app, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 import { agentToolPermissionDeniedMessage } from "../agent-tools/app-management-authorization";
 import { buildPwrAgentTaskMonitorToolDefinitions } from "../agent-tools/pwragent-task-monitor-agent-tools";
@@ -60,6 +61,7 @@ import {
   providerRunsOnHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import type { CodexProviderGatewayRequest } from "@pwragent/shared/codex-provider-gateway";
 import type { CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
 import { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
@@ -86,7 +88,7 @@ import {
 import { getAppStateMode, isAppStateInitialized } from "../storage/desktop-runtime-storage";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
-import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AcpBackendId, AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS,
   DESKTOP_SPEND_ALERT_POLICY_DEFAULT,
@@ -816,11 +818,15 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }
         : undefined,
       resolveEnv: settingsService && resolveHostSpawnEnvFn
-        ? async () => attachTokenMiserBridge({
-            ...await resolveHostSpawnEnvFn(),
-            // Model provider keys go to the App Server alone.
-            ...await settingsService.resolveCodexModelProviderEnv?.(),
-          })!
+        ? async () => {
+            // Shared history links are in place before Codex opens its home.
+            await settingsService.prepareCodexHomeOverlay?.().catch(() => undefined);
+            return attachTokenMiserBridge({
+              ...await resolveHostSpawnEnvFn(),
+              // Model provider keys go to the App Server alone.
+              ...await settingsService.resolveCodexModelProviderEnv?.(),
+            })!;
+          }
         : undefined,
       resolveModelProviderIds: () => new Set(
         filterProvidersForHarness(settingsService?.resolveCodexModelProviders?.() ?? [], "codex")
@@ -1648,13 +1654,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     ...options?.claudeBackendOptions,
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
   });
-  const isAcpAgentEnabled = options?.isAcpAgentEnabled ?? (options?.configStore ? (registryId: string) => {
-    const providers = options.configStore?.read("providers");
+  const runtimePolicy = getOptionalOwnerHostServices()?.runtimePolicy;
+  const isAcpAgentEnabled = options?.isAcpAgentEnabled ?? (runtimePolicy || options?.configStore ? (registryId: string) => {
+    if (runtimePolicy) {
+      return runtimePolicy.enabledBackends.includes(`acp:${registryId}` as AppServerBackendKind);
+    }
+    const providers = options?.configStore?.read("providers");
     return providers ? acpProviderEnabledFromSnapshot(providers, registryId) : true;
   } : undefined);
   const grokHelperEnabled = () => (isAcpAgentEnabled?.("grok") ?? true)
     && (getOwnerHostServices().runtimePolicy?.enabledBackends.includes("acp:grok") ?? true);
   const acpBackend = new AcpBackendAdapter({
+    ...(runtimePolicy ? { runtimePolicy } : {}),
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
     planLimits: planLimits,
     quotaHoldStorage: options?.acpQuotaHoldStorage ?? (isAppStateInitialized() ? createAcpQuotaHoldStorage() : undefined),
@@ -1714,17 +1725,27 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
       });
     },
-    resolveOpenCodeRuntimeConfig: async () => await resolveOpenCodeRuntimeConfigWithNotice({
+    resolveOpenCodeRuntimeConfig: async (context) => await resolveOpenCodeRuntimeConfigWithNotice({
       resolveCodexModelProviders: ports.resolveCodexModelProvidersFn,
       resolveCodexModelProviderKeys: ports.resolveCodexModelProviderKeysFn,
       resolveEligibleOpenCodeVaultEntries: (coveredBaseUrls) =>
         settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls) ?? Promise.resolve([]),
+      resolveCodexProviderGateways: (providers) =>
+        settingsService?.resolveCodexProviderGateways?.(providers) ?? Promise.resolve({}),
       catalog: ports.codexModelProviderCatalog,
       emitProviderStatusUpdated: () => ports.emit({
         backend: "acp:opencode",
         notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
       }),
       probeLocalContextWindow: (baseUrl) => probeLocalModelContextWindow(baseUrl),
+      ...(runtimePolicy
+        ? {
+            outpostPolicy: {
+              runtimePolicy,
+              executionMode: context?.executionMode ?? runtimePolicy.executionModes[0] ?? "default",
+            },
+          }
+        : {}),
     }),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
@@ -1736,12 +1757,16 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               await tokenMiserHookBridge?.start();
             },
           },
-          opencodeTokenMiserHook: {
-            bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
-            ensureBridgeStarted: async () => {
-              await tokenMiserHookBridge?.start();
-            },
-          },
+          ...(!runtimePolicy
+            ? {
+                opencodeTokenMiserHook: {
+                  bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
+                  ensureBridgeStarted: async () => {
+                    await tokenMiserHookBridge?.start();
+                  },
+                },
+              }
+            : {}),
         }
       : {}),
     // OpenCode loads the bundled skills from a folder its staged config adds.
@@ -1755,6 +1780,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             {
               configStore: options?.configStore ?? getDesktopConfigStore(),
               ...(resolveHostSpawnEnvFn ? { resolveEnv: resolveHostSpawnEnvFn } : {}),
+              ...(runtimePolicy ? { runtimePolicy } : {}),
             },
           )
         : noLocalAcpAgentDiscovery),
@@ -1985,9 +2011,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const codexModelProviderCatalog = new CodexModelProviderCatalog({
     resolveProviders: () => ports.resolveCodexModelProvidersFn(),
     resolveKeys: () => ports.resolveCodexModelProviderKeysFn(),
+    ...(settingsService
+      ? { resolveGateway: async (provider: CodexModelProviderSettings) => await settingsService.resolveCodexProviderGateway?.(provider) }
+      : {}),
     verifyPortable: async (provider, key) => {
       const command = settingsService ? (await settingsService.resolveCodexCommand()).command : codexCommand ?? "codex";
-      return await verifyPortableProvider(provider, key, command);
+      return await verifyPortableProvider(provider, key, command,
+        await settingsService?.resolveCodexProviderHeaderEnv?.(provider));
     },
     ...(options?.codexModelProviderFetch ? { fetch: options.codexModelProviderFetch } : {}),
     ...(options?.codexModelProviderNow ? { now: options.codexModelProviderNow } : {}),
@@ -2699,6 +2729,10 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
   resolveCodexModelProviders: () => readonly CodexModelProviderSettings[];
   resolveCodexModelProviderKeys: () => Promise<Record<string, string>>;
   resolveEligibleOpenCodeVaultEntries?: (coveredBaseUrls: readonly string[]) => Promise<readonly OpenCodeVaultProviderInput[]>;
+  /** Gateway headers and query parameters by provider id, values resolved. */
+  resolveCodexProviderGateways?: (
+    providers: readonly CodexModelProviderSettings[],
+  ) => Promise<Record<string, CodexProviderGatewayRequest>>;
   catalog: Pick<
     CodexModelProviderCatalog,
     "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
@@ -2706,6 +2740,8 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
   emitProviderStatusUpdated: () => Promise<unknown>;
   /** Reads the context size a local server serves; undefined when it cannot say. */
   probeLocalContextWindow?: (baseUrl: string) => Promise<number | undefined>;
+  /** Outpost host policy and execution mode enforced in staged `opencode.json`. */
+  outpostPolicy?: OpenCodeOutpostPolicyInput;
 }): Promise<OpenCodeRuntimeConfig | undefined> {
   const configuredProviders = params.resolveCodexModelProviders();
   const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
@@ -2713,11 +2749,13 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
   const rawVaultEntriesRead = params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => [])
     ?? Promise.resolve([]);
-  const [providerKeys, rawVaultEntries, providerWindows, vaultWindows] = await Promise.all([
+  const [providerKeys, rawVaultEntries, providerWindows, vaultWindows, gateways] = await Promise.all([
     params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
     rawVaultEntriesRead,
     probeLocalContextWindows(openCodeProviders, params.probeLocalContextWindow),
     rawVaultEntriesRead.then((entries) => probeLocalVaultContextWindows(entries, params.probeLocalContextWindow)),
+    params.resolveCodexProviderGateways?.(openCodeProviders)
+      .catch((): Record<string, CodexProviderGatewayRequest> => ({})) ?? Promise.resolve({}),
   ]);
   // Vault ids never repeat a configured provider's id.
   const localContextWindows = { ...providerWindows, ...vaultWindows };
@@ -2766,6 +2804,8 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
     providerKeys,
     vaultEntries,
     localContextWindows,
+    gateways,
+    ...(params.outpostPolicy ? { outpostPolicy: params.outpostPolicy } : {}),
   });
 }
 

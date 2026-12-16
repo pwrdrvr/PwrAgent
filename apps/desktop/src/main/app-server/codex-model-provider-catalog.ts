@@ -1,3 +1,10 @@
+import {
+  codexProviderHeaderAuthScheme,
+  isCodexProviderAuthorizationHeader,
+  looksLikeCredential,
+  withCodexProviderQueryParams,
+  type CodexProviderGatewayRequest,
+} from "@pwragent/shared/codex-provider-gateway";
 import { createHash } from "node:crypto";
 import {
   BONSAI_2_27B_DISPLAY_NAME,
@@ -136,6 +143,8 @@ export class CodexModelProviderCatalog {
   constructor(private readonly options: {
     resolveProviders: () => CodexModelProviderSettings[];
     resolveKeys: () => Promise<Record<string, string>>;
+    /** Gateway headers (values resolved) and query parameters for a provider's own requests. */
+    resolveGateway?: (provider: CodexModelProviderSettings) => Promise<CodexProviderGatewayRequest | undefined>;
     fetch?: FetchLike;
     now?: () => number;
     prepareCompatibility?: typeof prepareBonsaiRuntime;
@@ -373,14 +382,16 @@ export class CodexModelProviderCatalog {
     // Settings can save again while a read waits for its provider keys.
     if (generation !== this.discoveryGeneration) return undefined;
     const now = this.options.now?.() ?? Date.now();
-    const fingerprint = `${provider.baseUrl}\u0000${apiKey ? "key" : ""}`;
+    const gateway = await this.resolveGatewayFor(provider);
+    if (generation !== this.discoveryGeneration) return undefined;
+    const fingerprint = `${provider.baseUrl}\u0000${apiKey ? "key" : ""}\u0000${gatewayFingerprint(gateway)}`;
     const cached = this.discovery.get(provider.id);
     if (cached?.fingerprint === fingerprint && (cached.promise || cached.expiresAt > now)) {
       if (cached.promise) await cached.promise;
       return this.discovery.get(provider.id) === cached ? cached : undefined;
     }
     const state: DiscoveryState = { fingerprint, expiresAt: 0 };
-    state.promise = this.fetchModels(provider.baseUrl, apiKey)
+    state.promise = this.fetchModels(provider.baseUrl, apiKey, gateway)
       .then((discovery) => {
         state.discovery = discovery;
         state.readAt = this.options.now?.() ?? Date.now();
@@ -398,7 +409,23 @@ export class CodexModelProviderCatalog {
     return this.discovery.get(provider.id) === state ? state : undefined;
   }
 
-  private async fetchModels(baseUrl: string, apiKey: string | undefined): Promise<Discovery> {
+  private async resolveGatewayFor(
+    provider: CodexModelProviderSettings,
+  ): Promise<CodexProviderGatewayRequest | undefined> {
+    if (!provider.headers?.length && !provider.queryParams?.length) return undefined;
+    try {
+      return await this.options.resolveGateway?.(provider);
+    } catch {
+      // A key that cannot be read leaves its header out, as Codex would.
+      return undefined;
+    }
+  }
+
+  private async fetchModels(
+    baseUrl: string,
+    apiKey: string | undefined,
+    gateway?: CodexProviderGatewayRequest,
+  ): Promise<Discovery> {
     const models: CodexProviderCatalogModel[] = [];
     const seen = new Set<string>();
     let after: string | undefined;
@@ -406,7 +433,7 @@ export class CodexModelProviderCatalog {
     for (;;) {
       pages += 1;
       const url = after ? `${baseUrl}/models?after=${encodeURIComponent(after)}` : `${baseUrl}/models`;
-      const body = await this.requestJson(url, { method: "GET" }, apiKey, MAX_MODELS_RESPONSE_BYTES);
+      const body = await this.requestJson(url, { method: "GET" }, apiKey, MAX_MODELS_RESPONSE_BYTES, gateway);
       const record = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
       const data = Array.isArray(record?.data) ? record.data : Array.isArray(body) ? body : [];
       let added = 0;
@@ -444,11 +471,12 @@ export class CodexModelProviderCatalog {
     apiKey: string | undefined,
   ): Promise<CodexModelProviderTestResult> {
     const startedAt = this.options.now?.() ?? Date.now();
+    const gateway = await this.resolveGatewayFor(provider);
     let models: CodexProviderCatalogModel[] = [];
     let modelPages: Pick<Discovery, "pages" | "truncated"> | undefined;
     let modelsError: string | undefined;
     try {
-      const discovery = await this.fetchModels(provider.baseUrl, apiKey);
+      const discovery = await this.fetchModels(provider.baseUrl, apiKey, gateway);
       models = discovery.models;
       modelPages = { pages: discovery.pages, truncated: discovery.truncated };
     } catch (error) {
@@ -501,7 +529,7 @@ export class CodexModelProviderCatalog {
           max_output_tokens: 256,
           store: false,
         }),
-      }, apiKey);
+      }, apiKey, MAX_RESPONSE_BYTES, runtime ? undefined : gateway);
       if (!hasCompletedTextResponse(response)) {
         throw new Error("The endpoint did not return a completed text response. Compatibility with Codex was not confirmed.");
       }
@@ -511,7 +539,7 @@ export class CodexModelProviderCatalog {
           requests += 1;
           return await this.requestJson(`${runtime?.baseUrl ?? provider.baseUrl}/responses`, {
             method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-          }, apiKey);
+          }, apiKey, MAX_RESPONSE_BYTES, runtime ? undefined : gateway);
         }, effort);
         discovery = { ok: true, model: probeModel, requests };
       } catch (error) {
@@ -545,7 +573,7 @@ export class CodexModelProviderCatalog {
           max_tokens: 16,
           stream: false,
         }),
-      }, apiKey);
+      }, apiKey, MAX_RESPONSE_BYTES, gateway);
       const chatParsed = parseChatCompletionsProbeResponse(chatResponse);
       if (!chatParsed.ok) {
         throw new Error("The endpoint did not return a chat completions choice.");
@@ -629,17 +657,22 @@ export class CodexModelProviderCatalog {
     init: RequestInit,
     apiKey: string | undefined,
     maxBytes = MAX_RESPONSE_BYTES,
+    gateway?: CodexProviderGatewayRequest,
   ): Promise<unknown> {
     const fetchImpl = this.options.fetch ?? globalThis.fetch;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const response = await fetchImpl(url, {
+      const response = await fetchImpl(withCodexProviderQueryParams(url, gateway?.query ?? []), {
         ...init,
         redirect: "error",
         signal: controller.signal,
         headers: {
           accept: "application/json",
+          // With its own key, the provider's Authorization is that key; a
+          // gateway Authorization would be merged into the same header.
+          ...Object.fromEntries(Object.entries(gateway?.headers ?? {})
+            .filter(([name]) => !apiKey || !isCodexProviderAuthorizationHeader({ name }))),
           ...(init.headers as Record<string, string> | undefined),
           ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
         },
@@ -649,6 +682,9 @@ export class CodexModelProviderCatalog {
         throw new Error(`HTTP ${response.status}${describeErrorBody(text)}`);
       }
       return text ? JSON.parse(text) as unknown : undefined;
+    } catch (error) {
+      // A gateway can echo a request header into its error body.
+      throw redactGatewayValues(error, gateway);
     } finally {
       clearTimeout(timer);
     }
@@ -749,6 +785,45 @@ function describeErrorBody(text: string): string {
 /** A word of error text, masking characters and ellipses included. */
 const ERROR_TEXT_TOKEN = /[\p{L}\p{N}_*.\u2026-]+/gu;
 
+/** Names only: a header value never enters the cache key or a log. */
+function gatewayFingerprint(gateway: CodexProviderGatewayRequest | undefined): string {
+  if (!gateway) return "";
+  return [
+    ...Object.keys(gateway.headers).sort().map((name) => `h:${name}`),
+    ...gateway.query.map(([name, value]) => `q:${name}=${value}`),
+  ].join("\u0001");
+}
+
+/**
+ * A gateway can echo a request header into its error body. Every header
+ * value is removed whole; a credential header's credential, without its auth
+ * scheme, is also removed in every form `redactSecret` catches for a key.
+ */
+function redactGatewayValues(error: unknown, gateway: CodexProviderGatewayRequest | undefined): unknown {
+  if (!gateway || !(error instanceof Error)) return error;
+  let message = error.message;
+  for (const [name, value] of Object.entries(gateway.headers)) {
+    if (value.length >= 4) message = message.split(value).join("[redacted]");
+    if (looksLikeCredential(name, value)) {
+      const credential = value.slice(codexProviderHeaderAuthScheme(value)?.length ?? 0).trim();
+      message = redactKeyRuns(message, credential, "[redacted]");
+    }
+  }
+  return message === error.message ? error : new Error(message);
+}
+
+/** Every word of `text` that holds any 4-character run of `key` becomes `mark`. */
+function redactKeyRuns(text: string, key: string, mark: string): string {
+  if (key.length < 4) return text;
+  const runs = new Set(Array.from({ length: key.length - 3 }, (_, index) => key.slice(index, index + 4)));
+  return text.split(key).join(mark).replace(ERROR_TEXT_TOKEN, (word) => {
+    for (let index = 0; index + 4 <= word.length; index += 1) {
+      if (runs.has(word.slice(index, index + 4))) return mark;
+    }
+    return word;
+  });
+}
+
 /**
  * An endpoint's error text can quote the key it was sent: whole, cut short,
  * or masked (`abcd****wxyz`, `...wxyz9`). Before the text reaches a window,
@@ -756,17 +831,7 @@ const ERROR_TEXT_TOKEN = /[\p{L}\p{N}_*.\u2026-]+/gu;
  * becomes `[key]`, as does any word shaped like an API key.
  */
 function redactSecret(text: string, apiKey: string | undefined): string {
-  let redacted = text;
-  if (apiKey && apiKey.length >= 4) {
-    redacted = redacted.split(apiKey).join("[key]");
-    const runs = new Set(Array.from({ length: apiKey.length - 3 }, (_, index) => apiKey.slice(index, index + 4)));
-    redacted = redacted.replace(ERROR_TEXT_TOKEN, (word) => {
-      for (let index = 0; index + 4 <= word.length; index += 1) {
-        if (runs.has(word.slice(index, index + 4))) return "[key]";
-      }
-      return word;
-    });
-  }
+  let redacted = apiKey ? redactKeyRuns(text, apiKey, "[key]") : text;
   redacted = redacted.replace(/\b(?:sk|pk|rk|key)-[A-Za-z0-9_*.-]{6,}/gu, "[key]");
   return redacted.slice(0, MAX_ERROR_LENGTH);
 }

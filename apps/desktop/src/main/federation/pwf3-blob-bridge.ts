@@ -116,7 +116,7 @@ export class BlobBridge {
             },
           });
           opened = true;
-          session.send(frame);
+          void session.sendStream(frame).catch(finish);
         });
       }
     } catch (error) {

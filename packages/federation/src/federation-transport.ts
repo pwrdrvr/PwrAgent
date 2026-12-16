@@ -357,6 +357,7 @@ type FederationSocketMessage =
   | FederationSocketEnvelopeMessage;
 
 export type FederationGatewayConnection = {
+  streamBarrier?: boolean;
   remoteAddress?: string;
   localAddress?: string;
   via?: FederationConnectionVia;
@@ -1402,6 +1403,7 @@ export class FederationGatewayWebSocketServer {
 }
 
 export type FederationClientWebSocketClient = {
+  streamBarrier?: boolean;
   /** Start delivery after the caller installs its authenticated connection. Idempotent. */
   startReceiving: () => void;
   peerDirectoryPaging?: boolean;
@@ -2259,8 +2261,7 @@ function decodeFederationBlobSocketPayload(
   }
 }
 
-/** @internal Narrow wire-codec seam for protocol conformance tests. */
-export const federationTransportCodecForTest = {
+export const federationEnvelopeCodec = {
   encodeEnvelope(envelope: FederationProtocolEnvelope): Buffer {
     return encodeFederationSocketPayload({ kind: "envelope", envelope });
   },
@@ -2269,6 +2270,8 @@ export const federationTransportCodecForTest = {
     return decoded?.kind === "envelope" ? decoded.envelope : undefined;
   },
 };
+
+export const federationTransportCodecForTest = federationEnvelopeCodec;
 
 class FederationFrameAuthenticationError extends Error {
   constructor() {

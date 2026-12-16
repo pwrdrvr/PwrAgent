@@ -2,6 +2,7 @@ import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-pro
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CodexSkillProfilesSettings, type SkillProfileDirectory } from "./CodexSkillProfilesSettings";
+import { CodexSharedHistoryField } from "./CodexProfileFields";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   buildProviderPickerEntries,
@@ -247,6 +248,7 @@ export function ModelsSettings(props: {
   onRefresh: () => Promise<void>;
   onSaveCodexPath: (path: string) => Promise<void>;
   onSaveCodexProfile: (profile: string) => Promise<void>;
+  onSaveCodexAuthOverlay?: (enabled: boolean) => Promise<unknown>;
   onSaveProviderDefaults: (
     defaults: Record<string, DesktopProviderModelDefaults>,
   ) => Promise<void>;
@@ -871,6 +873,14 @@ export function ModelsSettings(props: {
               </div>
             }
           />
+          {props.onSaveCodexAuthOverlay ? (
+            <CodexSharedHistoryField
+              disabled={props.saving}
+              setting={codex.authOverlay ?? { value: false, source: "default" }}
+              status={codex.authOverlayStatus}
+              onChange={props.onSaveCodexAuthOverlay}
+            />
+          ) : null}
         </div>
       </SettingsSection>
   );

@@ -508,6 +508,11 @@ export class LiveNavigationIndex {
     return this.snapshot!;
   }
 
+  /** The last published rows can indicate a pin even during startup discovery. */
+  readPublished(): NavigationQueryIndex | undefined {
+    return this.snapshot;
+  }
+
   /** Return the published snapshot immediately only when it is complete, settled, and current. */
   readSettled(displayCaller?: string): NavigationQueryIndex | undefined {
     const index = this.snapshot;

@@ -1,7 +1,9 @@
 import { addAbortListener } from "node:events";
 import { mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { resolveActiveProfileDir, resolveBootstrapProfileDir } from "../profile";
+import { getOptionalOwnerHostServices } from "../owner-host";
+import { resolveActiveProfileDir, resolveActiveProfileName, resolveBootstrapProfileDir } from "../profile";
 import { getAppStateMode } from "../storage/desktop-runtime-storage";
 import { withAntigravityModelCatalog } from "./acp-capability-freshness.js";
 import { acpDiscoveryActionRequiredMessage } from "./acp-discovery-error.js";
@@ -19,6 +21,7 @@ export type AcpRuntimeCapabilityProbeOptions = {
   baseEnv?: NodeJS.ProcessEnv;
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  enforceOpenCodeRuntimeConfig?: boolean;
   resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
   /** Revision of the rows `resolveProviderEnvOverlay` applies, stamped on a successful probe's record. */
   providerEnvRevision?: string;
@@ -130,6 +133,9 @@ export async function probeAcpRuntimeCapabilities(
       ...(options?.resolveOpenCodeRuntimeConfig
         ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
         : {}),
+      ...(options?.enforceOpenCodeRuntimeConfig
+        ? { enforceOpenCodeRuntimeConfig: true }
+        : {}),
       ...(options?.resolveProviderEnvOverlay
         ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
         : {}),
@@ -214,6 +220,18 @@ export async function ensureAcpHelperWorkspace(): Promise<string> {
 }
 
 async function ensureProfileStateDirectory(name: string): Promise<string> {
+  if (getOptionalOwnerHostServices()?.runtimePolicy) {
+    // Outpost policy denies ACP access to `$PWRAGENT_HOME/profiles/**`; keep
+    // capability-discovery and helper working directories outside that tree.
+    const directory = path.join(
+      os.tmpdir(),
+      "pwragent-outpost-acp",
+      resolveActiveProfileName(),
+      name,
+    );
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    return directory;
+  }
   const directory = path.join(
     getAppStateMode() === "bootstrap"
       ? resolveBootstrapProfileDir()

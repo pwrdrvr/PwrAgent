@@ -17,6 +17,7 @@ export const FEDERATION_INVITE_VERSION = 1;
 export const FEDERATION_TRANSPORT_VERSION = 1;
 
 export const FEDERATION_CAPABILITIES = [
+  "pwf3_ready_v1",
   "remote_window",
   "thread_navigation",
   "navigation_snapshot_deltas",

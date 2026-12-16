@@ -29805,7 +29805,7 @@ describe("Composer", () => {
     expect(textbox).toHaveValue("");
   });
 
-  it("leaves an unknown pasted thread-shaped id as plain text", async () => {
+  it.each(["019f0000-0000-7000-8000-000000000000", "codex:latest"])("leaves an unknown pasted thread-shaped id as plain text (%s)", async (unknownId) => {
     const currentThread: NavigationThreadSummary = {
       id: "thread-1",
       title: "Current thread",
@@ -29828,7 +29828,6 @@ describe("Composer", () => {
       </ThreadLinkProvider>,
     );
 
-    const unknownId = "019f0000-0000-7000-8000-000000000000";
     fireEvent.paste(screen.getByLabelText("Reply"), {
       clipboardData: {
         files: [],

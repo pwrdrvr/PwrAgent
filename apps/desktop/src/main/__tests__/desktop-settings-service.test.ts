@@ -283,7 +283,7 @@ describe("DesktopSettingsService", () => {
     const read = async () => (await service.readSettingsProjection()).federation.protocolMode;
     expect(await read()).toEqual({ value: "legacy", source: "default" });
     expect(fs.readFileSync(configPath, "utf8")).toBe(original);
-    for (const protocolMode of ["experimental_v3", "force_legacy"] as const) {
+    for (const protocolMode of ["experimental_v3", "auto", "force_legacy"] as const) {
       await service.writeConfigPatchTargeted({ federation: { protocolMode } });
       expect(await read()).toEqual({ value: protocolMode, source: "config" });
       expect(service.readFederationConfig().protocolMode).toBe(protocolMode);

@@ -10,7 +10,7 @@ import { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
-const ceiling = 1n | 64n | 128n | 512n;
+const ceiling = 1n | 2n | 64n | 128n | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
 
@@ -90,9 +90,10 @@ export class ProductionPolicy {
     }
   }
 
-  build(settings: Settings, id: string, directory: string, hosts: string[], restrict: (pin: Pin) => Pin) {
+  build(settings: Settings, id: string, directory: string, hosts: string[],
+    restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>) {
     const state = settings.readSecretStorageState?.();
-    if (!state?.available || !state.encrypted || state.backend !== "safeStorage") return;
+    if (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
     const path = (peer: string) => join(root, createHash("sha256").update(peer).digest("hex") + ".pin");
     const readPins = (): Pin[] => {
@@ -111,12 +112,16 @@ export class ProductionPolicy {
     const pins = () => {
       const cached = this.snapshots?.get(readPins);
       if (cached) return cached;
-      const current = readPins();
+      const trusted = trustedPeers?.();
+      const current = readPins().filter(pin => !trusted?.has(pin.id));
+      for (const pin of trusted?.values() ?? []) {
+        if (pin) current.push(pin);
+      }
       this.snapshots?.set(readPins, current);
       return current;
     };
     const enroll = async (peer: Enrollment) => {
-      if (peer.id === id || peer.key.length !== 32 || (peer.scopes & ~ceiling)) throw new Error("Invalid enrollment");
+      if (trustedPeers?.().has(peer.id) || peer.id === id || peer.key.length !== 32 || (peer.scopes & ~ceiling)) throw new Error("Invalid enrollment");
       mkdirSync(root, { recursive: true, mode: 0o700 });
       const tmp = join(root, randomUUID());
       writeFileSync(tmp, JSON.stringify({
@@ -148,7 +153,7 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 96n, profiles: new Map([[1, 1]]), scopes: ceiling, now: () => performance.now(),
+      features: 40n, profiles: new Map([[1, 1]]), scopes: ceiling, now: () => performance.now(),
       pins,
       subscribePins: listener => {
         this.listeners.add(listener);
@@ -163,7 +168,7 @@ export class ProductionPolicy {
         approve: (...args) => this.approval?.approve(...args) ?? Promise.resolve(false),
       },
       handle: async (frame, signal, session) => {
-        const handler = this.handlers.get(frame.lane);
+        const handler = this.handlers.get(frame.lane === 1 && frame.frameType === 8 ? 3 : frame.lane);
         if (!handler) throw new Error("Unsupported federation lane");
         signal.throwIfAborted();
         await handler(frame, signal, session);

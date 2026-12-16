@@ -179,8 +179,7 @@ describe("bundled Git runtime", () => {
       // The bundle's own git-lfs joins PATH inside PwrAgent's children only,
       // so finding it there would say nothing about the operator's shell.
       const bundled = path.dirname(bundledGitLfsExecutable());
-      expect(installedGitLfs({ PATH: bundled })).toBeUndefined();
-      expect(installedGitLfs({ PATH: root })).toBeUndefined();
+      expect(installedGitLfs({ PATH: [bundled, path.join(root, "empty")].join(path.delimiter) })).toBeUndefined();
       await writeFile(executable, "");
       expect(installedGitLfs({ PATH: [bundled, root].join(path.delimiter) })).toBe(executable);
     } finally {
@@ -199,6 +198,39 @@ describe("bundled Git runtime", () => {
       expect(installedGitLfs({ PATH: LAUNCHD_SEARCH_PATH, HOME: home })).toBeDefined();
     } finally {
       await rm(home, { force: true, recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("finds the operator's git-lfs through a Git environment PwrAgent built from launchd's PATH", async () => {
+    // PwrAgent's own Git environment puts the bundle ahead of whatever PATH it
+    // inherited. Built from launchd's, that PATH still came from no shell.
+    const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-launchd-home-")));
+    try {
+      await mkdir(path.join(home, "bin"));
+      await writeFile(path.join(home, "bin", "git-lfs"), "");
+      const env = bundledGitEnvironment({ PATH: LAUNCHD_SEARCH_PATH, HOME: home });
+      expect(installedGitLfs(env)).toBeDefined();
+      // The installed Git whose keychain helper the bundle borrows joins that
+      // PATH too, through its own helper directory.
+      const helpers = path.join(home, "Cellar", "git", "2.55.0", "libexec", "git-core");
+      expect(installedGitLfs({ ...env, PATH: [env.PATH, helpers].join(path.delimiter) })).toBeDefined();
+    } finally {
+      await rm(home, { force: true, recursive: true });
+    }
+  });
+
+  it("searches a Git helper directory the operator's own PATH carries", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-operator-git-core-")));
+    const helpers = path.join(root, "libexec", "git-core");
+    const executable = path.join(helpers, process.platform === "win32" ? "git-lfs.exe" : "git-lfs");
+    try {
+      // Only PwrAgent's borrowed helper directory is discounted, and only when
+      // deciding whether a shell built the PATH, never from the search.
+      await mkdir(helpers, { recursive: true });
+      await writeFile(executable, "");
+      expect(installedGitLfs({ PATH: [path.join(root, "bin"), helpers].join(path.delimiter) })).toBe(executable);
+    } finally {
+      await rm(root, { force: true, recursive: true });
     }
   });
 

@@ -29,6 +29,8 @@ Set action.workMode=worktree for Git work unless the instructions require a shar
 Give the child its task in the assigned checkout. Do not ask the child to create a worktree.
 Leave action.placement as sibling, the default: the new thread is filed beside this one, under this thread's parent. Use sub_thread only for work that belongs to this thread alone, and top_level for work unrelated to this thread's parent. Work for another project is always top-level.
 Set action.backend for a different registered provider, plus its model and reasoningEffort from list_instance_projects.
+Coordinators can use list_todos and resolve_todo with backend and threadId together to inspect or close cards on a local child or deeper descendant without waking it. Omit both for your own cards. When consolidating work, add the replacement card before dismissing duplicates. Keep review deferrals linked to cards in the same thread.
+
 Use update_todo with backend, model and reasoningEffort to change an existing handoff card. Empty optional fields restore inheritance: source settings for the same provider, destination defaults for a different provider.
 For a local child investigation that may produce a PR, register one parent wait with mode any and two conditions naming the child: marked_done and pr_terminal. Have the parent reassess outstanding work on the first report, merge, or closure. If the registered wait is still waiting, read the child once and mark the parent wait done with a summary if the child already explicitly reported completion.
 After create_instance_thread or send_message_to_thread on a connected peer, use manage_thread_dependencies with turn_completed only once the provider has started the intended turn. Set backend, threadId, target { scope: "remote", instanceId } and the provider turnId. Omit turnId only if the owner’s active or latest turn is the intended one. With queueStatus: "queued", turnId identifies a queue entry. Wait for confirmation of the actual started turn or arrange marked_done with the worker.
@@ -74,6 +76,15 @@ changing `base`) automatically creates or extends a native GitHub stack whenever
 stack from existing open PRs explicitly, use `create_pull_request_stack` with
 the PR numbers in bottom-first order. A chain detected from PR bases is
 registered when GitHub returns a stack number.
+
+On GitLab, call `publish_stack_layer` from the upper MR's owning worktree
+thread. Pass the upper MR as `number`, the open lower MR as `parentNumber`, and
+its approved upper head as `expectedHeadSha`. PwrAgent tracks the relationship,
+replays the upper branch, updates its MR target, and pushes with an exact lease.
+For a new MR from an already pushed branch, `create_pull_request` takes the
+lower MR's source branch as `base`. `create_pull_request_stack` registers GitHub
+stacks. GitLab detects stacks from MR target branches.
+
 Merge a stacked PR only after its lower layers have merged and
 its base is trunk. Follow the thread's `prAutomation.guidance` for its position
 and merge prerequisites.

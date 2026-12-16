@@ -735,6 +735,65 @@ export async function loadLocalNavigationQueryIndex(params: {
   return readNavigationQueryIndex(params, params.archiveDisplay ? new ArchiveDisplayDemand(params.callerReason) : undefined);
 }
 
+/** Creation needs authority to infer that a project's Unpinned section is empty. */
+export async function readCreationNavigationIndex(
+  registry: DesktopBackendRegistry,
+  signal: AbortSignal,
+  viewerPins?: Pick<NavigationViewerProjection, "prepare">,
+): Promise<NavigationQueryIndex | undefined> {
+  if (registry.getStartupProviderRefreshStatus()?.state === "checking") {
+    const ready = Promise.withResolvers<void>();
+    const check = () => {
+      if (registry.getStartupProviderRefreshStatus()?.state !== "checking") ready.resolve();
+    };
+    const unsubscribe = registry.onEvent(check);
+    try {
+      check();
+      signal.throwIfAborted();
+      await waitForSidebarRead(ready.promise, signal);
+    } finally {
+      unsubscribe();
+    }
+  }
+
+  const overlay = getDesktopOverlayStore();
+  for (;;) {
+    signal.throwIfAborted();
+    const checkpoint = registry.navigationDirectoryScope.checkpoint();
+    const version = navigationIndexVersion(registry, overlay, false);
+    const viewerVersion = viewerPins && overlay.readViewerNavigationSourceVersion?.();
+    const owner = liveOwners.get(registry);
+    const live = owner?.overlay === overlay ? owner.scopes.get("all")?.reference.deref() : undefined;
+    const settled = live && liveVisibilityCheckpoints.get(live) === checkpoint
+      ? await waitForSidebarRead(live.readComplete(), signal) : undefined;
+    const index = settled ?? await loadLocalNavigationQueryIndex({ registry, callerReason: "created-thread-visibility", signal });
+    const project = index.coverage?.state === "complete" && viewerPins
+      ? await waitForSidebarRead(viewerPins.prepare(), signal) : undefined;
+    if (checkpoint === registry.navigationDirectoryScope.checkpoint()
+      && version === navigationIndexVersion(registry, overlay, false)
+      && (!viewerPins || viewerVersion === overlay.readViewerNavigationSourceVersion?.())) {
+      if (index.coverage?.state !== "complete") return undefined;
+      return project ? project(index) : index;
+    }
+    // A membership or placement change overtook the observation. The next
+    // read joins the pool at the new revision, within the original deadline.
+  }
+}
+
+/** Published sidebar rows can indicate a pin without waiting for provider coverage. */
+export async function readPublishedCreationNavigationIndex(
+  registry: DesktopBackendRegistry,
+  signal: AbortSignal,
+  viewerPins?: Pick<NavigationViewerProjection, "prepare">,
+): Promise<NavigationQueryIndex | undefined> {
+  const owner = liveOwners.get(registry);
+  const index = owner?.overlay === getDesktopOverlayStore()
+    ? owner.scopes.get("all")?.reference.deref()?.readPublished() : undefined;
+  if (!index || !viewerPins) return index;
+  const project = await waitForSidebarRead(viewerPins.prepare(), signal);
+  return project(index);
+}
+
 async function readNavigationQueryIndex(
   params: Parameters<typeof loadLocalNavigationQueryIndex>[0],
   display?: ArchiveDisplayDemand,
@@ -768,7 +827,8 @@ async function readNavigationQueryIndex(
   const sourceVersion = navigationIndexVersion(registry, overlayStore, Boolean(params.viewer));
   // Named connections use separate stores, outside the overlay's SQLite version.
   const summaryRevision = backend === "all" || backend === "codex" ? registry.navigationDirectoryScope?.summaryCheckpoint() : undefined;
-  const version = `${sourceVersion}|${readMessagingBindingsRevision()}|${summaryRevision ?? 0}`;
+  const membershipRevision = publishesSidebar ? registry.navigationDirectoryScope?.checkpoint() : undefined;
+  const version = `${sourceVersion}|${readMessagingBindingsRevision()}|${summaryRevision ?? 0}|${membershipRevision ?? 0}`;
   return reads.read(key, async (signal, checkpoint, previous, limitReuseTo, archiveDisplay) => {
     let navigationChanged = false;
     let stackPrScope: StackPrRelevanceScope | undefined;
@@ -1703,6 +1763,7 @@ async function projectDirectories(index: ReturnType<ReturnType<typeof getDesktop
 type LiveScope = { live?: LiveNavigationIndex; reference: WeakRef<LiveNavigationIndex>; bytes: number; unsubscribe: () => void };
 type LiveOwner = { overlay: ReturnType<typeof getDesktopOverlayStore>; scopes: Map<AppServerBackendScope, LiveScope> };
 const liveOwners = new WeakMap<DesktopBackendRegistry, LiveOwner>();
+const liveVisibilityCheckpoints = new WeakMap<LiveNavigationIndex, number>();
 
 // A single oversized inventory can finish serving its readers and background
 // verification. Neither the registry listener nor the reuse slot keeps it alive.
@@ -1829,6 +1890,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       return (index, edit) => {
         if (latestVisibilityScanByRegistry.get(registry) !== observedAt || version !== overlay.readOwnerNavigationSourceVersion?.()
           || registry.navigationDirectoryScope?.checkpoint() !== fence) return;
+        if (index.coverage?.state === "complete" && fence !== undefined) liveVisibilityCheckpoints.set(live, fence);
         if (index.coverage?.state === "complete" && edit && fence !== undefined
           && registry.navigationDirectoryScope.rememberLifecycle(fence, edit.row, edit.directory?.key, edit.added)) {
           registry.rememberNavigationVisibilityIndex?.(index, edit);
