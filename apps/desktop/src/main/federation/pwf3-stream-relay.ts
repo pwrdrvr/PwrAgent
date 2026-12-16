@@ -60,7 +60,10 @@ export class StreamRelay {
     const legs = other ? [leg, other] : [leg];
     const signals = legs.map(({ session }) => session.streamSignal(scope(kind)));
     const abort = () => stop();
+    let stopped = false;
     const stop = (skip?: Session) => {
+      if (stopped) return;
+      stopped = true;
       for (const signal of signals) signal.removeEventListener("abort", abort);
       for (const { session, id } of legs) {
         if (!this.routes.get(session)?.delete(id)) continue;
@@ -101,6 +104,7 @@ export class StreamRelay {
     if (!binding) return;
     const pty = frame.frameType <= 2 || frame.frameType === 6;
     if (pty !== (binding.kind === "relay.pty") || !binding.allowed()) return binding.stop();
+    if (frame.frameType === 6 && frame.payload.length) return binding.stop();
     if (frame.frameType === 6 || frame.frameType === 5) return binding.stop(session);
     if (!binding.other) return binding.peer;
     const { session: next, id } = binding.other;
@@ -117,7 +121,9 @@ export class StreamRelay {
     const stop = this.bind({ session, id }, peer, kind, () =>
       this.host.full(peer) && this.host.full(session.peer!) && routing.next(peer) === session.peer);
     try {
-      return await this.request({ session, id }, kind, peer, [routing.local], 5000, session.signal);
+      const remote = await this.request({ session, id }, kind, peer, [routing.local], 5000, session.signal);
+      if (this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_PEER_DISCONNECTED);
+      return remote;
     } catch (cause) {
       stop();
       throw cause;
@@ -191,7 +197,7 @@ export class StreamRelay {
       stop = this.bind({ session, id }, source, kind, allowed, other);
       const remote = other ? await this.request(other, kind, target, [...path, routing.local], uint(rpc.get(2)), signal) : id;
       signal.throwIfAborted();
-      if (!allowed()) throw error(E.ERR_SCOPE_DENIED);
+      if (!allowed() || this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
       session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(remote) });
     } catch (cause) {
       stop?.();

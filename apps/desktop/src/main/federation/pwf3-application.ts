@@ -31,7 +31,8 @@ interface Host {
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   todos: AuthorizedInventory["todos"];
   dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => ReturnType<AuthorizedInventory["dependencies"]>;
-  commit(peer: string, envelope: FederationBlobChunkEnvelope): Promise<void>;
+  commit(peer: string, envelope: FederationBlobChunkEnvelope,
+    forwardBlob: (hop: string, envelope: FederationBlobChunkEnvelope) => Promise<void>): Promise<void>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
   directory(peer: string): FederationPeerSummary[];
@@ -82,7 +83,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     }
     const authorize = () => host.full(from) && host.full(source) && routing.source(source, from);
     const capabilities = authorize();
-    if (!capabilities?.includes("thread_navigation")) return reject();
+    if (!capabilities || !capabilities.includes("thread_navigation")) return reject();
     if (target === routing.local) {
       const owner = collections(source, capabilities, () => host.directory(source).map(entry));
       const result = await get(session).navigation.serve(source, owner)(request, signal, page);
@@ -130,7 +131,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const removeEvents = policy.registerPwf3LaneHandler(3, async (frame, signal, session) => {
     await get(session).navigation.handle(frame, signal);
   });
-  const streams = policy.attachStreams(async (session, event, signal, peer) => {
+  const streams: ReturnType<ProductionPolicy["attachStreams"]> = policy.attachStreams(async (session, event, signal, peer) => {
     const { terminals, tunnels, outputs, upstream } = get(session);
     if (!get(session).legacy || !host.full(peer)) throw new Error("Remote stream denied");
     const { streamId } = event;
@@ -211,7 +212,18 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         const envelope = federationEnvelopeCodec.decodeEnvelope(Buffer.concat(chunks, size));
         if (!allowed() || envelope?.kind !== "blob_chunk") throw new Error("Invalid staged blob");
         if (envelope.purpose === "file_push" && !host.permissions().filePush) throw new Error("File push disabled");
-        await get(session).link.commitBlob(envelope, size, () => host.commit(session.peer!, envelope));
+        // Only the router authorizes the origin, purpose and next hop. Keep
+        // the incoming grant alive through the downstream barrier, without
+        // parking staged bytes in the ordinary envelope queue.
+        await get(session).link.commitBlob(envelope, size, () => host.commit(session.peer!, envelope, async (hop, chunk) => {
+          const next = byPeer.get(hop);
+          if (!next || next === session || !host.full(hop)) throw new Error("Blob relay unavailable");
+          signal.throwIfAborted();
+          const bytes = federationEnvelopeCodec.encodeEnvelope(chunk);
+          if (bytes.length > 4 * 1024 * 1024) throw new Error("Blob relay stage too large");
+          await streams.blobs.push(next, next.allocateRpcId(), bytes, signal);
+          get(next).link.sent(chunk, bytes.length);
+        }));
       },
     };
   }, (session, frame) => realtime.forward(session, frame));

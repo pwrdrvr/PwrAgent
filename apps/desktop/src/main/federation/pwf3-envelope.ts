@@ -131,7 +131,11 @@ export class EnvelopeLink {
         else await ack;
       }
     }
-    this.callbacks.onEnvelopeTransfer?.({ direction: "sent", envelope, byteCount: bytes.length, dataByteCount: bytes.length });
+    this.sent(envelope, bytes.length);
+  }
+
+  sent(envelope: Envelope, size: number) {
+    this.callbacks.onEnvelopeTransfer?.({ direction: "sent", envelope, byteCount: size, dataByteCount: size });
   }
 
   async handle(frame: Pwf3Frame, signal: AbortSignal) {

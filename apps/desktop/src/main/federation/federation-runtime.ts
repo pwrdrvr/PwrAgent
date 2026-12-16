@@ -6329,6 +6329,7 @@ export class DesktopFederationRuntime {
                 return router.getConnection(id) ? id : this.nextHopPeerId(id);
               },
               source: (id, via) => {
+                if (!router.getConnection(via)?.capabilities.includes("gateway_relay")) return;
                 if (id !== via && !this.authenticatesRelayedOrigin(id, via)) return;
                 const peer = this.navigationPeer(id);
                 if (peer?.status !== "connected") return;
@@ -6351,8 +6352,8 @@ export class DesktopFederationRuntime {
               }
               return undefined;
             },
-            commit: async (sourcePeerId, envelope) => {
-              const result = await router.routeEnvelope({ sourcePeerId, envelope });
+            commit: async (sourcePeerId, envelope, forwardBlob) => {
+              const result = await router.routeEnvelope({ sourcePeerId, envelope, forwardBlob });
               if (result.status === "rejected") throw new Error(result.message);
             },
             connected: connection => this.registerGatewayConnection(connection),
