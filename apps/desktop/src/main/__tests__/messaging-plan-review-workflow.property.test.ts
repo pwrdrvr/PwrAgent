@@ -488,3 +488,64 @@ it("keeps plan cards in step with the transcript across taps, replies and restar
     { numRuns: Number(process.env.MBT_RUNS ?? 5) },
   );
 });
+
+/**
+ * Store reads a turn start costs: each conversation bound to the thread
+ * closes its own card, reading it once. Reading every open card on the
+ * thread for each conversation made it quadratic in conversations.
+ */
+async function closeReadsForBindings(count: number): Promise<number> {
+  const bindings = Array.from({ length: count }, (_, index) => ({ ...bindingFor(0), id: `binding-${index}` }));
+  const stored = new Map<string, MessagingPendingIntentRecord>();
+  let reads = 0;
+  const plan: AppServerThreadPlanEntry = { type: "plan", id: "plan-1", createdAt: 1, markdown: "## Plan", steps: [] };
+  const host = {
+    deliver: async (intent: MessagingSurfaceIntent) => ({
+      channel: "telegram" as const,
+      deliveredAt: 1,
+      outcome: "presented" as const,
+      surface: { channel: "telegram" as const, id: `surface:${intent.id}` },
+    }),
+    deliverArtifactForBinding: async () => {},
+    storePendingIntent: async (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord) => {
+      const record: MessagingPendingIntentRecord = {
+        id: intent.id, bindingId: binding?.id, intent, allowedActorIds: ["operator"], createdAt: 1, expiresAt: 1_000_000,
+      };
+      stored.set(record.id, record);
+      return record;
+    },
+    newIntentId: (prefix: string) => prefix,
+    requirePermission: async () => true,
+    requireRemoteScopeForBinding: async () => true,
+    startPreparedInput: async () => "started" as const,
+  } satisfies MessagingPlanReviewHost;
+  const workflow = new MessagingPlanReviewWorkflow({
+    store: {
+      getBinding: async (id) => bindings.find((binding) => binding.id === id),
+      getPendingIntent: async (id) => {
+        reads += 1;
+        return stored.get(id);
+      },
+      upsertPendingIntent: async (record) => {
+        stored.set(record.id, record);
+        return record;
+      },
+      deletePendingIntent: async (id) => {
+        stored.delete(id);
+      },
+    },
+    backend: { readThreadPendingPlan: async () => plan },
+    now: () => 1,
+    logger: {},
+    host: () => host,
+  });
+  for (const binding of bindings) await workflow.present(plan, binding);
+  reads = 0;
+  for (const binding of bindings) await workflow.closeForThread(binding);
+  expect(stored.size).toBe(0);
+  return reads;
+}
+
+it.each([1, 2, 4, 8])("reads each of %i conversations' cards once when a turn starts", async (count) => {
+  expect(await closeReadsForBindings(count)).toBe(count);
+});

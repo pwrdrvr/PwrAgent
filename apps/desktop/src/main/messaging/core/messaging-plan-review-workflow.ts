@@ -62,6 +62,7 @@ export interface MessagingPlanReviewContext {
 }
 
 type PlanReviewDecision = "approved" | "changes-requested";
+type OpenPlanCard = { readonly bindingId: string; readonly planKey: string };
 
 /** The card that reviews a proposed plan, as a questionnaire every provider draws. */
 export function buildPlanReviewIntent(params: {
@@ -108,8 +109,11 @@ export function planReviewIntentId(bindingId: string, planId: string): string {
  */
 export class MessagingPlanReviewWorkflow {
   private readonly presentedKeys = new Set<string>();
-  /** Cards this process presented and has not closed, by thread: each card's plan key. */
-  private readonly openCardIdsByThreadKey = new Map<string, Map<string, string>>();
+  /**
+   * Cards this process presented and has not closed, by thread: each card's
+   * conversation and plan, so a turn start reads only the cards it closes.
+   */
+  private readonly openCardIdsByThreadKey = new Map<string, Map<string, OpenPlanCard>>();
   /**
    * One change at a time to a plan's cards: a stage change, a decision's
    * retirement or restoration, a close. None is held across sending the
@@ -165,7 +169,7 @@ export class MessagingPlanReviewWorkflow {
     }
     const threadKey = threadKeyForBinding(binding);
     // A newer proposal replaces any card still open for this binding.
-    await this.closeOpenCards(threadKey, (record) => record.bindingId === binding.id);
+    await this.closeOpenCards(threadKey, binding.id);
 
     await this.context.host().deliverArtifactForBinding({
       artifact: artifactFromPlanEntry(plan),
@@ -212,7 +216,7 @@ export class MessagingPlanReviewWorkflow {
    * it. Either way it no longer waits, as desktop's card shows.
    */
   async closeForThread(binding: MessagingBindingRecord): Promise<void> {
-    await this.closeOpenCards(threadKeyForBinding(binding), (record) => record.bindingId === binding.id);
+    await this.closeOpenCards(threadKeyForBinding(binding), binding.id);
   }
 
   async handleAction(
@@ -406,22 +410,15 @@ export class MessagingPlanReviewWorkflow {
     return { binding, card, review };
   }
 
-  private async closeOpenCards(
-    threadKey: string,
-    matches: (record: MessagingPendingIntentRecord) => boolean,
-  ): Promise<void> {
+  private async closeOpenCards(threadKey: string, bindingId: string): Promise<void> {
     const open = this.openCardIdsByThreadKey.get(threadKey);
     if (!open) return;
-    for (const [id, planKey] of [...open]) {
-      await this.withPlanLock(planKey, async () => {
-        const record = await this.readCard(id);
-        if (!record) {
-          open.delete(id);
-          return;
-        }
-        if (!matches(record)) return;
+    for (const [id, card] of [...open]) {
+      if (card.bindingId !== bindingId) continue;
+      await this.withPlanLock(card.planKey, async () => {
         open.delete(id);
-        await this.close(record);
+        const record = await this.readCard(id);
+        if (record) await this.close(record);
       });
     }
     if (open.size === 0 && this.openCardIdsByThreadKey.get(threadKey) === open) {
@@ -485,8 +482,8 @@ export class MessagingPlanReviewWorkflow {
 
   private rememberOpenCard(binding: MessagingBindingRecord, id: string, planKey: string): void {
     const threadKey = threadKeyForBinding(binding);
-    const open = this.openCardIdsByThreadKey.get(threadKey) ?? new Map<string, string>();
-    open.set(id, planKey);
+    const open = this.openCardIdsByThreadKey.get(threadKey) ?? new Map<string, OpenPlanCard>();
+    open.set(id, { bindingId: binding.id, planKey });
     this.openCardIdsByThreadKey.set(threadKey, open);
   }
 
