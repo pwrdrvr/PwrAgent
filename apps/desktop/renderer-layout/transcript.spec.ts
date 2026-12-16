@@ -1819,7 +1819,10 @@ for (const useWindow of [false, true]) {
     await page.mouse.move(1_500, 1_500);
     const underHiddenRow = await scroller.evaluate((element) => {
       const box = element.getBoundingClientRect();
-      const hit = document.elementFromPoint(box.left + 30, box.bottom - 14);
+      // 14px into the rows, past the scroller's left padding, which grows
+      // to make room for the turn outline in a narrow pane.
+      const padding = Number.parseFloat(getComputedStyle(element).paddingLeft);
+      const hit = document.elementFromPoint(box.left + padding + 14, box.bottom - 14);
       return {
         inRow: Boolean(hit?.closest(".transcript-message__answer-actions")),
         inAnswer: Boolean(hit?.closest('[data-entry-id="long-answer"]')),

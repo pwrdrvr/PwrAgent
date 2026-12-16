@@ -121,6 +121,24 @@ import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
 import type { AsyncQuestionDraft } from "./async-question-drafts";
 import type { TranscriptWindowRow } from "./transcript-window-navigation";
 import { TranscriptVirtualRows } from "./TranscriptVirtualRows";
+import { TranscriptTurnOutline } from "./TranscriptTurnOutline";
+import { TranscriptNewLinePill } from "./TranscriptNewLinePill";
+import { mountedRowOffset, readReadingPosition, TURN_LANDING_INSET_PX } from "./turn-outline-dom";
+import { isEditableTarget } from "../../lib/keyboard-accel";
+import { keydownMatchesAction } from "../../lib/keybindings-store";
+import { threadHotkeyFocusContext } from "../navigation/thread-action-hotkeys";
+import {
+  finalizeTurnOutline,
+  scanTurnOutline,
+  selectCurrentTurn,
+  stabilizeTurnOutline,
+  stepTurnIndex,
+  TURN_OUTLINE_MIN_TURNS,
+  type TurnOutlineItem,
+  type TurnOutlineScan,
+} from "./turn-outline";
+import { scanUnreadBoundary, type UnreadBoundaryScan } from "./unread-boundary";
+import { useUnreadVisitWatermark } from "./useUnreadVisitWatermark";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
 import {
@@ -143,6 +161,10 @@ import { readRendererSequence } from "./live-transcript-activity";
 import { PendingMessageBody, usePendingMarkdownPreview, usePendingMessagePosition } from "./usePendingMarkdownPreview";
 
 type TranscriptListProps = {
+  /**
+   * The open thread. PR chips read it, and the "New" line reads its unread
+   * watermark when the visit opens it (`useUnreadVisitWatermark`).
+   */
   prContextThread?: NavigationThreadSummary;
   /**
    * Rewind controls: the prompts a rewind can target, the stable opener, why
@@ -305,6 +327,11 @@ type TranscriptListProps = {
   quoteThreadKey?: string;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
+  /**
+   * Draws the "New" line above the first row after this seen watermark, in
+   * place of the one read from `prContextThread`.
+   */
+  unreadWatermark?: number;
 };
 
 type ScrollSnapshot = {
@@ -327,6 +354,8 @@ const LEGACY_BOTTOM_THRESHOLD_PX = 24;
 const BOTTOM_ROUNDING_PX = 1;
 // Frames without a re-pin before an explicit jump stops holding the bottom.
 // A running smooth scroll delivers movement every frame until it ends.
+// When a browser without `scrollend` checks a jump's landing.
+const TURN_JUMP_SETTLE_MS = 700;
 const HOLD_QUIET_FRAMES = 2;
 const LOAD_OLDER_THRESHOLD_PX = 160;
 // Callers that do not need skill links should not invalidate every memoized
@@ -1323,14 +1352,19 @@ export function TranscriptList(props: TranscriptListProps) {
     items: WorkPhaseRows["items"];
     rows: TranscriptWindowRow[];
     counts: { occurrences: Map<string | number, number>; groupOccurrences: Map<string, number>; length: number };
+    positions: Map<string, number>;
   }>(undefined);
   const rowSnapshot = useMemo(() => {
     const prior = rowCache.current;
     const append = prior && prior.counts.length === prior.items.length && isRecordedTranscriptAppend(prior.items, transcriptRenderItems);
     const counts = append ? prior.counts : { occurrences: new Map<string | number, number>(), groupOccurrences: new Map<string, number>(), length: 0 };
     const { occurrences, groupOccurrences } = counts;
+    // Row id → index, extended on append like the counts. An older render
+    // can share the map; lookups check the index against its own row count.
+    const positions = append ? prior.positions : new Map<string, number>();
+    const offset = append ? prior.items.length : 0;
     const changed = append ? transcriptRenderItems.slice(prior.items.length) : transcriptRenderItems;
-    const added = changed.map(item => {
+    const added = changed.map((item, at) => {
       const key =
         item.type === "workPhaseGroup"
           ? item.rowKey
@@ -1347,8 +1381,10 @@ export function TranscriptList(props: TranscriptListProps) {
           : item.type === "turnArtifacts"
             ? item.turn
             : item.entry.turn;
+      const id = readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]);
+      positions.set(id, offset + at);
       return {
-        id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
+        id,
         key:
           item.type === "entry"
             ? JSON.stringify(["entry", item.entry.id, occurrence])
@@ -1362,10 +1398,59 @@ export function TranscriptList(props: TranscriptListProps) {
       };
     });
     counts.length = transcriptRenderItems.length;
-    return { items: transcriptRenderItems, counts, rows: append ? appendTranscriptSnapshot(prior.rows, added) : added };
+    return { items: transcriptRenderItems, counts, positions, rows: append ? appendTranscriptSnapshot(prior.rows, added) : added };
   }, [props.threadId, readingRowPrefix, transcriptRenderItems]);
   useLayoutEffect(() => { rowCache.current = rowSnapshot; }, [rowSnapshot]);
   const rows = rowSnapshot.rows;
+  // The row the "New" line sits above, by id: older pages prepend rows and
+  // move its index, and a moved index alone must not re-render every row.
+  // Both scans below resume on an append, as the rows do: a streamed append
+  // must not read the history above it.
+  const visitThread = props.prContextThread;
+  const visitWatermark = useUnreadVisitWatermark(
+    visitThread ? threadSummaryIdentityKey(visitThread) : undefined,
+    visitThread?.inbox,
+    visitThread?.linkedDirectories,
+  );
+  const unreadWatermark = props.unreadWatermark ?? visitWatermark;
+  const boundaryCache = useRef<{ items: WorkPhaseRows["items"]; scan: UnreadBoundaryScan }>(undefined);
+  const unreadBoundary = useMemo(() => {
+    const prior = boundaryCache.current;
+    const resume = prior && isRecordedTranscriptAppend(prior.items, transcriptRenderItems) ? prior.scan : undefined;
+    return { items: transcriptRenderItems, scan: scanUnreadBoundary(transcriptRenderItems, unreadWatermark, resume) };
+  }, [transcriptRenderItems, unreadWatermark]);
+  useLayoutEffect(() => { boundaryCache.current = unreadBoundary; }, [unreadBoundary]);
+  const unreadBoundaryIndex = unreadBoundary.scan.index;
+  const unreadBoundaryRowId = unreadBoundaryIndex === undefined ? undefined : rows[unreadBoundaryIndex]?.id;
+  const failedTurnIds = useMemo(
+    () => new Set((props.turnFailures ?? []).map(failure => failure.turnId)),
+    [props.turnFailures],
+  );
+  const waitingOnOperator = Boolean(props.pendingRequest || props.pendingMcpInteraction || props.pendingUserInput);
+  const turnScanCache = useRef<{ items: WorkPhaseRows["items"]; scan: TurnOutlineScan }>(undefined);
+  const turnScan = useMemo(() => {
+    const prior = turnScanCache.current;
+    const resume = prior && isRecordedTranscriptAppend(prior.items, transcriptRenderItems) ? prior.scan : undefined;
+    return { items: transcriptRenderItems, scan: scanTurnOutline(transcriptRenderItems, rows, resume) };
+  }, [rows, transcriptRenderItems]);
+  useLayoutEffect(() => { turnScanCache.current = turnScan; }, [turnScan]);
+  const committedTurnOutline = useRef<readonly TurnOutlineItem[]>(undefined);
+  // Keyed on the scan's arrays, not the scan: an append that changes no turn
+  // keeps them, and must not cost a pass over every turn.
+  const { turns: scannedTurns, failed: scannedFailures } = turnScan.scan;
+  const turnOutline = useMemo(
+    () => stabilizeTurnOutline(committedTurnOutline.current, finalizeTurnOutline(
+      { turns: scannedTurns, failed: scannedFailures },
+      { activeTurnId: props.activeTurnId, failedTurnIds, waitingOnOperator },
+    )),
+    [failedTurnIds, props.activeTurnId, scannedFailures, scannedTurns, waitingOnOperator],
+  );
+  useLayoutEffect(() => { committedTurnOutline.current = turnOutline; }, [turnOutline]);
+  const rowPositions = rowSnapshot.positions;
+  const rowIndexOf = useEventCallback((rowId: string) => {
+    const index = rowPositions.get(rowId);
+    return index !== undefined && index < rows.length ? index : undefined;
+  });
   const renderRow = useCallback((index: number) => {
     const item = transcriptRenderItems[index]!;
     const { id: readingRowId, turnId, turnTime } = rows[index]!;
@@ -1534,6 +1619,11 @@ export function TranscriptList(props: TranscriptListProps) {
           typeof turnTime === "number" ? turnTime : undefined
         }
       >
+        {readingRowId === unreadBoundaryRowId ? (
+          // Inside the row, so a windowed transcript measures the row with
+          // its line. The label is CSS content: find and copy skip it.
+          <div className="transcript-new-divider" role="separator" aria-label="New since you last read" />
+        ) : null}
         {body}
         {item.type === "entry"
         && item.entry.id === openRewindMessageId
@@ -1552,6 +1642,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,
     openRewindMessageId, rewindConfirmation, forkControlFor, onForkFromHere, forkBusyMessageId,
+    unreadBoundaryRowId,
   ]);
   const committedReadingRowIds = useRef<readonly string[]>([]);
   const captureSnapshot = useCallback((): ScrollSnapshot | undefined => {
@@ -1770,6 +1861,105 @@ export function TranscriptList(props: TranscriptListProps) {
       });
     }
   }, [releaseHold]);
+
+  // A jump from the turn outline. The prompt lands just below the top fade.
+  // A windowed transcript mounts an unmeasured prompt first (`reveal` scrolls
+  // to its estimated offset); the rows measured on the way can still move
+  // it, so the landing is checked once more when the scroll settles.
+  // At most one jump's landing check is pending. A newer jump, the reader's
+  // own scrolling, or leaving the thread cancels it, so it never pulls the
+  // pane back to a turn the reader has moved on from.
+  const cancelTurnJumpSettleRef = useRef<() => void>(undefined);
+  useLayoutEffect(() => () => {
+    cancelTurnJumpSettleRef.current?.();
+  }, [props.threadId]);
+  const jumpToRow = useEventCallback((rowId: string, flashEntryId?: string) => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    cancelTurnJumpSettleRef.current?.();
+    disableBottomGlue();
+    readingAnchor.clear();
+    const smooth = !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const landed = (row: HTMLElement) => {
+      const offset = () =>
+        transcriptItemBox(row).getBoundingClientRect().top
+        - container.getBoundingClientRect().top
+        - TURN_LANDING_INSET_PX;
+      const inputs = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+      // `fallback` is read only when `cancel` runs, after it is assigned.
+      const cancel = () => {
+        container.removeEventListener("scrollend", settle);
+        for (const input of inputs) container.removeEventListener(input, cancel, { capture: true });
+        window.clearTimeout(fallback);
+        if (cancelTurnJumpSettleRef.current === cancel) cancelTurnJumpSettleRef.current = undefined;
+      };
+      const settle = () => {
+        cancel();
+        if (!row.isConnected) return;
+        const drift = offset();
+        if (Math.abs(drift) > 1) container.scrollTop += drift;
+      };
+      container.addEventListener("scrollend", settle);
+      for (const input of inputs) container.addEventListener(input, cancel, { capture: true, passive: true });
+      const fallback = window.setTimeout(settle, TURN_JUMP_SETTLE_MS);
+      cancelTurnJumpSettleRef.current = cancel;
+      const top = container.scrollTop + offset();
+      if (smooth && typeof container.scrollTo === "function") {
+        container.scrollTo({ top, behavior: "smooth" });
+      } else {
+        container.scrollTop = top;
+      }
+      // The same brief ring a linked message gets, so the eye finds the
+      // prompt it landed on.
+      if (flashEntryId) setHighlightedMessageId(flashEntryId);
+    };
+    const navigation = transcriptWindowIn(container);
+    if (navigation?.rows.some(row => row.id === rowId)) {
+      navigation.reveal(rowId, landed);
+      return;
+    }
+    const row = container.ownerDocument.getElementById(rowId);
+    if (row && container.contains(row)) landed(row);
+  });
+  const jumpToTurn = useEventCallback((turn: TurnOutlineItem) => jumpToRow(turn.rowId, turn.entryId));
+  const jumpToNewLine = useEventCallback((rowId: string) => jumpToRow(rowId));
+
+  // Previous/next turn keys (Settings → Keyboard). Only the open thread's
+  // transcript answers them; a sub-agent or Star Map transcript does not.
+  const stepTurn = useEventCallback((direction: "previous" | "next") => {
+    const container = scrollContainerRef.current;
+    if (!container || turnOutline.length === 0) return false;
+    const position = readReadingPosition(container, committedReadingRowIds.current, rowIndexOf);
+    const current = selectCurrentTurn(turnOutline.map(turn => turn.rowIndex), position.reading, position.atBottom);
+    const promptTop = current === undefined ? undefined : mountedRowOffset(container, turnOutline[current]!.rowId);
+    const target = stepTurnIndex({
+      current,
+      count: turnOutline.length,
+      direction,
+      // An unmounted prompt of the turn in view is far above the pane.
+      promptAbove: promptTop === undefined || promptTop < TURN_LANDING_INSET_PX - 4,
+    });
+    if (target === undefined) return false;
+    jumpToTurn(turnOutline[target]!);
+    return true;
+  });
+  const turnKeysEnabled = props.prContextThread !== undefined;
+  useEffect(() => {
+    if (!turnKeysEnabled) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const inTextField = isEditableTarget(event);
+      const direction = keydownMatchesAction(event, "navigation.previous_turn", inTextField)
+        ? "previous"
+        : keydownMatchesAction(event, "navigation.next_turn", inTextField)
+          ? "next"
+          : undefined;
+      if (!direction || threadHotkeyFocusContext(event) === "blocked") return;
+      if (stepTurn(direction)) event.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stepTurn, turnKeysEnabled]);
 
   useEffect(() => {
     if (!highlightedMessageId) {
@@ -2385,6 +2575,26 @@ export function TranscriptList(props: TranscriptListProps) {
         aria-hidden="true"
         className="transcript-list__fade transcript-list__fade--bottom"
       />
+
+      {turnOutline.length >= TURN_OUTLINE_MIN_TURNS ? (
+        <TranscriptTurnOutline
+          turns={turnOutline}
+          scrollContainerRef={scrollContainerRef}
+          mountedRowIds={committedReadingRowIds}
+          rowIndexOf={rowIndexOf}
+          onJump={jumpToTurn}
+        />
+      ) : null}
+
+      {unreadBoundaryRowId ? (
+        <TranscriptNewLinePill
+          rowId={unreadBoundaryRowId}
+          scrollContainerRef={scrollContainerRef}
+          mountedRowIds={committedReadingRowIds}
+          rowIndexOf={rowIndexOf}
+          onJump={jumpToNewLine}
+        />
+      ) : null}
 
       {hasContentBelow ? (
         <button

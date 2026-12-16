@@ -38410,6 +38410,394 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   transform: rotate(-45deg);
 }
 
+/* Turn outline (PWR-285): one mark per operator prompt on the transcript's
+   left edge, with the outline's list beside it on hover or focus
+   (TranscriptTurnOutline.tsx). The right edge belongs to the scrollbar, the
+   find bar and the to-do cards, which stack in the top-right corner. From
+   TURN_OUTLINE_MIN_PANE_PX the gutter beside the chat column holds the rail;
+   in a narrower pane (`inset`) the scroller's left padding grows to make
+   room, so no row runs under it. */
+.turn-outline {
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  /* Above the fades (2) and the scroller's pinned rows (3-6), level with the
+     jump-to-latest button, which sits bottom-centre and never meets it. The
+     to-do cards (29) and find bar stay above it. */
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  transform: translateY(-50%);
+}
+
+/* The rail's 24px at 8px, and 8px of air before the rows. */
+.transcript-list:has(> .turn-outline[data-placement="inset"]) > .transcript-list__items {
+  padding-left: 40px;
+}
+
+/* One 24px-wide target for the whole rail (WCAG 2.5.8); a click picks the
+   nearest mark from the pointer's height. */
+.turn-outline__rail {
+  display: flex;
+  width: 24px;
+  min-height: 24px;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 8px 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.turn-outline:hover .turn-outline__rail,
+.turn-outline[data-open] .turn-outline__rail {
+  border-color: var(--border-subtle);
+  background: var(--popover-bg);
+}
+
+.turn-outline__rail:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.turn-outline__marks {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.turn-outline__tick {
+  display: block;
+  flex: none;
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transition: width 120ms ease;
+}
+
+.turn-outline__tick[data-current] {
+  width: 14px;
+  background: var(--text-primary);
+}
+
+/* The mark the pointer previews, before it is the turn in view. It reads
+   4px longer through its shadow: its box anchors the preview card, and an
+   anchor that moves closes the card (useViewportTooltip). */
+.turn-outline__tick[data-hovered]:not([data-current]) {
+  background: var(--text-secondary);
+  box-shadow: 4px 0 0 var(--text-secondary);
+}
+
+.turn-outline__tick[data-status="failed"] {
+  background: var(--status-error);
+}
+
+.turn-outline__tick[data-status="approval"] {
+  background: var(--status-warning);
+}
+
+.turn-outline__tick[data-status="running"] {
+  background: var(--accent);
+}
+
+/* Opens to the rail's right, overlapping its border by 1px: no gap for the
+   pointer to fall through on its way across. */
+.turn-outline__panel {
+  position: absolute;
+  top: 50%;
+  left: calc(100% - 1px);
+  display: flex;
+  width: 300px;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  /* Opaque: the list sits over transcript text, and the 98% popover fill
+     let that text show through its rows. */
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  transform: translateY(-50%);
+}
+
+.turn-outline__panel[hidden] {
+  display: none;
+}
+
+.turn-outline__filter {
+  margin: 0 8px 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: calc(12px + var(--menu-text-offset));
+}
+
+.turn-outline__filter::placeholder {
+  color: var(--text-muted);
+}
+
+.turn-outline__filter:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.turn-outline__empty {
+  margin: 0;
+  padding: 6px 12px 12px;
+  color: var(--text-muted);
+  font-size: calc(12px + var(--menu-text-offset));
+}
+
+/* A mark's preview card (useViewportTooltip, so a portal on body). Opaque:
+   it sits over transcript text. */
+.viewport-tooltip.turn-outline__preview {
+  width: 320px;
+  padding: 10px 12px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  white-space: normal;
+}
+
+.turn-outline__preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.turn-outline__preview-meta {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.turn-outline__preview-status[data-status="failed"] {
+  color: var(--danger-text);
+}
+
+.turn-outline__preview-status[data-status="approval"] {
+  color: var(--status-warning-text);
+}
+
+.turn-outline__preview-status[data-status="running"] {
+  color: var(--accent-bright);
+}
+
+.turn-outline__preview-prompt,
+.turn-outline__preview-reply {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+}
+
+.turn-outline__preview-prompt {
+  color: var(--text-primary);
+  font-weight: 600;
+  -webkit-line-clamp: 2;
+}
+
+.turn-outline__preview-reply {
+  color: var(--text-secondary);
+  font-weight: var(--font-weight-regular);
+  -webkit-line-clamp: 3;
+}
+
+.turn-outline__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 10px 12px 6px;
+}
+
+.turn-outline__eyebrow {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.turn-outline__count {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-medium);
+}
+
+.turn-outline__list {
+  min-height: 0;
+  margin: 0;
+  padding: 0 4px 4px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.turn-outline__item {
+  display: grid;
+  width: 100%;
+  height: calc(28px + var(--menu-row-offset));
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
+  text-align: left;
+}
+
+.turn-outline__item:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.turn-outline__item[aria-current="true"] {
+  background: var(--bg-row-active);
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--text-primary);
+}
+
+.turn-outline__item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.turn-outline__number,
+.turn-outline__meta {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: calc(11px + var(--menu-text-offset));
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-medium);
+}
+
+.turn-outline__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-outline__meta {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+}
+
+.turn-outline__meta[data-status] {
+  font-family: var(--font-sans);
+  font-weight: 600;
+}
+
+.turn-outline__meta[data-status="failed"] {
+  color: var(--danger-text);
+}
+
+.turn-outline__meta[data-status="approval"] {
+  color: var(--status-warning-text);
+}
+
+.turn-outline__meta[data-status="running"] {
+  color: var(--accent-bright);
+}
+
+.turn-outline__dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.turn-outline__meta[data-status="failed"] .turn-outline__dot {
+  background: var(--status-error);
+}
+
+.turn-outline__meta[data-status="approval"] .turn-outline__dot {
+  background: var(--status-warning);
+}
+
+.turn-outline__meta[data-status="running"] .turn-outline__dot {
+  background: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turn-outline__rail,
+  .turn-outline__tick {
+    transition: none;
+  }
+}
+
+/* "Jump to new": while the New line is above the view and not yet seen. In
+   the top-left corner, over the outline's column: the top-right is the to-do
+   cards' and the find bar's. */
+.transcript-list__jump-new {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 7;
+  display: inline-flex;
+  height: 26px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--accent-bright);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.transcript-list__jump-new:hover {
+  background: var(--bg-panel-hover);
+}
+
+.transcript-list__jump-new:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* The "New" line: above the first row after the thread's seen watermark
+   when it was opened unread (unread-boundary.ts). The label is CSS content
+   so find and copy skip it; the separator's aria-label names it. Tangerine
+   as the unread cookie is, at hairline weight. */
+.transcript-new-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  color: var(--accent-bright);
+}
+
+.transcript-new-divider::before {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--accent-border);
+}
+
+.transcript-new-divider::after {
+  content: "New";
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 16px;
+  text-transform: uppercase;
+}
+
 .transcript-message {
   width: min(100%, 760px);
   max-width: 84%;
