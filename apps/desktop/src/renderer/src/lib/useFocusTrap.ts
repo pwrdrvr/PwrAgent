@@ -185,6 +185,13 @@ export function useFocusTrap({
       const root = containerRef.current;
       if (root === null) return;
       if (ownTabOrder && root.contains(document.activeElement)) return;
+      const active = document.activeElement;
+      // A popover this dialog opened and portalled out, which steps Tab
+      // through its own controls and closes back to its trigger at either
+      // end. The browser and the layer stack own this key; see
+      // `tabThroughLayerHolds`. Asked before the edges are found, which walks
+      // every node in the dialog on each Tab.
+      if (active !== null && !root.contains(active) && tabThroughLayerHolds(active, root)) return;
       const list = tabEdges(root);
       if (list.length === 0) {
         // Nothing to cycle through: hold focus on the container itself.
@@ -194,16 +201,10 @@ export function useFocusTrap({
       }
       const first = list[0]!;
       const last = list[list.length - 1]!;
-      const active = document.activeElement;
       // Focus outside the dialog entirely (moved programmatically, or reset
       // to <body> by a click on something that cannot take focus) is pulled
       // back to the near edge.
       if (active === null || !root.contains(active)) {
-        // A popover this dialog opened and portalled out, which steps Tab
-        // through its own controls and closes back to its trigger at either
-        // end. The browser and the layer stack own this key; see
-        // `tabThroughLayerHolds`.
-        if (active !== null && tabThroughLayerHolds(active, root)) return;
         event.preventDefault();
         const edge = event.shiftKey ? last : first;
         if (active?.closest('[role="menu"]') != null) {

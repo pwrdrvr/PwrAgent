@@ -67,6 +67,18 @@ describe("the surface picker inside the Settings sheet", () => {
     expect(visited.length).toBeGreaterThan(1);
   });
 
+  it("does not scan the sheet on a Tab that the open panel owns", () => {
+    // Work budget. The trap finds the sheet's first and last stops by walking
+    // every node in it, and used to do that walk before asking whether the
+    // panel owned the key: a full scan of the sheet per Tab, thrown away.
+    renderPickerInSheet();
+    const sheet = screen.getByRole("dialog", { name: "Settings" });
+    const scan = vi.spyOn(sheet, "querySelectorAll");
+    pressTab();
+    expect(screen.getByRole("button", { name: "Enter an ID manually..." })).toHaveFocus();
+    expect(scan).not.toHaveBeenCalled();
+  });
+
   it("closes on Shift+Tab from the search field and moves back from the trigger", () => {
     const { onClose } = renderPickerInSheet();
     pressTab({ shift: true });
@@ -86,10 +98,12 @@ describe("the surface picker inside the Settings sheet", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("closes the picker on Escape from an option row", () => {
-    const { onClose, panel, trigger } = renderPickerInSheet();
+  it("closes the picker on Escape from the manual-entry action", () => {
+    const { onClose, trigger } = renderPickerInSheet();
+    // The rows are steered from the search field and are not Tab stops, so
+    // the panel's second stop is the manual-entry action.
     pressTab();
-    expect(panel).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByRole("button", { name: "Enter an ID manually..." })).toHaveFocus();
     pressEscape();
     expect(panelOpen()).toBe(false);
     expect(onClose).not.toHaveBeenCalled();
