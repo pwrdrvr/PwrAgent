@@ -1022,10 +1022,10 @@ export function SettingsScreen(props: {
       </nav>
 
       {/* Right pane — its own header (breadcrumb, plus MessagingStatusBar
-          outside the sheet) above the content. The header sits ONLY above the content
-          area, not full-width across the window — same vertical-split
-          pattern the main screen uses (Sidebar | ThreadView with
-          ThreadHeader). */}
+          outside the sheet) above the content. The header sits ONLY
+          above the content area, not full-width across the window —
+          same vertical-split pattern the main screen uses (Sidebar |
+          ThreadView with ThreadHeader). */}
       <div className="settings-main">
         <header className="settings-titlebar">
           <div className="settings-titlebar__breadcrumb">

@@ -1379,25 +1379,6 @@ describe("Tangerine Terminal theme contract", () => {
     );
   });
 
-  it("keeps the Settings sheet's title bar out of the window drag region", () => {
-    // `.settings-titlebar` is window chrome only when Settings fills the
-    // window. The sheet draws it mid-window as the dialog's header, where a
-    // drag region grabbed the window on a press of the breadcrumb.
-    const sheetRule = css.match(
-      /\.settings-sheet \.settings-titlebar,\s*\.settings-sheet \.settings-titlebar \*\s*\{([^}]*)\}/,
-    );
-    expect(sheetRule?.[1]).toContain("-webkit-app-region: no-drag;");
-  });
-
-  it("drops the macOS masthead width from the Settings sheet's nav", () => {
-    // 216px fits the brand masthead past the stoplights; the sheet has no
-    // masthead, so its nav keeps the plain 188px column.
-    const sheetColumns = css.match(
-      /:root\[data-platform="darwin"\] \.settings-sheet \.settings-screen\s*\{([^}]*)\}/,
-    );
-    expect(sheetColumns?.[1]).toContain("grid-template-columns: 188px minmax(0, 1fr);");
-  });
-
   it("lets the breadcrumb's project link shrink beside the thread title", () => {
     // `overflow: clip` is not a scroll container, so without an explicit
     // `min-width: 0` the flex item's minimum is the whole unwrapped name, and

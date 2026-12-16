@@ -4,7 +4,7 @@
 // operator left, and the sheet's ways out to the one unsaved-edits prompt.
 import "@testing-library/jest-dom/vitest";
 import { createRef } from "react";
-import { act, cleanup, createEvent, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingsScreen } from "../SettingsScreen";
 import { SettingsSheet } from "../SettingsSheet";
@@ -158,13 +158,17 @@ describe("the Settings sheet", () => {
           onClose={() => undefined}
         />,
       );
-      await act(async () => {
-        await Promise.resolve();
-      });
       const titlebar = view.container.querySelector<HTMLElement>(".settings-titlebar")!;
-      const bar = titlebar.querySelector(".messaging-status-bar");
-      if (presentation === "sheet") expect(bar).toBeNull();
-      else expect(bar?.querySelector("img")).not.toBeNull();
+      if (presentation === "sheet") {
+        // The sheet never mounts the bar, so nothing reads the statuses.
+        expect(titlebar.querySelector(".messaging-status-bar")).toBeNull();
+        expect(getMessagingPlatformStatuses).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => {
+          expect(titlebar.querySelector(".messaging-status-bar img")).not.toBeNull();
+        });
+        getMessagingPlatformStatuses.mockClear();
+      }
       view.unmount();
     }
   });
