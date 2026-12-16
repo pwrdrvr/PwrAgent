@@ -1623,11 +1623,18 @@ export function TranscriptList(props: TranscriptListProps) {
     }
   }, [captureSnapshot, readingAnchor]);
 
-  const onWindowCommit = useCallback(() => {
+  const onWindowCommit = useCallback((landingRemainder?: number) => {
     const container = scrollContainerRef.current;
-    if (!container || isGluedToBottomRef.current || isSidebarResizing()
-      || !snapshotRef.current || snapshotRef.current.threadId !== props.threadId) return;
-    if (!readingAnchor.restore(container)) readingAnchor.capture(container, committedReadingRowIds.current, true);
+    if (!container || isGluedToBottomRef.current || isSidebarResizing()) return;
+    // A saved row's restore can land before this thread's first snapshot.
+    // Later captures of the same block keep this baseline and its remainder.
+    if (landingRemainder !== undefined) {
+      readingAnchor.land(container, committedReadingRowIds.current, landingRemainder);
+    }
+    if (!snapshotRef.current || snapshotRef.current.threadId !== props.threadId) return;
+    if (landingRemainder === undefined && !readingAnchor.restore(container)) {
+      readingAnchor.capture(container, committedReadingRowIds.current, true);
+    }
     // The native scroll event can precede the window commit. Save its newly
     // mounted anchor without replacing the parent's pre-prepend snapshot.
     const saved = props.threadId && savedViewportsRef.current.get(props.threadId);

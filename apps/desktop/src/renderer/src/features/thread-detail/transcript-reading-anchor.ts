@@ -177,7 +177,7 @@ export function createTranscriptReadingAnchor() {
     }
   };
 
-  return {
+  const reading = {
     capture(scroller: HTMLElement, rowIds: readonly string[], positionChanged: boolean) {
       if (anchor && !positionChanged) return;
       const previous = anchor;
@@ -270,8 +270,20 @@ export function createTranscriptReadingAnchor() {
       };
     },
 
+    // The list scrolled to a requested position, such as a remounted thread's
+    // saved row, and the browser snapped it by `remainder` (actual minus
+    // requested). Baseline the reader at the requested position, so a later
+    // correction (a lazy font or a measured row above) lands on it instead
+    // of snapping a second time from the first snap.
+    land(scroller: HTMLElement, rowIds: readonly string[], remainder: number) {
+      reading.clear();
+      reading.capture(scroller, rowIds, true);
+      if (anchor && Math.abs(remainder) < 1) anchor.offset += remainder;
+    },
+
     clear() {
       anchor = undefined;
     },
   };
+  return reading;
 }

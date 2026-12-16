@@ -1150,158 +1150,187 @@ test("keeps the middle of a native selection across virtual windows", async ({ p
   await expect.poll(() => list.locator("[data-entry-id]").count()).toBeLessThan(40);
 });
 
-test("restores the same reading row after losing measured heights on remount", async ({ page }) => {
-  await open(page);
-  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
-    type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
-  })), { height: 360 }));
-  const list = page.locator(".transcript-list__items");
-  await list.evaluate(el => {
-    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
-    el.scrollTop = el.scrollHeight / 2;
-  });
-  function readingPosition() {
-    return list.evaluate(el => {
-      const top = el.getBoundingClientRect().top + 32;
-      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
-        const rect = element.getBoundingClientRect();
-        return rect.bottom >= top;
-      });
-      return { id: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
-    });
-  }
-  await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
-  // Settle fonts and initial measurements before leaving the thread.
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  });
-  const before = await readingPosition();
-  await page.evaluate(() => window.transcriptLayout.reopen());
-  await expect.poll(readingPosition).toEqual(before);
-});
+// A remount restores the reading row by setting scrollTop, which Chromium
+// snaps to a whole pixel at devicePixelRatio 1, so the row can land up to
+// half a pixel from where it was. The width decides which side of a pixel the
+// row's top falls on: rounding both offsets passed at the default 12px
+// padding and failed with a 40px lane (PR #5491). Check every remount at
+// several widths against the snap bound, and the lazy-font remount, whose
+// correction must start from the requested position, not the snapped one.
+const REMOUNT_SCROLLER_PADDINGS = [12, 30, 40] as const;
+const WHOLE_PIXEL_SNAP = 0.5;
 
-test("settles bundled fonts before measuring remount position against a wider fallback", async ({ page }) => {
-  let releaseFonts!: () => void;
-  const fontsGate = new Promise<void>((resolve) => {
-    releaseFonts = resolve;
-  });
-  let fontRequests = 0;
-  await page.route("**/*.woff2", async (route) => {
-    fontRequests += 1;
-    await fontsGate;
-    await route.continue();
-  });
-  await page.addInitScript(() => {
-    const style = document.createElement("style");
-    style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
-    document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
-  });
-  let opening: Promise<void> | undefined;
-  try {
-    let opened = false;
-    opening = open(page).then(() => {
-      opened = true;
-    });
-    await expect.poll(() => fontRequests).toBeGreaterThan(0);
-    expect(opened).toBe(false);
-    releaseFonts();
-    await opening;
-    expect(opened).toBe(true);
-    const sansLoaded = await page.evaluate(() =>
-      Array.from(document.fonts).some((font) => font.family.includes("Geist Sans") && font.status === "loaded"),
-    );
-    expect(sansLoaded).toBe(true);
+function setScrollerPadding(page: Page, right: number) {
+  return page.addStyleTag({ content: `.transcript-list > .transcript-list__items { padding-right: ${right}px !important; }` });
+}
 
+function readingPositionIn(list: Locator) {
+  return list.evaluate(el => {
+    const top = el.getBoundingClientRect().top + 32;
+    const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
+      const rect = element.getBoundingClientRect();
+      return rect.bottom >= top;
+    });
+    return { id: row?.dataset.entryId, offset: row ? row.getBoundingClientRect().top - top : Number.NaN };
+  });
+}
+
+async function expectRestoredReadingPosition(list: Locator, before: { id?: string; offset: number }) {
+  await expect.poll(async () => {
+    const after = await readingPositionIn(list);
+    const drift = after.offset - before.offset;
+    return { id: after.id, drift: Math.abs(drift) <= WHOLE_PIXEL_SNAP ? "within one pixel snap" : drift };
+  }).toEqual({ id: before.id, drift: "within one pixel snap" });
+}
+
+for (const padding of REMOUNT_SCROLLER_PADDINGS) {
+  test(`restores the same reading row after losing measured heights on remount (${padding}px scroller padding)`, async ({ page }) => {
+    await open(page);
+    await setScrollerPadding(page, padding);
     await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
       type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
     })), { height: 360 }));
     const list = page.locator(".transcript-list__items");
+    await expect(list).toHaveCSS("padding-right", `${padding}px`);
     await list.evaluate(el => {
       el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
       el.scrollTop = el.scrollHeight / 2;
     });
-    const readingPosition = () => list.evaluate(el => {
-      const top = el.getBoundingClientRect().top + 32;
-      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
-        const rect = element.getBoundingClientRect();
-        return rect.bottom >= top;
-      });
-      return { id: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
-    });
-    await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const before = await readingPosition();
-    await page.evaluate(() => window.transcriptLayout.reopen());
-    await expect.poll(readingPosition).toEqual(before);
-  } finally {
-    releaseFonts();
-    await opening?.catch(() => undefined);
-  }
-});
-
-test("keeps the anchored row top pinned across remount when a lazy font shrinks the row", async ({ page }) => {
-  let releaseFonts!: () => void;
-  const fontsGate = new Promise<void>((resolve) => {
-    releaseFonts = resolve;
-  });
-  let fontRequests = 0;
-  await page.route("**/*.woff2", async (route) => {
-    fontRequests += 1;
-    await fontsGate;
-    await route.continue();
-  });
-  await page.addInitScript(() => {
-    const style = document.createElement("style");
-    style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
-    document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
-  });
-  try {
-    await open(page, { settleFonts: false });
-    await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
-      type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat((i % 7 + 1) * 20)}`,
-    })), { height: 360 }));
-    const list = page.locator(".transcript-list__items");
-    await list.evaluate(el => {
-      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
-      el.scrollTop = el.scrollHeight / 2;
-    });
-    const rowBox = (id: string) => list.evaluate((el, entryId) => {
-      const top = el.getBoundingClientRect().top + 32;
-      const row = el.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
-      if (!row) return undefined;
-      const rect = row.getBoundingClientRect();
-      return { top: rect.top - top, height: rect.height };
-    }, id);
-    const readingRow = () => list.evaluate(el => {
-      const top = el.getBoundingClientRect().top + 32;
-      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element =>
-        element.getBoundingClientRect().bottom >= top,
-      );
-      return row?.dataset.entryId;
-    });
-    // Any row in the middle half of the 80 will do: the half-height scroll
-    // lands where the measured tail and the 88px estimates for the rest put
-    // it, which moves whenever a message's height changes.
-    await expect.poll(readingRow).toMatch(/^[2-5]\d$/);
-    await expect.poll(() => fontRequests).toBeGreaterThan(0);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const anchoredId = (await readingRow())!;
-    const before = (await rowBox(anchoredId))!;
-
-    await page.evaluate(() => window.transcriptLayout.reopen());
-    releaseFonts();
+    await expect.poll(async () => (await readingPositionIn(list)).id).toMatch(/^4\d$|^3\d$/);
+    // Settle fonts and initial measurements before leaving the thread.
     await page.evaluate(async () => {
       await document.fonts.ready;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
-    const after = (await rowBox(anchoredId))!;
-    expect(after.height).toBeLessThan(before.height);
-    expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1);
-  } finally {
-    releaseFonts();
-  }
-});
+    const before = await readingPositionIn(list);
+    await page.evaluate(() => window.transcriptLayout.reopen());
+    await expectRestoredReadingPosition(list, before);
+  });
+}
+
+for (const padding of REMOUNT_SCROLLER_PADDINGS) {
+  test(`settles bundled fonts before measuring remount position against a wider fallback (${padding}px scroller padding)`, async ({ page }) => {
+    let releaseFonts!: () => void;
+    const fontsGate = new Promise<void>((resolve) => {
+      releaseFonts = resolve;
+    });
+    let fontRequests = 0;
+    await page.route("**/*.woff2", async (route) => {
+      fontRequests += 1;
+      await fontsGate;
+      await route.continue();
+    });
+    await page.addInitScript(() => {
+      const style = document.createElement("style");
+      style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
+      document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+    });
+    let opening: Promise<void> | undefined;
+    try {
+      let opened = false;
+      opening = open(page).then(() => {
+        opened = true;
+      });
+      await expect.poll(() => fontRequests).toBeGreaterThan(0);
+      expect(opened).toBe(false);
+      releaseFonts();
+      await opening;
+      expect(opened).toBe(true);
+      const sansLoaded = await page.evaluate(() =>
+        Array.from(document.fonts).some((font) => font.family.includes("Geist Sans") && font.status === "loaded"),
+      );
+      expect(sansLoaded).toBe(true);
+
+      await setScrollerPadding(page, padding);
+      await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+        type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
+      })), { height: 360 }));
+      const list = page.locator(".transcript-list__items");
+      await expect(list).toHaveCSS("padding-right", `${padding}px`);
+      await list.evaluate(el => {
+        el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+        el.scrollTop = el.scrollHeight / 2;
+      });
+      await expect.poll(async () => (await readingPositionIn(list)).id).toMatch(/^4\d$|^3\d$/);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const before = await readingPositionIn(list);
+      await page.evaluate(() => window.transcriptLayout.reopen());
+      await expectRestoredReadingPosition(list, before);
+    } finally {
+      releaseFonts();
+      await opening?.catch(() => undefined);
+    }
+  });
+}
+
+for (const padding of REMOUNT_SCROLLER_PADDINGS) {
+  test(`keeps the anchored row top pinned across remount when a lazy font shrinks the row (${padding}px scroller padding)`, async ({ page }) => {
+    let releaseFonts!: () => void;
+    const fontsGate = new Promise<void>((resolve) => {
+      releaseFonts = resolve;
+    });
+    let fontRequests = 0;
+    await page.route("**/*.woff2", async (route) => {
+      fontRequests += 1;
+      await fontsGate;
+      await route.continue();
+    });
+    await page.addInitScript(() => {
+      const style = document.createElement("style");
+      style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
+      document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+    });
+    try {
+      await open(page, { settleFonts: false });
+      await setScrollerPadding(page, padding);
+      // Long enough that the fallback-to-Geist swap reflows the anchored row
+      // at every padding: shorter rows keep their line count at some widths.
+      await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+        type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat((i % 7 + 1) * 40)}`,
+      })), { height: 360 }));
+      const list = page.locator(".transcript-list__items");
+      await expect(list).toHaveCSS("padding-right", `${padding}px`);
+      await list.evaluate(el => {
+        el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+        el.scrollTop = el.scrollHeight / 2;
+      });
+      const rowBox = (id: string) => list.evaluate((el, entryId) => {
+        const top = el.getBoundingClientRect().top + 32;
+        const row = el.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
+        if (!row) return undefined;
+        const rect = row.getBoundingClientRect();
+        return { top: rect.top - top, height: rect.height };
+      }, id);
+      const readingRow = () => list.evaluate(el => {
+        const top = el.getBoundingClientRect().top + 32;
+        const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element =>
+          element.getBoundingClientRect().bottom >= top,
+        );
+        return row?.dataset.entryId;
+      });
+      // Any row away from both ends of the 80 will do: the half-height scroll
+      // lands where the measured tail and the 88px estimates for the rest put
+      // it, which moves whenever a message's height changes.
+      await expect.poll(readingRow).toMatch(/^[2-6]\d$/);
+      await expect.poll(() => fontRequests).toBeGreaterThan(0);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const anchoredId = (await readingRow())!;
+      const before = (await rowBox(anchoredId))!;
+
+      await page.evaluate(() => window.transcriptLayout.reopen());
+      releaseFonts();
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const after = (await rowBox(anchoredId))!;
+      expect(after.height).toBeLessThan(before.height);
+      expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(WHOLE_PIXEL_SNAP);
+    } finally {
+      releaseFonts();
+    }
+  });
+}
 
 test("keeps Find counts and native highlights equal to rendered text through streamed Markdown edits", async ({ page }) => {
   await open(page);
