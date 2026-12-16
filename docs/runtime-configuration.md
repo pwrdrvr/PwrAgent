@@ -98,6 +98,33 @@ provider-wide threshold also covers model switches within one process. A
 context setting is installed on the primary process or another provider, and
 the local stream idle timeout remains 15 minutes.
 
+### Network proxy
+
+`[network.proxy]` in `config.toml` (Settings → Network & Proxy) sets the
+outbound proxy for every process PwrAgent starts from the shared host spawn
+environment: Codex, Claude, ACP agents, local MCP servers, terminals and setup
+commands. The shared module is
+[`packages/shared/src/network-proxy.ts`](../packages/shared/src/network-proxy.ts).
+
+- `mode = "system"` (default) passes the login shell's proxy variables through.
+  `"manual"` replaces them with `http_proxy`, `https_proxy` and `all_proxy`.
+  `"none"` removes them.
+- Whenever a proxy remains, `localhost`, `127.0.0.1` and `::1` lead `NO_PROXY`.
+  PwrAgent's MCP gateway, IPC endpoint and same-machine Federation peers
+  listen on loopback, so they are never proxied. Do not remove this merge.
+- Variables are set in both casings, except on Windows, where names are
+  case-insensitive and only the uppercase name is set.
+- A URL keeps at most a user name. Its password is a secret
+  (`networkHttpProxyPassword`, `networkHttpsProxyPassword`,
+  `networkAllProxyPassword`) and is joined in only when the child environment
+  is built. The writer refuses a URL that carries a password.
+- The main logger, Codex and ACP stderr previews and Claude error messages
+  pass through `redactUrlCredentials`.
+- Running processes keep the environment they started with. The settings
+  apply to processes started after a save.
+
+The table is additive: no older shape exists, so there is no legacy key.
+
 ### Dev-only env vars
 
 These variables are for development only.

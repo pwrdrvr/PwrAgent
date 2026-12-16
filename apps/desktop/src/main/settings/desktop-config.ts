@@ -10,6 +10,11 @@ import {
 } from "@pwragent/shared/contracts/codex-skill-profiles";
 import desktopPackage from "../../../package.json" with { type: "json" };
 import {
+  networkProxyPatchEdits,
+  readNetworkProxyConfig,
+  type DesktopNetworkProxyConfig,
+} from "./network-proxy-config";
+import {
   assertHotCpuCaptureRules,
   isHotCpuCaptureRules,
   migrateHotCpuCaptureRules,
@@ -335,6 +340,9 @@ export type DesktopSettingsConfig = {
   };
   integratedTerminal?: {
     windowsShell?: DesktopIntegratedTerminalWindowsShell;
+  };
+  network?: {
+    proxy?: DesktopNetworkProxyConfig;
   };
   factory?: {
     /** `require_exact_head_review`: only an exact-head review covers a PR. */
@@ -1700,6 +1708,10 @@ export function desktopSettingsPatchToEdits(
     set(["updates", "selection_source"], "user");
   }
 
+  if (patch.network?.proxy) {
+    edits.push(...networkProxyPatchEdits(patch.network.proxy));
+  }
+
   if (patch.integratedTerminal?.windowsShell !== undefined) {
     if (
       patch.integratedTerminal.windowsShell ===
@@ -2801,6 +2813,7 @@ function normalizeDesktopConfig(
   const imageUploads = tables["image_uploads"];
   const updates = tables["updates"];
   const integratedTerminal = tables["integrated_terminal"];
+  const networkProxy = readNetworkProxyConfig(tables["network.proxy"]);
   const factory = tables["factory"];
   const ui = tables["ui"];
   const uiLogs = tables["ui.logs"];
@@ -3143,6 +3156,7 @@ function normalizeDesktopConfig(
         integratedTerminal?.windows_shell,
       ),
     },
+    network: { proxy: networkProxy },
     factory: (() => {
       const workflowLibrary = readFactoryWorkflowLibrary(factory);
       const hasWorkflowLibrary = workflowLibrary.workflows.length > 0
@@ -3909,6 +3923,10 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     hasDefinedValue(config.integratedTerminal)
   ) {
     pruned.integratedTerminal = config.integratedTerminal;
+  }
+
+  if (config.network?.proxy && hasDefinedValue(config.network.proxy)) {
+    pruned.network = config.network;
   }
 
   if (config.factory && hasDefinedValue(config.factory)) {

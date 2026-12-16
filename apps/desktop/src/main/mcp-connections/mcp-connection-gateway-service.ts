@@ -211,6 +211,7 @@ import {
   type GithubMcpTokenSources,
 } from "./github-mcp-account";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { pickProxyEnvironment } from "@pwragent/shared/network-proxy";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { discoverGithubEnterpriseAccounts, readEnterpriseGithubToken } from "../pr-status/github-enterprise-auth";
 import { readGithubDotComAuthToken } from "../pr-status/github-graphql-client";
@@ -1731,7 +1732,14 @@ export class McpConnectionGatewayService {
       connectionLog.warn("login-shell environment unavailable for a local MCP command", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return process.env;
+      // The cached host env still carries the Network & Proxy settings (and
+      // loopback in NO_PROXY); raw process.env would hand a local server
+      // whatever proxy PwrAgent itself was started with.
+      try {
+        return getDesktopSettingsService().readHostSpawnEnvSnapshot();
+      } catch {
+        return process.env;
+      }
     }
   }
 
@@ -1747,6 +1755,7 @@ export class McpConnectionGatewayService {
       secretValues,
       processEnv: process.env,
       ...(searchEnv.PATH ? { loginShellPath: searchEnv.PATH } : {}),
+      proxyEnvironment: pickProxyEnvironment(searchEnv),
     });
     return new OwnedStdioClientTransport(resolved, this.stdioSpawn, {
       onSpawn: () => {

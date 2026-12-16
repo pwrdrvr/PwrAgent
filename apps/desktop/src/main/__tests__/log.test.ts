@@ -105,6 +105,23 @@ describe("main logger compact formatting", () => {
     expect(error.stack).toContain("secretInternalFrame");
   });
 
+  it("hides URL credentials in every shape a log line can take", () => {
+    const proxy = "http://alice:S3cret%40x@proxy.corp.example:3128";
+    expect(compactStructuredLogData([`proxy failed: ${proxy}`])).toEqual([
+      "proxy failed: http://***@proxy.corp.example:3128",
+    ]);
+    expect(compactStructuredLogData(["launch", { env: { HTTPS_PROXY: proxy } }])).toEqual([
+      'launch env.HTTPS_PROXY="http://***@proxy.corp.example:3128"',
+    ]);
+    expect(compactStructuredLogData(["launch", { ok: true }, [proxy]])).toEqual([
+      "launch ok=true",
+      '["http://***@proxy.corp.example:3128"]',
+    ]);
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(compactStructuredLogData([cyclic])).toEqual([{ self: "[Circular]" }]);
+  });
+
   it("formats raw app-log errors without stacks", () => {
     const error = new Error("Request failed");
     const line = formatAppLogLine({

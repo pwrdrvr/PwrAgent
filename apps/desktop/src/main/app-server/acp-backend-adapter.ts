@@ -587,6 +587,11 @@ export type AcpBackendAdapterOptions = {
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
   opencodeTokenMiserHook?: OpenCodeTokenMiserHookConfig;
   /**
+   * Writes PwrAgent's bundled skills and returns their folders, which an
+   * OpenCode thread session loads as native skills.
+   */
+  resolveOpenCodeSkillRoots?: () => Promise<readonly string[]>;
+  /**
    * Required so no caller can silently inherit machine-wide discovery.
    * Production passes `createLocalAcpAgentDiscovery(...)`; tests pass a stub.
    */
@@ -5111,6 +5116,9 @@ export class AcpBackendAdapter {
         : {}),
       ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
         ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }
+        : {}),
+      ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeSkillRoots
+        ? { resolveOpenCodeSkillRoots: this.options.resolveOpenCodeSkillRoots }
         : {}),
       ...(antigravity && this.options.antigravityTokenMiserHook
         ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }

@@ -189,8 +189,11 @@ import { ThreadArchiveCoordinator, type ThreadArchiveCoordinatorDependencies } f
 import { ThreadWorkspaceService } from "./thread-workspace-service";
 import { ThreadDirectoryService, type ThreadDirectoryServiceDependencies } from "./thread-directory-service";
 import type { DesktopBackendRegistryOptions, RegistryDependencies } from "./backend-registry-construction";
-import { bundledSkillRoot, materializeBundledSkills } from "../agent-tools/bundled-skill-root";
+import { materializeBundledSkillSet } from "../agent-tools/bundled-skill-root";
 import { isAgentToolAdvertisedLocally, localAgentToolRefusal } from "../member-containment";
+
+// How often the ACP skill listing rewrites its skill set and marks it in use.
+const LISTED_SKILL_SET_REFRESH_MS = 60 * 60 * 1000;
 
 // A Codex thread keeps the PDF server it started with after this member
 // becomes contained, so the server refuses each call outside the allowlist.
@@ -414,6 +417,23 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const settingsService = createsLiveCodexClient
     ? getDesktopSettingsService()
     : undefined;
+  // Every harness reads PwrAgent's bundled skills from the PwrAgent root. A
+  // registry built around injected clients writes nothing there.
+  const writesBundledSkills = Boolean(settingsService);
+  // The ACP listing is read before every prompt. Write the files, and mark
+  // the set in use, at most once an hour.
+  let listedSkillRoot: { at: number; root: Promise<string> } | undefined;
+  const writeListedSkillRoot = async () => {
+    const now = Date.now();
+    if (!listedSkillRoot || now - listedSkillRoot.at > LISTED_SKILL_SET_REFRESH_MS) {
+      const entry = { at: now, root: materializeBundledSkillSet().then(({ skillRoot }) => skillRoot) };
+      listedSkillRoot = entry;
+      entry.root.catch(() => {
+        if (listedSkillRoot === entry) listedSkillRoot = undefined;
+      });
+    }
+    return await listedSkillRoot.root;
+  };
   const correspondenceStore = options?.correspondenceStore
     ?? new ThreadCorrespondenceStore(isAppStateInitialized()
       ? resolveActiveProfilePath("state/thread-correspondence")
@@ -799,7 +819,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       // Codex reaches PwrAgent through dynamic tools, so the skills PwrAgent
       // ships reach it as files under a root it scans.
       resolveSkillExtraRoots: settingsService
-        ? async () => [await materializeBundledSkills(bundledSkillRoot())]
+        ? async () => [(await materializeBundledSkillSet()).skillRoot]
         : undefined,
       clientVersion,
       readHelperModelSettings: () => ports.resolveHelperModelSettingsFn(),
@@ -1392,6 +1412,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : options?.agentToolMcpServer ??
         new AgentToolMcpServer({
           verifyCodexThreadId: true,
+          // Agents that cannot load skills natively are told where each SKILL.md is.
+          ...(writesBundledSkills ? { resolveBundledSkillRoot: writeListedSkillRoot } : {}),
           resolveCallContext: (context) =>
             ports.resolveAgentToolMcpCallContext(context, "invoke"),
           resolveCatalogs: async (context, scope) => context.managedReview
@@ -1521,6 +1543,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ? inspectClaudeInstallation
       : async () => ({ authStatus: "unknown" }),
     resolveEnv: async () => (await resolveHostSpawnEnvFn?.()) ?? await resolveHostSpawnEnv(),
+    // Claude Code loads the bundled skills from a local plugin, for PwrAgent's sessions only.
+    ...(writesBundledSkills ? { resolveSkillPlugin: async () => (await materializeBundledSkillSet()).pluginRoot } : {}),
     readContextWindow: () => options?.configStore?.read("models")?.claude?.contextWindow,
     openExternal: async (url) => { await getOwnerHostServices().links.openExternal(url); },
     // A chunk's __dirname is its own folder; this module is bundled into
@@ -1695,6 +1719,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             },
           },
         }
+      : {}),
+    // OpenCode loads the bundled skills from a folder its staged config adds.
+    ...(writesBundledSkills
+      ? { resolveOpenCodeSkillRoots: async () => [(await materializeBundledSkillSet()).skillRoot] }
       : {}),
     discoverLocalAcpAgents:
       options?.discoverLocalAcpAgents

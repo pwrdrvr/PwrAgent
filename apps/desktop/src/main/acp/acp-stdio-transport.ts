@@ -5,6 +5,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import {
   normalizeAcpLaunchDescriptor,
   type AcpLaunchDescriptor,
@@ -89,6 +90,8 @@ export type AcpStdioJsonRpcTransportOptions = {
   isolatedLaunchDirectory?: string;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
   opencodeTokenMiserHook?: OpenCodeTokenMiserHookConfig;
+  /** Writes PwrAgent's bundled skills and returns the folders OpenCode loads them from. */
+  resolveOpenCodeSkillRoots?: () => Promise<readonly string[]>;
   requestTimeoutMs?: number;
   observer?: JsonRpcObserver;
   spawn?: AcpStdioSpawn;
@@ -289,6 +292,10 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
 
   get antigravityPlain(): boolean {
     return this.current?.line.antigravityPlain ?? false;
+  }
+
+  get pwragentSkillsLoaded(): boolean {
+    return this.current?.line.pwragentSkillsLoaded ?? false;
   }
 
   disableReconnect(): void {
@@ -501,6 +508,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private launchDirectory?: Promise<string>;
   private sandboxGitConfigDirectory?: Promise<string | undefined>;
   private opencodeConfigDirectory?: Promise<string | undefined>;
+  /** Whether this process's staged config adds PwrAgent's bundled skills. */
+  pwragentSkillsLoaded = false;
   private messageHandler: (message: string) => void = () => undefined;
   private closeHandler: (error?: Error) => void = () => undefined;
   private failure?: Error;
@@ -567,11 +576,11 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       if (
         descriptor.backendId === "acp:opencode"
         && !launchEnv.OPENCODE_CONFIG?.trim()
-        && (this.options.resolveOpenCodeRuntimeConfig || openCodeHook)
+        && (this.options.resolveOpenCodeRuntimeConfig || openCodeHook || this.options.resolveOpenCodeSkillRoots)
       ) {
         const staging = Promise.resolve()
           .then(async () => {
-            const [resolved, tokenMiserBridge] = await Promise.all([
+            const [resolved, tokenMiserBridge, skillRoots] = await Promise.all([
               this.options.resolveOpenCodeRuntimeConfig
                 ? Promise.resolve(this.options.resolveOpenCodeRuntimeConfig())
                 : Promise.resolve(undefined),
@@ -588,9 +597,18 @@ class AcpLineStdioTransport implements JsonRpcTransport {
                       return undefined;
                     })
                 : Promise.resolve(undefined),
+              this.options.resolveOpenCodeSkillRoots
+                ? this.options.resolveOpenCodeSkillRoots().catch((error: unknown) => {
+                    acpTransportLog.warn("could not write PwrAgent skills for OpenCode", {
+                      error: asError(error).message,
+                    });
+                    return undefined;
+                  })
+                : Promise.resolve(undefined),
             ]);
             return await stageOpenCodeRuntimeConfig(resolved, {
               ...(tokenMiserBridge ? { tokenMiserBridge } : {}),
+              ...(skillRoots?.length ? { skillRoots } : {}),
             });
           })
           .catch((error: unknown) => {
@@ -602,6 +620,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         this.opencodeConfigDirectory = staging.then((staged) => staged?.directory);
         const stagedConfig = await staging;
         this.assertOpen();
+        this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsPluginPath);
         if (stagedConfig) {
           launchEnv = {
             ...launchEnv,
@@ -797,7 +816,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           code: child.exitCode,
           descriptor,
           signal: child.signalCode,
-          stderr: stderrPreview,
+          // The whole preview, so a URL split across chunks is still found.
+          stderr: redactUrlCredentials(stderrPreview),
         }),
         false,
       );

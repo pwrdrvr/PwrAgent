@@ -1,6 +1,6 @@
 ---
 name: provider-tuning
-description: Use when a local or self-hosted model (llama.cpp, Ollama, vLLM, LM Studio) runs through PwrAgent and turns are slow, stall, overflow the context, show no context indicator, or receive side requests; not for choosing a hosted model.
+description: Use when a local or self-hosted model (llama.cpp, Ollama, vLLM, LM Studio) runs through PwrAgent and turns are slow, stall, overflow the context, show no context indicator, or receive side requests. Not when choosing a hosted model.
 ---
 
 # Tuning a local model provider

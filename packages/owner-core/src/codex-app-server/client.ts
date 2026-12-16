@@ -9055,6 +9055,7 @@ export class CodexAppServerClient {
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
   private readonly archivedMetadataFailures = new Map<string, number>();
   private initialized = false;
+  private skillExtraRoots?: { roots: readonly string[]; registered: boolean };
   private tokenMiserActivationNegotiated = false;
   private initializationPromise: Promise<void> | null = null;
   private holdProvisionalAgentText = true;
@@ -15380,13 +15381,24 @@ export class CodexAppServerClient {
     }
   }
 
+  /**
+   * The skill roots the host wrote for this App Server and whether its last
+   * handshake registered them; undefined when none were written.
+   */
+  readSkillExtraRoots(): { roots: readonly string[]; registered: boolean } | undefined {
+    return this.skillExtraRoots;
+  }
+
   private async registerSkillExtraRoots(): Promise<void> {
+    this.skillExtraRoots = undefined;
     const resolve = this.options.resolveSkillExtraRoots;
     if (!resolve) return;
     try {
       const extraRoots = [...await resolve()];
       if (extraRoots.length === 0) return;
+      this.skillExtraRoots = { roots: extraRoots, registered: false };
       await this.rawConnection.request("skills/extraRoots/set", { extraRoots });
+      this.skillExtraRoots = { roots: extraRoots, registered: true };
     } catch (error) {
       this.host.logger.warn("codex skill roots not registered", {
         error: error instanceof Error ? error.message : String(error),

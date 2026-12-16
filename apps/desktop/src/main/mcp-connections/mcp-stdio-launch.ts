@@ -197,13 +197,17 @@ function readEnv(source: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platf
 /**
  * The complete environment a local command starts with: the allowlist above
  * read from PwrAgent's process, PATH from the login shell with the command's
- * own folder first, then the connection's variables, which win.
+ * own folder first, the proxy variables every agent gets (Settings → Network
+ * & Proxy, loopback already in `NO_PROXY`), then the connection's variables,
+ * which win.
  */
 export function buildStdioServerEnvironment(params: {
   processEnv: NodeJS.ProcessEnv;
   loginShellPath?: string;
   command: string;
   variables: Record<string, string>;
+  /** Only proxy variables, from the shared host spawn environment. */
+  proxyEnvironment?: Record<string, string>;
   platform?: NodeJS.Platform;
 }): Record<string, string> {
   const platform = params.platform ?? process.platform;
@@ -227,6 +231,7 @@ export function buildStdioServerEnvironment(params: {
       : entry === directory);
     if (!present) env.PATH = [directory, ...entries].join(paths.delimiter);
   }
+  Object.assign(env, params.proxyEnvironment);
   for (const [name, value] of Object.entries(params.variables)) {
     if (platform === "win32") {
       for (const key of Object.keys(env)) {
@@ -629,6 +634,7 @@ export function resolveStdioLaunch(params: {
   secretValues: Record<string, string>;
   processEnv: NodeJS.ProcessEnv;
   loginShellPath?: string;
+  proxyEnvironment?: Record<string, string>;
   platform?: NodeJS.Platform;
 }): ResolvedStdioLaunch {
   const variables = Object.create(null) as Record<string, string>;
@@ -659,6 +665,7 @@ export function resolveStdioLaunch(params: {
       ...(params.loginShellPath ? { loginShellPath: params.loginShellPath } : {}),
       command: params.launch.command,
       variables,
+      ...(params.proxyEnvironment ? { proxyEnvironment: params.proxyEnvironment } : {}),
       ...(params.platform ? { platform: params.platform } : {}),
     }),
     secrets,

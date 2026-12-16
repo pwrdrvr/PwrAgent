@@ -1,6 +1,6 @@
 ---
 name: factory-project-setup
-description: Set up Factory workflows for a project, inspect repository policy and profile presets, configure steps and gates, enroll in dry run, or propose a shared Factory policy PR.
+description: Set up Factory workflows for a project: inspect repository policy and profile presets, configure steps and gates, enroll in dry run, or propose a shared Factory policy PR. Use when the operator asks to set up, inspect, or change a project's Factory workflow or policy. Not when running, reviewing, or merging individual Factory items; use the Factory tools for those.
 ---
 # Set up Factory for a project
 

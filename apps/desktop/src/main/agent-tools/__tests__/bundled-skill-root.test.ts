@@ -10,7 +10,7 @@ import {
   materializeBundledSkills,
   STAGED_FILE_GRACE_MS,
 } from "../bundled-skill-root";
-import { PWRAGENT_CODEX_SKILLS, PWRAGENT_WORKFLOW_SKILLS } from "../pwragent-workflow-skills";
+import { PWRAGENT_NATIVE_SKILLS, PWRAGENT_WORKFLOW_SKILLS } from "../pwragent-workflow-skills";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../../../..");
 const OUTPOST_SKILL = PWRAGENT_WORKFLOW_SKILLS.find((skill) => skill.name === "outpost-security-research");
@@ -52,23 +52,23 @@ describe("bundledSkillRootAliases", () => {
 });
 
 describe("bundled skill root", () => {
-  it("writes every file of every Codex skill, with scripts executable", async () => {
+  it("writes every file of every native skill, with scripts executable", async () => {
     const root = path.join(tempRoot(), "skills", "bundled");
     await expect(materializeBundledSkills(root)).resolves.toBe(root);
-    expect(readFileSync(path.join(root, "factory-project-setup", "SKILL.md"), "utf8")).toContain("configure_factory_project_workflow");
-    for (const skill of PWRAGENT_CODEX_SKILLS) {
-      for (const file of skill.files) {
-        const target = path.join(root, skill.name, ...file.path.split("/"));
+    expect(readFileSync(path.join(root, "pwragent-factory-project-setup", "SKILL.md"), "utf8")).toContain("configure_factory_project_workflow");
+    for (const skill of PWRAGENT_NATIVE_SKILLS) {
+      for (const file of skill.native.files) {
+        const target = path.join(root, skill.native.name, ...file.path.split("/"));
         expect(readFileSync(target, "utf8")).toBe(file.text);
         const mode = (await fs.stat(target)).mode & 0o777;
         if (process.platform !== "win32") expect(mode).toBe(file.executable ? 0o755 : 0o644);
       }
     }
-    expect(PWRAGENT_CODEX_SKILLS.flatMap((skill) => skill.files).some((file) => file.executable)).toBe(true);
+    expect(PWRAGENT_NATIVE_SKILLS.flatMap((skill) => skill.native.files).some((file) => file.executable)).toBe(true);
   });
 
   it("ships a setup example the default-branch policy parser can apply", () => {
-    const skill = PWRAGENT_CODEX_SKILLS.find((entry) => entry.name === "factory-project-setup");
+    const skill = PWRAGENT_NATIVE_SKILLS.find((entry) => entry.name === "factory-project-setup");
     const example = /```markdown\n([\s\S]*?)\n```/u.exec(skill?.body ?? "")?.[1];
     expect(example).toBeDefined();
     const { policy, warnings } = parseFactoryPolicy(example, { ref: "refs/remotes/origin/trunk", commitOid: "a".repeat(40), found: true });
@@ -83,21 +83,21 @@ describe("bundled skill root", () => {
   it("removes what an earlier release shipped, keeps unchanged files, and touches nothing outside the root", async () => {
     const base = tempRoot();
     const root = path.join(base, "bundled");
-    const [skill] = PWRAGENT_CODEX_SKILLS;
+    const [skill] = PWRAGENT_NATIVE_SKILLS;
     await fs.mkdir(path.join(root, "retired-skill"), { recursive: true });
     await fs.writeFile(path.join(root, "retired-skill", "SKILL.md"), "old");
-    await fs.mkdir(path.join(root, skill.name, "scripts"), { recursive: true });
-    await fs.writeFile(path.join(root, skill.name, "scripts", "retired.sh"), "old");
-    await fs.writeFile(path.join(root, skill.name, "SKILL.md"), "edited by hand");
+    await fs.mkdir(path.join(root, skill.native.name, "scripts"), { recursive: true });
+    await fs.writeFile(path.join(root, skill.native.name, "scripts", "retired.sh"), "old");
+    await fs.writeFile(path.join(root, skill.native.name, "SKILL.md"), "edited by hand");
     await fs.writeFile(path.join(base, "neighbour.txt"), "keep");
 
     await materializeBundledSkills(root);
-    await expect(fs.readdir(root)).resolves.toEqual(PWRAGENT_CODEX_SKILLS.map((entry) => entry.name).sort());
-    await expect(fs.stat(path.join(root, skill.name, "scripts", "retired.sh"))).rejects.toThrow();
-    expect(readFileSync(path.join(root, skill.name, "SKILL.md"), "utf8")).toBe(skill.files[0].text);
+    await expect(fs.readdir(root)).resolves.toEqual(PWRAGENT_NATIVE_SKILLS.map((entry) => entry.native.name).sort());
+    await expect(fs.stat(path.join(root, skill.native.name, "scripts", "retired.sh"))).rejects.toThrow();
+    expect(readFileSync(path.join(root, skill.native.name, "SKILL.md"), "utf8")).toBe(skill.native.files[0].text);
     expect(readFileSync(path.join(base, "neighbour.txt"), "utf8")).toBe("keep");
 
-    const skillFile = path.join(root, skill.name, "SKILL.md");
+    const skillFile = path.join(root, skill.native.name, "SKILL.md");
     const past = new Date(Date.now() - 60_000);
     await fs.utimes(skillFile, past, past);
     // utimes passes seconds as a double, so the stored mtime can miss `past`
@@ -111,12 +111,12 @@ describe("bundled skill root", () => {
   // same root at once. A sweep that deletes the other's staged file fails its
   // rename, and that Codex starts without the skill.
   it("sweeps away stale files but never another writer's staged file", async () => {
-    const [skill] = PWRAGENT_CODEX_SKILLS;
-    const target = (file: string) => path.join(skill.name, ...file.split("/"));
+    const [skill] = PWRAGENT_NATIVE_SKILLS;
+    const target = (file: string) => path.join(skill.native.name, ...file.split("/"));
     const extra = fc.oneof(
       fc.record({
         kind: fc.constant("staged" as const),
-        of: fc.constantFrom(...skill.files.map((file) => file.path)),
+        of: fc.constantFrom(...skill.native.files.map((file) => file.path)),
         pid: fc.integer({ min: 1, max: 99_999 }),
         suffix: fc.stringMatching(/^[0-9a-f]{8}$/u),
         ageMs: fc.integer({ min: 0, max: 3 * STAGED_FILE_GRACE_MS }),
@@ -146,11 +146,11 @@ describe("bundled skill root", () => {
           const ageMs = now - (await fs.stat(file)).mtimeMs;
           planted.set(file, item.kind === "staged" && ageMs < STAGED_FILE_GRACE_MS);
         }
-        await materializeBundledSkills(root, PWRAGENT_CODEX_SKILLS, now);
+        await materializeBundledSkills(root, PWRAGENT_NATIVE_SKILLS, now);
         for (const [file, survives] of planted) {
           await expect(fs.stat(file).then(() => true, () => false)).resolves.toBe(survives);
         }
-        for (const file of skill.files) {
+        for (const file of skill.native.files) {
           expect(readFileSync(path.join(root, target(file.path)), "utf8")).toBe(file.text);
         }
       }),

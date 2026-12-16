@@ -686,6 +686,7 @@ import {
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
 import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
+import { codexSkillIndex } from "../agent-tools/pwragent-workflow-skills";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
   buildPwrAgentToolSearchDefinition,
@@ -15450,7 +15451,12 @@ export class DesktopBackendRegistry {
             ? { type: "http" as const, url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) }
             : { type: "stdio" as const, command: server.command, args: server.args, env: server.env }]));
           const instructions = providerDeliveredAgentInstructions(await this.getThreadAgentMetadata(params));
-          const orientation = await owned?.readCapabilityOrientation?.();
+          // A thread with PwrAgent's tools gets the skills that drive them. The
+          // orientation names them as loaded only when the plugin was written.
+          const skillPlugin = owned && !isClaudeTaskMonitor ? await this.claudeBackend.prepareSkillPlugin() : undefined;
+          const orientation = await owned?.readCapabilityOrientation?.({
+            skillDelivery: isClaudeTaskMonitor ? "none" : skillPlugin ? "native" : "listed",
+          });
           const messageOrigin = resolveThreadMessageOrigin(params);
           const claudeCompactTurn = params.isCompactCommand === true || isClaudeCompactTurnInput(params.input);
           prepared = {
@@ -15468,6 +15474,7 @@ export class DesktopBackendRegistry {
               }, { child, isCurrent }),
             } : {}),
             ...(this.subAgentMonitorService.taskMonitorForThread(params) ? { strictMcpConfig: true } : {}),
+            ...(skillPlugin ? { skillPlugin } : {}),
             // PwrAgent's server lists tools by this member's containment.
             ...(owned ? { agentToolCatalogKey: localMemberRole() } : {}),
             ...(owned && !this.subAgentMonitorService.isTaskMonitorThread(params)
@@ -15977,7 +15984,7 @@ export class DesktopBackendRegistry {
             supplement ? buildCodexAgentToolsMcpConfig(supplement) : undefined,
           );
           const agentMemoryContext = await this.readAgentMemoryContext(params);
-          const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools);
+          const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools, client);
           if (!overlay?.codexAgentToolsMcp) {
             const declared = dynamicTools ? checkoutDeclarations(dynamicTools) : frozenCheckoutDeclarations(overlay);
             this.codexCheckoutDeclarations.set(buildActiveTurnKey("codex", params.threadId, syntheticStartedTurnId), declared);
@@ -21791,6 +21798,7 @@ export class DesktopBackendRegistry {
     params: { backend: AppServerBackendKind; threadId: string },
     overlay: ThreadOverlayState | undefined,
     dynamicTools: CodexDynamicToolSpec[] | undefined,
+    client?: BackendClient,
   ): Promise<string | undefined> {
     if (params.backend !== "codex" || this.subAgentMonitorService.isTaskMonitorThread(params)) return undefined;
     const mcp = overlay?.codexAgentToolsMcp === true;
@@ -21806,6 +21814,7 @@ export class DesktopBackendRegistry {
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",
+      codexSkillIndex(client?.readSkillExtraRoots?.()),
     );
   }
 

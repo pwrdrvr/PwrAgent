@@ -1126,12 +1126,13 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
-  it.skipIf(process.platform === "win32")("starts the configured OpenCode Token Miser bridge through the default ACP transport", async () => {
+  it.skipIf(process.platform === "win32")("loads OpenCode skill roots and starts Token Miser through the default ACP transport", async () => {
     const childProcess = ChildProcess.prototype as unknown as { spawn(options: unknown): unknown };
     using spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {
       throw new Error("fixture stops before launching the CLI");
     });
     const ensureBridgeStarted = vi.fn(async () => {});
+    const resolveOpenCodeSkillRoots = vi.fn(async () => ["/fixture/pwragent/skills"]);
     const adapter = createTestAcpBackendAdapter({
       acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
       captureStores: [],
@@ -1139,6 +1140,7 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({}),
       resolveBaseEnv: () => ({}),
       opencodeTokenMiserHook: { bridgeDescriptorPath: "/fixture/token-miser-bridge.json", ensureBridgeStarted },
+      resolveOpenCodeSkillRoots,
     });
     vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
       ...buildInstalledAgent(),
@@ -1151,6 +1153,7 @@ describe("AcpBackendAdapter", () => {
     try {
       await expect(adapter.getClient("acp:opencode")).rejects.toThrow("fixture stops before launching the CLI");
       expect(ensureBridgeStarted).toHaveBeenCalledOnce();
+      expect(resolveOpenCodeSkillRoots).toHaveBeenCalledOnce();
       expect(spawn).toHaveBeenCalledOnce();
     } finally {
       await adapter.close();

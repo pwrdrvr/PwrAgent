@@ -57,6 +57,35 @@ export function bottomDockReserve(element: Element): number {
   return dockReserve(element, BOTTOM_DOCK_CLASS);
 }
 
+/**
+ * On the lane region while a pressed disclosure holds the list where it
+ * followed the dock's arrival: the list's `scrollTop` at that hold.
+ *
+ * The dock judges the selected row as if it were not there (so a row at
+ * the very start can never stay under it), and following its arrival can
+ * scroll the row out from under the stuck headers by that measure. The dock
+ * would then leave, with the control one reserve from where it was pressed.
+ * So the dock stays while the list rests where the press held it; any
+ * scroll, or the operator's next input, ends the hold.
+ */
+export const DOCK_HOLD_ATTRIBUTE = "data-selected-thread-dock-hold";
+
+/** Keep the dock at its edge while the list rests at `scrollTop`. */
+export function holdThreadDock(region: HTMLElement, scrollTop: number): void {
+  region.setAttribute(DOCK_HOLD_ATTRIBUTE, String(scrollTop));
+}
+
+/** End a hold; the dock judges the row afresh. */
+export function releaseThreadDockHold(region: HTMLElement): void {
+  if (region.hasAttribute(DOCK_HOLD_ATTRIBUTE)) region.removeAttribute(DOCK_HOLD_ATTRIBUTE);
+}
+
+/** Whether a press holds the dock with the list resting at `scrollTop`. */
+export function threadDockHeld(region: HTMLElement, scrollTop: number): boolean {
+  const held = Number.parseFloat(region.getAttribute(DOCK_HOLD_ATTRIBUTE) ?? "");
+  return Number.isFinite(held) && Math.abs(scrollTop - held) <= 1;
+}
+
 /** Release the sticky inset without reading layout. */
 export function clearTopDockReserve(region: HTMLElement): void {
   if (topDockReserve(region) === 0) return;
