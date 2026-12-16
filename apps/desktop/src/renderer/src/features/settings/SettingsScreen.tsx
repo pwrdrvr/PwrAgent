@@ -113,6 +113,14 @@ import {
   type ReactNode,
 } from "react";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { CloseIcon } from "../../icons/CloseIcon";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import {
+  createSettingsResumeMemory,
+  settingsOpeningState,
+  type SettingsResumeMemory,
+} from "./settings-resume";
 
 import { AgentPresetsSettings } from "./AgentPresetsSettings";
 
@@ -230,7 +238,8 @@ export function SettingsScreen(props: {
   settings: DesktopSettingsState;
   /** Shown full width directly under the title bar, e.g. Factory's way back. */
   banner?: ReactNode;
-  /** Initial section to render. Defaults to Applications. */
+  /** Section to open at. Without one, Settings resumes from `resume`, or
+   *  opens General. */
   initialSection?: SettingsSection;
   /** Optional sub-screen within the initial section (a provider's
    *  registry id under "models", a platform kind under "messaging").
@@ -258,28 +267,48 @@ export function SettingsScreen(props: {
    *  closes the overlay from outside (a menu command, a notification) asks
    *  about unsaved edits first, the same as Exit Settings does. */
   registerLeaveGuard?: (confirmLeave: ConfirmSettingsLeave | undefined) => void;
+  /** Where Settings was when it last closed in this window. Read on open
+   *  and kept current while the screen is up. */
+  resume?: SettingsResumeMemory;
+  /** `"sheet"`: drawn inside the window's Settings sheet, which carries the
+   *  brand behind it, so the nav drops its masthead and Exit row and the
+   *  title bar gets a close button. */
+  presentation?: "layer" | "sheet";
   /** Fired from the title-bar messaging controller.
    *  The App-level handler closes the Settings overlay and opens the
    *  Messaging Activity overlay (its own top-level mainView). */
   onOpenMessagingActivity?: (platform?: MessagingChannelKind) => void;
 }) {
+  // A named section opens there; a plain open resumes the page, nav groups
+  // and scroll the operator left in this window (`settings-resume.ts`).
+  const [opening] = useState(() =>
+    settingsOpeningState(
+      props.resume ?? createSettingsResumeMemory(),
+      props.initialSection
+        ? { section: props.initialSection, sub: props.initialSubsection }
+        : undefined,
+      settingsPageKey,
+    ),
+  );
   const [route, setRoute] = useState<{
     section: SettingsSection;
     sub?: string;
-  }>(() => ({
-    section: props.initialSection ?? "general",
-    sub: props.initialSection ? props.initialSubsection : undefined,
-  }));
+  }>(opening.route);
   const section = route.section;
-  // Which nav groups are expanded. Groups open collapsed except the
-  // one holding the initial route — an active section hidden behind a
-  // closed caret would read as a dead nav.
+  const sheet = props.presentation === "sheet";
+  // Which nav groups are expanded. The group holding the opening route is
+  // always open — an active section hidden behind a closed caret would read
+  // as a dead nav.
   const [openGroups, setOpenGroups] = useState<
     Partial<Record<SettingsSection, boolean>>
-  >(() => {
-    const initial = props.initialSection ?? "general";
-    return SETTINGS_NAV_GROUPS.has(initial) ? { [initial]: true } : {};
-  });
+  >(opening.openGroups);
+  const resume = props.resume;
+  useEffect(() => {
+    if (resume) resume.route = route;
+  }, [resume, route]);
+  useEffect(() => {
+    if (resume) resume.openGroups = openGroups;
+  }, [resume, openGroups]);
   const expandGroup = useCallback((target: SettingsSection) => {
     if (!SETTINGS_NAV_GROUPS.has(target)) {
       return;
@@ -370,6 +399,7 @@ export function SettingsScreen(props: {
     }
   }, [issueReveal, openRequest, openRoute, props.initialSection, props.initialSubsection]);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const cancelScrollRestoreRef = useRef<(() => void) | undefined>(undefined);
   const scrolledRouteRef = useRef(route);
   // Reset the pane scroll when the route opens a different page. Runs in a
   // layout effect so the stack's own visited-section focus restore (a plain
@@ -379,6 +409,7 @@ export function SettingsScreen(props: {
   useLayoutEffect(() => {
     const previous = scrolledRouteRef.current;
     scrolledRouteRef.current = route;
+    if (previous !== route) cancelScrollRestoreRef.current?.();
     if (
       previous !== route
       && route.sub !== undefined
@@ -389,7 +420,66 @@ export function SettingsScreen(props: {
     if (contentRef.current) {
       contentRef.current.scrollTop = 0;
     }
-  }, [route]);
+    // A pane already at the top fires no scroll event, so the scroll
+    // remembered for the page left behind would outlive it here.
+    if (previous !== route && resume) resume.scroll = undefined;
+  }, [resume, route]);
+  // An open that resumes no scroll starts at the top, and is left there
+  // unless something scrolls it: drop the place remembered from before so
+  // the next plain open does not bring it back.
+  useLayoutEffect(() => {
+    if (resume && opening.scrollTop === undefined) resume.scroll = undefined;
+  }, [opening, resume]);
+  // A resumed page comes back at the scroll it was left at. Panes fill in
+  // as their data arrives, so the pane may be too short to reach it on the
+  // first frame: keep applying it as the content grows, until it lands, the
+  // operator scrolls or presses anything, or the route moves on.
+  useLayoutEffect(() => {
+    const target = opening.scrollTop;
+    const content = contentRef.current;
+    if (target === undefined || !content) return;
+    let resizes: ResizeObserver | undefined;
+    let children: MutationObserver | undefined;
+    const stopEvents = ["wheel", "pointerdown", "keydown", "touchstart"] as const;
+    const cancel = () => {
+      resizes?.disconnect();
+      children?.disconnect();
+      for (const type of stopEvents) content.removeEventListener(type, cancel);
+      cancelScrollRestoreRef.current = undefined;
+    };
+    const apply = () => {
+      content.scrollTop = target;
+      if (content.scrollTop >= target - 1) cancel();
+    };
+    cancelScrollRestoreRef.current = cancel;
+    for (const type of stopEvents) {
+      content.addEventListener(type, cancel, { passive: true });
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(apply);
+      resizes = observer;
+      const observeChildren = () => {
+        for (const child of content.children) observer.observe(child);
+      };
+      observeChildren();
+      if (typeof MutationObserver !== "undefined") {
+        children = new MutationObserver(observeChildren);
+        children.observe(content, { childList: true });
+      }
+    }
+    apply();
+    return cancel;
+  }, [opening]);
+  const rememberScroll = useCallback(() => {
+    const content = contentRef.current;
+    // Mid-restore the pane is short of the place being resumed; closing now
+    // keeps that place rather than the partway point.
+    if (!resume || !content || cancelScrollRestoreRef.current) return;
+    resume.scroll = {
+      pageKey: settingsPageKey(routeRef.current),
+      top: content.scrollTop,
+    };
+  }, [resume]);
   const scrollClampFrameRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     const clampDocumentScroll = () => {
@@ -655,19 +745,23 @@ export function SettingsScreen(props: {
       if (!item) return;
       event.preventDefault();
       openSearchResult(item);
-    } else if (event.key === "Escape" && searchQuery !== "") {
-      // Claimed, so nothing behind Settings also acts on this Escape.
-      event.preventDefault();
-      event.stopPropagation();
-      changeSearchQuery("");
     }
   };
+  // Escape with a query clears it, while focus is in the nav (the field or a
+  // result). A layer, so the key is the search's and not the Settings
+  // sheet's, which would otherwise close around it.
+  const navRef = useRef<HTMLElement | null>(null);
+  useDismissableLayer({
+    open: searchQuery !== "",
+    surfaceRef: navRef,
+    onDismiss: () => changeSearchQuery(""),
+  });
 
   // ⌘F (the app's Find chord, routed here by App) and `/` focus the search.
   const focusSearch = useCallback(() => {
     const input = searchInputRef.current;
     // A dialog over Settings owns the keyboard, whichever key asked.
-    if (!input || document.querySelector("[aria-modal='true']")) return;
+    if (!input || dialogOverSettings(input)) return;
     input.focus();
     input.select();
   }, []);
@@ -704,7 +798,8 @@ export function SettingsScreen(props: {
         || event.ctrlKey
         || event.altKey
         || isEditableTarget(event)
-        || document.querySelector("[aria-modal='true']")
+        || !searchInputRef.current
+        || dialogOverSettings(searchInputRef.current)
       ) {
         return;
       }
@@ -722,14 +817,17 @@ export function SettingsScreen(props: {
           at the very top with the 80px stoplight gutter (macOS
           hiddenInset draws stoplights over it). Below: Exit
           Settings, then the section list, headed by category. */}
-      <nav className="settings-nav" aria-label="Settings sections">
-        <header className="settings-nav__masthead">
-          <BrandLockup variant="settings-nav" />
-        </header>
+      <nav ref={navRef} className="settings-nav" aria-label="Settings sections">
+        {sheet ? null : (
+          <header className="settings-nav__masthead">
+            <BrandLockup variant="settings-nav" />
+          </header>
+        )}
 
         {/* Exit Settings — first interactive row of the nav. Plain
-            text-style link (no border) per the design. */}
-        {props.onClose ? (
+            text-style link (no border) per the design. The sheet closes
+            from its title bar instead. */}
+        {props.onClose && !sheet ? (
           <button
             className="settings-nav__exit"
             type="button"
@@ -969,10 +1067,13 @@ export function SettingsScreen(props: {
             onOpenActivity={onOpenActivity}
             onOpenSettings={() => openRoute("messaging")}
           />
+          {sheet && props.onClose ? (
+            <SettingsCloseButton onClick={() => confirmLeave(() => props.onClose?.())} />
+          ) : null}
         </header>
         {props.banner}
 
-        <div className="settings-content" ref={contentRef}>
+        <div className="settings-content" ref={contentRef} onScroll={rememberScroll}>
           {props.settings.loading && !snapshot ? (
             <p className="settings-empty">Loading settings...</p>
           ) : props.settings.error && !snapshot ? (
@@ -1978,5 +2079,38 @@ function SettingsSectionBody(props: {
         });
       }}
     />
+  );
+}
+
+/** A dialog opened over Settings owns the keyboard. The Settings sheet is
+ *  itself a modal dialog, so only one that does not hold the field counts. */
+function dialogOverSettings(field: HTMLElement): boolean {
+  return Array.from(document.querySelectorAll("[aria-modal='true']"))
+    .some((dialog) => !dialog.contains(field));
+}
+
+/** Leaves the Settings sheet. Escape and a press on the dimmed app do too. */
+function SettingsCloseButton(props: { onClick: () => void }) {
+  const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
+  const label = "Exit Settings (Esc)";
+  return (
+    <>
+      <button
+        aria-label="Exit Settings"
+        className="settings-titlebar__close"
+        type="button"
+        onBlur={tooltip.hide}
+        onClick={() => {
+          tooltip.hide();
+          props.onClick();
+        }}
+        onFocus={(event) => tooltip.show(event.currentTarget, label)}
+        onMouseEnter={(event) => tooltip.show(event.currentTarget, label)}
+        onMouseLeave={tooltip.hide}
+      >
+        <CloseIcon aria-hidden="true" size={16} />
+      </button>
+      {tooltip.tooltipNode}
+    </>
   );
 }

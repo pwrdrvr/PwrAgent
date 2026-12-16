@@ -24,6 +24,7 @@ import {
 } from "@pwragent/shared/contracts/rbac";
 
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { DiscordIcon } from "../../icons/DiscordIcon";
 import { FeishuIcon } from "../../icons/FeishuIcon";
 import { LineIcon } from "../../icons/LineIcon";
@@ -204,16 +205,6 @@ export function AccessControlSettings(props: { desktopApi: DesktopApi }) {
     void reload();
   }, [reload]);
 
-  // Escape clears a pinned selection.
-  useEffect(() => {
-    if (!selected) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSelected(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [selected]);
-
   const subjects = useMemo<RbacKnownSubject[]>(() => {
     if (!policy) return knownSubjects;
     const byKey = new Map<string, RbacKnownSubject>();
@@ -378,6 +369,13 @@ export function AccessControlSettings(props: { desktopApi: DesktopApi }) {
 
   // ---- SVG connector wires ----
   const containerRef = useRef<HTMLDivElement | null>(null);
+  // Escape clears a pinned selection, while focus is in the graph or
+  // nowhere. A layer, so that Escape does not also close the Settings sheet.
+  useDismissableLayer({
+    open: selected !== null,
+    surfaceRef: containerRef,
+    onDismiss: () => setSelected(null),
+  });
   const colsRef = useRef<HTMLDivElement | null>(null);
   const actorRefs = useRef<Record<string, HTMLElement | null>>({});
   const roleRefs = useRef<Record<string, HTMLElement | null>>({});

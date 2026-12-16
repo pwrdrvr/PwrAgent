@@ -25,6 +25,7 @@ import {
 import { didEndpointOriginChange } from "@pwragent/shared/api-keys";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
   SettingsField,
@@ -196,6 +197,21 @@ export function DraftTextField(props: {
     if (next !== props.value) await props.onSave(next || undefined);
     setDraft(undefined);
   };
+  // Escape leaves the field or restores its saved value. A layer, so the
+  // Settings sheet does not take the key and close around the field.
+  const inputRef = useRef<HTMLInputElement>(null);
+  useDismissableLayer({
+    open: props.onCancel !== undefined || draft !== undefined,
+    surfaceRef: inputRef,
+    onDismiss: () => {
+      if (props.onCancel) {
+        props.onCancel();
+        return;
+      }
+      setDraft(undefined);
+      setProblem(undefined);
+    },
+  });
   return (
     <SettingsField
       layout="trailing"
@@ -205,6 +221,7 @@ export function DraftTextField(props: {
       error={problem}
       control={
         <input
+          ref={inputRef}
           aria-label={props.label}
           aria-invalid={problem ? true : undefined}
           className="settings-input"
@@ -222,13 +239,6 @@ export function DraftTextField(props: {
             if (event.key === "Enter") {
               event.preventDefault();
               void commit();
-            } else if (event.key === "Escape" && props.onCancel) {
-              event.preventDefault();
-              props.onCancel();
-            } else if (event.key === "Escape" && draft !== undefined) {
-              event.preventDefault();
-              setDraft(undefined);
-              setProblem(undefined);
             }
           }}
         />
