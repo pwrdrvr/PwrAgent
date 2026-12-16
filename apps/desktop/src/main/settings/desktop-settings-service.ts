@@ -1,3 +1,4 @@
+import { eligibleEmbeddingKey, resolveEmbeddingSettings } from "../embeddings/embedding-config";
 import { randomBytes } from "node:crypto";
 import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import {
@@ -1176,6 +1177,10 @@ export class DesktopSettingsService {
       legacyTypesafeJevApiKey,
       hasBoundKey("decision_jev", config.models?.decisionModels?.jev?.apiKeyId),
     );
+    const embeddingSettings = resolveEmbeddingSettings(config.models?.embeddings);
+    const embeddingKey = embeddingSettings && eligibleEmbeddingKey(embeddingSettings, config.apiKeys?.keys ?? []);
+    const embeddingsKeyPresent = Boolean(embeddingSettings && embeddingKey
+      && await this.hasBoundApiKey("embeddings", embeddingKey.id, embeddingSettings.endpoint));
     const openaiDecisionsApiKey = effectiveSecretState(
       legacyOpenaiDecisionsApiKey,
       hasBoundKey("openai_decisions", config.models?.openaiDecisions?.apiKeyId),
@@ -2021,6 +2026,8 @@ export class DesktopSettingsService {
           config.models?.providerAutomationPolicies,
           config.models?.providerAutomationDefault,
         ),
+        embeddings: config.models?.embeddings,
+        embeddingsKeyPresent,
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
         openaiDecisions: {
@@ -7015,6 +7022,14 @@ export class DesktopSettingsService {
 
   clearApiKeyAuthError(keyId: string): void {
     this.apiKeyAuthErrors.delete(keyId);
+  }
+
+  hasNamedApiKeySecretSync(keyId: string): boolean {
+    try {
+      return this.options.secretStore.hasSecretSync?.(apiKeySecretName(keyId)) ?? false;
+    } catch {
+      return false;
+    }
   }
 
   /** Resolve a specific named key by id, validating eligibility for `feature` (and optional endpoint origin). */

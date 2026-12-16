@@ -1,3 +1,4 @@
+import { probeEmbeddings } from "../embeddings/embedding-probe";
 import {
   disposeOwnerServices,
   disposeOwnerServicesForBootstrapGraduation,
@@ -1443,6 +1444,7 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
   registerMcpConnectionIpcHandlers();
   registerSettingsIpcHandlers(undefined, {
     isOwnerRunning: ownerServices.isRunning,
+    testEmbeddings: () => probeEmbeddings(ownerServices.embeddings),
     onConfigPatchWritten: async (patch) => {
       await ownerServices.onConfigPatchWritten(patch);
       if (!ownerServices.isRunning()) return;

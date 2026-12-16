@@ -1,3 +1,4 @@
+import type { EmbeddingSettings } from "../embeddings";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { HotCpuCaptureRules, HotCpuRulePlan } from "../hot-cpu-rules";
 import type { DesktopThreadArchivePolicy } from "../thread-archive-policy";
@@ -2175,6 +2176,8 @@ export type DesktopSettingsSnapshot = {
      */
     providerAutomationStatus?: Record<string, DesktopProviderAutomationStatus>;
     /** The decision model and its providers. Absent on older builds. */
+    embeddings?: EmbeddingSettings;
+    embeddingsKeyPresent?: boolean;
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
       /** Optional; sent as a bearer token to the local decision server. */
@@ -2674,6 +2677,7 @@ export type DesktopSettingsConfigPatch = {
     /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
     providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */
+    embeddings?: EmbeddingSettings;
     decisionModels?: DesktopDecisionModelSettings;
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
@@ -3801,6 +3805,7 @@ export const SETTINGS_CREDENTIAL_TEST_KINDS = [
   "line",
   "decision-local",
   "decision-jev",
+  "embeddings",
 ] as const;
 
 export type SettingsCredentialTestKind =

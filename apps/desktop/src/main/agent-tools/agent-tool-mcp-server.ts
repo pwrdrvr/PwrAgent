@@ -5,6 +5,7 @@ import { describeScriptSdk } from "../scripts/script-sdk";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { scriptDecisionSchema, validateScriptArguments } from "../scripts/script-tool-schema";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createResponseFlush } from "../util/response-flush";
@@ -866,7 +867,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         : randomUUID(),
       tool: name,
       args,
-      signal: name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
+      signal: name === EMBEDDINGS_EMBED_TOOL || name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
         || (clientContext.stdioFallback && name === HANDOFF_TASK)
         ? AbortSignal.any([extra.signal, disconnectSignal])
         : extra.signal,
@@ -984,7 +985,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     await authorize();
     const load = async () => {
       const response = await catalog.router.handleMcpToolCall({
-        ...context, callId: randomUUID(), tool: name, args, signal,
+        ...context, callId: randomUUID(), tool: name, args, signal, source: "script",
         scriptProject: policy?.scriptProject,
         ...(gateway ? { recheckScriptAccess: authorize } : {}),
       });

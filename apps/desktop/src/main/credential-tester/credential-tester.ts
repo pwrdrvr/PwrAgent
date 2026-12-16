@@ -145,12 +145,13 @@ export class CredentialTester {
 
   async test(
     kind: SettingsCredentialTestKind,
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>,
   ): Promise<SettingsCredentialTestResult> {
     const startedAt = Date.now();
     let result: SettingsCredentialTestResult;
     log.info("credential test started", { kind });
     try {
-      result = await this.runProbe(kind, startedAt);
+      result = await this.runProbe(kind, startedAt, testEmbeddings);
     } catch (error) {
       result = {
         kind,
@@ -191,6 +192,7 @@ export class CredentialTester {
   private async runProbe(
     kind: SettingsCredentialTestKind,
     startedAt: number,
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>,
   ): Promise<SettingsCredentialTestResult> {
     switch (kind) {
       case "telegram":
@@ -209,6 +211,8 @@ export class CredentialTester {
         return await this.testFeishu(startedAt);
       case "line":
         return await this.testLine(startedAt);
+      case "embeddings":
+        return testEmbeddings ? await testEmbeddings() : unset(kind, startedAt);
       case "decision-local":
         return await this.testDecisionProvider(kind, "local", startedAt);
       case "decision-jev":

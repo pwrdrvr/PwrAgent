@@ -8,6 +8,9 @@ import type { SettingsSection } from "./settings-nav";
 export type SettingsSearchRequirement =
   | "boat-connection"
   | "codex"
+  | "embeddings-agent-access"
+  | "embeddings-local"
+  | "embeddings-provider"
   | "linear-connection";
 
 /**

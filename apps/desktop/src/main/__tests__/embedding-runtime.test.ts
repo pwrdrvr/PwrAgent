@@ -1,0 +1,199 @@
+import { rmSync } from "node:fs";
+import { apiKeySecretName } from "@pwragent/shared/api-keys";
+import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../storage/state-db";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { createTempStateDb } from "./sqlite-test-utils";
+import type { IncomingMessage } from "node:http";
+import { Readable } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
+import { type EmbeddingSettings, normalizeEmbeddingEndpoint } from "@pwragent/shared/embeddings";
+import { embeddingAgentTool } from "../agent-tools/pwragent-embeddings-tool";
+import { createEmbeddingRuntime } from "../embeddings/embedding-runtime";
+import type { EmbeddingHttpRequest } from "../embeddings/embedding-http";
+import { scriptRequestAllowed } from "../scripts/script-access";
+
+const keyId = "ak_fixture1";
+const fixtureKey: ApiKeyRecord = {
+  id: keyId, provider: "openai", name: "Fixture", fingerprint: "test",
+  valueSha256Prefix: "aa11bb22", allowedFeatures: ["embeddings"], createdAt: "", updatedAt: "",
+};
+const embedRequest = (expectedSpaceId: string) => ({
+  purpose: "query" as const, inputs: ["test one", "test two"], expectedSpaceId, allowExternal: true,
+});
+const mcpCaller = { backend: "codex", threadId: "synthetic-thread", turnId: "test-turn", transport: "mcp" } as const;
+
+function response(statusCode: number, json: unknown): IncomingMessage {
+  return Object.assign(Readable.from([Buffer.from(JSON.stringify(json))]), { statusCode }) as unknown as IncomingMessage;
+}
+
+function fixture() {
+  let settings: EmbeddingSettings = { provider: "off" };
+  let key = fixtureKey;
+  let keyPresent = true;
+  const request = vi.fn<EmbeddingHttpRequest>(async () => response(200, {
+    data: [{ index: 1, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }],
+    usage: { prompt_tokens: 3 },
+  }));
+  const recordAuthError = vi.fn();
+  const resolveKey = vi.fn(async (_id: string, _endpoint: string): Promise<string | undefined> => "fixture-key");
+  const runtime = createEmbeddingRuntime({
+    readSettings: () => settings,
+    readKeyRecords: () => [key],
+    keyPresent: () => keyPresent,
+    resolveKey, recordAuthError, request,
+  });
+  return {
+    ...runtime, recordAuthError, request, resolveKey,
+    setSettings: (next: EmbeddingSettings) => { settings = next; },
+    setKey: (next: ApiKeyRecord) => { key = next; },
+    setKeyPresent: (present: boolean) => { keyPresent = present; },
+  };
+}
+
+describe("embedding provider boundary", () => {
+  it("defaults off and isolates OpenAI, compatible hosted, and local credentials", async () => {
+    const f = fixture();
+    expect(f.embeddings.describe()).toBeNull();
+    expect(f.mcp.describe()).toBeNull();
+    f.setSettings({ provider: "openai", endpoint: "https://other.example/v1", dimensions: 2, apiKeyId: keyId });
+    const hosted = f.embeddings.describe()!;
+    await expect(f.embeddings.embed(embedRequest(hosted.id))).resolves.toMatchObject({ vectors: [[0, 1], [1, 0]] });
+    expect(f.request.mock.calls[0]?.[0].href).toBe("https://api.openai.com/v1/embeddings");
+    expect(f.request.mock.calls[0]?.[1].Authorization).toBe("Bearer fixture-key");
+    expect(f.mcp.describe()).toBeNull();
+
+    f.setSettings({ provider: "custom", endpoint: "https://other.example/v1", model: "fake", dimensions: 2, apiKeyId: keyId });
+    const custom = f.embeddings.describe()!;
+    await expect(f.embeddings.embed(embedRequest(custom.id))).rejects.toMatchObject({ code: "unavailable" });
+    f.setKey({ ...fixtureKey, provider: "custom", baseUrl: "https://first.example/v1" });
+    await expect(f.embeddings.embed(embedRequest(custom.id))).rejects.toMatchObject({ code: "unavailable" });
+    expect(f.request).toHaveBeenCalledTimes(1);
+    f.setKey({ ...fixtureKey, provider: "custom", baseUrl: "https://other.example/another-path" });
+    await expect(f.embeddings.embed(embedRequest(custom.id))).resolves.toMatchObject({ provider: "custom" });
+    expect(f.request.mock.calls[1]?.[0].href).toBe("https://other.example/v1/embeddings");
+
+    f.setSettings({ provider: "local", model: "fake", dimensions: 2, endpoint: "http://127.0.0.1:8080", apiKeyId: keyId });
+    await expect(f.embeddings.embed(embedRequest(f.embeddings.describe()!.id))).resolves.toMatchObject({ provider: "local" });
+    expect(f.request.mock.calls[2]?.[1].Authorization).toBeUndefined();
+    expect(f.resolveKey).toHaveBeenCalledTimes(2);
+  });
+
+  it("advertises the MCP tool only when the owner grant matches the selected ready provider", () => {
+    const f = fixture();
+    for (const provider of ["off", "local", "openai", "openrouter", "custom"] as const) {
+      for (const mcpAccess of ["off", "local", "openai"] as const) {
+        for (const keyPresent of [false, true]) {
+          const endpoint = provider === "local" ? "http://127.0.0.1:8080/v1" : "https://example.invalid/v1";
+          f.setSettings({
+            provider, mcpAccess, apiKeyId: keyId, endpoint, dimensions: 2,
+            model: provider === "openai" ? "text-embedding-3-small" : "synthetic-model",
+          });
+          f.setKeyPresent(keyPresent);
+          const shouldAdvertise = (provider === "local" && mcpAccess === "local")
+            || (provider === "openai" && mcpAccess === "openai" && keyPresent);
+          expect(Boolean(embeddingAgentTool(f.mcp, async () => false))).toBe(shouldAdvertise);
+        }
+      }
+    }
+    expect(f.resolveKey).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it("never follows a redirect and keeps provider errors and credentials out of errors", async () => {
+    const f = fixture();
+    f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId });
+    const request = embedRequest(f.embeddings.describe()!.id);
+    f.request.mockResolvedValueOnce(Object.assign(response(307, "secret body"), { headers: { location: "https://other.example" } }));
+    await expect(f.embeddings.embed(request)).rejects.toMatchObject({ code: "provider_rejected" });
+    expect(f.request).toHaveBeenCalledTimes(1);
+    f.request.mockResolvedValueOnce(response(401, { error: "fixture-key" }));
+    await expect(f.embeddings.embed(request)).rejects.toMatchObject({ message: "The embedding provider rejected the request." });
+    expect(f.recordAuthError).toHaveBeenCalledWith(keyId, 401);
+    f.request.mockRejectedValueOnce(new Error("fixture-key"));
+    await expect(f.embeddings.embed(request)).rejects.toMatchObject({ message: "The selected embedding provider is unavailable." });
+  });
+
+  it("checks the current owner grant again after reading the credential", async () => {
+    const f = fixture();
+    f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId, mcpAccess: "openai" });
+    f.resolveKey.mockImplementationOnce(async () => {
+      f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId, mcpAccess: "off" });
+      return "fixture-key";
+    });
+    const tool = embeddingAgentTool(f.mcp, async () => true)!;
+    await expect(tool.dispatch({ purpose: "query", inputs: ["test one", "test two"] }, mcpCaller))
+      .resolves.toMatchObject({ ok: false, code: "unavailable" });
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it("requires trusted OpenAI authorization and only allows local script calls", async () => {
+    const f = fixture();
+    const args = { purpose: "document", inputs: ["test one", "test two"] };
+    f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId, mcpAccess: "local" });
+    expect(embeddingAgentTool(f.mcp, async () => true)).toBeUndefined();
+    f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId, mcpAccess: "openai" });
+    const denied = embeddingAgentTool(f.mcp, async () => false)!;
+    await expect(denied.dispatch(args, mcpCaller)).resolves.toMatchObject({ code: "forbidden" });
+    const granted = embeddingAgentTool(f.mcp, async () => true)!;
+    await expect(granted.dispatch({ ...args, allowExternal: true }, mcpCaller))
+      .resolves.toMatchObject({ code: "invalid_arguments" });
+    await expect(granted.dispatch(args, { ...mcpCaller, source: "script" })).resolves.toMatchObject({ code: "forbidden" });
+    expect(f.request).not.toHaveBeenCalled();
+    await expect(granted.dispatch(args, mcpCaller)).resolves.toMatchObject({ ok: true });
+    expect(scriptRequestAllowed("default", "embeddings_embed", args, { toolAllowlist: ["decisions_invoke"] })).toBe(false);
+    f.setSettings({ provider: "local", model: "fake", dimensions: 2, endpoint: "http://127.0.0.1:8080", mcpAccess: "local" });
+    await expect(embeddingAgentTool(f.mcp, async () => false)!.dispatch(args, { ...mcpCaller, source: "script" }))
+      .resolves.toMatchObject({ ok: true });
+  });
+
+  it.each(["http://localhost:8080", "http://127.1", "http://0x7f.1", "http://127.0.0.1.nip.io",
+    "http://[::ffff:127.0.0.1]", "http://127.0.0.1:8080/other", "http://foo@127.0.0.1", "http://127.0.0.1/?key=fixture"])(
+    "rejects a local endpoint outside the explicit numeric loopback API (%s)",
+    (endpoint) => expect(normalizeEmbeddingEndpoint("local", endpoint)).toBeUndefined(),
+  );
+});
+
+it("commits zero SQLite writes while reading the vault, embedding, and handling a rejected key", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("pwragent-embedding-budget-");
+  const db = StateDb.open(dbPath);
+  try {
+    const storage = new DbBackedSafeStorageSecretStore({
+      decryptString: (value) => value.toString("utf8"),
+      encryptString: (value) => Buffer.from(value, "utf8"),
+      getSelectedStorageBackend: () => "keychain",
+      isEncryptionAvailable: () => true,
+    }, db);
+    await storage.setSecret(apiKeySecretName(keyId), "fixture-key");
+    const recordAuthError = vi.fn();
+    const request = vi.fn<EmbeddingHttpRequest>()
+      .mockResolvedValueOnce(response(200, {
+        data: [{ index: 0, embedding: [0, 1] }, { index: 1, embedding: [1, 0] }],
+      })).mockResolvedValueOnce(response(401, {}));
+    const { embeddings } = createEmbeddingRuntime({
+      readSettings: () => ({ provider: "openai", dimensions: 2, apiKeyId: keyId }),
+      readKeyRecords: () => [fixtureKey],
+      keyPresent: (id) => storage.hasSecretSync(apiKeySecretName(id)),
+      resolveKey: (id) => storage.getSecret(apiKeySecretName(id)),
+      recordAuthError, request,
+    });
+    const input = embedRequest(embeddings.describe()!.id);
+    const { writes } = await measureSqliteWrites(async () => {
+      expect((await embeddings.embed(input)).vectors).toEqual([[0, 1], [1, 0]]);
+      await expect(embeddings.embed(input)).rejects.toMatchObject({ code: "provider_rejected" });
+      expect(recordAuthError).toHaveBeenCalledWith(keyId, 401);
+    });
+    expectSqliteWriteBudget({
+      scenario: "embeddings-call",
+      note: "Hosted embeddings success and 401 with an existing named vault key. Zero writes or WAL growth per call.",
+      writes,
+    });
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  }
+});

@@ -1,0 +1,56 @@
+import {
+  EMBEDDING_LIMITS,
+  EMBEDDING_OPENAI_DEFAULT_MODEL,
+  EMBEDDING_OPENAI_MODELS,
+  defaultOpenAIEmbeddingDimensions,
+  normalizeEmbeddingEndpoint,
+  type EmbeddingSettings,
+} from "@pwragent/shared/embeddings";
+import { evaluateApiKeyEligibility, isValidApiKeyId, type ApiKeyRecord } from "@pwragent/shared/api-keys";
+
+export type ActiveEmbeddingSettings = EmbeddingSettings & {
+  provider: Exclude<EmbeddingSettings["provider"], "off">;
+  model: string;
+  dimensions: number;
+  endpoint: string;
+  configVersion: string;
+};
+
+export function resolveEmbeddingSettings(settings?: EmbeddingSettings): ActiveEmbeddingSettings | null {
+  if (!settings || settings.provider === "off") return null;
+  const { provider, queryPrefix, documentPrefix } = settings;
+  if (provider !== "openai" && provider !== "openrouter" && provider !== "custom" && provider !== "local") {
+    return null;
+  }
+  if ([settings.model, settings.configVersion, settings.endpoint, queryPrefix, documentPrefix]
+    .some((value) => value !== undefined && typeof value !== "string")) return null;
+  const model = settings.model?.trim() || (provider === "openai" ? EMBEDDING_OPENAI_DEFAULT_MODEL : "");
+  if (!model || model.length > 200 || /[\u0000-\u001F\u007F]/u.test(model)) return null;
+  if (provider === "openai" && !EMBEDDING_OPENAI_MODELS.some((candidate) => candidate === model)) return null;
+  const maxDimensions = provider === "openai" ? defaultOpenAIEmbeddingDimensions(model) : EMBEDDING_LIMITS.maxDimensions;
+  const dimensions = settings.dimensions ?? (provider === "openai" ? maxDimensions : undefined);
+  if (dimensions === undefined || !Number.isInteger(dimensions) || dimensions < 1 || dimensions > maxDimensions) return null;
+  const endpoint = normalizeEmbeddingEndpoint(provider, settings.endpoint);
+  if (!endpoint) return null;
+  const configVersion = settings.configVersion?.trim() || "1";
+  if (configVersion.length > 80 || !/^[a-zA-Z0-9._:-]+$/u.test(configVersion)) return null;
+  for (const prefix of [queryPrefix, documentPrefix]) {
+    if (prefix !== undefined && Buffer.byteLength(prefix, "utf8") > EMBEDDING_LIMITS.maxPrefixBytes) return null;
+  }
+  const apiKeyId = provider !== "local" && isValidApiKeyId(settings.apiKeyId) ? settings.apiKeyId : undefined;
+  return {
+    provider, model, dimensions, endpoint, configVersion, queryPrefix, documentPrefix, apiKeyId,
+    mcpAccess: settings.mcpAccess === provider ? settings.mcpAccess : "off",
+  };
+}
+
+export function eligibleEmbeddingKey(
+  settings: ActiveEmbeddingSettings,
+  records: readonly ApiKeyRecord[],
+): ApiKeyRecord | undefined {
+  if (settings.provider === "local") return undefined;
+  return records.find((record) => record.id === settings.apiKeyId
+    && record.provider === settings.provider
+    && (record.provider !== "custom" || Boolean(record.baseUrl))
+    && evaluateApiKeyEligibility(record, "embeddings", settings.endpoint).eligible);
+}

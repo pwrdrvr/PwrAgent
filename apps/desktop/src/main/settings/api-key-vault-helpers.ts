@@ -1,3 +1,4 @@
+import { eligibleEmbeddingKey, resolveEmbeddingSettings } from "../embeddings/embedding-config";
 import {
   API_KEY_FEATURE_META,
   evaluateApiKeyEligibility,
@@ -32,6 +33,10 @@ export function indexApiKeyBindings(
   add(config.models?.openaiDecisions?.apiKeyId, {
     feature: "openai_decisions",
     label: API_KEY_FEATURE_META.openai_decisions.label,
+  });
+  add(config.models?.embeddings?.apiKeyId, {
+    feature: "embeddings",
+    label: API_KEY_FEATURE_META.embeddings.label,
   });
   add(config.models?.decisionModels?.jev?.apiKeyId, {
     feature: "decision_jev",
@@ -120,6 +125,14 @@ export function buildBindFeaturesPatch(
         if (!force && alreadyBound) break;
         openaiDecisions = { ...(openaiDecisions ?? {}), apiKeyId: key.id };
         openaiDecisionsDirty = true;
+        break;
+      }
+      case "embeddings": {
+        const embeddings = resolveEmbeddingSettings(config.models?.embeddings);
+        if (!embeddings || (!force && embeddings.apiKeyId)) break;
+        const candidate = { ...embeddings, apiKeyId: key.id };
+        if (!eligibleEmbeddingKey(candidate, [key])) break;
+        patch.models = { ...(patch.models ?? {}), embeddings: candidate };
         break;
       }
       case "decision_jev": {
@@ -249,6 +262,11 @@ export function buildClearInvalidBindingsPatch(
   ) {
     const { apiKeyId: _dropped, ...rest } = config.models.openaiDecisions;
     patch.models = { ...(patch.models ?? {}), openaiDecisions: rest };
+  }
+
+  const embeddings = resolveEmbeddingSettings(config.models?.embeddings);
+  if (embeddings?.apiKeyId === keyId && (!updatedKey || !eligibleEmbeddingKey(embeddings, [updatedKey]))) {
+    patch.models = { ...(patch.models ?? {}), embeddings: { ...embeddings, apiKeyId: undefined } };
   }
 
   const decision = config.models?.decisionModels;

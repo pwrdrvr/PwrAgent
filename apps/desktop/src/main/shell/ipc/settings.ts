@@ -2007,6 +2007,7 @@ export function registerSettingsIpcHandlers(
   injectedService?: DesktopSettingsService,
   options?: {
     isOwnerRunning?: () => boolean;
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>;
     onConfigPatchWritten?: (patch: DesktopSettingsConfigPatch) => void | Promise<void>;
   },
 ): void {
@@ -2885,7 +2886,7 @@ export function registerSettingsIpcHandlers(
       request: SettingsCredentialTestRequest,
     ): Promise<SettingsCredentialTestResult> => {
       const tester = getCredentialTester(service);
-      return await tester.test(request.kind);
+      return await tester.test(request.kind, isOwnerRunning() ? options?.testEmbeddings : undefined);
     },
   );
 

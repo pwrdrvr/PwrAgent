@@ -6,6 +6,7 @@ import {
 import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
@@ -1701,6 +1702,7 @@ export class DesktopBackendRegistry {
   assignedAgents?: DesktopAssignedAgents;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
+  private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
@@ -3022,6 +3024,7 @@ export class DesktopBackendRegistry {
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
       get scriptSdk() { return current().scriptSdk; },
+      get embeddingAgentTool() { return current().readEmbeddingAgentTool?.(); },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
@@ -3772,6 +3775,12 @@ export class DesktopBackendRegistry {
       return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities,
         this.assignedAgents?.store.tools(context));
     });
+  }
+
+  setEmbeddingAgentTool(
+    read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
+  ): void {
+    this.readEmbeddingAgentTool = read;
   }
 
   // Installed by the owner once the profile state database is open.
@@ -11993,6 +12002,7 @@ export class DesktopBackendRegistry {
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
       routingTools: this.routingTools,
+      embeddingAgentTool: this.readEmbeddingAgentTool?.(),
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
@@ -22141,6 +22151,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
@@ -26133,6 +26144,7 @@ export class DesktopBackendRegistry {
   }
 
   private publishNativeVoiceToolCall(call: NativeVoiceToolCall): void {
+    if (call.tool === EMBEDDINGS_EMBED_TOOL) return;
     for (const listener of this.nativeVoiceToolListeners) {
       try { listener(call); } catch (error) {
         backendRegistryLog.warn("voice tool-call listener failed", { error: String(error) });
@@ -26375,6 +26387,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,

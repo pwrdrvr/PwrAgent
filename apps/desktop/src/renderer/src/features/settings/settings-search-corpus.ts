@@ -3,6 +3,7 @@ import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connect
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import { isMessagingAcknowledged } from "./guided-setup/messaging-acknowledgment";
 import { pluginsConnectionRoute } from "./plugins-route";
+import { EMBEDDINGS_FOCUS } from "./provider-kinds";
 import {
   SETTINGS_NAV_CATEGORIES,
   SETTINGS_SECTION_LABELS,
@@ -75,6 +76,25 @@ export function settingsSearchRequirements(
       available: Boolean(snapshot.models.codex.discovery.selectedCommand),
       reason: "Set up Codex first",
       fix: { section: "models", sub: "codex" },
+    };
+    // The Embeddings page shows its model, agent and setup cards for the
+    // saved provider; each says which provider has to be chosen first.
+    const embeddingsProvider = snapshot.models.embeddings?.provider ?? "off";
+    const embeddingsPage = { section: "models" as const, sub: EMBEDDINGS_FOCUS };
+    requirements["embeddings-provider"] = {
+      available: embeddingsProvider !== "off",
+      reason: "Choose an embeddings provider first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-agent-access"] = {
+      available: embeddingsProvider === "openai" || embeddingsProvider === "local",
+      reason: "Choose OpenAI or Local embeddings first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-local"] = {
+      available: embeddingsProvider === "local",
+      reason: "Choose Local embeddings first",
+      fix: embeddingsPage,
     };
   }
   if (connections) {

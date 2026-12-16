@@ -70,6 +70,8 @@ function isFeatureCurrentlyUnbound(
       return !snapshot.research?.mathos?.apiKeyId && !legacy?.researchMathos;
     case "research_harness_model":
       return !snapshot.research?.harness?.apiKeyId && !snapshot.research?.harness?.apiKeyEnv;
+    case "embeddings":
+      return !snapshot.models.embeddings?.apiKeyId;
     case "claude_turn":
     case "agent_environment":
     case "codex_model_provider":
