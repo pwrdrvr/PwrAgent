@@ -3,7 +3,7 @@ import {
   createEmbeddingService,
   type EmbeddingProvider,
 } from "@pwragent/owner-core/embeddings";
-import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
+import { computeApiKeySha256Prefix, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import { eligibleEmbeddingKey, embeddingSpaceForSettings, resolveEmbeddingSettings } from "./embedding-config";
 import { postEmbeddingBatch, requestEmbeddingHttp, type EmbeddingHttpRequest } from "./embedding-http";
@@ -64,6 +64,7 @@ export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
           const liveKey = current && eligibleEmbeddingKey(current, ports.readKeyRecords());
           if (!key || !liveKey || liveKey.id !== record.id
             || liveKey.valueSha256Prefix !== record.valueSha256Prefix
+            || computeApiKeySha256Prefix(key) !== liveKey.valueSha256Prefix
             || liveKey.organizationId !== record.organizationId || liveKey.projectId !== record.projectId
             || selectProvider(requireMcp)?.space.id !== space.id) throw new EmbeddingError("unavailable");
           headers.Authorization = `Bearer ${key}`;
@@ -78,7 +79,9 @@ export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
     };
   }
 
-  const embeddings = createEmbeddingService(() => selectProvider());
-  const mcp = createEmbeddingService(() => selectProvider(true));
+  // Both callers use the same configured provider and share its capacity.
+  const capacity = { active: 0 };
+  const embeddings = createEmbeddingService(() => selectProvider(), capacity);
+  const mcp = createEmbeddingService(() => selectProvider(true), capacity);
   return { embeddings, mcp };
 }

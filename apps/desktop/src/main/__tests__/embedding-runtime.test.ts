@@ -1,5 +1,5 @@
 import { rmSync, writeFileSync } from "node:fs";
-import { apiKeySecretName } from "@pwragent/shared/api-keys";
+import { apiKeySecretName, computeApiKeySha256Prefix } from "@pwragent/shared/api-keys";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../storage/state-db";
@@ -9,6 +9,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import { type EmbeddingSettings, normalizeEmbeddingEndpoint } from "@pwragent/shared/embeddings";
@@ -23,7 +24,7 @@ import { scriptRequestAllowed } from "../scripts/script-access";
 const keyId = "ak_fixture1";
 const fixtureKey: ApiKeyRecord = {
   id: keyId, provider: "openai", name: "Fixture", fingerprint: "test",
-  valueSha256Prefix: "aa11bb22", allowedFeatures: ["embeddings"], createdAt: "", updatedAt: "",
+  valueSha256Prefix: computeApiKeySha256Prefix("fixture-key"), allowedFeatures: ["embeddings"], createdAt: "", updatedAt: "",
 };
 const embedRequest = (expectedSpaceId: string) => ({
   purpose: "query" as const, inputs: ["test one", "test two"], expectedSpaceId, allowExternal: true,
@@ -44,21 +45,80 @@ function fixture() {
   }));
   const recordAuthError = vi.fn();
   const resolveKey = vi.fn(async (_id: string, _endpoint: string): Promise<string | undefined> => "fixture-key");
+  const readSettings = vi.fn(() => settings);
   const runtime = createEmbeddingRuntime({
-    readSettings: () => settings,
+    readSettings,
     readKeyRecords: () => [key],
     keyPresent: () => keyPresent,
     resolveKey, recordAuthError, request,
   });
   return {
-    ...runtime, recordAuthError, request, resolveKey,
+    ...runtime, readSettings, recordAuthError, request, resolveKey,
     setSettings: (next: EmbeddingSettings) => { settings = next; },
     setKey: (next: ApiKeyRecord) => { key = next; },
     setKeyPresent: (present: boolean) => { keyPresent = present; },
   };
 }
 
+type AdmissionCommand = "owner" | "mcp" | "finish";
+
+async function replayAdmission(commands: readonly AdmissionCommand[]) {
+  const f = fixture();
+  f.setSettings({ provider: "local", endpoint: "http://127.0.0.1:8080", model: "fixture", dimensions: 2, mcpAccess: "local" });
+  const input = embedRequest(f.embeddings.describe()!.id);
+  f.readSettings.mockClear();
+  const held: (() => void)[] = [];
+  f.request.mockImplementation(() => {
+    const next = Promise.withResolvers<IncomingMessage>();
+    held.push(() => next.resolve(response(200, {
+      data: [{ index: 0, embedding: [0, 1] }, { index: 1, embedding: [1, 0] }],
+    })));
+    return next.promise;
+  });
+  const active: Promise<string>[] = [];
+  let admits = 0;
+  try {
+    for (const command of commands) {
+      if (command === "finish") {
+        held.shift()?.();
+        const completed = active.shift();
+        if (completed) await expect(completed).resolves.toBe("ok");
+        continue;
+      }
+      const service = command === "owner" ? f.embeddings : f.mcp;
+      const result = service.embed(input).then(() => "ok", (error: { code: string }) => error.code);
+      if (active.length === 2) {
+        // A busy request must settle without sending a third transport call.
+        expect(f.request).toHaveBeenCalledTimes(admits);
+        await expect(result).resolves.toBe("busy");
+      } else {
+        admits++;
+        active.push(result);
+      }
+      expect({ requests: f.request.mock.calls.length, settingsReads: f.readSettings.mock.calls.length })
+        .toEqual({ requests: admits, settingsReads: admits });
+    }
+  } finally {
+    for (const release of held) release();
+    await Promise.all(active);
+  }
+}
+
 describe("embedding provider boundary", () => {
+  it("shares two transport slots across owner and MCP and rejects excess work before resolving settings", async () => {
+    await replayAdmission(["owner", "mcp", "owner", "mcp", "finish", "mcp", "finish", "finish"]);
+  });
+
+  it("avoids provider selection for saturated owner-only bursts", async () => {
+    await replayAdmission(["owner", "owner", "owner", "owner"]);
+  });
+
+  it("agrees with a shared admission queue through mixed submissions and provider completions", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<AdmissionCommand>("owner", "mcp", "finish"), {
+      minLength: 4, maxLength: 40, size: "max",
+    }), replayAdmission), { numRuns: 5 });
+  });
+
   it("defaults off and isolates OpenAI, compatible hosted, and local credentials", async () => {
     const f = fixture();
     expect(f.embeddings.describe()).toBeNull();
@@ -165,6 +225,22 @@ describe("embedding provider boundary", () => {
     expect(f.request).not.toHaveBeenCalled();
   });
 
+  it("does not send a newly rotated secret with the previous vault metadata", async () => {
+    const f = fixture();
+    f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId });
+    const pendingSecret = Promise.withResolvers<string>();
+    f.resolveKey.mockReturnValueOnce(pendingSecret.promise);
+    const pending = f.embeddings.embed(embedRequest(f.embeddings.describe()!.id));
+    // The vault can replace the secret while its TOML metadata is still being committed.
+    pendingSecret.resolve("different-fixture-key");
+    await expect(pending).rejects.toMatchObject({ code: "unavailable" });
+    expect(f.request).not.toHaveBeenCalled();
+    f.setKey({ ...fixtureKey, valueSha256Prefix: computeApiKeySha256Prefix("different-fixture-key") });
+    f.resolveKey.mockResolvedValueOnce("different-fixture-key");
+    await expect(f.embeddings.embed(embedRequest(f.embeddings.describe()!.id))).resolves.toMatchObject({ provider: "openai" });
+    expect(f.request.mock.calls[0]?.[1].Authorization).toBe("Bearer different-fixture-key");
+  });
+
   it("requires trusted OpenAI authorization and only allows local script calls", async () => {
     const f = fixture();
     const args = { purpose: "document", inputs: ["test one", "test two"] };
@@ -238,7 +314,7 @@ id = "${keyId}"
 name = "Fixture"
 provider = "openai"
 fingerprint = "fixture"
-value_sha256_prefix = "aa11bb22"
+value_sha256_prefix = "${fixtureKey.valueSha256Prefix}"
 allowed_features = ["embeddings"]
 created_at = "2026-12-16T00:00:00.000Z"
 updated_at = "2026-12-16T00:00:00.000Z"

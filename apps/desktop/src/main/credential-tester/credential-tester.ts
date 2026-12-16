@@ -120,6 +120,7 @@ export class CredentialTester {
     SettingsCredentialTestKind,
     SettingsCredentialTestResult
   >();
+  private latestEmbeddingProbe: symbol | undefined;
 
   constructor(dependencies: CredentialTesterDependencies) {
     this.deps = {
@@ -147,6 +148,8 @@ export class CredentialTester {
     kind: SettingsCredentialTestKind,
     testEmbeddings?: () => Promise<SettingsCredentialTestResult>,
   ): Promise<SettingsCredentialTestResult> {
+    const embeddingProbe = kind === "embeddings" ? Symbol() : undefined;
+    if (embeddingProbe) this.latestEmbeddingProbe = embeddingProbe;
     const startedAt = Date.now();
     let result: SettingsCredentialTestResult;
     log.info("credential test started", { kind });
@@ -161,7 +164,7 @@ export class CredentialTester {
         errorMessage: clipError(preferChildDiagnostic(error)),
       };
     }
-    this.lastResults.set(kind, result);
+    if (!embeddingProbe || this.latestEmbeddingProbe === embeddingProbe) this.lastResults.set(kind, result);
     const logData = {
       kind,
       status: result.status,
@@ -187,6 +190,7 @@ export class CredentialTester {
   /** For tests only — drop cached results. */
   resetForTests(): void {
     this.lastResults.clear();
+    this.latestEmbeddingProbe = undefined;
   }
 
   private async runProbe(

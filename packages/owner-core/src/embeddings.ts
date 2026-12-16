@@ -108,12 +108,15 @@ function validateVectors(
   return vectors;
 }
 
-export function createEmbeddingService(select: () => EmbeddingProvider | null): EmbeddingService {
-  let active = 0;
+export function createEmbeddingService(
+  select: () => EmbeddingProvider | null,
+  capacity = { active: 0 },
+): EmbeddingService {
   return {
     describe: () => select()?.space ?? null,
     async embed(request, signal) {
       if (signal?.aborted) throw new EmbeddingError("cancelled");
+      if (capacity.active >= 2) throw new EmbeddingError("busy");
       const provider = select();
       if (!provider) throw new EmbeddingError("unavailable");
       const { space } = provider;
@@ -122,10 +125,9 @@ export function createEmbeddingService(select: () => EmbeddingProvider | null): 
         throw new EmbeddingError("external_not_allowed");
       }
       const inputs = prepareInputs(request, space);
-      if (active >= 2) throw new EmbeddingError("busy");
       const timeout = AbortSignal.timeout(30_000);
       const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      active++;
+      capacity.active++;
       try {
         const result = await provider.embed(inputs, request.purpose, requestSignal);
         if (requestSignal.aborted) throw new EmbeddingError(signal?.aborted ? "cancelled" : "timeout");
@@ -146,7 +148,7 @@ export function createEmbeddingService(select: () => EmbeddingProvider | null): 
         // Provider errors may include a response body, input or credentials.
         throw new EmbeddingError("unavailable");
       } finally {
-        active--;
+        capacity.active--;
       }
     },
   };
