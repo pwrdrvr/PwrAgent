@@ -458,7 +458,7 @@ export class GithubPrToolClient {
       return positive(rows[0]!.number, "pull request number");
     };
     const readPullRequest = async (number: number, withBody: boolean) => {
-      const p = object(await call("GET", `/pulls/${number}`));
+      const p = object(await call("GET", `/pulls/${number}`, undefined, { conditional: operation === "get_pull_request" }));
       const base = p.base && typeof p.base === "object" ? p.base as Payload : undefined;
       const baseRepo = base?.repo && typeof base.repo === "object" ? base.repo as Payload : undefined;
       const head = p.head && typeof p.head === "object" ? p.head as Payload : undefined;

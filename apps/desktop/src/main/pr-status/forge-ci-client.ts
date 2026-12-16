@@ -27,7 +27,7 @@ import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeHostTokenBuckets } from "./pr-status-token-bucket";
 
 /** Per-host token reserve for interactive Factory board/detail reads so multi-repo
- * fleets do not exhaust or starve the 20-token shared background PR polling bucket. */
+ * fleets do not exhaust or starve the shared background PR polling bucket. */
 export const FACTORY_BOARD_TOKEN_BUCKET_CAPACITY = 128;
 export const FACTORY_BOARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 128;
 /** Per-host budget for project-card repository reads. Hovering never spends the
@@ -180,7 +180,7 @@ export class ForgeCiClient {
   private readonly maxConditionalCacheEntries: number;
   private readonly maxConditionalCacheBytes: number;
   private conditionalSeq = 0;
-  private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
+  private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets({ capacity: 20, refillPerMinute: 20 });
   private readonly factoryBoardBudgets = new ForgeHostTokenBuckets({
     capacity: FACTORY_BOARD_TOKEN_BUCKET_CAPACITY,
     refillPerMinute: FACTORY_BOARD_TOKEN_BUCKET_REFILL_PER_MINUTE,
@@ -193,6 +193,7 @@ export class ForgeCiClient {
     gitlab: Pick<GitLabPrFetcher, "readApi">;
     enabled: (provider: ForgeRepository["provider"]) => boolean;
     takeToken: (source: ForgeRequestSource, bucketKey?: string) => boolean;
+    refundToken?: (bucketKey: string) => void;
     read?: Read;
     fetch?: typeof fetch;
     githubToken?: (host: string) => Promise<string | null>;
@@ -385,7 +386,7 @@ export class ForgeCiClient {
     r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource,
   ): Promise<unknown> {
     if (r.provider !== "github") throw new ForgeReadError("unsupported_provider", "This tool supports GitHub repositories only.");
-    return this.admit(r, signal, () => this.github(r, request, signal, undefined, source), source, request.graphql ? "graphql" : request.path);
+    return this.admit(r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path);
   }
 
   /** Bind the preflight and approval to one credential for the life of a card action. */
@@ -396,7 +397,7 @@ export class ForgeCiClient {
     return review(async (repository, request) => {
       if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "CI deployment review requires GitHub.");
       if (repository.host === "github.com") return await this.requestGithub(repository, request);
-      return await this.admit(repository, undefined, () => this.github(
+      return await this.admit(repository, undefined, (refund) => this.github(
         repository, { ...request, enterpriseCi: true }, undefined, async () => {
           const host = repository.host;
           const login = getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
@@ -405,7 +406,7 @@ export class ForgeCiClient {
             throw new ForgeReadError("unauthenticated", "The GitHub account changed during approval. Review the deployment again.");
           }
           return await credential.token;
-        }, "shared",
+        }, "shared", refund,
       ), "shared", request.graphql ? "graphql" : request.path);
     });
   }
@@ -424,15 +425,15 @@ export class ForgeCiClient {
   private async read(
     r: ForgeRepository, endpoint: string, signal?: AbortSignal, raw = false, source: ForgeRequestSource = "shared",
   ): Promise<unknown> {
-    return this.admit(r, signal, async () => {
+    return this.admit(r, signal, async (refund) => {
       if (this.options.read) return await this.options.read(r, endpoint, signal, raw);
       if (r.provider === "gitlab") return await this.options.gitlab.readApi(r.host, endpoint, signal, raw);
-      return await this.github(r, { path: endpoint, raw }, signal, undefined, source);
+      return await this.github(r, { path: endpoint, raw, conditional: !raw }, signal, undefined, source, refund);
     }, source, endpoint);
   }
 
   private async admit<T>(
-    r: ForgeRepository, signal: AbortSignal | undefined, work: () => Promise<T>, source: ForgeRequestSource = "shared", path?: string,
+    r: ForgeRepository, signal: AbortSignal | undefined, work: (refund: () => void) => Promise<T>, source: ForgeRequestSource = "shared", path?: string,
   ): Promise<T> {
     signal?.throwIfAborted();
     const key = forgeHostBucketKey(r.provider, r.host);
@@ -440,22 +441,21 @@ export class ForgeCiClient {
     try {
       return await this.slotsFor(key).run(signal, async () => {
         this.assertAvailable(r.provider, r.host, key, source);
-        // GitLab's existing transport owns its own admission token.
-        if (r.provider === "github") {
-          const reserved = source === "operator_merge_preflight"
-            ? this.operatorMergePreflightBudgets.tryTake(key)
-            : source === "factory_board"
-              ? this.factoryBoardBudgets.tryTake(key)
-              : source === "project_card"
-                ? this.projectCardBudgets.tryTake(key)
-                : false;
-          // A project card is never worth a PR status poll: no fallback to the shared bucket.
-          if (!reserved && (source === "project_card" || !this.options.takeToken(source, key))) {
-            throw new ForgeReadError("rate_limited", "The forge request budget for this host is exhausted. Retry later.");
-          }
+        // GitLab owns admission in its transport. Keep the exact paying bucket
+        // for refunds, including requests that fell back to the shared budget.
+        const reserve = source === "operator_merge_preflight" ? this.operatorMergePreflightBudgets
+          : source === "factory_board" ? this.factoryBoardBudgets
+            : source === "project_card" ? this.projectCardBudgets : undefined;
+        const reserved = r.provider === "github" && reserve?.tryTake(key);
+        if (r.provider === "github" && !reserved && (source === "project_card" || !this.options.takeToken(source, key))) {
+          throw new ForgeReadError("rate_limited", "PwrAgent's local forge request budget for this host is empty. It refills continuously. Retry in a few seconds.");
         }
+        const refund = () => {
+          if (reserved) reserve!.forKey(key).refund();
+          else this.options.refundToken?.(key);
+        };
         try {
-          return await work();
+          return await work(refund);
         } catch (error) {
           if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
           throw this.requestError(r, key, error, source, path);
@@ -581,19 +581,26 @@ export class ForgeCiClient {
   private async github(
     r: ForgeRepository,
     request: GithubRequest,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
     readToken: () => Promise<string | null> = () => this.readToken(r.host, request.enterpriseCi),
-    source: ForgeRequestSource = "shared",
+    source: ForgeRequestSource,
+    refund: () => void,
   ): Promise<unknown> {
     const raw = request.raw === true;
     const checkHost = request.enterpriseCi && r.host !== "github.com";
-    if (checkHost) this.assertEnterpriseCiHost(r.host);
-    const token = await readToken();
-    if (!token) throw new ForgeReadError("unauthenticated", `Sign in with GitHub CLI for ${r.host} in Settings → Git.`);
-    if (request.prepareDispatch) await request.prepareDispatch();
-    signal?.throwIfAborted();
-    if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the request started.");
-    if (checkHost) this.assertEnterpriseCiHost(r.host);
+    let token: string | null;
+    try {
+      if (checkHost) this.assertEnterpriseCiHost(r.host);
+      token = await readToken();
+      if (!token) throw new ForgeReadError("unauthenticated", `Sign in with GitHub CLI for ${r.host} in Settings → Git.`);
+      if (request.prepareDispatch) await request.prepareDispatch();
+      signal?.throwIfAborted();
+      if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the request started.");
+      if (checkHost) this.assertEnterpriseCiHost(r.host);
+    } catch (error) {
+      refund();
+      throw error;
+    }
     const fetcher = this.options.fetch ?? fetch;
     const timeout = AbortSignal.timeout(30_000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -612,7 +619,12 @@ export class ForgeCiClient {
     if (cachedConditionalEtag) headers["If-None-Match"] = cachedConditionalEtag;
     const conditionalDispatchSeq = conditionalKey ? ++this.conditionalSeq : 0;
     const requestBody = request.body === undefined ? undefined : JSON.stringify(request.body);
-    request.beforeDispatch?.();
+    try {
+      request.beforeDispatch?.();
+    } catch (error) {
+      refund();
+      throw error;
+    }
     let response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(requestBody !== undefined ? { body: requestBody } : {}) });
     if (response.status === 304 && conditionalKey && cachedConditional && cachedConditionalEtag) {
       const current = this.conditionalCache.get(conditionalKey);
@@ -627,6 +639,7 @@ export class ForgeCiClient {
           bytes: current.bytes,
         });
       }
+      refund();
       return cachedConditional.value;
     }
     if ((raw || request.downloadArtifact) && response.status === 302) {
