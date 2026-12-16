@@ -36,6 +36,8 @@ export type ThreadDependencyMergeBuildObservation = {
   failedChecks?: {
     name: string;
     url: string;
+    /** GitHub Actions check suite used to resolve a run when the job URL omits it. */
+    githubCheckSuiteId?: number;
     /** Run identity and optional metadata from the forge. */
     workflowRun?: { url: string; name?: string; event?: string };
   }[];

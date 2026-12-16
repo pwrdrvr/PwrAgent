@@ -770,7 +770,9 @@ The checks decide the outcome once none is queued or running:
   failed checks by GitHub Actions run when identified and lists checks whose
   workflow is unknown. A settled failure can read one page of workflow runs
   for that SHA through the shared read cache to add names and trigger events.
-  That metadata serves the report. The commit checks decide the outcome.
+  This lookup runs outside the serial polling loop and has 750 ms to enrich
+  the report before it uses the available job and run links. The commit checks
+  decide the outcome.
 - The wake asks the agent to verify aggregate checks against their linked job
   evidence and report what failed in each run. If the PR head passed, the
   agent compares the relevant workflow on the head, the observed target-branch

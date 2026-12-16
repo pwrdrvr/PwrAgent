@@ -75,6 +75,47 @@ const step = fc.record({
 });
 
 describe("Forge CI client cooldown (model)", () => {
+  it.each([503, 429, 403])("isolates optional HTTP %i outages while honoring explicit GitHub rate limits", async (status) => {
+    const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith("/actions/runs")
+      ? new Response(null, { status, headers: status === 403 ? { "x-ratelimit-remaining": "0" } : {} })
+      : Response.json({ checks: [] }));
+    const client = new ForgeCiClient({
+      fetch: fetcher, githubToken: async () => "fixture-token", gitlab: { readApi: vi.fn() },
+      enabled: () => true, takeToken: () => true,
+    });
+    await expect(client.requestGithubWorkflowMetadata(REPO, "repos/a/b/actions/runs"))
+      .rejects.toMatchObject({ code: status === 503 ? "provider_error" : "rate_limited" });
+    const required = client.requestGithub(REPO, { path: "repos/a/b/commits/sha/check-runs" });
+    if (status === 503) await expect(required).resolves.toEqual({ checks: [] });
+    else await expect(required).rejects.toMatchObject({ code: "rate_limited" });
+    expect(fetcher).toHaveBeenCalledTimes(status === 503 ? 2 : 1);
+  });
+
+  it("leaves one forge slot for required reads when optional workflow requests stall", async () => {
+    const blocked = Promise.withResolvers<void>();
+    const saturated = Promise.withResolvers<void>();
+    const fetcher = vi.fn<typeof fetch>(async (url) => {
+      if (!String(url).includes("/actions/runs")) return Response.json({ checks: [] });
+      if (fetcher.mock.calls.length === 2) saturated.resolve();
+      await blocked.promise;
+      return Response.json({});
+    });
+    const client = new ForgeCiClient({
+      fetch: fetcher, githubToken: async () => "fixture-token", gitlab: { readApi: vi.fn() },
+      enabled: () => true, takeToken: () => true,
+    });
+    const pending = [1, 2].map((id) => client.requestGithubWorkflowMetadata(REPO, `repos/a/b/actions/runs?head_sha=${id}`));
+    try {
+      await saturated.promise;
+      await expect(client.requestGithubWorkflowMetadata(REPO, "repos/a/b/actions/runs?head_sha=3"))
+        .rejects.toMatchObject({ code: "busy" });
+      await expect(client.requestGithub(REPO, { path: "repos/a/b/commits/sha/check-runs" })).resolves.toEqual({ checks: [] });
+    } finally {
+      blocked.resolve();
+      await Promise.all(pending);
+    }
+  });
+
   it("skips a cancelled waiter and applies a new cooldown before spending queued tokens", async () => {
     const rateLimited = Promise.withResolvers<Response>();
     const holds = Promise.withResolvers<void>();

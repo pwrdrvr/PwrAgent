@@ -64,11 +64,12 @@ import { ThreadDependencyRegistrationRefusedError, type ThreadDependencyStorage 
 import { indexPossiblePrRenames, isSameNumberInAnotherRepository, parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { CI_RUN_URL_FORMS, describeCiRunObservation, evaluateCiRunCondition, mergeCiRunCheck, parseCiRunUrl, type CiRunUrlOptions } from "./thread-dependency-ci-runs";
 import {
-  describeMergeBuildFailedChecks,
   describeMergeBuildObservation,
   evaluateMergeBuildCondition,
+  formatMergeBuildFailedChecks,
   MERGE_BUILD_WAITING_REASON,
   mergeBuildFailureGuidance,
+  mergeBuildFailedCheckGroups,
   mergeMergeBuildCheck,
 } from "./thread-dependency-merge-builds";
 import {
@@ -3013,20 +3014,14 @@ export function buildDependencyTodo(item: ThreadDependency): DependencyTodoCard 
     return `• ${prerequisiteLabel(entry, 120)} (${state}): ${entry.reason}${entry.prUrl ? ` ${entry.prUrl}` : ""}`;
   });
   const steps = success ? item.steps ?? [] : [];
-  let detail = clip([
+  const summaryDetail = [
     ...success
       ? (title !== fullTitle || steps.length > 0) && continuation && continuation !== steps.join("\n") ? [continuation, ""] : []
       : continuation ? [`Not started: ${continuation}`, ""] : [],
     ...evidence,
-  ].join("\n"), THREAD_TODO_DETAIL_MAX_LENGTH);
-  const failedChecks = item.evidence.flatMap((entry) => entry.state === "failed" && entry.mergeBuild && !entry.mergeBuild.error
-    ? [...item.evidence.length > 1 ? [`  ${prerequisiteLabel(entry)} failed checks`] : [], ...describeMergeBuildFailedChecks(entry.mergeBuild)]
-    : []);
-  for (const line of failedChecks) {
-    // Preserve the full URL of every run or check included in the card.
-    if (detail.length + line.length + 1 > THREAD_TODO_DETAIL_MAX_LENGTH) break;
-    detail += `\n${line}`;
-  }
+  ].join("\n");
+  const detail = (!success ? buildMergeBuildReminderDetail(item, evidence, continuation) : undefined)
+    ?? clip(summaryDetail, THREAD_TODO_DETAIL_MAX_LENGTH);
   return {
     backend: item.backend, threadId: item.threadId, dependencyId: item.id,
     key: threadDependencyTodoKey(item.id), title,
@@ -3035,6 +3030,33 @@ export function buildDependencyTodo(item: ThreadDependency): DependencyTodoCard 
     ...(item.handoff && success && continuation ? { action: { type: "start_thread" as const, prompt: continuation } } : {}),
     ...(steps.length ? { items: steps.map((text, index) => ({ id: `step-${index + 1}`, text, checked: false })) } : {}),
   };
+}
+
+function buildMergeBuildReminderDetail(item: ThreadDependency, evidence: string[], continuation: string | undefined): string | undefined {
+  const groups: ReturnType<typeof mergeBuildFailedCheckGroups> = [];
+  let total = 0;
+  for (const entry of item.evidence) {
+    const build = entry.mergeBuild;
+    if (entry.state !== "failed" || !build || build.error) continue;
+    total += Math.max(build.checks?.failed ?? 0, build.failedChecks?.length ?? 0);
+    for (const group of mergeBuildFailedCheckGroups(build)) {
+      groups.push(item.evidence.length > 1 ? { ...group, heading: `${prerequisiteLabel(entry)} · ${group.heading}` } : group);
+    }
+  }
+  if (!total) return undefined;
+  const limit = THREAD_TODO_DETAIL_MAX_LENGTH;
+  const plan = continuation ? `Not started: ${continuation}` : "";
+  const planReserve = plan ? "Not started: …\n\n".length : 0;
+  const summary = evidence.join("\n");
+  // Find room for one complete run and job even when the plan or prerequisite summaries fill the card.
+  const first = groups[0];
+  const minimum = formatMergeBuildFailedChecks(first ? [{ ...first, jobs: first.jobs.slice(0, 1) }] : [], total).join("\n").length;
+  const summaryBudget = Math.max(0, limit - planReserve - minimum - 1);
+  const shownSummary = summaryBudget ? clip(summary, summaryBudget) : "";
+  const reportBudget = limit - planReserve - shownSummary.length - (shownSummary ? 1 : 0);
+  const report = formatMergeBuildFailedChecks(groups, total, reportBudget).join("\n");
+  const body = [shownSummary, report].filter(Boolean).join("\n");
+  return plan ? `${clip(plan, limit - body.length - 2)}\n\n${body}` : body;
 }
 
 function processIsAlive(pid: number): boolean {

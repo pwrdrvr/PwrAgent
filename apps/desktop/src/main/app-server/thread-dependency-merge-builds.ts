@@ -23,6 +23,8 @@ export type MergeBuildGetOptions = {
   bypassCache?: boolean;
   /** Invoked when a read was served from a cached entry rather than a fresh forge request. */
   onCacheHit?: () => void;
+  /** Deadline for optional workflow metadata. */
+  signal?: AbortSignal;
 };
 
 /** One admitted forge REST GET, relative to the API root. */
@@ -121,7 +123,7 @@ export class MergeBuildReadCache {
     const generation = this.generation;
     const seq = ++this.dispatchSeq;
     const immutable = isImmutableAncestryPath(path);
-    const pending = Promise.resolve().then(() => get(repository, path)).then((value) => {
+    const pending = Promise.resolve().then(() => options?.signal ? get(repository, path, { signal: options.signal }) : get(repository, path)).then((value) => {
       if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
       if (generation === this.generation) {
         const current = this.entries.get(key);
@@ -215,10 +217,7 @@ export function mergeCommitOf(details: { mergeCommitSha?: string; detailsUnavail
 
 type FailedCheck = NonNullable<ThreadDependencyMergeBuildObservation["failedChecks"]>[number];
 type WorkflowRun = NonNullable<FailedCheck["workflowRun"]>;
-type Check = FailedCheck & {
-  state: "passed" | "failed" | "cancelled" | "skipped" | "running" | "queued";
-  githubCheckSuiteId?: number;
-};
+type Check = FailedCheck & { state: "passed" | "failed" | "cancelled" | "skipped" | "running" | "queued" };
 
 /**
  * Every check on the merge commit, in the one vocabulary
@@ -239,12 +238,10 @@ export async function readMergeBuild(get: MergeBuildGet, target: MergeBuildTarge
   let follow = carried?.followedSha
     ? { sha: carried.followedSha, at: carried.followedAt ?? now, count: carried.follows ?? 1 }
     : undefined;
-  const mergedAt = target.mergedAt ?? (previous?.mergeCommitSha === target.mergeCommitSha ? previous.mergedAt : undefined);
   for (;;) {
     const sha = follow?.sha ?? target.mergeCommitSha;
-    const startedAt = follow?.at ?? mergedAt ?? now;
     const checks = target.repository.provider === "gitlab" ? await readGitlabPipelines(get, target, sha)
-      : await readGithubChecks(get, target, sha, now - startedAt >= MERGE_BUILD_SETTLE_MS);
+      : await readGithubChecks(get, target, sha);
     const observation = observe(target, checks, now, follow);
     if (observation.conclusion !== "cancelled" || (follow?.count ?? 0) >= THREAD_DEPENDENCY_MERGE_BUILD_MAX_FOLLOWS || !target.baseBranch) {
       return observation;
@@ -328,18 +325,42 @@ function githubWorkflowUrl(repoUrl: string, url: string): string | undefined {
   return id ? `${prefix}${id}` : undefined;
 }
 
-/** One best-effort, SHA-scoped page for a settled failure, through the shared read cache. */
-async function addGithubWorkflowDetails(get: MergeBuildGet, repository: ForgeRepository, repoPath: string,
-  sha: string, failed: Check[]): Promise<void> {
-  if (!failed.some((check) => check.workflowRun || check.githubCheckSuiteId)) return;
-  let payload: unknown;
+export const MERGE_BUILD_WORKFLOW_DETAILS_MS = 750;
+
+/** Optional report enrichment for a settled failure. The poller delivers it outside its read loop. */
+export function readMergeBuildWorkflowDetails(get: MergeBuildGet, repository: ForgeRepository,
+  observation: ThreadDependencyMergeBuildObservation, previous?: ThreadDependencyMergeBuildObservation):
+  Promise<ThreadDependencyMergeBuildObservation> | undefined {
+  const { failedChecks, mergeCommitSha } = observation;
+  const sha = observation.followedSha ?? mergeCommitSha;
+  const startedAt = observation.followedAt ?? observation.mergedAt
+    ?? (previous?.mergeCommitSha === mergeCommitSha ? previous?.mergedAt : undefined);
+  if (repository.provider !== "github" || observation.conclusion !== "failure" || !sha || startedAt === undefined
+    || observation.checkedAt - startedAt < MERGE_BUILD_SETTLE_MS
+    || !failedChecks?.some((check) => check.workflowRun || check.githubCheckSuiteId)) return undefined;
+  return enrichGithubWorkflowDetails(get, repository, observation, sha, failedChecks);
+}
+
+async function enrichGithubWorkflowDetails(get: MergeBuildGet, repository: ForgeRepository,
+  observation: ThreadDependencyMergeBuildObservation, sha: string, failed: FailedCheck[]): Promise<ThreadDependencyMergeBuildObservation> {
+  const repoPath = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}`;
+  const path = `${repoPath}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`;
+  const controller = new AbortController();
+  const deadline = Promise.withResolvers<undefined>();
+  const timer = setTimeout(() => {
+    deadline.resolve(undefined);
+    controller.abort();
+  }, MERGE_BUILD_WORKFLOW_DETAILS_MS);
+  timer.unref?.();
+  let body: Record<string, unknown> | undefined;
   try {
-    payload = await get(repository, `${repoPath}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`);
+    body = optionalRecord(await Promise.race([get(repository, path, { signal: controller.signal }), deadline.promise]));
   } catch {
-    return;
+    return observation;
+  } finally {
+    clearTimeout(timer);
   }
-  const body = optionalRecord(payload);
-  if (!Array.isArray(body?.workflow_runs)) return;
+  if (!Array.isArray(body?.workflow_runs)) return observation;
   const byUrl = new Map<string, WorkflowRun>();
   const bySuite = new Map<number, WorkflowRun>();
   const repoUrl = repositoryUrl(repository);
@@ -356,13 +377,14 @@ async function addGithubWorkflowDetails(get: MergeBuildGet, repository: ForgeRep
     const suite = githubId(row.check_suite_id);
     if (suite) bySuite.set(suite, run);
   }
-  for (const check of failed) {
+  const failedChecks = failed.map((check) => {
     const run = check.workflowRun ? byUrl.get(check.workflowRun.url) : bySuite.get(check.githubCheckSuiteId ?? 0);
-    if (run) check.workflowRun = run;
-  }
+    return run ? { ...check, workflowRun: run } : check;
+  });
+  return { ...observation, failedChecks };
 }
 
-async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sha: string, settled: boolean): Promise<Check[]> {
+async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sha: string): Promise<Check[]> {
   const { repository } = target;
   const repoPath = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}`;
   const commit = `${repoPath}/commits/${encodeURIComponent(sha)}`;
@@ -383,7 +405,8 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
       if (check.state === "failed" && optionalRecord(row.app)?.slug === "github-actions") {
         const workflowUrl = githubWorkflowUrl(repoUrl, check.url) ?? githubWorkflowUrl(repoUrl, link(row.details_url, fallback));
         if (workflowUrl) check.workflowRun = { url: workflowUrl };
-        check.githubCheckSuiteId = githubId(optionalRecord(row.check_suite)?.id);
+        const suite = githubId(optionalRecord(row.check_suite)?.id);
+        if (suite) check.githubCheckSuiteId = suite;
       }
       checks.push(check);
     }
@@ -404,10 +427,6 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
       url: link(row.target_url, fallback),
       state: state === "pending" ? "running" : classify(state),
     });
-  }
-  if (settled && !checks.some((check) => check.state === "running" || check.state === "queued")) {
-    const failed = checks.filter((check) => check.state === "failed").slice(0, MAX_FAILED_CHECKS);
-    await addGithubWorkflowDetails(get, repository, repoPath, sha, failed);
   }
   return checks;
 }
@@ -447,7 +466,9 @@ function observe(target: MergeBuildTarget, checks: Check[], now: number,
   };
   const finished = counts.running === 0 && counts.queued === 0;
   const failedChecks = checks.filter((check) => check.state === "failed").slice(0, MAX_FAILED_CHECKS)
-    .map(({ name, url, workflowRun }) => ({ name, url, ...workflowRun ? { workflowRun } : {} }));
+    .map(({ name, url, workflowRun, githubCheckSuiteId }) => ({
+      name, url, ...workflowRun ? { workflowRun } : {}, ...githubCheckSuiteId ? { githubCheckSuiteId } : {},
+    }));
   return {
     mergeCommitSha: target.mergeCommitSha,
     ...target.baseBranch ? { baseBranch: target.baseBranch } : {},
@@ -542,8 +563,7 @@ export function describeMergeBuildObservation(observation: ThreadDependencyMerge
   return lines;
 }
 
-/** Keep every displayed failure with its job link, including checks with no run identity. */
-export function describeMergeBuildFailedChecks(observation: ThreadDependencyMergeBuildObservation): string[] {
+export function mergeBuildFailedCheckGroups(observation: ThreadDependencyMergeBuildObservation): { heading: string; jobs: string[] }[] {
   const groups = new Map<string | undefined, FailedCheck[]>();
   for (const check of observation.failedChecks ?? []) {
     const key = check.workflowRun?.url;
@@ -551,17 +571,46 @@ export function describeMergeBuildFailedChecks(observation: ThreadDependencyMerg
     if (group) group.push(check);
     else groups.set(key, [check]);
   }
-  const lines: string[] = [];
-  for (const group of groups.values()) {
+  return [...groups.values()].map((group) => {
     const run = group[0]!.workflowRun;
-    lines.push(run
-      ? `  ${run.name ?? "GitHub Actions run"}${run.event ? ` (${run.event})` : ""}: ${run.url}`
-      : "  Workflow unknown");
-    for (const check of group) lines.push(`    - ${check.name}: ${check.url}`);
+    return {
+      heading: run
+        ? `${run.name ?? "GitHub Actions run"}${run.event ? ` (${run.event})` : ""}: ${run.url}`
+        : "Workflow unknown",
+      jobs: group.map((check) => `    - ${check.name}: ${check.url}`),
+    };
+  });
+}
+
+/** Include a heading only with a complete job link and reserve room for the omitted count. */
+export function formatMergeBuildFailedChecks(groups: ReturnType<typeof mergeBuildFailedCheckGroups>, total: number,
+  maxLength = Number.POSITIVE_INFINITY): string[] {
+  const lines: string[] = [];
+  let length = 0;
+  let shown = 0;
+  const omittedLine = (count: number) => `  ${count} more failed ${count === 1 ? "check" : "checks"}`;
+  for (const { heading, jobs } of groups) {
+    let nextHeading = `  ${heading}`;
+    for (const job of jobs) {
+      const addition = (nextHeading ? nextHeading.length + 1 : 0) + job.length;
+      const omitted = total - shown - 1;
+      const reserve = omitted > 0 ? omittedLine(omitted).length + 1 : 0;
+      if (length + addition + (lines.length ? 1 : 0) + reserve > maxLength) continue;
+      if (nextHeading) lines.push(nextHeading);
+      lines.push(job);
+      length += addition + (shown ? 1 : 0);
+      nextHeading = "";
+      shown++;
+    }
   }
-  const omitted = (observation.checks?.failed ?? 0) - (observation.failedChecks?.length ?? 0);
-  if (omitted > 0) lines.push(`  ${omitted} more failed ${omitted === 1 ? "check" : "checks"}`);
+  if (total > shown && length + (lines.length ? 1 : 0) + omittedLine(total - shown).length <= maxLength) {
+    lines.push(omittedLine(total - shown));
+  }
   return lines;
+}
+
+function describeMergeBuildFailedChecks(observation: ThreadDependencyMergeBuildObservation): string[] {
+  return formatMergeBuildFailedChecks(mergeBuildFailedCheckGroups(observation), observation.checks?.failed ?? 0);
 }
 
 /** Diagnostic instructions shared by single and coalesced failure wakes. */

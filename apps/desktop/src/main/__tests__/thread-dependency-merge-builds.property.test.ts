@@ -25,12 +25,15 @@ import {
   MERGE_BUILD_SETTLE_MS,
   MERGE_BUILD_WAITING_FOR_MERGE_REASON,
   MERGE_BUILD_WAITING_REASON,
+  MERGE_BUILD_WORKFLOW_DETAILS_MS,
   MergeBuildReadCache,
   describeMergeBuildObservation,
   evaluateMergeBuildCondition,
   mergeCommitOf,
   mergeMergeBuildCheck,
   readMergeBuild,
+  readMergeBuildWorkflowDetails,
+  type MergeBuildGet,
   type MergeBuildTarget,
 } from "../app-server/thread-dependency-merge-builds";
 import { ThreadDependencyCiRunPoller } from "../app-server/thread-dependency-ci-runs";
@@ -205,12 +208,101 @@ describe("reading a merge build", () => {
     if (path === runsPath) return runs();
     throw new Error(`unexpected ${path}`);
   });
+  const readIncidentReport = async (get: MergeBuildGet, now: number) => {
+    const observation = await readMergeBuild(get, incidentTarget, now);
+    return await readMergeBuildWorkflowDetails(get, incidentTarget.repository, observation) ?? observation;
+  };
+
+  it("reads a settled failure without waiting for workflow metadata", async () => {
+    const blocked = Promise.withResolvers<unknown>();
+    const get = incidentGet(failedCheckRuns, () => blocked.promise);
+    let seen: ThreadDependencyMergeBuildObservation | undefined;
+    const read = readMergeBuild(get, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)
+      .then((value) => { seen = value; });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(seen?.conclusion).toBe("failure");
+      expect(get.mock.calls.map(([, path]) => path)).not.toContain(runsPath);
+    } finally {
+      blocked.resolve(workflowRuns);
+      await read;
+    }
+  });
+
+  it("observes a later watch while workflow metadata stalls and reports the first at its deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const now = MERGED_AT + MERGE_BUILD_SETTLE_MS;
+    const blocked = Promise.withResolvers<unknown>();
+    const get = incidentGet();
+    const laterUrl = `${repoUrl}/pull/5427`;
+    const publish = vi.fn(async (_url: string, _observation: ThreadDependencyMergeBuildObservation) => {});
+    let signal: AbortSignal | undefined;
+    const readMetadata: MergeBuildGet = (_repository, _path, options) => {
+      signal = options?.signal;
+      return blocked.promise;
+    };
+    const poller = new ThreadDependencyCiRunPoller({
+      now: () => now,
+      urls: () => [incidentPr.prUrl, laterUrl],
+      read: async (url) => url === incidentPr.prUrl ? readMergeBuild(get, incidentTarget, now)
+        : { status: "completed" as const, conclusion: "success" as const, checkedAt: now },
+      enrichObservation: (_url, observation) => readMergeBuildWorkflowDetails(readMetadata, incidentTarget.repository, observation),
+      observe: publish,
+    });
+    try {
+      poller.sync();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(publish.mock.calls.map(([url]) => url)).toEqual([laterUrl]);
+      await vi.advanceTimersByTimeAsync(MERGE_BUILD_WORKFLOW_DETAILS_MS);
+      expect(signal?.aborted).toBe(true);
+      expect(publish.mock.calls.map(([url]) => url)).toEqual([laterUrl, incidentPr.prUrl]);
+      const delivered = publish.mock.calls[1]![1];
+      expect(delivered.conclusion).toBe("failure");
+      expect(delivered.failedChecks?.[0]?.url).toBe(failedCheckRuns[0]!.html_url);
+      blocked.resolve(workflowRuns);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(publish).toHaveBeenCalledTimes(2);
+    } finally {
+      poller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["failed jobs", "no checks"] as const)("keeps reminder evidence accurate with %s and a long plan", async (scenario) => {
+    const now = MERGED_AT + MERGE_BUILD_NO_CHECKS_MS;
+    const failed = scenario === "failed jobs";
+    const seen: ThreadDependencyMergeBuildObservation = {
+      mergeCommitSha: mergeSha, mergedAt: MERGED_AT, checkedAt: now,
+      status: failed ? "completed" : "no_checks",
+      ...(failed ? {
+        conclusion: "failure",
+        failedChecks: failedCheckRuns.map((check) => ({ name: check.name, url: check.html_url, workflowRun: { url: ciRunUrl, name: "CI", event: "push" } })),
+        checks: { total: 12, failed: 12, passed: 0, cancelled: 0, running: 0, queued: 0, skipped: 0 },
+      } : {}),
+    };
+    const evidence = evaluateMergeBuildCondition(incidentCondition, incidentPr, seen, undefined, now);
+    const detail = buildDependencyTodo({
+      id: "merge-build", backend: "codex", threadId: "feature", conditions: [incidentCondition, condition],
+      mode: "all", onFailure: "notify", status: "ready", outcome: "failure",
+      continuation: failed ? "p".repeat(1_000) : "Report the build.",
+      evidence: [evidence, mergedPr], createdAt: now, updatedAt: now,
+    }).detail ?? "";
+    expect(detail.length).toBeLessThanOrEqual(1_000);
+    if (failed) {
+      expect(detail).toContain(`CI (push): ${ciRunUrl}\n    - Test: ${failedCheckRuns[0]!.html_url}`);
+      expect(detail).toMatch(/\d+ more failed checks/);
+      expect(detail).toContain("Not started:");
+    } else {
+      expect(detail).toContain("No checks reported");
+      expect(detail).not.toContain("failed checks");
+    }
+  });
 
   it("groups the #5426 failures by workflow run in the wake and operator notice", async () => {
     const get = incidentGet();
     const now = MERGED_AT + MERGE_BUILD_SETTLE_MS;
     const cachedGet = new MergeBuildReadCache({ now: () => now }).wrap(get);
-    const [seen, sameCommit] = await Promise.all([readMergeBuild(cachedGet, incidentTarget, now), readMergeBuild(cachedGet, incidentTarget, now)]);
+    const [seen, sameCommit] = await Promise.all([readIncidentReport(cachedGet, now), readIncidentReport(cachedGet, now)]);
     expect(sameCommit).toEqual(seen);
     const evidence = evaluateMergeBuildCondition(incidentCondition, incidentPr, seen, undefined, now);
     expect(evidence.state).toBe("failed");
@@ -251,7 +343,7 @@ describe("reading a merge build", () => {
   it("keeps run and job links when the workflow metadata read fails", async () => {
     const get = incidentGet([failedCheckRuns[2]!], () => { throw new Error("Actions read denied"); }, []);
     const now = MERGED_AT + MERGE_BUILD_SETTLE_MS;
-    const seen = await readMergeBuild(get, incidentTarget, now);
+    const seen = await readIncidentReport(get, now);
     expect(seen.conclusion).toBe("failure");
     expect(evaluateMergeBuildCondition(incidentCondition, incidentPr, seen, undefined, now).state).toBe("failed");
     expect(describeMergeBuildObservation(seen).join("\n")).toContain(`GitHub Actions run: ${updaterRunUrl}`);
@@ -263,7 +355,7 @@ describe("reading a merge build", () => {
     const get = incidentGet([{ ...failedCheckRuns[0]!, html_url: genericJobUrl }, failedCheckRuns[2]!], () => ({
       workflow_runs: workflowRuns.workflow_runs.map((run) => run.event === "dynamic" ? { ...run, head_sha: prHeadSha } : run),
     }));
-    const seen = await readMergeBuild(get, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS);
+    const seen = await readIncidentReport(get, MERGED_AT + MERGE_BUILD_SETTLE_MS);
     expect(seen.failedChecks).toMatchObject([
       { url: genericJobUrl, workflowRun: { name: "CI", event: "push", url: ciRunUrl } },
       { workflowRun: { url: updaterRunUrl } },
@@ -277,10 +369,10 @@ describe("reading a merge build", () => {
     const pending = incidentGet(failedCheckRuns, () => workflowRuns, [{ ...externalStatus, state: "pending" }]);
     const unsettled = incidentGet();
     const passing = incidentGet(failedCheckRuns.map((check) => ({ ...check, conclusion: "success" })), () => workflowRuns, []);
-    expect((await readMergeBuild(running, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)).status).toBe("running");
-    expect((await readMergeBuild(pending, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)).status).toBe("running");
-    await readMergeBuild(unsettled, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS - 1);
-    expect((await readMergeBuild(passing, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)).conclusion).toBe("success");
+    expect((await readIncidentReport(running, MERGED_AT + MERGE_BUILD_SETTLE_MS)).status).toBe("running");
+    expect((await readIncidentReport(pending, MERGED_AT + MERGE_BUILD_SETTLE_MS)).status).toBe("running");
+    await readIncidentReport(unsettled, MERGED_AT + MERGE_BUILD_SETTLE_MS - 1);
+    expect((await readIncidentReport(passing, MERGED_AT + MERGE_BUILD_SETTLE_MS)).conclusion).toBe("success");
     expect(running.mock.calls.map(([, path]) => path)).toEqual([
       `${incidentRepo}/commits/${mergeSha}/check-runs?filter=latest&per_page=100&page=1`,
     ]);
