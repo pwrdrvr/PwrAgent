@@ -62,8 +62,9 @@ function clockTicks(from: number, end: number): Array<{ at: number; text: string
  */
 function limitSegments(limit: UsageChartLimit, from: number, to: number) {
   const segments: LimitPoint[][] = [[]];
+  const resetReadings = new Set(limit.resets.map((reset) => reset.before));
   for (const point of limit.points) {
-    if (limit.resets.some((reset) => reset.before === point.at)) segments.push([]);
+    if (resetReadings.has(point.at)) segments.push([]);
     if (point.at >= from && point.at <= to) segments.at(-1)!.push(point);
   }
   return segments.filter((segment) => segment.length > 0);

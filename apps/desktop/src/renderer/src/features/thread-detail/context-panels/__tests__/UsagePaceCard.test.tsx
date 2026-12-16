@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -10,6 +10,7 @@ import type {
 import { ClaudeUsageLimits, UsagePaceCard } from "../UsagePaceCard";
 import { usageFixture } from "../../../federation-activity/usage-activity-fixture";
 import { usageWhen } from "../../../federation-activity/usage-activity-presentation";
+import { useLocalUsagePace } from "../../../federation-activity/useLocalUsagePace";
 
 afterEach(() => {
   cleanup();
@@ -31,6 +32,28 @@ function reader(response: Partial<ReadUsageActivityResponse>) {
 }
 
 describe("UsagePaceCard", () => {
+  it("matches the current quota buckets in bounded work as historical buckets grow", async () => {
+    const liveCount = 32;
+    const historicalCount = 64;
+    let currentBucketReads = 0;
+    const limits = Array.from({ length: liveCount }, (_, index) => ({
+      ...WEEKLY, limitId: `live-${index}`, usedPercent: 20,
+      get windowKey() { currentBucketReads += 1; return "secondary" as const; },
+    }));
+    const history = Array.from({ length: historicalCount }, (_, index) => ({
+      ...WEEKLY, limitId: `historical-${index}`, usedPercent: 10,
+    }));
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const read = reader({
+      limitObservation: { ...reading(20), limits },
+      limitHistory: [{ ...reading(10, NOW - HOUR), limits: history }],
+    });
+    const { result } = renderHook(() => useLocalUsagePace(read, "live", "account", "openai"));
+    await act(async () => { await vi.waitFor(() => expect(read).toHaveBeenCalled()); });
+    expect(result.current?.accounts.get("openai")?.series).toHaveLength(liveCount);
+    expect(currentBucketReads).toBeLessThanOrEqual(8 * liveCount);
+  });
+
   it("is the Pricing rail's link to Usage Activity before any limit is known", async () => {
     vi.spyOn(Date, "now").mockReturnValue(NOW);
     const openUsageActivity = vi.fn(async () => undefined);

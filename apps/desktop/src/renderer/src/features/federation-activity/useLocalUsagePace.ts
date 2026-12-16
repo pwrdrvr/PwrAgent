@@ -105,11 +105,11 @@ function accountsOf(data: ReadUsageActivityResponse): ReadonlyMap<string, LimitA
         && observation.accountKey === current.accountKey
         && observation.observedAt <= current.observedAt),
     }]);
+    const activeSeries = new Set(current.limits.map((limit) => limitSeriesFor(account, limit)));
     return [provider, {
       ...account,
       planType: current.planType,
-      series: account.series.filter((series) =>
-        current.limits.some((limit) => limitSeriesFor(account, limit) === series)),
+      series: account.series.filter((series) => activeSeries.has(series)),
     }];
   }));
 }

@@ -21,6 +21,49 @@ describe("usage limit history", () => {
     expect(projectLimit(series)).toEqual({ kind: "full", at: t0 + 3 * HOUR + 91 / 3 * HOUR });
   });
 
+  it("waits for comparable readings when the allowance changes inside a weekly window", () => {
+    const before = { ...weekly(t0 + HOUR, 1), planType: "pro" };
+    const legacy = { ...weekly(t0 + 1.5 * HOUR, 1), planType: undefined };
+    const upgraded = { ...weekly(t0 + 2 * HOUR, 1), planType: "promax" };
+    const current = { ...weekly(t0 + 3 * HOUR, 2), planType: "promax" };
+    const [justUpgraded] = buildLimitAccounts([{ ...studio, history: [before, legacy], current: upgraded }]);
+    expect(projectLimit(sinceResetSeries(justUpgraded)!)).toBeUndefined();
+
+    const history = [before, legacy, upgraded];
+    const [unconfirmed] = buildLimitAccounts([{ ...studio, history, current: { ...current, planType: undefined } }]);
+    expect(projectLimit(sinceResetSeries(unconfirmed)!)).toBeUndefined();
+
+    const [account] = buildLimitAccounts([{ ...studio, history, current }]);
+    const series = sinceResetSeries(account)!;
+    expect(series.windowStart).toBe(t0);
+    expect(series.resets).toEqual([]);
+    expect(series.pacePerHour).toBe(1);
+
+    const reset = t0 + 7 * 24 * HOUR;
+    const renewed = { ...weekly(reset + 2 * HOUR, 3, reset + 7 * 24 * HOUR), planType: "promax" };
+    const [afterReset] = buildLimitAccounts([{ ...studio, history: [...history, current], current: renewed }]);
+    expect(sinceResetSeries(afterReset)!.pacePerHour).toBe(1.5);
+  });
+
+  it("labels a federated usage account with the latest reported plan", () => {
+    const before = { ...weekly(t0 + HOUR, 1), planType: "pro" };
+    const upgraded = { ...weekly(t0 + 2 * HOUR, 1), planType: "promax" };
+    const anonymous = { ...weekly(t0 + 3 * HOUR, 2), planType: undefined };
+    const [account] = buildLimitAccounts([{ ...studio, history: [before, upgraded], current: anonymous }]);
+    expect(account.planType).toBe("promax");
+  });
+
+  it.each([-48, 48])("uses a fresh weekly window on the new plan when its deadline moves by %i hours", (hours) => {
+    const resetAt = t0 + 7 * 24 * HOUR;
+    const before = { ...weekly(t0 - 2 * 60_000, 66, resetAt - hours * HOUR), planType: "pro" };
+    const current = { ...weekly(t0 + 2.5 * HOUR, 3, resetAt), planType: "promax" };
+    const [account] = buildLimitAccounts([{ ...studio, history: [before], current }]);
+    const series = sinceResetSeries(account)!;
+    expect(series.latest.resetAt).toBe(resetAt);
+    expect(series.windowStart).toBe(t0);
+    expect(series.pacePerHour).toBeCloseTo(1.2);
+  });
+
   it("treats an unexplained drop as a reset and measures pace from the post-reset reading", () => {
     // The schedule says the window began days ago; an unscheduled drop was first
     // observed at 9:30 at 1%, then reached 7% two hours later (+3%/h).

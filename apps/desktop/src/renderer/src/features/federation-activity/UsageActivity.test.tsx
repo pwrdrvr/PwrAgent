@@ -10,6 +10,7 @@ import type {
 import type { ReadFederationActivityResponse } from "@pwragent/shared/contracts/federation";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import { UsageActivity } from "./UsageActivity";
+import { UsageTimeline } from "./UsageTimeline";
 import { usageFixture } from "./usage-activity-fixture";
 import * as usagePresentation from "./usage-activity-presentation";
 import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS } from "./usage-activity-presentation";
@@ -18,6 +19,24 @@ import { chooseSelectOption, selectListbox, selectOptionLabels } from "../../tes
 const HOUR = 3_600_000;
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
+
+it("indexes quota resets once when drawing the history line", () => {
+  const pointCount = 128;
+  const resetCount = 32;
+  const points = Array.from({ length: pointCount }, (_, index) => ({ at: (index + 1) * HOUR, usedPercent: index % 4 * 10 }));
+  let resetReads = 0;
+  const resets = Array.from({ length: resetCount }, (_, index) => {
+    const at = (index * 2 + 2) * HOUR;
+    return { kind: "scheduled" as const, at, after: at - HOUR, get before() { resetReads += 1; return at; } };
+  });
+  const { container } = render(<UsageTimeline
+    buckets={[{ from: HOUR, to: pointCount * HOUR, cost: 0, rows: 0, series: [], other: 0, members: [] }]}
+    series={[]} member={(key) => ({ title: key })} limit={{ label: "Usage", points, resets }}
+    onSelect={vi.fn()} dimension="thread" dimensions={["thread"]} onDimension={vi.fn()}
+  />);
+  expect(container.querySelectorAll(".usage-timeline__line polyline")).toHaveLength(resetCount + 1);
+  expect(resetReads).toBe(resetCount);
+});
 
 function choosePeriod(label: string) {
   fireEvent.click(within(screen.getByRole("group", { name: "Period" })).getByRole("button", { name: label }));
