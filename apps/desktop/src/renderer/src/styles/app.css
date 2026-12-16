@@ -65452,6 +65452,14 @@ button.composer__subthread-source-parent:hover {
   line-height: 1;
   white-space: nowrap;
 }
+/* A badge picks its model with that program on; each name picks its own. */
+.model-settings__access-tag[data-trailing-pick]:hover {
+  border-color: currentColor;
+  background: var(--info-soft);
+}
+.model-settings__access-pick:hover {
+  text-decoration: underline;
+}
 .model-settings__access-tag[data-program="warning"] {
   border-color: var(--warning-border);
   color: var(--status-warning-text);

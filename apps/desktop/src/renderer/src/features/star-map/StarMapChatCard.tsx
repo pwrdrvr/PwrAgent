@@ -1,3 +1,5 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { codexSpeedOptions, codexSpeedSettings, selectedCodexSpeed, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import {
   memo,
@@ -1690,7 +1692,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     Partial<
       Pick<
         NavigationThreadSummary,
-        "fastMode" | "model" | "reasoningEffort" | "serviceTier"
+        "fastMode" | "model" | "reasoningEffort" | "serviceTier" | "cyberAccessProgram"
       >
     >
   >({});
@@ -1702,6 +1704,8 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
   const threadServiceTier = "serviceTier" in optimisticSettings
     ? optimisticSettings.serviceTier : selectedConfiguration?.serviceTier;
   const threadFastMode = optimisticSettings.fastMode ?? selectedConfiguration?.fastMode;
+  const threadCyberProgram = "cyberAccessProgram" in optimisticSettings
+    ? optimisticSettings.cyberAccessProgram : selectedConfiguration?.cyberAccessProgram;
   // Sandbox changes can remain queued after the mutation resolves.
   const threadExecutionMode = selectedConfiguration?.executionMode;
   const modelOptions = backendSummary?.launchpadOptions?.models ?? [];
@@ -1727,7 +1731,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     }
   }, [imagesSupported]);
   useEffect(() => {
-    // Via the ref so the effect can key on the three scalar fields alone.
+    // Via the ref so the effect can key on the scalar fields alone.
     const summary = configurationRef.current;
     setOptimisticSettings((current) => {
       const kept = Object.entries(current).filter(
@@ -1743,6 +1747,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     selectedConfiguration?.serviceTier,
     selectedConfiguration?.model,
     selectedConfiguration?.reasoningEffort,
+    selectedConfiguration?.cyberAccessProgram,
   ]);
 
   /**
@@ -1806,7 +1811,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     const setModelSettings = desktopApi.setThreadModelSettings;
     const patchModelSettings = (
       patch: Partial<
-        Pick<NavigationThreadSummary, "model" | "reasoningEffort" | "fastMode" | "serviceTier">
+        Pick<NavigationThreadSummary, "model" | "reasoningEffort" | "fastMode" | "serviceTier" | "cyberAccessProgram">
       >,
     ) => {
       if (!setModelSettings || !composerReadinessRef.current) return;
@@ -1822,7 +1827,12 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         ...("fastMode" in patch && patch.fastMode !== undefined
           ? { fastMode: patch.fastMode }
           : {}),
+        ...("cyberAccessProgram" in patch ? { cyberAccessProgram: patch.cyberAccessProgram } : {}),
       }));
+      // Resetting Cyber access sends no model, as the full composer's
+      // reset does, so the owner returns the thread to automatic.
+      const resetCyberAccess = threadSource === "codex" && "cyberAccessProgram" in patch
+        && patch.cyberAccessProgram === undefined;
       // Same request construction as useThreadNavigation's
       // setThreadModelSettings: carry the current model when the patch does
       // not name one, and only send fastMode for Codex threads. The carried
@@ -1834,7 +1844,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         threadId,
         ...("model" in patch
           ? { model: patch.model }
-          : threadModel
+          : threadModel && !resetCyberAccess
             ? { model: threadModel }
             : {}),
         ...("reasoningEffort" in patch
@@ -1843,6 +1853,9 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         ...("serviceTier" in patch ? { serviceTier: patch.serviceTier } : {}),
         ...(threadSource === "codex" && "fastMode" in patch
           ? { fastMode: patch.fastMode }
+          : {}),
+        ...(threadSource === "codex" && "cyberAccessProgram" in patch
+          ? { cyberAccessProgram: patch.cyberAccessProgram }
           : {}),
       }).catch((error: unknown) => {
         setOptimisticSettings({});
@@ -1881,6 +1894,27 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     if (!threadModel && models.length === 0 && stops.length === 0) return undefined;
     const modelLabel = currentModelOption?.label ?? threadModel ?? "Default model";
     const canChange = Boolean(setModelSettings);
+    // Mirror the full composer's model change: a model that cannot reason
+    // clears the effort, one that cannot go fast clears fast, and a Daybreak
+    // badge pick carries its program.
+    const changeModel = (model: string, program?: CyberAccessProgram) => {
+      const nextOption = models.find((option) => option.id === model);
+      const nextSupportsReasoning =
+        nextOption?.supportsReasoning
+        ?? Boolean(launchpadOptions?.reasoningEfforts?.length);
+      const nextSupportsFast =
+        threadSource === "codex"
+          ? nextOption?.supportsFast
+            ?? launchpadOptions?.supportsFastMode
+            ?? false
+          : false;
+      patchModelSettings({
+        model,
+        ...(nextSupportsReasoning ? {} : { reasoningEffort: undefined }),
+        ...(nextSupportsFast ? {} : { fastMode: undefined }),
+        ...(program ? { cyberAccessProgram: program } : {}),
+      });
+    };
     return {
       ariaLabel: "Model settings",
       provider: {
@@ -1909,25 +1943,18 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
               : "No other models available.",
         }],
         disabled: !canChange || models.length === 0,
-        onChange: (model: string) => {
-          // Mirror the full composer's model change: a model that cannot
-          // reason clears the effort, one that cannot go fast clears fast.
-          const nextOption = models.find((option) => option.id === model);
-          const nextSupportsReasoning =
-            nextOption?.supportsReasoning
-            ?? Boolean(launchpadOptions?.reasoningEfforts?.length);
-          const nextSupportsFast =
-            threadSource === "codex"
-              ? nextOption?.supportsFast
-                ?? launchpadOptions?.supportsFastMode
-                ?? false
-              : false;
-          patchModelSettings({
-            model,
-            ...(nextSupportsReasoning ? {} : { reasoningEffort: undefined }),
-            ...(nextSupportsFast ? {} : { fastMode: undefined }),
-          });
-        },
+        onChange: (model: string) => changeModel(model),
+        // The same Daybreak toggle and row badges as the full composer.
+        ...(threadSource === "codex" && !codexProviderIdOfModel(threadModel) ? {
+          cyber: {
+            program: threadCyberProgram,
+            onReset: () => patchModelSettings({ cyberAccessProgram: undefined }),
+            onSelect: (program: CyberAccessProgram, model?: string) => {
+              if (model && model !== threadModel) changeModel(model, program);
+              else patchModelSettings({ cyberAccessProgram: program });
+            },
+          },
+        } : {}),
       },
       ...(stops.length > 0 || hasModelDefault || threadReasoningEffort ? {
         effort: {
@@ -1971,6 +1998,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     threadSource,
     threadFastMode,
     threadServiceTier,
+    threadCyberProgram,
   ]);
 
   /**
