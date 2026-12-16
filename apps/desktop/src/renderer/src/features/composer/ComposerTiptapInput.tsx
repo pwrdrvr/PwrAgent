@@ -4784,17 +4784,25 @@ export const ComposerTiptapInput = forwardRef<
         ? buildMarkdownTiptapContent(quote).content ?? []
         : [{ type: "paragraph", content: splitTextContent(quote) }];
       const wasEmpty = editor.isEmpty;
-      const lastBlock = editor.state.doc.lastChild;
+      const { doc } = editor.state;
+      const lastBlock = doc.lastChild;
       const endsBlank = lastBlock?.type.name === "paragraph" && lastBlock.content.size === 0;
+      // A Markdown draft that already ends in an empty line (the one an
+      // earlier quote left for the caret) takes the quote above that line: a
+      // blank paragraph there would read as extra blank lines between quotes.
+      const aboveTrailingLine = readMode === "markdown" && endsBlank && !wasEmpty;
       const content: JSONContent[] = [
         ...(readMode === "text" && !wasEmpty && !endsBlank ? [{ type: "paragraph" }] : []),
         ...quoteContent,
         // The caret goes below the quote, so typing never extends it.
-        { type: "paragraph" },
+        ...(aboveTrailingLine ? [] : [{ type: "paragraph" }]),
       ];
+      const insertAt = aboveTrailingLine && lastBlock
+        ? doc.content.size - lastBlock.nodeSize
+        : doc.content.size;
       const appended = wasEmpty
         ? editor.commands.setContent({ type: "doc", content })
-        : editor.commands.insertContentAt(editor.state.doc.content.size, content, {
+        : editor.commands.insertContentAt(insertAt, content, {
           updateSelection: false,
         });
       if (!appended) return false;

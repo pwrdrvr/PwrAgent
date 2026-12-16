@@ -74,8 +74,8 @@ function stuckHeaderBottom(scroller: Element, top: number, x: number): number {
  *
  * It shows once a pointer selection ends, or as a keyboard selection grows,
  * and fades out when the selection collapses or leaves the answer, the pane
- * scrolls (coming back once the scroll settles), the window loses focus, or
- * Escape dismisses it. Pressing it hands `onQuote` the passage as a Markdown
+ * scrolls (coming back once the scroll settles), the window loses focus
+ * (coming back with it), or Escape dismisses it. It never shows mid-drag. Pressing it hands `onQuote` the passage as a Markdown
  * quote and clears the selection.
  */
 export function TranscriptQuotePopover(props: {
@@ -165,12 +165,20 @@ export function TranscriptQuotePopover(props: {
     const onScroll = () => {
       hide();
       clearTimeout(settleTimerRef.current);
-      settleTimerRef.current = setTimeout(evaluate, QUOTE_POPOVER_SCROLL_SETTLE_MS);
+      settleTimerRef.current = setTimeout(() => {
+        // A drag that runs past the pane's edge scrolls it; the drag's own
+        // end looks at the selection, so the button never appears under it.
+        if (!draggingRef.current) evaluate();
+      }, QUOTE_POPOVER_SCROLL_SETTLE_MS);
     };
     const onBlur = () => {
       draggingRef.current = false;
       clearTimeout(settleTimerRef.current);
       hide();
+    };
+    // The selection outlives a trip to another window; so does its button.
+    const onFocus = () => {
+      if (!draggingRef.current) scheduleEvaluate();
     };
     scroller.addEventListener("pointerdown", onPointerDown);
     scroller.addEventListener("scroll", onScroll, { passive: true });
@@ -178,6 +186,7 @@ export function TranscriptQuotePopover(props: {
     document.addEventListener("pointercancel", onPointerUp);
     document.addEventListener("selectionchange", onSelectionChange);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
     window.addEventListener("resize", onScroll);
     return () => {
       scroller.removeEventListener("pointerdown", onPointerDown);
@@ -186,6 +195,7 @@ export function TranscriptQuotePopover(props: {
       document.removeEventListener("pointercancel", onPointerUp);
       document.removeEventListener("selectionchange", onSelectionChange);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("resize", onScroll);
       clearTimeout(settleTimerRef.current);
       if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current);

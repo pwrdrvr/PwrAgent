@@ -8,41 +8,53 @@
 // place, or a view without one), there is nothing to quote into, and the
 // button does not show. Drafts are this window's own, so the registry is too.
 
-import { useEffect, useSyncExternalStore, type RefObject } from "react";
+import { useCallback, useEffect, useSyncExternalStore, type RefObject } from "react";
 import type { ComposerInputHandle } from "./ComposerInputTypes";
 
 /** Adds a `> ` quote to the draft; false when the editor refused it. */
 export type ComposerQuoteTarget = (quote: string) => boolean;
 
 // Per thread, newest last: the most recently mounted composer takes quotes.
-const targets = new Map<string, ComposerQuoteTarget[]>();
-const listeners = new Set<() => void>();
+// Each registration is its own entry, so one target function registered
+// twice leaves twice, and an unregister that runs again changes nothing.
+type Registration = { target: ComposerQuoteTarget };
+const registrations = new Map<string, Registration[]>();
+// Per thread too: a composer coming or going wakes only the transcripts that
+// show its thread, so N Star Map cards mounting cost N wakes, not N².
+const listeners = new Map<string, Set<() => void>>();
 
-function notify(): void {
-  for (const listener of listeners) listener();
+function notify(threadKey: string): void {
+  for (const listener of listeners.get(threadKey) ?? []) listener();
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
+function subscribe(threadKey: string | undefined, listener: () => void): () => void {
+  if (threadKey === undefined) return () => {};
+  const forThread = listeners.get(threadKey) ?? new Set<() => void>();
+  listeners.set(threadKey, forThread);
+  forThread.add(listener);
   return () => {
-    listeners.delete(listener);
+    forThread.delete(listener);
+    if (forThread.size === 0 && listeners.get(threadKey) === forThread) listeners.delete(threadKey);
   };
 }
 
 /** The composer target for `threadKey`, or undefined when none is mounted. */
 export function readComposerQuoteTarget(threadKey: string | undefined): ComposerQuoteTarget | undefined {
-  return threadKey === undefined ? undefined : targets.get(threadKey)?.at(-1);
+  return threadKey === undefined ? undefined : registrations.get(threadKey)?.at(-1)?.target;
 }
 
-/** Registers this composer for `threadKey` while it is defined. */
+/** Registers `target` for `threadKey`; the returned function removes this registration once. */
 export function registerComposerQuoteTarget(threadKey: string, target: ComposerQuoteTarget): () => void {
-  targets.set(threadKey, [...(targets.get(threadKey) ?? []), target]);
-  notify();
+  const registration: Registration = { target };
+  registrations.set(threadKey, [...(registrations.get(threadKey) ?? []), registration]);
+  notify(threadKey);
   return () => {
-    const remaining = (targets.get(threadKey) ?? []).filter((entry) => entry !== target);
-    if (remaining.length > 0) targets.set(threadKey, remaining);
-    else targets.delete(threadKey);
-    notify();
+    const current = registrations.get(threadKey) ?? [];
+    if (!current.includes(registration)) return;
+    const remaining = current.filter((entry) => entry !== registration);
+    if (remaining.length > 0) registrations.set(threadKey, remaining);
+    else registrations.delete(threadKey);
+    notify(threadKey);
   };
 }
 
@@ -62,5 +74,9 @@ export function useComposerQuoteTarget(
 
 /** The target for the thread a transcript shows; it updates as composers come and go. */
 export function useQuoteTargetForThread(threadKey: string | undefined): ComposerQuoteTarget | undefined {
-  return useSyncExternalStore(subscribe, () => readComposerQuoteTarget(threadKey));
+  const subscribeToThread = useCallback(
+    (listener: () => void) => subscribe(threadKey, listener),
+    [threadKey],
+  );
+  return useSyncExternalStore(subscribeToThread, () => readComposerQuoteTarget(threadKey));
 }
