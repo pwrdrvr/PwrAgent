@@ -4,7 +4,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { stageOpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
-import { OPENCODE_SESSION_SIGNAL_PREFIX, readOpenCodeSessionSignals } from "../acp/opencode-session-plugin";
+import { OPENCODE_PROMPT_ID_META, OPENCODE_SESSION_SIGNAL_METHOD, prepareOpenCodePrompt } from "../acp/opencode-session-plugin";
 
 type Message = {
   info: { role: string; finish?: string; summary?: boolean };
@@ -12,6 +12,7 @@ type Message = {
 };
 
 type SessionHooks = {
+  "chat.message": (input: { sessionID: string }, output: { message: { id: string }; parts: Message["parts"] }) => Promise<void>;
   event: (input: { event: { type: string; properties: Record<string, unknown> } }) => Promise<void>;
   "experimental.chat.messages.transform": (input: object, output: { messages: Message[] }) => Promise<void>;
   "experimental.compaction.autocontinue": (input: { sessionID: string }, output: { enabled: boolean }) => Promise<void>;
@@ -41,20 +42,6 @@ async function withSessionHooks(
 }
 
 describe("OpenCode session plugin", () => {
-  it("reads only complete signals across stderr chunk boundaries", () => {
-    const signal = { sessionId: "ses_test", kind: "failure", reason: "free-usage-limit" };
-    const frame = OPENCODE_SESSION_SIGNAL_PREFIX + JSON.stringify(signal);
-    const stderr = `foreign error\nlong line ${" ".repeat(2_000)}${frame}\n${OPENCODE_SESSION_SIGNAL_PREFIX}{invalid\n${frame}\n`;
-    fc.assert(fc.property(fc.integer({ min: 1, max: stderr.length }), (size) => {
-      const received: Record<string, unknown>[] = [];
-      const read = readOpenCodeSessionSignals((value) => received.push(value));
-      for (let start = 0; start < stderr.length; start += size) {
-        read(stderr.slice(start, start + size));
-      }
-      expect(received).toEqual([signal]);
-    }));
-  });
-
   it("gives the model the exact referenced path, including names repeated under home", async () => {
     await withSessionHooks(async (hooks) => {
       await fc.assert(fc.asyncProperty(
@@ -161,26 +148,54 @@ describe("OpenCode session plugin", () => {
     }, history);
   });
 
-  it("distinguishes retry from terminal failure and ignores abort and context overflow", async () => {
+  it("ties OpenCode errors to their native parent after the next prompt arrives", async () => {
     await withSessionHooks(async (hooks) => {
-      const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+      const first = "8fa93870-35aa-4612-a1bd-f3811a1b9f9c";
+      const second = "4d180162-848d-4241-804b-ea0a7af2d5e3";
+      const sessionId = "ses_test";
+      const nativePrompt = async (messageId: string, promptId: string) => {
+        const original = { type: "text", text: "Continue the analysis." };
+        const params = { prompt: [original], _meta: { [OPENCODE_PROMPT_ID_META]: promptId } };
+        const parts = prepareOpenCodePrompt(params, true).prompt as Message["parts"];
+        expect(parts).toHaveLength(2);
+        await hooks["chat.message"]({ sessionID: sessionId }, { message: { id: messageId }, parts });
+        expect(parts).toEqual([original]);
+        expect(prepareOpenCodePrompt(params, false)).toEqual({ prompt: [original] });
+      };
+      const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
       try {
         const send = async (type: string, extra: Record<string, unknown>) =>
-          await hooks.event({ event: { type, properties: { sessionID: "ses_test", ...extra } } });
-        await send("session.status", { status: { type: "retry", attempt: 1 } });
-        await send("session.error", { error: { name: "MessageAbortedError" } });
-        await send("session.error", { error: { name: "ContextOverflowError" } });
-        await send("session.error", { error: { name: "APIError", data: {
-          message: "Free usage limit reached. Upstream data is private.",
-          responseBody: "a private request body",
-        } } });
-        expect(write.mock.calls.map(([line]) => line)).toEqual([
-          'PWRAGENT_OPENCODE_SESSION {"sessionId":"ses_test","kind":"retry","attempt":1,"reason":"provider-request"}\n',
-          'PWRAGENT_OPENCODE_SESSION {"sessionId":"ses_test","kind":"failure","reason":"free-usage-limit"}\n',
+          await hooks.event({ event: { type, properties: { sessionID: sessionId, ...extra } } });
+        await nativePrompt("msg_first", first);
+        await send("session.status", { status: { type: "retry", attempt: 1, next: 2_000 } });
+        await nativePrompt("msg_second", second);
+        const info = { role: "assistant", sessionID: sessionId, id: "msg_answer", parentID: "msg_first" };
+        for (const name of ["MessageAbortedError", "ContextOverflowError"]) {
+          await send("message.updated", { info: { ...info, error: { name } } });
+        }
+        const error = { name: "APIError", data: {
+          message: "Free usage limit reached. Upstream data is private.", responseBody: "a private request body",
+        } };
+        await send("session.error", { error });
+        await send("message.updated", { info: { ...info, error } });
+        expect(write.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
+          { jsonrpc: "2.0", method: OPENCODE_SESSION_SIGNAL_METHOD, params: {
+            sessionId, promptId: first, kind: "retry", attempt: 1, next: 2_000, reason: "provider-request",
+          } },
+          { jsonrpc: "2.0", method: OPENCODE_SESSION_SIGNAL_METHOD, params: {
+            sessionId, promptId: first, kind: "failure", reason: "free-usage-limit",
+          } },
         ]);
       } finally {
         write.mockRestore();
       }
     });
+  });
+
+  it("preserves native slash command arguments when a turn ID is provided", () => {
+    const prompt = [{ type: "text", text: " /compact" }];
+    expect(prepareOpenCodePrompt({ prompt, _meta: {
+      [OPENCODE_PROMPT_ID_META]: "8fa93870-35aa-4612-a1bd-f3811a1b9f9c", other: true,
+    } }, true)).toEqual({ prompt, _meta: { other: true } });
   });
 });

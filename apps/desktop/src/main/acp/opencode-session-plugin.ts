@@ -1,45 +1,102 @@
 export const OPENCODE_SESSION_PLUGIN_FILENAME = "pwragent-session-plugin.mjs";
 export const OPENCODE_SESSION_SIGNAL_METHOD = "_pwragent/opencode/session_signal";
-export const OPENCODE_SESSION_SIGNAL_PREFIX = "PWRAGENT_OPENCODE_SESSION ";
+export const OPENCODE_PROMPT_ID_META = "pwragentOpenCodePromptId";
+const OPENCODE_PROMPT_MARKER = "PWRAGENT_OPENCODE_PROMPT ";
 
-/** Retain only a bounded partial line when stderr splits a signal across reads. */
-export function readOpenCodeSessionSignals(onSignal: (signal: Record<string, unknown>) => void): (chunk: string) => void {
-  let pending = "";
-  let discard = false;
-  return (chunk) => {
-    const lines = chunk.split("\n");
-    for (const [index, part] of lines.entries()) {
-      if (!discard && pending.length + part.length <= 1_024) {
-        pending += part;
-      } else {
-        discard = true;
-        pending = "";
-      }
-      if (index === lines.length - 1) break;
-      const line = pending;
-      pending = "";
-      discard = false;
-      if (!line.startsWith(OPENCODE_SESSION_SIGNAL_PREFIX)) continue;
-      let signal: unknown;
-      try {
-        signal = JSON.parse(line.slice(OPENCODE_SESSION_SIGNAL_PREFIX.length));
-      } catch {
-        continue;
-      }
-      if (signal !== null && typeof signal === "object" && !Array.isArray(signal)) {
-        onSignal(signal as Record<string, unknown>);
-      }
-    }
+export function prepareOpenCodePrompt(params: Record<string, unknown>, pluginLoaded: boolean): Record<string, unknown> {
+  const { _meta, prompt, ...request } = params;
+  if (!_meta || typeof _meta !== "object" || Array.isArray(_meta)) return params;
+  const { [OPENCODE_PROMPT_ID_META]: id, ...meta } = _meta as Record<string, unknown>;
+  if (typeof id !== "string") return params;
+  // OpenCode detects slash commands before calling chat.message. Leave their
+  // arguments intact and let the ACP response report command errors.
+  const tagged = pluginLoaded && Array.isArray(prompt) && !prompt
+    .flatMap((block) => block?.type === "text" ? [block.text] : [])
+    .join("").trimStart().startsWith("/");
+  return {
+    ...request,
+    prompt: tagged ? [...prompt, { type: "text", text: OPENCODE_PROMPT_MARKER + id }] : prompt,
+    ...(Object.keys(meta).length ? { _meta: meta } : {}),
   };
 }
 
 export function buildOpenCodeSessionPluginSource(): string {
   return String.raw`import { homedir } from "node:os";
 
-const signalPrefix = ${JSON.stringify(OPENCODE_SESSION_SIGNAL_PREFIX)};
+const signalMethod = ${JSON.stringify(OPENCODE_SESSION_SIGNAL_METHOD)};
+const promptMarker = ${JSON.stringify(OPENCODE_PROMPT_MARKER)};
 
 function emit(signal) {
-  process.stderr.write(signalPrefix + JSON.stringify(signal) + "\n");
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: signalMethod, params: signal }) + "\n");
+}
+
+function remember(map, key, value, limit) {
+  if (!map.has(key) && map.size === limit) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
+// ACP writes one complete JSON-RPC frame per call. Filter on the producer's
+// side of stdout so the same native classification covers live and replayed
+// chunks. While a lookup runs, later frames (including the response) wait.
+export function createOpenCodeAcpWriter(write, readMessage) {
+  const classifications = new Map();
+  let pending;
+  function record(info) {
+    if (info?.role !== "assistant" || !info.id || !info.sessionID) return;
+    remember(classifications, info.sessionID + ":" + info.id, info.summary === true, 512);
+  }
+  function send(chunk, encoding, callback) {
+    const raw = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    let frame;
+    try { frame = JSON.parse(raw); } catch { return write(chunk, encoding, callback); }
+    const { sessionId, update } = frame?.params ?? {};
+    if (frame?.method !== "session/update" || update?.sessionUpdate !== "agent_message_chunk"
+      || typeof sessionId !== "string" || typeof update.messageId !== "string") {
+      return write(chunk, encoding, callback);
+    }
+    const key = sessionId + ":" + update.messageId;
+    const complete = () => {
+      if (classifications.get(key) !== true) return write(chunk, encoding, callback);
+      const done = typeof encoding === "function" ? encoding : callback;
+      if (done) queueMicrotask(done);
+      return true;
+    };
+    if (classifications.has(key)) return complete();
+    return readMessage(sessionId, update.messageId).then(record, () => undefined).then(() => {
+      // Unknown metadata can occur with an incompatible provider. Limit
+      // retries to one lookup per message while its chunks are streaming.
+      if (!classifications.has(key)) remember(classifications, key, false, 512);
+      complete();
+    });
+  }
+  return {
+    record,
+    write(chunk, encoding, callback) {
+      const result = pending
+        ? pending.then(() => send(chunk, encoding, callback))
+        : send(chunk, encoding, callback);
+      if (typeof result === "boolean") return result;
+      pending = result;
+      const release = () => { if (pending === result) pending = undefined; };
+      void result.then(release, release);
+      return true;
+    },
+  };
+}
+
+let protocolWriter;
+
+function installAcpWriter(client, directory) {
+  if (process.env.OPENCODE_CLIENT !== "acp" || protocolWriter || !client?.session?.message) return;
+  protocolWriter = createOpenCodeAcpWriter(process.stdout.write.bind(process.stdout), async (sessionId, messageId) => {
+    const response = await client.session.message({
+      path: { id: sessionId, messageID: messageId },
+      query: { directory },
+      signal: AbortSignal.timeout(2_000),
+    });
+    return response?.data?.info;
+  });
+  process.stdout.write = protocolWriter.write;
 }
 
 function localReferences(text, home) {
@@ -76,22 +133,31 @@ function failureReason(error) {
 }
 
 export const PwrAgentSession = async ({ client, directory } = {}) => {
+  installAcpWriter(client, directory);
   const home = homedir().replace(/[/\\]+$/, "");
   // OpenCode reconstructs the history on each model step. Keep the newest
   // reference-bearing parts of a few sessions, keyed by their native part IDs.
   const sessionReferences = new Map();
+  const promptIds = new Map();
+  const latestPrompts = new Map();
   return {
+    "chat.message": async ({ sessionID }, { message, parts }) => {
+      const marker = parts.at(-1);
+      if (marker?.type !== "text" || !marker.text.startsWith(promptMarker)) return;
+      const promptId = marker.text.slice(promptMarker.length);
+      if (!/^[a-f0-9-]{36}$/.test(promptId)) return;
+      parts.pop();
+      remember(promptIds, message.id, promptId, 256);
+      remember(latestPrompts, sessionID, promptId, 32);
+    },
     event: async ({ event }) => {
-      if (event.type === "session.error") {
-        const { sessionID, error } = event.properties;
-        const reason = failureReason(error);
-        if (sessionID && reason) emit({ sessionId: sessionID, kind: "failure", reason });
-      }
       if (event.type === "session.status") {
         const { sessionID, status } = event.properties;
-        if (sessionID && status?.type === "retry") {
+        const promptId = latestPrompts.get(sessionID);
+        if (promptId && status?.type === "retry") {
           emit({
             sessionId: sessionID,
+            promptId,
             kind: "retry",
             attempt: status.attempt,
             next: status.next,
@@ -101,15 +167,21 @@ export const PwrAgentSession = async ({ client, directory } = {}) => {
       }
       if (event.type === "message.updated") {
         const { info } = event.properties;
-        if (info?.role === "assistant" && info.summary === true && info.sessionID && info.id) {
-          emit({ sessionId: info.sessionID, kind: "summary", messageId: info.id });
+        protocolWriter?.record(info);
+        if (info?.role === "assistant" && info.sessionID && !info.summary) {
+          // Session errors carry only a session ID. The failed assistant
+          // message names its actual parent, including after a later prompt.
+          const reason = failureReason(info.error);
+          const promptId = promptIds.get(info.parentID);
+          if (reason && promptId) emit({ sessionId: info.sessionID, kind: "failure", reason, promptId });
         }
       }
       if (event.type === "session.compacted" && event.properties.sessionID) {
         emit({ sessionId: event.properties.sessionID, kind: "compacted" });
       }
     },
-    "experimental.session.compacting": async (_input, output) => {
+    "experimental.session.compacting": async ({ sessionID }, output) => {
+      if (sessionID) emit({ sessionId: sessionID, kind: "compacting" });
       output.context.push(
         "Preserve the operator's last actual request and its scope. Record any unanswered question or " +
         "pending operator decision. A synthetic context continuation never supplies that decision.",
