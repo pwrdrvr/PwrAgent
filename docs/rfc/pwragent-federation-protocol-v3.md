@@ -526,6 +526,8 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
    | `12` | `SCOPE_PEER_ADMIN` | Pair/revoke peers, relay administration, update host |
    | `13..63` | Reserved | MUST be `0` |
 
+**1.6.x production offer.** The tables define the registry. The desktop host offers `0x28` (`CORE_PEER_DIR_DELTA` and `CORE_RPC_CANCEL`) and version 1 of profiles 1 through 6. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+
 ### 6.2 Strict Intersection, Anti-Escalation & Static Per-RPC Enforcement
 - **Server Intersection:**
   - `effective_features = client.offered_features & server.supported_features`
@@ -700,6 +702,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - Peer joins, leaves, or profile updates emit coalesced (100 ms debounce) `Control 0x08 PEER_DIR_DELTA { epoch, base_seq, new_seq, upserts: PeerSummary[], removes: PeerId[] }` (`O(P)` work per event!).
 - `PeerSummary` carries compact `(peer_id, display_name, core_features: u64, domain_profiles, status_flags: u16)` (~90 B/peer vs. ~2.5 KiB/peer in v1!).
 - Clients detecting a `base_seq` or `epoch` gap fall back cleanly to `CollectionRead(CollectionId.PEER_DIRECTORY)`.
+- In 1.6.x the desktop compatibility projection publishes identity, display name and connection status. It supplies zero core features and an empty profile map for legacy directory summaries. Consumers MUST use the negotiated session for capability checks.
 
 ---
 
