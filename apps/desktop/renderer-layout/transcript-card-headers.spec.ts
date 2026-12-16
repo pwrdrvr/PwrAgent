@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 import fc from "fast-check";
 import { expect, test, type Page } from "@playwright/test";
 import { runAxeAudit } from "./axe-audit";
+import { appearanceName, THEME_APPEARANCES } from "./theme-appearances";
 import type {
   CardHeaderMeasurement,
   CardHeaderScenario,
@@ -235,21 +236,12 @@ test("keeps every transcript card's time on its header row and elides long label
   expect(pageErrors).toEqual([]);
 });
 
-// Every color theme repaints the tint and the text ladder, so each is audited
-// in the one scheme it renders in, as e2e/a11y.spec.ts gates them. The
-// Tangerine pair also covers both time formats.
-const WARNING_CARD_APPEARANCES: Array<{
-  theme: CardHeaderScenario["theme"];
-  colorTheme?: string;
-  ages: Array<CardHeaderScenario["age"]>;
-}> = [
-  { theme: "dark", ages: ["today", "older"] },
-  { theme: "light", ages: ["today", "older"] },
-  ...["catppuccin-mocha", "solarized-dark", "gray-dark", "blue-dark", "phosphor-dark"]
-    .map((colorTheme) => ({ theme: "dark" as const, colorTheme, ages: ["older" as const] })),
-  ...["catppuccin-latte", "solarized-light", "gray-light", "blue-light"]
-    .map((colorTheme) => ({ theme: "light" as const, colorTheme, ages: ["older" as const] })),
-];
+// Every color theme repaints the tint and the text ladder, so each is
+// audited. The Tangerine pair also covers both time formats.
+const WARNING_CARD_APPEARANCES = THEME_APPEARANCES.map((appearance) => ({
+  ...appearance,
+  ages: (appearance.colorTheme ? ["older"] : ["today", "older"]) as Array<CardHeaderScenario["age"]>,
+}));
 
 test("a failed turn's card passes axe on its accent tint in every theme", async ({ page }) => {
   // The card paints --accent-soft under its text, so a token floored only
@@ -257,9 +249,10 @@ test("a failed turn's card passes axe on its accent tint in every theme", async 
   // on the time.
   await open(page);
   const card = page.locator('[data-card-kind="warningActivity"]');
-  for (const { theme, colorTheme, ages } of WARNING_CARD_APPEARANCES) {
+  for (const appearance of WARNING_CARD_APPEARANCES) {
+    const { theme, colorTheme, ages } = appearance;
     for (const age of ages) {
-      const at = `${colorTheme ?? `tangerine-${theme}`} ${age}`;
+      const at = `${appearanceName(appearance)} ${age}`;
       await test.step(at, async () => {
         await page.evaluate(async ({ scenario, colorTheme }) => {
           window.transcriptCardHeaders.render(scenario);
