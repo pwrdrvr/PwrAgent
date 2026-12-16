@@ -50,9 +50,9 @@ export function cborText(value: string): Buffer {
 export function cborUintMap(entries: readonly (readonly [number, Buffer])[]): Buffer {
   const sorted = [...entries].sort(([a], [b]) => a - b);
   const parts: Buffer[] = [encodeHead(5, sorted.length)];
-  let previous = -1;
+  let previous = 0;
   for (const [key, encodedValue] of sorted) {
-    check(Number.isSafeInteger(key) && key >= 0 && key > previous, "non-canonical CBOR map key");
+    check(Number.isSafeInteger(key) && key > previous, "non-canonical CBOR map key");
     previous = key;
     parts.push(cborUint(key), encodedValue);
   }
@@ -63,7 +63,7 @@ export function cborProfileMap(profiles: ReadonlyMap<number, number>): Buffer {
   check(profiles.size <= 512, "too many profiles");
   const entries: [number, Buffer][] = [];
   for (const [id, version] of profiles) {
-    check(Number.isInteger(id) && id >= 0 && id <= 0xffff, "invalid profile id");
+    check(Number.isInteger(id) && id > 0 && id <= 0xffff, "invalid profile id");
     check(Number.isInteger(version) && version >= 0 && version <= 0xffff, "invalid profile version");
     entries.push([id, cborUint(version)]);
   }
@@ -155,7 +155,7 @@ export class CborReader {
   readProfileMap(): Map<number, number> {
     const count = this.readMapHeader(512);
     const result = new Map<number, number>();
-    let previous = -1;
+    let previous = 0;
     for (let i = 0; i < count; i++) {
       const id = this.readSmallUint(0xffff);
       check(id > previous, "non-canonical profile map order");

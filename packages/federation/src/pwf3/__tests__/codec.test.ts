@@ -32,6 +32,16 @@ it("rejects alternate encodings, impossible lengths, bad UTF-8 and excessive nes
   expect(decodeCbor(encodeCbor(fields))).toEqual({ ok: true, value: fields });
 });
 
+it("requires positive keys at every map depth while permitting zero values", () => {
+  expect(encodeCbor(new Map([[1, 0]])).toString("hex")).toBe("a10100");
+  for (const hex of ["a10001", "a101a10001"]) {
+    const payload = Buffer.from(hex, "hex");
+    expect(decodeCbor(payload)).toEqual(failure());
+    expect(Pwf3Codec.encode({ ...raw, lane: 2, payload })).toEqual(failure());
+  }
+  expect(() => encodeCbor(new Map([[0, 1]]))).toThrow();
+});
+
 it("checks all ceilings from a header alone", () => {
   for (const lane of [1, 2, 3, 4, 5]) {
     for (const preAuth of [false, true]) {

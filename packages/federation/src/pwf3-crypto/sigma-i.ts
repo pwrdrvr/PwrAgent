@@ -86,7 +86,7 @@ export function canonicalProfiles(map: ReadonlyMap<number, number>): Buffer {
   bytes.writeUInt16BE(map.size, 0);
   let offset = 2;
   for (const [id, version] of [...map].sort(([a], [b]) => a - b)) {
-    check(Number.isInteger(id) && id >= 0 && id <= 0xffff, "invalid profile id");
+    check(Number.isInteger(id) && id > 0 && id <= 0xffff, "invalid profile id");
     check(Number.isInteger(version) && version >= 0 && version <= 0xffff, "invalid profile version");
     bytes.writeUInt16BE(id, offset);
     bytes.writeUInt16BE(version, offset + 2);
@@ -162,7 +162,7 @@ function validateInit(init: ClientInit): void {
   check(init.profiles.size <= 512);
   if (init.pq !== undefined) fixed(init.pq, 1184);
   for (const [id, version] of init.profiles) {
-    check(Number.isInteger(id) && id >= 0 && id <= 0xffff);
+    check(Number.isInteger(id) && id > 0 && id <= 0xffff);
     check(Number.isInteger(version) && version >= 0 && version <= 0xffff);
   }
   encodeClientInit(init);
@@ -172,7 +172,7 @@ function validateSelection(offer: Negotiation, selection: Negotiation): void {
   check((selection.features & ~offer.features) === 0n, "feature escalation");
   check((selection.scopes & ~offer.scopes) === 0n, "scope escalation");
   for (const [id, version] of selection.profiles) {
-    check(Number.isInteger(id) && id >= 0 && id <= 0xffff, "invalid profile id");
+    check(Number.isInteger(id) && id > 0 && id <= 0xffff, "invalid profile id");
     check(Number.isInteger(version) && version >= 0 && version <= 0xffff, "invalid profile version");
     const offeredVersion = offer.profiles.get(id);
     check(offeredVersion !== undefined && version <= offeredVersion, "profile escalation");
