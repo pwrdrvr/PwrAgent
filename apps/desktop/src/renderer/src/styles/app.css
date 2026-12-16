@@ -48478,6 +48478,98 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Options 1 to 9 answer to their digit key, so their number is drawn as a
+   key: a raised bottom edge on a neutral cap. The chosen or focused option
+   lifts the digit to primary text and leaves the accent to the option. */
+.transcript-questionnaire__option-key--hotkey {
+  border-color: var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--bg-panel-elevated);
+}
+
+.transcript-questionnaire__option.is-selected .transcript-questionnaire__option-key,
+.transcript-questionnaire__option:focus-visible .transcript-questionnaire__option-key {
+  color: var(--text-primary);
+}
+
+/* The Quote button beside a selection in an answer. It portals to body and
+   is placed in viewport pixels, inside the transcript pane and under any
+   sticky header stuck to its top. */
+.transcript-quote-popover {
+  position: fixed;
+  z-index: 110;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(3px);
+  transition:
+    opacity 120ms ease-out,
+    transform 120ms ease-out,
+    visibility 0s linear 120ms;
+}
+
+.transcript-quote-popover[data-side="below"] {
+  transform: translateY(-3px);
+}
+
+.transcript-quote-popover[data-open="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition-delay: 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-quote-popover,
+  .transcript-quote-popover[data-side="below"] {
+    transform: none;
+  }
+}
+
+.transcript-quote-popover__button {
+  display: inline-flex;
+  height: calc(26px + var(--menu-row-offset));
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.transcript-quote-popover__button svg {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.transcript-quote-popover__button:hover:not(:focus-visible) {
+  background: var(--surface-overlay-hover);
+}
+
+.transcript-quote-popover__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  background: var(--accent-soft);
 }
 
 .transcript-questionnaire__recommended {

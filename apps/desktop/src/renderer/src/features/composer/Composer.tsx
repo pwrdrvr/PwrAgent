@@ -538,6 +538,7 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { NO_SPEECH_NOTICE, useComposerDictation } from "./useComposerDictation";
+import { useComposerQuoteTarget } from "./composer-quote-targets";
 import {
   composerSavePromptProject,
   slashCommandMatchesText,
@@ -4331,6 +4332,14 @@ function useComposerController(props: ComposerProps) {
     const reviewerAuthorityKeyRef = useRef("local");
     const isLaunchpad = Boolean(props.launchpad && props.directory);
     const launchpad = props.launchpad;
+    // The transcript's Quote button adds to this draft once the editor
+    // shows its thread.
+    useComposerQuoteTarget(
+      props.thread && editorScope.scopeKey === composerScopeKey
+        ? threadSummaryIdentityKey(props.thread)
+        : undefined,
+      inputRef,
+    );
     return {
       nativeVoiceApi,
       nativeVoiceThreadId,

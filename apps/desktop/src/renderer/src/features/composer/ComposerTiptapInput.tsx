@@ -4776,6 +4776,44 @@ export const ComposerTiptapInput = forwardRef<
       if (appended && options?.focusEnd) editor.commands.focus("end");
       return appended;
     },
+    appendQuote: (quote) => {
+      if (!editor?.isEditable || propsRef.current.readOnly || !quote.trim()) return false;
+      // Markdown drafts get a real quote block; a plain-text draft keeps the
+      // `> ` markers as text, a blank line before them as in Markdown.
+      const quoteContent: JSONContent[] = readMode === "markdown"
+        ? buildMarkdownTiptapContent(quote).content ?? []
+        : [{ type: "paragraph", content: splitTextContent(quote) }];
+      const wasEmpty = editor.isEmpty;
+      const { doc } = editor.state;
+      const lastBlock = doc.lastChild;
+      const endsBlank = lastBlock?.type.name === "paragraph" && lastBlock.content.size === 0;
+      // A Markdown draft that already ends in an empty line (the one an
+      // earlier quote left for the caret) takes the quote above that line: a
+      // blank paragraph there would read as extra blank lines between quotes.
+      const aboveTrailingLine = readMode === "markdown" && endsBlank && !wasEmpty;
+      const content: JSONContent[] = [
+        ...(readMode === "text" && !wasEmpty && !endsBlank ? [{ type: "paragraph" }] : []),
+        ...quoteContent,
+        // The caret goes below the quote, so typing never extends it.
+        ...(aboveTrailingLine ? [] : [{ type: "paragraph" }]),
+      ];
+      const insertAt = aboveTrailingLine && lastBlock
+        ? doc.content.size - lastBlock.nodeSize
+        : doc.content.size;
+      const appended = wasEmpty
+        ? editor.commands.setContent({ type: "doc", content })
+        : editor.commands.insertContentAt(insertAt, content, {
+          updateSelection: false,
+        });
+      if (!appended) return false;
+      // Synchronously, so a click that quoted hands the keyboard straight
+      // to the line under the quote; the focus command waits a frame.
+      editor.view.dispatch(
+        editor.state.tr.setSelection(Selection.atEnd(editor.state.doc)).scrollIntoView(),
+      );
+      editor.view.focus();
+      return true;
+    },
     deleteSelection: () => {
       if (propsRef.current.readOnly) return;
       editor?.commands.deleteSelection();
