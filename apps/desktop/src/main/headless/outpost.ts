@@ -24,7 +24,7 @@ export async function handleOutpostCommand(services: Services, method: string, p
   switch (method) {
     case "status": return { codex: await settings.resolveCodexCommand(), backends: await registry.listBackends(),
       federation: await federation.health(), ...federation.localOutpostHostPolicy() };
-    case "list": return registry.listThreads({ backend: "codex", callerReason: "outpost-cli", enrichDirectories: false, ...params });
+    case "list": return registry.listThreads({ callerReason: "outpost-cli", enrichDirectories: false, ...params });
     case "show": return registry.readThread(params as Parameters<typeof registry.readThread>[0]);
     case "factory-admission": {
       if (!services.factoryAdmission) throw new Error("Factory requires an active owner profile.");

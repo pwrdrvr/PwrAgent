@@ -81,7 +81,10 @@ docker build \
 
 The Dockerfile pins the Codex CLI with `CODEX_VERSION`. That version is the
 App Server contract the Outpost was tested against. Change it on purpose,
-not to fix a build.
+not to fix a build. To include the opt-in OpenCode ACP backend in the image,
+add `--build-arg OPENCODE_VERSION=1.19.6`, then opt in at runtime with
+`-e PWRAGENT_OUTPOST_OPENCODE=on` and `--opencode-bin /opt/outpost-tools/node_modules/.bin/opencode`
+(or `-e PWRAGENT_OPENCODE_COMMAND=/opt/outpost-tools/node_modules/.bin/opencode`).
 
 ## Make the Seccomp Profile
 

@@ -85,7 +85,15 @@ docker build -t pwragent-outpost:research "$BUILD_DIR"
 `skill://outpost-security-research/Dockerfile`). It installs the packed
 `pwragent` and a pinned Codex under `/opt/outpost-tools`, enables corepack's
 `pnpm` shims as root-owned files, and runs `pwragent serve` with every path on
-one volume at `/home/outpost`. The image has no `git-lfs`: see step 6.
+one volume at `/home/outpost`. Pass `--build-arg OPENCODE_VERSION=1.19.6` to
+also install the opt-in OpenCode ACP binary at
+`/opt/outpost-tools/node_modules/.bin/opencode`, then enable it in
+`compose.yaml` with `PWRAGENT_OUTPOST_OPENCODE=on` and
+`PWRAGENT_OPENCODE_COMMAND=/opt/outpost-tools/node_modules/.bin/opencode` (or
+`--opencode-bin`). Synced host-owned model proxies (such as Refuseless) then
+appear in the desktop composer under **OC Refuseless** (`refuseless/<model>`)
+without copying any upstream API key into the container. The image has no
+`git-lfs`: see step 6.
 
 The image runs as `501:20`. On a host whose volume files belong to another
 UID, change `USER` in your copy.

@@ -73,7 +73,7 @@ import { countAgentTools, filterAdvertisedAgentTools, isAgentToolCallAllowed } f
 import { isAgentToolAdvertisedLocally, localAgentToolAllowlist, localAgentToolRefusal, localMemberRole } from "../member-containment";
 import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-admission";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
-import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOwnerHostServices } from "../owner-host";
+import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
 import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
@@ -5047,7 +5047,10 @@ export class DesktopBackendRegistry {
       const projected = this.withObservedThreadName({
         ...thread,
         ...(thread.source === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: thread.source === "acp:antigravity" || thread.source === "acp:grok" ? thread.executionMode
+        executionMode: thread.source === "acp:antigravity"
+          || thread.source === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(thread.source)
+          ? thread.executionMode
           : thread.source === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
@@ -8171,7 +8174,11 @@ export class DesktopBackendRegistry {
     executionMode: ThreadExecutionMode;
     managedReviewLedgerAvailable?: boolean;
   }> {
-    if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+    if (
+      params.executionMode === "auto"
+      && params.backend !== "acp:grok"
+      && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+    ) {
       throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
     const lease = await this.acpBackend.acquireClientForNewSession(
@@ -18241,7 +18248,11 @@ export class DesktopBackendRegistry {
       return params;
     }
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+      if (
+        params.executionMode === "auto"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
         throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
@@ -18249,6 +18260,7 @@ export class DesktopBackendRegistry {
         (
           params.backend === "acp:antigravity"
           || params.backend === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(params.backend)
           || this.usesSlashControlledAcpExecutionModes(params.backend)
         )
       ) {
@@ -18835,6 +18847,12 @@ export class DesktopBackendRegistry {
     return this.usesKimiSlashExecutionModes(backend);
   }
 
+  private usesOutpostOpenCodeExecutionModes(
+    backend: AppServerBackendKind,
+  ): boolean {
+    return backend === "acp:opencode" && getOptionalOwnerHostServices()?.runtimePolicy !== undefined;
+  }
+
   private backendUsesQueuedExecutionModes(
     backend: AppServerBackendKind,
   ): boolean {
@@ -18842,6 +18860,7 @@ export class DesktopBackendRegistry {
       backend === "codex"
       || backend === "acp:antigravity"
       || backend === "acp:grok"
+      || this.usesOutpostOpenCodeExecutionModes(backend)
       || this.usesSlashControlledAcpExecutionModes(backend)
     );
   }
@@ -19041,7 +19060,11 @@ export class DesktopBackendRegistry {
     },
   ): Promise<SetThreadExecutionModeResponse> {
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+      if (
+        params.executionMode === "auto"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
         throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
@@ -19049,6 +19072,7 @@ export class DesktopBackendRegistry {
         (
           params.backend === "acp:antigravity"
           || params.backend === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(params.backend)
           || this.usesSlashControlledAcpExecutionModes(params.backend)
         )
       ) {
@@ -19227,6 +19251,21 @@ export class DesktopBackendRegistry {
           },
         });
       }
+    } else if (this.usesOutpostOpenCodeExecutionModes(params.backend)) {
+      await this.acpBackend.moveOpenCodeOutpostSession(params.threadId, params.executionMode);
+      const updatedSession = this.acpBackend.getSession(params.backend, params.threadId);
+      if (updatedSession?.acpRuntime) {
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: params.threadId,
+              acpRuntime: updatedSession.acpRuntime,
+            },
+          },
+        });
+      }
     } else {
       await this.applyAcpAccessControlPrompt(params, previousApplied);
       const updatedAt = Date.now();
@@ -19276,7 +19315,13 @@ export class DesktopBackendRegistry {
   ): Promise<SetThreadExecutionModeResponse> {
     const updatedAt = Date.now();
     const handleProjectionError = (error: unknown) => {
-      if (params.backend !== "acp:antigravity" && params.backend !== "acp:grok") throw error;
+      if (
+        params.backend !== "acp:antigravity"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
+        throw error;
+      }
       // The route and applied mode are already committed in session storage.
       // Publish them even if a secondary overlay write fails.
       backendRegistryLog.warn("Could not persist the ACP access overlay", {

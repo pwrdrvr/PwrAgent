@@ -39,6 +39,9 @@ export function mergeOutpostProviders(
       id: row.id, name: row.name, baseUrl, managedByGateway: gateway,
       ...(row.models !== undefined ? { models: row.models } : {}),
       ...(typeof row.discoverModels === "boolean" ? { discoverModels: row.discoverModels } : {}),
+      ...(row.contextWindowCap !== undefined ? { contextWindowCap: row.contextWindowCap } : {}),
+      ...(row.harnesses !== undefined ? { harnesses: row.harnesses } : {}),
+      ...(typeof row.local === "boolean" ? { local: row.local } : {}),
     });
   }
   const providers = validateCodexModelProviders(next);

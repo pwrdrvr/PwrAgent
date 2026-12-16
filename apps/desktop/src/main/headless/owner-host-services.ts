@@ -16,6 +16,7 @@ const POLICY_ENV_OVERRIDES = {
   "outpost.execution_modes": ["PWRAGENT_OUTPOST_EXECUTION_MODES"],
   "outpost.approvals": ["PWRAGENT_OUTPOST_APPROVALS"],
   "outpost.codex_openai_provider": ["PWRAGENT_OUTPOST_OPENAI_PROVIDER"],
+  "outpost.opencode": ["PWRAGENT_OUTPOST_OPENCODE"],
   "outpost.agent_network.default": ["PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT", "PWRAGENT_OUTPOST_AGENT_NETWORK"],
   "outpost.agent_network.auto": ["PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO", "PWRAGENT_OUTPOST_AGENT_NETWORK"],
 } as const;

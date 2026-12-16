@@ -47,3 +47,28 @@ process.exit(1);
   }
   assert.ok(filesystem.includes(`${JSON.stringify(home)}="read"`), `read-only Codex home in ${filesystem}`);
 });
+
+test("serve rejects relative or missing --opencode-bin paths before starting", (t) => {
+  const base = realpathSync(mkdtempSync("/tmp/pwragent-daemon-oc-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const [root, workspace, home] = ["state", "workspace", "codex"].map((name) => path.join(base, name));
+  for (const directory of [root, workspace, home]) mkdirSync(directory);
+  const codex = path.join(base, "fake-codex");
+  writeFileSync(codex, "#!/usr/bin/env node\nprocess.exit(1);\n", { mode: 0o755 });
+
+  const relativeResult = spawnSync(
+    process.execPath,
+    [cli, "serve", "--workspace", workspace, "--codex-home", home, "--codex-bin", codex, "--opencode-bin", "opencode"],
+    { env: { ...process.env, PWRAGENT_HOME: root, PWRAGENT_PROFILE: "daemon-test" }, encoding: "utf8", timeout: 15000 },
+  );
+  assert.notEqual(relativeResult.status, 0);
+  assert.match(relativeResult.stderr, /--opencode-bin must be an absolute path/);
+
+  const missingResult = spawnSync(
+    process.execPath,
+    [cli, "serve", "--workspace", workspace, "--codex-home", home, "--codex-bin", codex, "--opencode-bin", path.join(base, "missing-opencode")],
+    { env: { ...process.env, PWRAGENT_HOME: root, PWRAGENT_PROFILE: "daemon-test" }, encoding: "utf8", timeout: 15000 },
+  );
+  assert.notEqual(missingResult.status, 0);
+  assert.match(missingResult.stderr, /ENOENT|no such file/i);
+});
