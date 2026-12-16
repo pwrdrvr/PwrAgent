@@ -68,7 +68,7 @@ type AnnotatedForgeError = ForgeReadError & {
 type Payload = Record<string, unknown>;
 type Artifact = { id?: number; jobId?: number; name?: string; sizeBytes?: number; expired?: boolean; expiresAt?: string; createdAt?: string; fileType?: string; url: string };
 type Read = (repo: ForgeRepository, endpoint: string, signal?: AbortSignal, raw?: boolean) => Promise<unknown>;
-type ForgeRequestSource = "shared" | "operator_merge_preflight" | "merge_offer" | "factory_board" | "project_card";
+type ForgeRequestSource = "shared" | "operator_merge_preflight" | "merge_offer" | "factory_board" | "project_card" | "workflow_metadata";
 /** One GitHub REST or GraphQL request. `path` is relative to the REST root; `graphql` posts to the host's GraphQL endpoint. */
 export type GithubRequest = {
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -361,6 +361,11 @@ export class ForgeCiClient {
     return this.requestGithubWithSource(r, request, signal, "shared");
   }
 
+  /** Optional workflow labels share the read budget and leave a slot free for commit checks. */
+  async requestGithubWorkflowMetadata(r: ForgeRepository, path: string, signal?: AbortSignal): Promise<unknown> {
+    return this.requestGithubWithSource(r, { path, conditional: true }, signal, "workflow_metadata");
+  }
+
   /** Stack evidence for an operator-confirmed PR-card or to-do merge. */
   async requestGithubForOperatorMergePreflight(r: ForgeRepository, request: GithubRequest, signal?: AbortSignal): Promise<unknown> {
     return this.requestGithubWithSource(r, request, signal, "operator_merge_preflight");
@@ -455,7 +460,7 @@ export class ForgeCiClient {
           if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
           throw this.requestError(r, key, error, source, path);
         }
-      });
+      }, source === "workflow_metadata" ? 1 : 0);
     } catch (error) {
       if (signal?.aborted && error === signal.reason) throw new ForgeReadError("cancelled", "Forge read cancelled.");
       if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
@@ -555,7 +560,9 @@ export class ForgeCiClient {
       return new ForgeReadError(error.status === 429 ? "rate_limited" : error.status === 401 ? "unauthenticated" : error.status === 403 ? "forbidden" : error.status === 404 ? "not_found" : error.status === 413 ? "response_too_large" : "provider_error", error.message);
     }
     const annotated = error instanceof ForgeReadError ? error as AnnotatedForgeError : undefined;
-    if (!annotated || ["rate_limited", "provider_error"].includes(annotated.code) && !annotated.providerReported && !annotated.cooldownHandled) {
+    // GitHub's explicit rate-limit responses arm cooldowns in github() for all sources.
+    if (source !== "workflow_metadata"
+      && (!annotated || ["rate_limited", "provider_error"].includes(annotated.code) && !annotated.providerReported && !annotated.cooldownHandled)) {
       this.extendCooldown(key, Date.now() + 60_000, {
         provider: r.provider,
         host: r.host,

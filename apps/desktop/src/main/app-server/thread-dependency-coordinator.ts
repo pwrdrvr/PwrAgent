@@ -66,7 +66,10 @@ import { CI_RUN_URL_FORMS, describeCiRunObservation, evaluateCiRunCondition, mer
 import {
   describeMergeBuildObservation,
   evaluateMergeBuildCondition,
+  formatMergeBuildFailedChecks,
   MERGE_BUILD_WAITING_REASON,
+  mergeBuildFailureGuidance,
+  mergeBuildFailedCheckGroups,
   mergeMergeBuildCheck,
 } from "./thread-dependency-merge-builds";
 import {
@@ -2921,12 +2924,7 @@ export function buildDependencyPrompt(item: ThreadDependency): string {
     ...item.conditions.some((condition) => condition.ciRun)
       ? ["A CI run wait is one-shot. To continue after the run's next milestone, register a new ci_run wait. PwrAgent never approves a deployment; the operator does."]
       : [],
-    ...item.conditions.some((condition) => condition.when === "merge_build") && !satisfied
-      ? ["The merge build ran on the target branch after the PR merged, so a failure there may come from this PR combined with others merged before it. Read the failed checks' logs, compare with the target branch's previous build, and report what broke and which change likely caused it. Fix it only in a new branch and PR, and only if the operator already authorized that."]
-      : [],
-    ...!satisfied && item.evidence.some((entry) => entry.condition.when === "merge_build" && entry.mergeBuild?.followedSha)
-      ? ["A newer push cancelled the merge commit's own build, so these checks are from a later commit on the branch. A failure may come from a change pushed after this merge."]
-      : [],
+    ...!satisfied ? mergeBuildFailureGuidance(item.evidence) : [],
     `Dependency ${item.id} (mode ${item.mode}, outcome ${item.outcome}); prerequisites: ${item.conditions.map((condition) => condition.ciRun
       ? `${condition.ciRun.url} (${condition.when})`
       : condition.localFile ? `${condition.localFile.path} (${condition.when})`
@@ -3016,20 +3014,49 @@ export function buildDependencyTodo(item: ThreadDependency): DependencyTodoCard 
     return `• ${prerequisiteLabel(entry, 120)} (${state}): ${entry.reason}${entry.prUrl ? ` ${entry.prUrl}` : ""}`;
   });
   const steps = success ? item.steps ?? [] : [];
-  const detail = [
+  const summaryDetail = [
     ...success
       ? (title !== fullTitle || steps.length > 0) && continuation && continuation !== steps.join("\n") ? [continuation, ""] : []
       : continuation ? [`Not started: ${continuation}`, ""] : [],
     ...evidence,
   ].join("\n");
+  const detail = (!success ? buildMergeBuildReminderDetail(item, evidence, continuation) : undefined)
+    ?? clip(summaryDetail, THREAD_TODO_DETAIL_MAX_LENGTH);
   return {
     backend: item.backend, threadId: item.threadId, dependencyId: item.id,
     key: threadDependencyTodoKey(item.id), title,
-    ...(detail ? { detail: clip(detail, THREAD_TODO_DETAIL_MAX_LENGTH) } : {}),
+    ...(detail ? { detail } : {}),
     // Never offer to start dependent work after a prerequisite failed.
     ...(item.handoff && success && continuation ? { action: { type: "start_thread" as const, prompt: continuation } } : {}),
     ...(steps.length ? { items: steps.map((text, index) => ({ id: `step-${index + 1}`, text, checked: false })) } : {}),
   };
+}
+
+function buildMergeBuildReminderDetail(item: ThreadDependency, evidence: string[], continuation: string | undefined): string | undefined {
+  const groups: ReturnType<typeof mergeBuildFailedCheckGroups> = [];
+  let total = 0;
+  for (const entry of item.evidence) {
+    const build = entry.mergeBuild;
+    if (entry.state !== "failed" || !build || build.error) continue;
+    total += Math.max(build.checks?.failed ?? 0, build.failedChecks?.length ?? 0);
+    for (const group of mergeBuildFailedCheckGroups(build)) {
+      groups.push(item.evidence.length > 1 ? { ...group, heading: `${prerequisiteLabel(entry)} · ${group.heading}` } : group);
+    }
+  }
+  if (!total) return undefined;
+  const limit = THREAD_TODO_DETAIL_MAX_LENGTH;
+  const plan = continuation ? `Not started: ${continuation}` : "";
+  const planReserve = plan ? "Not started: …\n\n".length : 0;
+  const summary = evidence.join("\n");
+  // Find room for one complete run and job even when the plan or prerequisite summaries fill the card.
+  const first = groups[0];
+  const minimum = formatMergeBuildFailedChecks(first ? [{ ...first, jobs: first.jobs.slice(0, 1) }] : [], total).join("\n").length;
+  const summaryBudget = Math.max(0, limit - planReserve - minimum - 1);
+  const shownSummary = summaryBudget ? clip(summary, summaryBudget) : "";
+  const reportBudget = limit - planReserve - shownSummary.length - (shownSummary ? 1 : 0);
+  const report = formatMergeBuildFailedChecks(groups, total, reportBudget).join("\n");
+  const body = [shownSummary, report].filter(Boolean).join("\n");
+  return plan ? `${clip(plan, limit - body.length - 2)}\n\n${body}` : body;
 }
 
 function processIsAlive(pid: number): boolean {

@@ -19,8 +19,9 @@ export class ForgeRequestSlots {
 
   constructor(private readonly capacity: number) {}
 
-  async run<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+  async run<T>(signal: AbortSignal | undefined, work: () => Promise<T>, leaveFree = 0): Promise<T> {
     signal?.throwIfAborted();
+    if (leaveFree && this.active >= this.capacity - leaveFree) throw new ForgeRequestQueueFull();
     if (this.active < this.capacity) {
       this.active++;
     } else {

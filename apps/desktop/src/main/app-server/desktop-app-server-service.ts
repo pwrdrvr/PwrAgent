@@ -308,7 +308,7 @@ import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-
 import { FORGE_AGENT_TOOL_GROUP_LABELS, resolveForgeAgentToolAccess } from "@pwragent/shared/contracts/forge-agent-tools";
 import type { ReviewThreadTodoCiDeploymentRequest } from "@pwragent/shared/contracts/thread-todos";
 import type { ThreadDependencyCiRunObservation } from "@pwragent/shared/contracts/thread-dependencies";
-import { MergeBuildReadCache, mergeBuildPollDelay, mergeCommitOf, readMergeBuild } from "../app-server/thread-dependency-merge-builds";
+import { MergeBuildReadCache, mergeBuildPollDelay, mergeCommitOf, readMergeBuild, readMergeBuildWorkflowDetails } from "../app-server/thread-dependency-merge-builds";
 import {
   getProjectForgeAutomationIndex,
   summarizeProjectHeldWakeup,
@@ -16040,6 +16040,15 @@ class DesktopAppServerService {
         && projectAllowsPrWatches(this.threadForgeAutomation(dependency))),
       read: async (prUrl) => await this.readDependencyMergeBuild(prUrl),
       failed: (_prUrl, error, code, now) => ({ status: "unknown", error, ...code ? { errorCode: code } : {}, checkedAt: now }),
+      enrichObservation: (prUrl, observation) => {
+        const repository = repositoryFromPr(prUrl);
+        if (!repository) return undefined;
+        const client = this.getForgeCiClient();
+        const get = this.mergeBuildReadCache.wrap((target, path, options) =>
+          client.requestGithubWorkflowMetadata(target, path, options?.signal));
+        return readMergeBuildWorkflowDetails(get, repository, observation,
+          this.getThreadDependencyCoordinator().mergeBuildObservation(prUrl));
+      },
       observe: async (prUrl, observation) => await this.getThreadDependencyCoordinator().handleMergeBuildObservation(prUrl, observation),
       pollDelay: mergeBuildPollDelay,
     });
