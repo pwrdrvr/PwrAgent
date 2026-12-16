@@ -13,6 +13,7 @@ import type {
   AppServerBackendKind,
   AppServerThreadGuardianReviewDetail,
   AppServerThreadMessageOrigin,
+  AppServerThreadPlanEntry,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AutomationRunOutputDecision } from "@pwragent/shared/contracts/automations";
@@ -89,6 +90,9 @@ export interface MessagingBackendEventHost {
   readonly deliverTurnFailureMessage: (text: string, event: AgentEvent, binding: MessagingBindingRecord) => Promise<void>;
   readonly deliverResponseBlockedNotice: (responseBlock: NonNullable<ReturnType<typeof readProviderResponseBlockNotification>>, event: AgentEvent, binding: MessagingBindingRecord) => Promise<void>;
   readonly deliverArtifactForBinding: (params: { artifact: MessagingArtifact; binding: MessagingBindingRecord; intentId: string; }) => Promise<void>;
+  readonly readPendingPlan: (params: { backend: AppServerBackendKind; federationTarget?: FederationTarget; threadId: ThreadIdentifier; }) => Promise<AppServerThreadPlanEntry | undefined>;
+  readonly presentPlanReview: (plan: AppServerThreadPlanEntry, binding: MessagingBindingRecord) => Promise<void>;
+  readonly closePlanReviews: (binding: MessagingBindingRecord) => Promise<void>;
   readonly renderAutomaticBindingStatus: (binding: MessagingBindingRecord, event?: MessagingInboundEvent, navigation?: MessagingNavigationContext) => Promise<MessagingBindingRecord>;
   readonly threadContextWithNameFromEvent: (binding: MessagingBindingRecord, event: AgentEvent) => Promise<MessagingThreadContext>;
   readonly signalTurnActivity: (binding: MessagingBindingRecord, activeTurn: MessagingActiveTurnSummary, options?: { force?: boolean; reason?: string; refreshMs?: number; }) => Promise<void>;

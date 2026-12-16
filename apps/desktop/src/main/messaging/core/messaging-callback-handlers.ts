@@ -424,6 +424,12 @@ export class MessagingCallbackHandlers {
         );
         return;
       }
+      if (action && pendingIntent.intent.kind === "questionnaire" && pendingIntent.intent.planReview) {
+        // A plan decision is a reply to the thread; the card checks that
+        // permission itself, as a typed reply would need it.
+        await this.context.host().handlePlanReviewAction(pendingIntent, event, action);
+        return;
+      }
       if (action && pendingIntent.intent.kind === "questionnaire") {
         if (
           !(await this.context.host().requirePermission(
@@ -556,9 +562,23 @@ export class MessagingCallbackHandlers {
       !clicked
       || (newest && isSameMessagingSurface(clicked, newest.surface))
       // Only a questionnaire button can belong to an older async card.
-      || !(actionId.startsWith("questionnaire:") || actionId.startsWith("async-question:"))
+      || !(actionId.startsWith("questionnaire:") || actionId.startsWith("async-question:")
+        || actionId.startsWith("plan-review:"))
     ) {
       return newest;
+    }
+    if (actionId.startsWith("plan-review:")) {
+      // A plan card stays open beside later cards; the clicked one answers.
+      const candidates = await this.context.store.findActivePendingIntentsForChannel({
+        actorId: event.actor.platformUserId,
+        channel: event.channel,
+        now: this.context.now(),
+      });
+      return candidates.find((candidate) =>
+        candidate.intent.kind === "questionnaire"
+        && candidate.intent.planReview
+        && isSameMessagingSurface(clicked, candidate.surface)
+      ) ?? newest;
     }
     const binding = await this.context.store.findActiveBindingForChannel(event.channel);
     if (!binding) {

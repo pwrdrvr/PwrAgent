@@ -44,6 +44,7 @@ import {
   reviewStartOutcomeForBackendEvent,
   automationRunUpdateForBackendEvent,
   planEntryForBackendEvent,
+  proposesPlanForBackendEvent,
   isThreadStatusIdleEvent,
   assistantDeltaForBackendEvent,
   isUnphasedAssistantMessageEvent,
@@ -69,6 +70,8 @@ export class MessagingBackendEventRouter {
   >();
   private readonly pendingReviewAssistantTextByTurnKey = new Map<string, string>();
   private readonly planArtifactsByTurnKey = new Map<string, AppServerThreadPlanEntry>();
+  /** Turns that proposed a plan; their end reads it from the transcript. */
+  private readonly planProposalTurnKeys = new Set<string>();
   private readonly markdownFileAttachmentSelector =
     new MessagingMarkdownFileAttachmentSelector();
   private readonly pendingTurnFailureHandlersByThreadKey = new Map<
@@ -265,6 +268,9 @@ export class MessagingBackendEventRouter {
     const eventTurnKey = eventTurnId
       ? artifactTurnKey(event.backend, threadId, eventTurnId)
       : undefined;
+    if (eventTurnKey && proposesPlanForBackendEvent(event)) {
+      rememberBoundedKey(this.planProposalTurnKeys, eventTurnKey, MAX_TRACKED_REVIEW_TURNS);
+    }
     if (eventTurnKey && isReviewTurnMarkerEvent(event)) {
       rememberBoundedKey(
         this.reviewTurnKeys,
@@ -632,9 +638,24 @@ export class MessagingBackendEventRouter {
     }
     const markdownFileArtifactSelection =
       this.markdownFileAttachmentSelector.selectFromBackendEvent(event);
-    const completedPlan = lifecycle && isTerminalTurnLifecycle(lifecycle)
-      ? this.planArtifactsByTurnKey.get(artifactTurnKey(event.backend, threadId, lifecycle.turnId))
+    const terminalTurnKey = lifecycle && isTerminalTurnLifecycle(lifecycle)
+      ? artifactTurnKey(event.backend, threadId, lifecycle.turnId)
       : undefined;
+    const completedPlan = terminalTurnKey
+      ? this.planArtifactsByTurnKey.get(terminalTurnKey)
+      : undefined;
+    // Read once for every binding, and only after a turn that proposed one.
+    const proposedPlan = terminalTurnKey && bindings.length > 0 && this.planProposalTurnKeys.has(terminalTurnKey)
+      ? await this.context.host().readPendingPlan({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId,
+        })
+      : undefined;
+    if (event.notification.method === "turn/started") {
+      // A new turn answers the plan or moves past it, as desktop's card shows.
+      for (const binding of bindings) await this.context.host().closePlanReviews(binding);
+    }
     const reviewArtifactToDeliver = completedReviewArtifact ? artifactFromReviewEntry(completedReviewArtifact) : undefined;
     for (const binding of bindings) {
       let activeTurn = this.context.host().getActiveTurn(binding);
@@ -962,7 +983,9 @@ export class MessagingBackendEventRouter {
         }
       }
 
-      if (completedPlan && !automationTurnEvent && !suppressSourceResponse) {
+      if (proposedPlan && !automationTurnEvent && !suppressSourceResponse) {
+        await this.context.host().presentPlanReview(proposedPlan, binding);
+      } else if (completedPlan && !automationTurnEvent && !suppressSourceResponse) {
         await this.context.host().deliverArtifactForBinding({
           artifact: artifactFromPlanEntry(completedPlan),
           binding,
@@ -1068,6 +1091,7 @@ export class MessagingBackendEventRouter {
       this.context.host().forgetAutomationTurn(event.backend, threadId, lifecycle.turnId);
       this.context.host().forgetAgentMessagingOrigin(event.backend, threadId, lifecycle.turnId);
       this.planArtifactsByTurnKey.delete(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
+      this.planProposalTurnKeys.delete(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
     }
   }
 }

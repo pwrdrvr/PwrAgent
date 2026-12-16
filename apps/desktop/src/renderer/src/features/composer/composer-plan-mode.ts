@@ -1,12 +1,7 @@
 import type { AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
+import { PLAN_COLLABORATION_MODE } from "@pwragent/shared/plan-review-replies";
 
-/** The collaboration mode a Plan send asks the backend for. */
-export const PLAN_COLLABORATION_MODE = {
-  mode: "plan",
-  settings: {
-    developerInstructions: null,
-  },
-} as const satisfies AppServerCollaborationModeRequest;
+export { PLAN_COLLABORATION_MODE };
 
 /**
  * How the composer sends a message:

@@ -27,6 +27,7 @@ import {
   unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import { sanitizeAcpToolOutput } from "./acp-tool-output.js";
+import { isGrokExitPlanCall } from "./grok-exit-plan.js";
 import { extractAcpToolImageParts } from "./acp-tool-images.js";
 import { type ReadAcpFileEditOptions, readAcpFileEdit } from "./acp-file-edit.js";
 import { type AcpFileRead, fileBaseName, readAcpFileRead } from "./acp-file-read.js";
@@ -454,6 +455,13 @@ export function acpToolUpdateNotifications(params: {
       item.path = edit.path;
       item.fileDiff = edit.fileDiff;
     }
+  }
+
+  // Grok proposes its plan by calling exit_plan_mode; the plan itself is
+  // rebuilt in the transcript. Messaging reads it from there once it sees a
+  // call that proposes one, as it does after Codex's and Claude's plan items.
+  if (isGrokExitPlanCall(params.update)) {
+    item.proposesPlan = true;
   }
 
   const method = isTerminalToolStatus(item.status) ? "item/completed" : "item/started";

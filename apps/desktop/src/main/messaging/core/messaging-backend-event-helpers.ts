@@ -300,6 +300,28 @@ export function planEntryForBackendEvent(
   });
 }
 
+/**
+ * True when the event shows the turn proposing a plan for review: a plan
+ * item (Codex, Claude), an ACP markdown plan, or a tool call the backend
+ * marks as proposing one (Grok's exit_plan_mode). The plan itself is read
+ * from the transcript when the turn ends; a progress checklist is not one.
+ */
+export function proposesPlanForBackendEvent(event: AgentEvent): boolean {
+  const method = event.notification.method;
+  const params = asPlainRecord(event.notification.params);
+  if (method === "turn/plan/updated") {
+    const plan = asPlainRecord(params?.plan);
+    return typeof plan?.explanation === "string"
+      && Boolean(plan.explanation.trim())
+      && Array.isArray(plan.steps)
+      && plan.steps.length === 0;
+  }
+  if (method !== "item/started" && method !== "item/completed") return false;
+  const item = asPlainRecord(params?.item);
+  return item?.proposesPlan === true
+    || (typeof item?.type === "string" && item.type.trim().toLowerCase() === "plan");
+}
+
 export function reviewArtifactForBackendEvent(
   event: AgentEvent,
   createdAt: number,

@@ -48,6 +48,7 @@ export interface MessagingCallbackHost {
   readonly retireApprovalIntent: (pendingIntent: MessagingPendingIntentRecord, event?: MessagingInboundCallbackEvent, responseLabel?: string) => Promise<void>;
   readonly resumeBindingForPendingIntent: (pendingIntent: MessagingPendingIntentRecord, reason: string) => Promise<MessagingBindingRecord | undefined>;
   readonly handleQuestionnaireAction: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundCallbackEvent, action: MessagingSurfaceAction) => Promise<void>;
+  readonly handlePlanReviewAction: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundCallbackEvent, action: MessagingSurfaceAction) => Promise<void>;
   readonly handleReviewAction: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundCallbackEvent, action: MessagingSurfaceAction) => Promise<void>;
   readonly turnAdmission: Pick<MessagingTurnAdmission, "isStarting">;
   readonly isDisposed: () => boolean;
