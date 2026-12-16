@@ -1164,3 +1164,18 @@ describe("Federation owner-thread read facade", () => {
     }
   });
 });
+
+it("keeps raw PTY output separate and decodes split UTF-8 only for the opener", async () => {
+  const { service, pty, sent } = createHarness();
+  const output = vi.fn();
+  const { sessionId } = await service.open("peer-a", OPEN_REQUEST, output);
+  const bytes = Buffer.from("雪");
+  service.inputBytes("peer-a", sessionId, bytes.subarray(0, 1));
+  expect(() => service.inputBytes("peer-b", sessionId, bytes)).toThrow();
+  service.inputBytes("peer-a", sessionId, bytes.subarray(1));
+  expect(pty.written).toEqual(["雪"]);
+  pty.emitData("雪");
+  expect(output).toHaveBeenCalledWith(sessionId, expect.any(Number), bytes);
+  expect(sent.some(item => item.method === "pty.output")).toBe(false);
+  service.close("peer-a", { sessionId });
+});

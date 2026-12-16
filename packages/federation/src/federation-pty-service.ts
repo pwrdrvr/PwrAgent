@@ -244,7 +244,11 @@ type FederationPtyServiceOptions = {
   readLinuxProcessStat?: (pid: number) => string;
 };
 
+type RawOutput = (sessionId: string, seq: number, data: Uint8Array) => void;
+
 type FederationPtySession = {
+  rawOutput?: RawOutput;
+  decoder?: TextDecoder;
   sessionId: string;
   peerId: FederationInstanceId;
   backend: AppServerBackendKind;
@@ -457,11 +461,12 @@ export class FederationPtyService {
   async open(
     peerId: FederationInstanceId,
     request: FederationPtyOpenRequest,
+    rawOutput?: RawOutput,
   ): Promise<FederationPtyOpenResponse> {
     // openSession yields before resolving cwd, so the record is installed
     // before any spawn can cross removal admission.
     const pending: { cwd?: string; promise: Promise<FederationPtyOpenResponse> } = {
-      promise: this.openSession(peerId, request, (cwd) => { pending.cwd = cwd; }),
+      promise: this.openSession(peerId, request, (cwd) => { pending.cwd = cwd; }, rawOutput),
     };
     this.pendingOpens.add(pending);
     try { return await pending.promise; }
@@ -472,6 +477,7 @@ export class FederationPtyService {
     peerId: FederationInstanceId,
     request: FederationPtyOpenRequest,
     onCwd: (cwd: string) => void,
+    rawOutput?: RawOutput,
   ): Promise<FederationPtyOpenResponse> {
     await this.ready;
     if (this.options.allowOpen?.() === false) throw new Error("This machine does not allow remote shells.");
@@ -537,6 +543,7 @@ export class FederationPtyService {
     }
     const sessionId = resumed?.summary.sessionId ?? randomUUID();
     const session: FederationPtySession = {
+      rawOutput,
       sessionId,
       peerId,
       backend: request.backend,
@@ -614,8 +621,14 @@ export class FederationPtyService {
   }
 
   input(peerId: FederationInstanceId, request: FederationPtyInputRequest): void {
-    const session = this.requireSession(peerId, request.sessionId);
-    session.pty.write(Buffer.from(request.dataBase64, "base64").toString("utf8"));
+    this.inputBytes(peerId, request.sessionId, Buffer.from(request.dataBase64, "base64"));
+  }
+
+  inputBytes(peerId: FederationInstanceId, sessionId: string, bytes: Uint8Array): void {
+    const session = this.requireSession(peerId, sessionId);
+    session.decoder ??= new TextDecoder("utf-8", { ignoreBOM: true });
+    const text = session.decoder.decode(bytes, { stream: true });
+    if (text) session.pty.write(text);
   }
 
   resize(peerId: FederationInstanceId, request: FederationPtyResizeRequest): void {
@@ -796,6 +809,10 @@ export class FederationPtyService {
       const bytes = Buffer.from(chunk, "utf8");
       session.seq = session.replay.append(chunk, this.now()).seq;
       session.unackedBytes += bytes.length;
+      if (session.rawOutput) {
+        session.rawOutput(session.sessionId, session.seq, bytes);
+        continue;
+      }
       // A false return means the peer link is down: the frame is lost (the
       // viewer surfaces the seq gap on resume, we never repair it) and the
       // disconnect reap owns cleanup. Unacked bytes still accrue, which is
