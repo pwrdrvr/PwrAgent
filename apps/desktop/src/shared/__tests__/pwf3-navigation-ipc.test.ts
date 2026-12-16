@@ -1,3 +1,4 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { expect, it } from "vitest";
 import { WireErrorCode, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { navigationIpcFailure, unwrapNavigationRead } from "../navigation-ipc-result";
@@ -19,4 +20,16 @@ it("normalizes a remote legacy invalid request without overriding numeric errors
     code: "handler_failed",
   });
   expect(navigationIpcFailure(error).error.code).toBe(WireErrorCode.ERR_INVALID_REQUEST);
+});
+
+it("recovers retained memory detail only from a legacy remote busy failure", () => {
+  const message = "handler_failed: [navigation_busy] Navigation query exceeds the process retained-memory budget.";
+  const remote = Object.assign(new Error(message), { code: "handler_failed" });
+  expect(navigationIpcFailure(remote).error).toMatchObject({
+    code: WireErrorCode.ERR_OVERLOADED_BUSY, detail_code: retainedPageBudgetDetail,
+  });
+  expect(navigationIpcFailure({ code: WireErrorCode.ERR_OVERLOADED_BUSY, message }).error.detail_code).toBeUndefined();
+  expect(navigationIpcFailure(Object.assign(new Error("handler_failed: [navigation_busy] Busy"), {
+    code: "handler_failed",
+  })).error.detail_code).toBeUndefined();
 });

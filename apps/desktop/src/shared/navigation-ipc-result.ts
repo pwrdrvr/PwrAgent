@@ -1,3 +1,15 @@
+import type {
+  NavigationQueryPage,
+  NavigationQueryRequest,
+  NavigationQueueProjection,
+  NavigationQueueProjectionRequest,
+  NavigationLaunchpadConfigRequest,
+  NavigationLaunchpadConfigResponse,
+  NavigationSelectedDetailRequest,
+  NavigationSelectedDetailResponse,
+} from "@pwragent/shared/contracts/navigation";
+import type { OwnerNavigationRequest } from "./owner-request";
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { WireErrorCode as Code, wireRetryable, type Pwf3IpcResult, type WireError } from "@pwragent/shared/contracts/pwf3";
 
 /** Expected offline/cancelled navigation state crosses IPC as data so Electron does not log a handler stack. */
@@ -45,13 +57,19 @@ export function navigationIpcFailure(error: unknown): Extract<Pwf3IpcResult<neve
   const source = error && typeof error === "object" ? error as Partial<WireError> & { instanceId?: unknown } : {};
   const typed = typedNavigationCode(error);
   const code = typed ?? legacyCodes.get(legacyCode(error) ?? "") ?? Code.ERR_INTERNAL;
+  // A 1.6.x router preserves the owner prefix but drops the memory detail.
+  const legacyBudget = typed === undefined && code === Code.ERR_OVERLOADED_BUSY
+    && error instanceof Error && "code" in error && error.code === "handler_failed"
+    && /\bretained(?:-(?:page|memory))? budget\b/i.test(error.message);
+  const detail = typeof source.detail_code === "number" ? source.detail_code
+    : legacyBudget ? retainedPageBudgetDetail : undefined;
   return {
     ok: false,
     ...(typeof source.instanceId === "string" ? { instanceId: source.instanceId } : {}),
     error: {
       code, retryable: typed !== undefined && typeof source.retryable === "boolean" ? source.retryable : wireRetryable[code],
       ...(typeof source.message === "string" ? { message: source.message } : {}),
-      ...(typeof source.detail_code === "number" ? { detail_code: source.detail_code } : {}),
+      ...(detail !== undefined ? { detail_code: detail } : {}),
       ...(typeof source.retry_after_ms === "number" ? { retry_after_ms: source.retry_after_ms } : {}),
     },
   };
@@ -78,4 +96,32 @@ export function unwrapNavigationRead<T>(result: T | NavigationReadFailure | Pwf3
 /** True for the rejection `unwrapNavigationRead` restores for a busy owner, which a later read can satisfy. */
 export function isNavigationBusy(error: unknown): boolean {
   return error instanceof Error && "code" in error && (error.code === "navigation_busy" || error.code === Code.ERR_OVERLOADED_BUSY);
+}
+
+/** Only data crosses contextBridge. Renderer code restores rejected Errors. */
+export function navigationBridgeReads(
+  invoke: <T>(request: OwnerNavigationRequest, consumerId?: string) => Promise<Pwf3IpcResult<T>>,
+) {
+  return {
+    getNavigationQueryPage: async (
+      request: NavigationQueryRequest,
+      consumerId?: string,
+    ): Promise<Pwf3IpcResult<NavigationQueryPage>> =>
+      invoke({ method: "backend.getNavigationQueryPage", params: request }, consumerId),
+    getNavigationLaunchpadConfig: async (
+      request: NavigationLaunchpadConfigRequest,
+      consumerId?: string,
+    ): Promise<Pwf3IpcResult<NavigationLaunchpadConfigResponse>> =>
+      invoke({ method: "backend.getNavigationLaunchpadConfig", params: request }, consumerId),
+    getNavigationSelectedDetail: async (
+      request: NavigationSelectedDetailRequest,
+      consumerId?: string,
+    ): Promise<Pwf3IpcResult<NavigationSelectedDetailResponse>> =>
+      invoke({ method: "backend.getNavigationSelectedDetail", params: request }, consumerId),
+    getNavigationQueueProjection: async (
+      request: NavigationQueueProjectionRequest,
+      consumerId?: string,
+    ): Promise<Pwf3IpcResult<NavigationQueueProjection>> =>
+      invoke({ method: "backend.getNavigationQueueProjection", params: request }, consumerId),
+  };
 }

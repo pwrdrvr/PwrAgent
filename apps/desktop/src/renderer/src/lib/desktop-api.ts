@@ -84,6 +84,7 @@ import type {
   MathosSwarmsResult,
 } from "@pwragent/shared/research-harness";
 import type { ResearchProfileRunsPage, ResearchProfileRunsQuery } from "@pwragent/shared/research";
+import { unwrapNavigationRead } from "../../../shared/navigation-ipc-result";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
 import type {
   ResearchThreadRequest,
@@ -2903,8 +2904,11 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
     const member = (key: string | symbol): unknown => {
       if (key === "onAgentEvent" && subscribeEvents) return subscribeEvents;
       const value: unknown = Reflect.get(api, key);
-      return key === "getNavigationQueryPage" && typeof value === "function"
-        ? filledNavigationRead(value as NavigationPageRead) : value;
+      if (typeof value !== "function") return value;
+      if (key === "getNavigationQueryPage") return filledNavigationRead(value as NavigationPageRead);
+      if (key === "getNavigationLaunchpadConfig" || key === "getNavigationSelectedDetail"
+        || key === "getNavigationQueueProjection") return rendererNavigationRead(value as BridgeRead);
+      return value;
     };
     // A view, not a copy: tests and the preload may replace a member of the
     // underlying object later, and every other member must stay live.
@@ -2932,6 +2936,20 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
   return filled;
 }
 
+// Reject only in the renderer. Electron copies Error across contextBridge
+// without the owner code, retry metadata or instance identity.
+type BridgeRead = (...args: unknown[]) => Promise<unknown>;
+const rendererReads = new WeakMap<BridgeRead, BridgeRead>();
+
+function rendererNavigationRead(read: BridgeRead): BridgeRead {
+  let wrapped = rendererReads.get(read);
+  if (!wrapped) {
+    wrapped = async (...args) => unwrapNavigationRead(await read(...args));
+    rendererReads.set(read, wrapped);
+  }
+  return wrapped;
+}
+
 type NavigationPageRead = NonNullable<DesktopApi["getNavigationQueryPage"]>;
 const filledNavigationReads = new WeakMap<NavigationPageRead, NavigationPageRead>();
 
@@ -2939,7 +2957,7 @@ const filledNavigationReads = new WeakMap<NavigationPageRead, NavigationPageRead
 function filledNavigationRead(read: NavigationPageRead): NavigationPageRead {
   let filled = filledNavigationReads.get(read);
   if (!filled) {
-    filled = async (...args) => expandNavigationRemoteOwner(await read(...args));
+    filled = async (...args) => expandNavigationRemoteOwner(unwrapNavigationRead<NavigationQueryPage>(await read(...args)));
     filledNavigationReads.set(read, filled);
   }
   return filled;

@@ -1,3 +1,5 @@
+import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { expect, it } from "vitest";
 import { projectThreadDetailHeader } from "@pwragent/owner-core/pwf3-domain-projections";
 import type { CollectionSnapshot, CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -115,4 +117,34 @@ it("refreshes a retained range without revisiting rows and preserves its continu
   }));
   expect(result).toMatchObject({ value: { kind: "RangeUnchanged", resume_seq: 2n, next_cursor: page.value.next_cursor } });
   expect(visits).toBe(0);
+});
+
+it("serves a valid prefix before a row larger than the CBOR frame", () => {
+  const service = createCollectionService();
+  const request = { collection_id: Id.THREAD_QUEUE, scope_params: null };
+  const bound = sources(projectCollection(["first", new Uint8Array(300 * 1024)], 1n));
+  const first = service.read("local", request, bound);
+  if (!first.ok || first.value.kind !== "Page") throw new Error("Missing prefix");
+  expect(first.value.items).toEqual(["first"]);
+  expect(first.value.next_cursor).toBeDefined();
+  expect(service.read("local", { ...request, cursor: first.value.next_cursor }, bound))
+    .toMatchObject({ error: { code: WireErrorCode.ERR_ITEM_TOO_LARGE } });
+});
+
+it.each([61, 62])("uses deltas only when the insert fits at depth %i", (levels) => {
+  const service = createCollectionService();
+  const request = { collection_id: Id.THREAD_QUEUE, scope_params: null };
+  const first = service.read("local", request, sources(projectCollection(["keep", "old"], 1n)));
+  if (!first.ok || first.value.kind !== "Page") throw new Error("Missing baseline");
+  let item: DetCbor = "leaf";
+  for (let i = 0; i < levels; i++) item = i % 2 ? [item] : new Map<number, DetCbor>([[1, item]]);
+  const next = service.read("local", { ...request, known_baseline: first.value },
+    sources(projectCollection(["keep", item], 2n)));
+  if (!next.ok || (next.value.kind !== "Delta" && next.value.kind !== "Page")) throw new Error("Missing update");
+  const response = next.value;
+  const rows = response.kind === "Page" ? response.items :
+    response.ops.map((op) => op.kind === "Keep" ? [1, op.prior_idx] : [2, op.item]);
+  const frame = encodeCbor(new Map<number, DetCbor>([[6, rows]]));
+  expect(decodeCbor(frame).ok).toBe(true);
+  expect(response.kind).toBe(levels === 61 ? "Delta" : "Page");
 });

@@ -265,7 +265,7 @@ import type {
 import type { PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity";
 import { subscribeBundledGitLfsAdvisory } from "./bundled-git-lfs-advisory";
 import { subscribeGithubPrAuthenticationFailure } from "./github-pr-authentication-notice";
-import { unwrapNavigationRead } from "../shared/navigation-ipc-result";
+import { navigationBridgeReads, unwrapNavigationRead } from "../shared/navigation-ipc-result";
 import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
@@ -764,14 +764,6 @@ import type {
   SetThreadJobMonitorCreationRequest,
   SetThreadJobMonitorCreationResponse,
   SetThreadAgentResponse,
-  NavigationQueryPage,
-  NavigationQueryRequest,
-  NavigationQueueProjection,
-  NavigationQueueProjectionRequest,
-  NavigationLaunchpadConfigRequest,
-  NavigationLaunchpadConfigResponse,
-  NavigationSelectedDetailRequest,
-  NavigationSelectedDetailResponse,
   GetNavigationSnapshotRequest,
   GetNavigationSnapshotTransportRequest,
   NavigationBrowseMode,
@@ -3855,11 +3847,7 @@ const desktopApi = Object.freeze({
       NAVIGATION_SNAPSHOT_CHANNEL,
       request,
     ),
-  getNavigationQueryPage: async (
-    request: NavigationQueryRequest,
-    consumerId?: string,
-  ): Promise<NavigationQueryPage> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueryPage", params: request }, consumerId)),
+  ...navigationBridgeReads((request, consumerId) => ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, request, consumerId)),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),
   getNavigationProjectProof: async (view: string, token: string): Promise<readonly string[] | undefined> =>
@@ -3876,21 +3864,6 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL, request),
   moveProject: async (request: MoveProjectRequest): Promise<MoveProjectResponse> =>
     await ipcRenderer.invoke(NAVIGATION_MOVE_PROJECT_CHANNEL, request),
-  getNavigationLaunchpadConfig: async (
-    request: NavigationLaunchpadConfigRequest,
-    consumerId?: string,
-  ): Promise<NavigationLaunchpadConfigResponse> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationLaunchpadConfig", params: request }, consumerId)),
-  getNavigationSelectedDetail: async (
-    request: NavigationSelectedDetailRequest,
-    consumerId?: string,
-  ): Promise<NavigationSelectedDetailResponse> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationSelectedDetail", params: request }, consumerId)),
-  getNavigationQueueProjection: async (
-    request: NavigationQueueProjectionRequest,
-    consumerId?: string,
-  ): Promise<NavigationQueueProjection> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueueProjection", params: request }, consumerId)),
   getNavigationSnapshotTransport: async (
     request: GetNavigationSnapshotTransportRequest,
   ): Promise<NavigationSnapshotTransportResponse> =>

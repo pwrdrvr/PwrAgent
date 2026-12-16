@@ -9,6 +9,7 @@ type Metadata = Omit<Extract<CollectionResponse, { kind: "Page" }>, "items" | "k
 
 export interface CollectionCodec {
   encode(value: DetCbor): Uint8Array;
+  fitsInsert(item: DetCbor): boolean;
   page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number):
     Pwf3IpcResult<{ bytes: Uint8Array; count: number }>;
 }
@@ -20,7 +21,10 @@ export interface CollectionSnapshot {
   seq: bigint;
   length: number;
   anchor?(id: string): number | undefined;
-  row(index: number): { item: DetCbor; revision: Uint8Array };
+  row(index: number): { revision: Uint8Array } & (
+    | { item: DetCbor; oversized?: false }
+    | { oversized: true; item?: never }
+  );
 }
 
 export type CollectionSources = Record<Pwf3CollectionId, (scope: DetCbor) => CollectionSnapshot>;
@@ -99,7 +103,9 @@ export class Pwf3CollectionService {
     const hashes: Uint8Array[] = [];
     function* rows() {
       for (let i = start; i < snapshot.length; i++) {
-        const { item, revision } = snapshot.row(i);
+        const row = snapshot.row(i);
+        if (row.oversized) return;
+        const { item, revision } = row;
         if (revision.length !== 32) throw new RangeError("Expected SHA-256 row revision");
         hashes.push(revision);
         items.push(item);
@@ -117,6 +123,7 @@ export class Pwf3CollectionService {
       return meta;
     }, page_limit);
     if (!encoded.ok) return encoded;
+    if (start < snapshot.length && items.length === 0) return failure(WireErrorCode.ERR_ITEM_TOO_LARGE);
     const old = key && header && this.cache.get(peer, key)?.subarray(headerSize);
     this.cache.set(peer, Buffer.from(meta.baseline_token).toString("hex"),
       Buffer.concat([snapshot.revision, Uint8Array.of(items.length), ...hashes]));
@@ -138,7 +145,10 @@ export class Pwf3CollectionService {
         const prior_idx = slots.get(Buffer.from(hashes[i]).toString("hex"))?.pop();
         return prior_idx === undefined ? { kind: "Insert", item } as const : { kind: "Keep", prior_idx } as const;
       });
-      if (ops.some((op) => op.kind === "Keep")) return { ok: true, value: { kind: "Delta", ...meta, ops } };
+      if (ops.some((op) => op.kind === "Keep")
+        && ops.every((op) => op.kind === "Keep" || this.codec.fitsInsert(op.item))) {
+        return { ok: true, value: { kind: "Delta", ...meta, ops } };
+      }
     }
     return { ok: true, value: { kind: "Page", ...meta, items } };
   }

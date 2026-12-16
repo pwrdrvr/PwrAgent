@@ -2,19 +2,42 @@ import { createHash } from "node:crypto";
 import { projectBranches } from "@pwragent/owner-core/pwf3-domain-projections";
 import type { WorkspaceGitSummary } from "@pwragent/shared/contracts/pwf3-domain";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
-import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
 import { Pwf3CollectionService, type CollectionSnapshot, type CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { Pwf3CollectionId as Id, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 
+// Page items start at depth 2. Delta inserts are nested one level deeper
+// inside [2, item]. Check only the extra depth constraint without encoding twice.
+function fitsInsert(item: DetCbor, depth = 3): boolean {
+  if (depth > 64) return false;
+  if (Array.isArray(item) || item instanceof Map) {
+    for (const child of item.values()) {
+      if (!fitsInsert(child, depth + 1)) return false;
+    }
+  }
+  return true;
+}
+
 export function createCollectionService() {
-  return new Pwf3CollectionService({ encode: encodeCbor, page: encodeCollectionPage },
+  return new Pwf3CollectionService({ encode: encodeCbor, page: encodeCollectionPage, fitsInsert },
     new NavigationBaselineLruCache(baselineByteLimit, 2 * 1024 * 1024));
+}
+
+function projectRow(item: DetCbor) {
+  try {
+    return { item, revision: revision(encodeCbor(item)) };
+  } catch (error) {
+    if (!(error instanceof CborSizeError)) throw error;
+    // Retain only the unservable slot. The CBOR break byte cannot be a
+    // standalone row, so this marker never aliases a servable revision.
+    return { oversized: true as const, revision: revision(Uint8Array.of(0xff)) };
+  }
 }
 
 // Build once per owner projection change. Read requests only visit the admitted window.
 export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>): CollectionSnapshot {
-  const rows = items.map((item) => ({ item, revision: revision(encodeCbor(item)) }));
+  const rows = items.map(projectRow);
   const digest = createHash("sha256");
   for (const row of rows) digest.update(row.revision);
   return {
