@@ -6,8 +6,10 @@ export type WorkflowAction =
   | { type: "script"; slug: string; args?: WorkflowData }
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
-  | { type: "agent_turn"; template: string; backend: AppServerBackendKind; model: string;
-      reasoningEffort: string; role: string; vars?: WorkflowData; costUsd: number };
+  | ({ type: "agent_turn"; template: string; vars?: WorkflowData; costUsd: number } & (
+      | { target: { agent: string }; backend?: never; model?: never; reasoningEffort?: never; role?: never }
+      | { target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string }
+    ));
 
 export type WorkflowNode = { id: string; timeoutMs: number } & (
   | WorkflowAction
@@ -28,6 +30,12 @@ export type WorkflowGraph = {
   edges: { from: string; port: string; to?: string; exit?: string }[];
   limits: { maxIterations: number; maxStepsPerRun: number; maxCostUsd?: number };
 };
+
+// Validate again when preparing a stored graph. Older versions may have
+// admitted a tool that now needs a dedicated, metered action.
+export function checkWorkflowTool(name: string) {
+  workflowCheck(!/^(workflow_|script_run$|decisions_invoke$|assigned_agent_dispatch$)/.test(name), "recursive or metered tool");
+}
 
 export function workflowCheck(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new Error("Invalid workflow " + reason);
@@ -80,7 +88,7 @@ function ports(raw: unknown, actionOnly = false): string[] {
     case "tool":
       fields("name", "args");
       workflowKey(n.name);
-      workflowCheck(!/^(workflow_|script_run$|decisions_invoke$)/.test(String(n.name)), "recursive or metered tool");
+      checkWorkflowTool(String(n.name));
       break;
     case "decision": {
       fields("args", "path", "ports");
@@ -93,9 +101,15 @@ function ports(raw: unknown, actionOnly = false): string[] {
       return n.ports.map(workflowKey);
     }
     case "agent_turn":
-      fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd");
-      workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
-      for (const field of [n.template, n.model, n.reasoningEffort, n.role]) label(field);
+      label(n.template);
+      if (n.target !== undefined) {
+        fields("template", "target", "vars", "costUsd");
+        workflowKey(workflowObject(n.target, ["agent"]).agent);
+      } else {
+        fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd");
+        workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
+        for (const field of [n.model, n.reasoningEffort, n.role]) label(field);
+      }
       if (n.vars !== undefined) workflowObject(n.vars);
       cost(n.costUsd);
       workflowCheck(Number(n.costUsd) > 0, "turn reservation");

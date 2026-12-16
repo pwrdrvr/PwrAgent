@@ -1,3 +1,5 @@
+import { TaskLineageTree } from "./TaskLineageTree";
+import type { TaskActor, TaskLineage } from "@pwragent/shared/assigned-agents";
 import { formatTokenUsageMicrosAsUsd } from "@pwragent/shared/token-usage-pricing";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -16,12 +18,23 @@ type ThreadFamilyPricingCardProps = {
   backend: AppServerBackendKind;
   threadId: string;
   federationTarget?: FederationRemoteTarget;
-  /** Ordinary sub-threads directly under this one; zero renders nothing. */
+  includeLineage?: boolean;
   subThreadCount: number;
 };
 
 /** Sub-threads past this many share the neutral swatch and fold into one row. */
 const NAMED_SUB_THREADS = 4;
+
+/** Load more lists this many more tasks than the last read. */
+const LINEAGE_PAGE = 100;
+
+/** What the operator asked the lineage to show instead of the latest turn. */
+type LineageScope = { focus?: TaskActor; limit?: number };
+
+type LineageRead =
+  | { state: "loading"; last?: { lineage?: TaskLineage; readAt: number } }
+  | { state: "failed"; last?: { lineage?: TaskLineage; readAt: number } }
+  | { state: "ready"; lineage?: TaskLineage; readAt: number };
 
 type FamilyRead =
   | { state: "loading" }
@@ -43,29 +56,61 @@ type FamilyRead =
  */
 export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(props: ThreadFamilyPricingCardProps) {
   const read = props.desktopApi?.readThreadFamilyPricing;
-  const enabled = Boolean(read) && props.subThreadCount > 0;
+  const lineageOnly = props.includeLineage && !props.federationTarget && props.subThreadCount === 0;
+  const enabled = Boolean(read) && (props.subThreadCount > 0 || lineageOnly);
   const [result, setResult] = useState<FamilyRead>({ state: "loading" });
   const [refreshes, setRefreshes] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const threadLinks = useThreadLinks();
   const instanceNames = useFederationInstanceNameLookup();
   const ownerInstanceId = props.federationTarget?.instanceId;
+  const [scope, setScope] = useState<LineageScope>();
+  const [scoped, setScoped] = useState<LineageRead>();
+  // A refocused lineage refreshes alone; the family totals keep their own Refresh.
+  const [lineageRefreshes, setLineageRefreshes] = useState(0);
+  const focusKey = scope?.focus ? JSON.stringify(scope.focus) : "";
+  const scopeLimit = scope?.limit;
 
   useEffect(() => {
     if (!enabled || !read) return;
     let current = true;
     // A re-read keeps the last totals on screen until the new ones land.
     setResult((previous) => previous.state === "ready" ? previous : { state: "loading" });
-    read({ backend: props.backend, threadId: props.threadId,
+    read({ ...(lineageOnly ? { lineageOnly: true } : {}), backend: props.backend, threadId: props.threadId,
       ...(ownerInstanceId ? { federationTarget: { scope: "remote", instanceId: ownerInstanceId } as const } : {}),
+      ...(props.includeLineage && !ownerInstanceId && !lineageOnly ? { includeLineage: true } : {}),
     }).then(
       (family) => { if (current) setResult({ state: "ready", family }); },
       () => { if (current) setResult({ state: "failed" }); },
     );
     return () => { current = false; };
-  }, [enabled, read, props.backend, props.threadId, props.subThreadCount, ownerInstanceId, refreshes]);
+  }, [enabled, lineageOnly, read, props.backend, props.threadId, props.subThreadCount, props.includeLineage, ownerInstanceId, refreshes]);
 
-  if (!enabled) return null;
+  // A refocused or longer lineage is its own lineage-only read. Lineage is
+  // read from this machine's tasks, so a remote window never asks for one.
+  useEffect(() => {
+    if (!scope || !read || ownerInstanceId) {
+      setScoped(undefined);
+      return;
+    }
+    let current = true;
+    setScoped((previous) => ({ state: "loading", last: lastLineage(previous) }));
+    read({
+      lineageOnly: true,
+      backend: props.backend,
+      threadId: props.threadId,
+      ...(scope.focus ? { lineageFocus: scope.focus } : {}),
+      ...(scope.limit ? { lineageLimit: scope.limit } : {}),
+    }).then(
+      (family) => { if (current) setScoped({ state: "ready", lineage: family.lineage, readAt: family.readAt }); },
+      () => { if (current) setScoped((previous) => ({ state: "failed", last: lastLineage(previous) })); },
+    );
+    return () => { current = false; };
+    // focusKey and scopeLimit stand for scope; the object itself changes identity on every set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusKey, scopeLimit, read, props.backend, props.threadId, ownerInstanceId, lineageRefreshes]);
+
+  if (!enabled || (lineageOnly && result.state === "loading")) return null;
 
   if (result.state === "loading") {
     return (
@@ -99,7 +144,29 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const subThreads = members.filter((member) => !member.self);
   // A sub-thread can be archived or removed between the sidebar count and
   // the read; with none left there is no family to total.
-  if (!self || subThreads.length === 0) return null;
+  const scopedLast = scoped?.state === "ready" ? scoped : scoped?.last;
+  const shown = scope && scopedLast?.lineage ? scopedLast : { lineage: result.family.lineage, readAt: result.family.readAt };
+  const shownLineage = shown.lineage;
+  const lineage = shownLineage ? (
+    <TaskLineageTree
+      key={shownLineage.focusNodeId ?? shownLineage.root.nodeId}
+      lineage={shownLineage}
+      readAt={shown.readAt}
+      currentThread={{ backend: props.backend, threadId: props.threadId }}
+      scoped={Boolean(scope?.focus)}
+      loading={scoped?.state === "loading"}
+      {...(scoped?.state === "failed" ? { notice: "That view could not be read. Showing the last one." } : {})}
+      onRefresh={() => (scope ? setLineageRefreshes : setRefreshes)((count) => count + 1)}
+      {...(ownerInstanceId ? {} : {
+        onFocus: (focus: TaskActor | undefined) => setScope(focus ? { focus } : undefined),
+        onLoadMore: () => setScope((previous) => ({
+          ...previous,
+          limit: (previous?.limit ?? LINEAGE_PAGE) + LINEAGE_PAGE,
+        })),
+      })}
+    />
+  ) : null;
+  if (!self || subThreads.length === 0) return lineage;
 
   const totalMicros = members.reduce((sum, member) => sum + member.totalCostMicros, 0);
   const subThreadMicros = totalMicros - self.totalCostMicros;
@@ -144,6 +211,8 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
     member.unavailable || (windowOwner && !member.ownerInstanceId) ? undefined : openThread;
 
   return (
+    <>
+    {lineage}
     <div className="rail-summary-card thread-family-pricing">
       <div className="rail-summary-card__header">
         <span className="rail-summary-card__eyebrow">Thread + sub-threads</span>
@@ -233,8 +302,13 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
         </button>
       </div>
     </div>
+    </>
   );
 });
+
+function lastLineage(read: LineageRead | undefined) {
+  return read?.state === "ready" ? read : read?.last;
+}
 
 function FamilyMemberRow(props: {
   member: ThreadFamilyPricingMember;

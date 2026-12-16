@@ -1408,6 +1408,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              assignedAgentHandler: ports.assignedAgentHandler,
               workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,
               federationHandler: ports.federationHandler,

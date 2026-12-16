@@ -1,3 +1,4 @@
+import { ASSIGNED_AGENT_SCHEMA, TASK_HANDOFF_SCHEMA } from "./assigned-agent-store";
 import { AUTOMATION_SAVINGS_SCHEMA, expireSavingsSql } from "./automation-savings-store";
 import { savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
 import { WORKFLOW_GRAPH_SCHEMA } from "./workflow-graph-store";
@@ -3364,6 +3365,14 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(RESEARCH_SCHEMA);
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
+    db.exec(ASSIGNED_AGENT_SCHEMA);
+    if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
+      db.exec(TASK_HANDOFF_SCHEMA);
+    }
+    if (!tableColumnExists(db, "assigned_waiters", "caller")) {
+      db.exec("ALTER TABLE assigned_waiters ADD COLUMN caller TEXT");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS assigned_waiter_caller ON assigned_waiters(caller)");
     if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
       db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
     }
@@ -5001,6 +5010,8 @@ function tableColumnExists(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_waiters"
+    | "task_handoffs"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5116,6 +5127,8 @@ function readTableInfo(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_waiters"
+    | "task_handoffs"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5143,6 +5156,10 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(openai_decision_versions)").all() as Array<{
         name: string;
       }>;
+    case "assigned_waiters":
+      return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
+    case "task_handoffs":
+      return db.prepare("PRAGMA table_info(task_handoffs)").all() as Array<{ name: string }>;
     case "app_runtime_instances":
       return db.prepare("PRAGMA table_info(app_runtime_instances)").all() as Array<{
         name: string;

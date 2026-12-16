@@ -196,7 +196,7 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal, accepted, step) => {
+      action: async (node, args, signal, accepted, step, origin) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
@@ -232,15 +232,23 @@ export class WorkflowService {
           case "agent_turn": {
             const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, true);
             const vars = Object.fromEntries(Object.entries(args).map(([key, value]) =>
-              [key, typeof value === "string" ? value : JSON.stringify(value)]));
+              [key, ["string", "boolean", "number"].includes(typeof value) ? value as string | boolean | number : JSON.stringify(value)]));
             const prompt = Object.hasOwn(workflowPrompts, node.template)
               ? service.renderBuiltin(workflowPrompts[node.template]!, vars)
               : await service.render(node.template, { vars });
+            const assigned = this.host.assignedAgents;
+            if (node.target) {
+              workflowCheck(assigned, "assigned agent service");
+              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined,
+                { origin, accepted });
+            }
             const cwd = await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
             const automationRunId = randomUUID();
-            return this.terminal(automationRunId, signal, async () => {
+            let child: WorkflowActor | undefined;
+            const startedAt = Date.now();
+            const result = this.terminal(automationRunId, signal, async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
                 backend: node.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: node.model, reasoningEffort: node.reasoningEffort,
@@ -248,7 +256,14 @@ export class WorkflowService {
                 routing: { callerKind: "workflow", role: node.role, stepKind: node.role },
               });
               const target = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
-              accepted(target);
+              if (assigned) {
+                assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
+                  model: node.model, agentMode: "isolated", navigable: node.backend !== "codex" && node.backend !== "claude",
+                  status: "running", startedAt }, () => accepted(target));
+              } else {
+                accepted(target);
+              }
+              child = target;
               return target;
             }, ({ backend, notification }) => {
               if (backend !== node.backend || notification.method !== "thread/turnQueue/updated") return;
@@ -257,6 +272,17 @@ export class WorkflowService {
               workflowCheck(p.terminalStatus === "turn/completed" && !p.errorMessage, "turn outcome");
               return { text: p.finalText ?? "", turnId: p.turnId };
             });
+            try {
+              const output = await result;
+              if (child) assigned?.store.finish(child, "completed");
+              return output;
+            } catch (error) {
+              if (child) {
+                const status = signal.reason === "timeout" ? "timeout" : signal.aborted ? "cancelled" : "failed";
+                assigned?.store.finish(child, status);
+              }
+              throw error;
+            }
           }
         }
       },

@@ -355,6 +355,7 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
           owner in the key so colliding thread IDs never share read state. */}
       {id !== undefined && source !== undefined ? (
         <ThreadFamilyPricingCard
+          includeLineage
           key={JSON.stringify([familyOwner?.instanceId, source, id])}
           desktopApi={props.desktopApi}
           backend={source}
