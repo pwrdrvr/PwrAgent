@@ -11,12 +11,14 @@ import type { FederationPtyService, FederationPtyOpenRequest, FederationRemotePt
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
+import { ThreadOrigins } from "./pwf3-thread-origins";
 import type { ProductionPolicy } from "./pwf3-production-policy";
 
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
 interface Host {
+  originRoot: string;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   commit(peer: string, envelope: FederationBlobChunkEnvelope): Promise<void>;
   connected(connection: FederationGatewayConnection): void;
@@ -36,6 +38,7 @@ function entry(peer: FederationPeerSummary) {
 }
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
+  const origins = new ThreadOrigins(host.originRoot);
   const byPeer = new Map<string, Session>();
   type Output = { id?: string; seq: number; queued: Uint8Array[]; size: number };
   const sessions = new Map<Session, {
@@ -148,6 +151,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         if (!host.full(peer) || !capabilities.includes("thread_navigation")) throw new Error("Navigation denied");
         return loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true });
       },
+      origin: (backend, id) => origins.get(backend, id),
       peers: inventory,
       todos: async () => { throw new Error("Unsupported profile"); },
       dependencies: async () => { throw new Error("Unsupported profile"); },
@@ -177,6 +181,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   carrier.adaptClient = (session, callbacks) => attach(session, callbacks);
   carrier.ready = session => { if (!sessions.has(session)) attach(session); };
   return {
+    origins,
     async connectTcp(peer: string, leaseId: string, port: number, receive: (bytes: Buffer) => void) {
       const session = byPeer.get(peer);
       if (!session || !(session.scopes & 128n) || !host.full(peer)) throw new Error("TCP grant unavailable");

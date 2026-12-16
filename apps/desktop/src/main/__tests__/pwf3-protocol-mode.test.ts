@@ -1,3 +1,6 @@
+import { createFileKeyEncryption } from "../headless/file-key-encryption";
+import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
+import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,6 +8,7 @@ import { join } from "node:path";
 import { createServer } from "node:net";
 import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import type { bindApplication } from "../federation/pwf3-application";
 import http from "node:http";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -74,7 +78,7 @@ function status(url: string, path: string) {
   });
 }
 
-it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "key failure", "route failure"] as const)(
+it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencrypted", "unavailable", "key failure", "route failure"] as const)(
   "gates PWF3 without disrupting legacy peers in %s", async scenario => {
     const db = openInMemoryStateDb();
     mocks.db.mockReturnValue(db);
@@ -90,13 +94,14 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "key fail
       assignedRole: "contained", updatedAt: 1,
     });
     const noise = generateFederationNoiseStaticKeyPair();
+    const unsafe = scenario === "unencrypted" || scenario === "unavailable";
     const failure = scenario === "key failure" || scenario === "route failure";
     const mode = failure ? "dual" : "gateway";
     const settings = {
       mode, listenHost: "127.0.0.1", listenPort: 0, gatewayEndpoints: ["wss://gateway.example"],
-      protocolMode: failure ? "experimental_v3" : scenario === "unset" ? undefined : scenario,
+      protocolMode: failure || unsafe ? "experimental_v3" : scenario === "unset" ? undefined : scenario,
     } satisfies Parameters<typeof resolveFederationRuntimeConfig>[0];
-    const storage = vi.fn(() => ({ available: true, encrypted: true, backend: scenario === "auto" ? "file-key" : "safeStorage" }));
+    const storage = vi.fn(() => ({ available: scenario !== "unavailable", encrypted: !unsafe, backend: scenario === "auto" ? "file-key" : "safeStorage" }));
     mocks.settings.mockReturnValue({
       readFederationConfig: () => settings,
       readSecretStorageState: storage,
@@ -134,6 +139,8 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "key fail
         store.revokePeer("offline_one", 2);
         expect(runtime.productionCarrier!.pins().some(pin => pin.id === "offline_one" && pin.scopes !== 0n)).toBe(false);
 
+      } else if (unsafe) {
+        expect(storage).toHaveBeenCalledOnce();
       } else if (failure) {
         expect(clientStart).toHaveBeenCalledOnce();
         expect(mocks.warn.mock.calls.some(([message]) => /PWF3/.test(message))).toBe(true);
@@ -169,11 +176,15 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "key fail
   },
 );
 
-it("migrates a stored legacy peer to a file-key client on the next connection", async () => {
+it.each(["gateway", "client"] as const)("migrates stored peers with %s upgraded first and preserves rollback", async first => {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
   const gatewayKeys = generateFederationIdentityKeyPair();
   const viewerKeys = generateFederationIdentityKeyPair();
+  const secrets = new DbBackedSafeStorageSecretStore(createFileKeyEncryption(join(mocks.profile, "keys")), viewer);
+  await secrets.setSecret("federationInstancePrivateKey", viewerKeys.privateKeyPem);
+  const identity = await new Pwf3IdentityKeyStore("client_one", secrets).loadOrCreate();
+  expect(identity.id).toBe("client_one");
   const noise = generateFederationNoiseStaticKeyPair();
   const viewerNoise = generateFederationNoiseStaticKeyPair();
   const store = new FederationStore(db);
@@ -203,23 +214,33 @@ it("migrates a stored legacy peer to a file-key client on the next connection", 
       stop(): Promise<void>;
     };
   }
-  const gateway = runtime("gateway_one", store);
-  const client = runtime("client_one", new FederationStore(viewer));
+  let gateway = runtime("gateway_one", store);
+  let client = runtime("client_one", new FederationStore(viewer));
   const settings = { allowPortForwarding: true, allowFilePush: true, protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
-  const configure = (host: boolean) => {
-    const config = { ...settings, mode: host ? "gateway" as const : "client" as const,
+  const configure = (host: boolean, protocolMode: "auto" | "legacy" | "force_legacy" = "auto") => {
+    const config = { ...settings, protocolMode, mode: host ? "gateway" as const : "client" as const,
       gatewayEndpoints: host ? [] : [gateway.listenUrl] };
     mocks.db.mockReturnValue(host ? db : viewer);
     mocks.settings.mockReturnValue({
       readFederationConfig: () => config,
-      readSecretStorageState: () => ({ available: true, encrypted: true, backend: host ? "safeStorage" : "file-key" }),
+      readSecretStorageState: () => host ? { available: true, encrypted: true, backend: "safeStorage" } : secrets.describe(),
       getOrCreateFederationNoiseStaticKeyPair: async () => host ? noise : viewerNoise,
-      getOrCreateFederationIdentityKeyPair: async () => host ? gatewayKeys : viewerKeys,
+      getOrCreateFederationIdentityKeyPair: async () => host ? gatewayKeys : {
+        ...viewerKeys, privateKeyPem: await secrets.getSecret("federationInstancePrivateKey"),
+      },
       resolveFederationCloudflareCredentials: async () => ({}),
     });
     return resolveFederationRuntimeConfig(config);
   };
   try {
+    await gateway.startAfterLeaseAcquired("gateway", configure(true, first === "gateway" ? "auto" : "legacy"));
+    await client.startAfterLeaseAcquired("client", configure(false, first === "client" ? "auto" : "legacy"));
+    expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
+    expect(client.pwf3Session).toBeUndefined();
+    await client.stop();
+    await gateway.stop();
+    gateway = runtime("gateway_one", store);
+    client = runtime("client_one", new FederationStore(viewer));
     await gateway.startAfterLeaseAcquired("gateway", configure(true));
     await client.startAfterLeaseAcquired("client", configure(false));
     expect(client.migratedGateway?.id, client.lastConnectionError).toBe("gateway_one");
@@ -236,6 +257,17 @@ it("migrates a stored legacy peer to a file-key client on the next connection", 
     ]);
     expect(page.ok).toBe(true);
     expect((read as { text: string }).text?.length).toBe(mocks.transcript.length);
+    const owner = gateway.application.navigation("client_one")!;
+    const start = { id: "create", protocolVersion: 1, kind: "request" as const, sourceInstanceId: "client_one",
+      method: "backend.startThread", params: { backend: "codex" }, createdAt: Date.now() };
+    const created = gateway.application.origins.authorize(owner, start, "turn_control")!;
+    created({ backend: "codex", threadId: "created" });
+    const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
+    const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };
+    expect(recovered.get("codex", "created")).toBe("client_one");
+    expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
+    expect(() => recovered.authorize(navigation, mutation, "turn_control")).toThrow();
+    expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
     const subscription = {
       current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: navigation.directory!.seq },
       apply: async (state: number) => ({ state: state + 1, rangeRev: new Uint8Array(32) }),
@@ -286,6 +318,13 @@ it("migrates a stored legacy peer to a file-key client on the next connection", 
     } finally {
       server.close();
     }
+    const active = client.pwf3Session!;
+    await client.stop();
+    expect(active.signal.aborted).toBe(true);
+    client = runtime("client_one", new FederationStore(viewer));
+    await client.startAfterLeaseAcquired("client", configure(false, "force_legacy"));
+    expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
+    expect(client.pwf3Session).toBeUndefined();
     expect(store.getPeer("client_one")?.pinnedPublicKeyPem).toBe(viewerKeys.publicKeyPem);
   } finally {
     await client.stop();

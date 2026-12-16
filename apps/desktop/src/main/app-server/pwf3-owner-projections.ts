@@ -16,6 +16,7 @@ import { projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } fro
 type AttentionRanks = { members: ReadonlyMap<string, { rank: number }> };
 
 export interface AuthorizedInventory {
+  origin?(backend: string, threadId: string): string | undefined;
   attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
   index(signal: AbortSignal): Promise<NavigationQueryIndex>;
@@ -120,6 +121,8 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
         order?.members.get(navigationAttentionIdentity(thread))?.rank ?? 0, thread.updatedAt ?? 0,
         thread.primaryGitRepository, thread.linkedDirectories.length,
         Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
+      const origin = owner.origin?.(thread.source, thread.id);
+      if (origin) row.set(15, origin);
       row.set(16, revision(encodeCbor(row)).subarray(0, 16));
       return row;
     });

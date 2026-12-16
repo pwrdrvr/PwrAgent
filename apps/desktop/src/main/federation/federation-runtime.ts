@@ -5863,6 +5863,10 @@ export class DesktopFederationRuntime {
         this.authenticatesRelayedOrigin(claimedSourceInstanceId, sourcePeerId),
       resolveRelayNextHop: (targetInstanceId) =>
         this.nextHopPeerId(targetInstanceId),
+      authorizeRequest: (request, source, capability) => {
+        const bridge = this.application?.navigation(source);
+        return bridge && this.application?.origins.authorize(bridge, request, capability);
+      },
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
@@ -6295,6 +6299,7 @@ export class DesktopFederationRuntime {
             },
           };
           this.application = bindApplication(this.pwf3Policy, carrier, {
+            originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
             capabilities: (id, upstream) => {
               if (upstream) return this.gatewayCapabilities;
               const peer = this.store().getPeer(id);

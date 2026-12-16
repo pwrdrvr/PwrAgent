@@ -85,6 +85,8 @@ export class FederationRouter {
       localInstanceId: FederationInstanceId;
       isDraining?: () => boolean;
       methodCapabilities?: Record<string, FederationCapability>;
+      authorizeRequest?: (request: FederationRequestEnvelope, peer: string, capability?: FederationCapability)
+        => ((result: unknown) => void) | undefined;
       additionalRequiredCapabilities?: (
         envelope: FederationRequestEnvelope,
       ) => readonly FederationCapability[];
@@ -393,7 +395,11 @@ export class FederationRouter {
     }
 
     try {
+      const complete = params.sourcePeerId ? this.options.authorizeRequest?.(
+        params.envelope, params.sourcePeerId, this.options.methodCapabilities?.[params.envelope.method],
+      ) : undefined;
       const result = await handler(params.envelope, params.sourcePeerId);
+      complete?.(result);
       const response: FederationResponseEnvelope = {
         id: `${params.envelope.id}:response`,
         kind: "response",
