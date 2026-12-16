@@ -210,8 +210,9 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     const { threadId } = await remote<{ threadId: string }>("startThread", { backend: "codex", cwd: work(owner), executionMode: "auto" });
     const ref = { threadId, backend: "codex" };
     const nativeCollection = async (collection_id: Pwf3CollectionId, count: number) => {
-      const result = await call(viewer, "readCollection", { id, ref, request: { collection_id, page_limit: 25 } });
+      const result = await call<{ seq: number }>(viewer, "readCollection", { id, ref, request: { collection_id, page_limit: 25 } });
       expect(result, `collection ${collection_id} on ${viewer} → ${owner}`).toMatchObject({ ok: true, count });
+      return result.seq;
     };
     await call(owner, "seedDetail", ref);
     await expect(remote("attachDirectoryToThread", { ...ref, path: folder })).resolves.toMatchObject({ ok: true });
@@ -276,10 +277,14 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     await remote("cancelScheduledThreadAction", { id: action.action.id });
 
     const todo = (operation: string, params: unknown) => call(viewer, "todo", { id, operation, params });
+    const initialSeq = await nativeCollection(Pwf3CollectionId.THREAD_TODOS, 0);
     await todo("raisePlan", { ...ref, title: "Fixture to-do", items: ["Verify owner projection"] });
     await expect(todo("listTodos", { ...ref, status: "all" })).resolves.toMatchObject({
       todos: [expect.objectContaining({ title: "Plan: Fixture to-do" })],
     });
+    const changedSeq = await nativeCollection(Pwf3CollectionId.THREAD_TODOS, 1);
+    expect.soft(changedSeq, viewer + " → " + owner).toBeGreaterThan(initialSeq);
+    expect(await nativeCollection(Pwf3CollectionId.THREAD_TODOS, 1)).toBe(changedSeq);
     const parent = await remote<{ threadId: string }>("startThread", { backend: "codex", cwd: work(owner) });
     await expect(remote("setThreadParent", { ...ref, parentThreadId: parent.threadId, parentThreadBackend: "codex" }))
       .resolves.toMatchObject({ parentThreadId: parent.threadId });
@@ -338,10 +343,11 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
         expect(output).toContain("19 71");
       });
     } finally {
+      if (before) expect.soft(await call(owner, "resetTerminal", { id: ids[viewer], sessionId })).toBe(false);
       await terminal("close", { sessionId });
     }
     const service = await call<{ serviceId: string; port: number }>(owner, "echo", ref);
-    await expect(call(viewer, "rawTcp", { id, ref, service })).resolves.toBe("000180ff");
+    const tcpBefore = before && await counters();
     const view = { ...ref, instanceId: id, viewId: "fixture-view" };
     await expect(call(viewer, "service", { ...view, action: "watch" })).resolves.toMatchObject({ services: [service] });
     try {
@@ -369,6 +375,7 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
       await call(viewer, "service", { ...view, action: "leave" });
     }
 
+    if (tcpBefore) await assertHops(tcpBefore, ["2/relay.tcp/plain", "4/3/relay", "4/4/relay"]);
     const markdown = join(work(owner), `read-${viewer}.md`);
     writeFileSync(markdown, "# Fixture file from the owner\n");
     await expect(call(viewer, "pull", { id, params: { path: markdown, thread: ref } })).resolves.toMatchObject({
@@ -396,8 +403,8 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     expect(staged.equals(bytes)).toBe(true);
     const audit = await call<{ events: unknown[] }>(owner, "audit");
     expect(audit.events).toContainEqual(expect.objectContaining({ peerId: ids[viewer], sessionId }));
-    if (before) await assertHops(before, ["2/relay.pty/plain", "2/relay.tcp/plain", "4/1/relay", "4/2/relay",
-      "4/3/relay", "4/4/relay", "5/1/plain", "5/2/plain", "5/4/plain"]);
+    if (before) await assertHops(before, ["2/relay.pty/plain", "4/1/relay", "4/2/relay",
+      "5/1/plain", "5/2/plain", "5/4/plain"]);
     return ref;
   }
 

@@ -677,6 +677,12 @@ export class FederationPtyService {
     return count;
   }
 
+  detachRawOutput(peerId: string, sessionId: string, output: RawOutput): void {
+    const session = this.sessionsById.get(sessionId);
+    // A snapshot may have already rebound the shell on another transport.
+    if (session?.peerId === peerId && session.rawOutput === output) session.rawOutput = undefined;
+  }
+
   notifyPeerDisconnected(peerId: FederationInstanceId): void {
     this.peerEpochs.set(peerId, (this.peerEpochs.get(peerId) ?? 0) + 1);
     for (const session of this.sessionsById.values()) {

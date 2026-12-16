@@ -132,17 +132,9 @@ async function run() {
       return runtime.threadServices().advertise(ref, { name: "fixture-echo", protocol: "tcp", port: server.address().port });
     },
     service: params => runtime.threadServiceAction(111, params),
-    async rawTcp({ id, ref, service }) {
-      const { leaseId } = await runtime.rpcFor(target(id)).request({ method: "services.v1.lease", params: { ...ref, serviceId: service.serviceId } });
-      let response;
-      const result = new Promise(resolve => { response = resolve; });
-      const stream = await runtime.application.connectTcp(id, leaseId, service.port, response);
-      try {
-        await stream.write(Buffer.from([0, 1, 0x80, 0xff]));
-        return (await result).toString("hex");
-      } finally {
-        await stream.close();
-      }
+    resetTerminal: ({ id, sessionId }) => {
+      runtime.application.terminalExited(id, sessionId, "owner");
+      return Boolean(runtime.ptyService.sessionsById.get(sessionId)?.rawOutput);
     },
     async push({ id, source, name, disconnectAtCheckpoint }) {
       let dropped = false;
@@ -165,7 +157,7 @@ async function run() {
       const ipc = await app.readRemoteCollectionIpc(app.encodeCbor(app.requestMap(scoped)),
         read => runtime.readPwf3Collection(target(id), read));
       const result = ipc.ok ? app.decodeCollectionResponse(ipc.value) : ipc;
-      return result.ok ? { ok: true, count: result.value.items?.length } : result;
+      return result.ok ? { ok: true, count: result.value.items?.length, seq: Number(result.value.resume_seq) } : result;
     },
   };
   process.on("message", async request => {

@@ -62,3 +62,37 @@ it.each(["split horizon", "missing source capability"])("denies %s before stream
   });
   expect(await data(1)).toBeUndefined();
 });
+
+it.each([25, 100])("charges %i ms of gateway work and settles setup on downstream loss", async elapsed => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const inbound = new AbortController();
+  const downstream = new AbortController();
+  const send = vi.fn<(frame: Pwf3Frame) => void>();
+  const request = vi.fn();
+  const leg = (peer: string, signal: AbortSignal) => ({
+    peer, signal, features: 128n, scopes: 64n, streamSignal: () => signal,
+    send, request, allocateRpcId: () => 1,
+  }) as unknown as Session;
+  const from = leg("A", inbound.signal);
+  const next = leg("D", downstream.signal);
+  const relay = new StreamRelay({
+    routing: { local: "C", next: () => "D", revoked: () => false,
+      source: () => { clock.mockReturnValue(elapsed); return ["remote_pty"]; } },
+    direct: peer => peer === "A" ? from : next, full: () => true, upstream: () => true, clear: vi.fn(),
+  });
+  try {
+    const pending = relay.handle(from, { lane: 2, flags: 0, frameType: 1, streamId: 2,
+      payload: fields("relay.pty", 100, tuple("D", ["B", "A"], 0x40000002)) }, inbound.signal);
+    downstream.abort();
+    await Promise.resolve();
+    const reply = send.mock.calls.find(([frame]) => frame.lane === 2)?.[0];
+    expect.soft(request.mock.calls.map(args => args[2])).toEqual(elapsed === 100 ? [] : [75]);
+    expect(reply && decodeWireError(reply.payload)).toMatchObject({
+      ok: true, value: { code: elapsed === 100 ? WireErrorCode.ERR_DEADLINE_EXCEEDED : WireErrorCode.ERR_PEER_DISCONNECTED },
+    });
+    await pending;
+  } finally {
+    inbound.abort();
+    clock.mockRestore();
+  }
+});

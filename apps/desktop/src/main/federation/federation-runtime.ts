@@ -4640,7 +4640,11 @@ export class DesktopFederationRuntime {
       // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
       const streams = this.viewerCapabilitiesFor(instanceId, remotePeer)
         .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
-      const forward = await this.serviceForwarder.connect(windowId, service, rpc, { streams });
+      const forward = await this.serviceForwarder.connect(windowId, service, rpc, {
+        streams,
+        openTcp: streams === 2 ? async (lease, port, receive, closed) =>
+          this.application?.tryTcp(instanceId, lease, port, receive, closed) : undefined,
+      });
       try { assertViewing(); }
       catch (error) { this.serviceForwarder.disconnect(windowId, forward.forwardId); throw error; }
     }

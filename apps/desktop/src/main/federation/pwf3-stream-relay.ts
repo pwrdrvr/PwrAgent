@@ -11,6 +11,10 @@ export interface Routing {
   source(peer: string, via: string): FederationCapability[] | undefined;
 }
 
+export function remainingBudget(started: number, budget: number) {
+  return Math.max(0, budget - Math.ceil(performance.now() - started));
+}
+
 export function validPath(path: string[], local: string, from: string, target: string) {
   return path.length > 0 && path.length <= 8 && path.at(-1) === from && !path.includes(local)
     && !path.includes(target) && new Set(path).size === path.length;
@@ -136,11 +140,13 @@ export class StreamRelay {
     this.pending.set(session, map);
     return new Promise<number>((resolve, reject) => {
       const cancel = () => finish();
+      const disconnected = () => finish();
       const finish = (frame?: Pwf3Frame) => {
         map.delete(rpc);
         signal.removeEventListener("abort", cancel);
+        session.signal.removeEventListener("abort", disconnected);
         try {
-          if (!frame) throw error(E.ERR_CANCELLED);
+          if (!frame) throw error(session.signal.aborted ? E.ERR_PEER_DISCONNECTED : E.ERR_CANCELLED);
           if (frame.frameType === 3) {
             const result = decodeWireError(frame.payload);
             throw error(result.ok ? result.value.code : E.ERR_PROTOCOL_VIOLATION);
@@ -153,7 +159,9 @@ export class StreamRelay {
         }
       };
       map.set(rpc, finish);
+      if (signal.aborted || session.signal.aborted) return finish();
       signal.addEventListener("abort", cancel, { once: true });
+      session.signal.addEventListener("abort", disconnected, { once: true });
       try {
         session.request(rpc, kind, budget, tuple(target, path, id), signal);
       } catch {
@@ -170,6 +178,7 @@ export class StreamRelay {
       finish(frame);
       return true;
     }
+    const started = performance.now();
     const rpc = body(frame.payload);
     const kind = rpc.get(1);
     if (kind !== "relay.pty" && kind !== "relay.tcp") return false;
@@ -195,7 +204,9 @@ export class StreamRelay {
         && (!hop || (this.host.full(hop) && this.host.full(target) && routing.next(target) === hop));
       const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
       stop = this.bind({ session, id }, source, kind, allowed, other);
-      const remote = other ? await this.request(other, kind, target, [...path, routing.local], uint(rpc.get(2)), signal) : id;
+      const remaining = remainingBudget(started, uint(rpc.get(2)));
+      if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
+      const remote = other ? await this.request(other, kind, target, [...path, routing.local], remaining, signal) : id;
       signal.throwIfAborted();
       if (!allowed() || this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
       session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(remote) });
