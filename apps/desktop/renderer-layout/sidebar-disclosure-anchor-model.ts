@@ -36,14 +36,31 @@ export type DisclosureControl = {
   stuckToBottom: boolean;
   /** A header or divider stuck to the top of the list, below where it rests. */
   stuckToTop: boolean;
+  /** Where the control is drawn, covered or not. */
+  box: { top: number; bottom: number };
   visible: { left: number; top: number; right: number; bottom: number } | null;
 };
 
 export type DisclosureAction =
   | { kind: "scroll"; fraction: number }
-  | { kind: "press"; pick: number; x: number; y: number };
+  | {
+    kind: "press";
+    pick: number;
+    x: number;
+    y: number;
+    owner: "now" | "late" | "never";
+    via: "pointer" | "keyboard";
+    /** A wheel scroll made while a late fold is pending. */
+    wheel: number | undefined;
+  };
+
+/** How the owner answers a section or sub-thread fold. */
+export type DisclosureOwnerAnswer = { kind: "now" } | { kind: "late"; delayMs: number } | { kind: "never" };
 
 export type DisclosureProbe = {
+  setOwnerAnswer(answer: DisclosureOwnerAnswer): void;
+  /** Focus the control's button without scrolling, for a keyboard press. */
+  focusControl(id: string): boolean;
   controls(): DisclosureControl[];
   /** True when a press at the point would land on the control. */
   hits(id: string, x: number, y: number): boolean;

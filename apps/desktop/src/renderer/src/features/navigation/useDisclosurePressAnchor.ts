@@ -49,10 +49,15 @@ function disclosureExpanded(control: HTMLElement): string | null {
 /**
  * Scroll the list so the pressed control is where it was pressed. A control
  * pressed where it stuck to the top keeps its place in that band, which the
- * dock lowers while it is at the top. A control the selected-thread dock
- * has since come to cover moves just clear of it.
+ * dock lowers while it is at the top.
+ *
+ * Once the selected-thread dock has arrived after the press (`dockArrived`),
+ * a control it covers moves just clear of it. The render that applies the
+ * press still shows the dock from before (it settles a frame later, and may
+ * be on its way out), so that hold leaves a dock already over the control
+ * alone.
  */
-function holdPress(list: HTMLElement, press: DisclosurePress): boolean {
+function holdPress(list: HTMLElement, press: DisclosurePress, dockArrived = false): boolean {
   const control = press.find();
   if (!control) return false;
   const target = press.top + (press.stuckToTop ? topDockReserve(list) - press.reserve : 0);
@@ -60,7 +65,7 @@ function holdPress(list: HTMLElement, press: DisclosurePress): boolean {
   if (Math.abs(delta) >= 0.5) list.scrollTop += delta;
   const bottomReserve = bottomDockReserve(list);
   const topReserve = topDockReserve(list);
-  if (bottomReserve === 0 && topReserve === 0) return true;
+  if (!dockArrived || (bottomReserve === 0 && topReserve === 0)) return true;
   const box = control.getBoundingClientRect();
   const bounds = list.getBoundingClientRect();
   const bottomEdge = bounds.bottom - bottomReserve;
@@ -166,17 +171,27 @@ export function useDisclosurePressAnchor(options: {
         return;
       }
       held.reholds += 1;
-      if (holdPress(list, held.press)) held.scrollTop = list.scrollTop;
+      if (holdPress(list, held.press, true)) held.scrollTop = list.scrollTop;
+    };
+    // A fold the owner has not rendered yet keeps the control where it is
+    // drawn when it lands. The operator may scroll on in the meantime, and
+    // holding it where it was clicked would scroll the list back.
+    const follow = (): void => {
+      const press = pendingRef.current;
+      const control = press?.find();
+      if (press && control) press.top = control.getBoundingClientRect().top;
     };
     const intents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     const dock = new MutationObserver(rehold);
     dock.observe(region, { attributes: true, attributeFilter: ["class", "style"] });
     for (const type of intents) list.addEventListener(type, release, { passive: true });
+    list.addEventListener("scroll", follow, { passive: true });
     attachedRef.current = {
       list,
       detach: () => {
         dock.disconnect();
         for (const type of intents) list.removeEventListener(type, release);
+        list.removeEventListener("scroll", follow);
       },
     };
   });

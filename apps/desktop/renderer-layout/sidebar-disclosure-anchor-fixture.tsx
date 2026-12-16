@@ -7,7 +7,11 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import "../src/renderer/src/styles/app.css";
 import { FixtureSidebar } from "../src/renderer/src/test/navigation-presentation-fixture";
-import type { DisclosureControl, DisclosureModelCase } from "./sidebar-disclosure-anchor-model";
+import type {
+  DisclosureControl,
+  DisclosureModelCase,
+  DisclosureOwnerAnswer,
+} from "./sidebar-disclosure-anchor-model";
 
 /**
  * The real Sidebar in the Directories lens, with an owner that applies every
@@ -77,6 +81,23 @@ function buildCase(spec: DisclosureModelCase) {
   return { directories, threads };
 }
 
+// How the owner answers the next fold of a section or sub-thread tray: at
+// once, after a delay (IPC to a busy or remote owner), or not at all (a
+// rejected write). Project disclosure is the list's own state.
+// A late write settles when it lands, as the owner's does: the list reveals
+// a command's result until the command settles.
+let ownerAnswer: DisclosureOwnerAnswer = { kind: "now" };
+const answer = async (apply: () => void): Promise<void> => {
+  const current = ownerAnswer;
+  if (current.kind === "now") apply();
+  else if (current.kind === "late") {
+    await new Promise<void>((resolve) => window.setTimeout(() => {
+      apply();
+      resolve();
+    }, current.delayMs));
+  }
+};
+
 function DisclosureCase({ spec }: { spec: DisclosureModelCase }) {
   const [state, setState] = useState(() => buildCase(spec));
   const [loaded, setLoaded] = useState(!spec.startEmpty);
@@ -107,17 +128,17 @@ function DisclosureCase({ spec }: { spec: DisclosureModelCase }) {
         onSelectThread={noop}
         onReorderThreadPins={noopAsync}
         onSetDirectoryThreadsCollapsed={async (directory, collapsed) =>
-          patchDirectory(directory.key, { directoryThreadsCollapsed: collapsed })}
+          answer(() => patchDirectory(directory.key, { directoryThreadsCollapsed: collapsed }))}
         onSetDirectorySettledCollapsed={async (directory, collapsed) =>
-          patchDirectory(directory.key, { settledCollapsed: collapsed })}
+          answer(() => patchDirectory(directory.key, { settledCollapsed: collapsed }))}
         onSetDirectorySnoozedCollapsed={async (directory, collapsed) =>
-          patchDirectory(directory.key, { snoozedCollapsed: collapsed })}
+          answer(() => patchDirectory(directory.key, { snoozedCollapsed: collapsed }))}
         onSetSubthreadsCollapsed={async (parent, collapsed) =>
-          setState((current) => ({
+          answer(() => setState((current) => ({
             ...current,
             threads: current.threads.map((thread) =>
               thread.id === parent.id ? { ...thread, subthreadsCollapsed: collapsed } : thread),
-          }))}
+          })))}
       />
       <main className="app-main" />
     </div>
@@ -199,7 +220,8 @@ window.disclosureProbe = {
       stuckToTop = drawn > element.getBoundingClientRect().top + 1;
       sticky.style.position = position;
     }
-    return { id, kind, expanded, stuckToBottom, stuckToTop, visible: visiblePart(element) };
+    const rect = element.getBoundingClientRect();
+    return { id, kind, expanded, stuckToBottom, stuckToTop, box: { top: rect.top, bottom: rect.bottom }, visible: visiblePart(element) };
   }),
   hits: (id, x, y) => {
     const control = controlElements().find((candidate) => candidate.id === id);
@@ -211,6 +233,15 @@ window.disclosureProbe = {
     if (scroller) scroller.scrollTop = Math.round(fraction * (scroller.scrollHeight - scroller.clientHeight));
   },
   laneScrollTop: () => lane()?.scrollTop ?? 0,
+  setOwnerAnswer: (next) => {
+    ownerAnswer = next;
+  },
+  focusControl: (id) => {
+    const control = controlElements().find((candidate) => candidate.id === id);
+    const button = control?.element.closest<HTMLElement>("button");
+    button?.focus({ preventScroll: true });
+    return Boolean(button && document.activeElement === button);
+  },
   dockReserve: () => {
     const region = lane()?.closest<HTMLElement>(".sidebar__scroll-region");
     return Number.parseFloat(region?.style.getPropertyValue("--selected-thread-dock-reserve") ?? "") || 0;
@@ -259,6 +290,7 @@ document.addEventListener("pointerdown", (event) => {
 
 let root: Root | undefined;
 window.mountDisclosureCase = async (spec) => {
+  ownerAnswer = { kind: "now" };
   root?.unmount();
   const host = document.getElementById("root")!;
   root = createRoot(host);

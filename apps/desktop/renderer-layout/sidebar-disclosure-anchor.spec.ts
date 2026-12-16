@@ -31,15 +31,21 @@ async function open(page: Page, spec: DisclosureModelCase): Promise<void> {
   await page.evaluate((value) => window.mountDisclosureCase(value), spec);
 }
 
-/** Smooth scrolls run on the real clock; wait until the lane stops moving. */
+/**
+ * Smooth scrolls run on the real clock, and the selected-thread dock arrives
+ * or leaves a frame or more after a scroll; wait until both hold still.
+ */
 async function settle(page: Page): Promise<void> {
-  let previous = Number.NaN;
+  let previous = "";
   let still = 0;
   for (let attempt = 0; attempt < 60 && still < 4; attempt++) {
     await page.waitForTimeout(50);
-    const top = await page.evaluate(() => window.disclosureProbe.laneScrollTop());
-    still = top === previous ? still + 1 : 0;
-    previous = top;
+    const state = await page.evaluate(() => JSON.stringify([
+      window.disclosureProbe.laneScrollTop(),
+      window.disclosureProbe.dockEdges(),
+    ]));
+    still = state === previous ? still + 1 : 0;
+    previous = state;
   }
 }
 
@@ -49,34 +55,79 @@ async function openProject(page: Page, name: string): Promise<void> {
   await expect(header).toHaveAttribute("aria-expanded", "true");
 }
 
+/** How a step presses: the owner's answer, the input, and a wheel scroll made while a late fold is pending. */
+type PressOptions = { owner?: "now" | "late" | "never"; via?: "pointer" | "keyboard"; wheel?: number };
+
+const LATE_OWNER_MS = 700;
+
 /**
  * Press a control at a point and return what the oracle needs, or undefined
  * when the press landed on something else: the selected-thread dock can
  * arrive over the point with a late render after it was chosen.
  */
-async function press(page: Page, id: string, x: number, y: number) {
+async function press(page: Page, id: string, x: number, y: number, options: PressOptions = {}) {
+  const owner = options.owner ?? "now";
+  const via = options.via ?? "pointer";
   const snapshot = await page.evaluate(([control, px, py]) => ({
     before: window.disclosureProbe.controls().find((candidate) => candidate.id === control),
     hit: window.disclosureProbe.hits(control, px, py),
     pressed: window.disclosureProbe.describeAt(px, py),
   }), [id, x, y] as const);
-  if (!snapshot.before?.visible || !snapshot.hit) return undefined;
-  await page.mouse.click(x, y);
-  await settle(page);
-  const after = await page.evaluate(([control, px, py]) => ({
+  const before = snapshot.before;
+  if (!before?.visible || !snapshot.hit) return undefined;
+  await page.evaluate((answer) => window.disclosureProbe.setOwnerAnswer(answer), owner === "late"
+    ? { kind: "late" as const, delayMs: LATE_OWNER_MS }
+    : { kind: owner });
+  // Every way out after the press waits for a late answer and restores the
+  // owner, so no fold lands in the middle of a later step.
+  let skipped = false;
+  let baseline = before;
+  try {
+    if (via === "keyboard") {
+      if (!await page.evaluate((control) => window.disclosureProbe.focusControl(control), id)) return undefined;
+      await page.keyboard.press("Enter");
+    } else {
+      await page.mouse.click(x, y);
+    }
+    // The operator scrolls on while the owner has not answered yet; the
+    // control must end where that scroll left it, not where it was pressed.
+    if (owner === "late" && options.wheel) {
+      await page.mouse.wheel(0, options.wheel);
+      await settle(page);
+      const moved = await page.evaluate((control) => window.disclosureProbe.controls()
+        .find((candidate) => candidate.id === control), id);
+      if (!moved?.visible || moved.expanded !== before.expanded) skipped = true;
+      else baseline = moved;
+    }
+    const flipped = (): Promise<boolean> => page.evaluate(([control, expanded]) => window.disclosureProbe.controls()
+      .find((candidate) => candidate.id === control)?.expanded !== expanded, [id, before.expanded] as const);
+    if (owner === "late") {
+      for (let attempt = 0; attempt < 40 && !await flipped(); attempt++) await page.waitForTimeout(50);
+    }
+    if (owner === "never") await page.waitForTimeout(150);
+    await settle(page);
+  } finally {
+    await page.evaluate(() => window.disclosureProbe.setOwnerAnswer({ kind: "now" }));
+  }
+  if (skipped) return undefined;
+  const after = await page.evaluate((control) => ({
     landed: window.disclosureProbe.lastPressedControl() === control,
     control: window.disclosureProbe.controls().find((candidate) => candidate.id === control),
-    underPointer: window.disclosureProbe.hits(control, px, py),
     limits: window.disclosureProbe.laneLimits(),
     dock: window.disclosureProbe.dockReserve(),
     edges: window.disclosureProbe.dockEdges(),
-  }), [id, x, y] as const);
-  if (!after.landed) return undefined;
+  }), id);
+  if (via === "pointer" && !after.landed) return undefined;
   return {
-    before: snapshot.before,
-    pressed: snapshot.pressed,
+    before: before,
+    baseline,
+    pressed: `${via}${owner === "now" ? "" : `, owner ${owner}`}${baseline === before ? "" : `, wheel ${options.wheel}`}: ${snapshot.pressed}`,
     after: after.control,
-    underPointer: after.underPointer,
+    // Drawn where it was pressed, or where the operator's scroll left it.
+    // Whether it can still be seen there is the on-screen check's question.
+    inPlace: Math.abs((after.control?.box.top ?? Number.NaN) - baseline.box.top) <= 1,
+    // A rejected section or tray fold leaves it as it was.
+    toggles: !(owner === "never" && before.kind !== "project"),
     limits: after.limits,
     dock: after.dock,
     edges: after.edges,
@@ -84,12 +135,16 @@ async function press(page: Page, id: string, x: number, y: number) {
 }
 
 function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): string[] {
-  const { before, after, underPointer, limits, pressed, dock, edges } = result;
+  const { before, baseline, after, inPlace, toggles, limits, pressed, dock, edges } = result;
   const found: string[] = [];
   if (!after) return [`${before.id} is gone after the press`];
-  if (after.expanded === before.expanded) found.push(`${before.id} did not toggle`);
+  if ((after.expanded !== before.expanded) !== toggles) {
+    found.push(`${before.id} ${toggles ? "did not toggle" : "toggled though the owner refused"}`);
+  }
   if (!after.visible) found.push(`${before.id} is off screen after the press`);
-  const moved = (after.visible?.top ?? 0) - (before.visible?.top ?? 0);
+  // Where the control is drawn, not its visible part: a dock or stuck
+  // divider that leaves uncovers more of it without moving it.
+  const moved = after.box.top - baseline.box.top;
   // Opening a section from the bottom of the list scrolls to its start. A
   // divider stuck to the bottom afterwards rides the bottom stack, which
   // rises when the press pushes the selected row out of view and its dock
@@ -105,18 +160,35 @@ function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): str
   // hides the selected row brings the dock; the band lowers, the selected
   // row shows again under it, and the dock leaves with the control one
   // reserve lower than it was pressed.
-  const inBand = before.stuckToTop && dock > 0 && Math.abs(moved - dock) <= 1;
+  // The dock can also arrive over a control the press leaves in its strip,
+  // and leave again once the control has moved clear (it judges the
+  // selected row by positions the hold changes). The control then ends
+  // exactly one reserve from where it was pressed, still in view.
+  // At the top of the list the band can only be followed as far as the
+  // list scrolls.
+  const inBand = dock > 0 && (Math.abs(Math.abs(moved) - dock) <= 1
+    || (before.stuckToTop && limits.atTop && moved > 0 && moved < dock));
+  // A control pressed while partly hidden at its top (scrolled off, or
+  // under its project's stuck header) may move down by up to its own height
+  // to show all of itself: a header or divider the press gives rows to stick
+  // over sticks below that edge, and a row moved clear of a dock the press
+  // brought keeps showing whole once the dock leaves again.
+  const cutOff = (baseline.visible?.top ?? baseline.box.top) - baseline.box.top > 1;
+  const showsWhole = cutOff && moved > 0
+    && moved <= baseline.box.bottom - baseline.box.top
+    && after.visible !== null && Math.abs(after.visible.top - after.box.top) <= 1;
   // A press that brings the selected row's dock over the control moves it
   // just clear of the dock.
   const clearOfDock = after.visible !== null && (
-    (edges.bottom !== null && moved < 0 && Math.abs(after.visible.bottom - edges.bottom) <= 1)
-    || (edges.top !== null && moved > 0 && Math.abs(after.visible.top - edges.top) <= 1));
-  if (!movesByDesign && !clamped && !inBand && !clearOfDock && !underPointer) {
-    found.push(`${before.id} moved out from under the pointer`);
+    (edges.bottom !== null && moved < 0 && Math.abs(after.box.bottom - edges.bottom) <= 1)
+    || (edges.top !== null && moved > 0 && Math.abs(after.box.top - edges.top) <= 1));
+  if (!movesByDesign && !clamped && !inBand && !showsWhole && !clearOfDock && !inPlace) {
+    found.push(`${before.id} moved from where it was pressed`);
   }
   return found.map((message) => `${message} (${before.expanded ? "folding" : "opening"}${
-    before.stuckToBottom ? " from the bottom" : before.stuckToTop ? " from the top" : ""}; top ${before.visible?.top.toFixed(1)} -> ${
-    after.visible?.top.toFixed(1) ?? "hidden"}; pressed ${pressed})`);
+    before.stuckToBottom ? " from the bottom" : before.stuckToTop ? " from the top" : ""}; drawn at ${baseline.box.top.toFixed(1)} -> ${
+    after.box.top.toFixed(1)}${after.visible ? "" : " (hidden)"}; dock ${
+    edges.top !== null ? `top edge ${edges.top.toFixed(1)}` : edges.bottom !== null ? `bottom edge ${edges.bottom.toFixed(1)}` : "none"}; ${pressed})`);
 }
 
 test("folding a project whose header is stuck over its scrolled-off rows keeps the header under the pointer", async ({ page }) => {
@@ -164,6 +236,9 @@ const actionArbitrary: fc.Arbitrary<DisclosureAction> = fc.oneof(
     pick: fc.nat(),
     x: fc.integer({ min: 0, max: 100 }),
     y: fc.integer({ min: 0, max: 100 }),
+    owner: fc.constantFrom("now", "now", "late", "never"),
+    via: fc.constantFrom("pointer", "pointer", "keyboard"),
+    wheel: fc.option(fc.integer({ min: -120, max: 120 }).filter((dy) => Math.abs(dy) >= 20), { nil: undefined }),
   }),
 );
 
@@ -171,7 +246,7 @@ const actionArbitrary: fc.Arbitrary<DisclosureAction> = fc.oneof(
  * A step by control name: a scroll to a fraction of the lane, or a press at
  * a point given in percent across and down the control's visible part.
  */
-type Step = { scroll: number } | { press: string; x: number; y: number };
+type Step = { scroll: number } | ({ press: string; x: number; y: number } & PressOptions);
 
 async function openCase(page: Page, spec: DisclosureModelCase, openProjects: readonly number[]) {
   await open(page, spec);
@@ -198,7 +273,7 @@ async function runStep(page: Page, step: Step): Promise<string[] | undefined> {
   // Inset so the point is inside the control, not on its edge.
   const x = box.left + 1 + (box.right - box.left - 2) * step.x / 100;
   const y = box.top + 1 + (box.bottom - box.top - 2) * step.y / 100;
-  const result = await press(page, control.id, x, y);
+  const result = await press(page, control.id, x, y, step);
   return result ? violations(result) : undefined;
 }
 
@@ -276,6 +351,41 @@ const EXAMPLES: Array<{ name: string; spec: DisclosureModelCase; open: number[];
     open: [2, 3, 0],
     steps: [{ scroll: 0 }, { press: "section directory:/fixture/project-3 settled", x: 94, y: 21 }],
   },
+  {
+    // The owner answers late, and the operator scrolls on in the meantime.
+    // The press was held at the position recorded on click, so the fold
+    // landing scrolled the list back by however far the operator had moved.
+    name: "a fold the owner answers late keeps the divider where the operator scrolled it",
+    spec: {
+      projects: [
+        project({ unpinned: 3, settled: 3, settledOpen: true }),
+        ...Array.from({ length: 5 }, () => project({ unpinned: 6 })),
+      ],
+    },
+    open: [0, 1, 2, 3, 4, 5],
+    steps: [{ scroll: 0 }, { press: "section directory:/fixture/project-1 settled", x: 50, y: 50, owner: "late", wheel: 60 }],
+  },
+  {
+    // The selected row is below the list, so its dock sits at the bottom,
+    // partly over the header. Folding the project hides the row and the dock
+    // leaves a frame later; the hold still saw the dock in the render that
+    // folded and nudged the header 6px up to clear a dock that was going away.
+    name: "folding a project from the keyboard does not clear a dock that was already over its header",
+    spec: {
+      projects: [
+        project({ pins: 1, unpinned: 3, children: 3, settled: 6, snoozed: 2, unpinnedOpen: false, snoozedOpen: true }),
+        project({ pins: 3, unpinned: 2, children: 3, settled: 4, snoozedOpen: true }),
+        project({ pins: 2, unpinned: 9, children: 4, childrenOpen: true, settled: 4 }),
+        project({ pins: 3, unpinned: 9, children: 1, childrenOpen: true, unpinnedOpen: false, settledOpen: true, snoozedOpen: true }),
+      ],
+      selected: "p3-t15",
+    },
+    open: [1, 2, 0],
+    steps: [
+      { press: "section directory:/fixture/project-1 unpinned", x: 71, y: 71, owner: "never" },
+      { press: "project directory:/fixture/project-3", x: 39, y: 29, via: "keyboard" },
+    ],
+  },
 ];
 
 for (const example of EXAMPLES) {
@@ -301,7 +411,14 @@ async function replay(page: Page, spec: DisclosureModelCase, openProjects: numbe
       const pressable = (await page.evaluate(() => window.disclosureProbe.controls()))
         .filter((control) => control.visible !== null);
       if (pressable.length === 0) continue;
-      step = { press: pressable[action.pick % pressable.length]!.id, x: action.x, y: action.y };
+      step = {
+        press: pressable[action.pick % pressable.length]!.id,
+        x: action.x,
+        y: action.y,
+        ...(action.owner === "now" ? {} : { owner: action.owner }),
+        ...(action.via === "pointer" ? {} : { via: action.via }),
+        ...(action.owner === "late" && action.wheel ? { wheel: action.wheel } : {}),
+      };
     }
     steps.push(step);
     const found = await runStep(page, step);
@@ -345,3 +462,5 @@ if (modelRuns > 0) {
     });
   });
 }
+
+
