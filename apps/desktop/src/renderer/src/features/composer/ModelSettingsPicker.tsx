@@ -51,6 +51,11 @@ export type ModelSettingsChoice = {
   /** What the closed pill shows when this row is chosen. Defaults to `label`. */
   selectedLabel?: string;
   trailing?: ReactNode;
+  /**
+   * Picks the row through its trailing tag instead, for a tag marked
+   * `data-trailing-pick`, such as a Daybreak badge that turns the program on.
+   */
+  onTrailingPick?: () => void;
   /** Longer help, such as why the row cannot be chosen. */
   tooltip?: string;
   /** Paired 200k / 1M Claude variants rendered as one line with inline chips. */
@@ -727,9 +732,13 @@ function ChoiceOption(props: {
       role="option"
       tabIndex={props.choice.value === props.tabbableValue ? 0 : -1}
       type="button"
-      onClick={() => {
+      onClick={(event) => {
         if (props.choice.disabled) return;
         props.onActivate?.();
+        if (props.choice.onTrailingPick && (event.target as Element).closest("[data-trailing-pick]")) {
+          props.choice.onTrailingPick();
+          return;
+        }
         if (selected) return;
         props.onPick(props.choice.value);
       }}
@@ -954,6 +963,7 @@ function ModelList({ model, rememberAccess }: { model: ModelSettingsPickerProps[
     if (!available.length) return undefined;
     return (
       <span className="model-settings__access-tag" data-program={available[0]}
+        data-trailing-pick={model.cyber && !model.disabled ? "" : undefined}
         role="img" aria-label={available.map(cyberLabel).join(" or ")}>
         <DaybreakIcon size={11} />
         {available.map((value) => cyberLabel(value).replace("Daybreak ", "")).join(" / ")}
@@ -962,12 +972,27 @@ function ModelList({ model, rememberAccess }: { model: ModelSettingsPickerProps[
   };
   // A menu scoped to one provider names the model alone; an unscoped one
   // qualifies a Codex model provider's models with that provider.
-  const toChoice = (option: BackendModelOption): ModelSettingsChoice => ({
-    value: option.id,
-    label: option.label ?? option.id,
-    trailing: tag(option),
-    ...(!model.thread && option.providerLabel ? { selectedLabel: formatModelOptionLabel(option) } : {}),
-  });
+  // Clicking a row's Daybreak badge picks that model with the program on:
+  // the thread's own program when the model runs it, else the badge's first.
+  const pickWithProgram = (option: BackendModelOption) => {
+    const available = modelCyberPrograms(option).filter(isDaybreak);
+    if (!model.cyber || model.disabled || !available.length || isRetiredDaybreakAlias(option.id)) return undefined;
+    const next = isDaybreak(program) && available.includes(program) ? program : available[0]!;
+    return () => {
+      if (next === program && option.id === model.value) return;
+      model.cyber?.onSelect(next, option.id);
+    };
+  };
+  const toChoice = (option: BackendModelOption): ModelSettingsChoice => {
+    const onTrailingPick = pickWithProgram(option);
+    return {
+      value: option.id,
+      label: option.label ?? option.id,
+      trailing: tag(option),
+      ...(onTrailingPick ? { onTrailingPick } : {}),
+      ...(!model.thread && option.providerLabel ? { selectedLabel: formatModelOptionLabel(option) } : {}),
+    };
+  };
   const leading = (model.leadingOptions ?? []).map((choice) => showAccess && isRetiredDaybreakAlias(choice.value)
     ? { ...choice, description: undefined, trailing: tag({ id: choice.value }) }
     : choice);

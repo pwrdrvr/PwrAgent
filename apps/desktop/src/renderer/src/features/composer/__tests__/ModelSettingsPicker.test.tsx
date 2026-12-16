@@ -138,6 +138,31 @@ describe("Cyber access", () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { program: undefined, row: "Current", expected: ["daybreakBlue", "gpt-6-sol"] },
+    { program: "standard", row: "Older", expected: ["daybreakBlue", "gpt-6-sol"] },
+    { program: "daybreakRed", row: "Current", expected: ["daybreakRed", "gpt-6-sol"] },
+  ] as const)("picks a model with its Daybreak program on from its badge (thread $program on $row)", ({ program, row, expected }) => {
+    const onSelect = vi.fn();
+    const onChange = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: row === "Older" ? "gpt-6-sol" : "gpt-6.2-sol", label: row, kind: "codex",
+        cyber: { ...(program ? { program } : {}), onSelect }, onChange,
+        models: [
+          { id: "gpt-6.2-sol", label: "Current", availableAccessPrograms: { cyber: ["standard"] } },
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { cyber: ["standard", "daybreakBlue", "daybreakRed"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    if (row !== "Older") fireEvent.click(screen.getByRole("button", { name: /Other/ }));
+    const option = screen.getByRole("option", { name: /Older/ });
+    fireEvent.click(within(option).getByRole("img", { name: /Daybreak Blue or Daybreak Red/ }));
+    expect(onSelect.mock.calls).toEqual([expected]);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("never enables Daybreak on model selection, including a return after automatic switch-off", () => {
     const selected = vi.fn();
     function Picker() {
