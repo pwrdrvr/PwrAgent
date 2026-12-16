@@ -109,6 +109,19 @@ describe("codex-protocol-items properties", () => {
     );
   });
 
+  it("omits a blank revised prompt on a failed generation in live events and replay", () => {
+    const item = {
+      status: "generating", revisedPrompt: "   ", failure: { type: "usageLimitExceeded", limitId: undefined },
+    };
+    const replay = buildCodexImageGenerationDetail(item);
+    expect(replay.imageGeneration).not.toHaveProperty("revisedPrompt");
+    expect(replay.status).toBe("failed");
+    expect(replay.images).toBeUndefined();
+    for (const notificationMethod of ["item/started", "item/completed"] as const) {
+      expect(buildCodexImageGenerationDetail(item, { notificationMethod })).toEqual(replay);
+    }
+  });
+
   it("normalizes imageGeneration metadata and previews identically across live and replay", () => {
     const statusArb = fc.constantFrom(
       "generating",
@@ -151,7 +164,8 @@ describe("codex-protocol-items properties", () => {
 
           const detail = buildCodexImageGenerationDetail(item);
           expect(detail.id).toBe("img-1");
-          expect(detail.imageGeneration?.revisedPrompt).toBe(revisedPrompt?.trim());
+          expect(detail.imageGeneration?.revisedPrompt).toBe(revisedPrompt?.trim() || undefined);
+          expect(buildCodexImageGenerationDetail(item, { notificationMethod: "item/completed" })).toEqual(detail);
           expect(detail.imageGeneration?.savedPath).toBe(savedPath);
           expect(detail.imageGeneration?.transparentBackground).toBe(transparentBackground);
 
