@@ -1,5 +1,5 @@
 import {
-  Pwf3CoreFeature, WireErrorCode as E, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
@@ -90,8 +90,9 @@ export class CollectionRpc {
       const revoked = denied(session, request.collection_id);
       if (revoked) result = failure(revoked);
     } catch (error) {
-      result = failure(error instanceof Error && "code" in error && error.code === E.ERR_SCOPE_DENIED
-        ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST);
+      const code = error instanceof Error && "code" in error && typeof error.code === "number"
+        && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
+      result = failure(code ?? (request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
     if (!signal.aborted) {
       session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,

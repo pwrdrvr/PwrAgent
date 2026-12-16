@@ -1,7 +1,8 @@
 import { dial as dialPwf3 } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
+import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "./pwf3-application";
-import { migrationMethod, migrationProof, verifyMigration } from "./pwf3-migration";
+import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayPin, pairingAuthorities, ProductionPolicy } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
@@ -1961,11 +1962,8 @@ export class DesktopFederationRuntime {
   private productionCarrier?: CarrierConfig;
   private application?: ReturnType<typeof bindApplication>;
   private gatewayCapabilities?: FederationCapability[];
-  // The legacy link closes before its replacement is registered. Keep only
-  // the negotiated protocol, never the old transport or its callbacks.
-  private readonly checkoutV2Peers = new Set<string>();
+  private gatewayCheckoutV2 = false;
   private readonly legacyLinks = new Map<string, FederationGatewayConnection>();
-  private migratedGateway?: ReturnType<typeof gatewayPin>;
   private migrationFailed = false;
   private carrierStartupFailed = false;
 
@@ -1997,19 +1995,14 @@ export class DesktopFederationRuntime {
     options: Parameters<typeof connectFederationClient>[0],
     epoch: number,
     generation: number,
+    migratedPin?: ReturnType<typeof gatewayPin>,
   ) {
     const carrier = this.activeCarrier();
     if (!carrier?.adaptClient) return;
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
     const { gatewayInstanceId: id, gatewayPublicKeyPem: pem } = options;
-    let pin = gatewayPin(id, pem);
-    if (carrier === this.productionCarrier && this.migratedGateway) {
-      if (this.migratedGateway.id !== id || !Buffer.from(pin.key).equals(this.migratedGateway.key)) {
-        throw new Error("Unexpected federation auth response (gateway identity changed)");
-      }
-      pin = this.migratedGateway;
-    }
+    const pin = migratedPin ?? gatewayPin(id, pem);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
@@ -2769,8 +2762,7 @@ export class DesktopFederationRuntime {
     this.carrierAbort?.abort();
     this.pwf3Session = undefined;
     this.legacyLinks.clear();
-    this.checkoutV2Peers.clear();
-    this.migratedGateway = undefined;
+    this.gatewayCheckoutV2 = false;
     this.migrationFailed = false;
     this.application?.dispose();
     this.application = undefined;
@@ -3467,6 +3459,7 @@ export class DesktopFederationRuntime {
     );
     // The gateway's assignment belongs to the pairing being forgotten.
     clearGatewayAssignedMemberRole();
+    state.write("gatewayPwf3Migration", "");
     state.write("gatewayInstanceId", "");
     state.write("gatewayPublicKey", "");
     state.write("gatewayNoisePublicKey", "");
@@ -3681,7 +3674,7 @@ export class DesktopFederationRuntime {
     const revokedAt = Date.now();
     this.checkoutRoster = undefined;
     store.revokePeer(peerId, revokedAt);
-    this.checkoutV2Peers.delete(peerId);
+    if (isAppStateInitialized()) desktopFederationState.rememberPeerPwf3Checkout(peerId, undefined);
     this.pwf3Policy.refresh();
     this.server?.closePeer(peerId);
     this.unregisterPeer(peerId);
@@ -3999,6 +3992,7 @@ export class DesktopFederationRuntime {
     const state = desktopFederationState;
     // A new pairing starts with no assignment; the gateway states its own.
     clearGatewayAssignedMemberRole();
+    state.write("gatewayPwf3Migration", "");
     state.write("gatewayInstanceId", payload.gatewayInstanceId);
     state.write("gatewayPublicKey", payload.gatewayPublicKeyPem);
     state.write(
@@ -4760,13 +4754,22 @@ export class DesktopFederationRuntime {
   }
 
   private resumableBlobTransport(target: FederationRemoteTarget): ResumableBlobTransport {
+    // The PWF3 session aborts before the carrier's closed promise removes the
+    // upstream route and rejects outstanding RPCs. A send in that interval
+    // still belongs to the link being replaced and must resume from a checkpoint.
+    const upstreamSignal = () => {
+      const nextHop = this.nextHopPeerId(target.instanceId) ?? target.instanceId;
+      return nextHop === this.gatewayInstanceId ? this.pwf3Session?.signal : undefined;
+    };
+    const isConnected = () => !upstreamSignal()?.aborted && this.supportsResumableBlobs(target.instanceId)
+      && this.visiblePeers().some(peer => peer.id === target.instanceId && peer.status === "connected");
     const waitForReconnect = async (signal?: AbortSignal): Promise<void> => {
       while (true) {
         signal?.throwIfAborted();
         if (this.stopping) throw new Error("Federation stopped.");
         const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
         if (peer?.status === "revoked") throw new Error("The receiving peer was revoked.");
-        if (peer?.status === "connected" && this.supportsResumableBlobs(target.instanceId)) return;
+        if (peer?.status === "connected" && !upstreamSignal()?.aborted && this.supportsResumableBlobs(target.instanceId)) return;
         await new Promise<void>((resolve, reject) => {
           const cleanup = (): void => {
             this.peerStatusListeners.delete(done);
@@ -4782,11 +4785,11 @@ export class DesktopFederationRuntime {
     };
     return {
       localInstanceId: this.ensureLocalInstanceId(), targetInstanceId: target.instanceId,
-      isConnected: () => this.supportsResumableBlobs(target.instanceId)
-        && this.visiblePeers().some((peer) => peer.id === target.instanceId && peer.status === "connected"),
+      isConnected,
       connection: () => {
         const rpc = this.rpcFor(target);
-        const didDisconnect = (): boolean => this.rpcByPeer.get(target.instanceId) !== rpc;
+        const link = upstreamSignal();
+        const didDisconnect = (): boolean => link?.aborted === true || this.rpcByPeer.get(target.instanceId) !== rpc;
         return { rpc, didDisconnect, send: async (envelope) => {
           if (didDisconnect()) throw this.peerUnavailable(target.instanceId);
           await this.sendEnvelopeToTargetWithBackpressure(target.instanceId, envelope);
@@ -4852,6 +4855,16 @@ export class DesktopFederationRuntime {
     // Disconnect retires the RPC endpoint, but a terminal can survive it.
     const client = () => new FederationRemotePtyClient(this.rpcFor(target));
     return this.application?.remotePty(target.instanceId, client) ?? client();
+  }
+
+  async readPwf3Collection(target: FederationRemoteTarget, request: CollectionRead) {
+    const navigation = this.application?.navigation(target.instanceId);
+    if (!navigation) {
+      const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
+        ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
+      return { ok: false as const, error: { code, retryable: wireRetryable[code] } };
+    }
+    return navigation.read(request, 5000, AbortSignal.timeout(5000));
   }
 
   onRemotePtyEvent(
@@ -5929,7 +5942,7 @@ export class DesktopFederationRuntime {
       const pin = carrier.pins().find(candidate => candidate.id === source);
       if (!pin) throw new Error("Migration peer not pinned");
       const grant = verifyMigration(envelope.params, pin, peer.pinnedPublicKeyPem, identity.id, link.sessionId);
-      if (link.resourceCheckoutProtocol === 2) this.checkoutV2Peers.add(source);
+      desktopFederationState.rememberPeerPwf3Checkout(source, link.resourceCheckoutProtocol === 2 ? peer.pinnedPublicKeyPem : undefined);
       return migrationProof(identity, source, link.sessionId, grant.scopes);
     });
     router.registerHandler(FEDERATION_PEER_ROLE_METHOD, (envelope) => ({ role: this.peerRole(envelope.sourceInstanceId) }));
@@ -6272,6 +6285,7 @@ export class DesktopFederationRuntime {
                 let scopes = 1n;
                 if (peer.permissionRole === "full") {
                   if (peer.capabilities.includes("thread_detail")) scopes |= 2n;
+                  if (peer.capabilities.includes("thread_navigation")) scopes |= 16n;
                   if (permissions.remoteShells && peer.capabilities.includes("remote_pty")) scopes |= 64n;
                   if (permissions.portForwarding && peer.capabilities.includes("service_forward_v2")) scopes |= 128n;
                   if (peer.capabilities.includes("turn_input_blobs")
@@ -6309,7 +6323,11 @@ export class DesktopFederationRuntime {
           };
           this.application = bindApplication(this.pwf3Policy, carrier, {
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
-            resourceCheckoutProtocol: id => this.checkoutV2Peers.has(id) ? 2 : undefined,
+            resourceCheckoutProtocol: (id, upstream) => {
+              if (upstream) return this.gatewayCheckoutV2 ? 2 : undefined;
+              const key = this.store().getPeer(id)?.pinnedPublicKeyPem;
+              return key && desktopFederationState.peerSupportsPwf3CheckoutV2(id, key) ? 2 : undefined;
+            },
             capabilities: (id, upstream) => {
               if (upstream) return this.gatewayCapabilities;
               const peer = this.store().getPeer(id);
@@ -6332,6 +6350,12 @@ export class DesktopFederationRuntime {
               },
             }),
             directory: peer => this.buildPeerDirectory(peer),
+            todos: async thread => (await localThreadTodoOperations.listTodos({
+              backend: thread.source, threadId: thread.id, status: "all",
+            })).todos,
+            dependencies: async (peer, thread) => (await getDesktopBackendRegistry().manageThreadDependenciesForPeer({
+              action: "list", backend: thread.source, threadId: thread.id,
+            }, peer)).dependencies,
             full: peer => this.peerRole(peer) === "full",
             permissions: () => this.receiverPermissions(),
             pty: () => this.ptyService,
@@ -6398,7 +6422,6 @@ export class DesktopFederationRuntime {
         noiseStatic,
         pairingSessions: this.pairingSessions,
         onConnection: (connection) => {
-          this.checkoutV2Peers.delete(connection.peerId);
           this.legacyLinks.set(connection.peerId, connection);
           this.registerGatewayConnection(connection);
         },
@@ -6686,6 +6709,7 @@ export class DesktopFederationRuntime {
       detail: connectionMode,
     });
     const clientSession: { id?: FederationSessionId } = {};
+    let replacingLegacyWithPwf3 = false;
     // Node reports a failed ssh dial as a generic "socket hang up", so keep the
     // real cause (auth, host key, timeout) and report that instead.
     const sshFailure: { error?: Error } = {};
@@ -6846,7 +6870,7 @@ export class DesktopFederationRuntime {
           ...this.endpointStatuses.get(gatewayUrl),
           state: "idle",
         });
-        this.scheduleReconnect();
+        this.scheduleReconnect(replacingLegacyWithPwf3);
       },
       onEnvelope: (envelope) => {
         if (
@@ -6862,10 +6886,17 @@ export class DesktopFederationRuntime {
       && !cloudflareAccessEnabled && !cloudflareSignInEnabled;
     const production = this.productionCarrier;
     const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
+    const protocolMode = this.protocolMode();
+    const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
+      ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
+    const migrated = savedMigration ? restoreGatewayMigration(savedMigration,
+      gatewayPin(gatewayInstanceId, gatewayPublicKeyPem), gatewayPublicKeyPem, options.peerInstanceId) : undefined;
     if (production && this.migrationFailed) throw new Error("Unexpected federation auth response (migration failed)");
     if (canMigrate) options.capabilities = [...options.capabilities, "pwf3_ready_v1"];
-    const preferred = eligible && (!production || this.migratedGateway)
-      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration)
+    this.gatewayCapabilities = migrated?.capabilities;
+    this.gatewayCheckoutV2 = migrated?.checkoutV2 ?? false;
+    const preferred = eligible && (!production || migrated)
+      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration, migrated?.pin)
       : undefined;
     if (this.stopping || this.walkEpoch !== noticeEpoch || connectionGeneration !== this.connectionGeneration) {
       preferred?.session.close();
@@ -6879,7 +6910,7 @@ export class DesktopFederationRuntime {
         options.onClose?.();
       });
     }
-    if (production && this.migratedGateway && !preferred) {
+    if (migrated && !preferred) {
       throw new Error("Unexpected federation auth response (migrated carrier unavailable)");
     }
     const client = preferred?.client ?? await connectFederationClient(options).catch(async (error: unknown) => {
@@ -6978,7 +7009,10 @@ export class DesktopFederationRuntime {
     // restored local subscription state before any queued envelope is handled.
     client.startReceiving();
     if (!preferred && canMigrate && client.capabilities.includes("pwf3_ready_v1")) {
-      const current = () => this.client === client && !this.stopping && connectionGeneration === this.connectionGeneration;
+      const current = () => this.client === client && !this.stopping && connectionGeneration === this.connectionGeneration
+        && desktopFederationState.read("gatewayInstanceId") === gatewayInstanceId
+        && desktopFederationState.read("gatewayPublicKey") === gatewayPublicKeyPem
+        && !desktopFederationState.read("pendingInviteToken");
       try {
         const identity = await production.keys.loadOrCreate();
         if (!current()) return;
@@ -6988,10 +7022,13 @@ export class DesktopFederationRuntime {
           timeoutMs: 10000,
         });
         if (!current()) return;
-        this.migratedGateway = verifyMigration(result, gateway, gatewayPublicKeyPem, identity.id, client.sessionId);
-        if (client.resourceCheckoutProtocol === 2) this.checkoutV2Peers.add(gatewayInstanceId);
-        else this.checkoutV2Peers.delete(gatewayInstanceId);
-        this.gatewayCapabilities = [...client.capabilities];
+        verifyMigration(result, gateway, gatewayPublicKeyPem, identity.id, client.sessionId);
+        const migration: GatewayMigration = {
+          sessionId: client.sessionId, proof: result, capabilities: client.capabilities,
+          checkoutV2: client.resourceCheckoutProtocol === 2,
+        };
+        desktopFederationState.write("gatewayPwf3Migration", JSON.stringify(migration));
+        replacingLegacyWithPwf3 = true;
       } catch {
         if (!current()) return;
         this.migrationFailed = true;
@@ -7255,7 +7292,7 @@ export class DesktopFederationRuntime {
 
   // Backoff applies per full cycle through the endpoint list; every cycle
   // re-walks the endpoints in configured order via connectToGateway.
-  private scheduleReconnect(): number | undefined {
+  private scheduleReconnect(migration = false): number | undefined {
     if (this.stopping || this.reconnectTimer) return;
     if (
       this.lastConnectedAt !== undefined
@@ -7264,8 +7301,9 @@ export class DesktopFederationRuntime {
       this.reconnectAttempt = 0;
     }
     this.lastConnectedAt = undefined;
-    const delayMs = federationReconnectDelayMs(this.reconnectAttempt);
-    this.reconnectAttempt += 1;
+    // An authenticated migration is an intentional, one-time replacement.
+    // It must not wait out the failure backoff or increase its retry count.
+    const delayMs = migration ? 0 : federationReconnectDelayMs(this.reconnectAttempt++);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.stopping) return;

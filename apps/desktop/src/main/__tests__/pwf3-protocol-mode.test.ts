@@ -208,7 +208,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       rpcFor(target: object): { request(input: object): Promise<unknown> };
       connectClient(endpoint: string): Promise<void>;
       migrationFailed: boolean;
-      migratedGateway?: { id: string };
       client: FederationClientWebSocketClient;
       router: { getConnection(peer: string): { resourceCheckoutProtocol?: 2 } | undefined };
       pwf3Session?: Session;
@@ -265,7 +264,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       expect(client.pwf3Session).toBeUndefined();
       return;
     }
-    expect(client.migratedGateway?.id, client.lastConnectionError).toBe("gateway_one");
+    expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
     const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
     await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
@@ -374,11 +373,32 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     const active = client.pwf3Session!;
     await client.stop();
     expect(active.signal.aborted).toBe(true);
+    await gateway.stop();
+    gateway = runtime("gateway_one", store);
+    await gateway.startAfterLeaseAcquired("gateway", configure(true));
+    client = runtime("client_one", new FederationStore(viewer));
+    await client.startAfterLeaseAcquired("client", configure(false));
+    // The first connection after recreating both runtimes must be PWF3 and
+    // preserve the negotiated capabilities without another legacy handshake.
+    expect(client.pwf3Session?.peer).toBe("gateway_one");
+    await vi.waitFor(() => expect(checkout()).toEqual(negotiated));
+    await client.stop();
     client = runtime("client_one", new FederationStore(viewer));
     await client.startAfterLeaseAcquired("client", configure(false, "force_legacy"));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
     expect(store.getPeer("client_one")?.pinnedPublicKeyPem).toBe(viewerKeys.publicKeyPem);
+    await client.stop();
+    client = runtime("client_one", new FederationStore(viewer));
+    await client.startAfterLeaseAcquired("client", configure(false));
+    expect(client.pwf3Session?.peer).toBe("gateway_one");
+    await client.stop();
+    viewer.setMeta("federation_gateway_public_key_pem", generateFederationIdentityKeyPair().publicKeyPem);
+    client = runtime("client_one", new FederationStore(viewer));
+    await client.startAfterLeaseAcquired("client", configure(false));
+    expect(client.lastConnectionError).toContain("invalid saved PWF3 migration");
+    expect(client.client).toBeUndefined();
+    expect(client.pwf3Session).toBeUndefined();
   } finally {
     await client.stop();
     await gateway.stop();

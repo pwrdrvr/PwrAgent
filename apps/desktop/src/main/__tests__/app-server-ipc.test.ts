@@ -1,4 +1,7 @@
-import { WireErrorCode, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, WireErrorCode, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
+import { requestMap } from "@pwragent/federation/pwf3-navigation/wire";
 import { unwrapNavigationRead } from "../../shared/navigation-ipc-result";
 import fc from "fast-check";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -208,6 +211,7 @@ const federationMock = vi.hoisted(() => {
     remoteBackend,
     remoteThreadSummaries,
     runtime: {
+      readPwf3Collection: vi.fn(),
       connectedPeerTargets: vi.fn((): Array<{
         target: { scope: "remote"; instanceId: string };
         label: string;
@@ -1473,6 +1477,25 @@ async function disposeAppServerIpcHandlers(): Promise<void> {
 }
 
 describe("app server ipc", () => {
+  it("binds collection.read to the federation window's owner", async () => {
+    registerAppServerIpcHandlers();
+    const request = { collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null, page_limit: 12 };
+    const value = { kind: "Unchanged", collection_rev: new Uint8Array(32), resume_seq: 7n };
+    const read = federationMock.runtime.readPwf3Collection;
+    read.mockClear().mockResolvedValueOnce({ ok: true, value });
+    const handle = handlers.get("pwf3:collection.read")!;
+    const sender = { sender: { id: 999 } };
+    const result = await handle(sender, encodeCbor(requestMap(request)));
+    expect(result).toMatchObject({ ok: true });
+    expect(decodeCollectionResponse(result.value)).toEqual({ ok: true, value });
+    expect(read).toHaveBeenCalledExactlyOnceWith({ scope: "remote", instanceId: "window_owner" }, expect.objectContaining(request));
+
+    await expect(handle(sender, new Uint8Array([0]))).resolves.toMatchObject({
+      ok: false, error: { code: WireErrorCode.ERR_INVALID_REQUEST },
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("allows Factory commands only from the local main frame", async () => {
     const { FACTORY_ADMISSION_CHANNEL } = await import("../../shared/ipc");
     registerAppServerIpcHandlers();

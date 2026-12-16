@@ -4,16 +4,22 @@ import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-pro
 import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { type NavigationDirectorySummary, buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse, type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
+import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "./pwf3-collection-service";
+import { getDesktopNavigationDetailService } from "./navigation-detail-service";
+import { getDesktopBackendRegistry } from "./backend-registry";
 
 // The host binds these reads to the authenticated viewer before dispatch.
 // A scope selects only within that inventory. It never supplies a path or peer.
 type AttentionRanks = { members: ReadonlyMap<string, { rank: number }> };
+const detailCollections = { [Id.THREAD_SUBAGENTS]: "subAgents", [Id.THREAD_PRS]: "prs",
+  [Id.THREAD_AUDIT_LOGS]: "permissionTransitionLog" } as const;
+type DetailCollection = typeof detailCollections[keyof typeof detailCollections];
 
 export interface AuthorizedInventory {
   origin?(backend: string, threadId: string): string | undefined;
@@ -22,7 +28,33 @@ export interface AuthorizedInventory {
   index(signal: AbortSignal): Promise<NavigationQueryIndex>;
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
+  detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
+    signal: AbortSignal): Promise<NavigationSelectedDetailResponse["collectionPage"]>;
+  queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
+  scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
+}
+
+export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
+  (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
+    ref: { backend: thread.source, threadId: thread.id }, collection: { name, cursor } }, { signal })).collectionPage;
+
+export const readPwf3Queue: NonNullable<AuthorizedInventory["queue"]> = thread =>
+  getDesktopBackendRegistry().iterateQueuedTurnSummaries({ backend: thread.source, threadId: thread.id });
+
+export async function* readPwf3Scheduled(thread: NavigationThreadSummary, signal: AbortSignal) {
+  const { getScheduledThreadActionService } = await import("../scheduled-actions/scheduled-thread-action-service");
+  const service = getScheduledThreadActionService();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = service.list({ backend: thread.source, threadId: thread.id, projectionProtocol: 2, cursor });
+    if (page.complete === Boolean(page.nextCursor) || (cursor !== undefined && cursor === page.nextCursor)) {
+      throw Object.assign(new Error("Scheduled actions changed during projection"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+    }
+    yield* page.actions;
+    cursor = page.nextCursor;
+  } while (cursor);
 }
 
 function unavailable(): never {
@@ -157,17 +189,57 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // Todos and dependencies can advance independently of the index. Start a
   // fresh observation on every initial read. Continuations use its snapshot;
   // the service authenticates the cursor against its revision before paging.
-  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES;
+  const retained = detailCollections[id as keyof typeof detailCollections];
+  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.THREAD_QUEUE || id === Id.SCHEDULED_ACTIONS
+    || retained !== undefined && owner.detailPage !== undefined;
   const prior = pages.get(id);
   if (prior && (!external || request.cursor)) return { ...prior, seq };
-  const projection = await projectScoped(owner, thread, id, seq, observation, index);
+  const projection = retained && owner.detailPage
+    ? await projectRetainedDetail(owner.detailPage, thread, retained, seq, signal)
+    : await projectScoped(owner, thread, id, seq, observation, index, signal);
   signal.throwIfAborted();
   if ((pages.get(id)?.seq ?? -1n) < seq) pages.set(id, projection);
   return { ...projection };
 }
 
+class BoundedRows {
+  readonly values: DetCbor[] = [];
+  private bytes = 0;
+
+  add(row: DetCbor) {
+    this.bytes += encodeCbor(row).length;
+    if (this.bytes > 8 * 1024 * 1024) throw Object.assign(new Error("Thread detail projection exceeded its byte budget"), {
+      code: WireErrorCode.ERR_OVERLOADED_BUSY,
+    });
+    this.values.push(row);
+  }
+}
+
+async function projectRetainedDetail(readPage: NonNullable<AuthorizedInventory["detailPage"]>, thread: NavigationThreadSummary,
+  name: DetailCollection, seq: bigint, signal: AbortSignal) {
+  const rows = new BoundedRows();
+  let cursor: string | undefined;
+  let revision: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await readPage(thread, name, cursor, signal);
+    if (!page || page.name !== name || revision !== undefined && page.revision !== revision
+      || page.complete === Boolean(page.nextCursor) || (cursor !== undefined && cursor === page.nextCursor)) {
+      throw Object.assign(new Error("Thread details changed during projection"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+    }
+    revision = page.revision;
+    const values = page.values;
+    const projected = name === "subAgents" ? (values.subAgents ?? []).map(s => tuple(s.monitorId, s.task, s.displayTitle))
+      : name === "prs" ? (values.prs ?? []).map(p => tuple(p.org, p.repo, p.number, p.title))
+      : (values.permissionTransitionLog ?? []).map(a => tuple(a.id, a.fromExecutionMode, a.toExecutionMode, a.status, a.occurredAt));
+    for (const row of projected) rows.add(row);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return projectCollection(rows.values, seq);
+}
+
 async function projectScoped(owner: AuthorizedInventory, thread: NavigationThreadSummary, id: Id,
-  seq: bigint, observation: Observation, index: NavigationQueryIndex) {
+  seq: bigint, observation: Observation, index: NavigationQueryIndex, signal: AbortSignal) {
   switch (id) {
     case Id.WORKSPACE_DIRS: {
       const byPath = observation.byPath ??= new Map(index.directories.map(d => [d.path, d]));
@@ -178,8 +250,11 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
           gitFlags: 0, gitRev: revision(Buffer.from(JSON.stringify(git))).subarray(0, 16) });
       }), seq);
     }
-    case Id.THREAD_QUEUE:
-      return projectCollection((thread.queuedTurns ?? []).map(q => tuple(q.queueEntryId, q.origin, q.displayText, q.createdAt)), seq);
+    case Id.THREAD_QUEUE: {
+      const rows = new BoundedRows();
+      for (const q of owner.queue?.(thread) ?? thread.queuedTurns ?? []) rows.add(tuple(q.queueEntryId, q.origin, q.displayText, q.createdAt));
+      return projectCollection(rows.values, seq);
+    }
     case Id.THREAD_PRS:
       return projectCollection((thread.prs ?? []).map(p => tuple(p.org, p.repo, p.number, p.title)), seq);
     case Id.THREAD_SUBAGENTS:
@@ -187,9 +262,17 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
     case Id.THREAD_AUDIT_LOGS:
       return projectCollection((thread.permissionTransitionLog ?? []).map(a =>
         tuple(a.id, a.fromExecutionMode, a.toExecutionMode, a.status, a.occurredAt)), seq);
-    case Id.SCHEDULED_ACTIONS:
+    case Id.SCHEDULED_ACTIONS: {
+      if (owner.scheduled) {
+        const rows = new BoundedRows();
+        for await (const action of owner.scheduled(thread, signal)) {
+          rows.add(tuple(action.id, action.kind, action.status, action.displayText, action.scheduledFor));
+        }
+        return projectCollection(rows.values, seq);
+      }
       return projectCollection((thread.pendingWakes ?? []).flatMap(w => w.kind === "scheduled_action"
         ? [tuple(w.actionId, w.actionKind, w.status, w.displayText, w.wakesAt)] : []), seq);
+    }
     case Id.THREAD_TODOS:
       return projectCollection((await owner.todos(thread)).map(t => tuple(t.id, t.title, t.status)), seq);
     case Id.THREAD_DEPENDENCIES:
