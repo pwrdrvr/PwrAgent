@@ -1,3 +1,4 @@
+import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -1939,6 +1940,7 @@ export class DesktopFederationRuntime {
   private sessionEnabledOverride?: boolean;
   private router?: FederationRouter;
   private server?: FederationGatewayWebSocketServer;
+  pwf3Config?: CarrierConfig;
   private readonly cloudflareGateway = new CloudflareGateway({
     load: loadCloudflareSetup,
     enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
@@ -6102,7 +6104,10 @@ export class DesktopFederationRuntime {
       const gatewayIdentity = await getDesktopSettingsService()
         .getOrCreateFederationIdentityKeyPair();
       if (startupAborted()) return;
+      const pwf3 = this.pwf3Config ? await prepareCarrier(this.pwf3Config) : undefined;
+      if (startupAborted()) return;
       const server = new FederationGatewayWebSocketServer({
+        pwf3,
         instanceLabel: (id) => this.diagnosticInstanceLabel(id),
         gatewayInstanceId: localInstanceId,
         gatewayPrivateKeyPem: gatewayIdentity.privateKeyPem,
