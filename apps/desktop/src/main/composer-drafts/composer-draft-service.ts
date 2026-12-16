@@ -34,6 +34,7 @@ export async function listComposerDraftRecoveryCandidates(
   const storage = createComposerDraftStorage();
   const { directoryKey, scopeKey } = request ?? {};
   if (process.platform !== "win32" || !directoryKey?.startsWith("directory:")
+    || (request?.includeUnsent === false && request.includeLiveDraftAliases !== true)
     || (scopeKey && scopeKey !== `launchpad:${directoryKey}`)) {
     return { candidates: storage.listCandidates(request) };
   }
@@ -56,7 +57,7 @@ export function listSentComposerDrafts(request?: ListSentComposerDraftsRequest):
   const drafts = createComposerDraftStorage().listSent({
     ...(limit !== undefined ? { limit } : {}),
     ...(scope ? { scope } : {}),
-  }).map((draft) => ({
+  }).map(({ sentText: _sentText, ...draft }) => ({
     ...draft,
     imageAttachments: [],
     fileAttachments: undefined,

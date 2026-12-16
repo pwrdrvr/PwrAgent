@@ -77,10 +77,13 @@ const plainNameArb = fc.stringMatching(/^[A-Z][A-Z0-9_]{0,14}$/)
 const plainValueArb = fc.stringMatching(/^[A-Za-z0-9./:,@-]{0,24}$/)
   .filter((value) => !value.includes("://") && !/^(?:sk-|AIza|eyJ)/.test(value));
 const keyIdArb = fc.stringMatching(/^ak_[A-Za-z0-9]{10}$/);
+// A vault key for Claude needs a name its subprocess scrub removes.
+const vaultNameArb = plainNameArb.map((name) => `${name}_TOKEN`)
+  .filter((name) => !isReservedProviderEnvName("claude", name) && !/^(?:GITHUB|GH|GH_ENTERPRISE|GITHUB_ENTERPRISE)_TOKEN$/.test(name));
 
 const entryArb: fc.Arbitrary<ProviderEnvEntry> = fc.oneof(
   fc.record({ name: plainNameArb, value: plainValueArb.map((value) => ({ kind: "literal" as const, value })) }),
-  fc.record({ name: plainNameArb, value: keyIdArb.map((apiKeyId) => ({ kind: "secretRef" as const, apiKeyId })) }),
+  fc.record({ name: vaultNameArb, value: keyIdArb.map((apiKeyId) => ({ kind: "secretRef" as const, apiKeyId })) }),
 );
 const modelArb: fc.Arbitrary<ProviderCustomModel> = fc.record({
   id: fc.stringMatching(/^[a-z0-9][a-z0-9._:/@-]{0,30}$/),
@@ -245,6 +248,45 @@ describe("validateProviderEnvEntries", () => {
   ])("keeps %s's %s for PwrAgent", (backend, name) => {
     expect(validateProviderEnvEntries(backend, [{ name, value: { kind: "literal", value: "1" } }])[0]?.code)
       .toBe("name-reserved");
+  });
+
+  // Captured with Claude Code 2.1.332: fake values under these names, a
+  // PreToolUse hook writing its environment, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1.
+  // Claude Code hands its environment to commands, hooks and stdio MCP
+  // servers, so a vault value may only use a name the scrub removes.
+  const SCRUB_REMOVED = [
+    "A_SECRET", "B_PASSWD", "C_CREDENTIALS", "D_CREDENTIAL", "E_COOKIE", "F_PRIVATE_KEY", "G_PRIVATEKEY",
+    "H_ACCESS_KEY", "I_ACCESSKEY", "J_APIKEY", "K_API_KEY", "L_AUTH_HEADER", "M_TOKEN", "N_PASSWORD",
+    "AWS_SESSION_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_CUSTOM_HEADERS",
+    "OPENROUTER_API_KEY", "MY_GATEWAY_TOKEN", "COMPANY_LLM_KEY",
+  ];
+  const SCRUB_KEPT = ["GH_TOKEN", "GITHUB_TOKEN", "ROUTER_BEARER", "MAX_THINKING_TOKENS", "PLAIN_SETTING"];
+  const vaultRow = (name: string): ProviderEnvEntry => ({ name, value: { kind: "secretRef", apiKeyId: "ak_0123456789" } });
+
+  it("gives a Claude vault key only a name Claude Code's scrub removes", () => {
+    for (const name of SCRUB_KEPT) {
+      expect({ name, code: validateProviderEnvEntries("claude", [vaultRow(name)])[0]?.code })
+        .toEqual({ name, code: "secret-name-exposed" });
+    }
+    const accepted = SCRUB_REMOVED.filter((name) => validateProviderEnvEntries("claude", [vaultRow(name)]).length === 0);
+    // The rule may be stricter than the scrub, never looser.
+    for (const name of accepted) expect(SCRUB_KEPT).not.toContain(name);
+    expect(accepted).toEqual(expect.arrayContaining(["M_TOKEN", "K_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_CUSTOM_HEADERS"]));
+  });
+
+  it("never lets a name without a credential word hold a Claude vault key", () => {
+    fc.assert(fc.property(plainNameArb.filter((name) => name !== "ANTHROPIC_CUSTOM_HEADERS"), (name) => {
+      expect(validateProviderEnvEntries("claude", [vaultRow(name)])[0]?.code).toBe("secret-name-exposed");
+    }));
+  });
+
+  it("applies the vault name rule to Claude Code only", () => {
+    expect(validateProviderEnvEntries("acp:qwen", [vaultRow("ROUTER_BEARER")])).toEqual([]);
+  });
+
+  it("keeps a hand-written exposed vault row on read, so the resolver refuses the whole overlay", () => {
+    expect(parseProviderEnvOverlayTable("claude", { env: [{ name: "ROUTER_BEARER", api_key_id: "ak_0123456789" }] }))
+      .toEqual({ env: [vaultRow("ROUTER_BEARER")], customModels: [] });
   });
 
   it("treats names that differ only in case as the same variable", () => {

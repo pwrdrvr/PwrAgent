@@ -245,9 +245,15 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
     verifiedProjectAliases: readonly string[],
   ): ComposerDraftRecoveryCandidate[] {
     const candidates = this.listCandidates(request);
-    const alternateDrafts = verifiedProjectAliases.flatMap((key) => this.listCandidates({
-      backend: request.backend, directoryKey: key, scopeKey: `launchpad:${key}`, limit: 1,
-    }).filter((draft) => draft.status === "unsent")).sort((left, right) => right.updatedAt - left.updatedAt);
+    if (!verifiedProjectAliases.length) return candidates;
+    const getLatest = this.stateDb.raw.prepare(
+      "SELECT payload FROM composer_draft_latest WHERE scope_key = ? AND status = 'unsent'",
+    );
+    const alternateDrafts = verifiedProjectAliases.flatMap((key) => {
+      const row = getLatest.get(`launchpad:${key}`) as { payload: string } | undefined;
+      const draft = row && parseDraftPayload(row.payload);
+      return draft && (!request.backend || draft.backend === request.backend) ? [draft] : [];
+    }).sort((left, right) => right.updatedAt - left.updatedAt);
     if (!alternateDrafts.length) return candidates;
     const currentDraft = candidates.find((draft) => draft.status === "unsent" && draft.journalId === undefined);
     return [
@@ -263,10 +269,13 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
     const limit = clampLimit(request.limit);
     const scopeKeys = getRequestedScopeKeys(request);
     const scopeKeyParams = getScopeKeyParams(scopeKeys);
+    const includeUnsent = request.includeUnsent === false ? 0 : 1;
     const latestLimit = Math.max(limit * 2, limit);
     const journalLimit = Math.max(limit * 4, limit);
     const latestRows =
-      scopeKeys.length > 0
+      request.includeUnsent === false
+        ? []
+        : scopeKeys.length > 0
         ? (this.stateDb.raw
             .prepare(
               `SELECT scope_key, scope_kind, status, updated_at, payload
@@ -294,23 +303,25 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
               `SELECT id, scope_key, scope_kind, status, content_hash, char_count,
                       created_at, updated_at, payload
                FROM composer_draft_journal
-               WHERE
+               WHERE (? OR status <> 'unsent') AND (
                  (? IS NOT NULL AND scope_key = ?)
                  OR (? IS NOT NULL AND scope_key = ?)
                  OR (? IS NOT NULL AND scope_key = ?)
+               )
                ORDER BY updated_at DESC, id DESC
                LIMIT ?`,
             )
-            .all(...scopeKeyParams, journalLimit) as DraftJournalRow[])
+            .all(includeUnsent, ...scopeKeyParams, journalLimit) as DraftJournalRow[])
         : (this.stateDb.raw
             .prepare(
               `SELECT id, scope_key, scope_kind, status, content_hash, char_count,
                       created_at, updated_at, payload
                FROM composer_draft_journal
+               WHERE (? OR status <> 'unsent')
                ORDER BY updated_at DESC, id DESC
                LIMIT ?`,
             )
-            .all(journalLimit) as DraftJournalRow[]);
+            .all(includeUnsent, journalLimit) as DraftJournalRow[]);
 
     const candidates: ComposerDraftRecoveryCandidate[] = [];
     for (const row of latestRows) {
@@ -356,7 +367,7 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
   ): ComposerDraftRecoveryCandidate {
     const { tokenMiserSend: _heldSend, ...draft } = snapshot;
     const db = this.stateDb.raw;
-    const previousRow = db
+    const previousRow = draft.status === "unsent" ? db
       .prepare(
         `SELECT id, scope_key, scope_kind, status, content_hash, char_count,
                 created_at, updated_at, payload
@@ -365,7 +376,7 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
          ORDER BY updated_at DESC, id DESC
          LIMIT 1`,
       )
-      .get(draft.scopeKey) as DraftJournalRow | undefined;
+      .get(draft.scopeKey) as DraftJournalRow | undefined : undefined;
     const previousDraft = previousRow
       ? parseDraftPayload(previousRow.payload)
       : undefined;
@@ -575,7 +586,7 @@ function shouldReplacePreviousUnsentDraft(
   previous: ComposerDraftSnapshotRecord | undefined,
   next: ComposerDraftSnapshotRecord,
 ): boolean {
-  if (!previous || previous.status === "sent" || next.status === "sent") {
+  if (previous?.status !== "unsent" || next.status !== "unsent") {
     return false;
   }
   if (previous.scopeKey !== next.scopeKey) {

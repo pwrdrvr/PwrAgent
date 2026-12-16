@@ -1590,12 +1590,36 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
             name: "Keyboard shortcuts",
           });
           await expect(keyboardSettings).toBeVisible();
+          // The first row's recorder, with the pane at its top: a defined
+          // offset, as the search reveal above uses. A row further down
+          // scrolls the pane by however much the window height leaves, and
+          // on the Windows runner that put a section's pinned header over
+          // all but 4.8px of an unrelated row's Set button.
           await keyboardSettings
-            .getByRole("button", { name: "Change Pin / Unpin" })
+            .getByRole("button", { name: "Change New Thread" })
             .click();
           await expect(
-            keyboardSettings.getByRole("textbox", { name: "Record a shortcut for Pin / Unpin" }),
+            keyboardSettings.getByRole("textbox", { name: "Record a shortcut for New Thread" }),
           ).toBeFocused();
+          await keyboardSettings.evaluate((region) => {
+            for (let node: HTMLElement | null = region as HTMLElement; node; node = node.parentElement) {
+              const overflowY = getComputedStyle(node).overflowY;
+              if (
+                (overflowY === "auto" || overflowY === "scroll")
+                && node.scrollHeight > node.clientHeight + 1
+              ) {
+                node.scrollTop = 0;
+                return;
+              }
+            }
+          });
+          // One frame, so pinned headers settle before axe measures.
+          await app.window.evaluate(
+            async () =>
+              await new Promise((resolve) =>
+                requestAnimationFrame(() => resolve(null)),
+              ),
+          );
           await runAxe(app.window, "settings → keyboard");
 
           await keyboardSettings.getByRole("button", { name: "Cancel" }).click();

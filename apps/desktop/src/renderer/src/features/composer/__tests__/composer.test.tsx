@@ -28611,8 +28611,47 @@ describe("Composer", () => {
     );
   });
 
-  it("cycles durable draft recovery candidates like shell history", async () => {
+  it.each([
+    { name: "a later steer without an item timestamp", repeated: false, file: false },
+    { name: "the newest occurrence of a repeated sent prompt", repeated: true, file: false },
+    { name: "one rich snapshot for a prompt with an appended file", repeated: true, file: true },
+  ])("recalls $name in transcript order", async ({ repeated, file }) => {
     const draftStore = createComposerDraftStore();
+    const scopeKey = buildThreadComposerScopeKey("codex", "thread-1");
+    const fileAttachment = { id: "notes", path: "/repo/notes.md", label: "notes.md" };
+    const text = "Read this";
+    const echo = file ? "Read this\n\n[@notes.md](/repo/notes.md)" : text;
+    draftStore.listRecoveryCandidates = vi.fn(async () => repeated ? [{
+      scopeKey, scopeKind: "thread" as const, status: "sent" as const, text,
+      imageAttachments: [], skillTokens: [], fileAttachments: file ? [fileAttachment] : [],
+      createdAt: 100, updatedAt: 100, contentHash: "sent", charCount: text.length,
+    }] : []);
+    render(<Composer
+      desktopApi={{ onAgentEvent: () => () => undefined, startTurn: vi.fn() }}
+      draftStore={draftStore}
+      disabled={false}
+      readTranscriptEntries={() => [
+        ...(repeated ? [{
+          type: "message" as const, role: "user" as const, id: "old", text: echo, createdAt: 100,
+        }] : []),
+        { type: "message", role: "user", id: "earlier", text: "Earlier", createdAt: 200, turn: { id: "turn", startedAt: 50 } },
+        { type: "message", role: "user", id: "latest", text: echo, ...(repeated ? { createdAt: 300 } : {}),
+          turn: { id: "turn", startedAt: 50 } },
+      ]}
+      skills={[]}
+      thread={{ id: "thread-1", title: "Thread", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }}
+    />);
+    const input = screen.getByLabelText("Reply");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(input).toHaveValue(text));
+    if (file) expect(draftStore.get(scopeKey)?.fileAttachments).toEqual([fileAttachment]);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(input).toHaveValue("Earlier"));
+  });
+
+  it("cycles durable draft recovery without rewriting the oldest draft on ArrowUp repeat", async () => {
+    const draftStore = createComposerDraftStore();
+    const writeDraft = vi.spyOn(draftStore, "set");
     const recoveredImageAttachment = {
       id: "image-1",
       name: "diagram.png",
@@ -28626,14 +28665,14 @@ describe("Composer", () => {
         scopeKind: "thread",
         backend: "codex",
         threadId: "thread-1",
-        text: "Recovered unsent draft",
+        text: "Recovered parked draft",
         skillTokens: [],
         imageAttachments: [recoveredImageAttachment],
-        status: "unsent",
+        status: "abandoned",
         createdAt: 1,
         updatedAt: 3,
         contentHash: "h1",
-        charCount: "Recovered unsent draft".length,
+        charCount: "Recovered parked draft".length,
       },
       {
         scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
@@ -28676,7 +28715,7 @@ describe("Composer", () => {
     fireEvent.keyDown(input, { key: "ArrowUp" });
 
     await waitFor(() => {
-      expect(input).toHaveValue("Recovered unsent draft");
+      expect(input).toHaveValue("Recovered parked draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
     expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(
@@ -28693,10 +28732,15 @@ describe("Composer", () => {
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
 
+    const writesAtOldest = writeDraft.mock.calls.length;
+    fireEvent.keyDown(input, { key: "ArrowUp", repeat: true });
+    await flushReactUpdates();
+    expect(writeDraft).toHaveBeenCalledTimes(writesAtOldest);
+
     fireEvent.keyDown(input, { key: "ArrowDown" });
 
     await waitFor(() => {
-      expect(input).toHaveValue("Recovered unsent draft");
+      expect(input).toHaveValue("Recovered parked draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
 
@@ -28771,7 +28815,7 @@ describe("Composer", () => {
     expect(input).toHaveValue("New user draft");
   });
 
-  it("falls back to global recovery candidates from a blank composer", async () => {
+  async function expectBlankComposerToIgnoreForeignHistory(status: "abandoned" | "sent") {
     const draftStore = createComposerDraftStore();
     const globalCandidate: ComposerDraftRecoveryCandidate = {
       scopeKey: buildThreadComposerScopeKey("codex", "other-thread"),
@@ -28781,7 +28825,7 @@ describe("Composer", () => {
       text: "Recovered draft from another composer",
       skillTokens: [],
       imageAttachments: [],
-      status: "abandoned",
+      status,
       createdAt: 1,
       updatedAt: 2,
       contentHash: "h-global",
@@ -28792,7 +28836,7 @@ describe("Composer", () => {
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([globalCandidate]);
 
-    render(
+    const view = render(
       <Composer
         desktopApi={{
           onAgentEvent: () => () => undefined,
@@ -28812,29 +28856,65 @@ describe("Composer", () => {
       />
     );
 
-    const input = screen.getByLabelText("Reply");
-    fireEvent.keyDown(input, { key: "ArrowUp" });
+    try {
+      const input = screen.getByLabelText("Reply");
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      await flushReactUpdates();
+      expect(input).toHaveValue("");
+      expect(draftStore.listRecoveryCandidates).toHaveBeenCalledOnce();
+      expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(
+        expect.objectContaining({
+          includeSent: true,
+          scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
+        }),
+      );
+    } finally {
+      view.unmount();
+    }
+  }
 
-    await waitFor(() => {
-      expect(input).toHaveValue("Recovered draft from another composer");
-    });
-    expect(draftStore.listRecoveryCandidates).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        includeSent: true,
-        scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
-      }),
-    );
-    expect(draftStore.listRecoveryCandidates).toHaveBeenNthCalledWith(
-      2,
-      {
-        includeSent: true,
-        limit: 20,
-      },
-    );
+  it("keeps a blank reply empty when the only parked draft is from another thread", async () => {
+    await expectBlankComposerToIgnoreForeignHistory("abandoned");
   });
 
-  it("recovers a meaningful unsent draft after the user deletes it", async () => {
+  it("only recalls messages from the active composer's scope", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("abandoned" as const, "sent" as const),
+      expectBlankComposerToIgnoreForeignHistory,
+    ), { numRuns: 5 });
+  });
+
+  it("restores a verified Windows launchpad alias as a live draft", async () => {
+    const draftStore = createComposerDraftStore();
+    const alias = "directory:c:/repo";
+    const directoryKey = "directory:C:/Repo";
+    const text = "Draft from the saved checkout";
+    draftStore.listRecoveryCandidates = vi.fn(async () => [{
+      scopeKey: `launchpad:${alias}`, scopeKind: "launchpad" as const, directoryKey: alias,
+      status: "unsent" as const, text, imageAttachments: [], skillTokens: [],
+      createdAt: 1, updatedAt: 2, contentHash: "draft", charCount: text.length,
+    }]);
+    render(<Composer
+      desktopApi={{ platform: "win32" }}
+      disabled={false}
+      draftStore={draftStore}
+      skills={[]}
+      launchpad={{
+        directoryKey, directoryKind: "directory", directoryLabel: "Repo",
+        backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
+      }}
+    />);
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(input).toHaveValue(text));
+    expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(expect.objectContaining({
+      scopeKey: `launchpad:${directoryKey}`, includeUnsent: false, includeLiveDraftAliases: true, directoryKey,
+    }));
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input).toHaveValue(text);
+  });
+
+  it("recovers a short unsent draft after the user deletes it", async () => {
     const draftStore = createComposerDraftStore();
     const recoveryCandidates: ComposerDraftRecoveryCandidate[] = [];
     draftStore.recordHistory = vi.fn((scopeKey, snapshot, status) => {
@@ -28855,10 +28935,7 @@ describe("Composer", () => {
       });
     });
     draftStore.listRecoveryCandidates = vi.fn(async () => recoveryCandidates);
-    const deletedDraft =
-      "This is a long unsent draft that the user accidentally deleted. " +
-      "It has enough detail to be worth recovering from ArrowUp history " +
-      "instead of disappearing when the composer becomes empty.";
+    const deletedDraft = "how about now";
 
     render(
       <Composer

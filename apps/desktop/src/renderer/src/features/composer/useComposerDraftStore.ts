@@ -267,6 +267,7 @@ export type ComposerDraftStore = {
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
     status: ComposerDraftLifecycle,
+    sentText?: string,
   ): void;
   setPendingSteer(scopeKey: string, snapshot: ComposerPendingSteerSnapshot): void;
   setQueuedTurn(scopeKey: string, snapshot: ComposerQueuedTurnSnapshot): void;

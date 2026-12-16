@@ -681,6 +681,7 @@ export type SegmentedTranscriptDisplay = {
   historicalActivityOverlays: readonly AppServerThreadEntry[];
   entriesForPage: (page: TranscriptHistoryPage) => Iterable<AppServerThreadEntry>;
   entriesForTurn: (turnId: string | undefined) => Iterable<AppServerThreadEntry>;
+  promptsNewestFirst: () => Iterable<AppServerThreadMessageEntry>;
   latestPrompt: (predicate?: (entry: AppServerThreadMessageEntry) => boolean) => AppServerThreadMessageEntry | undefined;
   hasRewindablePrompt: (allowUnbound: boolean) => boolean;
   isFirstPrompt: (id: string, allowUnbound: boolean) => boolean;
@@ -690,6 +691,21 @@ const displaySegments = new WeakMap<readonly unknown[], SegmentedTranscriptDispl
 
 export function segmentedTranscriptDisplay(entries: readonly unknown[]): SegmentedTranscriptDisplay | undefined {
   return displaySegments.get(entries);
+}
+
+/** Traverse loaded prompts without flattening archived pages or scanning their non-prompt rows. */
+export function* transcriptPromptsNewestFirst(
+  entries: readonly AppServerThreadEntry[],
+): Iterable<AppServerThreadMessageEntry> {
+  const display = segmentedTranscriptDisplay(entries);
+  if (display) {
+    yield* display.promptsNewestFirst();
+    return;
+  }
+  for (let position = entries.length - 1; position >= 0; position -= 1) {
+    const entry = entries[position]!;
+    if (isTranscriptPrompt(entry)) yield entry;
+  }
 }
 
 // Only clean history views participate. Review exclusions, retained artifacts,
@@ -823,22 +839,28 @@ export function combineTranscriptEntries(
   const newest = history.newestPage!.ordinal;
   const includesPage = (page: TranscriptHistoryPage) => oldest <= page.ordinal && page.ordinal <= newest;
   const visiblePrompt = (prompt: AppServerThreadMessageEntry) => {
-    if (excludedHistoryIds.has(prompt.id)) return undefined;
+    if (excludedHistoryIds.size && excludedHistoryIds.has(prompt.id)) return undefined;
     const resolved = source.itemOverrides?.get(prompt.id) ?? prompt;
     return isTranscriptPrompt(resolved) ? resolved : undefined;
   };
-  const latestPrompt: SegmentedTranscriptDisplay["latestPrompt"] = (predicate) => {
-    const live = visibleTail.findLast((entry): entry is AppServerThreadMessageEntry =>
-      isTranscriptPrompt(entry) && (!predicate || predicate(entry)));
-    if (live) return live;
+  const promptsNewestFirst = function* (): Iterable<AppServerThreadMessageEntry> {
+    for (let position = visibleTail.length - 1; position >= 0; position -= 1) {
+      const entry = visibleTail[position]!;
+      if (isTranscriptPrompt(entry)) yield entry;
+    }
     let page = history.newestPromptPage;
     while (page) {
       for (let position = page.prompts.length - 1; position >= 0; position--) {
         const prompt = visiblePrompt(page.prompts[position]!);
-        if (prompt && (!predicate || predicate(prompt))) return prompt;
+        if (prompt) yield prompt;
       }
       if (page === history.oldestPromptPage) break;
       page = page.olderPromptPage;
+    }
+  };
+  const latestPrompt: SegmentedTranscriptDisplay["latestPrompt"] = (predicate) => {
+    for (const prompt of promptsNewestFirst()) {
+      if (!predicate || predicate(prompt)) return prompt;
     }
     return undefined;
   };
@@ -868,6 +890,7 @@ export function combineTranscriptEntries(
       }
     },
     entriesForTurn,
+    promptsNewestFirst,
     latestPrompt,
     hasRewindablePrompt: (allowUnbound) => allowUnbound
       ? Boolean(latestPrompt())

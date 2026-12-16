@@ -10,6 +10,7 @@ import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 import { terminateOwnedProcessTree } from "../process-tree.js";
 import type { AcpLaunchDescriptor } from "./acp-launch-descriptor.js";
 import type { AcpStdioSpawn } from "./acp-stdio-transport.js";
+import type { ResolvedProviderEnvOverlay } from "../settings/provider-env-overlay-resolver.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
 import { AntigravitySessionProbeError, personalAuthEnv, probeAntigravitySession } from "./antigravity-plan.js";
 import { holdAntigravityExecutable, MANAGED_ANTIGRAVITY_ENV } from "./antigravity-runtime-retention.js";
@@ -48,6 +49,11 @@ export type AntigravitySignInOptions = {
    * probes and automatically re-enable the automated-invocation restriction.
    */
   onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
+  /**
+   * Antigravity's Settings environment rows, such as a proxy it needs to
+   * reach Google. Alternate credentials among them are still left out.
+   */
+  resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
 };
 
 type LoginInput = { writeCode?: (code: string) => void; url?: string };
@@ -137,6 +143,7 @@ export class AntigravitySignIn {
   ): Promise<string> {
     signal.throwIfAborted();
     const baseEnv = await resolveHostSpawnEnv();
+    const overlay = await this.options.resolveProviderEnvOverlay?.();
     signal.throwIfAborted();
     const cwd = await createAntigravityLaunchDirectory("pwragent-agy-sign-in-").catch(() => {
       throw new Error("Could not create an Antigravity sign-in workspace.");
@@ -154,14 +161,14 @@ export class AntigravitySignIn {
           env: hold.managed ? { ...launch.env, ...MANAGED_ANTIGRAVITY_ENV } : launch.env,
           managedAntigravityFallback: false,
         };
-        await this.runLogin(exact, baseEnv, signal, input, onReady);
+        await this.runLogin(exact, baseEnv, overlay, signal, input, onReady);
         // Once Google OAuth login exits 0, consumer OAuth credentials are
         // active on this machine. Invalidate cached API-billing state and
         // re-enable the automation restriction immediately (even if the
         // follow-up ACP session probe fails or is cancelled).
         await this.options.onSignInCompleted?.(hold.command);
         signal.throwIfAborted();
-        onPlan(await this.probe(exact, signal));
+        onPlan(await this.probe(exact, overlay, signal));
         signal.throwIfAborted();
         return hold.command;
       } finally {
@@ -177,13 +184,14 @@ export class AntigravitySignIn {
   private async runLogin(
     launch: AcpLaunchDescriptor & { cwd: string },
     baseEnv: NodeJS.ProcessEnv,
+    overlay: ResolvedProviderEnvOverlay | undefined,
     signal: AbortSignal,
     input: LoginInput,
     onReady: () => void,
   ): Promise<void> {
     const browserBin = process.platform === "darwin" ? await createMacBrowserShim(launch.cwd) : undefined;
     signal.throwIfAborted();
-    const child = this.spawnLogin(launch, baseEnv, browserBin);
+    const child = this.spawnLogin(launch, baseEnv, overlay, browserBin);
     const done = Promise.withResolvers<void>();
     const fail = (message: string) => done.reject(new Error(message));
     const abort = () => done.reject(signal.reason);
@@ -249,10 +257,12 @@ export class AntigravitySignIn {
   private spawnLogin(
     launch: AcpLaunchDescriptor,
     baseEnv: NodeJS.ProcessEnv,
+    overlay: ResolvedProviderEnvOverlay | undefined,
     browserBin?: string,
   ): ReturnType<AcpStdioSpawn> {
     try {
-      const env = personalAuthEnv(buildPwrAgentChildProcessEnv(baseEnv, launch.env));
+      const built = buildPwrAgentChildProcessEnv(baseEnv, launch.env);
+      const env = personalAuthEnv(overlay ? overlay.applyTo(built) : built);
       for (const key of Object.keys(env)) {
         if (["DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "ELECTRON_RUN_AS_NODE"].includes(key.toUpperCase())) {
           delete env[key];
@@ -290,9 +300,16 @@ export class AntigravitySignIn {
    * plan refusal also proves sign-in, since Antigravity only asks for a plan
    * after it has the account, so it is reported rather than thrown.
    */
-  private async probe(launch: AcpLaunchDescriptor & { cwd: string }, signal: AbortSignal): Promise<AntigravityPlanStatus> {
+  private async probe(
+    launch: AcpLaunchDescriptor & { cwd: string },
+    overlay: ResolvedProviderEnvOverlay | undefined,
+    signal: AbortSignal,
+  ): Promise<AntigravityPlanStatus> {
     try {
-      return (await probeAntigravitySession(launch, signal, { spawn: this.options.spawn })).plan;
+      return (await probeAntigravitySession(launch, signal, {
+        spawn: this.options.spawn,
+        ...(overlay ? { resolveProviderEnvOverlay: async () => overlay } : {}),
+      })).plan;
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof AntigravitySessionProbeError) {

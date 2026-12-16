@@ -20,6 +20,8 @@ export type AcpRuntimeCapabilityProbeOptions = {
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
   resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
+  /** Revision of the rows `resolveProviderEnvOverlay` applies, stamped on a successful probe's record. */
+  providerEnvRevision?: string;
 };
 
 type RuntimeDiscoveryOptions = Parameters<typeof discoverAcpRuntimeCapabilities>[1];
@@ -43,20 +45,23 @@ async function untilProbeAborted<T>(result: Promise<T>, signal?: AbortSignal): P
 async function discoverManagedAntigravityCapabilities(
   record: AcpInstalledAgentRecord,
   options: RuntimeDiscoveryOptions,
+  providerEnvRevision?: string,
 ): Promise<AcpRuntimeDiscoveryResult> {
   options.signal?.throwIfAborted();
   // The discovery workspace scopes this to the profile. A replacement
-  // binary or provider configuration gets an independent probe.
+  // binary, provider configuration or set of environment rows gets an
+  // independent probe.
   const key = JSON.stringify([
     options.cwd,
     record.version,
     record.configDependencyFingerprint,
     acpAgentLaunchIdentity(record),
+    providerEnvRevision ?? null,
   ]);
   let active = managedAntigravityProbes.get(key);
   if (active?.controller.signal.aborted) {
     await untilProbeAborted(active.result.catch(() => undefined), options.signal);
-    return await discoverManagedAntigravityCapabilities(record, options);
+    return await discoverManagedAntigravityCapabilities(record, options, providerEnvRevision);
   }
   if (!active) {
     const controller = new AbortController();
@@ -135,9 +140,9 @@ export async function probeAcpRuntimeCapabilities(
     const antigravityBillingRevision = record.registryId === "antigravity"
       ? getAntigravityBillingDetector().getSessionRevision()
       : undefined;
-    const discover = record.registryId === "antigravity" && record.launchDescriptor?.managedAntigravityFallback === true
-      ? discoverManagedAntigravityCapabilities : discoverAcpRuntimeCapabilities;
-    const result = await discover(record, discoveryOptions);
+    const result = record.registryId === "antigravity" && record.launchDescriptor?.managedAntigravityFallback === true
+      ? await discoverManagedAntigravityCapabilities(record, discoveryOptions, options?.providerEnvRevision)
+      : await discoverAcpRuntimeCapabilities(record, discoveryOptions);
     options?.signal?.throwIfAborted();
     let capabilities = result.runtimeCapabilities;
     if (capabilities && record.registryId === "antigravity") {
@@ -170,6 +175,9 @@ export async function probeAcpRuntimeCapabilities(
                 ? { lastDiscoveryError: undefined }
                 : {}),
             }),
+        // The rows this probe ran with. A failed probe keeps the old stamp,
+        // so the next refresh tries again.
+        providerEnvRevision: options?.providerEnvRevision,
         updatedAt: Math.max(record.updatedAt, now),
       },
     };

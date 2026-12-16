@@ -40,6 +40,7 @@ import { resolvePwragentRoot } from "../profile";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import { shouldReprobeAcpCapabilities } from "../acp/acp-capability-freshness";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { threadAssetRoot } from "../app-server/thread-assets";
 import { installedAcpAgentSettingsEntry } from "../shell/ipc/settings";
@@ -4048,6 +4049,58 @@ describe("AcpBackendAdapter", () => {
     ).toEqual([]);
 
     await adapter.close();
+  });
+
+  // Settings saved new environment rows and probed with them while a process
+  // started under the old rows was still coming up. That process's reply
+  // must not leave the old rows' menus looking like the new rows' probe.
+  it("re-probes when a process started under other environment rows reports capabilities", async () => {
+    const backendId = "acp:kimi" as AcpBackendId;
+    const initialized = Promise.withResolvers<unknown>();
+    const transport = new FakeAcpAgentTransport();
+    const fakeRequest = transport.request.bind(transport);
+    const initializing = Promise.withResolvers<void>();
+    transport.request = async (method, params, timeoutMs) => {
+      if (method !== "initialize") return await fakeRequest(method, params, timeoutMs);
+      initializing.resolve();
+      return await initialized.promise;
+    };
+    let revision = "rev-old";
+    let stored: AcpInstalledAgentRecord = {
+      ...buildInstalledAgent(),
+      backendId,
+      registryId: "kimi",
+      name: "Kimi Code CLI",
+      launchDescriptor: { backendId, registryId: "kimi", distributionKind: "local", command: "kimi", args: ["acp"], env: {} },
+    };
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => stored,
+        listInstalledAgents: () => [stored],
+        upsertInstalledAgent: (record: AcpInstalledAgentRecord) => { stored = record; },
+      },
+      acpSessionStore: { listSessions: () => [], getSession: () => undefined, upsertSession: vi.fn() },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      providerEnvRevision: () => revision,
+      emit: async () => {},
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+    try {
+      const client = adapter.getClient(backendId);
+      await initializing.promise;
+      // Settings saves new rows and probes with them.
+      revision = "rev-new";
+      stored = { ...stored, providerEnvRevision: "rev-new", lastDiscoveredAt: Date.now() };
+      initialized.resolve({
+        protocolVersion: 1,
+        models: { currentModelId: "old-rows-model", availableModels: [{ modelId: "old-rows-model", name: "Old rows" }] },
+      });
+      await client;
+      expect(shouldReprobeAcpCapabilities(stored, stored.version, Date.now(), { providerEnvRevision: "rev-new" })).toBe(true);
+    } finally {
+      await adapter.close();
+    }
   });
 
   it("emits a backend update when ACP runtime capabilities are discovered", async () => {

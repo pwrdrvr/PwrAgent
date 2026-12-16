@@ -107,3 +107,33 @@ describe("providerEnvOverlayRevision", () => {
     expect(providerEnvOverlayRevision(undefined, [])).toBeUndefined();
   });
 });
+
+/** Rows wrapped so the test counts how often the resolver reads one. */
+function countingRows(count: number): { overlay: ProviderEnvOverlay; reads: () => number; records: ApiKeyRecord[] } {
+  let reads = 0;
+  const rows = Array.from({ length: count }, (_, index) => ({
+    name: `ROW${index}_TOKEN`,
+    value: { kind: "secretRef" as const, apiKeyId: `ak_${String(index).padStart(10, "0")}` },
+  }));
+  const env = new Proxy(rows, {
+    get(target, property, receiver) {
+      if (typeof property === "string" && /^\d+$/.test(property)) reads++;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return {
+    overlay: { env, customModels: [] },
+    reads: () => reads,
+    records: rows.map((row) => record(row.value.apiKeyId)),
+  };
+}
+
+describe("resolveProviderEnvOverlay work", () => {
+  // Each vault row used to look the base URL up across every row: 400, 1,568
+  // and 6,208 row reads at 8, 16 and 32 rows. Every launch resolves the rows.
+  it.each([8, 16, 32])("reads %i rows a fixed number of times each", async (count) => {
+    const rows = countingRows(count);
+    await resolveProviderEnvOverlay("claude", source(rows.overlay, rows.records, {}));
+    expect(rows.reads()).toBeLessThanOrEqual(8 * count);
+  });
+});

@@ -284,13 +284,13 @@ describe("ComposerDraftRecoveryStore", () => {
     ]);
   });
 
-  it("replaces the last unsubmitted prefix draft with the longer version", () => {
+  it("keeps two explicitly parked drafts when one is a prefix of the other", () => {
     store.recordHistory(
       buildDraft({
         contentHash: "short",
         status: "abandoned",
         text: "the quick fox",
-        updatedAt: 10,
+        updatedAt: NOW_FOR_COLLAPSE,
       }),
     );
     store.recordHistory(
@@ -298,20 +298,31 @@ describe("ComposerDraftRecoveryStore", () => {
         contentHash: "long",
         status: "abandoned",
         text: "the quick fox jumped over the lazy dog",
-        updatedAt: 20,
+        updatedAt: NOW_FOR_COLLAPSE + 10,
       }),
     );
 
-    expect(
-      store.listCandidates({
-        scopeKey: "thread:codex:thread-1",
-      }),
-    ).toEqual([
-      expect.objectContaining({
-        contentHash: "long",
-        text: "the quick fox jumped over the lazy dog",
-      }),
-    ]);
+    const list = () => store.listCandidates({ scopeKey: "thread:codex:thread-1", includeUnsent: false })
+      .map((draft) => draft.contentHash);
+    expect(list()).toEqual(["long", "short"]);
+    stateDb.cleanupExpired(NOW_FOR_COLLAPSE + 10);
+    expect(list()).toEqual(["long", "short"]);
+  });
+
+  it("applies the recall limit after excluding legacy autosave fragments", () => {
+    store.recordHistory(buildDraft({
+      status: "sent", text: "how about now", contentHash: "sent", updatedAt: 1,
+    }));
+    for (let index = 2; index <= 6; index += 1) {
+      store.save({ draft: buildDraft({
+        text: `Revision ${index}`, contentHash: `revision-${index}`, updatedAt: index,
+      }), recordHistory: true });
+    }
+
+    expect(store.listCandidates({
+      scopeKey: "thread:codex:thread-1", includeSent: true, includeUnsent: false, limit: 1,
+    }).map((draft) => draft.text)).toEqual(["how about now"]);
+    expect(store.listLatest().map((draft) => draft.text)).toEqual(["Revision 6"]);
   });
 
   it("keeps sent history even when a longer unsent prompt starts with it", () => {
