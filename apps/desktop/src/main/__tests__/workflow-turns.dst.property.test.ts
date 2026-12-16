@@ -28,7 +28,13 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
   const clock = createSimulatedClock();
   const files: unknown[] = [];
   const exits: string[] = [];
+  const admissions: string[] = [];
   const store: WorkflowStore = {
+    admitTurn(_run, step, index) {
+      const receipt = step.accounting![index]!;
+      expect(receipt.units).toBe(0);
+      admissions.push(receipt.turn!.turnId);
+    },
     get: () => graph,
     write: (data) => String(files.push(data) - 1),
     read: (key) => files[Number(key)],
@@ -93,6 +99,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     await trigger;
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(exits).toEqual([jobs.every((job) => job.outcome === "completed") ? "done" : "partial"]);
+    expect(admissions.sort()).toEqual(indexes.filter((index) => jobs[index]!.outcome !== "refused").map(String).sort());
     expect(starts.sort((a, b) => a - b)).toEqual(indexes);
     expect(listeners.size).toBe(0);
     return { visits, events };
@@ -146,6 +153,7 @@ it("cannot create an orphan run when owner shutdown overtakes trigger authorizat
   });
   const writes: string[] = [];
   const store: WorkflowStore = {
+    admitTurn() { writes.push("admission"); },
     get: () => graph,
     write: () => String(writes.push("input")),
     read: () => ({}),

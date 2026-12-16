@@ -1,0 +1,65 @@
+import type { AutomationDetail } from "./contracts/automations";
+
+export type DreamingSchedule = Pick<AutomationDetail,
+  "id" | "backend" | "threadId" | "status" | "schedule" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
+
+export type DreamingActor = Pick<DreamingSchedule, "backend" | "threadId">;
+export type DreamingCandidate = { source: string; slug: string; runs: number; micros: number; tokens: number };
+export type DreamingEvaluation = {
+  id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
+  metric: "usd" | "tokens"; before: number; after?: number; beforeRuns: number; afterRuns: number;
+  beforeSuccessPct?: number; afterSuccessPct?: number;
+};
+export type DreamingRequest =
+  | { action: "status" | "preview" }
+  | { action: "run"; actor: DreamingActor }
+  | { action: "test" | "track"; actor: DreamingActor; todoId: string };
+export type DreamingResult = {
+  last?: { status: string; exit?: string; at: number; actor: DreamingActor };
+  nextAllowedAt?: number;
+  preview?: { candidates: DreamingCandidate[]; sampled: boolean; estimatedUsd: number };
+  test?: { passed: boolean; detail: string };
+  evaluations: DreamingEvaluation[];
+};
+
+export const savingsPresets = ["smol", "regular", "smart", "ultra"] as const;
+export const savingsWindows = [7, 30, 90] as const;
+export type SavingsRequest = { baseline: typeof savingsPresets[number]; days: typeof savingsWindows[number] };
+export type SavingsRange = { low: number; p50: number; high: number };
+export type SavingsDay = {
+  date: string;
+  savedUsd: number;
+  measuredUsd: number;
+  llmUsd: number;
+  substitutedUsd: number;
+};
+export type SavingsLeader = {
+  slug: string;
+  sharePct: number;
+  savedUsd: number;
+  runs: number;
+  avgSavedUsd: number;
+};
+export type AutomationSavingsSummary = SavingsRequest & {
+  assumption: { usd: SavingsRange; minutes: SavingsRange };
+  savedUsd: SavingsRange;
+  agentHours: SavingsRange;
+  multiplier: number | null;
+  measuredUsd: number;
+  estimatedUsd: number;
+  measuredTokens: number;
+  substitutions: number;
+  partial: boolean;
+  daily: SavingsDay[];
+  topScripts: SavingsLeader[];
+  topWorkflows: SavingsLeader[];
+  routingSavedUsd: number;
+  dreamingCostUsd?: number;
+  calibration?: { samples: number; medianUsd: number };
+};
+
+export function savingsRequest(input: unknown): SavingsRequest {
+  const { baseline = "regular", days = 30 } = (input ?? {}) as SavingsRequest;
+  if (!savingsPresets.includes(baseline) || !savingsWindows.includes(days)) throw new Error("Invalid savings window or baseline");
+  return { baseline, days };
+}

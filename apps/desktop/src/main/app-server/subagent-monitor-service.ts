@@ -511,11 +511,13 @@ export class SubAgentMonitorService {
     this.routing = dependencies.routing;
   }
 
-  private async monitorModel(backend: AppServerBackendKind, threadId: string, model?: string, reasoningEffort?: string) {
+  private monitorRoute(backend: AppServerBackendKind, threadId: string, model?: string, reasoningEffort?: string) {
     const settings = { model, reasoningEffort };
-    return await this.routing?.route({
-      backend, threadId, routing: { callerKind: "subagent", stepKind: "subagent", role: "monitor" },
-    }, settings) ?? settings;
+    const request = { backend, threadId, routing: { callerKind: "subagent", stepKind: "subagent", role: "monitor" } } as const;
+    return {
+      model: async () => await this.routing?.route(request, settings) ?? settings,
+      accepted: (turn: { threadId: string; turnId: string }) => this.routing?.accepted(request, { backend, ...turn }),
+    };
   }
 
   taskMonitorWakesTripped(parent: MonitorParent): boolean {
@@ -5727,13 +5729,15 @@ export class SubAgentMonitorService {
         threadId: thread.threadId, origin: buildTaskMonitorPromptOrigin(params.causalContext) });
       let turn: { threadId: string; turnId: string };
       const backend = params.context.backend;
+      const route = this.monitorRoute(backend, thread.threadId, params.runtimeModel, reasoningEffort);
       try {
         turn = await this.host().threadStarts.admit({ backend, threadId: thread.threadId }, async () => await this.host().startAcpTurn({
           backend,
           threadId: thread.threadId,
           input: [{ type: "text", text: params.prompt }],
-          ...await this.monitorModel(backend, thread.threadId, params.runtimeModel, reasoningEffort),
+          ...await route.model(),
         }), cwd);
+        route.accepted(turn);
         this.host().bindStartingTurnOrigin(startingOrigin, turn);
         await this.host().persistStartingTurnOrigin(startingOrigin);
       } finally {
@@ -5779,6 +5783,7 @@ export class SubAgentMonitorService {
     };
     let turn: { threadId: string; turnId: string };
     try {
+      const route = this.monitorRoute("codex", thread.threadId, params.preferredModel, params.preferredReasoningEffort);
       turn = await this.startCodexTaskMonitorTurn({
         causalContext: params.causalContext,
         threadId: thread.threadId,
@@ -5789,7 +5794,7 @@ export class SubAgentMonitorService {
           input: [{ type: "text", text: params.prompt }],
           ...(cwd ? { cwd } : {}),
           approvalPolicy: modeSettings.approvalPolicy,
-          ...await this.monitorModel("codex", thread.threadId, params.preferredModel, params.preferredReasoningEffort),
+          ...await route.model(),
           approvalsReviewer: modeSettings.approvalsReviewer,
           sandbox: modeSettings.sandbox,
           ...(sourceOverlay?.codexEnvironmentRuntime
@@ -5800,6 +5805,7 @@ export class SubAgentMonitorService {
             : {}),
         }), cwd),
         afterStart: (startedTurn) => {
+          route.accepted(startedTurn);
           this.context.turnState.registerTurn(
             { backend: "codex", threadId: startedTurn.threadId, turnId: startedTurn.turnId },
           );
@@ -6444,6 +6450,8 @@ export class SubAgentMonitorService {
           threadId: record.monitorThreadId, origin: buildTaskMonitorPromptOrigin(record.causalContext) });
         let turn: { threadId: string; turnId: string };
         const { backend, monitorThreadId } = record;
+        const route = this.monitorRoute(backend, monitorThreadId, record.runtimeModel,
+          record.preferredReasoningEffort === "provider-default" ? undefined : record.preferredReasoningEffort);
         try {
           turn = await this.host().threadStarts.admit({ backend, threadId: monitorThreadId }, async () => await this.host().startAcpTurn({
             backend,
@@ -6458,9 +6466,9 @@ export class SubAgentMonitorService {
                 }),
               },
             ],
-            ...await this.monitorModel(backend, monitorThreadId, record.runtimeModel,
-              record.preferredReasoningEffort === "provider-default" ? undefined : record.preferredReasoningEffort),
+            ...await route.model(),
           }), record.cwd);
+          route.accepted(turn);
           this.host().bindStartingTurnOrigin(startingOrigin, turn);
           record.monitorTurnId = turn.turnId;
           record.lastActivityAt = Date.now();
@@ -6484,6 +6492,7 @@ export class SubAgentMonitorService {
       // messaging turn carries that turn's origin, so its tool calls stay
       // gated by the messaging user's role.
       const monitorThreadId = record.monitorThreadId;
+      const route = this.monitorRoute("codex", monitorThreadId, record.preferredModel, record.preferredReasoningEffort);
       await this.startCodexTaskMonitorTurn({
         causalContext: record.causalContext,
         threadId: monitorThreadId,
@@ -6503,7 +6512,7 @@ export class SubAgentMonitorService {
           ],
           ...(record.cwd ? { cwd: record.cwd } : {}),
           approvalPolicy: modeSettings.approvalPolicy,
-          ...await this.monitorModel("codex", monitorThreadId, record.preferredModel, record.preferredReasoningEffort),
+          ...await route.model(),
           approvalsReviewer: modeSettings.approvalsReviewer,
           sandbox: modeSettings.sandbox,
           ...(overlay?.codexEnvironmentRuntime
@@ -6511,6 +6520,7 @@ export class SubAgentMonitorService {
             : {}),
         }), record.cwd),
         afterStart: (turn) => {
+          route.accepted(turn);
           record.monitorTurnId = turn.turnId;
           record.lastActivityAt = Date.now();
         },

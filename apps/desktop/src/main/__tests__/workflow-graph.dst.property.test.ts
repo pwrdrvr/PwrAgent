@@ -21,6 +21,7 @@ function fixture(
   const saves: WorkflowRun["status"][] = [];
   let checkpoint: WorkflowRun;
   const store: WorkflowStore = {
+    admitTurn() {},
     write(value) { return String(files.push(value) - 1); },
     read(key) { return files[Number(key)]; },
     get(slug) { return graphs.find((g) => g.slug === slug)!; },
@@ -237,7 +238,7 @@ it("attributes nested turns to the shared root run, including its first step", a
   const child = graph({ id: "review", type: "agent_turn", target: { agent: "lead" },
     costUsd: 1, template: "review", timeoutMs: 1000 }, "child");
   const origins: unknown[] = [];
-  const f = fixture([parent, child], { action: async (_, __, ___, origin) => origins.push(origin) });
+  const f = fixture([parent, child], { action: async (_node, _args, _signal, _accepted, _step, origin) => origins.push(origin) });
   expect(await f.run()).toMatchObject({ status: "succeeded" });
   expect(origins).toEqual([{ runId: f.latest().id, slug: parent.slug, nodeId: "review" }]);
 });

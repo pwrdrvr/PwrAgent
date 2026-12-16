@@ -7,7 +7,7 @@ export type WorkflowAction =
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
   | ({ type: "agent_turn"; template: string; vars?: WorkflowData; costUsd: number } & (
-      | { target: { agent: string } }
+      | { target: { agent: string }; backend?: never; model?: never; reasoningEffort?: never; role?: never }
       | { target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string }
     ));
 

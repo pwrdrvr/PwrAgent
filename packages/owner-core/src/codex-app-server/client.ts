@@ -11797,6 +11797,7 @@ export class CodexAppServerClient {
   scheduleArchivedThreadMetadataRefresh(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
+    supersededMembershipRead?: Promise<unknown>,
   ): boolean {
     if (!this.initialized || this.pendingCloses > 0 || this.retired) return false;
     if (this.shouldDeferArchivedThreadMetadataRefresh(filter)) return true;
@@ -11808,7 +11809,7 @@ export class CodexAppServerClient {
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
     const serverGeneration = this.serverGeneration;
     const generation = this.archivedThreadListingGeneration;
-    setTimeout(() => {
+    const enqueue = () => setTimeout(() => {
       // A new display may already hold the reservation after an archive mutation.
       if (generation !== this.archivedThreadListingGeneration) return;
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
@@ -11823,6 +11824,10 @@ export class CodexAppServerClient {
         });
       });
     }, 0);
+    // Let reconciliation start a current walk before the display's timer.
+    // The display can join that walk or use the cache if it already finished.
+    if (supersededMembershipRead) void supersededMembershipRead.then(enqueue, enqueue);
+    else enqueue();
     return true;
   }
 

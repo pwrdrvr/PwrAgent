@@ -1,3 +1,4 @@
+import { isNavigationCursorExpired } from "./navigation-query-state";
 import { buildFederatedThreadRef, formatFederationPeerShortDisplayLabel } from "@pwragent/shared/contracts/federation";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -309,7 +310,7 @@ export async function readLocalNavigationArchiveGroups(params: {
   }
   const isRetryableCursorDrift = (error: unknown): boolean => (
     error instanceof BatchCursorDriftError
-    || (error instanceof Error && error.message.includes("[navigation_cursor_expired]"))
+    || isNavigationCursorExpired(error)
   );
 
   const readBatchPages = async (roots: NavigationIdentity[], viewer: boolean, token: string): Promise<NavigationQueryEntry[]> => {

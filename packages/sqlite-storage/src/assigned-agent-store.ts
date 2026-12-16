@@ -251,14 +251,14 @@ export class AssignedAgentStore {
     return typeof data === "string" ? JSON.parse(data) as string[] : undefined;
   }
 
-  start(edge: TaskEdge, clearPending?: () => void) {
+  start(edge: TaskEdge, onRecorded?: () => void) {
     const record = () => {
       this.state.raw.prepare("INSERT INTO task_edges VALUES (?, ?, ?, ?, ?, ?)")
         .run(taskKey(edge.child), edge.parent.backend, edge.parent.threadId, edge.child.backend, edge.child.threadId,
           JSON.stringify({ ...edge, ownerPid: process.pid }));
-      clearPending?.();
+      onRecorded?.();
     };
-    if (clearPending) this.state.raw.transaction(record).immediate();
+    if (onRecorded) this.state.raw.transaction(record).immediate();
     else record();
   }
 

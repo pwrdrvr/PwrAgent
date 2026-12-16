@@ -4385,6 +4385,11 @@ class DesktopAppServerService {
 
   private workflows?: WorkflowService;
 
+  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
+    if (!this.workflows) throw new Error("Dreaming requires an active profile.");
+    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
+  }
+
   private startWorkflows() {
     if (this.workflows || getAppStateMode() !== "active-profile") return;
     const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);

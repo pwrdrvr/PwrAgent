@@ -1,3 +1,5 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { navigationDiagnosticCause, navigationDiagnosticTrigger, safeNavigationDiagnosticTrigger, type NavigationDiagnosticCause } from "../../../shared/navigation-diagnostic-cause";
 import {
   createNavigationDiagnosticView, navigationDiagnosticOrigin, navigationDiagnosticPageShape, navigationListingDiagnostics,
@@ -401,7 +403,7 @@ export class NavigationWindowQueries {
     const matches = (state: NavigationPageState | undefined): boolean => state?.request.query.kind === "exact"
       && state.request.query.identities.length === 1 && navigationIdentitiesEqual(state.request.query.identities[0]!, selection);
     const withdrawn = (state: NavigationPageState | undefined): boolean => Boolean(state?.ancestryWithdrawn
-      || (state?.error && !navigationReadWasBusy(state.error)));
+      || (state?.error && !navigationReadWasBusy(state.error, state.errorCode)));
     if (matches(selected) && withdrawn(selected)) return undefined;
     if (!selectedResource?.restoredFromCache && matches(selected) && federationTargetsEqual(selected?.request.federationTarget, target)
       && selected?.page) {
@@ -626,7 +628,7 @@ export class NavigationWindowQueries {
     const previousValue = resource.value;
     const previous = previousValue.state.page;
     const bytes = this.activePageBytes + this.pageBytes(state.page) - this.pageBytes(previous);
-    if (bytes > MAX_RETAINED_BYTES) throw new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages.");
+    if (bytes > MAX_RETAINED_BYTES) throw retainedPageError();
     const nextValue: NavigationWindowResource = {
       ...previousValue,
       state,
@@ -735,7 +737,7 @@ export class NavigationWindowQueries {
       const preserveLoadingMore = Boolean(paging && paging.resumeKey === navigationResumeQueryKey(request));
       const resource: Resource = {
         requestKey, diagnosticResource: ++this.nextResource, token: `${this.prefix}:${this.nextResource}`,
-        value: { id, state: retained ? { ...retained.state, stale: true, error: undefined } : createNavigationPageState(request),
+        value: { id, state: retained ? { ...retained.state, stale: true, error: undefined, errorCode: undefined } : createNavigationPageState(request),
           loading: false, ...(preserveLoadingMore ? { loadingMore: true } : {}), restoredFromCache: Boolean(retained) },
         refreshAfterPending: false, invalidated: false, released: !this.visible, anchor: retained?.anchor ?? request.anchor,
         expandedRows: retained?.expandedRows,
@@ -1815,7 +1817,7 @@ export class NavigationWindowQueries {
         if (!this.api.getNavigationQueryPage) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
         const assertRetained = (next: NavigationPageState) => {
           const retainedBytes = this.activePageBytes - this.pageBytes(resource.value.state.page) + this.pageBytes(next.page);
-          if (retainedBytes > MAX_RETAINED_BYTES) throw new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages.");
+          if (retainedBytes > MAX_RETAINED_BYTES) throw retainedPageError();
         };
         // Rows already on screen are restored outside the saved-depth budget.
         const readPage = async (request: NavigationQueryRequest, restoringDisplayed = false, preceding?: RetainableState) => {
@@ -1905,8 +1907,8 @@ export class NavigationWindowQueries {
             // One row over the budget is the owner's own error to raise.
             if (rows <= 1) {
               throw Object.assign(
-                new Error("[navigation_item_too_large] Navigation page exceeds the bounded response size."),
-                { code: "navigation_item_too_large" },
+                new Error("Navigation page exceeds the bounded response size."),
+                { code: WireErrorCode.ERR_ITEM_TOO_LARGE },
               );
             }
             navigationListingDiagnostics.record({ ...this.diagnostic, phase: "retry", logical: diagnostic.logical, attempt: diagnostic.attempt, retry: "page-budget" });
@@ -2225,4 +2227,11 @@ export class NavigationWindowQueries {
     this.publish();
     this.listeners.clear();
   }
+}
+
+
+function retainedPageError() {
+  return Object.assign(new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages."), {
+    code: WireErrorCode.ERR_OVERLOADED_BUSY, detail_code: retainedPageBudgetDetail,
+  });
 }

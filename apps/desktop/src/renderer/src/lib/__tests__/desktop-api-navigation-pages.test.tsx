@@ -1,3 +1,5 @@
+import { navigationBridgeReads } from "../../../../shared/navigation-ipc-result";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { NavigationQueryPage, NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
@@ -97,4 +99,38 @@ it("expands the compact plan once for every listener of a frozen desktop API", (
   expect(onAgentEventFrame).toHaveBeenCalledTimes(1);
   detach();
   expect(stop).toHaveBeenCalledTimes(1);
+});
+
+it.each(["getNavigationQueryPage", "getNavigationSelectedDetail", "getNavigationQueueProjection",
+  "getNavigationLaunchpadConfig"] as const)("restores %s failures after the frozen bridge", async (key) => {
+  const error = { code: WireErrorCode.ERR_CURSOR_EXPIRED, message: "[navigation_busy] misleading",
+    retryable: true, detail_code: 42, retry_after_ms: 11 };
+  const failure = { ok: false as const, error, instanceId: "peer" };
+  const preload = navigationBridgeReads(async () => failure);
+  // Model the bridge copying only standard Error fields on rejection.
+  const read = async () => {
+    try {
+      return Object.freeze(structuredClone(await preload.navigationResults[key](request as never)));
+    } catch (cause) {
+      throw new Error(String(cause), { cause });
+    }
+  };
+  expose(Object.freeze({ ...preload, navigationResults: Object.freeze({ [key]: read }) }));
+  const api = getDesktopApi()!;
+  expect(api[key]).toBe(api[key]);
+  await expect(api[key]!(request as never)).rejects.toMatchObject({ ...error, instanceId: "peer" });
+});
+
+it("unwraps successful pages before expanding remote owner fields", async () => {
+  expose({ getNavigationQueryPage: vi.fn().mockResolvedValue({ ok: true, value: page }) });
+  const filled = await getDesktopApi()!.getNavigationQueryPage!(request);
+  expect(filled.entries[0]?.row.ref.ownerInstanceId).toBe("peer");
+});
+
+it.each(["getNavigationQueryPage", "getNavigationSelectedDetail", "getNavigationQueueProjection",
+  "getNavigationLaunchpadConfig"] as const)("returns the payload directly to window.pwragent.%s callers", async (key) => {
+  const invoke = vi.fn().mockResolvedValue({ ok: true, value: page });
+  const preload = Object.freeze(navigationBridgeReads(invoke));
+  expect(await preload[key](request as never, "direct")).toEqual(page);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith({ method: "backend." + key, params: request }, "direct");
 });

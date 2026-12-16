@@ -1,4 +1,6 @@
 import { ASSIGNED_AGENT_SCHEMA, TASK_HANDOFF_SCHEMA } from "./assigned-agent-store";
+import { AUTOMATION_SAVINGS_SCHEMA, expireSavingsSql } from "./automation-savings-store";
+import { savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
 import { WORKFLOW_GRAPH_SCHEMA } from "./workflow-graph-store";
 import { SCRIPT_SCHEMA } from "./script-store";
 import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
@@ -2644,6 +2646,12 @@ export class StateDb {
       this.db
         .prepare("DELETE FROM browse_sessions WHERE expires_at < ?")
         .run(now);
+      // Probe the time index after acquiring the writer lock. An idle sweep
+      // should not issue a savings DELETE or upgrade a stale read snapshot.
+      const cutoff = savingsWindowStart(now, 90);
+      if (this.db.prepare("SELECT 1 FROM automation_savings WHERE at < ? LIMIT 1").get(cutoff)) {
+        this.db.prepare(expireSavingsSql).run(cutoff);
+      }
       this.db
         .prepare("DELETE FROM pending_intents WHERE expires_at < ?")
         .run(now);
@@ -3365,6 +3373,10 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
       db.exec("ALTER TABLE assigned_waiters ADD COLUMN caller TEXT");
     }
     db.exec("CREATE INDEX IF NOT EXISTS assigned_waiter_caller ON assigned_waiters(caller)");
+    if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
+      db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    db.exec(AUTOMATION_SAVINGS_SCHEMA);
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.
@@ -5005,6 +5017,7 @@ function tableColumnExists(
     | "automations"
     | "factory_publications"
     | "factory_standing_jobs"
+    | "factory_workflow_runs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -5121,6 +5134,7 @@ function readTableInfo(
     | "automations"
     | "factory_publications"
     | "factory_standing_jobs"
+    | "factory_workflow_runs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -5162,6 +5176,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
     case "factory_standing_jobs":
       return db.prepare("PRAGMA table_info(factory_standing_jobs)").all() as Array<{ name: string }>;
+    case "factory_workflow_runs":
+      return db.prepare("PRAGMA table_info(factory_workflow_runs)").all() as Array<{ name: string }>;
     case "pr_lookup_cache":
       return db.prepare("PRAGMA table_info(pr_lookup_cache)").all() as Array<{
         name: string;

@@ -176,6 +176,7 @@ export default defineConfig(({ command }) => {
             "chromium-trace-worker": resolve(desktopRoot, "src/main/diagnostics/chromium-trace-worker.ts"),
             "chromium-trace-utility": resolve(desktopRoot, "src/main/shell/diagnostics/chromium-trace-utility.ts"),
             "file-outline-worker": resolve(desktopRoot, "src/main/file-outline/file-outline-worker.ts"),
+            "automation-savings-worker": resolve(desktopRoot, "src/main/storage/automation-savings-worker.ts"),
             "storage-maintenance-worker": resolve(desktopRoot, "src/main/state/storage-maintenance-worker.ts"),
             "claude-session-reader-worker": resolve(desktopRoot, "src/main/claude/claude-session-reader-worker.ts"),
             "mcp-connection-bridge": resolve(

@@ -336,6 +336,10 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupReads.generation(backend);
   }
 
+  get supersededCodexArchiveMembershipRead(): Promise<unknown> | undefined {
+    return this.archiveCleanupReads.supersededRead("codex");
+  }
+
   invalidateNonCodexArchiveCleanupReads(): void {
     this.archiveCleanupReads.invalidateExcept("codex");
   }

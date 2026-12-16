@@ -160,9 +160,10 @@ export class HeadlessAutomationTurns {
             overlay,
           )
         : undefined);
-    const modelSettings = await this.routing?.route({
+    const request = {
       backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
-    }, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
+    };
+    const modelSettings = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,
@@ -261,6 +262,7 @@ export class HeadlessAutomationTurns {
       for (const registration of mcp?.registrations ?? []) registration.revoke();
       throw error;
     }
+    this.routing?.accepted(request, { backend: params.backend, threadId: turn.threadId, turnId: turn.turnId });
     backendRegistryLog.info("automation headless turn started", {
       agentThreadId: params.agentThreadId,
       automationName: params.automationName,

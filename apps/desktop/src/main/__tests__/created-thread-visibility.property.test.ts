@@ -280,6 +280,98 @@ it("pins a child only when the owner can establish it renders outside its parent
   ), { numRuns: 8 });
 });
 
+/**
+ * A peer agent's `create_instance_thread` names its own thread as the
+ * grouping parent. That parent renders in this owner's list only as a remote
+ * pin; without one, the child is a top-level row here and follows the root
+ * rule, or it disappears into a collapsed Unpinned section (PWR-568 M4 Quinn
+ * Timer Lab, Scratch, on the M4).
+ */
+async function assertPeerParentPlacement(parentPinnedHere: boolean): Promise<void> {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const temp = createTempStateDb("pwragent-peer-parent-visibility-");
+  const db = StateDb.open(temp.dbPath);
+  const store = new SqliteOverlayStore(db);
+  const directoryPath = expectedDir(path.join(os.tmpdir(), "example-peer-child-project"));
+  const directoryKey = `directory:${directoryPath}`;
+  const peerParent = { backend: "codex" as const, instanceId: "peer-instance", threadId: "peer-parent" };
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }),
+    overlayStore: store,
+  });
+  try {
+    await store.setThreadPin({ backend: "codex", threadId: "existing-pin", pinnedRank: "1024" });
+    await store.setDirectoryThreadsCollapsed({ directoryKey, collapsed: true });
+    if (parentPinnedHere) {
+      await store.addRemoteThreadPin({ ref: buildFederatedThreadRef(peerParent), instanceLabel: "Peer" });
+    }
+    const { result, writes } = await measureSqliteWrites(() => registry.startThread({
+      backend: "codex", cwd: directoryPath,
+      parentThreadId: peerParent.threadId, parentThreadBackend: "codex", parentThreadInstanceId: peerParent.instanceId,
+    }));
+    if (!parentPinnedHere) {
+      expectSqliteWriteBudget({
+        scenario: "peer-parent-collapsed-project-thread-creation",
+        note: "A peer agent's new thread into a collapsed project, with its parent link and automatic pin. At 100 starts/day, about 7 MB/day. No idle writes.",
+        writes,
+      });
+    }
+    const child = await store.getThreadOverlayState({ backend: "codex", threadId: result.threadId });
+    expect(child?.parentThreadInstanceId).toBe(peerParent.instanceId);
+    expect(Boolean(child?.pinnedRank)).toBe(!parentPinnedHere);
+    expect(result.pinnedRank).toBe(child?.pinnedRank);
+  } finally {
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+    vi.unstubAllEnvs();
+  }
+}
+
+it("pins a child of a peer's thread into a collapsed project when that parent does not render here", async () => {
+  await assertPeerParentPlacement(false);
+});
+
+it("leaves a child of a peer's thread unpinned when this owner renders the parent", async () => {
+  await assertPeerParentPlacement(true);
+});
+
+it("treats a parent named by this owner's own instance id as local", async () => {
+  const temp = createTempStateDb("pwragent-own-instance-parent-visibility-");
+  const db = StateDb.open(temp.dbPath);
+  const store = new SqliteOverlayStore(db);
+  const directoryPath = expectedDir(path.join(os.tmpdir(), "example-own-instance-project"));
+  const directoryKey = `directory:${directoryPath}`;
+  const linkedDirectories = [{ id: directoryPath, kind: "local" as const, label: "project", path: directoryPath }];
+  const threads: AppServerThreadSummary[] = ["existing-root", "parent"].map((id) => ({
+    id, source: "codex", title: id, titleSource: "explicit", linkedDirectories,
+  }));
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads }),
+    overlayStore: store,
+  });
+  registry.setLocalFederationInstanceId(() => "this-instance");
+  try {
+    await store.setThreadPin({ backend: "codex", threadId: "existing-root", pinnedRank: "1024" });
+    registry.rememberNavigationVisibilityIndex(store.readNavigationQueryIndex({ backend: "all", threads }));
+    await store.setDirectoryThreadsCollapsed({ directoryKey, collapsed: true });
+    const result = await registry.startThread({
+      backend: "codex", cwd: directoryPath,
+      parentThreadId: "parent", parentThreadBackend: "codex", parentThreadInstanceId: "this-instance",
+    });
+    const child = await store.getThreadOverlayState({ backend: "codex", threadId: result.threadId });
+    const parent = await store.getThreadOverlayState({ backend: "codex", threadId: "parent" });
+    // The parent renders here, so its group is revealed and the nested child
+    // never takes a pin it has no control to remove.
+    expect({ childPin: child?.pinnedRank, parentPinned: Boolean(parent?.pinnedRank) })
+      .toEqual({ childPin: undefined, parentPinned: true });
+  } finally {
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  }
+});
+
 async function checkCreationWithHiddenRoot(mode: "child-of-settled" | "wake-before-acceptance") {
   const temp = createTempStateDb("pwragent-hidden-root-creation-");
   const db = StateDb.open(temp.dbPath);

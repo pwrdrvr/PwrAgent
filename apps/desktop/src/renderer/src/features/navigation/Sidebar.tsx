@@ -1920,7 +1920,7 @@ function SidebarContent(props: SidebarProps) {
   const directoryIndexHasNextCursor = Boolean(directoryIndexResource?.state.page?.nextCursor);
   const directoryIndexLoadingMore = Boolean(directoryIndexResource?.loadingMore);
   const listPagerKey = listResources
-    .filter((resource) => !isNavigationPeerUnavailable(resource.state.error))
+    .filter((resource) => !isNavigationPeerUnavailable(resource.state.error, resource.state.errorCode))
     .flatMap((resource) => {
       if (resource.state.rebaselineRequired) return [`${resource.id}\u0000reload\u00000`];
       const entries: string[] = [];

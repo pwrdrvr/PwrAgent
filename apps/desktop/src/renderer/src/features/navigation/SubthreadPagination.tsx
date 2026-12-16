@@ -82,7 +82,7 @@ export function renderSubthreadPages(
   pagedNavigation: ReturnType<typeof useBoundedNavigationWindow> | undefined,
 ): ReactElement[] {
   return subthreadPageResources(parent, pagedNavigation?.resources)
-    .filter((resource) => !isNavigationPeerUnavailable(resource.state.error))
+    .filter((resource) => !isNavigationPeerUnavailable(resource.state.error, resource.state.errorCode))
     .map((resource) => (
       <SubthreadPagination key={resource.id} resource={resource} pagedNavigation={pagedNavigation} />
     ));

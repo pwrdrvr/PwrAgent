@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
+import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import { taskPhase, type AgentDefinition, type TaskActor, type TaskEdge, type TaskThread } from "@pwragent/shared/assigned-agents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { PromptValues } from "@pwragent/shared/prompt-template";
@@ -14,6 +15,7 @@ import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage"
 
 type Outcome = { status: string; text: string; failure?: TaskEdge["failure"] };
 type Receive = (id: string, outcome: Outcome | string) => void;
+type WorkflowDispatch = { origin: NonNullable<TaskEdge["workflow"]>; accepted: (turn: WorkflowActor) => void };
 
 // Persist an allowlisted reason only. Backends can echo task content in
 // error messages, even when the failure is a simple rate limit.
@@ -106,7 +108,7 @@ export class DesktopAssignedAgents {
   };
 
   dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
-    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: TaskEdge["workflow"]) {
+    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch) {
     const signal = cancellation ? AbortSignal.any([this.shutdown.signal, cancellation]) : this.shutdown.signal;
     const project = this.project(actor);
     const projectKey = scope === "profile" ? undefined : project;
@@ -166,11 +168,12 @@ export class DesktopAssignedAgents {
           }, callerKind === "workflow" ? "automation" : "agent");
           if (turn === "busy") return turn;
           return {
-            parent: actor, child: { ...ref, turnId: turn.turnId }, workflow, roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
+            parent: actor, child: { ...ref, turnId: turn.turnId }, workflow: workflow?.origin,
+            roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
             model: agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
           };
-        });
+        }, workflow?.accepted);
       },
     }, signal);
   }
@@ -214,7 +217,7 @@ export class DesktopAssignedAgents {
   }
 
   private async observe(ref: TaskThread, signal: AbortSignal, isolatedParent: TaskThread | undefined,
-    start: () => Promise<TaskEdge | "busy">) {
+    start: () => Promise<TaskEdge | "busy">, accepted?: WorkflowDispatch["accepted"]) {
     // Codex emits its answer separately, sometimes before start resolves.
     // Keep only the last completed message for each pending turn, in memory.
     const answers = new Map<string, string>();
@@ -245,7 +248,12 @@ export class DesktopAssignedAgents {
       // must leave the observer and admission in place until its terminal.
       let recordingError: Error | undefined;
       try {
-        this.store.start(edge, clearPending);
+        // Record the workflow receipt with the accepted turn, before
+        // waiting for its terminal or granting another singleton ticket.
+        this.store.start(edge, accepted ? () => {
+          accepted({ ...ref, turnId: edge.child.turnId! });
+          clearPending?.();
+        } : clearPending);
         clearPending = undefined;
       } catch (cause) {
         const detail = cause instanceof Error ? cause.message : "storage unavailable";

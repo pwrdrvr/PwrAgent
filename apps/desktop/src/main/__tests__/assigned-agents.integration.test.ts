@@ -85,6 +85,9 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     const router = resolveAgentToolCatalogs({ workflowHandler: workflow.handle, assignedAgentHandler: host.assignedAgents.handle })
       .find((catalog) => catalog.id === "automation_inspection")!.router;
     const call = (tool: string, args: Record<string, unknown>) => router.handleMcpToolCall({ ...actor, tool, args });
+    const receipts = (run: WorkflowRun) => db.raw.prepare(`
+      SELECT thread_id, turn_id, units FROM automation_savings WHERE kind='workflow' AND run_id=?
+    `).all(run.id);
     const measure = async (scenario: string, note: string, work: () => Promise<void>) => {
       const { writes } = await measureSqliteWrites(work);
       expectSqliteWriteBudget({ scenario, note, writes });
@@ -127,6 +130,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     });
     expect((await call("workflow_trigger", { slug: "test", input: {} })).isError).toBeFalsy();
     expect.soft(await finished.promise).toMatchObject({ status: "succeeded", exit: "done" });
+    expect.soft(receipts(await finished.promise)).toEqual([{ thread_id: "persistent", turn_id: "3", units: 1 }]);
     expect.soft(startTurn.mock.calls[2]).toMatchObject([{
       messageOrigin: { kind: "agent", sourceThread: { threadId: "manager" } },
     }, "automation"]);
@@ -203,6 +207,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     await measure("assigned-workflow", "Trigger a one-step inline workflow through terminal lineage and run checkpoints", async () => {
       expect((await call("workflow_trigger", { slug: "inline", input: {} })).isError).toBeFalsy();
       expect(await finished.promise).toMatchObject({ status: "succeeded" });
+      expect.soft(receipts(await finished.promise)).toEqual([{ thread_id: "temporary", turn_id: "inline", units: 1 }]);
       const inline = host.assignedAgents!.lineage(actor).root.children.find((node) => node.threadRef.threadId === "temporary");
       expect.soft(inline).toMatchObject({ status: "completed", navigable: false,
         workflow: { slug: "inline", nodeId: "step", status: "succeeded" } });
@@ -225,6 +230,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     expect((await call("workflow_trigger", { slug: "expire", input: {} })).isError).toBeFalsy();
     await started.promise;
     expect(await finished.promise).toMatchObject({ status: "failed", error: "timeout" });
+    expect.soft(receipts(await finished.promise)).toEqual([{ thread_id: "slow", turn_id: "expired", units: 0 }]);
     await new Promise<void>((resolve) => setImmediate(resolve));
     const expired = host.assignedAgents!.lineage(actor);
     expect.soft(expired.root.children.find((node) => node.threadRef.threadId === "slow"))

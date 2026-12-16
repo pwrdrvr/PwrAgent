@@ -1,3 +1,6 @@
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { renderSubthreadPages } from "../SubthreadPagination";
+import { navigationIdentityKey } from "../../../lib/navigation-query-state";
 import { readEvacuationUi, resetEvacuationUi } from "../../federation/evacuation-ui-store";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
@@ -941,16 +944,30 @@ describe("Sidebar", () => {
     expect(screen.getByRole("tab", { name: "Attention, 1 active thread, 0 threads to review" })).toBeInTheDocument();
   });
 
+  it("hides child pagers when a typed disconnection has opaque copy", () => {
+    const parent = { source: "codex", id: "parent" } as NavigationThreadSummary;
+    const id = "children:" + navigationIdentityKey({ backend: parent.source, threadId: parent.id });
+    const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } };
+    const state = { ...createNavigationPageState(request), error: "Opaque", errorCode: WireErrorCode.ERR_PEER_DISCONNECTED };
+    const resources = new Map([[id, { id, loading: false, state }]]);
+    const paged = { presentationReady: true, resources, directories: [], selectedDirectoryKeys: undefined, connected: true,
+      invalidate: vi.fn(), refresh: vi.fn(), loadMore: vi.fn(), rebaseline: vi.fn(), restart: vi.fn(), setVisibleAnchor: vi.fn() };
+    expect(renderSubthreadPages(parent, paged)).toHaveLength(0);
+    expect(renderSubthreadPages(parent, { ...paged, resources: new Map([[id, { id, loading: false,
+      state: { ...state, errorCode: WireErrorCode.ERR_OVERLOADED_BUSY } }]]) })).toHaveLength(1);
+  });
+
   it("leaves an offline peer out of the Drafts lens and reports read failures only as toasts", () => {
     const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } };
     const page = { ...navigationQueryFixture(request, { directories, threads: [] }), nextCursor: "next" };
-    const resource = (id: string, error: string) => ({ id, loading: false,
-      state: { ...createNavigationPageState(request), page, stale: true, error } });
+    const resource = (id: string, error: string, errorCode?: WireErrorCode) => ({ id, loading: false,
+      state: { ...createNavigationPageState(request), page, stale: true, error, errorCode } });
     render(<Sidebar backends={backends} browseMode="drafts" directories={directories}
       threads={[]} inboxThreads={[]} loading={false} creatingThread={undefined}
       selectedItemKey={undefined} onBrowseModeChange={() => undefined}
       onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} onSelectThread={() => undefined}
       pagedNavigation={{ presentationReady: true, resources: new Map([
+        ["drafts:opaque", resource("drafts:opaque", "Opaque", WireErrorCode.ERR_PEER_OFFLINE)],
         ["drafts:peer-offline", resource("drafts:peer-offline", "Federation peer peer-offline is not connected.")],
         ["drafts:peer-broken", resource("drafts:peer-broken", "Navigation owner exploded.")],
       ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
@@ -8108,10 +8125,11 @@ describe("Sidebar", () => {
       toJSON: () => ({}),
     }) as DOMRect;
     // Stuck under the header when clicked; back in its place after the
-    // collapse, 400px further up, since the rows below it are gone.
+    // collapse, 400px further up, since the rows below it are gone. Where it
+    // rests follows the scroll, as layout does.
     vi.spyOn(divider, "getBoundingClientRect")
       .mockReturnValueOnce(rectAt(26))
-      .mockReturnValue(rectAt(-374));
+      .mockImplementation(() => rectAt(-374 + 900 - scrollTop));
 
     await clickElement(divider);
     // The owner has not applied the collapse yet: nothing moves.

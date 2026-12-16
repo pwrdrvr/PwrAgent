@@ -1,3 +1,4 @@
+import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -15,6 +16,11 @@ import { getMainLogger } from "../log";
 import { isProcessAlive } from "../profile";
 import { ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
+import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { verifiedDraft, testDraft } from "./dreaming-controls";
+import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
 import { builtinWorkflows, workflowPrompts } from "./builtin-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
@@ -57,6 +63,39 @@ export class WorkflowService {
     for (const engine of this.active.values()) engine.suspend();
   }
 
+  private draftEnvironment() {
+    let catalog: ReturnType<DesktopBackendRegistry["readBackendModelOptions"]> | undefined;
+    return {
+      workflow: (slug: string) => this.store.get(slug),
+      catalog: () => catalog ??= this.host.readBackendModelOptions("codex"),
+    };
+  }
+
+  async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined): Promise<DreamingResult> {
+    workflowCheck(!this.stopped, "owner stopped");
+    const savings = this.store.savings();
+    if (request.action === "status" || request.action === "preview") return readDreaming(savings, request.action === "preview");
+    workflowCheck(request.action === "run" || request.action === "test" || request.action === "track", "action");
+    const { backend, threadId } = request.actor;
+    workflowCheck(isAppServerBackendKind(backend) && typeof threadId === "string" && threadId.length > 0, "agent");
+    const actor = { backend, threadId, turnId: randomUUID() };
+    await this.authorize(actor);
+    workflowCheck(!this.stopped, "owner stopped");
+    if (request.action === "run") {
+      this.trigger(actor, "dreaming", undefined, {});
+      return readDreaming(savings);
+    }
+    const { todoId } = request;
+    workflowCheck(typeof todoId === "string" && todoId.length > 0, "proposal");
+    const { draft, source, slug } = await verifiedDraft(readTodo(todoId), actor, this.draftEnvironment());
+    const test = await testDraft(draft, this.host.turnRouting);
+    if (request.action === "track") {
+      workflowCheck(test.passed && !this.stopped, "Test this draft before tracking.");
+      return { ...await readDreaming(savings, false, { id: todoId, source, slug }), test };
+    }
+    return { ...await readDreaming(savings), test };
+  }
+
   private async authorize(actor: WorkflowActor, args: WorkflowData = {}) {
     const mode = await this.host.resolveAgentCallerExecutionMode(actor);
     if (checkAgentAccessRequest(mode, { executionMode: "full-access" }) || mode !== "full-access"
@@ -73,6 +112,7 @@ export class WorkflowService {
     const version = args.version === undefined ? undefined : workflowNumber(args.version);
     const id = args.runId as string;
     switch (operation) {
+      case "automation_savings_summary": return readAutomationSavings(args, this.store.savings());
       case "workflow_list": return this.store.list();
       case "workflow_get": return this.store.get(workflowKey(args.slug), version);
       case "workflow_runs": return this.store.runs(actor, id);
@@ -156,12 +196,20 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal, origin) => {
+      action: async (node, args, signal, accepted, step, origin) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
           case "script": {
             let input = args;
+            if (node.slug === "dreaming-scan") {
+              const savings = this.store.savings();
+              const started = Date.now();
+              const { preview, evaluations } = await readDreaming(savings, true);
+              signal.throwIfAborted();
+              if (step.slug === "dreaming") savings.finishStudies(evaluations, started);
+              input = { signals: preview!.candidates };
+            }
             if (node.slug === "workflow-preflight") {
               workflowCheck(typeof args.prUrl === "string" && args.prUrl, "PR URL");
               const { pr } = await this.observe(actor, {
@@ -170,11 +218,16 @@ export class WorkflowService {
               workflowCheck(pr, "selected PR attachment");
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
-            return this.scripts.workflow(actor, node.slug, input, signal);
+            const output = await this.scripts.workflow(actor, node.slug, input, signal);
+            return node.slug === "dreaming-select" ? dreamingCards(output, actor, this.draftEnvironment()) : output;
           }
-          case "decision": return this.host.callScriptTool(actor, "decisions_invoke", args, signal);
+          case "decision": {
+            const request = step.slug === "dreaming" && step.node === "classify"
+              ? dreamingDecision(args.inputs) : args;
+            return this.host.callScriptTool(actor, "decisions_invoke", request, signal);
+          }
           case "tool":
-            if (node.name === "start_review") return this.review(actor, args, signal);
+            if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
             const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, true);
@@ -186,7 +239,8 @@ export class WorkflowService {
             const assigned = this.host.assignedAgents;
             if (node.target) {
               workflowCheck(assigned, "assigned agent service");
-              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined, origin);
+              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined,
+                { origin, accepted });
             }
             const cwd = await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
@@ -201,11 +255,16 @@ export class WorkflowService {
                 automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
                 routing: { callerKind: "workflow", role: node.role, stepKind: node.role },
               });
-              child = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
-              assigned?.store.start({ parent: actor, child, workflow: origin, title: node.template, roleSlug: node.role, model: node.model,
-                agentMode: "isolated", navigable: node.backend !== "codex" && node.backend !== "claude",
-                status: "running", startedAt });
-              return child;
+              const target = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+              if (assigned) {
+                assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
+                  model: node.model, agentMode: "isolated", navigable: node.backend !== "codex" && node.backend !== "claude",
+                  status: "running", startedAt }, () => accepted(target));
+              } else {
+                accepted(target);
+              }
+              child = target;
+              return target;
             }, ({ backend, notification }) => {
               if (backend !== node.backend || notification.method !== "thread/turnQueue/updated") return;
               const p = notification.params;
@@ -281,7 +340,7 @@ export class WorkflowService {
     });
   }
 
-  private async review(actor: WorkflowActor, args: WorkflowData, signal: AbortSignal) {
+  private async review(actor: WorkflowActor, args: WorkflowData, signal: AbortSignal, accepted: (target: WorkflowActor) => void) {
     const { base, prUrl, headSha, baseRefName } = workflowObject(args, ["base", "prUrl", "headSha", "baseRefName"]);
     workflowCheck(typeof base === "string" && base.length, "review base");
     let expected: { prUrl: string; headSha: string; baseRefName: string } | undefined;
@@ -293,6 +352,8 @@ export class WorkflowService {
     }
     return this.terminal(JSON.stringify([actor.backend, actor.threadId]), signal, async () => {
       const review = await this.host.workflowReview(actor, base, signal, expected);
+      // Managed review usage is published under the parent backend.
+      accepted({ backend: actor.backend, threadId: review.reviewThreadId, turnId: review.turnId });
       return { backend: review.backend, threadId: review.reviewThreadId, turnId: review.turnId };
     }, ({ backend, notification }, turnId) => {
       if (backend !== actor.backend || (notification.method !== "item/completed"
