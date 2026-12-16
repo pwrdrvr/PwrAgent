@@ -121,6 +121,7 @@ import {
   normalizeGrokBillingStatus,
   type AcpProviderStatus,
 } from "./acp-provider-status.js";
+import { OPENCODE_SESSION_SIGNAL_METHOD } from "./opencode-session-plugin.js";
 import {
   isGenericShellToolTitle,
   readAcpMcpToolName,
@@ -496,7 +497,9 @@ type AcpActiveTurn = {
   sentAgentMemory?: boolean;
   sentWorkspaceContext?: boolean;
   cancelBeforePrompt?: () => void;
-  onTerminalUpdate?: () => void;
+  onTerminalUpdate?: (error?: Error) => void;
+  openCodeProviderError?: Error;
+  openCodeRetrySignals?: Set<string>;
   terminalResponseGraceStarted?: boolean;
   terminalResponseGraceTimer?: ReturnType<typeof setTimeout>;
   turnId: string;
@@ -726,6 +729,7 @@ export class AcpAgentClient {
    * until session/close, so `closeIdleSessions` releases quiet ones.
    */
   private readonly sessionLastActivityAt = new Map<string, number>();
+  private readonly openCodeSummaryMessages = new Set<string>();
   /**
    * The context fill each session last reported live in `usage_update`, with
    * the agent session that reported it: a thread bound to a new agent session
@@ -862,6 +866,10 @@ export class AcpAgentClient {
     });
     this.unsubscribe = this.options.transport.onNotification((method, params) => {
       if (this.dialect.id === "grok" && (this.disposed || this.disconnected)) return;
+      if (method === OPENCODE_SESSION_SIGNAL_METHOD && this.options.backendId === "acp:opencode") {
+        this.applyOpenCodeSessionSignal(params);
+        return;
+      }
       if (method === "session/update") {
         this.applySessionUpdate(params);
         return;
@@ -3456,7 +3464,7 @@ export class AcpAgentClient {
             : undefined;
           throw activeTurn.openCodeSteerFailure;
         }
-        const responseError = this.promptResponseError(sessionId, result)
+        const responseError = activeTurn.openCodeProviderError ?? this.promptResponseError(sessionId, result)
           ?? openCodeSteerResults.reduce<Error | undefined>(
             (first, steerResult) => first ?? this.promptResponseError(sessionId, steerResult),
             undefined,
@@ -4147,6 +4155,80 @@ export class AcpAgentClient {
     return this.sessionLoadReplays.has(this.protocolSessionIdFor(sessionId));
   }
 
+  private applyOpenCodeSessionSignal(params: Record<string, unknown>): void {
+    const protocolSessionId = readStringValue(params, "sessionId");
+    if (!protocolSessionId || this.disposed || this.disconnected) return;
+    const sessionId = this.appSessionIdFor(protocolSessionId);
+    if (this.protocolSessionIdFor(sessionId) !== protocolSessionId) return;
+    const turn = this.activeTurns.get(sessionId);
+    if (params.kind === "summary") {
+      const messageId = readStringValue(params, "messageId");
+      if (!messageId) return;
+      const key = `${protocolSessionId}:${messageId}`;
+      if (this.openCodeSummaryMessages.has(key)) return;
+      if (this.openCodeSummaryMessages.size >= 1_024) {
+        const oldest = this.openCodeSummaryMessages.values().next().value;
+        if (oldest !== undefined) this.openCodeSummaryMessages.delete(oldest);
+      }
+      this.openCodeSummaryMessages.add(key);
+      if (turn?.promptDispatched) {
+        this.applySessionUpdate({ sessionId: protocolSessionId, update: { kind: "auto_compact_started" } });
+      }
+      return;
+    }
+    if (!turn?.promptDispatched || turn.openCodeProviderError) return;
+    if (params.kind === "compacted") {
+      this.applySessionUpdate({ sessionId: protocolSessionId, update: { kind: "auto_compact_completed" } });
+      return;
+    }
+    if (params.kind === "retry") {
+      // A fresh model request can also start at attempt one. OpenCode's
+      // scheduled retry time distinguishes it from a redelivered notice.
+      if (typeof params.next === "number" && Number.isSafeInteger(params.next)
+        && typeof params.attempt === "number" && Number.isSafeInteger(params.attempt)) {
+        const retries = turn.openCodeRetrySignals ??= new Set();
+        const key = `${params.attempt}:${params.next}`;
+        if (retries.has(key)) return;
+        if (retries.size === 32) {
+          const oldest = retries.values().next().value;
+          if (oldest !== undefined) retries.delete(oldest);
+        }
+        retries.add(key);
+      }
+      this.applySessionUpdate({
+        sessionId: protocolSessionId,
+        update: {
+          kind: "retry_state",
+          attempt: params.attempt,
+          reason: params.reason === "free-usage-limit"
+            ? "OpenCode reported that the model's free usage limit was reached."
+            : "OpenCode is retrying the model request.",
+        },
+      });
+      return;
+    }
+    if (params.kind !== "failure") return;
+    let message: string;
+    switch (params.reason) {
+      case "free-usage-limit":
+        message = "OpenCode reported that the model's free usage limit was reached.";
+        break;
+      case "rate-limit":
+        message = "OpenCode reported a provider rate limit.";
+        break;
+      case "provider-auth":
+        message = "OpenCode reported that the provider rejected authentication or access.";
+        break;
+      case "provider-request":
+        message = "OpenCode reported that the provider request failed.";
+        break;
+      default:
+        return;
+    }
+    turn.openCodeProviderError = new Error(message);
+    turn.onTerminalUpdate?.(turn.openCodeProviderError);
+  }
+
   private applySessionUpdate(params: Record<string, unknown>): void {
     const protocolSessionId =
       typeof params.sessionId === "string" ? params.sessionId : undefined;
@@ -4158,6 +4240,10 @@ export class AcpAgentClient {
       return;
     }
     const optionUpdateKind = readUpdateKind(update);
+    if (this.options.backendId === "acp:opencode" && optionUpdateKind === "agent_message_chunk") {
+      const messageId = readStringValue(update, "messageId");
+      if (messageId && this.openCodeSummaryMessages.has(`${protocolSessionId}:${messageId}`)) return;
+    }
     if (optionUpdateKind === "tool_call" || optionUpdateKind === "tool_call_update") {
       update = canonicalAntigravityMcpCall(update, this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias);
     }
@@ -4272,7 +4358,11 @@ export class AcpAgentClient {
       )
     ) {
       if (activeTurn) activeTurn.compacted = true;
-      this.clearDeliveredPromptInstructions(sessionId);
+      // OpenCode cannot start another prompt until this turn settles. Fold
+      // the receipt change into its existing idle write.
+      if (!activeTurn || this.options.backendId !== "acp:opencode") {
+        this.clearDeliveredPromptInstructions(sessionId);
+      }
     }
     if (isProviderTranscriptReplayUpdate(update)) {
       if (loadState) {
@@ -6567,7 +6657,7 @@ export class AcpAgentClient {
     };
     const terminalResponseGuard = new Promise<never>((_resolve, reject) => {
       if (!activeTurn || activeTurn.turnId !== params.turnId) return;
-      activeTurn.onTerminalUpdate = () => {
+      activeTurn.onTerminalUpdate = (error) => {
         if (activeTurn.terminalResponseGraceStarted || this.disposed) return;
         activeTurn.terminalResponseGraceStarted = true;
         const timer = setTimeout(() => {
@@ -6578,7 +6668,8 @@ export class AcpAgentClient {
           if (this.disposed || this.activeTurns.get(params.sessionId) !== activeTurn) return;
           const displayName = this.options.agentDisplayName?.trim() || "ACP agent";
           reject(new AcpPromptNotClosedError(
-            `${displayName} reported that the turn ended, but its ACP prompt request did not close. The provider connection may be unavailable.`,
+            error?.message
+              ?? `${displayName} reported that the turn ended, but its ACP prompt request did not close. The provider connection may be unavailable.`,
           ));
         }, ACP_TERMINAL_RESPONSE_GRACE_MS);
         timer.unref?.();
@@ -6766,7 +6857,8 @@ export class AcpAgentClient {
     // another per-turn commit.
     this.updateSessionStatus(sessionId, "idle", this.now(), {
       workspaceContextDelivered: options.workspaceContextDelivered,
-      clearAgentInstructionsDigest: options.clearAgentInstructionsDigest,
+      clearAgentInstructionsDigest: options.clearAgentInstructionsDigest
+        || (this.options.backendId === "acp:opencode" && activeTurn?.compacted),
       deliveredAgentInstructions: options.acceptAgentInstructions && !activeTurn?.compacted
         ? activeTurn?.pendingAgentInstructionsReceipt : undefined,
     });

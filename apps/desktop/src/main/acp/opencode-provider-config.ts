@@ -43,6 +43,7 @@ import type {
   OpenCodeSkippedVaultKey,
 } from "@pwragent/shared/contracts/backend";
 import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
+import { buildOpenCodeSessionPluginSource, OPENCODE_SESSION_PLUGIN_FILENAME } from "./opencode-session-plugin.js";
 
 export const OPENCODE_CONFIG_SCHEMA_URL = "https://opencode.ai/config.json";
 export const OPENCODE_OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
@@ -679,6 +680,7 @@ export async function stageOpenCodeRuntimeConfig(
   runtimeConfig: OpenCodeRuntimeConfig | undefined,
   options?: {
     tempRoot?: string;
+    sessionPlugin?: boolean;
     tokenMiserBridge?: {
       envVar: string;
       descriptorPath: string;
@@ -688,7 +690,7 @@ export async function stageOpenCodeRuntimeConfig(
   },
 ): Promise<StagedOpenCodeRuntimeConfig | undefined> {
   const skillRoots = options?.skillRoots ?? [];
-  if (!runtimeConfig && !options?.tokenMiserBridge && skillRoots.length === 0) {
+  if (!runtimeConfig && !options?.tokenMiserBridge && !options?.sessionPlugin && skillRoots.length === 0) {
     return undefined;
   }
   const baseTemp = options?.tempRoot ?? os.tmpdir();
@@ -702,6 +704,11 @@ export async function stageOpenCodeRuntimeConfig(
     }
     const existingPlugins = runtimeConfig?.config.plugin ?? [];
     const plugins = [...existingPlugins];
+    if (options?.sessionPlugin) {
+      const sessionPluginPath = path.join(directory, OPENCODE_SESSION_PLUGIN_FILENAME);
+      await writeFile(sessionPluginPath, buildOpenCodeSessionPluginSource(), { encoding: "utf8", mode: 0o600 });
+      plugins.push(pathToFileURL(sessionPluginPath).href);
+    }
     if (options?.tokenMiserBridge) {
       pluginPath = path.join(directory, OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
       await writeFile(
