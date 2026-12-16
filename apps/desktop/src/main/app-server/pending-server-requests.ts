@@ -33,6 +33,13 @@ export class PendingServerRequests extends Map<string, PendingServerRequest> {
     return card && this.get(card.key);
   }
 
+  /** The keys of every request whose card is on this thread, newest first. */
+  keysOnThread(backend: AppServerBackendKind, threadId: string): string[] {
+    const keys: string[] = [];
+    for (let card = this.latest.get(buildThreadIdentityKey(backend, threadId)); card; card = card.older) keys.push(card.key);
+    return keys;
+  }
+
   completions(backend: AppServerBackendKind, threadId: string, identity: Identity): Set<string> {
     const matches = new Set<string>();
     for (const index of completionKeys(backend, threadId, identity, false)) {
@@ -46,35 +53,45 @@ export class PendingServerRequests extends Map<string, PendingServerRequest> {
   }
 
   /**
-   * Requests a sub-agent raised that wait on another thread, found by the
-   * sub-agent's thread or by the thread they wait on. Either one closing
-   * leaves nobody able to answer.
+   * Codex requests raised on this thread, wherever they wait. Codex keeps a
+   * thread loaded while one of its requests waits, so once the thread
+   * unloads none of them can take an answer. The thread a routed request
+   * waits on unloading ends nothing: Codex keeps the worker, and its
+   * request, alive after that thread unloads.
    */
-  forSubAgentThread(backend: AppServerBackendKind, threadId: string): Set<string> {
-    return new Set([
-      ...this.requestsByIdentity.get(JSON.stringify([backend, threadId, "sub-agent"])) ?? [],
-      ...this.requestsByIdentity.get(JSON.stringify([backend, threadId, "sub-agent-owner"])) ?? [],
-    ]);
+  forUnloadedThread(backend: AppServerBackendKind, threadId: string): ReadonlySet<string> {
+    return new Set(this.requestsByIdentity.get(JSON.stringify([backend, threadId, "raised-on"])) ?? []);
+  }
+
+  /**
+   * Codex requests raised by this turn that its end did not withdraw. A
+   * thread not yet known to be a worker keeps them, as any thread does; if
+   * it turns out to be one, they must not move to its owner.
+   */
+  forRaisedTurn(backend: AppServerBackendKind, threadId: string, turnId: string): ReadonlySet<string> {
+    return new Set(this.requestsByIdentity.get(JSON.stringify([backend, threadId, "raised-turn", turnId])) ?? []);
   }
 
   private requestKeys(pending: PendingServerRequest): string[] {
     const { notification, owner } = pending;
     const elicitation = notification.method === "mcpServer/elicitation/request";
-    // An answerable request outlives its turn; only an MCP elicitation, or a
-    // request a sub-agent raised, ends with the turn that raised it.
-    if (!elicitation && !pending.subAgent) return [];
     const { requestId, serverName, elicitationId } = notification.params;
     const backend = owner?.backend ?? pending.backend;
     const threadId = owner?.threadId ?? notification.params.threadId;
-    const turnId = owner ? owner.turnId : notification.params.turnId;
-    const keys = elicitation && notification.params.mode === "url"
-      ? completionKeys(backend, threadId, { requestId, serverName, elicitationId: owner?.elicitationId ?? elicitationId }, true)
-      : [];
-    if (turnId) keys.push(JSON.stringify([backend, threadId, "turn", turnId]));
-    if (pending.subAgent) {
-      keys.push(JSON.stringify([backend, threadId, "sub-agent"]));
-      keys.push(JSON.stringify([pending.backend, notification.params.threadId, "sub-agent-owner"]));
+    const keys: string[] = [];
+    const raisedTurnId = owner ? owner.turnId : notification.params.turnId;
+    if (backend === "codex") {
+      keys.push(JSON.stringify([backend, threadId, "raised-on"]));
+      if (raisedTurnId) keys.push(JSON.stringify([backend, threadId, "raised-turn", raisedTurnId]));
     }
+    // An answerable request outlives its turn; only an MCP elicitation, or a
+    // request a sub-agent raised, ends with the turn that raised it.
+    if (!elicitation && !pending.subAgent) return keys;
+    const turnId = owner ? owner.turnId : notification.params.turnId;
+    if (elicitation && notification.params.mode === "url") {
+      keys.push(...completionKeys(backend, threadId, { requestId, serverName, elicitationId: owner?.elicitationId ?? elicitationId }, true));
+    }
+    if (turnId) keys.push(JSON.stringify([backend, threadId, "turn", turnId]));
     return keys;
   }
 

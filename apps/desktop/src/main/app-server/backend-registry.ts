@@ -2514,6 +2514,14 @@ export class DesktopBackendRegistry {
     this.headlessAutomation = dependencies.headlessAutomation;
     this.managedReviewService = dependencies.managedReviewService;
     this.subAgentMonitorService = dependencies.subAgentMonitorService;
+    this.subAgentMonitorService.onCodexNativeSubAgentLinked((threadId) => {
+      void this.rerouteCodexNativeSubAgentRequests(threadId).catch((error: unknown) => {
+        backendRegistryLog.warn("Codex sub-agent requests could not move to their visible thread", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId,
+        });
+      });
+    });
     this.threadUsageLedger = dependencies.threadUsageLedger;
     this.threadArchiveCoordinator = dependencies.threadArchiveCoordinator;
     this.threadWorkspaceService = dependencies.threadWorkspaceService;
@@ -26158,30 +26166,23 @@ export class DesktopBackendRegistry {
     // it. The answer still resolves the worker's own request. Handoff and
     // instance threads are ordinary threads and keep their own requests.
     const subAgentOwnerThreadId = managedReview ? undefined : workerOwnerThreadId;
-    const routedThread = managedReview
-      ? { threadId: managedReview.parentThreadId, turnId: managedReview.turnId }
-      : subAgentOwnerThreadId
-        ? {
-            threadId: subAgentOwnerThreadId,
-            turnId: this.context.turnState.activeTurnIdForThread({ backend, threadId: subAgentOwnerThreadId }) ?? null,
-          }
-        : undefined;
-    const subAgentOrigin: PendingRequestSubAgentOrigin | undefined = subAgentOwnerThreadId
-      ? { kind: "codex-native", threadId: request.params.threadId }
+    const subAgentRoute = subAgentOwnerThreadId
+      ? this.routeCodexNativeSubAgentRequest(request, subAgentOwnerThreadId)
       : undefined;
-    const routedRequest = routedThread
-      ? {
-          ...request,
-          params: {
-            ...request.params,
-            threadId: routedThread.threadId,
-            turnId: routedThread.turnId,
-            ...(subAgentOrigin ? { subAgent: subAgentOrigin } : {}),
-          },
-        } as AppServerPendingRequestNotification
-      : request;
+    const routedRequest = subAgentRoute
+      ? subAgentRoute.notification
+      : managedReview
+        ? {
+            ...request,
+            params: {
+              ...request.params,
+              threadId: managedReview.parentThreadId,
+              turnId: managedReview.turnId,
+            },
+          } as AppServerPendingRequestNotification
+        : request;
     // Elicitation IDs belong to the child server. The parent card is resolved by request ID.
-    if (routedThread && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+    if (managedReview && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
       delete routedRequest.params.elicitationId;
     }
     const routedBackend = managedReview?.parentBackend ?? backend;
@@ -26218,11 +26219,11 @@ export class DesktopBackendRegistry {
     let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
-        ...(routedThread ? { owner: {
+        ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
+        ...(managedReview ? { owner: {
           backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
           ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
         } } : {}),
-        ...(subAgentOrigin ? { subAgent: true as const } : {}),
         backend: routedBackend,
         notification: routedRequest,
         resolve,
@@ -26244,17 +26245,9 @@ export class DesktopBackendRegistry {
       void (async () => {
         // The request is registered before its card is named, so a worker
         // whose turn ends meanwhile still withdraws it.
-        if (subAgentOwnerThreadId && subAgentOrigin) {
-          const origin = await this.subAgentMonitorService
-            .describeCodexNativeSubAgent(request.params.threadId, subAgentOwnerThreadId)
-            .catch(() => subAgentOrigin);
-          if (this.pendingServerRequests.get(key) !== pending) return;
-          pending.notification = { ...routedRequest, params: { ...routedRequest.params, subAgent: origin } };
-          // A newer request on this thread may have published its card while
-          // this one was being named. Publishing now would cover it, and
-          // answering this one would never bring the newer card back. The
-          // answer path republishes this card, named, when it is uncovered.
-          if (this.pendingServerRequests.latestFor(routedBackend, routedRequest.params.threadId) !== pending) return;
+        if (subAgentOwnerThreadId) {
+          await this.publishCodexNativeSubAgentCard(key, pending, request.params.threadId, subAgentOwnerThreadId);
+          return;
         }
         await this.emit({
           backend: routedBackend,
@@ -26280,6 +26273,138 @@ export class DesktopBackendRegistry {
     }
     if (request.method !== "mcpServer/elicitation/request") return response;
     return await this.threadMcpConnections.settleMcpProjectToolApprovalChoice(response, projectOffer);
+  }
+
+  /**
+   * A Codex native worker's request as it waits on the visible thread that
+   * owns the worker. The answer still resolves the worker's own request. It
+   * carries none of the owner's turns: the owner's turn can end while the
+   * worker waits, and the card must outlive it.
+   */
+  private routeCodexNativeSubAgentRequest(
+    request: AppServerPendingRequestNotification,
+    ownerThreadId: string,
+  ): { notification: AppServerPendingRequestNotification; owner: NonNullable<PendingServerRequest["owner"]> } {
+    const origin: PendingRequestSubAgentOrigin = { kind: "codex-native", threadId: request.params.threadId };
+    const notification = {
+      ...request,
+      params: { ...request.params, threadId: ownerThreadId, turnId: null, subAgent: origin },
+    } as AppServerPendingRequestNotification;
+    // Elicitation IDs belong to the worker's server; the card is resolved by request ID.
+    if (request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+      delete notification.params.elicitationId;
+    }
+    return {
+      notification,
+      owner: {
+        backend: "codex",
+        threadId: request.params.threadId,
+        turnId: request.params.turnId ?? undefined,
+        ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
+      },
+    };
+  }
+
+  /**
+   * Names a routed worker card, then publishes it while it is still the
+   * owning thread's newest request. A newer card published while this one
+   * was being named stays on top; answering it republishes this one, named.
+   */
+  private async publishCodexNativeSubAgentCard(
+    key: string,
+    pending: PendingServerRequest,
+    workerThreadId: string,
+    ownerThreadId: string,
+  ): Promise<void> {
+    const origin = await this.subAgentMonitorService
+      .describeCodexNativeSubAgent(workerThreadId, ownerThreadId)
+      .catch(() => undefined);
+    if (this.pendingServerRequests.get(key) !== pending) return;
+    if (origin) {
+      pending.notification = { ...pending.notification, params: { ...pending.notification.params, subAgent: origin } };
+    }
+    if (this.pendingServerRequests.latestFor(pending.backend, ownerThreadId) !== pending) return;
+    await this.emit({ backend: pending.backend, notification: pending.notification as AppServerNotification });
+  }
+
+  /**
+   * A worker's link to its owner can be recorded after the worker asked:
+   * Codex can deliver the worker's request before PwrAgent has read the
+   * spawn, and after a restart before the thread list groups the workers.
+   * Its requests then wait on the worker's hidden thread id, or, for a
+   * nested worker whose parent worker was not linked yet, on that parent's.
+   * When `threadId` gains a link, move every request waiting on it to the
+   * visible owner. A request whose turn ended meanwhile, or that an
+   * automation owning that thread would cancel, is withdrawn instead.
+   */
+  private async rerouteCodexNativeSubAgentRequests(threadId: string): Promise<void> {
+    const moved: Array<{ key: string; pending: PendingServerRequest; workerThreadId: string; ownerThreadId: string }> = [];
+    const cancelled: PendingServerRequest[] = [];
+    // Only the cards on this thread, oldest first: a link per listed worker
+    // must not scan every pending request.
+    for (const key of this.pendingServerRequests.keysOnThread("codex", threadId).reverse()) {
+      const pending = this.pendingServerRequests.get(key);
+      if (!pending) continue;
+      const { notification, owner } = pending;
+      // A managed review's routed request belongs to that review.
+      if (owner && !pending.subAgent) continue;
+      // An answer in flight resolves where the request stands.
+      if (this.answeringServerRequests.has(key)) continue;
+      const workerThreadId = owner?.threadId ?? threadId;
+      const ownerThreadId = this.subAgentMonitorService.codexNativeSubAgentRequestOwner(workerThreadId);
+      if (!ownerThreadId || ownerThreadId === threadId) continue;
+      // The request as the worker raised it.
+      const request = owner
+        ? {
+            ...notification,
+            params: {
+              ...notification.params,
+              threadId: owner.threadId,
+              turnId: owner.turnId ?? null,
+              ...(owner.elicitationId ? { elicitationId: owner.elicitationId } : {}),
+            },
+          } as AppServerPendingRequestNotification
+        : notification;
+      this.pendingServerRequests.delete(key);
+      const automationRequest = {
+        ...request,
+        params: {
+          ...request.params,
+          threadId: ownerThreadId,
+          turnId: this.context.turnState.activeTurnIdForThread({ backend: "codex", threadId: ownerThreadId }) ?? null,
+        },
+      } as AppServerPendingRequestNotification;
+      // A request whose turn already ended, or that an automation owns, is
+      // withdrawn as it would have been had the link been known.
+      if (pending.raisedTurnEnded
+        || this.headlessAutomation.findHeadlessAutomationTurnForRequest("codex", automationRequest)) {
+        cancelled.push(pending);
+        continue;
+      }
+      const route = this.routeCodexNativeSubAgentRequest(request, ownerThreadId);
+      pending.owner = route.owner;
+      pending.subAgent = true;
+      pending.notification = route.notification;
+      const movedKey = buildPendingRequestKey({ backend: "codex", threadId: ownerThreadId, requestId: request.params.requestId });
+      this.pendingServerRequests.set(movedKey, pending);
+      moved.push({ key: movedKey, pending, workerThreadId, ownerThreadId });
+    }
+    if (moved.length === 0 && cancelled.length === 0) return;
+    backendRegistryLog.info("Codex sub-agent requests moved to their visible thread", {
+      cancelled: cancelled.length,
+      moved: moved.length,
+      threadId,
+    });
+    for (const pending of cancelled) pending.resolve(buildHeadlessAutomationRequestCancelResponse(pending.notification));
+    // Clear the cards where they waited before.
+    for (const pending of [...moved.map((entry) => entry.pending), ...cancelled]) {
+      await this.emit({ backend: "codex", notification: {
+        method: "serverRequest/resolved", params: { threadId, requestId: pending.notification.params.requestId },
+      } });
+    }
+    for (const { key, pending, workerThreadId, ownerThreadId } of moved) {
+      await this.publishCodexNativeSubAgentCard(key, pending, workerThreadId, ownerThreadId);
+    }
   }
 
   /**
@@ -29514,6 +29639,10 @@ export class DesktopBackendRegistry {
         }
         await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
       }
+      for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, event.notification.params.threadId, completedTurnId)) {
+        const pending = this.pendingServerRequests.get(key);
+        if (pending) pending.raisedTurnEnded = true;
+      }
       delivery.withdrawnForgeApprovals = withdrawnForgeApprovals;
     }
   }
@@ -29947,9 +30076,12 @@ export class DesktopBackendRegistry {
       ? params.threadId
       : undefined;
     if (unloadedThreadId) {
-      // A sub-agent's request waiting on another thread has nobody to answer
-      // it once either thread unloads; release the sub-agent.
-      const withdrawn = this.pendingServerRequests.forSubAgentThread(event.backend, unloadedThreadId);
+      // A Codex thread stays loaded while one of its requests waits, so a
+      // request raised on a thread that unloaded is stale; release it. The
+      // thread a routed request waits on unloading changes nothing: Codex
+      // 0.177 kept a worker waiting on its approval after its parent closed,
+      // and the worker went on once answered (protocol-captures.md).
+      const withdrawn = this.pendingServerRequests.forUnloadedThread(event.backend, unloadedThreadId);
       if (withdrawn.size > 0) {
         await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
       }

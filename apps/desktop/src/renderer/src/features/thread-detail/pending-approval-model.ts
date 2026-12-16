@@ -2,6 +2,7 @@ import type {
   AppServerPendingRequestNotification,
   PendingRequestSubAgentOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { readPendingRequestSubAgent } from "@pwragent/shared/pending-request-response";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 import {
   extractPendingRequestApprovalWarnings,
@@ -183,22 +184,6 @@ export function buildPendingApprovalViewModel(params: {
     inlineActions,
     overflowActions,
     ...(subAgent ? { subAgent } : {}),
-  };
-}
-
-/** The sub-agent origin a request carries, read defensively: it arrives over IPC or Federation. */
-export function readPendingRequestSubAgent(value: unknown): PendingRequestSubAgentOrigin | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  if (record.kind !== "codex-native" && record.kind !== "claude") return undefined;
-  const threadId = readTrimmedString(record.threadId);
-  const label = readTrimmedString(record.label);
-  const role = readTrimmedString(record.role);
-  return {
-    kind: record.kind,
-    ...(threadId ? { threadId } : {}),
-    ...(label ? { label } : {}),
-    ...(role ? { role } : {}),
   };
 }
 

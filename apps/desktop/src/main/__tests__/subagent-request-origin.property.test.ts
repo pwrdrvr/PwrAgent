@@ -74,14 +74,19 @@ describe("Claude sub-agent approvals name the sub-agent", () => {
   }
 
   it("carries the sub-agent's task and type on a request it raised", async () => {
+    // Shapes from a Claude Code 2.1.332 / Agent SDK 0.3.332 capture: the
+    // sub-agent's Bash permission call carried agentID "a3ff5a782a78f5cf3",
+    // the same id as task_id in its system/task_started (protocol-captures.md).
     const tasks = new ClaudeTaskTracker(() => 1);
     tasks.apply({
-      type: "system", subtype: "task_started", task_id: "agent-7", tool_use_id: "agent-call",
-      task_type: "local_agent", subagent_type: "Explore", description: "Survey the API surface",
+      type: "system", subtype: "task_started", task_id: "a3ff5a782a78f5cf3", tool_use_id: "toolu_01WhDZSVRmVqzatar7PU6xEG",
+      task_type: "local_agent", subagent_type: "general-purpose", description: "Touch probe file",
     } as unknown as SDKMessage);
     const { asked, handler } = handlerWith(tasks);
-    await handler("Bash", { command: "rg -n export" }, context("agent-7"));
-    expect(asked[0]?.params.subAgent).toEqual({ kind: "claude", label: "Survey the API surface", role: "Explore" });
+    await handler("Bash", { command: "touch claude-probe.txt" }, {
+      ...context("a3ff5a782a78f5cf3"), toolUseID: "toolu_012pMym8rhfNjDyEEic4nKs3",
+    });
+    expect(asked[0]?.params.subAgent).toEqual({ kind: "claude", label: "Touch probe file", role: "general-purpose" });
   });
 
   it("marks an unknown sub-agent without naming it, and leaves the session's own request unmarked", async () => {

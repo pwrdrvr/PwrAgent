@@ -720,3 +720,36 @@ describe("buildApprovalIntent", () => {
     expect(intent.body).toContain("Security warning: Destructive delete.");
   });
 });
+
+describe("buildApprovalIntent sub-agent attribution", () => {
+  const approval = (subAgent: unknown) => buildApprovalIntent({ id: "approval-1", createdAt: 1000, request: {
+    method: "item/commandExecution/requestApproval",
+    params: { threadId: "parent", requestId: "r1", command: "cargo test", subAgent: subAgent as never },
+  } });
+
+  it.each([
+    [{ kind: "codex-native", threadId: "w1", label: "Ramanujan", role: "explorer" }, "Asked by sub-agent Ramanujan (explorer)."],
+    [{ kind: "claude", label: "Survey the API surface", role: "Explore" }, "Asked by sub-agent Survey the API surface (Explore)."],
+    [{ kind: "claude" }, "Asked by a sub-agent."],
+    [{ kind: "codex-native", role: "worker" }, "Asked by a sub-agent (worker)."],
+  ] as const)("names the sub-agent that asked: %j", (subAgent, line) => {
+    expect(approval(subAgent).body.split("\n\n")[0]).toBe(line);
+  });
+
+  it("says nothing for the thread's own request or an unknown origin", () => {
+    for (const subAgent of [undefined, { kind: "handoff", label: "x" }, "codex-native", null]) {
+      expect(approval(subAgent).body).not.toContain("sub-agent");
+    }
+  });
+
+  it("keeps an agent-written name to one bounded plain line", () => {
+    fc.assert(fc.property(fc.string({ maxLength: 300 }), fc.option(fc.string({ maxLength: 40 }), { nil: undefined }), (label, role) => {
+      const first = approval({ kind: "claude", label, ...(role === undefined ? {} : { role }) }).body.split("\n\n")[0]!;
+      expect(first.startsWith("Asked by")).toBe(true);
+      expect(first).not.toMatch(/[\n\r`*_[\]<>]/u);
+      // Name and role are each capped at 80 code points.
+      expect(Array.from(first).length).toBeLessThanOrEqual(200);
+    }));
+  });
+});
+

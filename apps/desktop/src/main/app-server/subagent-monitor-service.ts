@@ -927,8 +927,25 @@ export class SubAgentMonitorService {
 
   /** Records the parent a thread listing grouped a native worker under. */
   setCodexNativeSubAgentParent(threadId: string, parentThreadId: string): void {
-    this.codexNativeSubAgentParents.set(threadId, parentThreadId);
+    this.linkCodexNativeSubAgent(threadId, parentThreadId);
   }
+
+  /**
+   * Hears each worker whose link to a parent is new or changed, so requests
+   * that worker raised before the link was known can move to its owner.
+   */
+  onCodexNativeSubAgentLinked(listener: (threadId: string) => void): () => void {
+    this.codexNativeSubAgentLinkListeners.add(listener);
+    return () => { this.codexNativeSubAgentLinkListeners.delete(listener); };
+  }
+
+  private linkCodexNativeSubAgent(threadId: string, parentThreadId: string): void {
+    if (this.codexNativeSubAgentParents.get(threadId) === parentThreadId) return;
+    this.codexNativeSubAgentParents.set(threadId, parentThreadId);
+    for (const listener of this.codexNativeSubAgentLinkListeners) listener(threadId);
+  }
+
+  private readonly codexNativeSubAgentLinkListeners = new Set<(threadId: string) => void>();
 
   isCodexInternalSubAgentThread(threadId: string): boolean {
     return this.codexInternalSubAgents.has(threadId);
@@ -1465,7 +1482,7 @@ export class SubAgentMonitorService {
           continue;
         }
         this.codexNativeSubAgentPersistedProbes.add(card.monitorThreadId);
-        this.codexNativeSubAgentParents.set(card.monitorThreadId, parent.id);
+        this.linkCodexNativeSubAgent(card.monitorThreadId, parent.id);
         this.scheduleCodexNativeSubAgentReconciliation({
           parentThreadId: parent.id,
           receiverThreadId: card.monitorThreadId,
@@ -1712,7 +1729,7 @@ export class SubAgentMonitorService {
         }
         // Both global and ancestor-scoped discovery flatten descendants under
         // this ordinary parent; usage must follow the same visible owner.
-        this.codexNativeSubAgentParents.set(nativeThread.id, parent.id);
+        this.linkCodexNativeSubAgent(nativeThread.id, parent.id);
         const monitorId = codexNativeSubAgentId(nativeThread.id);
         const existing = params.nativeCardsByThreadId[parent.id]?.find(
           (subAgent) => subAgent.monitorId === monitorId,
@@ -4354,7 +4371,7 @@ export class SubAgentMonitorService {
     }
 
     const now = params.observedAt ?? Date.now();
-    this.codexNativeSubAgentParents.set(params.receiverThreadId, params.parentThreadId);
+    this.linkCodexNativeSubAgent(params.receiverThreadId, params.parentThreadId);
     const monitorId = codexNativeSubAgentId(params.receiverThreadId);
     const existing = await this.context.stores.subAgents.getThreadSubAgent({
       backend: "codex",

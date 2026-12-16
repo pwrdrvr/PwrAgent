@@ -4,7 +4,7 @@ import type {
   PendingRequestSubAgentOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
-import { readPendingRequestSubAgent } from "./pending-approval-model";
+import { readPendingRequestSubAgent } from "@pwragent/shared/pending-request-response";
 
 export type PendingQuestionnaireOption = {
   key: string;
@@ -323,6 +323,20 @@ export function canSubmitQuestionnaire(state: PendingQuestionnaireState): boolea
 function isQuestionAnswered(state: PendingQuestionnaireState, index: number): boolean {
   return isAnswerComplete(state.answers[index])
     || questionnaireQuestionImages(state, index).length > 0;
+}
+
+/**
+ * The same question published again keeps the operator's answers and place,
+ * and takes the newer card's sub-agent origin: a worker's card can first be
+ * shown before its name is known.
+ */
+export function refreshQuestionnaireOrigin(
+  current: PendingQuestionnaireState,
+  request: AppServerToolRequestUserInputNotification,
+): PendingQuestionnaireState {
+  const subAgent = readPendingRequestSubAgent(request.params.subAgent);
+  if (!subAgent || JSON.stringify(subAgent) === JSON.stringify(current.subAgent)) return current;
+  return { ...current, subAgent };
 }
 
 export function buildQuestionnaireResponse(

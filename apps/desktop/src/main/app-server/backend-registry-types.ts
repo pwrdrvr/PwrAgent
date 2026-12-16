@@ -610,10 +610,16 @@ export type PendingServerRequest = {
   owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string; elicitationId?: string };
   /**
    * A sub-agent raised it on `owner`, and it waits on the thread that owns
-   * that sub-agent. It ends with the sub-agent's turn, or when either thread
-   * closes.
+   * that sub-agent. It ends with the sub-agent's turn or when the sub-agent
+   * unloads, not when the owning thread does.
    */
   subAgent?: true;
+  /**
+   * The turn that raised it ended while it waited on its own thread. If
+   * that thread turns out to be a worker, the request is withdrawn rather
+   * than moved to the worker's owner.
+   */
+  raisedTurnEnded?: true;
   backend: AppServerBackendKind;
   notification: AppServerPendingRequestNotification;
   resolve: (response: SubmitServerRequestRequest["response"]) => void;
