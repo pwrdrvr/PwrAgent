@@ -1980,6 +1980,11 @@ function SettingsSectionBody(props: {
           },
         });
       }}
+      onSaveCodexAuthOverlay={async (authOverlay) => {
+        return await props.settings.writeConfig({
+          models: { codex: { authOverlay } },
+        });
+      }}
       onSaveProviderDefaults={async (providerDefaults) => {
         await props.settings.writeConfig({
           models: { providerDefaults },

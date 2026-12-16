@@ -60,6 +60,7 @@ import {
   providerRunsOnHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import type { CodexProviderGatewayRequest } from "@pwragent/shared/codex-provider-gateway";
 import type { CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
 import { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
@@ -812,11 +813,15 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }
         : undefined,
       resolveEnv: settingsService && resolveHostSpawnEnvFn
-        ? async () => attachTokenMiserBridge({
-            ...await resolveHostSpawnEnvFn(),
-            // Model provider keys go to the App Server alone.
-            ...await settingsService.resolveCodexModelProviderEnv?.(),
-          })!
+        ? async () => {
+            // Shared history links are in place before Codex opens its home.
+            await settingsService.prepareCodexHomeOverlay?.().catch(() => undefined);
+            return attachTokenMiserBridge({
+              ...await resolveHostSpawnEnvFn(),
+              // Model provider keys go to the App Server alone.
+              ...await settingsService.resolveCodexModelProviderEnv?.(),
+            })!;
+          }
         : undefined,
       resolveModelProviderIds: () => new Set(
         filterProvidersForHarness(settingsService?.resolveCodexModelProviders?.() ?? [], "codex")
@@ -1715,6 +1720,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       resolveCodexModelProviderKeys: ports.resolveCodexModelProviderKeysFn,
       resolveEligibleOpenCodeVaultEntries: (coveredBaseUrls) =>
         settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls) ?? Promise.resolve([]),
+      resolveCodexProviderGateways: (providers) =>
+        settingsService?.resolveCodexProviderGateways?.(providers) ?? Promise.resolve({}),
       catalog: ports.codexModelProviderCatalog,
       emitProviderStatusUpdated: () => ports.emit({
         backend: "acp:opencode",
@@ -1981,9 +1988,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const codexModelProviderCatalog = new CodexModelProviderCatalog({
     resolveProviders: () => ports.resolveCodexModelProvidersFn(),
     resolveKeys: () => ports.resolveCodexModelProviderKeysFn(),
+    ...(settingsService
+      ? { resolveGateway: async (provider: CodexModelProviderSettings) => await settingsService.resolveCodexProviderGateway?.(provider) }
+      : {}),
     verifyPortable: async (provider, key) => {
       const command = settingsService ? (await settingsService.resolveCodexCommand()).command : codexCommand ?? "codex";
-      return await verifyPortableProvider(provider, key, command);
+      return await verifyPortableProvider(provider, key, command,
+        await settingsService?.resolveCodexProviderHeaderEnv?.(provider));
     },
     ...(options?.codexModelProviderFetch ? { fetch: options.codexModelProviderFetch } : {}),
     ...(options?.codexModelProviderNow ? { now: options.codexModelProviderNow } : {}),
@@ -2694,6 +2705,10 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
   resolveCodexModelProviders: () => readonly CodexModelProviderSettings[];
   resolveCodexModelProviderKeys: () => Promise<Record<string, string>>;
   resolveEligibleOpenCodeVaultEntries?: (coveredBaseUrls: readonly string[]) => Promise<readonly OpenCodeVaultProviderInput[]>;
+  /** Gateway headers and query parameters by provider id, values resolved. */
+  resolveCodexProviderGateways?: (
+    providers: readonly CodexModelProviderSettings[],
+  ) => Promise<Record<string, CodexProviderGatewayRequest>>;
   catalog: Pick<
     CodexModelProviderCatalog,
     "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
@@ -2708,11 +2723,13 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
   const rawVaultEntriesRead = params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => [])
     ?? Promise.resolve([]);
-  const [providerKeys, rawVaultEntries, providerWindows, vaultWindows] = await Promise.all([
+  const [providerKeys, rawVaultEntries, providerWindows, vaultWindows, gateways] = await Promise.all([
     params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
     rawVaultEntriesRead,
     probeLocalContextWindows(openCodeProviders, params.probeLocalContextWindow),
     rawVaultEntriesRead.then((entries) => probeLocalVaultContextWindows(entries, params.probeLocalContextWindow)),
+    params.resolveCodexProviderGateways?.(openCodeProviders)
+      .catch((): Record<string, CodexProviderGatewayRequest> => ({})) ?? Promise.resolve({}),
   ]);
   // Vault ids never repeat a configured provider's id.
   const localContextWindows = { ...providerWindows, ...vaultWindows };
@@ -2761,6 +2778,7 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
     providerKeys,
     vaultEntries,
     localContextWindows,
+    gateways,
   });
 }
 

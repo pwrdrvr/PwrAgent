@@ -3,6 +3,7 @@ import {
   usesPortableCodexToolDiscovery,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import { withCodexProviderQueryParams } from "@pwragent/shared/codex-provider-gateway";
 import { Readable } from "node:stream";
 import { postUpstream, providerRequestHeaders } from "./local-responses-bridge.mjs";
 import { prepareBonsaiRuntime } from "./bonsai-runtime";
@@ -40,7 +41,12 @@ export async function preparePortableProviderRuntime(
     transport = await startPortableCodeModeTransport({
       send: async (body, signal, incomingHeaders) => {
         if (options.maxRequests !== undefined && ++requests > options.maxRequests) throw new Error("Portable discovery request budget exhausted.");
-        const url = `${upstream.replace(/\/+$/, "")}/responses`;
+        // Codex sends gateway headers through the bridge, which forwards them;
+        // its query parameters reach only the bridge's URL, so add them here.
+        const url = withCodexProviderQueryParams(
+          `${upstream.replace(/\/+$/, "")}/responses`,
+          (provider.queryParams ?? []).map(({ name, value }) => [name, value] as const),
+        );
         const headers = providerRequestHeaders(incomingHeaders);
         if (apiKey) headers.authorization = `Bearer ${apiKey}`;
         const payload = JSON.stringify(body);
