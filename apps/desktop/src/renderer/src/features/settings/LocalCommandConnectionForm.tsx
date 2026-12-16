@@ -286,7 +286,7 @@ export function LocalCommandFields(props: {
       <div className="settings-mcp-local__field">
         <span className="settings-mcp-local__label" id={`${id}-env`}>
           Environment
-          <small>Only these, plus PATH and HOME</small>
+          <small>Overrides inherited variables</small>
         </span>
         <div aria-labelledby={`${id}-env`} className="settings-mcp-local__control" role="group">
           {draft.env.map((entry, index) => {
