@@ -80,9 +80,6 @@ test.describe("GitHub Pull Request Artifacts UI geometric & accessibility invari
       const runAxe = async () => {
         const results = await new AxeBuilder({ page })
           .include(".pr-artifacts-workbench")
-          // Pre-existing ReviewProvenance commit chip uses full 40-char SHA in aria-label
-          // while displaying the 7-char short SHA (unrelated to PR Artifacts UI).
-          .exclude(".transcript-review__provenance")
           .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
           .analyze();
         expect(

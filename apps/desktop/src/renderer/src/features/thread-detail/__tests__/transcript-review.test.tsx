@@ -14,6 +14,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 import { TranscriptReview } from "../TranscriptReview";
 import { partialReviewText } from "../../../../../shared/__tests__/fixtures/partial-review";
 import { pullRequestReviewPrompt, pullRequestReviewUrl } from "../../../../../shared/__tests__/fixtures/pull-request-review";
@@ -521,7 +522,7 @@ describe("TranscriptReview provenance", () => {
     // A branch name alone does not identify a diff, so the chip abbreviates
     // the tip and copies the whole hash.
     const chip = screen.getByRole("button", {
-      name: "Copy reviewed commit 489d16ff09abcdef0123456789abcdef01234567",
+      name: "Copy reviewed commit 489d16ff09 (489d16ff09abcdef0123456789abcdef01234567)",
     });
     expect(chip).toHaveTextContent("489d16ff09");
     act(() => {
@@ -538,6 +539,49 @@ describe("TranscriptReview provenance", () => {
     expect(
       screen.queryByRole("button", { name: /Copy reviewed commit/ }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps every provenance chip's visible text inside its accessible name (WCAG 2.5.3)", () => {
+    const cases = [
+      {
+        label: "full 40-char commit SHA",
+        context: {
+          ...context,
+          headCommit: "489d16ff09abcdef0123456789abcdef01234567",
+          baseCommit: "0f12ab34cd56ef7890abcdef1234567890abcdef",
+        },
+      },
+      {
+        label: "short commit SHA",
+        context: {
+          ...context,
+          headCommit: "489d16ff09",
+        },
+      },
+      {
+        label: "stacked branch compared past PR base",
+        context: {
+          ...context,
+          gitBranch: "feat/star-map-float",
+          baseBranch: "origin/main",
+          headCommit: "489d16ff09abcdef0123456789abcdef01234567",
+          pullRequest: {
+            ...context.pullRequest,
+            baseRefName: "feat/star-map-layer",
+          },
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      cleanup();
+      renderReview({ context: testCase.context });
+      const row = screen.getByLabelText("What was reviewed");
+      expect(
+        checkLabelContentNameMatch(row),
+        `WCAG 2.5.3 label-content-name-mismatch in ${testCase.label}`,
+      ).toEqual([]);
+    }
   });
 });
 
