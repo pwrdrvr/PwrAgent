@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import type { GhStack } from "@pwragent/shared/stacks/catalog";
-import { completeStackPublication, readStackPublishHead, readStackPublishTarget } from "../stacks/github-stack-publish";
+import { completeStackPublication, readGithubStackPublishHead, readGithubStackPublishTarget } from "../stacks/forge-stack-publish";
 import type { GithubRequest } from "../pr-status/forge-ci-client";
 import { ForgeReadError } from "../pr-status/forge-tool-contract";
 
@@ -45,7 +45,7 @@ function fakeForge(options: { linked?: boolean; base?: string; failRetarget?: bo
   // A caller which later prunes the old base can proceed only after both
   // effects finish. A real GitHub deletion must never be attempted by sync.
   async function publishThenDeleteOldBase(catalog = stack) {
-    const target = await readStackPublishTarget(repository, catalog, 1, 42, request);
+    const target = await readGithubStackPublishTarget(repository, catalog, 1, 42, request);
     expect(target.merged).toEqual({ number: 41, head: parentTip, commit: squash });
     await completeStackPublication(target.retarget, async () => { log.push("push export"); });
     log.push("caller may now delete capture");
@@ -89,9 +89,9 @@ test("a child head change after membership lookup prevents retarget and push", a
 
 test("a head observed before approval cannot authorize a subsequent head", async () => {
   const forge = fakeForge({ race: true });
-  const approvedHead = await readStackPublishHead(repository, 42, forge.request);
+  const approvedHead = await readGithubStackPublishHead(repository, 42, forge.request);
   expect(approvedHead).toBe(head);
-  await expect(readStackPublishTarget(repository, stack, 1, 42, forge.request, undefined, undefined, approvedHead))
+  await expect(readGithubStackPublishTarget(repository, stack, 1, 42, forge.request, undefined, undefined, approvedHead))
     .rejects.toMatchObject({ code: "stale_plan" });
   expect(forge.request.mock.calls.map(([, params]) => params.path)).toEqual([
     "repos/fixture/observatory/pulls/42", "repos/fixture/observatory/pulls/42",

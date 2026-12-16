@@ -69,6 +69,14 @@ export async function resolveGitHubFetchUrl(
   url: string, resolve: SshResolver = defaultResolveSshHostname,
 ): Promise<GitHubRepoRef | undefined> {
   const repo = parseGitHubRemote(url);
+  return repo ? await resolveForgeRemoteUrl(url, resolve) : undefined;
+}
+
+/** Resolve the effective SSH hostname for a single forge remote URL. */
+export async function resolveForgeRemoteUrl(
+  url: string, resolve: SshResolver = defaultResolveSshHostname,
+): Promise<GitHubRepoRef | undefined> {
+  const repo = parseForgeRemote(url);
   const host = readSshHost(url);
   if (!repo || !host) return repo;
   if (!/^[\w][\w.-]*$/.test(host)) return undefined;

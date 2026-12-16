@@ -72,6 +72,9 @@ export type ForgePrToolArgs = StackToolArgs & {
   commitId?: string;
   method?: "merge" | "squash" | "rebase";
   expectedHeadSha?: string;
+  parentNumber?: number;
+  /** GitLab link evidence settled by preflight and carried through approval. */
+  stackLink?: StackLinkEvidence;
   commitTitle?: string;
   commitMessage?: string;
   notifyOnMerge?: boolean;
@@ -82,6 +85,15 @@ export type ForgePrToolArgs = StackToolArgs & {
   bodyFile?: string;
   commitOid?: string;
   includeBody?: boolean;
+};
+
+export type StackLinkEvidence = {
+  childBranch: string;
+  childBase: string;
+  parentBranch: string;
+  parentBase: string;
+  parentHead: string;
+  trunk: string;
 };
 
 export const FORGE_BODY_MAX_CHARS = 65_000;
@@ -104,7 +116,7 @@ const FIELDS: Record<ForgePrToolOperation, string[]> = {
   list_stacks: [],
   plan_stack_operation: ["operation", "stack", "branch", "from", "stopBefore", "mode", "branches", "name", "newThread", "carryChanges", "askToSettle"],
   apply_stack_operation: ["planId", "operation", "stack", "branch", "from", "stopBefore", "mode", "branches", "name", "newThread", "carryChanges", "askToSettle"],
-  publish_stack_layer: ["number", "expectedHeadSha"],
+  publish_stack_layer: ["number", "expectedHeadSha", "parentNumber"],
   create_pull_request_stack: ["pullRequests"],
   manage_stack_operation: ["opId", "action", "threadId", "stack"],
   get_pull_request: ["number", "url", "branch"],
@@ -244,6 +256,8 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
     if (args.carryChanges && !args.newThread) fail("carryChanges requires newThread.");
   }
   integer(args, "number", 1, Number.MAX_SAFE_INTEGER);
+  integer(args, "parentNumber", 1, Number.MAX_SAFE_INTEGER);
+  if (args.parentNumber !== undefined && args.parentNumber === args.number) fail("Select a different merge request as the parent.");
   integer(args, "artifactNumber", 1, Number.MAX_SAFE_INTEGER);
   integer(args, "runId", 1, Number.MAX_SAFE_INTEGER);
   integer(args, "commentId", 1, Number.MAX_SAFE_INTEGER);

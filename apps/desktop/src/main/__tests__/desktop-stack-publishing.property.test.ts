@@ -7,6 +7,7 @@ import { buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contrac
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import { initializeDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import { getPrStatusKey } from "../app-server/thread-pull-request-summaries";
 import { ForgeReadError } from "../pr-status/forge-tool-contract";
 import { stackGitRunner } from "../stacks/stack-engine-ports";
 
@@ -27,6 +28,86 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 const firstChildHead = "a".repeat(40);
 const secondChildHead = "b".repeat(40);
+
+function pollPr(number: number, repo: string, lifecycleState: "open" | "merged" = "open"): PrSummary {
+  return { number, repo, provider: "gitlab.com", org: "fixture", state: "passing", lifecycleState,
+    url: `https://gitlab.com/fixture/${repo}/-/merge_requests/${number}`, headSha: firstChildHead };
+}
+
+function pollStack(repo: string, parent: number, child: number): StackSummary {
+  return { key: repo, name: repo, repository: `gitlab.com:fixture/${repo}`, inferred: false, trunk: "main", layers: [
+    { branch: `layer-${parent}`, parent: "main", health: "in_sync", role: "unbound", pullRequest: { number: parent } },
+    { branch: `layer-${child}`, parent: `layer-${parent}`, health: "in_sync", role: "unbound", pullRequest: { number: child } },
+  ] };
+}
+
+function stackCandidatePoll(prs: readonly PrSummary[], primary: readonly PrSummary[], stacks: readonly StackSummary[]) {
+  resetAppServerServiceForTests();
+  const service = initializeDesktopAppServerService();
+  service["ownerNavigationActive"] = true;
+  service["backgroundPrPollingEnabled"] = true;
+  service["publishedStacks"] = stacks;
+  for (const pr of prs) service["prStatusRegistry"].set(getPrStatusKey(pr), { pr, fetchedAt: 1 });
+  service["primaryPrThreadsByKey"].set("owner", primary.map(getPrStatusKey));
+  const advance = vi.spyOn(service as unknown as { advanceObservedStacks(prs: PrSummary[]): Promise<void> },
+    "advanceObservedStacks").mockResolvedValue(undefined);
+  return (observed: readonly PrSummary[]) => {
+    advance.mockClear();
+    service["queueStackAdvance"](observed);
+    return advance.mock.calls[0]?.[0].map(getPrStatusKey) ?? [];
+  };
+}
+
+it("visits each published stack once when unrelated GitLab merges arrive in a burst", () => {
+  const dims = [[8, 8, 8], [16, 8, 8], [8, 16, 8], [8, 8, 16], [16, 16, 16], [32, 32, 32]] as const;
+  const counts = dims.map(([open, merged, stacks]) => {
+    let visits = 0;
+    const children = Array.from({ length: open }, (_, index) => pollPr(index + 1, "children"));
+    const published = Array.from({ length: stacks }, (_, index) => ({ ...pollStack("other", index + 1, index + 2),
+      get repository() { visits++; return "gitlab.com:fixture/other"; },
+    }));
+    const poll = stackCandidatePoll(children, children, published);
+    const parents = Array.from({ length: merged }, (_, index) => pollPr(index + 1, "parents", "merged"));
+    expect(poll(parents)).toEqual([]);
+    return visits;
+  });
+  expect(counts).toEqual(dims.map(([, , stacks]) => stacks));
+});
+
+it("keeps reused GitLab branch names and MR numbers scoped to the repository", () => {
+  const child = { ...pollPr(3, "project"), baseRefName: "lower", createdAt: 2 };
+  const unrelated = { ...child, ...pollPr(3, "other") };
+  const earlier = { ...pollPr(1, "project", "merged"), headRefName: "lower", mergedAt: 1 };
+  const later = { ...pollPr(2, "project", "merged"), headRefName: "lower", mergedAt: 3 };
+  const poll = stackCandidatePoll([child, unrelated], [child, unrelated], [pollStack("other", 2, 3)]);
+  expect(poll([earlier, later, earlier])).toEqual([getPrStatusKey(child)]);
+});
+
+it("selects the same layers across reordered merge batches and redeliveries", () => {
+  const commands = fc.array(fc.record({ repo: fc.constantFrom("project", "other"),
+    evidence: fc.constantFrom("branch", "older", "fork", "tracked", "unattached"), reverse: fc.boolean() }),
+  { minLength: 2, maxLength: 12 });
+  fc.assert(fc.property(commands, (ops) => {
+    const entries = ops.map(({ repo, evidence }, index) => {
+      const number = index * 2 + 1;
+      const branch = `layer-${number}`;
+      const parent = { ...pollPr(number, repo, "merged"), headRefName: branch, mergedAt: evidence === "older" ? 1 : 3,
+        ...(evidence === "fork" && { sourceRepository: { provider: "gitlab.com" as const, org: "fork", repo } }) };
+      const child = { ...pollPr(number + 1, repo), baseRefName: evidence === "tracked" ? "main" : branch, createdAt: 2 };
+      return { parent, child, tracked: evidence === "tracked", attached: evidence !== "unattached",
+        wakes: evidence === "branch" || evidence === "tracked" };
+    });
+    const children = entries.map(({ child }) => child);
+    const poll = stackCandidatePoll(children, entries.filter(({ attached }) => attached).map(({ child }) => child),
+      entries.filter(({ tracked }) => tracked).map(({ parent, child }) => pollStack(parent.repo, parent.number, child.number)));
+    for (const [index, { reverse }] of ops.entries()) {
+      const observed = entries.slice(0, index + 1).map(({ parent }) => parent);
+      if (reverse) observed.reverse();
+      const expected = entries.slice(0, index + 1).filter(({ wakes }) => wakes).map(({ child }) => getPrStatusKey(child));
+      expect(poll([...observed, observed[0]!])).toEqual(expected);
+    }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
 
 it("blocks a GitHub-rebased layer before approval until the checkout contains that revision", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pwragent-stack-approval-"));
@@ -80,7 +161,24 @@ it("blocks a GitHub-rebased layer before approval until the checkout contains th
   await expect(prepare()).resolves.toMatchObject({ args });
 });
 
-function startPublishPolling(failure: Error, requestApproval = false) {
+it("admits a GitLab tracked layer to the same approval preflight as GitHub", async () => {
+  resetAppServerServiceForTests();
+  const service = initializeDesktopAppServerService();
+  const pr: PrSummary = {
+    number: 2, provider: "gitlab.com", org: "fixture/subgroup", repo: "stack", state: "passing", lifecycleState: "open",
+    url: "https://gitlab.com/fixture/subgroup/stack/-/merge_requests/2", headRefName: "upper", baseRefName: "lower", headSha: firstChildHead,
+  };
+  service["forgePrToolScope"] = async () => ({ remotes: [], attached: [pr], branch: "upper", directories: ["/fixture"], privateRoots: [] });
+  vi.spyOn(service["stackOperations"], "verifyPublishHead").mockResolvedValue(undefined);
+  vi.spyOn(service["getPrFetcher"]().gitlab, "readApi").mockResolvedValue({
+    iid: 2, state: "opened", source_project_id: 7, target_project_id: 7, source_branch: "upper", target_branch: "lower", sha: firstChildHead,
+  });
+  const context = { backend: "codex", threadId: "upper-thread", transport: "mcp" } as const;
+  await expect(service.prepareForgePrToolForAgent("publish_stack_layer", { number: 2 }, context))
+    .resolves.toMatchObject({ args: { number: 2, expectedHeadSha: firstChildHead }, repository: { provider: "gitlab" } });
+});
+
+function startPublishPolling(failure: Error, requestApproval = false, provider: "github" | "gitlab" = "github") {
   resetAppServerServiceForTests();
   const service = initializeDesktopAppServerService();
   service["ownerNavigationActive"] = true;
@@ -90,9 +188,12 @@ function startPublishPolling(failure: Error, requestApproval = false) {
     throw failure;
   });
 
+  const host = `${provider}.com`;
+  const route = provider === "gitlab" ? "-/merge_requests" : "pull";
+  const url = (number: number) => `https://${host}/fixture/stack/${route}/${number}`;
   const upperPr: PrSummary = {
-    number: 2, provider: "github.com", org: "fixture", repo: "stack", state: "passing",
-    url: "https://github.com/fixture/stack/pull/2", lifecycleState: "open",
+    number: 2, provider: host, org: "fixture", repo: "stack", state: "passing",
+    url: url(2), lifecycleState: "open",
     headRefName: "upper", baseRefName: "lower",
   };
   const upper: StackLayer = {
@@ -101,7 +202,7 @@ function startPublishPolling(failure: Error, requestApproval = false) {
     pullRequest: { number: 2, lifecycleState: "open" },
   };
   const stack: StackSummary = {
-    key: "fixture-stack", name: "Stack", repository: "github.com:fixture/stack", inferred: false, trunk: "main",
+    key: "fixture-stack", name: "Stack", repository: `${host}:fixture/stack`, inferred: false, trunk: "main",
     layers: [
       { branch: "lower", parent: "main", health: "in_sync", role: "unbound", pullRequest: { number: 1, lifecycleState: "open" } },
       upper,
@@ -109,17 +210,27 @@ function startPublishPolling(failure: Error, requestApproval = false) {
   };
 
   let fetchedAt = 0;
-  return async (parentHead: number, childHead = firstChildHead, localHead?: string) => {
+  return async (parentHead: number, childHead = firstChildHead, localHead?: string, merged = false) => {
     const parent: PrSummary = {
-      ...upperPr, number: 1, url: "https://github.com/fixture/stack/pull/1",
+      ...upperPr, number: 1, url: url(1), lifecycleState: merged ? "merged" : "open",
       headRefName: "lower", baseRefName: "main", headSha: parentHead.toString(16).padStart(40, "0"),
     };
     const child = { ...upperPr, headSha: childHead };
     upper.localHead = localHead;
+    if (merged) stack.layers[0]!.pullRequest!.lifecycleState = "merged";
     service["rememberPrStatuses"]([parent, child], ++fetchedAt, "background-poll");
     await service["advanceStackFromObservation"](child, stack, upper);
   };
 }
+
+it("schedules an owned GitLab layer through the same publisher when the lower MR merges", async () => {
+  const observe = startPublishPolling(new Error("Stop after observing publish admission"), false, "gitlab");
+  await observe(1, firstChildHead, undefined, true);
+  expect(publishStackLayer).toHaveBeenCalledExactlyOnceWith({
+    number: 2, expectedHeadSha: firstChildHead,
+    repository: { provider: "gitlab", host: "gitlab.com", owner: "fixture", repo: "stack" },
+  }, expect.objectContaining({ backend: "codex", threadId: "upper-thread", transport: "mcp" }), expect.any(Function));
+});
 
 async function checkParentObservations(parentHeads: readonly number[]): Promise<void> {
   const observe = startPublishPolling(new Error("Transient publish failure"));

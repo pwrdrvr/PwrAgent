@@ -222,8 +222,9 @@ import type {
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { StackOperationError } from "@pwragent/owner-core/stacks/stack-coordinator";
 import { PrStatusRegistry, type PrStatusRegistryEntry } from "../pr-status/pr-status-registry";
-import { assertGithubStackMergeAllowed, githubStackRepository, isObservedStackParent } from "../stacks/stack-merge-guard";
-import { readStackPublishHead } from "../stacks/github-stack-publish";
+import { assertGithubStackMergeAllowed, stackRepositoryKey, isObservedStackParent } from "../stacks/stack-merge-guard";
+import { readGithubStackPublishHead, readGithubStackPublishTarget, type ReadStackPublishTarget } from "../stacks/forge-stack-publish";
+import { GitLabStackPublisher } from "../stacks/gitlab-stack-publish";
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { describeStackAutomationBlock, nextStackAdvance, stackDispatchBlock } from "@pwragent/shared/stacks/stack-automation";
 import { readLocalHeadPastPrHead } from "../pr-status/local-pr-head";
@@ -8535,16 +8536,25 @@ class DesktopAppServerService {
     return archived.threads.find(thread => thread.id === threadId);
   }
 
-  /** The repositories, PRs and branch a forge tool may act on for one local thread. */
-  private async resolveForgeThreadScope(backend: string, threadId: string) {
+  private async resolveForgeThreadCheckoutScope(backend: string, threadId: string) {
     if (!isAppServerBackendKind(backend)) throw new ForgeReadError("invalid_arguments", "Unknown PwrAgent backend.");
     const thread = await this.findForgeToolThread(backend, threadId);
     if (!thread) throw new ForgeReadError("thread_not_found", "Thread is not owned by this instance.");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     const directories = resolveThreadPullRequestDirectoryPaths({ linkedDirectories: [...(thread.linkedDirectories ?? []), ...(overlay?.extraLinkedDirectories ?? [])] });
     if (directories.length > 20) throw new ForgeReadError("scope_too_large", "Forge reads support up to 20 linked directories per thread.");
+    return { backend, thread, overlay, directories };
+  }
+
+  async readForgeThreadMergeDirectories(backend: AppServerBackendKind, threadId: string) {
+    return (await this.resolveForgeThreadCheckoutScope(backend, threadId)).directories;
+  }
+
+  /** The repositories, PRs and branch a forge tool may act on for one local thread. */
+  private async resolveForgeThreadScope(backend: string, threadId: string) {
+    const { backend: kind, thread, overlay, directories } = await this.resolveForgeThreadCheckoutScope(backend, threadId);
     const remotes = (await Promise.all(directories.map((cwd) => readForgeRepositoryRemotes(cwd)))).flat();
-    return { backend, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
+    return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
   }
 
   /** The calling thread's repositories, PRs, branch and directories. */
@@ -8736,7 +8746,7 @@ class DesktopAppServerService {
       const signature = JSON.stringify([stack.key, next.unsettled, next.localHead, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
       if (attempt && "signature" in attempt && attempt.signature === signature && (attempt.retryAfter ?? Infinity) > Date.now()) return;
       const ref = parsePullRequestReferenceUrl(pr.url);
-      if (ref?.kind !== "github") return;
+      if (!ref?.kind || this.prHandsOff(actor, pr)) return;
       const controller = new AbortController();
       this.stackPublishActive.set(key, controller);
       this.stackPublishAttempts.set(key, { signature });
@@ -8745,7 +8755,7 @@ class DesktopAppServerService {
       try {
         const result = await registry.publishStackLayer({
           number: pr.number, expectedHeadSha: pr.headSha,
-          repository: { provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo },
+          repository: { provider: ref.kind, host: ref.provider, owner: ref.org, repo: ref.repo },
         }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) },
         () => { approvalDelivered = true; });
         if (result && typeof result === "object" && "pushed" in result && result.pushed === true) {
@@ -8778,15 +8788,39 @@ class DesktopAppServerService {
     const candidates = new Map(prs.filter((pr) => !isTerminalPullRequest(pr) && pr.headSha)
       .map((pr) => [getPrStatusKey(pr), pr]));
     if (!parents.length) return [...candidates.values()];
+    const repositoryKey = ({ provider, org, repo }: Pick<PrSummary, "provider" | "org" | "repo">) => `${provider}:${org}/${repo}`.toLowerCase();
+    const merged = new Set<string>();
+    const parentsByBranch = new Map<string, PrSummary[]>();
+    for (const parent of parents) {
+      const repository = repositoryKey(parent);
+      merged.add(`${repository}#${parent.number}`);
+      if (parent.headRefName === undefined || parent.mergedAt === undefined
+        || (parent.sourceRepository && repositoryKey(parent.sourceRepository) !== repository)) continue;
+      const key = `${repository}:${parent.headRefName}`;
+      const latest = [...(parentsByBranch.get(key) ?? []), parent].sort((a, b) => b.mergedAt! - a.mergedAt!);
+      const first = latest[0]!;
+      // Keep one other MR so replayed observations cannot make a PR its own parent.
+      const second = latest.find((entry) => entry.number !== first.number);
+      parentsByBranch.set(key, second ? [first, second] : [first]);
+    }
+    const trackedChildren = new Set<string>();
+    for (const { repository, layers } of this.publishedStacks) {
+      for (let index = 1; index < layers.length; index++) {
+        const parent = layers[index - 1]?.pullRequest?.number;
+        const child = layers[index]?.pullRequest?.number;
+        if (child !== undefined && parent !== undefined && merged.has(`${repository}#${parent}`)) {
+          trackedChildren.add(`${repository}#${child}`);
+        }
+      }
+    }
     for (const { pr } of this.prStatusRegistry.values()) {
       const key = getPrStatusKey(pr);
       if (candidates.has(key) || !this.primaryPrThreadsByKey.has(key) || isTerminalPullRequest(pr) || !pr.headSha) continue;
-      const parent = parents.some((entry) => isObservedStackParent(entry, pr)
-        || this.publishedStacks.some((stack) => stack.repository === `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase()
-          && entry.provider === pr.provider && entry.org.toLowerCase() === pr.org.toLowerCase() && entry.repo.toLowerCase() === pr.repo.toLowerCase()
-          && stack.layers.some((layer, index) => layer.pullRequest?.number === pr.number
-            && stack.layers[index - 1]?.pullRequest?.number === entry.number)));
-      if (parent) candidates.set(key, pr);
+      const repository = repositoryKey(pr);
+      const possibleParents = pr.baseRefName === undefined ? undefined : parentsByBranch.get(`${repository}:${pr.baseRefName}`);
+      if (trackedChildren.has(`${repository}#${pr.number}`) || possibleParents?.some((parent) => isObservedStackParent(parent, pr))) {
+        candidates.set(key, pr);
+      }
     }
     return [...candidates.values()];
   }
@@ -9006,9 +9040,21 @@ class DesktopAppServerService {
     if (operation === "publish_stack_layer") {
       const prepared = await this.forgePrToolService().prepare(operation, args, scope, context.signal);
       const { repository } = prepared;
-      if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
       const pr = this.stackPublishAttachment(args, scope, repository);
-      const head = args.expectedHeadSha ?? await readStackPublishHead(repository, pr.number,
+      if (repository.provider === "gitlab") {
+        const gitlab = this.gitLabStackPublisher(repository, context);
+        const current = await gitlab.read(pr.number);
+        if (current.state !== "open" || current.branch !== pr.headRefName
+          || (args.expectedHeadSha && current.head !== args.expectedHeadSha)) {
+          throw new ForgeReadError("stale_plan", "The open GitLab MR head changed. Read it again before publishing.");
+        }
+        const link = args.parentNumber === undefined ? undefined : await gitlab.readLink(current, args.parentNumber);
+        await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
+          automated: !context.turnId, signal: context.signal }, current.branch, current.head, link);
+        return { ...prepared, args: { ...prepared.args, expectedHeadSha: current.head, ...(link && { stackLink: link }) } };
+      }
+      if (args.parentNumber !== undefined) throw new ForgeReadError("unsupported_provider", "Use parentNumber to link GitLab merge requests.");
+      const head = args.expectedHeadSha ?? await readGithubStackPublishHead(repository, pr.number,
         (...params) => this.getForgeCiClient().requestGithub(...params), context.signal);
       if (pr.headRefName) {
         await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
@@ -9033,22 +9079,46 @@ class DesktopAppServerService {
   private stackPublishAttachment(args: ForgePrToolArgs, scope: Awaited<ReturnType<DesktopAppServerService["forgePrToolScope"]>>, repository: ForgeRepository) {
     const pr = this.canonicalizePrs(scope.attached).find((entry) =>
       entry.number === args.number && !isTerminalPullRequest(entry)
-      && `${entry.provider}:${entry.org}/${entry.repo}`.toLowerCase() === githubStackRepository(repository));
+      && `${entry.provider}:${entry.org}/${entry.repo}`.toLowerCase() === stackRepositoryKey(repository));
     if (!pr) throw new ForgeReadError("not_found", "Select a live PR attached to this layer thread.");
     return pr;
+  }
+
+  private gitLabStackPublisher(repository: ForgeRepository, context: AgentToolCallContext) {
+    return new GitLabStackPublisher(repository, this.getPrFetcher().gitlab, context.signal, (mr) => {
+      const project = this.threadForgeAutomation(context);
+      if (findHandsOffMatch(project, { org: repository.owner, repo: repository.repo, labels: mr.labels })) {
+        throw new ForgeReadError("forbidden", `Merge request !${mr.number} is hands-off in this project's Forge Automation settings.`);
+      }
+    });
+  }
+
+  private stackPublishTarget(repository: ForgeRepository, context: AgentToolCallContext, link?: ForgePrToolArgs["stackLink"]): ReadStackPublishTarget {
+    if (repository.provider === "gitlab") return this.gitLabStackPublisher(repository, context).target(link);
+    return (stack, index, number, observedParent, expectedHead) => readGithubStackPublishTarget(repository, stack, index, number,
+      (...params) => this.getForgeCiClient().requestGithub(...params), context.signal, observedParent, expectedHead);
   }
 
   private async publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext,
     scope: Awaited<ReturnType<DesktopAppServerService["forgePrToolScope"]>>) {
     const repository = this.forgePrToolService().resolveRepository(args, scope);
-    if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
     const pr = this.stackPublishAttachment(args, scope, repository);
     if (!args.expectedHeadSha) throw new ForgeReadError("invalid_arguments", "Stack publishing requires a verified PR head.");
+    const link = args.parentNumber !== undefined && args.stackLink && repository.provider === "gitlab"
+      ? { ...args.stackLink, parentNumber: args.parentNumber } : undefined;
+    if (args.parentNumber !== undefined && (!link || !context.turnId || link.childBranch !== pr.headRefName)) {
+      throw new ForgeReadError("stale_plan", "Stacking an existing GitLab MR requires a verified upper branch and lower MR in this turn.");
+    }
     const readGate = async () => {
       const live = this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr;
       if (isTerminalPullRequest(live)) throw new ForgeReadError("stale_plan", "The PR closed before publishing.");
+      if (this.prHandsOff(context, live)) throw new ForgeReadError("forbidden", "This layer is hands-off in the project's Forge Automation settings.");
       if (!context.turnId && (!this.ownerNavigationActive || !projectAllowsPrWatches(this.threadForgeAutomation(context)))) {
         throw new ForgeReadError("tools_disabled", "Project automation is paused.");
+      }
+      if (link) {
+        if (live.headRefName !== link.childBranch) throw new ForgeReadError("stale_plan", "The GitLab MR changed its source branch.");
+        return undefined;
       }
       const stacks = (await this.readPrStacks(live, this.createPrStackScopeReader("publish-action", {
         signal: context.signal,
@@ -9065,11 +9135,10 @@ class DesktopAppServerService {
       }
       return { stack, layer };
     };
-    const ci = this.getForgeCiClient();
     return await this.stackOperations.publish({
       actor: { backend: context.backend, threadId: context.threadId }, number: pr.number, repository, directories: scope.directories,
       expectedHead: args.expectedHeadSha, signal: context.signal, automated: !context.turnId,
-      readGate, github: (...parameters) => ci.requestGithub(...parameters),
+      readGate, link, readTarget: this.stackPublishTarget(repository, context, link),
     }, getDesktopBackendRegistry());
   }
 
@@ -9082,13 +9151,12 @@ class DesktopAppServerService {
     if (operation === "plan_stack_operation" || operation === "apply_stack_operation" || operation === "manage_stack_operation") {
       if (!isAppServerBackendKind(context.backend)) throw new ForgeReadError("invalid_arguments", "Unknown PwrAgent backend.");
       const repository = this.forgePrToolService().resolveRepository(args, scope);
-      if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack operations use the gh stack catalog for GitHub repositories.");
       const actor = { backend: context.backend, threadId: context.threadId };
       try {
         return await this.stackOperations.call(operation, args, actor, {
-          directories: scope.directories, repository: githubStackRepository(repository), branch: scope.branch,
+          directories: scope.directories, repository: stackRepositoryKey(repository), branch: scope.branch,
           ...(args.operation === "sync" ? {
-            sync: { repository, github: (...parameters) => this.getForgeCiClient().requestGithub(...parameters), signal: context.signal },
+            sync: { repository, readTarget: this.stackPublishTarget(repository, context) },
           } : {}),
           infer: async () => (await this.readScopedStacks(
             scope.directories, { ...actor, prs: this.canonicalizePrs(scope.attached) },
@@ -9106,7 +9174,7 @@ class DesktopAppServerService {
         backend: context.backend, threadId: context.threadId, prs: this.canonicalizePrs(scope.attached),
       }, new StackReadObservation(stackDemand, { source: "selected-stack" }));
       return {
-        stacks: repository ? stacks.filter((stack) => stack.repository === githubStackRepository(repository)) : stacks,
+        stacks: repository ? stacks.filter((stack) => stack.repository === stackRepositoryKey(repository)) : stacks,
         catalogIssues: catalogs.flatMap((catalog) => ["ok", "missing"].includes(catalog.status) ? [] : [catalog]),
         backend: context.backend, threadId: context.threadId,
       };
@@ -16217,7 +16285,7 @@ class DesktopAppServerService {
       if (condition.when === "ci_run" && condition.ciRun && entry.ciRun?.headSha) {
         const ref = parseCiRunUrl(condition.ciRun.url, this.ciRunUrlOptions());
         if (!ref) continue;
-        const repo = githubStackRepository(ref.repository);
+        const repo = stackRepositoryKey(ref.repository);
         for (const pr of this.prStatusRegistry.atHead(entry.ciRun.headSha)) {
           if (isTerminalPullRequest(pr)
             || (entry.ciRun.branch !== undefined && pr.headRefName !== entry.ciRun.branch)
@@ -17084,7 +17152,8 @@ export let appServerService: DesktopAppServerService;
 export function initializeDesktopAppServerService(): DesktopAppServerService {
   // Reads the live binding, so a service swapped in by a test answers too.
   setPullRequestBaseLookup((thread, pullRequest) => appServerService?.readThreadPullRequestBaseRef(thread, pullRequest));
-  setSharedGitLabPrFetcher(() => appServerService?.getGitLabPrFetcher());
+  setSharedGitLabPrFetcher(() => appServerService?.getGitLabPrFetcher(),
+    async ({ backend, threadId }) => await appServerService?.readForgeThreadMergeDirectories(backend, threadId));
   return appServerService ??= new DesktopAppServerService();
 }
 
