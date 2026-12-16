@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { HookEvent, HookInput, Options, Query, SDKMessage, SDKUserMessage, SessionMessage, query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -6054,6 +6055,84 @@ describe("Claude thread rewind", () => {
     await expect(f.backend.forkThread({
       sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: "turn-missing",
     })).rejects.toThrow("does not have the turn");
+  });
+
+  /**
+   * Fork from here, chained: a fork of a fork that has sent nothing yet still
+   * continues the source's Claude session, at the point its own cut left. The
+   * promise: every fork keeps exactly the turns up to the one it ends at, and
+   * its first turn resumes Claude right after that turn's reply.
+   */
+  type ForkStep = { from: number; kind: "last" | "before"; turn: number };
+  type ForkScenario = { turns: number; forks: ForkStep[]; sendIn: number };
+
+  async function replayForkChain(scenario: ForkScenario) {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(
+      f, Array.from({ length: scenario.turns }, (_, index) => `Prompt ${index + 1}`),
+    );
+    const turnEntries = (kept: number) => turnIds.slice(0, kept).flatMap((turnId, index) => [`user:${turnId}`, `answer-${index + 1}`]);
+    // Each thread that has sent nothing, with how many of the source's turns it keeps.
+    const threads = [{ id: sourceId, kept: scenario.turns }];
+    const forks: Array<{ id: string; kept: number }> = [];
+    for (const [step, fork] of scenario.forks.entries()) {
+      const from = threads[fork.from % threads.length]!;
+      const index = fork.turn % from.kept;
+      const kept = fork.kind === "last" ? index + 1 : index;
+      const request = {
+        sourceThreadId: from.id, cwd: f.root, executionMode: "default" as const,
+        ...(fork.kind === "last" ? { lastTurnId: turnIds[index] } : { beforeTurnId: turnIds[index] }),
+      };
+      if (kept === 0) {
+        await expect(f.backend.forkThread(request), `step ${step}`).rejects.toThrow("Nothing comes before this turn");
+        continue;
+      }
+      const { threadId } = await f.backend.forkThread(request);
+      const stored = await f.store.read(threadId);
+      expect({
+        step,
+        entries: (await f.backend.readThread(threadId)).entries.map((entry) => entry.id),
+        forkFrom: stored.forkFromSdkSessionId,
+        resumeAt: stored.resumeSessionAt,
+      }).toEqual({
+        step,
+        entries: turnEntries(kept),
+        forkFrom: SDK_SESSION,
+        resumeAt: kept === scenario.turns ? undefined : `assistant-${kept}`,
+      });
+      threads.push({ id: threadId, kept });
+      forks.push({ id: threadId, kept });
+    }
+    // The fork's first turn continues Claude's conversation where it was cut.
+    const sent = forks[scenario.sendIn % Math.max(forks.length, 1)];
+    if (!sent) return;
+    await f.backend.startTurn({ threadId: sent.id, input: [{ type: "text", text: "Another way" }] });
+    await f.waitForTurn();
+    const resumed = f.queries.at(-1)!;
+    expect({ resume: resumed.resume, resumeSessionAt: resumed.resumeSessionAt, forkSession: resumed.forkSession }).toEqual({
+      resume: SDK_SESSION,
+      resumeSessionAt: sent.kept === scenario.turns ? undefined : `assistant-${sent.kept}`,
+      forkSession: true,
+    });
+  }
+
+  it("keeps a fork of an unsent fork at its own cut", async () => {
+    // Fork through turn 2 of 3, then fork that fork before its turn 2.
+    await replayForkChain({ turns: 3, forks: [{ from: 0, kind: "last", turn: 1 }, { from: 1, kind: "before", turn: 1 }], sendIn: 1 });
+  });
+
+  it("forks chains of unsent forks at the turn each one names", async () => {
+    const scenario: fc.Arbitrary<ForkScenario> = fc.record({
+      turns: fc.integer({ min: 1, max: 4 }),
+      forks: fc.array(
+        fc.record({ from: fc.nat(), kind: fc.constantFrom("last" as const, "before" as const), turn: fc.nat() }),
+        { minLength: 1, maxLength: 4 },
+      ),
+      sendIn: fc.nat(),
+    });
+    await fc.assert(fc.asyncProperty(scenario, replayForkChain), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
 
   it("refuses a fork from a reply whose next prompt Claude's conversation no longer has", async () => {

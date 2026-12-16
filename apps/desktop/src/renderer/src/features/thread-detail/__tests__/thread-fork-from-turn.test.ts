@@ -105,6 +105,36 @@ describe("latestAnswerId", () => {
   });
 });
 
+describe("latestAnswerId work", () => {
+  /** Turns of a prompt, eight activities and a reply, with every id read counted. */
+  function countedHistory(size: number, counter: { reads: number }): AppServerThreadEntry[] {
+    const entries = buildEntries(Array.from({ length: size }, (_, index) => {
+      const position = index % 10;
+      return position === 0 ? { kind: "prompt" } : position === 9 ? { kind: "answer", injected: false } : { kind: "activity" };
+    }));
+    return entries.map((entry) => {
+      const { id, ...rest } = entry;
+      return Object.defineProperty(rest, "id", {
+        enumerable: true,
+        get: () => {
+          counter.reads += 1;
+          return id;
+        },
+      }) as AppServerThreadEntry;
+    });
+  }
+
+  it.each([1_000, 4_000])("reads at most one history page, whatever the history length (%i entries)", (size) => {
+    const counter = { reads: 0 };
+    const entries = countedHistory(size, counter);
+    // Owner pages of 200 entries and no live tail.
+    const paged = segmented(entries, Array.from({ length: size / 200 + 1 }, (_, page) => page * 200));
+    counter.reads = 0;
+    expect(latestAnswerId(paged)).toBe(`answer-${size - 1}`);
+    expect(counter.reads).toBeLessThanOrEqual(201);
+  });
+});
+
 describe("turnForkControlFor", () => {
   it("forks an earlier reply at exactly its own turn, and the latest reply at the tip", () => {
     fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 24 }), (steps) => {
