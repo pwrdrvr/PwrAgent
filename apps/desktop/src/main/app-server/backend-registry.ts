@@ -2429,12 +2429,7 @@ export class DesktopBackendRegistry {
   ) {
     this.routingTools = dependencies.routingTools;
     this.context = dependencies.context;
-    this.context.turnState.onTurnUnregistered((key) => {
-      this.jobMonitorCreationDeferredTurns.delete(key);
-      this.codexCheckoutDeclarations.delete(key);
-      this.blockingCheckoutTurns.get(key)?.abort();
-      this.blockingCheckoutTurns.delete(key);
-    });
+    this.context.turnState.onTurnUnregistered((key) => this.forgetUnregisteredTurn(key));
     this.turnEventObservers = dependencies.turnEventObservers;
     this.ownerAdmission = dependencies.ownerAdmission;
     this.configStore = dependencies.configStore;
@@ -2622,6 +2617,14 @@ export class DesktopBackendRegistry {
         message: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
+  private forgetUnregisteredTurn(key: string): void {
+    this.jobMonitorCreationDeferredTurns.delete(key);
+    this.codexCheckoutDeclarations.delete(key);
+    this.blockingCheckoutTurns.get(key)?.abort();
+    this.blockingCheckoutTurns.delete(key);
   }
 
   /** Callback ports for composition only; feature modules use RegistryContext. */
