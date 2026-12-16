@@ -219,6 +219,21 @@ describe("bundled Git runtime", () => {
     }
   });
 
+  it("searches a Git helper directory the operator's own PATH carries", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-operator-git-core-")));
+    const helpers = path.join(root, "libexec", "git-core");
+    const executable = path.join(helpers, process.platform === "win32" ? "git-lfs.exe" : "git-lfs");
+    try {
+      // Only PwrAgent's borrowed helper directory is discounted, and only when
+      // deciding whether a shell built the PATH, never from the search.
+      await mkdir(helpers, { recursive: true });
+      await writeFile(executable, "");
+      expect(installedGitLfs({ PATH: [path.join(root, "bin"), helpers].join(path.delimiter) })).toBe(executable);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("rejects a bundle missing LFS even when the Git executable is present", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-missing-lfs-"));
     const originalGit = bundledGitExecutable();
