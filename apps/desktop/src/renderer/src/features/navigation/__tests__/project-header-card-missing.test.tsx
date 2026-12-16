@@ -45,7 +45,7 @@ function options(patch: Partial<ProjectHeaderCardOptions> = {}): ProjectHeaderCa
   };
 }
 
-it("names a missing checkout, keeps peers, and offers Move or Relink", async () => {
+it("names a missing checkout, keeps peers, and offers Locate Folder", async () => {
   const cardOptions = options();
   const onDone = vi.fn();
   render(<ProjectHeaderCard directory={missing} options={cardOptions} onDone={onDone} />);
@@ -56,18 +56,48 @@ it("names a missing checkout, keeps peers, and offers Move or Relink", async () 
   );
   expect(screen.queryByText("Show in Finder")).toBeNull();
   expect(screen.queryByText("This Mac")).toBeNull();
+  expect(screen.queryByText("Move…")).toBeNull();
   expect(screen.getByText("Studio")).toBeInTheDocument();
-  fireEvent.click(screen.getByText("Move or Relink…"));
+  const locate = screen.getByText("Locate Folder…");
+  expect(locate).toHaveClass("project-card__action--relink");
+  fireEvent.click(locate);
   expect(onDone).toHaveBeenCalled();
   expect(cardOptions.onMoveProject).toHaveBeenCalledWith(missing, undefined);
 });
 
-it("keeps the ordinary card for a checkout on disk", async () => {
-  render(<ProjectHeaderCard directory={present} options={options()} onDone={vi.fn()} />);
+it("offers Move alongside Show in Finder and Copy Path for a checkout on disk", async () => {
+  const cardOptions = options();
+  const onDone = vi.fn();
+  render(<ProjectHeaderCard directory={present} options={cardOptions} onDone={onDone} />);
   await act(async () => undefined);
   expect(screen.getByText("Project")).toBeInTheDocument();
   expect(screen.queryByText(/Missing folder/)).toBeNull();
-  expect(screen.queryByText("Move or Relink…")).toBeNull();
+  expect(screen.queryByText("Locate Folder…")).toBeNull();
   expect(screen.getByText("Show in Finder")).toBeInTheDocument();
+  expect(screen.getByText("Copy Path")).toBeInTheDocument();
   expect(screen.getByText("This Mac")).toBeInTheDocument();
+  const move = screen.getByText("Move…");
+  expect(move).not.toHaveClass("project-card__action--relink");
+  fireEvent.click(move);
+  expect(onDone).toHaveBeenCalled();
+  expect(cardOptions.onMoveProject).toHaveBeenCalledWith(present, undefined);
+});
+
+it("omits Move when the window cannot move folders or the row is unconfigured", async () => {
+  render(<ProjectHeaderCard directory={present} options={options({ onMoveProject: undefined })} onDone={vi.fn()} />);
+  await act(async () => undefined);
+  expect(screen.queryByText("Move…")).toBeNull();
+  expect(screen.queryByText("Locate Folder…")).toBeNull();
+  cleanup();
+
+  const unconfigured = {
+    ...present,
+    key: "unconfigured-directory:pwrsuitelab",
+    path: undefined,
+    localAvailability: "unconfigured",
+  } as unknown as NavigationDirectoryView;
+  render(<ProjectHeaderCard directory={unconfigured} options={options()} onDone={vi.fn()} />);
+  await act(async () => undefined);
+  expect(screen.queryByText("Move…")).toBeNull();
+  expect(screen.queryByText("Locate Folder…")).toBeNull();
 });

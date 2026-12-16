@@ -56,8 +56,8 @@ export type ProjectHeaderCardOptions = {
   revealLabel?: string;
   onReveal?: (path: string, label: string) => void;
   /**
-   * Opens Move or Relink Project. The card offers it only while the
-   * checkout is missing from disk; the project's menu offers it always.
+   * Opens Move / Locate Project for a local checkout (`Move…` when on disk,
+   * `Locate Folder…` when missing).
    */
   onMoveProject?: (directory: MoveProjectTarget, returnFocus?: HTMLElement | null) => void;
   /**
@@ -271,7 +271,7 @@ export function ProjectHeaderCard(props: {
   // A peer's project with no checkout here: no path, no local row.
   const unconfigured = directory.localAvailability === "unconfigured";
   // The checkout this machine had is gone: peers still start threads, the
-  // local row would fail, and the way forward is Move or Relink….
+  // local row would fail, and the way forward is Locate Folder….
   const missing = !unconfigured && directory.gitStatus?.directoryMissing === true;
   const path = unconfigured ? undefined : directory.path;
   // A remote window's path is on the peer: the local home must not shorten it.
@@ -290,7 +290,7 @@ export function ProjectHeaderCard(props: {
     : { peers: [], more: false };
   const showMore = more && Boolean(options.onOtherMachines);
   const canReveal = Boolean(path && !missing && options.revealLabel && options.onReveal);
-  const canMove = missing && directory.kind === "directory" && Boolean(options.onMoveProject);
+  const canMove = Boolean(path) && directory.kind === "directory" && Boolean(options.onMoveProject);
   const openForgeLink = options.remoteMachineLabel
     ? undefined
     : options.onOpenForgeLink ?? openExternalUrl;
@@ -363,7 +363,7 @@ export function ProjectHeaderCard(props: {
           menu, and new threads from the header's + and its machine menu. */}
       {path ? (
         <div className="project-card__actions" aria-hidden="true">
-          {canMove ? (
+          {missing && canMove ? (
             <button
               type="button"
               tabIndex={-1}
@@ -374,7 +374,7 @@ export function ProjectHeaderCard(props: {
               }}
             >
               <HandoffIcon size={13} />
-              Move or Relink…
+              Locate Folder…
             </button>
           ) : null}
           {canReveal ? (
@@ -409,6 +409,20 @@ export function ProjectHeaderCard(props: {
             <CopyIcon size={13} />
             {copied ? "Copied" : "Copy Path"}
           </button>
+          {!missing && canMove ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="pr-status-card__action project-card__action"
+              onClick={() => {
+                onDone();
+                options.onMoveProject?.(directory, props.trigger);
+              }}
+            >
+              <HandoffIcon size={13} />
+              Move…
+            </button>
+          ) : null}
         </div>
       ) : null}
       {forgeLinks && forgeLinks.length > 0 && openForgeLink ? (
