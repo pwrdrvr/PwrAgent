@@ -151,7 +151,6 @@ async function replay(commands: readonly Command[]): Promise<void> {
     resolver: ReturnType<typeof Promise.withResolvers<FactoryProjectProjection>>;
   } | undefined;
   let completedScopeReads = 0;
-  let totalScopeReads = 0;
   let lastScopeReadFailed = false;
   let redundantReads = 0;
   let lastSucceededReadNotifiedAt = 0;
@@ -165,7 +164,6 @@ async function replay(commands: readonly Command[]): Promise<void> {
     if (request.selection) {
       detailRequested.add(request.selection.number);
     } else {
-      totalScopeReads += 1;
       // A coverage-triggered re-read is redundant if an inventory read that started
       // after the latest notification already succeeded.
       if (request.waitForReviewCoverage === false && lastSucceededReadNotifiedAt >= notificationCount) {
