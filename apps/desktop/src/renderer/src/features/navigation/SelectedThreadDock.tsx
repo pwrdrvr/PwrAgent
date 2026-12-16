@@ -226,7 +226,7 @@ function measure(
   reserve: number,
   bottomReserve: number,
   revealPending: boolean,
-): { state?: DockState; row?: HTMLElement } | undefined {
+): { state?: DockState; row?: HTMLElement; shownWithDock?: boolean } | undefined {
   // A drag reads the list's edges for auto-scroll and drop targets.
   elements.dragging ??= lane.matches(DRAGGING) || lane.querySelector(DRAGGING) !== null;
   if (elements.dragging) {
@@ -302,10 +302,17 @@ function measure(
   // closed project that holds the open thread draws its header selected.
   // Only a thread the lens lists nowhere docks with nothing out of view.
   if (!placement && rows.length > 0) {
+    // Whether the row also shows with the dock in its strip, the stuck
+    // headers moved by the reserves: a press's hold keeps the dock only
+    // while it still stands for a row it covers.
+    const zoom = lane.currentCSSZoom ?? 1;
+    const docked = { top: band.top + reserve * zoom, bottom: band.bottom - bottomReserve * zoom };
+    const shownWithDock = docked.bottom > docked.top
+      && rows.some((_, index) => !selectedThreadDockPlacement([extents[index]!], docked));
     // The row that came into view may be a later alias of the same thread.
     return revealPending && band.bottom > band.top
-      ? { row: rows.find((_, index) => !selectedThreadDockPlacement([extents[index]!], band)) }
-      : undefined;
+      ? { row: rows.find((_, index) => !selectedThreadDockPlacement([extents[index]!], band)), shownWithDock }
+      : { shownWithDock };
   }
   if (!placement && held.some((element, index) =>
     speaksForThread(element) && !selectedThreadDockPlacement([extents[index]!], band))) {
@@ -649,10 +656,11 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
     // A pressed disclosure that followed this dock's arrival holds it while
     // the list rests where the press put it (`holdThreadDock`). Judged as if
     // the dock were not there, the row it stands for can seem uncovered at
-    // that rest; leaving would drop the band the control followed.
+    // that rest; leaving would drop the band the control followed. A row
+    // that shows even beside the dock ends the hold.
     const held = !next && dockRef.current !== undefined && dockThreadRef.current === threadKey
       && region !== null && lane !== undefined && elements !== undefined && !elements.dragging
-      && threadDockHeld(region, lane.scrollTop);
+      && measured?.shownWithDock !== true && threadDockHeld(region, lane.scrollTop);
     if (held) next = dockRef.current;
     else {
       if (region && lane && region.hasAttribute(DOCK_HOLD_ATTRIBUTE) && !threadDockHeld(region, lane.scrollTop)) {

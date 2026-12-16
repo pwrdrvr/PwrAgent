@@ -200,10 +200,20 @@ describe("SelectedThreadDock", () => {
       const view = renderDock(region);
       expect(dock()?.dataset.edge).toBe("top");
       holdThreadDock(region, 0);
-      place(region.querySelector("[data-row='open']")!, 300, 60);
+      // Uncovered as if the dock were gone, but under its 58px strip.
+      place(region.querySelector("[data-row='open']")!, 120, 60);
       view.rerender(dockElement(region, "open", {}));
       expect(dock()?.dataset.edge).toBe("top");
       expect(region.classList.contains("has-selected-thread-dock-top")).toBe(true);
+    });
+
+    it("leaves, though held, once its row shows beside the dock", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      holdThreadDock(region, 0);
+      place(region.querySelector("[data-row='open']")!, 300, 60);
+      view.rerender(dockElement(region, "open", {}));
+      expect(dock()).toBeNull();
     });
 
     it("leaves, and ends the hold, once the list has moved from there", () => {

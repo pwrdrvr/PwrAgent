@@ -139,8 +139,11 @@ export function useDisclosurePressAnchor(options: {
     const list = listRef.current;
     if (!list) return;
     // Only a dock that differs from the one at the press is followed: one
-    // already there when the control was pressed stays as it was.
-    const dockChanged = topDockReserve(list) !== press.reserve || bottomDockReserve(list) !== press.bottomReserve;
+    // already there when the control was pressed stays as it was. Its
+    // reserve can settle by a fraction of a pixel once the card is measured,
+    // which is the same dock.
+    const dockChanged = Math.abs(topDockReserve(list) - press.reserve) > 1
+      || Math.abs(bottomDockReserve(list) - press.bottomReserve) > 1;
     if (!holdPress(list, press, dockChanged ? "dock" : "pressed")) return;
     const region = topDockRegionOf(list);
     const again = heldRef.current?.press === press;
@@ -223,7 +226,8 @@ export function useDisclosurePressAnchor(options: {
         return;
       }
       held.reholds += 1;
-      if (holdPress(list, held.press, "dock")) held.scrollTop = list.scrollTop;
+      if (!holdPress(list, held.press, "dock")) return;
+      held.scrollTop = list.scrollTop;
       holdThreadDock(region, held.scrollTop);
     };
     // A fold the owner has not rendered yet keeps the control where it is

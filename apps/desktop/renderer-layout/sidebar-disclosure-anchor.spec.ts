@@ -85,6 +85,9 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
   // owner, so no fold lands in the middle of a later step.
   let skipped = false;
   let baseline = before;
+  // The dock's edges where the press is judged from: at the press, or where
+  // the operator's scroll left the control.
+  let edgesBefore = snapshot.edges;
   try {
     if (via === "keyboard") {
       if (!await page.evaluate((control) => window.disclosureProbe.focusControl(control), id)) return undefined;
@@ -97,10 +100,16 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     if (owner === "late" && options.wheel) {
       await page.mouse.wheel(0, options.wheel);
       await settle(page);
-      const moved = await page.evaluate((control) => window.disclosureProbe.controls()
-        .find((candidate) => candidate.id === control), id);
+      const scrolled = await page.evaluate((control) => ({
+        control: window.disclosureProbe.controls().find((candidate) => candidate.id === control),
+        edges: window.disclosureProbe.dockEdges(),
+      }), id);
+      const moved = scrolled.control;
       if (!moved?.visible || moved.expanded !== before.expanded) skipped = true;
-      else baseline = moved;
+      else {
+        baseline = moved;
+        edgesBefore = scrolled.edges;
+      }
     }
     const flipped = (): Promise<boolean> => page.evaluate(([control, expanded]) => window.disclosureProbe.controls()
       .find((candidate) => candidate.id === control)?.expanded !== expanded, [id, before.expanded] as const);
@@ -134,7 +143,7 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     toggles: !(owner === "never" && before.kind !== "project"),
     limits: after.limits,
     dock: after.dock,
-    edgesBefore: snapshot.edges,
+    edgesBefore,
     edges: after.edges,
     stackEdge: after.stackEdge,
   };
