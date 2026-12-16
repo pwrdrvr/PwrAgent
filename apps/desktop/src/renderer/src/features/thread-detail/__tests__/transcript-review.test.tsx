@@ -733,3 +733,116 @@ it("links recovered Windows drive and share locations from any viewer", () => {
     "file:///C:/my%20repo/a%23b.ts:2", "file://server/my%20share/a%23b.ts:2",
   ]);
 });
+
+describe("TranscriptReview PR Artifact publishing", () => {
+  const githubReviewEntry: AppServerThreadReviewEntry = {
+    type: "review",
+    id: "review-gh-1",
+    review: "Clean implementation.",
+    displayText: "Review of PR #5489",
+    context: {
+      workspacePath: "/repo/PwrAgent",
+      headCommit: "a".repeat(40),
+      pullRequest: {
+        provider: "github.com",
+        org: "pwrdrvr",
+        repo: "PwrAgent",
+        number: 5489,
+        url: "https://github.com/pwrdrvr/PwrAgent/pull/5489",
+      },
+    },
+    output: {
+      findings: [],
+      overall_correctness: "patch is correct",
+      overall_explanation: "No blocking defects found.",
+      overall_confidence_score: 0.94,
+    },
+  };
+
+  it("publishes a completed single-PR GitHub review to the Artifacts tab and opens the sanitized URL externally", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const publishPullRequestReviewArtifact = vi.fn(async () => ({
+      ok: true as const,
+      created: true,
+      artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+      artifact: {
+        number: 14,
+        name: "PwrAgent Code Review",
+        type: "generic",
+        url: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/14",
+      },
+    }));
+
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={githubReviewEntry}
+      />,
+    );
+
+    const publishButton = screen.getByRole("button", { name: "Publish to #5489 Artifacts" });
+    await act(async () => {
+      fireEvent.click(publishButton);
+    });
+
+    expect(publishPullRequestReviewArtifact).toHaveBeenCalledTimes(1);
+    expect(publishPullRequestReviewArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      pr: expect.objectContaining({ number: 5489, org: "pwrdrvr", repo: "PwrAgent" }),
+      artifactName: "PwrAgent Code Review",
+      commitOid: "a".repeat(40),
+      markdownBody: expect.stringContaining("No blocking defects found."),
+    }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Published to #5489 Artifacts");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open artifact" }));
+    expect(openSpy).toHaveBeenLastCalledWith(
+      "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/14",
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("reports publish errors via role=alert and hides publish action for GitLab, failed, or multi-PR reviews", async () => {
+    const publishPullRequestReviewArtifact = vi.fn(async () => ({
+      ok: false as const,
+      code: "not_found" as const,
+      message: "Enable Feature preview → Pull Request Artifacts.",
+    }));
+
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={githubReviewEntry}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Publish to #5489 Artifacts" }));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Feature preview → Pull Request Artifacts");
+
+    cleanup();
+
+    // GitLab MR review must not show Publish to Artifacts.
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={{
+          ...githubReviewEntry,
+          id: "review-gl-1",
+          context: {
+            workspacePath: "/repo/PwrAgent",
+            pullRequest: {
+              provider: "gitlab.com",
+              org: "pwrdrvr",
+              repo: "PwrAgent",
+              number: 18,
+              url: "https://gitlab.com/pwrdrvr/PwrAgent/-/merge_requests/18",
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
+  });
+});

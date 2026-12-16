@@ -19,6 +19,14 @@ import {
   type ThreadPrWatchesResponse,
 } from "@pwragent/shared/contracts/thread-pr-watches";
 import {
+  PULL_REQUEST_ARTIFACTS_LIST_CHANNEL,
+  PULL_REQUEST_ARTIFACTS_PUBLISH_REVIEW_CHANNEL,
+  type ListPullRequestArtifactsRequest,
+  type ListPullRequestArtifactsResponse,
+  type PublishReviewArtifactRequest,
+  type PublishReviewArtifactResponse,
+} from "@pwragent/shared/contracts/pull-request-artifacts";
+import {
   THREAD_DEPENDENCIES_CHANNEL,
   type ManageThreadDependenciesRequest,
 } from "@pwragent/shared/contracts/thread-dependencies";
@@ -456,6 +464,8 @@ export function registerAppServerIpcHandlers(
     return await appServerService.manageThreadDependencies(routed);
   });
   ipcMain.removeHandler(THREAD_PR_WATCHES_CHANNEL);
+  ipcMain.removeHandler(PULL_REQUEST_ARTIFACTS_LIST_CHANNEL);
+  ipcMain.removeHandler(PULL_REQUEST_ARTIFACTS_PUBLISH_REVIEW_CHANNEL);
   ipcMain.handle(THREAD_PR_WATCHES_CHANNEL, async (event, request: ThreadPrWatchesRequest): Promise<ThreadPrWatchesResponse> => {
     // A peer's thread is managed on its owner, from any window.
     const remoteTarget = readThreadPrWatchesRemoteTarget(request);
@@ -473,6 +483,34 @@ export function registerAppServerIpcHandlers(
     }
     return await appServerService.manageThreadPrWatches(request);
   });
+  ipcMain.removeHandler(PULL_REQUEST_ARTIFACTS_LIST_CHANNEL);
+  ipcMain.handle(
+    PULL_REQUEST_ARTIFACTS_LIST_CHANNEL,
+    async (event, request: ListPullRequestArtifactsRequest): Promise<ListPullRequestArtifactsResponse> => {
+      if (isFederationWindowWebContents(event.sender)) {
+        return {
+          ok: false,
+          code: "unsupported_provider",
+          message: "Inspect PR artifacts from a local window of this instance.",
+        };
+      }
+      return await appServerService.listPullRequestArtifacts(request);
+    },
+  );
+  ipcMain.removeHandler(PULL_REQUEST_ARTIFACTS_PUBLISH_REVIEW_CHANNEL);
+  ipcMain.handle(
+    PULL_REQUEST_ARTIFACTS_PUBLISH_REVIEW_CHANNEL,
+    async (event, request: PublishReviewArtifactRequest): Promise<PublishReviewArtifactResponse> => {
+      if (isFederationWindowWebContents(event.sender)) {
+        return {
+          ok: false,
+          code: "unsupported_provider",
+          message: "Publish PR review artifacts from a local window of this instance.",
+        };
+      }
+      return await appServerService.publishPullRequestReviewArtifact(request);
+    },
+  );
   ipcMain.removeHandler(THREAD_PENDING_WAKES_CHANNEL);
   ipcMain.handle(THREAD_PENDING_WAKES_CHANNEL, async (event, request: ThreadPendingWakesRequest): Promise<ThreadPendingWakesResponse> => {
     const target = request?.federationTarget;
@@ -2030,6 +2068,8 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(NAVIGATION_HAS_REMOTE_THREAD_PIN_CHANNEL);
   ipcMain.removeHandler(THREAD_DEPENDENCIES_CHANNEL);
   ipcMain.removeHandler(THREAD_PR_WATCHES_CHANNEL);
+  ipcMain.removeHandler(PULL_REQUEST_ARTIFACTS_LIST_CHANNEL);
+  ipcMain.removeHandler(PULL_REQUEST_ARTIFACTS_PUBLISH_REVIEW_CHANNEL);
   ipcMain.removeHandler(THREAD_PENDING_WAKES_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL);

@@ -16,6 +16,7 @@ import {
   shouldShowDetachPullRequestWarning,
 } from "../../pr-status/DetachPullRequestWarning";
 import { PrChip } from "../../pr-status/PrChip";
+import { PullRequestArtifactsSection } from "../../pr-status/PullRequestArtifactsSection";
 import { useThreadPullRequestMerge } from "../../pr-status/pull-request-merge-context";
 import { openExternalUrl } from "../../../lib/open-external-url";
 import { PullRequestWatchList } from "../../pr-watches/PullRequestWatchList";
@@ -34,7 +35,7 @@ import { StackRailCard } from "../../stacks/StackBody";
 import { useSelectedStackDetails } from "../../stacks/useSelectedStackDetails";
 
 type PullRequestsPanelProps = {
-  desktopApi?: Pick<DesktopApi, "detachThreadPullRequest" | "manageThreadPrWatches" | "getNavigationSelectedDetail" | "getNavigationQueryPage">;
+  desktopApi?: Pick<DesktopApi, "detachThreadPullRequest" | "manageThreadPrWatches" | "getNavigationSelectedDetail" | "getNavigationQueryPage" | "listPullRequestArtifacts">;
   onRefreshNavigation?: () => Promise<void>;
   /** Backs the Auto-fix row's Turn Off. */
   /** With `prKey`, switches Auto-fix for that one PR and leaves the thread's. */
@@ -281,6 +282,11 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                   {prTitle(pr)}
                 </p>
                 <p className="rail-card__meta">{repositoryLabel(pr)}</p>
+                <PullRequestArtifactsSection
+                  pr={pr}
+                  listArtifacts={props.desktopApi?.listPullRequestArtifacts}
+                  remoteViewer={ownerLabel !== undefined}
+                />
                 {(isOpen || chipWatch?.mergeBuild) && watches !== undefined ? (
                   <PullRequestWatchList
                     pr={pr}

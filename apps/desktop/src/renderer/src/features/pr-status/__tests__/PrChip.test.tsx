@@ -498,4 +498,27 @@ describe("PrChip", () => {
     // The accessible name still reports the full status for screen readers.
     expect(withPills).toHaveAttribute("aria-label", expect.stringContaining("draft · merge conflict"));
   });
+
+  it("offers Open Artifacts Tab in the context menu for GitHub PRs only", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const githubChip = renderChip(basePr({ number: 5489, url: "https://github.com/pwrdrvr/PwrAgent/pull/5489" }));
+    fireEvent.contextMenu(githubChip);
+    const openArtifacts = screen.getByRole("menuitem", { name: "Open Artifacts Tab" });
+    fireEvent.click(openArtifacts);
+    expect(openSpy).toHaveBeenLastCalledWith(
+      "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+      "_blank",
+      "noopener,noreferrer",
+    );
+
+    cleanup();
+
+    const gitlabChip = renderChip(basePr({
+      provider: "gitlab.com",
+      number: 19,
+      url: "https://gitlab.com/pwrdrvr/PwrAgent/-/merge_requests/19",
+    }));
+    fireEvent.contextMenu(gitlabChip);
+    expect(screen.queryByRole("menuitem", { name: "Open Artifacts Tab" })).toBeNull();
+  });
 });

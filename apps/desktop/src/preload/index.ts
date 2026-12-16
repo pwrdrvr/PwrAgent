@@ -1811,6 +1811,14 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke("thread:dependencies", request),
   manageThreadPrWatches: async (request: import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesRequest): Promise<import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesResponse> =>
     await ipcRenderer.invoke("thread:prWatches", request),
+  listPullRequestArtifacts: async (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsRequest,
+  ): Promise<import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsResponse> =>
+    await ipcRenderer.invoke("pwragent:pull-request-artifacts:list", request),
+  publishPullRequestReviewArtifact: async (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactRequest,
+  ): Promise<import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactResponse> =>
+    await ipcRenderer.invoke("pwragent:pull-request-artifacts:publish-review", request),
   manageThreadPendingWakes: async (request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest): Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse> =>
     await ipcRenderer.invoke("thread:pendingWakes", request),
   nativeVoiceCapability: () => ipcRenderer.invoke(NATIVE_VOICE_CAPABILITY_CHANNEL),

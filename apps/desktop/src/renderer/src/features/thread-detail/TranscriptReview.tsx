@@ -10,7 +10,17 @@ import type {
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
 import { fileUrlForPath, formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
-import { useCallback, useMemo, type MouseEvent } from "react";
+import { reviewContextPullRequests } from "@pwragent/shared/contracts/thread-reviews";
+import {
+  DEFAULT_REVIEW_ARTIFACT_NAME,
+  githubPullRequestArtifactsUrl,
+  isValidArtifactCommitOid,
+  sanitizePullRequestArtifactUrl,
+} from "@pwragent/shared/contracts/pull-request-artifacts";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { ArtifactPageIcon, CheckIcon, PopoutIcon } from "../../icons";
+import { readRendererFederationTarget } from "../../lib/federation-window";
+import { openExternalUrl } from "../../lib/open-external-url";
 import { normalizeReviewDisplayText } from "../../../../shared/review-command";
 import {
   pullRequestReviewPromptUrl,
@@ -61,6 +71,7 @@ type TranscriptReviewProps = {
     | "copyText"
     | "openApplication"
     | "openMarkdownFileViewer"
+    | "publishPullRequestReviewArtifact"
     | "readMarkdownFile"
   >;
   entry: AppServerThreadReviewEntry;
@@ -354,6 +365,75 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       ]),
     );
   }, [clipboardModel, findings]);
+  const publishableGithubPr = useMemo(() => {
+    if (
+      failure
+      || couldNotRun
+      || !resultEntry
+      || isPendingEntryId(props.entry.id)
+      || reviewTarget?.scope === "remote"
+      || Boolean(readRendererFederationTarget())
+      || !props.desktopApi?.publishPullRequestReviewArtifact
+    ) {
+      return undefined;
+    }
+    const reviewedPrs = reviewContextPullRequests(context);
+    if (reviewedPrs.length !== 1) return undefined;
+    const candidate = reviewedPrs[0]!;
+    const artifactsTabUrl = githubPullRequestArtifactsUrl(candidate);
+    return artifactsTabUrl ? { pr: candidate, artifactsTabUrl } : undefined;
+  }, [context, couldNotRun, failure, props.desktopApi?.publishPullRequestReviewArtifact, props.entry.id, resultEntry, reviewTarget?.scope]);
+  const [publishState, setPublishState] = useState<
+    | { status: "idle" }
+    | { status: "publishing" }
+    | { status: "published"; created: boolean; url: string }
+    | { status: "error"; message: string }
+  >({ status: "idle" });
+  const publishSeqRef = useRef(0);
+  useEffect(() => {
+    publishSeqRef.current += 1;
+    setPublishState({ status: "idle" });
+  }, [props.entry.id, publishableGithubPr?.artifactsTabUrl]);
+  const handlePublishReviewArtifact = useCallback(async () => {
+    if (!publishableGithubPr || !props.desktopApi?.publishPullRequestReviewArtifact) return;
+    const seq = ++publishSeqRef.current;
+    setPublishState({ status: "publishing" });
+    const rawHeadCommit = context?.pullRequestSnapshot?.headCommit ?? context?.headCommit;
+    const commitOid = rawHeadCommit && isValidArtifactCommitOid(rawHeadCommit) && rawHeadCommit !== ""
+      ? rawHeadCommit
+      : undefined;
+    try {
+      const response = await props.desktopApi.publishPullRequestReviewArtifact({
+        pr: {
+          provider: publishableGithubPr.pr.provider,
+          org: publishableGithubPr.pr.org,
+          repo: publishableGithubPr.pr.repo,
+          number: publishableGithubPr.pr.number,
+          url: publishableGithubPr.pr.url,
+        },
+        artifactName: DEFAULT_REVIEW_ARTIFACT_NAME,
+        markdownBody: reviewClipboardText,
+        ...(commitOid ? { commitOid } : {}),
+      });
+      if (seq !== publishSeqRef.current) return;
+      if (response.ok) {
+        const safeUrl = sanitizePullRequestArtifactUrl(
+          response.artifact.url,
+          publishableGithubPr.pr,
+          response.artifact.number,
+        ) ?? publishableGithubPr.artifactsTabUrl;
+        setPublishState({ status: "published", created: response.created, url: safeUrl });
+      } else {
+        setPublishState({ status: "error", message: response.message });
+      }
+    } catch (error) {
+      if (seq !== publishSeqRef.current) return;
+      setPublishState({
+        status: "error",
+        message: error instanceof Error ? error.message : "Could not publish review artifact.",
+      });
+    }
+  }, [context?.headCommit, context?.pullRequestSnapshot?.headCommit, props.desktopApi, publishableGithubPr, reviewClipboardText]);
 
   return (
     <aside className="transcript-review" role="group" aria-label="Code review">
@@ -419,6 +499,61 @@ export function TranscriptReview(props: TranscriptReviewProps) {
             <span className="transcript-review__badge">
               {reviewer.reasoningEffort}
             </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {publishableGithubPr ? (
+        <div className="transcript-review__artifact-publish">
+          <div className="transcript-review__artifact-row">
+            {publishState.status === "published" ? (
+              <>
+                <span className="transcript-review__artifact-status" role="status">
+                  <CheckIcon aria-hidden="true" size={12} />
+                  <span>
+                    {publishState.created
+                      ? `Published to #${publishableGithubPr.pr.number} Artifacts`
+                      : `Updated #${publishableGithubPr.pr.number} Artifacts`}
+                  </span>
+                </span>
+                <div className="transcript-review__artifact-actions">
+                  <button
+                    type="button"
+                    className="transcript-review__artifact-button"
+                    onClick={() => openExternalUrl(publishState.url)}
+                  >
+                    <span>Open artifact</span>
+                    <PopoutIcon aria-hidden="true" size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="transcript-review__artifact-button transcript-review__artifact-button--quiet"
+                    onClick={() => void handlePublishReviewArtifact()}
+                  >
+                    Republish
+                  </button>
+                </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="transcript-review__artifact-button"
+                disabled={publishState.status === "publishing"}
+                onClick={() => void handlePublishReviewArtifact()}
+              >
+                <ArtifactPageIcon aria-hidden="true" size={12} />
+                <span>
+                  {publishState.status === "publishing"
+                    ? `Publishing to #${publishableGithubPr.pr.number} Artifacts…`
+                    : `Publish to #${publishableGithubPr.pr.number} Artifacts`}
+                </span>
+              </button>
+            )}
+          </div>
+          {publishState.status === "error" ? (
+            <p className="transcript-review__artifact-error" role="alert">
+              {publishState.message}
+            </p>
           ) : null}
         </div>
       ) : null}
