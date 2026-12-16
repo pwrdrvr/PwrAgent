@@ -309,7 +309,10 @@ another retry. This tool does not poll, start a repair turn, or add persistence.
 - `list_ci_runs`: one bounded page of GitHub Actions runs or GitLab pipelines,
   optionally filtered by branch and head SHA.
 - `get_ci_run`: run/pipeline metadata and one page of jobs, including failed
-  steps and job URLs. Pagination applies to jobs, not run metadata.
+  steps and job URLs. `nextPage` advances the job list with the same `perPage`.
+  OpenCode receives a compact JSON summary for large pages. It includes every
+  job ID on the page and enough failure information to open logs with
+  `read_ci_job_log`. MCP structured content carries the full page.
 - `get_ci_job`: job metadata, failed steps and source URL.
 - `get_commit_checks`: individual GitHub check runs plus latest commit status
   contexts, or GitLab's latest commit statuses (including external CI). Requires
