@@ -18,7 +18,7 @@ export function bundledSkillRoot(pwragentRoot = resolvePwragentRoot()): string {
   return path.join(bundledSkillPluginRoot(pwragentRoot), "bundled");
 }
 
-/** Claude Code names each skill of this plugin `pwragent:<skill>`. */
+/** Claude Code names each skill of this plugin `pwragent:<native name>`. */
 export const BUNDLED_SKILL_PLUGIN_NAME = "pwragent";
 
 const BUNDLED_SKILL_PLUGIN_MANIFEST = `${JSON.stringify({
@@ -87,14 +87,14 @@ export async function materializeBundledSkills(
   await fs.mkdir(root, { recursive: true });
   const expected = new Map<string, { text: string; mode: number }>();
   for (const skill of skills) {
-    for (const file of skill.files) {
-      expected.set(path.join(root, skill.name, ...file.path.split("/")), {
+    for (const file of skill.native.files) {
+      expected.set(path.join(root, skill.native.name, ...file.path.split("/")), {
         text: file.text,
         mode: file.executable ? 0o755 : 0o644,
       });
     }
   }
-  const skillNames = new Set(skills.map((skill) => skill.name));
+  const skillNames = new Set(skills.map((skill) => skill.native.name));
   for (const entry of await fs.readdir(root, { withFileTypes: true })) {
     if (!skillNames.has(entry.name)) {
       await fs.rm(path.join(root, entry.name), { recursive: true, force: true });

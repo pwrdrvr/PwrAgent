@@ -40,6 +40,17 @@ function supportingFile(path: string, source: string): BundledSkillFile {
   return { path, text: canonicalText(source), mimeType, executable };
 }
 
+/**
+ * The name a harness loads the skill under. Harnesses key skills by name
+ * across every folder they scan, and OpenCode 1.19.6 keeps the copy from a
+ * config path over the operator's `~/.agents/skills` or `~/.claude/skills`
+ * one, so an unprefixed name could shadow the operator's own skill. MCP
+ * `skill://` URIs keep the plain name.
+ */
+export function nativeSkillName(name: string): string {
+  return name.startsWith("pwragent-") ? name : `pwragent-${name}`;
+}
+
 function digestOf(text: string): string {
   return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 }
@@ -63,8 +74,18 @@ function bundledSkill(source: string, supportingFiles: readonly BundledSkillFile
     size: Buffer.byteLength(file.text, "utf8"),
   }));
   const [skillFile] = withUris;
+  const nativeName = nativeSkillName(name);
   return {
     name,
+    /** The same files as written to disk for a harness, under `nativeName`. */
+    native: {
+      name: nativeName,
+      files: files.map(({ path: filePath, text: fileText, executable }) => ({
+        path: filePath,
+        text: filePath === "SKILL.md" ? fileText.replace(`---\nname: ${name}\n`, `---\nname: ${nativeName}\n`) : fileText,
+        executable,
+      })),
+    },
     entry: {
       uri: skillFile.uri,
       frontmatter: { name, description },
@@ -145,7 +166,7 @@ export function buildPwrAgentSkillListing(root: string, skills: readonly Bundled
   return [
     "PwrAgent skills: read a skill's SKILL.md before acting when its description matches the task.",
     ...skills.map((skill) =>
-      `- ${skill.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.name, "SKILL.md")})`),
+      `- ${skill.native.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.native.name, "SKILL.md")})`),
   ].join("\n");
 }
 
