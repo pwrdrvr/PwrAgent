@@ -79,7 +79,6 @@ import {
   type CodexModelProviderSettings,
   type ModelProviderHarness,
 } from "@pwragent/shared/codex-model-providers";
-import { isValidCodexConfigProfileName } from "@pwragent/shared/codex-config-profile";
 import {
   CODEX_PROVIDER_HEADER_LIMIT,
   CODEX_PROVIDER_QUERY_PARAM_LIMIT,
@@ -541,8 +540,6 @@ export type DesktopSettingsConfig = {
        * from `auth_profile`, then the legacy `profile` key.
        */
       profile?: string;
-      /** `config_profile`: Codex's own `--profile <name>`. */
-      configProfile?: string;
       /** `auth_overlay`: auth-profile homes share the default home's history. */
       authOverlay?: boolean;
       allowFast?: boolean;
@@ -872,8 +869,8 @@ const LEGACY_CAPTURE_HELPER_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER_SHAPE = "excerpt-selector";
 /**
  * `[models.codex] profile` named the Codex auth profile (which Codex home).
- * Codex's own `--profile` means something else, so the key moved to
- * `auth_profile` and `config_profile` holds Codex's.
+ * Codex's own `--profile` (a `<name>.config.toml` layer) means something
+ * else, so the key moved to `auth_profile` and `profile` stays free.
  */
 const LEGACY_CODEX_PROFILE = ["models", "codex", "profile"] as const;
 const LEGACY_CODEX_PROFILE_LAST_VERSION = "1.6.23";
@@ -3490,10 +3487,6 @@ function normalizeDesktopConfig(
         path: readString(codex?.path),
         // Newest shape first; a wrong-shaped `auth_profile` falls back to `profile`.
         profile: readString(codex?.[CODEX_AUTH_PROFILE[2]]) ?? readString(codex?.[LEGACY_CODEX_PROFILE[2]]),
-        configProfile: (() => {
-          const name = readString(codex?.config_profile);
-          return isValidCodexConfigProfileName(name) ? name : undefined;
-        })(),
         authOverlay: readBoolean(codex?.auth_overlay),
         allowFast: readBoolean(codex?.allow_fast),
         managedBuilds: readBoolean(codex?.managed_builds),
@@ -5569,16 +5562,6 @@ function appendCodexSettingsEdits(
       set(LEGACY_CODEX_PROFILE, codex.profile);
     }
     set(CODEX_AUTH_PROFILE, codex.profile);
-  }
-  if (codex?.configProfile !== undefined) {
-    const name = codex.configProfile.trim();
-    if (!name) {
-      edits.push({ op: "delete", path: ["models", "codex", "config_profile"] });
-    } else if (!isValidCodexConfigProfileName(name)) {
-      throw new Error("A Codex config profile name uses letters, digits, _ and -, up to 64 characters.");
-    } else {
-      set(["models", "codex", "config_profile"], name);
-    }
   }
   if (codex?.authOverlay !== undefined) {
     set(["models", "codex", "auth_overlay"], codex.authOverlay);

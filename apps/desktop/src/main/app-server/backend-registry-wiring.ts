@@ -788,8 +788,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             args.push(...codexTokenMiserHookLaunchArgs(automatic));
           }
         }
-        // Codex's own config profile, only when this Codex's app server takes it.
-        args.push(...await settingsService?.resolveCodexAppServerProfileArgs?.(command, env) ?? []);
         if (!provider || !providerRuntime) return args;
         const prepared = await providerRuntime.acquire(env?.[codexModelProviderApiKeyEnv(provider.id)]);
         try {

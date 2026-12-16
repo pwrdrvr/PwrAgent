@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { codexProviderHeaderEnv } from "@pwragent/shared/codex-provider-gateway";
-import { CodexAppServerProfileSupport } from "../codex-app-server/codex-profile-support";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 
@@ -23,69 +22,17 @@ function tempRoot(): string {
   return root;
 }
 
-describe("CodexAppServerProfileSupport", () => {
-  it("answers from the selected Codex's own help, once per command and version", async () => {
-    const run = vi.fn(async (command: string) => command.endsWith("new")
-      ? "  -p, --profile <CONFIG_PROFILE_V2>\n"
-      : "  -c, --config <key=value>\n");
-    const support = new CodexAppServerProfileSupport(run);
-    expect(support.peek("/bin/codex-old", "0.177.4")).toBeUndefined();
-    expect(await support.check("/bin/codex-old", "0.177.4", {})).toBe(false);
-    expect(await support.check("/bin/codex-old", "0.177.4", {})).toBe(false);
-    expect(await support.check("/bin/codex-new", "0.180.0", {})).toBe(true);
-    expect(support.peek("/bin/codex-old", "0.177.4")).toBe(false);
-    expect(run).toHaveBeenCalledTimes(2);
-  });
-
-  it("counts a failed help read as no for that launch and asks again on the next", async () => {
-    let attempts = 0;
-    const support = new CodexAppServerProfileSupport(async () => {
-      attempts += 1;
-      if (attempts === 1) throw new Error("timed out");
-      return "  -p, --profile <CONFIG_PROFILE_V2>\n";
-    });
-    expect(await support.check("/bin/codex", "0.180.0", {})).toBe(false);
-    expect(support.peekLatest("/bin/codex")).toBeUndefined();
-    expect(await support.check("/bin/codex", "0.180.0", {})).toBe(true);
-    expect(support.peekLatest("/bin/codex")).toEqual({ supported: true, version: "0.180.0" });
-    expect(attempts).toBe(2);
-  });
-});
-
-describe("DesktopSettingsService Codex config profile", () => {
-  it("passes --profile only when the Codex app server lists it", async () => {
-    let help = "  -c, --config <key=value>\n";
+describe("DesktopSettingsService shared history setting", () => {
+  it("projects shared history as off by default", async () => {
     const root = tempRoot();
     const service = new DesktopSettingsService({
       configPath: path.join(root, "config.toml"),
       env: { CODEX_HOME: path.join(root, "codex") },
       secretStore: new MemoryDesktopSecretStore(),
-      runCodexHelp: async () => help,
-    });
-    expect(await service.resolveCodexAppServerProfileArgs("/bin/codex-a", {})).toEqual([]);
-    await service.writeConfigPatchTargeted({ models: { codex: { configProfile: "gateway" } } });
-    expect(await service.resolveCodexAppServerProfileArgs("/bin/codex-a", {})).toEqual([]);
-    help = "  -p, --profile <CONFIG_PROFILE_V2>\n";
-    expect(await service.resolveCodexAppServerProfileArgs("/bin/codex-b", {})).toEqual(["--profile", "gateway"]);
-  });
-
-  it("lists the config profiles in the active Codex home by file name only", async () => {
-    const root = tempRoot();
-    const codexHome = path.join(root, "codex");
-    fs.mkdirSync(codexHome, { recursive: true });
-    for (const file of ["config.toml", "gateway.config.toml", "fast.config.toml", "notes.txt"]) {
-      fs.writeFileSync(path.join(codexHome, file), "");
-    }
-    const service = new DesktopSettingsService({
-      configPath: path.join(root, "config.toml"),
-      env: { CODEX_HOME: codexHome },
-      secretStore: new MemoryDesktopSecretStore(),
-      runCodexHelp: async () => "",
     });
     const codex = (await service.readSettingsProjection()).models.codex;
-    expect(codex.configProfiles?.available).toEqual(["fast", "gateway"]);
-    expect(codex.configProfile).toEqual({ value: "", source: "default" });
     expect(codex.authOverlay).toEqual({ value: false, source: "default" });
+    expect(codex.authOverlayStatus).toEqual([]);
   });
 });
 
@@ -97,7 +44,6 @@ describe("DesktopSettingsService gateway headers", () => {
       configPath: path.join(root, "config.toml"),
       env: { CODEX_HOME: path.join(root, "codex"), ACME_REQUEST_SOURCE: "pwragent" },
       secretStore,
-      runCodexHelp: async () => "",
     });
     const created = await service.createApiKey({
       provider: "custom",

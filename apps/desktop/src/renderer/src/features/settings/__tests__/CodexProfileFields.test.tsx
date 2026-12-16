@@ -3,7 +3,6 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DesktopCodexAuthOverlayProfileStatus } from "@pwragent/shared/contracts/settings";
 import {
-  CodexConfigProfileField,
   CodexSharedHistoryField,
   sharedHistorySummary,
 } from "../CodexProfileFields";
@@ -53,32 +52,6 @@ describe("gateway header drafts", () => {
       .toThrow("Enter the environment variable X-Team comes from, such as ACME_TOKEN.");
     expect(() => headersFromDrafts([row({ name: "X-A", value: "1" }), row({ name: "x-a", value: "2" })]))
       .toThrow("The x-a header is listed twice.");
-  });
-});
-
-describe("CodexConfigProfileField", () => {
-  it("says the profile is not applied when this Codex does not take --profile", () => {
-    render(
-      <CodexConfigProfileField
-        profiles={{ available: ["gateway"], appServerSupportsProfile: false, codexVersion: "0.177.4" }}
-        setting={{ value: "gateway", source: "config" }}
-        onSave={async () => undefined}
-      />,
-    );
-    expect(screen.getByText("Not applied")).toBeInTheDocument();
-    expect(screen.getByText(/Codex 0\.177\.4 does not accept/u)).toBeInTheDocument();
-  });
-
-  it("names the flag Codex starts with once supported", () => {
-    render(
-      <CodexConfigProfileField
-        profiles={{ available: ["gateway"], appServerSupportsProfile: true }}
-        setting={{ value: "gateway", source: "config" }}
-        onSave={async () => undefined}
-      />,
-    );
-    expect(screen.queryByText("Not applied")).not.toBeInTheDocument();
-    expect(screen.getByText("--profile gateway")).toBeInTheDocument();
   });
 });
 

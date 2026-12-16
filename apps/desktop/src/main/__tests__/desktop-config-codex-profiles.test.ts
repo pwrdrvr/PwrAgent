@@ -69,24 +69,12 @@ describe("Codex auth profile key (profile → auth_profile)", () => {
   });
 });
 
-describe("Codex config profile and shared history keys", () => {
-  it("round-trips config_profile and clears it with an empty string", () => {
-    const written = save("", { models: { codex: { configProfile: "gateway", authOverlay: true } } });
-    expect(written).toContain('config_profile = "gateway"');
+describe("Codex shared history key", () => {
+  it("round-trips auth_overlay", () => {
+    const written = save("", { models: { codex: { authOverlay: true } } });
     expect(written).toContain("auth_overlay = true");
-    expect(codexOf(written)).toMatchObject({ configProfile: "gateway", authOverlay: true });
-    const cleared = save(written, { models: { codex: { configProfile: "" } } });
-    expect(cleared).not.toContain("config_profile");
-    expect(codexOf(cleared)?.configProfile).toBeUndefined();
-  });
-
-  it("refuses a config profile name that could read as a path or flag", () => {
-    expect(() => save("", { models: { codex: { configProfile: "../work" } } })).toThrow(/config profile name/u);
-    expect(() => save("", { models: { codex: { configProfile: "--help" } } })).toThrow(/config profile name/u);
-  });
-
-  it("ignores a hand-edited config_profile that is not a usable name", () => {
-    expect(codexOf('[models.codex]\nconfig_profile = "a/b"\n')?.configProfile).toBeUndefined();
+    expect(codexOf(written)?.authOverlay).toBe(true);
+    expect(codexOf(save(written, { models: { codex: { authOverlay: false } } }))?.authOverlay).toBe(false);
   });
 });
 

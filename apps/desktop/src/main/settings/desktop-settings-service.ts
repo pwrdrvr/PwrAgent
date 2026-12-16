@@ -80,11 +80,6 @@ import {
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import {
-  codexConfigProfileArgs,
-  codexConfigProfileNameFromFile,
-} from "@pwragent/shared/codex-config-profile";
-import { CodexAppServerProfileSupport, type CodexHelpRunner } from "../codex-app-server/codex-profile-support";
-import {
   ensureCodexHomeOverlay,
   inspectCodexHomeOverlay,
   isSharedCodexHome,
@@ -167,7 +162,6 @@ import type {
   DesktopCodexAuthOverlayProfileStatus,
   DesktopCodexAuthProfileCandidate,
   DesktopCodexAuthProfileDiscoverySnapshot,
-  DesktopCodexConfigProfileSnapshot,
   DesktopCodexCandidateSource,
   DesktopCodexDiscoverySnapshot,
   DesktopCodexVersionAdvisory,
@@ -217,7 +211,7 @@ import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
 import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
 import { execFile } from "node:child_process";
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { accessSync, constants, statSync } from "node:fs";
 import { readManagedCodexTrackTags, retainManagedCodexCommand } from "../codex-managed-runtime";
 import { managedCodexTagForCommand } from "../codex-build-channel";
@@ -528,8 +522,6 @@ function normalizeCodexProfilesSnapshot(
 }
 
 type DesktopSettingsServiceOptions = {
-  /** Reads `codex app-server --help`; tests inject one so no Codex runs. */
-  runCodexHelp?: CodexHelpRunner;
   /** Filesystem for shared-history links; tests inject an in-memory one. */
   codexHomeOverlayFs?: CodexHomeOverlayFs;
   telegramPairingStorage?: Pick<MessagingPairingStorage, "readTelegramGrants" | "dismissTelegramGrantWarning">;
@@ -892,7 +884,6 @@ export class DesktopSettingsService {
     snapshot: Promise<DesktopApplicationsSnapshot>;
   };
   private codexProfiles: DesktopCodexAuthProfileDiscoverySnapshot;
-  private readonly codexProfileSupport: CodexAppServerProfileSupport;
   /** The last failed shared-history pass per Codex home, shown in Settings. */
   private readonly codexAuthOverlayErrors = new Map<string, string>();
   private managedCodexError?: string;
@@ -971,7 +962,6 @@ export class DesktopSettingsService {
         env: this.env,
       }),
     );
-    this.codexProfileSupport = new CodexAppServerProfileSupport(options.runCodexHelp);
     this.codexDiscoveryCoordinator =
       options.codexDiscoveryCoordinator
       ?? new CodexDiscoveryCoordinator({
@@ -2086,8 +2076,6 @@ export class DesktopSettingsService {
           ...(codexVersionAdvisory ? { versionAdvisory: codexVersionAdvisory } : {}),
           discovery: codexDiscovery,
           profiles: codexProfiles,
-          configProfile: this.resolveConfigString(config.models?.codex?.configProfile),
-          configProfiles: await this.readCodexConfigProfiles(codexProfiles, codexDiscovery, this.resolveActiveCodexCommand(config)),
           authOverlay: this.resolveConfigBoolean(config.models?.codex?.authOverlay, false),
           authOverlayStatus: await this.readCodexAuthOverlayStatus(codexProfiles),
         },
@@ -2441,60 +2429,6 @@ export class DesktopSettingsService {
       if (codexAuthState.isBlocked(profile.codexHome)) profile.authenticationRequired = true;
     }
     return snapshot;
-  }
-
-  /**
-   * Codex's own config profiles: the `<name>.config.toml` files in the active
-   * Codex home. Only file names are read, never their contents.
-   */
-  private async readCodexConfigProfiles(
-    profiles: DesktopCodexAuthProfileDiscoverySnapshot,
-    discovery: DesktopCodexDiscoverySnapshot,
-    activeCommand: string | undefined,
-  ): Promise<DesktopCodexConfigProfileSnapshot> {
-    let available: string[] = [];
-    const home = profiles.effectiveCodexHome;
-    if (home) {
-      try {
-        const names = await readdir(home);
-        available = names.flatMap((name) => codexConfigProfileNameFromFile(name) ?? []).sort();
-      } catch {
-        // A missing or unreadable home lists no profiles.
-      }
-    }
-    // The command a launch checks: the managed runtime when it is in use,
-    // otherwise the discovered one.
-    const command = activeCommand ?? discovery.selectedCommand;
-    const latest = command ? this.codexProfileSupport.peekLatest(command) : undefined;
-    return {
-      available,
-      ...(latest ? { appServerSupportsProfile: latest.supported } : {}),
-      ...(latest?.version ? { codexVersion: latest.version } : {}),
-    };
-  }
-
-  resolveCodexConfigProfile(): string | undefined {
-    return this.readModelsConfig().codex?.configProfile;
-  }
-
-  /**
-   * `--profile <name>` for the Codex app server, only when that Codex's own
-   * help lists the flag. Codex 0.177 refuses it on `app-server`, so the
-   * saved choice waits for a Codex that takes it.
-   */
-  async resolveCodexAppServerProfileArgs(command: string, env: NodeJS.ProcessEnv): Promise<string[]> {
-    const profile = this.resolveCodexConfigProfile();
-    if (!profile) return [];
-    const selected = await this.resolveCodexCommand().catch(() => undefined);
-    const version = selected?.command === command ? selected.version : undefined;
-    const supported = await this.codexProfileSupport.check(command, version, env);
-    if (!supported) {
-      settingsLog.info("codex config profile not passed: app-server does not list --profile", {
-        profile,
-        version: version ?? null,
-      });
-    }
-    return codexConfigProfileArgs(profile, supported);
   }
 
   private codexSharedHome(): string | undefined {
@@ -3316,13 +3250,6 @@ export class DesktopSettingsService {
     }
     if (patch.models?.codex?.authOverlay !== undefined) {
       await this.applyCodexAuthOverlaySetting(patch.models.codex.authOverlay);
-    }
-    if (patch.models?.codex?.configProfile) {
-      // Learn whether this Codex takes --profile, so Settings can say so.
-      void this.resolveCodexCommand()
-        .then(async (selected) => await this.codexProfileSupport.check(
-          selected.command, selected.version, await this.resolveCodexSpawnEnvAsync()))
-        .catch(() => undefined);
     }
     if (patch.federation?.outpostModelProxies !== undefined) {
       const validIds = new Set(this.resolveOutpostModelProxies().flatMap((entry) =>

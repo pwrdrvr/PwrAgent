@@ -1466,19 +1466,6 @@ export type DesktopCodexAuthProfileDiscoverySnapshot = {
   error?: string;
 };
 
-/** Codex's own config profiles (`--profile`) in the active Codex home. */
-export type DesktopCodexConfigProfileSnapshot = {
-  /** Names of the `<name>.config.toml` files in the active Codex home. */
-  available: string[];
-  /**
-   * Whether the selected Codex's app server lists `--profile` in its help.
-   * Absent until PwrAgent has checked that Codex.
-   */
-  appServerSupportsProfile?: boolean;
-  /** The Codex version that answer is for. */
-  codexVersion?: string;
-};
-
 /**
  * What one shared folder looks like in a Codex auth profile's home when
  * shared history is on. `kept-*`: the folder slot holds something PwrAgent
@@ -2200,9 +2187,6 @@ export type DesktopSettingsSnapshot = {
       providers?: DesktopCodexModelProvider[];
       discovery: DesktopCodexDiscoverySnapshot;
       profiles: DesktopCodexAuthProfileDiscoverySnapshot;
-      /** `[models.codex] config_profile`: Codex's own `--profile`. Empty when unset. */
-      configProfile?: DesktopSettingsValue<string>;
-      configProfiles?: DesktopCodexConfigProfileSnapshot;
       /**
        * `[models.codex] auth_overlay`: auth-profile homes link their session
        * history and state folders to the default Codex home.
@@ -2665,8 +2649,6 @@ export type DesktopSettingsConfigPatch = {
       path?: string;
       /** The Codex auth profile (which Codex home). Saved as `auth_profile`. */
       profile?: string;
-      /** Codex's own `--profile`; an empty string clears it. */
-      configProfile?: string;
       /** Shared session history across auth-profile homes. */
       authOverlay?: boolean;
       allowFast?: boolean;

@@ -24642,16 +24642,6 @@ button.stack-display__thread,
   }
 }
 
-.codex-config-profile__status {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-}
-
-.codex-config-profile__status > .settings-pathrow__chip {
-  flex: none;
-}
-
 .settings-pathrow__action {
   flex: 0 0 auto;
 }

@@ -2,7 +2,7 @@ import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-pro
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CodexSkillProfilesSettings, type SkillProfileDirectory } from "./CodexSkillProfilesSettings";
-import { CodexConfigProfileField, CodexSharedHistoryField } from "./CodexProfileFields";
+import { CodexSharedHistoryField } from "./CodexProfileFields";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   buildProviderPickerEntries,
@@ -248,8 +248,6 @@ export function ModelsSettings(props: {
   onRefresh: () => Promise<void>;
   onSaveCodexPath: (path: string) => Promise<void>;
   onSaveCodexProfile: (profile: string) => Promise<void>;
-  /** Codex's own `--profile`; an empty string clears it. */
-  onSaveCodexConfigProfile?: (profile: string) => Promise<unknown>;
   onSaveCodexAuthOverlay?: (enabled: boolean) => Promise<unknown>;
   onSaveProviderDefaults: (
     defaults: Record<string, DesktopProviderModelDefaults>,
@@ -875,14 +873,6 @@ export function ModelsSettings(props: {
               </div>
             }
           />
-          {props.onSaveCodexConfigProfile ? (
-            <CodexConfigProfileField
-              disabled={props.saving}
-              profiles={codex.configProfiles}
-              setting={codex.configProfile ?? { value: "", source: "default" }}
-              onSave={props.onSaveCodexConfigProfile}
-            />
-          ) : null}
           {props.onSaveCodexAuthOverlay ? (
             <CodexSharedHistoryField
               disabled={props.saving}

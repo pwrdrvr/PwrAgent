@@ -1,77 +1,10 @@
 import type {
   DesktopCodexAuthOverlayProfileStatus,
-  DesktopCodexConfigProfileSnapshot,
   DesktopSettingsValue,
 } from "@pwragent/shared/contracts/settings";
-import { Select, type SelectOption } from "../../components/Select";
-import { SettingsField, ToggleField, useSettingsFieldPending } from "./SettingsLayout";
+import { ToggleField } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
-import { optionalStringSourceBadge, sourceBadge } from "./settings-fields";
-
-const NONE = "";
-
-/**
- * Codex's own `--profile`: a `<name>.config.toml` layered over the Codex
- * home's `config.toml`. Kept apart from the auth profile, which picks the
- * Codex home folder.
- */
-export function CodexConfigProfileField(props: {
-  setting: DesktopSettingsValue<string>;
-  profiles?: DesktopCodexConfigProfileSnapshot;
-  disabled?: boolean;
-  onSave: (profile: string) => Promise<unknown>;
-}) {
-  const { pending, track } = useSettingsFieldPending();
-  const current = props.setting.value.trim();
-  const available = props.profiles?.available ?? [];
-  const options: SelectOption[] = [
-    { value: NONE, label: "None", description: "Use config.toml as it is" },
-    ...available.map((name) => ({ value: name, label: name, description: `${name}.config.toml` })),
-    ...(current && !available.includes(current)
-      ? [{ value: current, label: current, description: `${current}.config.toml is not in this Codex home` }]
-      : []),
-  ];
-  const supported = props.profiles?.appServerSupportsProfile;
-  const version = props.profiles?.codexVersion;
-  return (
-    <SettingsField
-      layout="trailing"
-      label="Config profile"
-      sub={(
-        <>
-          Codex layers <code>&lt;name&gt;.config.toml</code> from the active Codex home over
-          its <code>config.toml</code>, as <code>codex --profile</code> does. Use it for a gateway
-          provider or model defaults. The auth profile above picks the home.
-        </>
-      )}
-      source={optionalStringSourceBadge(props.setting)}
-      pending={pending}
-      control={(
-        <Select
-          aria-label="Codex config profile"
-          className="settings-input"
-          disabled={props.disabled}
-          options={options}
-          value={current}
-          onChange={(value) => {
-            if (value !== current) track(props.onSave(value));
-          }}
-        />
-      )}
-      help={current && supported === false ? (
-        <span className="codex-config-profile__status">
-          <span className="settings-pathrow__chip settings-pathrow__chip--warn">Not applied</span>
-          <span>
-            Codex{version ? ` ${version}` : ""} does not accept <code>--profile</code> for its app
-            server. PwrAgent keeps this choice and passes it once the selected Codex lists the flag.
-          </span>
-        </span>
-      ) : current && supported === true ? (
-        <>Codex starts with <code>--profile {current}</code>.</>
-      ) : undefined}
-    />
-  );
-}
+import { sourceBadge } from "./settings-fields";
 
 /**
  * Shared history across auth profiles: each auth-profile home keeps its own
