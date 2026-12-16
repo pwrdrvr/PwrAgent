@@ -160,6 +160,42 @@ describe("PullRequestArtifactsService", () => {
     }
   });
 
+  it("reports hasMore=true when GithubPrToolClient returns a full page of 100 artifacts (nextPage)", async () => {
+    const fullPage = Array.from({ length: 100 }, (_, index) => ({
+      number: index + 1,
+      name: `Artifact ${index + 1}`,
+      type: "generic",
+      commit_oid: null,
+      creator: { login: "octocat" },
+      html_url: `https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/${index + 1}`,
+    }));
+    const ci = new ForgeCiClient({
+      githubToken: async () => "fixture-token",
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken: () => true,
+      logger: { warn: vi.fn() },
+      fetch: async () =>
+        new Response(JSON.stringify(fullPage), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const client = new GithubPrToolClient({ ci });
+    const service = new PullRequestArtifactsService({
+      isGithubEnabled: () => true,
+      isHostAllowed: () => true,
+      getGithubPrToolClient: () => client,
+    });
+
+    const result = await service.listPullRequestArtifacts({ pr: GITHUB_PR });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.artifacts).toHaveLength(100);
+      expect(result.hasMore).toBe(true);
+    }
+  });
+
   it("publishes review summaries via staged bodyFile and cleans up temp files on both success and failure", async () => {
     const tempRoot = makeTempRoot();
     let seenPutBody: { type?: string; body?: string; commit_oid?: string } | undefined;
@@ -258,6 +294,14 @@ describe("PullRequestArtifactsService", () => {
       markdownBody: "# Review",
     })).toMatchObject({ ok: false, code: "invalid_arguments" });
 
+    for (const invalidName of ["", "   ", "\n\t", "bad\nname", 123 as unknown as string]) {
+      expect(await service.publishPullRequestReviewArtifact({
+        pr: GITHUB_PR,
+        artifactName: invalidName,
+        markdownBody: "# Review",
+      })).toMatchObject({ ok: false, code: "invalid_arguments" });
+    }
+
     expect(await service.publishPullRequestReviewArtifact({
       pr: GITHUB_PR,
       markdownBody: "   ",
@@ -279,6 +323,28 @@ describe("PullRequestArtifactsService", () => {
       commitOid: "not-a-sha",
     })).toMatchObject({ ok: false, code: "invalid_arguments" });
 
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("returns a structured failed response when staging directory creation fails", async () => {
+    const execute = vi.fn();
+    const missingRoot = path.join(makeTempRoot(), "does-not-exist", "nested");
+    const service = new PullRequestArtifactsService({
+      isGithubEnabled: () => true,
+      isHostAllowed: () => true,
+      getGithubPrToolClient: () => ({ execute }),
+      tempRoot: missingRoot,
+    });
+
+    const result = await service.publishPullRequestReviewArtifact({
+      pr: GITHUB_PR,
+      markdownBody: "# Review",
+    });
+    expect(result).toEqual({
+      ok: false,
+      code: "failed",
+      message: "Could not stage review artifact for upload.",
+    });
     expect(execute).not.toHaveBeenCalled();
   });
 });

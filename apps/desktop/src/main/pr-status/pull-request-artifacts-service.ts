@@ -101,13 +101,18 @@ function toSafeArtifactListItem(
 }
 
 function validateArtifactName(raw: unknown): string | undefined {
-  const candidate = typeof raw === "string" && raw.trim() ? raw.trim() : DEFAULT_REVIEW_ARTIFACT_NAME;
+  if (raw === undefined) {
+    return DEFAULT_REVIEW_ARTIFACT_NAME;
+  }
+  if (typeof raw !== "string" || hasControlChar(raw)) {
+    return undefined;
+  }
+  const candidate = raw.trim();
   if (
     candidate.length === 0
     || candidate.length > 255
     || candidate === "."
     || candidate === ".."
-    || hasControlChar(candidate)
   ) {
     return undefined;
   }
@@ -182,7 +187,7 @@ export class PullRequestArtifactsService {
           perPage: 100,
         },
         this.buildContext(repository, []),
-      ) as { artifacts?: RawArtifactRecord[]; hasMore?: boolean };
+      ) as { artifacts?: RawArtifactRecord[]; nextPage?: number | null };
 
       const artifacts = Array.isArray(response?.artifacts)
         ? response.artifacts
@@ -192,7 +197,7 @@ export class PullRequestArtifactsService {
       return {
         ok: true,
         artifacts,
-        hasMore: response?.hasMore === true,
+        hasMore: typeof response?.nextPage === "number",
         artifactsTabUrl: target.artifactsTabUrl,
       };
     } catch (error) {
@@ -284,10 +289,13 @@ export class PullRequestArtifactsService {
     };
 
     const tempBase = this.deps.tempRoot ?? os.tmpdir();
-    const stageDir = await fs.mkdtemp(path.join(tempBase, "pwragent-review-artifact-"));
-    const bodyFile = path.join(stageDir, "review-summary.md");
+    let stageDir: string | undefined;
+    let staged = false;
     try {
+      stageDir = await fs.mkdtemp(path.join(tempBase, "pwragent-review-artifact-"));
+      const bodyFile = path.join(stageDir, "review-summary.md");
       await fs.writeFile(bodyFile, request.markdownBody, "utf8");
+      staged = true;
       const response = await this.deps.getGithubPrToolClient().execute(
         "publish_pull_request_artifact",
         {
@@ -325,10 +333,16 @@ export class PullRequestArtifactsService {
       return {
         ok: false,
         code: "failed",
-        message: error instanceof Error ? error.message : "Could not publish review artifact.",
+        message: !staged
+          ? "Could not stage review artifact for upload."
+          : error instanceof Error
+            ? error.message
+            : "Could not publish review artifact.",
       };
     } finally {
-      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      if (stageDir) {
+        await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 }

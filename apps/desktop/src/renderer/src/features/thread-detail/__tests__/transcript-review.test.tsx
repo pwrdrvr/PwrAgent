@@ -888,5 +888,79 @@ describe("TranscriptReview PR Artifact publishing", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
+
+    cleanup();
+
+    // Failed review turn must not show Publish to Artifacts.
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={{
+          ...githubReviewEntry,
+          id: "review-gh-failed",
+          turn: { id: "turn-failed", status: "failed" },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
+
+    cleanup();
+
+    // couldNotRun review must not show Publish to Artifacts.
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={{
+          ...githubReviewEntry,
+          id: "review-gh-could-not-run",
+          output: undefined,
+          couldNotRun: { reason: "no_verdict", explanation: "Workspace moved past the PR head." },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
+
+    cleanup();
+
+    // Multi-PR review must not guess a single target PR.
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={{
+          ...githubReviewEntry,
+          id: "review-gh-multi",
+          context: {
+            ...githubReviewEntry.context!,
+            pullRequests: [
+              githubReviewEntry.context!.pullRequest!,
+              {
+                provider: "github.com",
+                org: "pwrdrvr",
+                repo: "PwrAgent",
+                number: 5490,
+                url: "https://github.com/pwrdrvr/PwrAgent/pull/5490",
+              },
+            ],
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
+
+    cleanup();
+
+    // Remote/federated review target must not expose local publish IPC.
+    render(
+      <TranscriptReview
+        desktopApi={{ publishPullRequestReviewArtifact }}
+        entry={githubReviewEntry}
+        fileViewerContext={{
+          key: "remote-thread",
+          title: "Remote thread",
+          federationTarget: { scope: "remote", instanceId: "inst-remote" },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
   });
 });
