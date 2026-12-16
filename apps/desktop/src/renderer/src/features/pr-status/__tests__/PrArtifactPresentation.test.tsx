@@ -1,0 +1,476 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  AppServerThreadMessageEntry,
+} from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  ListPullRequestArtifactsRequest,
+  ListPullRequestArtifactsResponse,
+  PullRequestArtifactListItem,
+} from "@pwragent/shared/contracts/pull-request-artifacts";
+import type { TranscriptPullRequestStatuses } from "@pwragent/shared/contracts/navigation";
+import type { DesktopApi } from "../../../lib/desktop-api";
+import { appendAssistantText } from "../../../lib/assistant-text-stream";
+import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
+import { ThreadMarkdown } from "../../thread-detail/ThreadMarkdown";
+import { TranscriptMessage } from "../../thread-detail/TranscriptMessage";
+import { buildSelectionClipboard } from "../../thread-detail/selection-clipboard";
+import { pendingMessagePosition } from "../../thread-detail/usePendingMarkdownPreview";
+
+const ARTIFACT_1: PullRequestArtifactListItem = {
+  number: 1,
+  name: "Project memory walkthrough",
+  type: "generic",
+  commitOid: "4ee0a6b35011baf56d7a996b36d0a59072748066",
+  creator: "huntharo",
+  createdAt: "2026-12-16T12:45:00Z",
+  updatedAt: "2026-12-16T12:45:00Z",
+  url: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/1",
+};
+
+const ARTIFACT_2: PullRequestArtifactListItem = {
+  number: 2,
+  name: "Consolidation scaling report",
+  type: "embedded_html",
+  commitOid: "4ee0a6b35011baf56d7a996b36d0a59072748066",
+  creator: "huntharo",
+  createdAt: "2026-12-16T12:52:00Z",
+  updatedAt: "2026-12-16T12:52:00Z",
+  url: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2",
+};
+
+const ARTIFACT_3_STALE: PullRequestArtifactListItem = {
+  number: 3,
+  name: "Previous run benchmark",
+  type: "generic",
+  commitOid: "3c4d5e6789012345678901234567890123456789",
+  creator: "huntharo",
+  createdAt: "2026-12-16T11:30:00Z",
+  updatedAt: "2026-12-16T11:30:00Z",
+  url: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/3",
+};
+
+const ARTIFACT_4: PullRequestArtifactListItem = {
+  number: 4,
+  name: "Diff summary",
+  type: "generic",
+  commitOid: "",
+  creator: "huntharo",
+  createdAt: "2026-12-16T12:50:00Z",
+  updatedAt: "2026-12-16T12:50:00Z",
+  url: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/4",
+};
+
+function createHarness(options?: {
+  artifacts?: PullRequestArtifactListItem[];
+  hasMore?: boolean;
+  response?: ListPullRequestArtifactsResponse;
+}) {
+  let publishPrStatuses: ((statuses: TranscriptPullRequestStatuses) => void) | undefined;
+  const listPullRequestArtifacts = vi.fn(
+    async (_request: ListPullRequestArtifactsRequest): Promise<ListPullRequestArtifactsResponse> =>
+      options?.response ?? {
+        ok: true,
+        artifacts: options?.artifacts ?? [ARTIFACT_1, ARTIFACT_2, ARTIFACT_3_STALE, ARTIFACT_4],
+        hasMore: options?.hasMore ?? false,
+        artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts",
+      },
+  );
+  const openExternalUrl = vi.fn().mockResolvedValue(undefined);
+  const copyText = vi.fn().mockResolvedValue(undefined);
+  const api = {
+    listPullRequestArtifacts,
+    openExternalUrl,
+    copyText,
+    setTranscriptPullRequests: vi.fn().mockResolvedValue({ statuses: [] }),
+    onTranscriptPullRequestStatuses: (cb: (statuses: TranscriptPullRequestStatuses) => void) => {
+      publishPrStatuses = cb;
+      return () => {};
+    },
+  } as unknown as DesktopApi;
+  vi.stubGlobal("pwragent", api);
+  return {
+    api,
+    listPullRequestArtifacts,
+    openExternalUrl,
+    copyText,
+    publishPr: () => {
+      act(() => {
+        publishPrStatuses?.({
+          statuses: [
+            {
+              fetchedAt: Date.now(),
+              pr: {
+                provider: "github.com",
+                org: "pwrdrvr",
+                repo: "PwrAgent",
+                number: 5517,
+                state: "passing",
+                lifecycleState: "open",
+                title: "feat(desktop): share and consolidate role and project memory (PWR-842)",
+                headRefName: "huntharo/pwr-842-scoped-memory",
+                headSha: "4ee0a6b35011baf56d7a996b36d0a59072748066",
+                additions: 2397,
+                deletions: 82,
+                changedFiles: 39,
+                commitCount: 9,
+                url: "https://github.com/pwrdrvr/PwrAgent/pull/5517",
+              },
+            },
+          ],
+        });
+      });
+    },
+  };
+}
+
+function createAssistantMessage(text: string, overrides: Partial<AppServerThreadMessageEntry> = {}): AppServerThreadMessageEntry {
+  return {
+    type: "message",
+    id: "msg-artifact-1",
+    role: "assistant",
+    phase: "final",
+    text,
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  vi.stubGlobal("IntersectionObserver", undefined);
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  delete (window as typeof window & { __pwragentFederationTarget?: unknown }).__pwragentFederationTarget;
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  delete (window as typeof window & { __pwragentFederationTarget?: unknown }).__pwragentFederationTarget;
+});
+
+describe("PR Artifact inline chips, 2-page hover card, and message preview shelf", () => {
+  it("routes evidence thread artifact URLs to artifact chips, preserves authored labels, and keeps PR links as PR chips", async () => {
+    const h = createHarness();
+    const markdown = [
+      "Published on [PR #5517](https://github.com/pwrdrvr/PwrAgent/pull/5517) and [files](https://github.com/pwrdrvr/PwrAgent/pull/5517/files).",
+      "GitHub created [artifact #1](https://github.com/pwrdrvr/pwragent/pull/5517/artifacts/1).",
+      "- [**Project memory walkthrough**](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/1)",
+      "- [Consolidation scaling report](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2)",
+      "- Bare URL: https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2",
+      "- Tab: [Artifacts tab](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts)",
+    ].join("\n\n");
+
+    const { container } = render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={h.api}
+          message={createAssistantMessage(markdown)}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    // Wait for listPullRequestArtifacts promise to settle.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Mixed-case `pwrdrvr/pwragent` + `pwrdrvr/PwrAgent` share ONE IPC call.
+    expect(h.listPullRequestArtifacts).toHaveBeenCalledTimes(1);
+
+    // 5 artifact chips (item 1 lowercase, item 1 mixed, item 2 authored, item 2 bare, tab).
+    const artifactChips = container.querySelectorAll("[data-pr-artifact-chip]");
+    expect(artifactChips).toHaveLength(5);
+
+    // Authored labels stay intact after hydration (Rule 1).
+    expect(artifactChips[0]).toHaveTextContent("artifact #1");
+    expect(artifactChips[0]).toHaveTextContent("#5517");
+    expect(artifactChips[1]).toHaveTextContent("Project memory walkthrough");
+    expect(artifactChips[2]).toHaveTextContent("Consolidation scaling report");
+    // Bare URL hydrates to artifact name (Rule 2).
+    expect(artifactChips[3]).toHaveTextContent("Consolidation scaling report");
+    // Tab chip keeps authored text + shows hydrated count.
+    expect(artifactChips[4]).toHaveTextContent("Artifacts tab");
+    expect(artifactChips[4]).toHaveTextContent("4");
+
+    // Plain PR link and /files sub-path remain ordinary PR chips, not artifact chips.
+    const ordinaryPrChips = Array.from(container.querySelectorAll("[data-pr-chip]")).filter(
+      (el) => !el.hasAttribute("data-pr-artifact-chip"),
+    );
+    expect(ordinaryPrChips).toHaveLength(2);
+
+    // Shelf deduplicates mixed-case mentions (artifact #1 and #2 -> 2 cards; tab omitted because PR has items).
+    const shelf = screen.getByRole("group", { name: "Artifacts linked in this message" });
+    const shelfCards = within(shelf).getAllByRole("button");
+    expect(shelfCards).toHaveLength(2);
+    expect(shelfCards[0]).toHaveTextContent("Project memory walkthrough");
+    expect(shelfCards[1]).toHaveTextContent("Consolidation scaling report");
+
+    // Hard boundary: zero iframes anywhere in the renderer for embedded_html artifacts.
+    expect(container.querySelectorAll("iframe")).toHaveLength(0);
+    expect(document.body.querySelectorAll("iframe")).toHaveLength(0);
+  });
+
+  it("makes zero IPC calls while off-screen and exactly one when a message with 3 links scrolls into view", async () => {
+    const h = createHarness();
+    const callbacks = new Map<Element, IntersectionObserverCallback>();
+    class FakeIntersectionObserver {
+      private readonly cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        callbacks.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        callbacks.delete(target);
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+
+    const markdown = [
+      "[a1](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/1)",
+      "[a2](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2)",
+      "[a3](https://github.com/pwrdrvr/pwragent/pull/5517/artifacts/3)",
+    ].join(" ");
+
+    render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={h.api}
+          message={createAssistantMessage(markdown)}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    // Nothing visible yet -> zero IPC calls.
+    expect(h.listPullRequestArtifacts).toHaveBeenCalledTimes(0);
+
+    // Scroll all observed elements into view.
+    await act(async () => {
+      for (const [target, cb] of callbacks) {
+        cb(
+          [{ isIntersecting: true, target } as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(h.listPullRequestArtifacts).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the plain authored link and drops the shelf card when confirmed missing (hasMore=false), but keeps loading look when hasMore=true", async () => {
+    const hMissing = createHarness({ artifacts: [ARTIFACT_1], hasMore: false });
+    const { container, unmount } = render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={hMissing.api}
+          message={createAssistantMessage(
+            "Missing [ghost artifact](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/99).",
+          )}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelectorAll("[data-pr-artifact-chip]")).toHaveLength(0);
+    const plainLink = screen.getByRole("link", { name: "ghost artifact" });
+    expect(plainLink).toHaveClass("transcript-message__link");
+    expect(screen.queryByRole("group", { name: "Artifacts linked in this message" })).toBeNull();
+    unmount();
+
+    // With hasMore=true, #99 must NOT be declared missing.
+    const hMore = createHarness({ artifacts: [ARTIFACT_1], hasMore: true });
+    const resMore = render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={hMore.api}
+          message={createAssistantMessage(
+            "Truncated [artifact 99](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/99).",
+          )}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const chip = resMore.container.querySelector("[data-pr-artifact-chip]");
+    expect(chip).not.toBeNull();
+    expect(chip).toHaveAttribute("data-state", "loading");
+  });
+
+  it("supports keyboard paging, focus preservation, Esc stay-closed, and one-page trackpad fling", async () => {
+    const h = createHarness();
+    render(
+      <PullRequestLinkProvider threads={[]}>
+        <ThreadMarkdown
+          text="See [Consolidation scaling report](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2)."
+        />
+      </PullRequestLinkProvider>,
+    );
+    h.publishPr();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const chip = screen.getByRole("button", { name: /^Consolidation scaling report #5517,/ });
+    // Focus chip -> card opens on Page 1.
+    fireEvent.focus(chip);
+    const dialog = screen.getByRole("dialog");
+    const inner = dialog.querySelector(".pr-artifact-card__inner") as HTMLElement;
+    expect(inner).toHaveAttribute("data-page", "0");
+    expect(dialog).toHaveTextContent("Interactive page. Opens in your browser; PwrAgent never runs artifact HTML.");
+
+    // Tab from chip -> enters first focusable button on page 1 (Copy URL).
+    fireEvent.keyDown(chip, { key: "Tab" });
+    expect(document.activeElement).toHaveTextContent("Copy URL");
+
+    // ArrowRight -> switches to page 2 and moves focus to the selected dot (not body!).
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(inner).toHaveAttribute("data-page", "1");
+    const prTab = within(dialog).getByRole("tab", { name: "Pull request #5517" });
+    expect(prTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(prTab);
+    expect(dialog).toHaveTextContent("huntharo/pwr-842-scoped-memory");
+
+    // Trackpad vertical scroll never pages.
+    fireEvent.wheel(inner, { deltaX: 0, deltaY: 120 });
+    expect(inner).toHaveAttribute("data-page", "1");
+
+    // Trackpad horizontal fling left turns back to page 0, and a second fling within 160ms is locked.
+    fireEvent.wheel(inner, { deltaX: -60, deltaY: 0 });
+    expect(inner).toHaveAttribute("data-page", "0");
+    fireEvent.wheel(inner, { deltaX: 60, deltaY: 0 });
+    expect(inner).toHaveAttribute("data-page", "0");
+
+    // Esc closes card, returns focus to chip, and keeps card closed!
+    fireEvent.keyDown(inner, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(chip);
+
+    // Re-focusing without leaving keeps it closed; blurring and returning reopens on page 1.
+    fireEvent.focus(chip);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.blur(chip);
+    fireEvent.focus(chip);
+    expect(screen.getByRole("dialog").querySelector(".pr-artifact-card__inner")).toHaveAttribute("data-page", "0");
+  });
+
+  it("caps shelf at 3 cards + Show N more, hides shelf for streaming/user/remote-viewer messages, and preserves selection clipboard", async () => {
+    const h = createHarness();
+    const fourLinks = [
+      "[a1](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/1)",
+      "[a2](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2)",
+      "[a3](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/3)",
+      "[a4](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/4)",
+    ].join(" · ");
+
+    const { container, unmount } = render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={h.api}
+          message={createAssistantMessage(fourLinks)}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const shelf = screen.getByRole("group", { name: "Artifacts linked in this message" });
+    const moreBtn = within(shelf).getByRole("button", { name: "Show 1 more" });
+    expect(moreBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(moreBtn);
+    expect(within(shelf).queryByRole("button", { name: "Show 1 more" })).toBeNull();
+    expect(within(shelf).getAllByRole("button")).toHaveLength(4);
+
+    // Selection clipboard: Rule 1 chip serializes as [label](url).
+    const markdownRoot = container.querySelector(".thread-markdown")!;
+    const range = document.createRange();
+    range.selectNodeContents(markdownRoot);
+    const copied = buildSelectionClipboard(range, markdownRoot);
+    expect(copied?.text).toContain("[a1](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/1)");
+    unmount();
+
+    // Streaming assistant message -> no shelf.
+    const streamingMsg = appendAssistantText(
+      { type: "message", id: "msg-stream", role: "assistant" },
+      undefined,
+      fourLinks,
+    );
+    const pendingMsg = Object.assign({}, streamingMsg, { [pendingMessagePosition]: true });
+    render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={h.api}
+          message={pendingMsg}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.queryByRole("group", { name: "Artifacts linked in this message" })).toBeNull();
+    cleanup();
+
+    // User message -> no shelf.
+    render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={h.api}
+          message={{ type: "message", id: "msg-user", role: "user", text: fourLinks }}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.queryByRole("group", { name: "Artifacts linked in this message" })).toBeNull();
+    cleanup();
+
+    // Remote Federation viewer -> link-only chips, 0 IPC calls, no shelf.
+    (window as typeof window & { __pwragentFederationTarget?: unknown }).__pwragentFederationTarget = {
+      scope: "remote",
+      instanceId: "peer-1",
+    };
+    const hRemote = createHarness();
+    const remoteRender = render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={hRemote.api}
+          message={createAssistantMessage(fourLinks)}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(hRemote.listPullRequestArtifacts).not.toHaveBeenCalled();
+    expect(remoteRender.container.querySelectorAll("[data-pr-artifact-chip]")).toHaveLength(4);
+    expect(screen.queryByRole("group", { name: "Artifacts linked in this message" })).toBeNull();
+  });
+});
