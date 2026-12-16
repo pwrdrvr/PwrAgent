@@ -235,8 +235,8 @@ test("rejects a release test matrix that omits half the suite", () => {
 });
 
 test.each([
-  ["unit_macos_lanes || '[1, 2, 3, 4]'", "unit_macos_lanes || '[1, 2]'"],
-  ["--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4", "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/2"],
+  ["unit_macos_lanes || '[1, 2, 3, 4, 5, 6]'", "unit_macos_lanes || '[1, 2, 3, 4]'"],
+  ["--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/6", "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4"],
 ])("rejects a truncated full macOS CI fallback at %s", (before, after) => {
   const root = fixture();
   replace(root, ".github/workflows/ci.yml", before, after);

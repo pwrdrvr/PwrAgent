@@ -9,7 +9,9 @@ function unitSteps(workflow, job) {
     ? /^\s*(?:#|PWRAGENT_(?:NATIVE_ORACLE_PROFILE|GIT_BUNDLE_HANDOFF_TRACE_DIR):)/
     : /^\s*#/;
   return steps.filter((step) => /^ {8}id: unit-(?:tests|completion|retry)$/m.test(step))
-    .map((step) => step.split("\n").filter((line) => !ignored.test(line)).join("\n").trim());
+    .map((step) => step.split("\n").filter((line) => !ignored.test(line)).join("\n").trim()
+      // The release metadata checks enforce each workflow's shard count.
+      .replace(/(--shard=\$\{\{ matrix\.lane \}\}\/)[0-9]+\b/, "$1<lanes>"));
 }
 
 test("release and full macOS CI use the same reporters, completion checks, and retry environment", () => {

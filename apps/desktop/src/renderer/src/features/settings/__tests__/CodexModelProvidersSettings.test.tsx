@@ -1415,7 +1415,7 @@ describe("CodexModelProvidersSettings", () => {
     ]));
 
     // 2. Auto-filled suggestion from Test connection reverts to Both if Base URL changes afterward.
-    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add provider" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Suggested" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://old.example/v1" } });
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));

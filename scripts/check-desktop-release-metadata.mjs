@@ -39,7 +39,7 @@ const desktopReleaseRunbookPath = resolve(repoRoot, "docs/desktop-release-runboo
 const changelogPath = resolve(repoRoot, "CHANGELOG.md");
 // Free GitHub-hosted Apple Silicon. actool 26 needs a macOS 26 host.
 const macosRunner = "macos-26";
-const fullMacosUnitCommand = "pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4";
+const fullMacosUnitCommand = (lanes) => `pnpm exec vitest run --config vitest.macos-ci.mts --shard=\${{ matrix.lane }}/${lanes}`;
 
 function usage() {
   console.error("Usage: RELEASE_TAG=v1.0.0-alpha.4 pnpm release:check");
@@ -470,11 +470,11 @@ for (const jobName of ["test-macos", "desktop-e2e-macos"]) {
 }
 assertWorkflowJobContainsText(
   ciWorkflow, ".github/workflows/ci.yml", "test-macos",
-  "lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '[1, 2, 3, 4]') }}",
+  "lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '[1, 2, 3, 4, 5, 6]') }}",
 );
 for (const expected of [
   'PWRAGENT_REQUIRE_ACTOOL: "1"',
-  fullMacosUnitCommand,
+  fullMacosUnitCommand(6),
 ]) {
   assertWorkflowStepContainsText(ciWorkflow, ".github/workflows/ci.yml", "test-macos", "Test (unit)", expected);
 }
@@ -582,7 +582,7 @@ assertWorkflowStepContainsText(
 );
 assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "test", "lane: [1, 2, 3, 4]");
 assertWorkflowStepContainsText(
-  releaseWorkflow, ".github/workflows/release.yml", "test", "Test (unit)", `run: ${fullMacosUnitCommand}`,
+  releaseWorkflow, ".github/workflows/release.yml", "test", "Test (unit)", `run: ${fullMacosUnitCommand(4)}`,
 );
 assertWorkflowJobRunner(
   previewBuildWorkflow,
