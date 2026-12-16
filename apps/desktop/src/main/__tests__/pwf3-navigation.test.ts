@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { Session, type Options } from "@pwragent/federation/pwf3-transport/session";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
@@ -16,7 +16,7 @@ function identity(id: string) {
   return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
 }
 
-async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = new LiveCollections()) {
+async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = new LiveCollections(), features = 15n) {
   const host = identity("host");
   const viewer = identity("viewer");
   const service = createCollectionService();
@@ -26,7 +26,7 @@ async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = 
     return service.read("federation:" + peer, request, sources, bytes => {
       pages++;
       page?.(bytes);
-    });
+    }, peer !== undefined);
   } };
   function port(target: () => Session) {
     return { pause() {}, resume() {}, close() {}, write(bytes: Buffer, done: () => void) {
@@ -39,7 +39,7 @@ async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = 
   const ready = Promise.withResolvers<void>();
   let id = 0;
   const options: Options = {
-    identity: host, pins: () => [viewer], scopes, features: 15n, now: () => performance.now(),
+    identity: host, pins: () => [viewer], scopes, features, now: () => performance.now(),
     profiles: new Map([1, 2, 3, 4, 5, 6].map(key => [key, 1])),
     async handle(frame, signal, session) {
       await (session === client ? clientBridge : serverBridge).handle(frame, signal);
@@ -357,6 +357,76 @@ it.each([Id.THREAD_LIST, Id.PROJECT_DIRS])("projects inventory %i once per immut
   try {
     expect(await pageAll(p, { collection_id: id, scope_params: null, page_limit: 4 })).toBe(size);
     expect(visits).toBe(size);
+  } finally {
+    p.close();
+  }
+});
+
+it.each([7, 9])("projects owner thread field %i independently of inventory position", async field => {
+  const index = { directories: [], threads: [{ id: "t", title: "title", source: "codex", inbox: { inInbox: true },
+    primaryGitRepository: "github.com/org/repo", linkedDirectories: [{ id: "worktree" }] }] } as unknown as NavigationQueryIndex;
+  const inventory = {
+    index: async () => index, peers: () => [], todos: async () => [], dependencies: async () => [],
+    attentionOrder: () => ({ nextRank: 43, members: new Map([
+      [JSON.stringify([null, "codex", "t"]), { rank: 42, active: false, updatedAt: 1 }],
+    ]) }),
+  };
+  const p = await pair(undefined, 8191n, new LiveCollections(inventory));
+  try {
+    const result = await p.read({ collection_id: Id.THREAD_LIST, scope_params: null });
+    if (!result.ok || result.value.kind !== "Page") throw new Error("Missing threads");
+    const row = result.value.items[0];
+    expect(row instanceof Map && row.get(field)).toBe(field === 7 ? 42 : "github.com/org/repo");
+  } finally {
+    p.close();
+  }
+});
+
+it.each([0, 60, 61, 62])("respects negotiated delta and envelope depth at %i", async depth => {
+  const p = await pair(undefined, 8191n, new LiveCollections(), depth ? 15n : 11n);
+  const request = { collection_id: Id.THREAD_QUEUE, scope_params: null };
+  try {
+    p.owner.replace(Id.THREAD_QUEUE, null, ["keep", "old"], 1n);
+    const first = await p.read(request);
+    if (!first.ok || first.value.kind !== "Page") throw new Error("Missing baseline");
+    let item: DetCbor = "new";
+    for (let i = 0; i < depth; i++) item = [item];
+    if (depth) p.owner.replace(Id.THREAD_QUEUE, null, ["keep", item], 2n);
+    const result = await p.read({ ...request, known_baseline: depth === 62 ? undefined : first.value });
+    if (depth === 62) {
+      expect(result).toMatchObject({ ok: true, value: { kind: "Page", items: ["keep"] } });
+      if (result.ok && result.value.kind === "Page") {
+        expect(await p.read({ ...request, cursor: result.value.next_cursor })).toMatchObject({ error: { code: E.ERR_ITEM_TOO_LARGE } });
+      }
+    } else {
+      expect(result).toMatchObject({ ok: true, value: { kind: depth === 60 ? "Delta" : "Page" } });
+    }
+    expect(await p.read({ ...request, page_limit: 1 })).toMatchObject({ ok: true });
+  } finally {
+    p.close();
+  }
+});
+
+it.each([Id.THREAD_TODOS, Id.THREAD_DEPENDENCIES, Id.THREAD_QUEUE])("visits scoped rows once per sweep for %i", async id => {
+  let visits = 0;
+  let loads = 0;
+  const rows = Array.from({ length: 12 }, (_, i) => ({
+    get id() { visits++; return String(i); }, get queueEntryId() { visits++; return String(i); },
+    mode: "all" as const, onFailure: "wait" as const, status: "open" as const, title: "todo",
+  }));
+  const index = { directories: [], threads: [{ id: "t", source: "codex", queuedTurns: rows }] } as unknown as NavigationQueryIndex;
+  const load = async () => { loads++; return rows; };
+  const owner = new LiveCollections({ index: async () => index, peers: () => [], todos: load, dependencies: load });
+  const p = await pair(undefined, 8191n, owner);
+  try {
+    const request = { collection_id: id, scope_params: tuple("t", "codex"), page_limit: 3 };
+    expect(await pageAll(p, request)).toBe(12);
+    expect(visits).toBe(12);
+    expect(loads).toBe(id === Id.THREAD_QUEUE ? 0 : 1);
+    if (id !== Id.THREAD_QUEUE) {
+      rows.pop();
+      expect(await pageAll(p, request)).toBe(11);
+    }
   } finally {
     p.close();
   }

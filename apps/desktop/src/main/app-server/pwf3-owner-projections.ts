@@ -1,3 +1,4 @@
+import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
 import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
@@ -5,14 +6,17 @@ import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, buildThreadIdentityKey, isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { type NavigationDirectorySummary, buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "./pwf3-collection-service";
 
 // The host binds these reads to the authenticated viewer before dispatch.
 // A scope selects only within that inventory. It never supplies a path or peer.
+type AttentionRanks = { members: ReadonlyMap<string, { rank: number }> };
+
 export interface AuthorizedInventory {
+  attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
   index(signal: AbortSignal): Promise<NavigationQueryIndex>;
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
@@ -27,7 +31,30 @@ function unavailable(): never {
 // LiveNavigationIndex publishes immutable observations. Resolve membership
 // against the current observation before reusing any Git projection.
 type Projection = ReturnType<typeof projectCollection>;
-const threadLists = new WeakMap<NavigationQueryIndex, Projection>();
+// Ranks and scoped data belong to a single authorized viewer, even when
+// several viewers share an immutable owner index.
+type Observation = {
+  list?: Projection;
+  threads?: Map<string, NavigationThreadSummary>;
+  byPath?: Map<string | undefined, NavigationDirectorySummary>;
+  scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
+};
+const observations = new WeakMap<AuthorizedInventory, WeakMap<NavigationQueryIndex, Observation>>();
+
+function observationFor(owner: AuthorizedInventory, index: NavigationQueryIndex) {
+  let indexes = observations.get(owner);
+  if (!indexes) {
+    indexes = new WeakMap();
+    observations.set(owner, indexes);
+  }
+  let observation = indexes.get(index);
+  if (!observation) {
+    observation = { scoped: new WeakMap() };
+    indexes.set(index, observation);
+  }
+  return observation;
+}
+
 const projectLists = new WeakMap<NavigationQueryIndex, Projection>();
 const directoryIndexes = new WeakMap<NavigationQueryIndex, Map<string, NavigationDirectorySummary>>();
 const commitPages = new WeakMap<NonNullable<NavigationDirectorySummary["gitStatus"]>, Projection>();
@@ -64,9 +91,12 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   signal.throwIfAborted();
   const { threads, directories } = index;
   if (id === Id.THREAD_LIST) {
-    const prior = threadLists.get(index);
+    const observation = observationFor(owner, index);
+    const prior = observation.list;
     if (prior) return { ...prior, seq };
-    const byId = new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
+    const order = await owner.attentionOrder?.(index, signal);
+    signal.throwIfAborted();
+    const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
     const roots = new Map<NavigationThreadSummary, string>();
     function root(thread: NavigationThreadSummary) {
       const path = new Set<NavigationThreadSummary>();
@@ -81,19 +111,20 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       for (const item of path) roots.set(item, id);
       return id;
     }
-    const rows = threads.map((thread, i) => {
+    const rows = threads.map(thread => {
       const key = buildThreadIdentityKey(thread.source, thread.id);
       const pending = index.inputRequestThreadKeys?.has(key) || index.approvalRequestThreadKeys?.has(key)
         || index.userInputRequestThreadKeys?.has(key) || index.openQuestionThreadKeys?.has(key);
       const row = tuple(thread.id, thread.parentThreadId, root(thread), thread.title,
         (thread.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(thread)), thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3,
-        i, thread.updatedAt ?? 0, thread.linkedDirectories[0]?.id, thread.linkedDirectories.length,
+        order?.members.get(navigationAttentionIdentity(thread))?.rank ?? 0, thread.updatedAt ?? 0,
+        thread.primaryGitRepository, thread.linkedDirectories.length,
         Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
       row.set(16, revision(encodeCbor(row)).subarray(0, 16));
       return row;
     });
     const projection = projectCollection(rows, seq, new Map(threads.map((t, i) => [t.id, i])));
-    threadLists.set(index, projection);
+    observation.list = projection;
     return { ...projection };
   }
   if (id === Id.PROJECT_DIRS) {
@@ -110,10 +141,33 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     return gitProjection(index, key, id, seq);
   }
   const backend = scope instanceof Map ? scope.get(2) : undefined;
-  const thread = threads.find(t => t.id === key && t.source === backend) ?? unavailable();
+  if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof key !== "string") return unavailable();
+  const observation = observationFor(owner, index);
+  const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
+  const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
+  if (thread.source !== backend || thread.id !== key) return unavailable();
+  let pages = observation.scoped.get(thread);
+  if (!pages) {
+    pages = new Map();
+    observation.scoped.set(thread, pages);
+  }
+  // Todos and dependencies can advance independently of the index. Start a
+  // fresh observation on every initial read. Continuations use its snapshot;
+  // the service authenticates the cursor against its revision before paging.
+  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES;
+  const prior = pages.get(id);
+  if (prior && (!external || request.cursor)) return { ...prior, seq };
+  const projection = await projectScoped(owner, thread, id, seq, observation, index);
+  signal.throwIfAborted();
+  if ((pages.get(id)?.seq ?? -1n) < seq) pages.set(id, projection);
+  return { ...projection };
+}
+
+async function projectScoped(owner: AuthorizedInventory, thread: NavigationThreadSummary, id: Id,
+  seq: bigint, observation: Observation, index: NavigationQueryIndex) {
   switch (id) {
     case Id.WORKSPACE_DIRS: {
-      const byPath = new Map(directories.map(d => [d.path, d]));
+      const byPath = observation.byPath ??= new Map(index.directories.map(d => [d.path, d]));
       return projectWorkspaceDirs(thread.linkedDirectories.map(link => {
         const directory = byPath.get(link.path);
         const git = directory?.gitStatus ?? {};

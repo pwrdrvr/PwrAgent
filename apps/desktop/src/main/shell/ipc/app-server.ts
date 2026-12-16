@@ -1,6 +1,7 @@
 import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
+import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
 import { readCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
@@ -952,6 +953,7 @@ export function registerAppServerIpcHandlers(
     throw new Error("Full navigation snapshots are retired. Upgrade this window and its owning instance to navigation query protocol 2.");
   });
   const collections = new LiveCollections({
+    attentionOrder: localAttentionOrder,
     index: () => loadLocalNavigationQueryIndex({ callerReason: "collection.read", reuseSettledLive: true }),
     todos: async thread => (await localThreadTodoOperations.listTodos({
       backend: thread.source, threadId: thread.id, status: "all",

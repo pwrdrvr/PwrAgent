@@ -1,5 +1,5 @@
 import {
-  WireErrorCode as E, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  Pwf3CoreFeature, WireErrorCode as E, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
@@ -7,6 +7,11 @@ import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec"
 import { fields, type Session } from "../pwf3-transport/session";
 import { denied } from "./policy";
 import { body, readRequest, requestMap, responseMap, uint } from "./wire";
+
+function negotiated(session: Session, request: CollectionRead): CollectionRead {
+  if (!request.known_baseline || (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) return request;
+  return { ...request, known_baseline: undefined };
+}
 
 type Result = Pwf3IpcResult<CollectionResponse>;
 export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: Uint8Array) => void) => Result | Promise<Result>;
@@ -31,7 +36,7 @@ export class CollectionRpc {
       this.pending.set(id, finish);
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        session.request(id, "collection.read", budget, requestMap(request), signal);
+        session.request(id, "collection.read", budget, requestMap(negotiated(session, request)), signal);
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -52,6 +57,11 @@ export class CollectionRpc {
         const bytes = payload.subarray(2);
         const result = frameType === 2 && payload[0] === 0xa1 && payload[1] === 1
           ? decodeCollectionResponse(bytes) : failure();
+        if (result.ok && (result.value.kind === "Delta" || result.value.kind === "RangeUnchanged")
+          && !(session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+          finish(failure());
+          return true;
+        }
         // The shared decoder predates optional total_hint on Delta (§8.2).
         if (result.ok && result.value.kind === "Delta") {
           const total = body(bytes).get(8);
@@ -74,7 +84,7 @@ export class CollectionRpc {
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;
     try {
-      request = readRequest(envelope.get(3));
+      request = negotiated(session, readRequest(envelope.get(3)));
       const code = denied(session, request.collection_id);
       result = code ? failure(code) : await read(request, signal, bytes => { page = bytes; });
       const revoked = denied(session, request.collection_id);

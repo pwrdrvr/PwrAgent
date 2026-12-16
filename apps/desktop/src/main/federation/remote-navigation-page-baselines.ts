@@ -42,6 +42,7 @@ export class RemoteNavigationPageBaselines {
     const pending = this.pending.get(key) ?? { active: 0, issued: 0, accepted: 0 };
     this.pending.set(key, pending);
     pending.active++;
+    const acceptedAtStart = pending.accepted;
     const sequence = ++pending.issued;
     try {
       let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
@@ -63,13 +64,15 @@ export class RemoteNavigationPageBaselines {
         if (!page) throw new Error("Remote navigation did not return a fresh owner page.");
       }
       if (sequence > pending.accepted) {
+        const superseded = pending.accepted !== acceptedAtStart;
         pending.accepted = sequence;
         const token = wire.ownerPagePatch?.token;
         if (token || (eligible && page.complete && (page.rangeStart ?? 0) === 0 && !page.nextCursor && page.coverage.state === "complete")) {
           // A compact revision acknowledgment can keep the already charged rows.
-          if (!wire.unchanged || !this.entries.get(peer, key, 0)) {
+          if (!wire.unchanged || superseded || !this.entries.get(peer, key, 0)) {
             const baseline = { page, token };
             this.recency.delete(key);
+            this.entries.delete(peer, key);
             if (this.maxEntries > 0 && this.entries.set(peer, key, serialize(baseline))) {
               this.recency.set(key, peer);
               if (this.recency.size > this.maxEntries) {
