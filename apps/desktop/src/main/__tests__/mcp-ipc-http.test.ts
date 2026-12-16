@@ -71,7 +71,7 @@ async function fixture() {
     switch (body.method) {
       case "initialize": result = {
         protocolVersion: body.params.protocolVersion, capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
-        serverInfo: { name: "Local fixture", version: "1" }, instructions: "Fixture server instructions",
+        serverInfo: { name: "local-fixture", title: "Local fixture", version: "1" }, instructions: "Fixture server instructions",
       }; break;
       case "tools/list": result = { tools: [{ name: "echo", inputSchema: { type: "object" }, annotations: { readOnlyHint: true }, _meta: { fixture: "tool" } }] }; break;
       case "tools/call": result = { content: [{ type: "text", text: JSON.stringify(body.params.arguments), annotations: { audience: ["user"] } }], _meta: { fixture: "call" } }; break;
@@ -187,6 +187,12 @@ describe("verified HTTP MCP over local IPC", () => {
     await expect(f.ipc.fetch("https://attacker.invalid/token", { headers: { authorization: "Bearer fixture" } })).rejects.toThrow("cannot change endpoint");
     await expect(f.ipc.fetch(f.ipc.url, { method: "POST", headers: { authorization: "Bearer fixture" }, body: "{}" })).rejects.toThrow("redirects");
     await expect(f.ipc.fetch(f.ipc.url)).rejects.toThrow();
+  });
+
+  it("suggests the initialize title for an IPC URL", async () => {
+    const f = await fixture();
+    const probe = await probeMcpConnectionUrl(f.url, vi.fn(), { ipcExecutable: executable });
+    expect(probe).toMatchObject({ ok: true, authMode: "none", serverName: "Local fixture" });
   });
 
   it("offers native bearer bootstrap without consuming a ticket or invoking OAuth discovery", async () => {

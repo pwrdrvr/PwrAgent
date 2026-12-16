@@ -168,6 +168,31 @@ describe("Add server card", () => {
     expect(api.createMcpConnection).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { edit: undefined, expected: "Project Atlas" },
+    { edit: "Work account", expected: "Work account" },
+  ])("replaces only an untouched hostname before OAuth sign-in ($expected)", async ({ edit, expected }) => {
+    const serverUrl = "https://console.example.com/mcp";
+    let resolveProbe!: (value: ProbeMcpConnectionResponse) => void;
+    const probe = new Promise<ProbeMcpConnectionResponse>((resolve) => { resolveProbe = resolve; });
+    const api = createApi([], { probeMcpConnection: vi.fn(() => probe) });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+
+    pasteInto(frontDoor(), serverUrl);
+    const card = within(addCard());
+    const name = card.getByLabelText("Name");
+    expect(name).toHaveValue("Console");
+    if (edit) fireEvent.change(name, { target: { value: edit } });
+    resolveProbe({ ok: true, serverUrl, authMode: "oauth", serverName: "Project Atlas" });
+    await card.findByText(/Project Atlas · signs in with your browser/);
+    expect(name).toHaveValue(expected);
+    expect(api.createMcpConnection).not.toHaveBeenCalled();
+    expect(api.authorizeMcpConnection).not.toHaveBeenCalled();
+
+    fireEvent.click(card.getByRole("button", { name: "Add & sign in" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledWith({ displayName: expected, serverUrl }));
+  });
+
   it("adds a second account at an address that already has one", async () => {
     const api = createApi([remote({ displayName: "Atlassian Rovo", id: "atlassian-rovo" })]);
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
