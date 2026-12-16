@@ -190,11 +190,37 @@ export async function readValidatedArtifactBodyFile(
   if (!allowed.some((root) => isInside(realPath, root)) || blocked.some((root) => isInside(realPath, root))) {
     throw new ForgeReadError("forbidden", `${filePath} is outside this thread's directories and the temp folder. Save the artifact file there first.`);
   }
+  let lstat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    lstat = await fs.lstat(realPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new ForgeReadError("invalid_arguments", `${filePath} changed after it was checked. Retry publishing it.`);
+    }
+    throw new ForgeReadError("invalid_arguments", `Unable to open artifact body file ${filePath}${code ? ` (${code})` : ""}.`);
+  }
+  if (lstat.isSymbolicLink()) {
+    throw new ForgeReadError("invalid_arguments", `${filePath} changed after it was checked. Retry publishing it.`);
+  }
+  if (!lstat.isFile()) {
+    throw new ForgeReadError("invalid_arguments", `${filePath} is not a regular file.`);
+  }
   let handle: fs.FileHandle;
   try {
-    handle = await fs.open(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  } catch {
-    throw new ForgeReadError("invalid_arguments", `${filePath} changed after it was checked. Retry publishing it.`);
+    handle = await fs.open(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "ENOENT") {
+      throw new ForgeReadError("invalid_arguments", `${filePath} changed after it was checked. Retry publishing it.`);
+    }
+    if (code === "EISDIR" || code === "ENXIO") {
+      throw new ForgeReadError("invalid_arguments", `${filePath} is not a regular file.`);
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new ForgeReadError("invalid_arguments", `Unable to open artifact body file ${filePath}: permission denied.`);
+    }
+    throw new ForgeReadError("invalid_arguments", `Unable to open artifact body file ${filePath}${code ? ` (${code})` : ""}.`);
   }
   try {
     const stat = await handle.stat();

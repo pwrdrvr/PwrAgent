@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +12,7 @@ import {
 import { permissionForDynamicTool } from "@pwragent/shared/contracts/rbac";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import type { GhRunner } from "../pr-status/github-pr-tool-client";
-import { validateForgeAttachments } from "../pr-status/forge-pr-tool-shared";
+import { readValidatedArtifactBodyFile, validateForgeAttachments } from "../pr-status/forge-pr-tool-shared";
 import { FORGE_PR_WRITE_OPERATIONS, forgePrToolGroup, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
 import { forgetGithubForgeStacks } from "../stacks/github-forge-stacks";
@@ -780,5 +782,84 @@ describe("GitHub pull request artifacts", () => {
       ["DELETE", "/repos/fixture/project/pulls/9/artifacts/3"],
       ["DELETE", "/repos/fixture/project/pulls/9/artifacts/Visual%20%2F%20Diff"],
     ]);
+  });
+
+  it("rejects directories, classifies open errnos without misreporting TOCTOU, and opens with O_NONBLOCK", async () => {
+    const dir = path.join(root, "subdir");
+    mkdirSync(dir, { recursive: true });
+    const openSpy = vi.spyOn(fsPromises, "open");
+    try {
+      await expect(readValidatedArtifactBodyFile(dir, { directories: [root], privateRoots: [privateRoot] }))
+        .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/not a regular file/i) });
+      expect(openSpy).not.toHaveBeenCalled();
+
+      const file = path.join(root, "reports", "open-check.md");
+      writeFileSync(file, "# Report\n");
+      const ok = await readValidatedArtifactBodyFile(file, { directories: [root], privateRoots: [privateRoot] });
+      expect(ok.content).toBe("# Report\n");
+      if (fsConstants.O_NONBLOCK) {
+        const flags = openSpy.mock.calls[0]?.[1];
+        expect(typeof flags === "number" && (flags & fsConstants.O_NONBLOCK) !== 0).toBe(true);
+      }
+
+      const cases: Array<{ errno: string; pattern: RegExp; forbidden?: RegExp }> = [
+        { errno: "EISDIR", pattern: /not a regular file/i, forbidden: /changed after it was checked/i },
+        { errno: "ENXIO", pattern: /not a regular file/i, forbidden: /changed after it was checked/i },
+        { errno: "EACCES", pattern: /permission|unreadable|unable to open/i, forbidden: /changed after it was checked/i },
+        { errno: "EPERM", pattern: /permission|unreadable|unable to open/i, forbidden: /changed after it was checked/i },
+        { errno: "ELOOP", pattern: /changed after it was checked/i },
+        { errno: "ENOENT", pattern: /changed after it was checked/i },
+      ];
+      for (const testCase of cases) {
+        openSpy.mockRejectedValueOnce(Object.assign(new Error(testCase.errno), { code: testCase.errno }));
+        const error = await readValidatedArtifactBodyFile(file, { directories: [root], privateRoots: [privateRoot] }).catch((e: unknown) => e) as { code?: string; message?: string };
+        expect(error.code).toBe("invalid_arguments");
+        expect(error.message).toMatch(testCase.pattern);
+        if (testCase.forbidden) expect(error.message).not.toMatch(testCase.forbidden);
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("rejects a POSIX FIFO immediately without blocking in lstat or raced O_NONBLOCK open", async () => {
+    const fifo = path.join(root, "pipe.md");
+    execFileSync("mkfifo", [fifo]);
+    const runWithUnblock = async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const readPromise = readValidatedArtifactBodyFile(fifo, { directories: [root], privateRoots: [privateRoot] });
+      try {
+        await Promise.race([
+          readPromise.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              void fsPromises.open(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)
+                .then((writer) => writer.close())
+                .catch(() => {})
+                .finally(resolve);
+            }, 300);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      expect(timedOut).toBe(false);
+      return await readPromise;
+    };
+    try {
+      await expect(runWithUnblock())
+        .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/not a regular file/i) });
+
+      const regular = path.join(root, "reports", "regular.md");
+      writeFileSync(regular, "# ok");
+      const regularStat = await fsPromises.lstat(regular);
+      vi.spyOn(fsPromises, "lstat").mockResolvedValueOnce(regularStat);
+      await expect(runWithUnblock())
+        .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/not a regular file/i) });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
