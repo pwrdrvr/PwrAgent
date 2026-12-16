@@ -297,6 +297,12 @@ type TranscriptListProps = {
     updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
   ) => void;
   onSubmitPendingUserInput?: (state: PendingQuestionnaireState) => Promise<void>;
+  /**
+   * The thread this transcript shows (`threadSummaryIdentityKey`), whose
+   * composer a selection in an answer quotes into. Defaults to
+   * `prContextThread`'s.
+   */
+  quoteThreadKey?: string;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
 };
@@ -602,7 +608,7 @@ export function TranscriptList(props: TranscriptListProps) {
   // A selection in an answer quotes into this thread's composer, when this
   // window shows one.
   const quoteTarget = useQuoteTargetForThread(
-    props.prContextThread && threadSummaryIdentityKey(props.prContextThread),
+    props.quoteThreadKey ?? (props.prContextThread && threadSummaryIdentityKey(props.prContextThread)),
   );
   const scrollContentRef = useRef<HTMLDivElement>(null);
   const readingRowPrefix = useId();

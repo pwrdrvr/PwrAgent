@@ -48,6 +48,7 @@ import {
   type FetchLinearPastedImages,
 } from "./linear-pasted-images";
 import type { ComposerDraftStore } from "./useComposerDraftStore";
+import { useComposerQuoteTarget } from "./composer-quote-targets";
 
 export type CompactComposerAction = {
   disabled?: boolean;
@@ -183,6 +184,11 @@ export type CompactComposerProps = {
   /** Access and the menu's open hook; see the type's doc comment. */
   settingsMenu?: CompactComposerSettingsMenu;
   threadTitle: string;
+  /**
+   * The thread this draft belongs to (`threadSummaryIdentityKey`). With it,
+   * the Quote button on that thread's transcript adds to this draft.
+   */
+  quoteThreadKey?: string;
 };
 
 const MAX_COMPACT_COMPOSER_IMAGE_ATTACHMENTS = 5;
@@ -255,6 +261,7 @@ export function CompactComposer(props: CompactComposerProps) {
     disabled: props.disabled,
     sources: mentionSources,
   });
+  useComposerQuoteTarget(props.quoteThreadKey, mentions.inputRef);
   const latestMentionSnapshotRef = useRef(mentions.snapshot);
   const latestImageAttachmentsRef = useRef(imageAttachments);
   const latestFileAttachmentsRef = useRef(fileAttachments);
