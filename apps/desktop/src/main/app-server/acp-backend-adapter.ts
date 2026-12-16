@@ -178,6 +178,8 @@ import type { ProviderEnvOverlayResolution } from "../settings/provider-env-over
 import { mergeProviderCustomModels, type ProviderCustomModel } from "@pwragent/shared/provider-env-overlays";
 import type { OpenCodeConfigDocument, OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
 import {
+  ACP_UNSENT_IMAGE_PLACEHOLDER,
+  acpImageInputUnviewable,
   formatAcpLocalImageLine,
   formatAcpUnviewableImageNotice,
   resolveAcpImageInput,
@@ -1479,12 +1481,14 @@ export async function inputToAcpPrompt(
     /**
      * Whether the turn's model can view images. A model that cannot is told
      * so in place of the image's name line, which otherwise reads like a
-     * file to go and find.
+     * file to go and find. An agent that refuses image prompts also gets no
+     * image block; the recorded parts keep the image for the transcript.
      */
     imageInput?: AcpImageInput;
   },
 ): Promise<AcpPromptPayload | undefined> {
-  const unviewable = options?.imageInput === "unviewable";
+  const unviewable = acpImageInputUnviewable(options?.imageInput);
+  const sendsImageBlocks = options?.imageInput !== "refused";
   const promptContent: AcpPromptContentBlock[] = [];
   const parts: AppServerThreadMessagePart[] = [];
   const hasPromptText = input.some(
@@ -1536,13 +1540,15 @@ export async function inputToAcpPrompt(
       }
       parts.push({ type: "image", ...(annotationName ? { alt: annotationName } : {}), url: replayUrl });
       if (image) {
-        promptContent.push({
-          type: "image",
-          mimeType: image.mimeType,
-          data: image.data,
-        });
+        if (sendsImageBlocks) {
+          promptContent.push({
+            type: "image",
+            mimeType: image.mimeType,
+            data: image.data,
+          });
+        }
       } else if (!unviewable) {
-        promptContent.push({ type: "text", text: "[Image attachment]" });
+        promptContent.push({ type: "text", text: ACP_UNSENT_IMAGE_PLACEHOLDER });
       }
       continue;
     }
@@ -1610,11 +1616,13 @@ export async function inputToAcpPrompt(
     if (!mimeType) {
       throw new Error(`Unsupported local image attachment: ${fileName}`);
     }
-    promptContent.push({
-      type: "image",
-      mimeType,
-      data: data.toString("base64"),
-    });
+    if (sendsImageBlocks) {
+      promptContent.push({
+        type: "image",
+        mimeType,
+        data: data.toString("base64"),
+      });
+    }
   }
 
   if (promptContent.length === 0 && parts.length === 0) {

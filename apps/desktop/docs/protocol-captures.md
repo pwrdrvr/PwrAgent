@@ -90,7 +90,9 @@ composer refuses an image for a text-only model, as it does for an agent
 advertising `prompt.image: false`. An image that still arrives (a steer,
 another surface, or a turn sent before the config resolved) gets the text
 block `[Image attached: <name>. This model cannot view images; ask the
-operator to describe it.]`. A text-only local model that saw only `[Local image: <name>]`
+operator to describe it.]`. An agent advertising `prompt.image: false`
+gets that line and no image block; the transcript keeps the image from the
+recorded prompt. A text-only local model that saw only `[Local image: <name>]`
 spent two minutes of a turn running `find /` for the file. Transcript replay
 parses both forms. Raw captures, the stub and the runner are in the ignored
 `apps/desktop/.local/protocol-captures/opencode-text-only-image/`.

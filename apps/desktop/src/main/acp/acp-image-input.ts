@@ -19,11 +19,18 @@ import type { BackendAcpRuntimeCapabilities, BackendModelOption } from "@pwragen
 import type { OpenCodeConfigDocument } from "./opencode-provider-config.js";
 
 /**
- * `viewable`: the model receives the image. `unviewable`: it does not, and
- * must be told so. `unknown`: PwrAgent has no metadata either way and keeps
- * the plain name line.
+ * `viewable`: the model receives the image. `unviewable`: the agent takes the
+ * image block but the model never sees it, and must be told so. `refused`:
+ * the agent declared `promptCapabilities.image: false`, so the block itself
+ * must not be sent and the model is told the same. `unknown`: PwrAgent has
+ * no metadata either way and keeps the plain name line.
  */
-export type AcpImageInput = "viewable" | "unviewable" | "unknown";
+export type AcpImageInput = "viewable" | "unviewable" | "refused" | "unknown";
+
+/** Whether the model behind `input` never sees the image. */
+export function acpImageInputUnviewable(input: AcpImageInput | undefined): boolean {
+  return input === "unviewable" || input === "refused";
+}
 
 export function resolveAcpImageInput(params: {
   runtimeCapabilities?: BackendAcpRuntimeCapabilities;
@@ -35,7 +42,7 @@ export function resolveAcpImageInput(params: {
   openCodeConfig?: OpenCodeConfigDocument;
 }): AcpImageInput {
   if (params.runtimeCapabilities?.agentCapabilities?.prompt?.image === false) {
-    return "unviewable";
+    return "refused";
   }
   if (params.modelOption?.supportsImage === false) {
     return "unviewable";
@@ -87,6 +94,12 @@ export function withOpenCodeModelImageSupport<T extends Pick<BackendModelOption,
       : { ...model, supportsImage };
   });
 }
+
+/**
+ * The line standing in for an image PwrAgent could not send inline, such as
+ * a remote URL, when the model can view images.
+ */
+export const ACP_UNSENT_IMAGE_PLACEHOLDER = "[Image attachment]";
 
 /** The line naming an attached local image for a model that can view it. */
 export function formatAcpLocalImageLine(fileName: string): string {

@@ -80,7 +80,7 @@ import {
   parseAcpV2ToolCallContentChunk,
 } from "./acp-protocol-schemas.js";
 import { GROK_ACP_DIALECT, isGrokVendorTaskUpdate } from "./acp-dialects.js";
-import { parseAcpImageLine } from "./acp-image-input.js";
+import { ACP_UNSENT_IMAGE_PLACEHOLDER, parseAcpImageLine } from "./acp-image-input.js";
 import {
   AcpBoundedUtf8Buffer,
   type AcpRetainedTerminalSnapshot,
@@ -1614,6 +1614,11 @@ export class AcpSessionReplayNormalizer {
       return;
     }
     const extracted = extractAcpSyntheticImageAnnotations(text);
+    if (extracted.fileNames.length === 0 && extracted.text !== text) {
+      // Only an unnamed image placeholder was removed.
+      if (!extracted.text) return;
+      text = extracted.text;
+    }
     if (extracted.fileNames.length > 0 && !extracted.text) {
       this.flushProviderPromptText();
       const unmatched: string[] = [];
@@ -3694,11 +3699,18 @@ function extractAcpSyntheticImageAnnotations(text: string): {
   const lines = text.split(/\r?\n/u);
   const remaining: string[] = [];
   const fileNames: string[] = [];
+  let droppedPlaceholder = false;
   let insideFence = false;
   for (const line of lines) {
     if (/^\s*```/u.test(line)) {
       insideFence = !insideFence;
       remaining.push(line);
+      continue;
+    }
+    // PwrAgent's stand-in for an image it could not send inline (a remote
+    // URL). It names nothing, so it binds to no part and is only dropped.
+    if (!insideFence && line.trim() === ACP_UNSENT_IMAGE_PLACEHOLDER) {
+      droppedPlaceholder = true;
       continue;
     }
     const annotation = !insideFence ? parseAcpSyntheticImageAnnotation(line) : undefined;
@@ -3708,7 +3720,7 @@ function extractAcpSyntheticImageAnnotations(text: string): {
       remaining.push(line);
     }
   }
-  if (fileNames.length === 0) {
+  if (fileNames.length === 0 && !droppedPlaceholder) {
     return { text, fileNames: [] };
   }
   return {
