@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.26 - 2026-12-16
+
+- Plan Review - Approve proposed plans or reply with changes from a linked messaging conversation. Decisions also update the plan card in Desktop.
+- Outpost - Opt in to OpenCode ACP on Outpost, with proxy settings managed on the host.
+- Pull Requests - Publish stacked GitLab merge requests. Large PR investigations preserve capacity for other GitHub checks.
+- Federation - Enable protocol v3 from Experimental settings. Migrated peers stay connected across restarts, and simultaneous requests are less likely to stall a connection.
+- Models and Usage - Pick a model with Daybreak enabled by clicking its badge. Usage forecasts now stay on the active plan.
+- Desktop - Suggest MCP server names before sign-in, restore Launchpad auto-pin on startup, and avoid false Git LFS warnings after relaunch.
+
 ## v1.6.25 - 2026-12-16
 
 - Plan Review - Approve a proposed plan, request changes, copy it, or save it to the workspace directly from its transcript card.
