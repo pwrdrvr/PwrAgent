@@ -141,6 +141,35 @@ it("admission checks the actual project mode and deduplicates accepted creation 
   expect(launch).toHaveBeenCalledOnce();
 });
 
+it("uses the project catalog and replaces saved speed before creating the thread", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
+  }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+        backend: "codex", executionMode: "default", workMode: "worktree", fastMode: true, serviceTier: "priority",
+      } }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        models: [{ id: "sample", label: "Sample model", supportsFast: true, serviceTiers: ["flex"] }],
+      } }] }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const create = (serviceTier: string) => handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, model: "Sample model", modelOptions: { serviceTier } } });
+  expect(await create("unknown")).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  expect(await create("flex")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ model: "sample", serviceTier: "flex", fastMode: undefined }),
+  }), expect.anything());
+});
+
 it.each(["native mode", "steer", "lowered ceiling"] as const)("refuses placement after checking %s at admission", async (scenario) => {
   const projectKey = "dir:/repo";
   const backend = scenario === "native mode" ? "acp:qwen" : "codex";
@@ -840,7 +869,11 @@ describe("federation agent tools service", () => {
     expect(response).toMatchObject({ ok: true, data: { backends: [{
       backend: "claude", label: "Claude", defaultModel: "opus[1m]",
       models: ["opus[200k]", "opus[1m]", "claude-opus-5[200k]", "claude-opus-5[1m]", "deployment-id"],
-      modelOptions: models,
+      modelOptions: models.map((model) => model.id === "opus[200k]" ? {
+        ...model, options: expect.arrayContaining([expect.objectContaining({
+          id: "reasoningEffort", kind: "select", choices: expect.arrayContaining([{ value: "high", label: "high" }]),
+        })]),
+      } : model),
     }] } });
     expect(models.find((model) => model.label === "Opus 5.5")?.id).toBe("opus[200k]");
     expect(models.find((model) => model.label === "Opus 5.5 1M")?.id).toBe("opus[1m]");

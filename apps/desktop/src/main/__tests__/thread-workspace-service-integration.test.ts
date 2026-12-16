@@ -941,7 +941,7 @@ describe("DesktopBackendRegistry", () => {
       await registry.publishLocalEvent({ backend: "codex", notification: {
         method: "turn/started", params: { threadId: "parent", turnId: "parent-turn", turn: { id: "parent-turn" } },
       } });
-      const handoff = (settings: { reasoningEffort?: string; fastMode?: boolean; serviceTier?: string }) => callRegistryMcpTool({
+      const handoff = (settings: { modelOptions?: Record<string, string | boolean>; reasoningEffort?: string; fastMode?: boolean; serviceTier?: string }) => callRegistryMcpTool({
         registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
         callId: `model-settings:${JSON.stringify(settings)}`,
         args: { task: "Inspect the fixture", model: "child-model", workspaceMode: "none", ...settings },
@@ -952,7 +952,12 @@ describe("DesktopBackendRegistry", () => {
         } });
         expect(codexClient.lastStartThreadParams).toBeUndefined();
       }
-      const child = await handoff({});
+      const rejected = await handoff({ modelOptions: { reasoningEffort: "high" } });
+      expect(rejected).toMatchObject({ isError: true, structuredContent: {
+        code: "invalid_arguments", message: expect.stringContaining("reasoningEffort"),
+      } });
+      expect(codexClient.lastStartThreadParams).toBeUndefined();
+      const child = await handoff(supportsReasoning ? { modelOptions: { reasoningEffort: "low" } } : {});
       expect(child).toMatchObject({ structuredContent: { inheritedSettings: { model: "child-model" } } });
       expect(codexClient.lastStartThreadParams).toMatchObject({
         model: "child-model", reasoningEffort: supportsReasoning ? "low" : undefined,

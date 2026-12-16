@@ -16,6 +16,8 @@ import {
   buildRedirectTodoDedupeKey,
 } from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { resolveModelOptions } from "@pwragent/shared/model-option-selections";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import {
   buildProjectPausedThreadMessageRefusal,
@@ -2896,10 +2898,11 @@ export class ThreadWorkspaceService {
     }
 
     const requestedModel = request.args.model?.trim();
+    const catalog = requestedModel
+      ? await this.host().getBackendLaunchpadOptions(backend, "agent-handoff")
+      : undefined;
+    const availableModels = catalog?.models ?? [];
     if (requestedModel) {
-      const availableModels = (
-        await this.host().getBackendLaunchpadOptions(backend, "agent-handoff")
-      )?.models ?? [];
       // An Agent may name a provider model the way a person would, such as
       // "Refuseless / GLM-5.3 abliterated"; take it when it fits exactly one.
       const reference = resolveModelOptionReference(availableModels, requestedModel);
@@ -2941,6 +2944,13 @@ export class ThreadWorkspaceService {
 
     let handoffModelSettings: ModelSettings;
     try {
+      const selections = resolveModelOptions(
+        backend,
+        requestedModel ? findOfferedModelOption(availableModels, request.args.model) : undefined,
+        request.args,
+        catalog,
+      );
+      const explicit = { ...request.args, ...selections };
       // Inherited effort and speed are preferences for the source model.
       // Adapt them to the destination before layering on explicit arguments,
       // which must pass admission without silent correction.
@@ -2949,18 +2959,32 @@ export class ThreadWorkspaceService {
         model: request.args.model ?? (backend === sourceBackend ? sourceOverlay.model : undefined),
       }, "agent-handoff");
       handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
-        model: request.args.model ?? inherited.model,
-        reasoningEffort: request.args.reasoningEffort ?? inherited.reasoningEffort,
-        serviceTier: request.args.serviceTier ?? inherited.serviceTier,
-        fastMode: request.args.fastMode ?? inherited.fastMode,
+        model: explicit.model ?? inherited.model,
+        reasoningEffort: explicit.reasoningEffort ?? inherited.reasoningEffort,
+        serviceTier: explicit.serviceTier ?? (selections.fastMode === undefined ? inherited.serviceTier : undefined),
+        fastMode: explicit.fastMode ?? (selections.serviceTier === undefined ? inherited.fastMode : undefined),
       });
       if ((request.args.seedMode ?? "clean") === "clean") {
         const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings);
         if (target) {
+          if (Object.keys(selections).length && (
+            target.backend !== backend || target.model !== handoffModelSettings.model
+            || (selections.reasoningEffort !== undefined && target.reasoningEffort !== selections.reasoningEffort)
+            || (selections.serviceTier !== undefined && target.serviceTier !== selections.serviceTier)
+            || (selections.fastMode !== undefined && target.serviceTier !== handoffModelSettings.serviceTier)
+          )) {
+            throw new Error("Handoff routing conflicts with modelOptions. Choose options for the routed destination.");
+          }
           backend = target.backend;
           handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
             model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
+            ...(selections.fastMode !== undefined ? { fastMode: selections.fastMode } : {}),
           });
+        }
+      }
+      for (const key of Object.keys(selections) as (keyof typeof selections)[]) {
+        if (handoffModelSettings[key] !== selections[key]) {
+          throw new Error(`The destination could not honor modelOptions.${key}.`);
         }
       }
     } catch (error) {

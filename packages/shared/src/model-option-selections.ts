@@ -1,0 +1,117 @@
+import type { BackendLaunchpadOptions, BackendModelOption, ModelOptionDescriptor, ModelOptionSelections } from "./contracts/backend";
+import type { AppServerBackendKind } from "./contracts/normalized-app-server";
+
+export function isModelOptionSelections(value: unknown): value is ModelOptionSelections {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    && Object.entries(value).every(([id, choice]) =>
+      id.trim() !== "" && (typeof choice === "boolean" || typeof choice === "string"));
+}
+
+type Preferences = {
+  reasoningEffort?: string;
+  serviceTier?: string;
+  fastMode?: boolean;
+};
+
+// Keep the translation local. Never spread caller keys into launch settings.
+type Binding = {
+  descriptor: ModelOptionDescriptor;
+  translate: (value: string | boolean) => Preferences;
+};
+
+function bindings(
+  backend: AppServerBackendKind,
+  model: BackendModelOption,
+  catalog?: BackendLaunchpadOptions,
+): Binding[] {
+  const result: Binding[] = [];
+  const efforts = model.supportsReasoning ? model.reasoningEfforts ?? catalog?.reasoningEfforts : undefined;
+  if (efforts?.length) {
+    const defaultValue = model.defaultReasoningEffort;
+    result.push({
+      descriptor: {
+        id: "reasoningEffort", label: "Reasoning effort", kind: "select",
+        choices: efforts.map((value) => ({ value, label: value })),
+        ...(defaultValue && efforts.includes(defaultValue) ? { defaultValue } : {}),
+      },
+      translate: (value) => ({ reasoningEffort: String(value) }),
+    });
+  }
+  if (backend === "codex") {
+    const tiers = model.serviceTiers ?? catalog?.serviceTiers;
+    if (tiers?.length) {
+      result.push({
+        descriptor: {
+          id: "serviceTier", label: "Service tier", kind: "select",
+          choices: tiers.map((value) => ({ value, label: value })),
+        },
+        translate: (value) => ({ serviceTier: String(value) }),
+      });
+    }
+    if (model.supportsFast) {
+      result.push({
+        descriptor: { id: "fastMode", label: "Fast mode", kind: "boolean" },
+        translate: (value) => ({ fastMode: value === true }),
+      });
+    }
+  }
+  return result;
+}
+
+export function describeModelOptions(
+  backend: AppServerBackendKind,
+  model: BackendModelOption,
+  catalog?: BackendLaunchpadOptions,
+): BackendModelOption {
+  const options = bindings(backend, model, catalog).map(({ descriptor }) => descriptor);
+  if (!options.length) return model;
+  return {
+    ...model,
+    ...(model.supportsReasoning && !model.reasoningEfforts && catalog?.reasoningEfforts
+      ? { reasoningEfforts: catalog.reasoningEfforts } : {}),
+    ...(backend === "codex" && !model.serviceTiers && catalog?.serviceTiers
+      ? { serviceTiers: catalog.serviceTiers } : {}),
+    options,
+  };
+}
+
+export function resolveModelOptions(
+  backend: AppServerBackendKind,
+  model: BackendModelOption | undefined,
+  args: Preferences & { modelOptions?: ModelOptionSelections },
+  catalog?: BackendLaunchpadOptions,
+): Preferences {
+  const selections = args.modelOptions;
+  if (selections === undefined) return {};
+  if (!isModelOptionSelections(selections)) throw new Error("modelOptions must map option IDs to strings or booleans.");
+  if (!Object.keys(selections).length) return {};
+  if (!model) throw new Error("Pass an explicit model from list_instance_projects when using modelOptions.");
+  const available = bindings(backend, model, catalog);
+  const patch: Preferences = {};
+  for (const [id, value] of Object.entries(selections)) {
+    const binding = available.find(({ descriptor }) => descriptor.id === id);
+    if (!binding) {
+      const ids = available.map(({ descriptor }) => descriptor.id);
+      throw new Error(`Unknown model option "${id}" for ${backend}/${model.id}. Available options: ${ids.join(", ") || "none"}.`);
+    }
+    const option = binding.descriptor;
+    if (option.kind === "boolean" ? typeof value !== "boolean" : !option.choices.some((choice) => choice.value === value)) {
+      const allowed = option.kind === "boolean" ? "true, false" : option.choices.map((choice) => choice.value).join(", ");
+      throw new Error(`Invalid modelOptions.${id} for ${model.id}. Choose from: ${allowed}.`);
+    }
+    const translated = binding.translate(value);
+    for (const key of Object.keys(translated) as (keyof Preferences)[]) {
+      const previous = patch[key] ?? args[key];
+      if (previous !== undefined && previous !== translated[key]) {
+        throw new Error(`modelOptions.${id} conflicts with ${key}.`);
+      }
+    }
+    Object.assign(patch, translated);
+  }
+  const tier = patch.serviceTier ?? args.serviceTier;
+  const fast = patch.fastMode ?? args.fastMode;
+  if (tier !== undefined && fast !== undefined && fast !== (tier === "priority" || tier === "fast")) {
+    throw new Error("Conflicting fastMode and serviceTier settings.");
+  }
+  return patch;
+}

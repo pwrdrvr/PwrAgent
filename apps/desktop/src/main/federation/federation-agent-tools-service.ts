@@ -8,6 +8,7 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { describeModelOptions, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
@@ -572,7 +573,7 @@ async function listInstanceBackends(
             models: models.map((model) => model.id),
             // Labels can carry a version that the launch alias does not. Keep
             // the UI's mapping rather than making callers guess a model ID.
-            modelOptions: models,
+            modelOptions: models.map((model) => describeModelOptions(summary.kind, model, summary.launchpadOptions)),
             ...(defaultModel ? { defaultModel } : {}),
             ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };
@@ -733,6 +734,13 @@ async function createInstanceThread(
       args = { ...args, model: reference.id };
     }
     modelOption = findOfferedModelOption(options, args.model);
+  }
+  if (args.modelOptions !== undefined) {
+    try {
+      args = { ...args, ...resolveModelOptions(projectBackend, modelOption, args) };
+    } catch (error) {
+      return failure("invalid_arguments", error instanceof Error ? error.message : String(error));
+    }
   }
   if (args.tokenMiserEnabled !== undefined && projectBackend !== "codex") {
     return failure(
@@ -1403,6 +1411,10 @@ export function buildLaunchpadDraft(params: {
     ...(args.model !== undefined ? { model: args.model } : {}),
     ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
     ...(args.executionMode !== undefined ? { executionMode: args.executionMode } : {}),
+    // A speed selection replaces the saved speed, including its other representation.
+    ...(args.modelOptions?.fastMode !== undefined ? { serviceTier: undefined } : {}),
+    ...(args.modelOptions?.serviceTier !== undefined ? { fastMode: undefined } : {}),
+    ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
     ...(args.fastMode !== undefined ? { fastMode: args.fastMode } : {}),
   });
   return dropInheritedSettingsTheModelRefuses(patched, args, modelOption);

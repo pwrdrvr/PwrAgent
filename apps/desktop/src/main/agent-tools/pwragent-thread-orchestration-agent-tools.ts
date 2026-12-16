@@ -1,3 +1,5 @@
+import { isModelOptionSelections } from "@pwragent/shared/model-option-selections";
+import { modelOptionsSchema } from "./model-options-schema";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
@@ -379,6 +381,7 @@ function inputSchemaForOperation(
             description:
               "Match the UI label in list_instance_projects backends[].modelOptions and pass its exact id, including aliases.",
           },
+          modelOptions: modelOptionsSchema,
           reasoningEffort: {
             type: "string",
             description: reasoningEffortDescription,
@@ -768,7 +771,9 @@ function normalizeHandoffTaskArgs(
     if (!parsed.ok) return undefined;
     continueAfter = parsed.value;
   }
+  if (args.modelOptions !== undefined && !isModelOptionSelections(args.modelOptions)) return undefined;
   return {
+    ...(args.modelOptions !== undefined ? { modelOptions: args.modelOptions } : {}),
     task,
     ...(readTrimmedString(args.title)
       ? { title: readTrimmedString(args.title) }

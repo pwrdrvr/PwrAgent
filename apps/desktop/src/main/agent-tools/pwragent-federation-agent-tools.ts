@@ -1,3 +1,5 @@
+import { isModelOptionSelections } from "@pwragent/shared/model-option-selections";
+import { modelOptionsSchema } from "./model-options-schema";
 import type { AdvertiseServiceArgs } from "@pwragent/shared/contracts/federation-services";
 import type {
   AppServerBackendKind,
@@ -273,6 +275,7 @@ function inputSchemaForOperation(
             description:
               "Exact model ID from list_instance_projects. Match modelOptions.label and pass its id, which may be an alias. Omit to inherit the launchpad model.",
           },
+          modelOptions: modelOptionsSchema,
           reasoningEffort: { type: "string" },
           executionMode: { type: "string" },
           fastMode: { type: "boolean" },
@@ -619,9 +622,11 @@ function normalizeCreateInstanceThreadArgs(
   ) {
     return undefined;
   }
+  if (args.modelOptions !== undefined && !isModelOptionSelections(args.modelOptions)) return undefined;
   return {
     instanceId,
     projectKey,
+    ...(args.modelOptions !== undefined ? { modelOptions: args.modelOptions } : {}),
     ...(input ? { input } : {}),
     ...(backend ? { backend: backend as AppServerBackendKind } : {}),
     ...(model ? { model } : {}),
