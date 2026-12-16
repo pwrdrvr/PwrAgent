@@ -4,6 +4,11 @@ import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  BOAT_MCP_CONNECTION_ID,
+  PWRGIT_MCP_CONNECTION_ID,
+  PWRSNAP_MCP_CONNECTION_ID,
+} from "@pwragent/shared/contracts/mcp-connections";
+import {
   McpConnectionRegistry,
   normalizeMcpServerUrl,
 } from "../mcp-connections/mcp-connection-registry";
@@ -930,4 +935,110 @@ describe("McpConnectionRegistry new-thread default", () => {
       { numRuns: 60 },
     );
   });
+
+  /**
+   * The new-thread choice is the operator's: once a connection exists, only
+   * its own switch changes it. Enabling, editing, toggling or removing other
+   * connections, and reading the file back in a new process, leave it where
+   * it was. Built-ins start on (PwrSnap, PwrGit) or off (Boat, which bills).
+   */
+  it("keeps every connection's new-thread choice through any edit sequence", () => {
+    fc.assert(
+      fc.property(fc.array(newThreadChoiceOperation, { minLength: 1, maxLength: 16 }), replayNewThreadChoices),
+      { numRuns: Number(process.env.MBT_RUNS ?? 40) },
+    );
+  });
+
+  // A created row defaults on, so turning it off has to remove the stored
+  // `true` rather than leave the merge keeping it.
+  it("keeps a created connection off in new threads after a reload", () => {
+    replayNewThreadChoices([
+      { op: "create", kind: "remote", choice: undefined },
+      { op: "select", target: 0, value: false },
+      { op: "reload" },
+    ]);
+  });
 });
+
+type NewThreadChoiceOperation =
+  | { op: "create"; kind: "remote" | "stdio" | "github"; choice: boolean | undefined }
+  | { op: "select" | "enable"; target: number; value: boolean }
+  | { op: "rename" | "remove"; target: number }
+  | { op: "reload" };
+
+const newThreadChoiceTarget = fc.nat({ max: 7 });
+const newThreadChoiceOperation: fc.Arbitrary<NewThreadChoiceOperation> = fc.oneof(
+  fc.record({
+    op: fc.constant("create" as const),
+    kind: fc.constantFrom("remote" as const, "stdio" as const, "github" as const),
+    choice: fc.constantFrom(undefined, true, false),
+  }),
+  fc.record({
+    op: fc.constantFrom("select" as const, "enable" as const),
+    target: newThreadChoiceTarget,
+    value: fc.boolean(),
+  }),
+  fc.record({ op: fc.constantFrom("rename" as const, "remove" as const), target: newThreadChoiceTarget }),
+  fc.constant({ op: "reload" as const }),
+);
+
+function replayNewThreadChoices(operations: NewThreadChoiceOperation[]): void {
+  const launch = { command: "/opt/fixture/bin/server", args: [], env: [] };
+  const github = {
+    account: "gh_cli" as const,
+    server: "hosted" as const,
+    toolsets: ["repos"] as Array<"repos">,
+    readOnly: false,
+    skills: false,
+  };
+  const file = configPath();
+  let registry = new McpConnectionRegistry({ configPath: file });
+  const builtIns: readonly string[] = [PWRSNAP_MCP_CONNECTION_ID, PWRGIT_MCP_CONNECTION_ID, BOAT_MCP_CONNECTION_ID];
+  const expected = new Map<string, boolean>([
+    [PWRSNAP_MCP_CONNECTION_ID, true],
+    [PWRGIT_MCP_CONNECTION_ID, true],
+    [BOAT_MCP_CONNECTION_ID, false],
+  ]);
+  const ids = (): string[] => [...expected.keys()];
+  const check = (label: string) => {
+    const actual = Object.fromEntries(ids().map((id) => [id, registry.get(id)?.selectForNewThreads]));
+    expect({ label, actual }).toEqual({ label, actual: Object.fromEntries(expected) });
+  };
+  check("initial");
+  operations.forEach((step, index) => {
+    const label = `${index}: ${step.op}`;
+    if (step.op === "create") {
+      const choice = step.choice === undefined ? {} : { selectForNewThreads: step.choice };
+      const displayName = `Server ${index}`;
+      const created = step.kind === "stdio"
+        ? registry.createStdio({ displayName, launch, ...choice })
+        : step.kind === "github"
+          ? registry.createGithub({ displayName, github, ...choice })
+          : registry.create({ displayName, serverUrl: `https://mcp${index}.example.com/mcp`, ...choice });
+      expected.set(created.id, step.choice ?? true);
+    } else if (step.op === "reload") {
+      registry = new McpConnectionRegistry({ configPath: file });
+    } else {
+      // Counted from the newest, so short sequences reach created rows.
+      const all = ids();
+      const id = all[all.length - 1 - (step.target % all.length)]!;
+      if (step.op === "select") {
+        registry.setSelectForNewThreads(id, step.value);
+        expected.set(id, step.value);
+      } else if (step.op === "enable") {
+        registry.setEnabled(id, step.value);
+      } else if (builtIns.includes(id)) {
+        // Built-ins cannot be renamed or removed.
+        return;
+      } else if (step.op === "rename") {
+        registry.update({ connectionId: id, displayName: `Renamed ${index}` });
+      } else {
+        registry.remove(id);
+        expected.delete(id);
+      }
+    }
+    check(label);
+  });
+  registry = new McpConnectionRegistry({ configPath: file });
+  check("final reload");
+}

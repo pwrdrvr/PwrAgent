@@ -129,4 +129,91 @@ describe("resolveMcpConnectionSetup", () => {
       ),
     );
   });
+
+  /**
+   * The same promise across every kind and state a row can show, not only a
+   * ready remote or local server: whenever the row's line says a new thread
+   * starts with the connection, the seeding agrees.
+   */
+  it("never says on in every new thread for a connection new threads skip", () => {
+    fc.assert(
+      fc.property(
+        fc.record({
+          kind: fc.constantFrom(
+            "remote" as const,
+            "stdio" as const,
+            "github" as const,
+            "boat" as const,
+            "pwrsnap" as const,
+            "pwrgit" as const,
+          ),
+          enabled: fc.boolean(),
+          configured: fc.boolean(),
+          autoReauthorize: fc.boolean(),
+          selectForNewThreads: fc.boolean(),
+          state: fc.constantFrom(
+            "disconnected" as const,
+            "connecting" as const,
+            "ready" as const,
+            "refreshing" as const,
+            "reauthorization_required" as const,
+            "temporarily_unavailable" as const,
+          ),
+          discovery: fc.constantFrom("none", "ready", "failed", "authFailed", "staleAuthFailed"),
+        }),
+        (input) => {
+          const now = Date.now();
+          const discovery: McpConnectionStatus["discovery"] = input.discovery === "none"
+            ? undefined
+            : input.discovery === "ready"
+              ? { state: "ready", lastSuccessAt: now }
+              : {
+                state: "failed",
+                authFailed: input.discovery !== "failed",
+                lastFailure: {
+                  at: input.discovery === "staleAuthFailed" ? now - 2 * 60 * 60_000 : now - 60_000,
+                  message: "Sign-in failed.",
+                },
+              };
+          const subject = connection({
+            id: "subject",
+            kind: input.kind,
+            authMode: input.kind === "remote" ? "oauth" : input.kind === "boat" ? "api_key" : "none",
+            enabled: input.enabled,
+            configured: input.configured,
+            state: input.state,
+            selectForNewThreads: input.selectForNewThreads,
+            ...(input.kind === "remote" && input.autoReauthorize ? { autoReauthorize: true } : {}),
+            ...(discovery ? { discovery } : {}),
+          });
+          const summary = resolveMcpConnectionSetup({ connection: subject, gatewayEnabled: true });
+          const seeded = mcpConnectionIdsForNewThread([subject]).includes("subject");
+          if (/^On in every new thread/.test(summary.detail)) {
+            expect({ input, seeded }).toEqual({ input, seeded: true });
+          }
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+
+  /**
+   * Found by the property above: Boat keeps a key it no longer lets create
+   * sandboxes as configured with `reauthorization_required`, so threads can
+   * still list and stop. Seeding skips it; the line said every new thread
+   * started with it, and an agent listing connections was told so.
+   */
+  it("says new threads skip a Boat whose key can no longer create sandboxes", () => {
+    const boat = connection({
+      id: "boat",
+      kind: "boat",
+      authMode: "api_key",
+      configured: true,
+      state: "reauthorization_required",
+      detail: "The stored Boat API key is not allowed to create sandboxes. Sign in again to replace it.",
+    });
+    const summary = resolveMcpConnectionSetup({ connection: boat, gatewayEnabled: true });
+    expect(mcpConnectionIdsForNewThread([boat])).toEqual([]);
+    expect(summary.detail).toMatch(/^On in new threads, but they skip it until it is signed in again\./);
+  });
 });

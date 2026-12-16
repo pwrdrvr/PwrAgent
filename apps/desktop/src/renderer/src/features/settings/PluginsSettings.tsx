@@ -2541,7 +2541,6 @@ export function PluginsSettings(props: {
                       disabled={Boolean(connectionPending)}
                       onChanged={loadConnections}
                       onNotice={setConnectionNotice}
-                      onSetUpStarted={() => followSetUp(connection.id)}
                     />
                   ))}
                 {suggestGithub ? (
@@ -4209,23 +4208,17 @@ function SuggestedPwrSuiteRow(props: {
   disabled: boolean;
   onChanged: () => void;
   onNotice: (notice: ActionNotice) => void;
-  /** The operator acted on this row; see `ManagedMcpConnectionRow`'s. */
-  onSetUpStarted: () => () => void;
 }) {
   const app = props.connection.kind === "pwrgit" ? "PwrGit" : "PwrSnap";
   const { status, refresh } = useLocalConnectionStatus(app, props.desktopApi);
   const onChanged = props.onChanged;
-  const onSetUpStarted = props.onSetUpStarted;
-  // Open and Connect finish setting the app up here, so the pane follows it.
-  // Get and Update only open a download page: the app lands minutes later,
+  // Not followed into Installed: a Suggested PwrSuite row offers only Get
+  // and Update, which open a download page. The app lands minutes later,
   // and following it then would pull the pane from whatever is open.
-  const readyToStart = props.connection.configured
-    && (status?.availability === "installed" || status?.availability === "running");
   const refreshStatus = useCallback(() => {
-    if (readyToStart) onSetUpStarted();
     void refresh();
     onChanged();
-  }, [onChanged, onSetUpStarted, readyToStart, refresh]);
+  }, [onChanged, refresh]);
   return (
     <CompactMcpConnectionRow
       connectionId={props.connection.id}

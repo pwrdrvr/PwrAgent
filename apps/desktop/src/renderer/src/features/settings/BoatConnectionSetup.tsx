@@ -221,6 +221,26 @@ export function BoatSetupDetail(props: {
   const connect = props.desktopApi?.connectBoat;
   const rejected = props.connection.state === "reauthorization_required";
   const needsKey = !props.connection.configured || rejected;
+  // Starting a browser sign-in only fetches the code; it ends on Boat's
+  // page. Once the code has shown, a sign-in that fails, expires or is
+  // cancelled lets the setup go as a rejected key does.
+  const signInFollowRef = useRef<{ abandon: () => void; sawCode: boolean }>(undefined);
+  const signInState = props.connection.boatSignIn?.state;
+  useEffect(() => {
+    const follow = signInFollowRef.current;
+    if (!follow) return;
+    if (!needsKey) {
+      signInFollowRef.current = undefined;
+      return;
+    }
+    if (signInState === "waiting") {
+      follow.sawCode = true;
+      return;
+    }
+    if (!follow.sawCode) return;
+    signInFollowRef.current = undefined;
+    follow.abandon();
+  }, [needsKey, signInState]);
   const links = (
     <div className="settings-connection-links">
       <BoatLink desktopApi={props.desktopApi} label="What is Boat?" target="home" onNotice={props.onNotice} />
@@ -287,9 +307,13 @@ export function BoatSetupDetail(props: {
     setSigningIn(true);
     setSignInError(undefined);
     const abandonSetUp = props.onSetUpStarted?.();
+    signInFollowRef.current = abandonSetUp
+      ? { abandon: abandonSetUp, sawCode: false }
+      : undefined;
     void startSignIn(method).then(
       () => props.onChanged(),
       (error: unknown) => {
+        signInFollowRef.current = undefined;
         abandonSetUp?.();
         setSignInError(errorText(error));
       },

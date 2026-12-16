@@ -1481,9 +1481,13 @@ export function resolveMcpConnectionSetup(
       ? build(
         "ready",
         "Connected",
-        connection.selectForNewThreads
-          ? `On in every new thread. Turn it off for one thread under MCP access. ${billing}`
-          : `Off in new threads. Turn Boat on in a thread's MCP access. ${billing}`,
+        // A kept key Boat no longer lets create sandboxes is still
+        // configured, but new threads skip it until someone signs in again.
+        !connection.selectForNewThreads
+          ? `Off in new threads. Turn Boat on in a thread's MCP access. ${billing}`
+          : canSeedNewThreadMcpConnection(connection)
+            ? `On in every new thread. Turn it off for one thread under MCP access. ${billing}`
+            : `${NEW_THREADS_SKIP_UNTIL_SIGNED_IN} ${billing}`,
         "ok",
       )
       : build("parked", "Disabled", `Enable Boat, then turn it on in a thread's MCP access. ${billing}`, "warn");

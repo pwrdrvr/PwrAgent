@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentMcpImportCandidate,
   AuthorizeMcpConnectionResponse,
+  BoatSignInProgress,
   McpConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
@@ -2182,7 +2183,10 @@ describe("PluginsSettings GitHub connection", () => {
 
     /** Boat under Suggested until `connected`, then in Installed. */
     function boatApi(overrides: Partial<Record<string, unknown>> = {}) {
-      const state = { connected: false };
+      const state: { cli: boolean; connected: boolean; signIn?: BoatSignInProgress } = {
+        cli: false,
+        connected: false,
+      };
       const boat = () => status({
         id: "builtin:boat",
         displayName: "Boat",
@@ -2192,6 +2196,8 @@ describe("PluginsSettings GitHub connection", () => {
         enabled: false,
         configured: state.connected,
         state: state.connected ? "ready" : "disconnected",
+        boatCliAvailable: state.cli,
+        ...(state.signIn ? { boatSignIn: state.signIn } : {}),
       });
       const desktopApi = githubApi({
         listMcpConnections: vi.fn(async () => ({ connections: [status(), boat()] })),
@@ -2199,10 +2205,20 @@ describe("PluginsSettings GitHub connection", () => {
           state.connected = true;
           return { connectionId: "builtin:boat", connection: boat() };
         }),
+        // Starting only issues the code; the sign-in ends on Boat's page.
+        startBoatSignIn: vi.fn(async () => {
+          state.signIn = { state: "waiting", method: "github", userCode: "ABCD-1234", expiresAt: Date.now() + 600_000 };
+        }),
         setMcpConnectionEnabled: vi.fn(async () => undefined),
         ...overrides,
       });
       return { desktopApi, state };
+    }
+
+    /** Reload the list for an unrelated reason, as another switch does. */
+    async function reloadFromElsewhere(): Promise<void> {
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await settleReveal();
     }
 
     /** A reveal lands an effect or two after the row does; let it. */
@@ -2283,6 +2299,48 @@ describe("PluginsSettings GitHub connection", () => {
         expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
       });
       await settleReveal();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+
+    it("follows a browser sign-in that completes", async () => {
+      const { desktopApi, state } = boatApi();
+      state.cli = true;
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+      expect(await screen.findByText("ABCD-1234")).toBeInTheDocument();
+
+      state.signIn = undefined;
+      state.connected = true;
+      await reloadFromElsewhere();
+      await waitFor(() => expect(boatRow()).toHaveClass("settings-mcp-row--revealed"));
+      expect(scrolled).toContain(boatRow());
+    });
+
+    // Starting a browser sign-in only fetches the code, so its promise
+    // resolves long before the sign-in can fail. Found by modeling the
+    // follow: a failed or cancelled sign-in kept Boat followed, and Boat set
+    // up later from another window pulled this pane to it.
+    it.each([
+      ["fails", { state: "failed", error: "Boat sign-in expired." } as const],
+      ["is cancelled", undefined],
+    ])("lets go of a browser sign-in that %s", async (_label, ended) => {
+      const { desktopApi, state } = boatApi();
+      state.cli = true;
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+      expect(await screen.findByText("ABCD-1234")).toBeInTheDocument();
+
+      state.signIn = ended;
+      await reloadFromElsewhere();
+      expect(screen.queryByText("ABCD-1234")).not.toBeInTheDocument();
+
+      state.signIn = undefined;
+      state.connected = true;
+      await reloadFromElsewhere();
+      expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
       expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
       expect(scrolled).not.toContain(boatRow());
     });
