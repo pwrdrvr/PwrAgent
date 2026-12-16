@@ -133,26 +133,36 @@ test("dragging the pane narrower keeps the reading line on its image while galle
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
     const image = scroller.querySelector<HTMLElement>('img[alt="Handoff iPhone portrait"]')!.closest("button")!;
     const top = () => image.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    const settledTop = async () => {
+      let previousTop: number | undefined;
+      let previousScroll: number | undefined;
+      for (;;) {
+        await frame();
+        const currentTop = top();
+        const scroll = scroller.scrollTop;
+        if (currentTop === previousTop && scroll === previousScroll) return currentTop;
+        previousTop = currentTop;
+        previousScroll = scroll;
+      }
+    };
     scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
     // Put the reading line (32px down) inside the handoff capture, below
     // the single images that rescale with the column.
     scroller.scrollTop += top() - 12;
     scroller.dispatchEvent(new Event("scroll"));
-    await frame();
-    await frame();
-    const start = top();
-    let drift = 0;
-    // One width step per frame, as a drag does. Every step rescales the
-    // images above by a fractional amount, and every correction lands on a
-    // whole pixel.
+    const start = await settledTop();
+    let worst = { width: 860, drift: 0 };
+    // Visit every width so fractional changes above the image accumulate
+    // across whole-pixel scroll corrections. A narrower layout can arrive
+    // one frame before its scroll correction, so sample once both settle.
     for (let width = 852; width >= 380; width -= 8) {
       window.transcriptImages.render({ width, height: 700 });
-      await frame();
-      drift = Math.max(drift, Math.abs(top() - start));
+      const drift = Math.abs(await settledTop() - start);
+      if (drift > worst.drift) worst = { width, drift };
     }
-    return drift;
+    return worst;
   });
-  expect(worst).toBeLessThan(1);
+  expect(worst.drift, `Image drift after resizing the pane to ${worst.width}px`).toBeLessThan(1);
 });
 
 test("a failed or unavailable image keeps its mosaic tile and stays inside the gallery", async ({ page }) => {
