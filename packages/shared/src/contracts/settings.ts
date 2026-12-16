@@ -765,6 +765,14 @@ export const DESKTOP_HOT_CPU_PROFILE_TRIGGER_MODE_DEFAULT: DesktopHotCpuProfileT
   "sustained";
 export const DESKTOP_HOT_CPU_PROFILE_SLOWBURN_THRESHOLD_DEFAULT_PERCENT = 15;
 
+export const DESKTOP_FEDERATION_PROTOCOL_MODES = ["legacy", "experimental_v3", "force_legacy"] as const;
+export type DesktopFederationProtocolMode = (typeof DESKTOP_FEDERATION_PROTOCOL_MODES)[number];
+export const DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT: DesktopFederationProtocolMode = "legacy";
+
+export function isDesktopFederationProtocolMode(value: unknown): value is DesktopFederationProtocolMode {
+  return DESKTOP_FEDERATION_PROTOCOL_MODES.some(mode => mode === value);
+}
+
 export const DESKTOP_FEDERATION_MODES = [
   "disabled",
   "gateway",
@@ -1685,6 +1693,7 @@ export type ManagedGitActionResponse = {
 
 export type DesktopFederationSettingsSnapshot = {
   mode: DesktopSettingsValue<DesktopFederationMode>;
+  protocolMode: DesktopSettingsValue<DesktopFederationProtocolMode>;
   /**
    * This instance's own containment, `[federation] member_role`. Contained
    * refuses the federation requests this instance would originate and gives
@@ -2453,6 +2462,7 @@ export type DesktopSettingsConfigPatch = {
   };
   federation?: {
     mode?: DesktopFederationMode;
+    protocolMode?: DesktopFederationProtocolMode;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;
     instanceLabel?: string;

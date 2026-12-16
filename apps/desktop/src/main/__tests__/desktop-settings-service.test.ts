@@ -275,6 +275,27 @@ describe("DesktopSettingsService", () => {
     }
   });
 
+  it.each(["future_v4", "EXPERIMENTAL_V3", "experimental_v3 "])("defaults unknown federation protocol %s to legacy and round-trips explicit modes", async unknown => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const original = '[federation]\n# Keep this pairing\nmode = "dual"\nprotocol_mode = "' + unknown + '"\n';
+    fs.writeFileSync(configPath, original);
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const read = async () => (await service.readSettingsProjection()).federation.protocolMode;
+    expect(await read()).toEqual({ value: "legacy", source: "default" });
+    expect(fs.readFileSync(configPath, "utf8")).toBe(original);
+    for (const protocolMode of ["experimental_v3", "force_legacy"] as const) {
+      await service.writeConfigPatchTargeted({ federation: { protocolMode } });
+      expect(await read()).toEqual({ value: protocolMode, source: "config" });
+      expect(service.readFederationConfig().protocolMode).toBe(protocolMode);
+      expect(fs.readFileSync(configPath, "utf8")).toContain('protocol_mode = "' + protocolMode + '"');
+    }
+    await service.writeConfigPatchTargeted({ federation: { protocolMode: "legacy" } });
+    expect(await read()).toEqual({ value: "legacy", source: "default" });
+    const saved = fs.readFileSync(configPath, "utf8");
+    expect(saved).not.toContain("protocol_mode");
+    expect(saved).toContain('# Keep this pairing\nmode = "dual"');
+  });
+
   it("projects this instance's member role, with full as an absent key", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     const service = new DesktopSettingsService({

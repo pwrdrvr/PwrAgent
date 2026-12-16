@@ -148,6 +148,7 @@ import type {
   DesktopCodexVersionAdvisory,
   DesktopCodexProfileModel,
   DesktopFederationMode,
+  DesktopFederationProtocolMode,
   DesktopGitDiscoverySnapshot,
   DesktopGitRuntimeChoice,
   DesktopManagedGitSnapshot,
@@ -225,6 +226,7 @@ import {
   DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT,
   DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
   DESKTOP_FEDERATION_MODE_DEFAULT,
+  DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
   DESKTOP_HOT_CPU_PROFILE_SLOWBURN_THRESHOLD_DEFAULT_PERCENT,
   DESKTOP_HOT_CPU_PROFILE_START_DELAY_DEFAULT_MS,
   DESKTOP_HOT_CPU_PROFILE_TRIGGER_MODE_DEFAULT,
@@ -6053,6 +6055,10 @@ export class DesktopSettingsService {
   private resolveFederationSettings(federation: DesktopSettingsConfig["federation"]) {
     return {
       mode: this.resolveFederationMode(federation?.mode),
+      protocolMode: {
+        value: federation?.protocolMode ?? DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
+        source: federation?.protocolMode === undefined ? "default" : "config",
+      } satisfies DesktopSettingsValue<DesktopFederationProtocolMode>,
       memberRole: this.resolveFederationMemberRole(federation?.memberRole),
       instanceLabel: this.resolveConfigString(federation?.instanceLabel),
       instanceNotes: this.resolveConfigString(federation?.instanceNotes),

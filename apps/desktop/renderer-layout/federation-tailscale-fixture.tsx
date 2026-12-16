@@ -144,6 +144,7 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
   const snapshot = {
     federation: {
       mode: { value: mode, source: "config" },
+      protocolMode: { value: "legacy", source: "default" },
       memberRole: { value: "full", source: "default" },
       instanceLabel: { value: "Studio Mac", source: "config" },
       instanceNotes: { value: "", source: "default" },
