@@ -5,8 +5,8 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
-import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import { createConnection, createServer } from "node:net";
+import { Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import type { bindApplication } from "../federation/pwf3-application";
@@ -17,6 +17,7 @@ import { generateFederationIdentityKeyPair } from "../federation/federation-iden
 import { generateFederationNoiseStaticKeyPair, generateNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
+import { dialFederationSshEndpoint } from "../federation/federation-ssh";
 import { connectFederationClient, type FederationClientWebSocketClient } from "../federation/federation-transport";
 import { FederationStore } from "../storage/federation-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -38,6 +39,14 @@ vi.mock("../log", () => ({
   getMainLogger: () => ({ warn: mocks.warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() }),
 }));
 vi.mock("../settings/desktop-settings-singleton", () => ({ getDesktopSettingsService: mocks.settings }));
+vi.mock("../federation/federation-ssh", async importOriginal => ({
+  ...await importOriginal<typeof import("../federation/federation-ssh")>(),
+  dialFederationSshEndpoint: vi.fn((endpoint: { forwardPort: number }) => createConnection(endpoint.forwardPort, "127.0.0.1")),
+}));
+vi.mock("../federation/federation-transport", async importOriginal => {
+  const actual = await importOriginal<typeof import("../federation/federation-transport")>();
+  return { ...actual, connectFederationClient: vi.fn(actual.connectFederationClient) };
+});
 vi.mock("../state/app-state", () => ({ isAppStateInitialized: () => false, getAppStateDb: mocks.db }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
@@ -178,7 +187,8 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
   },
 );
 
-const upgradeCases = ["gateway first", "client first", "changed signing identity"] as const;
+const upgradeCases = ["gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback",
+  "new shell permission", "disconnect during a read"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
@@ -221,10 +231,12 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
   }
   let gateway = runtime("gateway_one", store);
   let client = runtime("client_one", new FederationStore(viewer));
-  const settings = { allowPortForwarding: true, allowFilePush: first !== "client first", protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
-  const configure = (host: boolean, protocolMode: "auto" | "legacy" | "force_legacy" = "auto") => {
+  const settings = { allowPortForwarding: true, allowFilePush: first !== "client first", allowRemoteShells: first !== "new shell permission",
+    protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
+  const configure = (host: boolean, protocolMode: "auto" | "legacy" | "force_legacy" = "auto",
+    gatewayEndpoints = [gateway.listenUrl], cloudflareEndpoint?: string) => {
     const config = { ...settings, protocolMode, mode: host ? "gateway" as const : "client" as const,
-      gatewayEndpoints: host ? [] : [gateway.listenUrl] };
+      gatewayEndpoints: host ? [] : gatewayEndpoints, cloudflareEndpoint, cloudflareAccessServiceAuthEnabled: !!cloudflareEndpoint };
     mocks.db.mockReturnValue(host ? db : viewer);
     mocks.settings.mockReturnValue({
       readFederationConfig: () => config,
@@ -233,7 +245,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       getOrCreateFederationIdentityKeyPair: async () => host ? gatewayKeys : {
         ...viewerKeys, privateKeyPem: await secrets.getSecret("federationInstancePrivateKey"),
       },
-      resolveFederationCloudflareCredentials: async () => ({}),
+      resolveFederationCloudflareCredentials: async () => ({ accessClientId: "fixture-id", accessClientSecret: "fixture-token" }),
     });
     return resolveFederationRuntimeConfig(config);
   };
@@ -266,6 +278,59 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     }
     expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
+    if (first === "SSH fallback" || first === "Cloudflare fallback") {
+      const saved = viewer.getMeta("federation_gateway_pwf3_migration");
+      const visited: Array<string | undefined> = [];
+      const primary = http.createServer();
+      primary.on("upgrade", (request, socket) => {
+        visited.push(request.url);
+        socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      });
+      await new Promise<void>(resolve => primary.listen(0, "127.0.0.1", resolve));
+      try {
+        const protocol = first === "SSH fallback" ? "ssh" : "cloudflare";
+        const fallback = protocol === "ssh" ? `ssh://fixture?forward=127.0.0.1:${new URL(gateway.listenUrl).port}`
+          : "wss://fixture-access.example";
+        const { connectFederationClient: connect } = await vi.importActual<typeof import("../federation/federation-transport")>("../federation/federation-transport");
+        const fallbackDial = vi.mocked(connectFederationClient);
+        if (protocol === "cloudflare") fallbackDial.mockImplementationOnce(options => connect({ ...options, url: gateway.listenUrl }));
+        vi.mocked(dialFederationSshEndpoint).mockClear();
+        await client.stop();
+        client = runtime("client_one", new FederationStore(viewer));
+        const primaryUrl = `ws://127.0.0.1:${(primary.address() as { port: number }).port}`;
+        await client.startAfterLeaseAcquired("client", configure(false, "auto", [primaryUrl, fallback],
+          protocol === "cloudflare" ? fallback : undefined));
+        expect(client.client, client.lastConnectionError).toBeDefined();
+        expect(client.pwf3Session).toBeUndefined();
+        expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBe(saved);
+        if (protocol === "ssh") {
+          expect(visited).toEqual(["/v3/fed/ws"]);
+          expect(dialFederationSshEndpoint).toHaveBeenCalledOnce();
+        } else {
+          expect(fallbackDial).toHaveBeenLastCalledWith(expect.objectContaining({ url: fallback,
+            headers: { "CF-Access-Client-Id": "fixture-id", "CF-Access-Client-Secret": "fixture-token" } }));
+        }
+        return;
+      } finally {
+        vi.mocked(connectFederationClient).mockReset();
+        primary.close();
+      }
+    }
+    if (first === "new shell permission") {
+      expect(client.pwf3Session!.scopes & 64n).toBe(0n);
+      await client.stop();
+      await gateway.stop();
+      settings.allowRemoteShells = true;
+      gateway = runtime("gateway_one", store);
+      client = runtime("client_one", new FederationStore(viewer));
+      await gateway.startAfterLeaseAcquired("gateway", configure(true));
+      await client.startAfterLeaseAcquired("client", configure(false));
+      expect(client.pwf3Session!.scopes & 64n).toBe(64n);
+      const pty = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
+      const { sessionId } = await pty.open({ backend: "codex", threadId: "thread_one", cols: 80, rows: 25 });
+      await pty.close({ sessionId });
+      return;
+    }
     const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
     await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
       .resolves.toEqual({ role: "full" });
@@ -273,6 +338,16 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     const navigation = client.application.navigation("gateway_one")!;
     await vi.waitFor(() => expect(navigation.directory?.peers.has("gateway_one")).toBe(true));
     const request = { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 };
+    if (first === "disconnect during a read") {
+      const pending = navigation.read(request, 2000, new AbortController().signal);
+      client.pwf3Session!.close();
+      const afterDisconnect = new Promise(resolve => setImmediate(() => resolve("still pending")));
+      await expect(Promise.race([pending, afterDisconnect]))
+        .resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_PEER_DISCONNECTED, retryable: true } });
+      await expect(navigation.read(request, 2000, new AbortController().signal))
+        .resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_PEER_DISCONNECTED, retryable: true } });
+      return;
+    }
     const [page, read] = await Promise.all([
       navigation.read(request, 2000, new AbortController().signal),
       rpc.request({ method: "backend.readThread", params: { threadId: "thread_one", backend: "codex" }, timeoutMs: 2000 }),

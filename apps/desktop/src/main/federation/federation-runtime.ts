@@ -1995,14 +1995,13 @@ export class DesktopFederationRuntime {
     options: Parameters<typeof connectFederationClient>[0],
     epoch: number,
     generation: number,
-    migratedPin?: ReturnType<typeof gatewayPin>,
   ) {
     const carrier = this.activeCarrier();
     if (!carrier?.adaptClient) return;
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
     const { gatewayInstanceId: id, gatewayPublicKeyPem: pem } = options;
-    const pin = migratedPin ?? gatewayPin(id, pem);
+    const pin = gatewayPin(id, pem);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
@@ -6896,7 +6895,7 @@ export class DesktopFederationRuntime {
     this.gatewayCapabilities = migrated?.capabilities;
     this.gatewayCheckoutV2 = migrated?.checkoutV2 ?? false;
     const preferred = eligible && (!production || migrated)
-      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration, migrated?.pin)
+      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration)
       : undefined;
     if (this.stopping || this.walkEpoch !== noticeEpoch || connectionGeneration !== this.connectionGeneration) {
       preferred?.session.close();
@@ -6910,8 +6909,10 @@ export class DesktopFederationRuntime {
         options.onClose?.();
       });
     }
-    if (migrated && !preferred) {
-      throw new Error("Unexpected federation auth response (migrated carrier unavailable)");
+    if (eligible && migrated && !preferred) {
+      // An absent v3 route cannot downgrade this endpoint. The endpoint
+      // walker can still try another configured route under the same pin.
+      throw new Error("PWF3 carrier unavailable on this endpoint");
     }
     const client = preferred?.client ?? await connectFederationClient(options).catch(async (error: unknown) => {
       // Access refused a token that looked fresh here — revoked, or cut short

@@ -1,6 +1,9 @@
-import type { CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import type { CollectionRead, CollectionResponse, Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
-import { createCollectionService } from "./pwf3-collection-service";
+import {
+  createCollectionService, MAX_PWF3_PROJECTION_BYTES, MAX_RETAINED_PWF3_PROJECTION_BYTES, retainedPwf3ProjectionBytes,
+} from "./pwf3-collection-service";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationDiagnosticCause } from "../../shared/navigation-diagnostic-cause";
 import { listingDiagnostics, listingRequestFields } from "../diagnostics/listing-diagnostics";
@@ -31,6 +34,9 @@ const MAX_QUERIES = 8;
 const LOCAL_RESERVED_QUERIES = 2;
 const MAX_EXACT_RESOURCES = 32;
 const MAX_ACTIVE_READS = 8;
+// Reserve enough serialized backing for each active projection, plus the
+// shared continuation cache. A projection keeps its slot until it settles.
+const MAX_ACTIVE_PWF3_PROJECTIONS = (64 * 1024 * 1024 - MAX_RETAINED_PWF3_PROJECTION_BYTES) / MAX_PWF3_PROJECTION_BYTES;
 const LOCAL_RESERVED_ACTIVE_READS = 2;
 // Each query can hold one physical slot. A viewer can spend four slots on
 // passive links and two more on explicit remote cards. Those six outbound
@@ -51,11 +57,13 @@ export type NavigationQueryPoolOptions = {
   onDiagnosticWarning?: (message: string, fields: Record<string, unknown>) => void;
 };
 
+type Pwf3ReadResult = { result: Pwf3IpcResult<CollectionResponse>; encodedPage?: Uint8Array } | bigint;
 type ExactResources = {
   detail: NavigationSelectedDetailResponse;
   launchpad: NavigationLaunchpadConfigResponse;
   queue: NavigationQueueProjection;
   scheduled: ListScheduledThreadActionsResponse;
+  pwf3Collection: Pwf3ReadResult;
 };
 type Result = NavigationQueryPage | ExactResources[keyof ExactResources];
 type Load<T extends Result> = (options: { signal: AbortSignal; deadlineAt: number }) => Promise<T>;
@@ -125,8 +133,10 @@ export class NavigationQueryPool {
   private lastBusyWarningAt = Number.NEGATIVE_INFINITY;
   private activeReads = 0;
   private remoteActiveReads = 0;
+  private activePwf3Projections = 0;
   private pendingReads = 0;
   private pendingAdmissions = 0;
+  private nextPwf3Consumer = 0;
 
   constructor(options: NavigationQueryPoolOptions = {}) {
     this.slowReadThresholdMs = options.slowReadThresholdMs ?? DEFAULT_SLOW_READ_THRESHOLD_MS;
@@ -136,6 +146,23 @@ export class NavigationQueryPool {
 
   readCollection(request: CollectionRead, sources: CollectionSources, peerId?: string, encodedPage?: (bytes: Uint8Array) => void) {
     return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources, encodedPage, peerId !== undefined);
+  }
+
+  async readPwf3<T extends Pwf3ReadResult>(peerId: string, request: CollectionRead, signal: AbortSignal, load: Load<T>): Promise<T> {
+    signal.throwIfAborted();
+    const scopeKey = `federation:${peerId}`;
+    const kind = "pwf3Collection";
+    const scope = encodeCbor([request.collection_id, request.scope_params]).toString("base64");
+    const consumerId = `pwf3:${++this.nextPwf3Consumer}`;
+    const release = () => this.release(consumerId);
+    signal.addEventListener("abort", release, { once: true });
+    try {
+      return await this.readOperation({ kind, queryKind: kind, scopeKey, ownerKey: ownerKey(), consumerId,
+        key: JSON.stringify([kind, scopeKey, scope]), operationKey: consumerId, load });
+    } finally {
+      signal.removeEventListener("abort", release);
+      release();
+    }
   }
 
   async read(params: {
@@ -171,7 +198,7 @@ export class NavigationQueryPool {
     }));
   }
 
-  readExact<K extends keyof ExactResources>(params: {
+  readExact<K extends Exclude<keyof ExactResources, "pwf3Collection">>(params: {
     kind: K;
     consumerId: string;
     scopeKey?: string;
@@ -506,7 +533,7 @@ export class NavigationQueryPool {
 
   getBudgetUsage(): { queries: number; exactResources: number; retainedBytes: number; activeReads: number } {
     const queries = [...this.queries.values()].filter((query) => query.kind === "query").length;
-    return { queries, exactResources: this.queries.size - queries, retainedBytes: 0, activeReads: this.activeReads };
+    return { queries, exactResources: this.queries.size - queries, retainedBytes: retainedPwf3ProjectionBytes(), activeReads: this.activeReads };
   }
 
   private async fetch<T extends Result>(params: {
@@ -517,11 +544,12 @@ export class NavigationQueryPool {
   }): Promise<T> {
     const { signal } = params.read.controller;
     const isRemote = isRemoteOwnerKey(params.query.ownerKey);
+    const isPwf3 = params.query.kind === "pwf3Collection";
     // A query has one owner read, including requests for different pages.
     // Local reads keep reserved headroom above stalled remote reads so remote
     // 10s deadlines cannot starve local sidebar navigation.
     const capacityBlocked = (): boolean => {
-      if (params.query.active) return true;
+      if (params.query.active || (isPwf3 && this.activePwf3Projections >= MAX_ACTIVE_PWF3_PROJECTIONS)) return true;
       if (isRemote) return this.activeReads >= MAX_ACTIVE_READS;
       const localActiveReads = this.activeReads - this.remoteActiveReads;
       return localActiveReads >= MAX_ACTIVE_READS
@@ -533,6 +561,7 @@ export class NavigationQueryPool {
     signal.throwIfAborted();
     this.activeReads += 1;
     if (isRemote) this.remoteActiveReads += 1;
+    if (isPwf3) this.activePwf3Projections += 1;
     params.query.active = true;
     const timer = setTimeout(() => {
       if (params.query.kind === "query") listingDiagnostics.record("owner-page", "cancel");
@@ -545,6 +574,9 @@ export class NavigationQueryPool {
       const load = () => params.load({ signal, deadlineAt: params.deadlineAt });
       const page = await (params.query.kind === "query" ? listingDiagnostics.trace("owner-read", {}, load) : load());
       signal.throwIfAborted();
+      // Native collections account projected backing before encoding their
+      // wire-bounded page. Their response can contain CBOR bigints and maps.
+      if (isPwf3) return page;
       const isQuery = params.query.kind === "query";
       // The budget is the owner's content. Viewer-stamped metadata (`remoteOwner`,
       // remote `ref.ownerInstanceId`, and `thread.federation`) has its own cap.
@@ -575,6 +607,7 @@ export class NavigationQueryPool {
       clearTimeout(timer);
       this.activeReads -= 1;
       if (isRemote) this.remoteActiveReads -= 1;
+      if (isPwf3) this.activePwf3Projections -= 1;
       params.query.active = false;
       this.evictUnused();
       this.wake();

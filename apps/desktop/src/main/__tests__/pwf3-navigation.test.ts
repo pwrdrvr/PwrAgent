@@ -7,7 +7,9 @@ import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type D
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
-import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
+import { createCollectionService, MAX_RETAINED_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
+import { NavigationQueryPool } from "../app-server/navigation-query-pool";
+import { NavigationQueryError } from "../app-server/navigation-query-store";
 import { Pwf3NavigationBridge } from "../federation/pwf3-navigation-bridge";
 
 function identity(id: string) {
@@ -16,12 +18,13 @@ function identity(id: string) {
   return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
 }
 
-async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = new LiveCollections(), features = 15n) {
+async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = new LiveCollections(), features = 15n,
+  admission = new NavigationQueryPool()) {
   const host = identity("host");
   const viewer = identity("viewer");
   const service = createCollectionService();
   let pages = 0;
-  const pool = { readCollection(request: CollectionRead, sources: LiveCollections["sources"], peer?: string,
+  const pool = { readPwf3: admission.readPwf3.bind(admission), readCollection(request: CollectionRead, sources: LiveCollections["sources"], peer?: string,
     page?: (bytes: Uint8Array) => void) {
     return service.read("federation:" + peer, request, sources, bytes => {
       pages++;
@@ -205,6 +208,89 @@ it("denies Git reads without Git scope and preserves numeric deadline and cancel
     caller.abort();
     expect(await result).toMatchObject({ error: { code: E.ERR_CANCELLED } });
   } finally {
+    p.close();
+  }
+});
+
+it("reports cursor expiry if retained detail changes between backing pages", async () => {
+  const index = { directories: [], threads: [{ id: "t", source: "codex" }] } as unknown as NavigationQueryIndex;
+  const owner = new LiveCollections({
+    index: async () => index,
+    peers: () => [], todos: async () => [], dependencies: async () => [],
+    async detailPage(_thread, name, cursor) {
+      if (cursor) throw new NavigationQueryError("navigation_cursor_expired", "The owner detail changed");
+      return { name, revision: "before", complete: false, nextCursor: "page-two", values: {} };
+    },
+  });
+  const p = await pair(undefined, 8191n, owner);
+  try {
+    await expect(p.read({ collection_id: Id.THREAD_SUBAGENTS, scope_params: tuple("t", "codex"), page_limit: 1 }))
+      .resolves.toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED, retryable: true } });
+  } finally { p.close(); }
+});
+
+it("evicts retained detail across viewers and thread scopes at the process backing limit", async () => {
+  const threads = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}`, source: "codex" }));
+  const index = { directories: [], threads } as unknown as NavigationQueryIndex;
+  const row = "x".repeat(200_000);
+  let backingReads = 0;
+  const viewer = () => new LiveCollections({
+    index: async () => index,
+    peers: () => [], todos: async () => [], dependencies: async () => [],
+    async detailPage(_thread, name) {
+      backingReads++;
+      return { name, revision: "stable", complete: true,
+        values: { subAgents: Array.from({ length: 5 }, (_, i) => ({
+          monitorId: String(i), task: row, status: "running", createdAt: 1, updatedAt: 1,
+        })) } };
+    },
+  });
+  const request = (threadId: string): CollectionRead => ({ collection_id: Id.THREAD_SUBAGENTS,
+    scope_params: tuple(threadId, "codex"), page_limit: 1 });
+  const a = viewer(), b = viewer(), signal = new AbortController().signal;
+  const service = createCollectionService();
+  const first = request(threads[0].id);
+  const sources = await a.forRead(first, signal);
+  const page = service.read("peer-a", first, sources);
+  if (!page.ok || page.value.kind !== "Page" || !page.value.next_cursor) throw new Error("Expected a retained first page");
+  const next = { ...first, cursor: page.value.next_cursor };
+  await a.forRead(next, signal);
+  expect(backingReads).toBe(1);
+  for (const { id } of threads.slice(1)) await a.forRead(request(id), signal);
+  for (const { id } of threads) await b.forRead(request(id), signal);
+  expect(backingReads).toBe(24);
+  const { retainedBytes } = new NavigationQueryPool().getBudgetUsage();
+  expect(retainedBytes).toBeGreaterThan(15_000_000);
+  expect(retainedBytes).toBeLessThanOrEqual(MAX_RETAINED_PWF3_PROJECTION_BYTES);
+  await expect(a.forRead(next, signal)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(backingReads).toBe(24);
+});
+
+it("admits native collection projections before loading owner data and reserves slots for exact reads", async () => {
+  const threads = Array.from({ length: 8 }, (_, i) => ({ id: `t${i}`, source: "codex" }));
+  const index = { directories: [], threads } as unknown as NavigationQueryIndex;
+  const gate = Promise.withResolvers<void>();
+  let started = 0;
+  const owner = new LiveCollections({
+    index: async () => { started++; await gate.promise; return index; },
+    peers: () => [], todos: async () => [], dependencies: async () => [],
+  });
+  const pool = new NavigationQueryPool();
+  const p = await pair(undefined, 8191n, owner, 15n, pool);
+  try {
+    const reads = threads.map(({ id }) => p.read({ collection_id: Id.THREAD_SUBAGENTS, scope_params: tuple(id, "codex") }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(started).toBe(6);
+    expect(pool.getBudgetUsage()).toMatchObject({ activeReads: 6, exactResources: 8 });
+    await expect(pool.readExact({ kind: "scheduled", consumerId: "local-scheduled", identity: "local-scheduled",
+      operation: "first", load: async () => ({ actions: [], complete: true }) })).resolves.toMatchObject({ actions: [] });
+    pool.release("local-scheduled");
+    gate.resolve();
+    for (const result of await Promise.all(reads)) expect(result.ok).toBe(true);
+    expect(started).toBe(8);
+    expect(pool.getBudgetUsage()).toMatchObject({ activeReads: 0, exactResources: 0 });
+  } finally {
+    gate.resolve();
     p.close();
   }
 });

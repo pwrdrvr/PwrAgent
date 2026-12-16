@@ -10,9 +10,13 @@ import { type NavigationDirectorySummary, buildThreadIdentityKey, isAppServerBac
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "./pwf3-collection-service";
+import {
+  MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
+  readRetainedProjection, retainProjection, type Pwf3CollectionProjection,
+} from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
+import { NavigationQueryError } from "./navigation-query-store";
 
 // The host binds these reads to the authenticated viewer before dispatch.
 // A scope selects only within that inventory. It never supplies a path or peer.
@@ -63,7 +67,7 @@ function unavailable(): never {
 
 // LiveNavigationIndex publishes immutable observations. Resolve membership
 // against the current observation before reusing any Git projection.
-type Projection = ReturnType<typeof projectCollection>;
+type Projection = Pwf3CollectionProjection;
 // Ranks and scoped data belong to a single authorized viewer, even when
 // several viewers share an immutable owner index.
 type Observation = {
@@ -71,6 +75,7 @@ type Observation = {
   threads?: Map<string, NavigationThreadSummary>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
+  externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
 };
 const observations = new WeakMap<AuthorizedInventory, WeakMap<NavigationQueryIndex, Observation>>();
 
@@ -82,7 +87,7 @@ function observationFor(owner: AuthorizedInventory, index: NavigationQueryIndex)
   }
   let observation = indexes.get(index);
   if (!observation) {
-    observation = { scoped: new WeakMap() };
+    observation = { scoped: new WeakMap(), externalKeys: new WeakMap() };
     indexes.set(index, observation);
   }
   return observation;
@@ -181,22 +186,40 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
   const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
   if (thread.source !== backend || thread.id !== key) return unavailable();
-  let pages = observation.scoped.get(thread);
-  if (!pages) {
-    pages = new Map();
-    observation.scoped.set(thread, pages);
-  }
   // Todos and dependencies can advance independently of the index. Start a
   // fresh observation on every initial read. Continuations use its snapshot;
   // the service authenticates the cursor against its revision before paging.
   const retained = detailCollections[id as keyof typeof detailCollections];
   const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.THREAD_QUEUE || id === Id.SCHEDULED_ACTIONS
     || retained !== undefined && owner.detailPage !== undefined;
+  if (external) {
+    let keys = observation.externalKeys.get(thread);
+    if (!keys) {
+      keys = new Map();
+      observation.externalKeys.set(thread, keys);
+    }
+    const cacheKey = keys.get(id) ?? Symbol();
+    keys.set(id, cacheKey);
+    if (request.cursor) {
+      const snapshot = readRetainedProjection(cacheKey);
+      if (!snapshot) throw Object.assign(new Error("Collection snapshot expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+      return { ...snapshot, seq };
+    }
+    const snapshot = retained && owner.detailPage
+      ? await projectRetainedDetail(owner.detailPage, thread, retained, seq, signal)
+      : await projectScoped(owner, thread, id, seq, observation, index, signal);
+    signal.throwIfAborted();
+    retainProjection(cacheKey, snapshot);
+    return { ...snapshot };
+  }
+  let pages = observation.scoped.get(thread);
+  if (!pages) {
+    pages = new Map();
+    observation.scoped.set(thread, pages);
+  }
   const prior = pages.get(id);
-  if (prior && (!external || request.cursor)) return { ...prior, seq };
-  const projection = retained && owner.detailPage
-    ? await projectRetainedDetail(owner.detailPage, thread, retained, seq, signal)
-    : await projectScoped(owner, thread, id, seq, observation, index, signal);
+  if (prior) return { ...prior, seq };
+  const projection = await projectScoped(owner, thread, id, seq, observation, index, signal);
   signal.throwIfAborted();
   if ((pages.get(id)?.seq ?? -1n) < seq) pages.set(id, projection);
   return { ...projection };
@@ -204,11 +227,11 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
 
 class BoundedRows {
   readonly values: DetCbor[] = [];
-  private bytes = 0;
+  private bytes = 64;
 
   add(row: DetCbor) {
-    this.bytes += encodeCbor(row).length;
-    if (this.bytes > 8 * 1024 * 1024) throw Object.assign(new Error("Thread detail projection exceeded its byte budget"), {
+    this.bytes += encodeCbor(row).length + 32;
+    if (this.bytes > MAX_PWF3_PROJECTION_BYTES) throw Object.assign(new Error("Thread detail projection exceeded its byte budget"), {
       code: WireErrorCode.ERR_OVERLOADED_BUSY,
     });
     this.values.push(row);
@@ -222,7 +245,12 @@ async function projectRetainedDetail(readPage: NonNullable<AuthorizedInventory["
   let revision: string | undefined;
   do {
     signal.throwIfAborted();
-    const page = await readPage(thread, name, cursor, signal);
+    const page = await readPage(thread, name, cursor, signal).catch((error: unknown) => {
+      if (error instanceof NavigationQueryError && error.code === "navigation_cursor_expired") {
+        throw Object.assign(new Error(error.message, { cause: error }), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+      }
+      throw error;
+    });
     if (!page || page.name !== name || revision !== undefined && page.revision !== revision
       || page.complete === Boolean(page.nextCursor) || (cursor !== undefined && cursor === page.nextCursor)) {
       throw Object.assign(new Error("Thread details changed during projection"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
@@ -273,10 +301,16 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
       return projectCollection((thread.pendingWakes ?? []).flatMap(w => w.kind === "scheduled_action"
         ? [tuple(w.actionId, w.actionKind, w.status, w.displayText, w.wakesAt)] : []), seq);
     }
-    case Id.THREAD_TODOS:
-      return projectCollection((await owner.todos(thread)).map(t => tuple(t.id, t.title, t.status)), seq);
-    case Id.THREAD_DEPENDENCIES:
-      return projectCollection((await owner.dependencies(thread)).map(d => tuple(d.id, d.mode, d.onFailure)), seq);
+    case Id.THREAD_TODOS: {
+      const rows = new BoundedRows();
+      for (const todo of await owner.todos(thread)) rows.add(tuple(todo.id, todo.title, todo.status));
+      return projectCollection(rows.values, seq);
+    }
+    case Id.THREAD_DEPENDENCIES: {
+      const rows = new BoundedRows();
+      for (const dep of await owner.dependencies(thread)) rows.add(tuple(dep.id, dep.mode, dep.onFailure));
+      return projectCollection(rows.values, seq);
+    }
     default:
       return unavailable();
   }

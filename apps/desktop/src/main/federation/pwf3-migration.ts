@@ -41,8 +41,10 @@ export function restoreGatewayMigration(value: string, pin: Pin, pem: string, re
     const saved = JSON.parse(value) as Partial<GatewayMigration>;
     if (typeof saved.sessionId !== "string" || !Array.isArray(saved.capabilities)
       || typeof saved.checkoutV2 !== "boolean") throw new Error("Invalid migration state");
+    // The signed proof selects the carrier. The next handshake negotiates
+    // grants with the gateway under its current receiver policy.
+    verifyMigration(saved.proof, pin, pem, recipient, saved.sessionId);
     return {
-      pin: verifyMigration(saved.proof, pin, pem, recipient, saved.sessionId),
       capabilities: saved.capabilities.filter(isFederationCapability),
       checkoutV2: saved.checkoutV2,
     };

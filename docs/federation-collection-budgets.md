@@ -319,6 +319,13 @@ selection change, hiding and unmount; FIFO assembly releases on completion or
 unmount, independently of visible navigation. Completed exact results share only the current owned identity; final release
 drops backing. Process-wide decoded heap is not inferred from byte accounting.
 
+PWF3 collection projections enter that pool before the first owner read.
+Up to six admitted projections can each assemble 8 MiB of serialized backing.
+A process-wide continuation cache retains up to 16 MiB and 256 snapshots,
+partitioned by authenticated viewer and collection scope. These two budgets
+total 64 MiB. The next page of an evicted snapshot returns cursor expiry so
+the viewer can restart at the first page.
+
 ### Star Map owner readiness
 
 Remote Attention rows, restored/open card identities, and complete compact

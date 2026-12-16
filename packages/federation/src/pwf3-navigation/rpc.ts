@@ -19,10 +19,18 @@ export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: 
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {
   private readonly pending = new Map<number, (result: Result) => void>();
+  private closed?: E;
 
   constructor(private readonly nextId: () => number) {}
 
+  close(code: E = E.ERR_PEER_DISCONNECTED) {
+    if (this.closed !== undefined) return;
+    this.closed = code;
+    for (const finish of this.pending.values()) finish(failure(code));
+  }
+
   read(session: Session, request: CollectionRead, budget: number, signal: AbortSignal): Promise<Result> {
+    if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
     const id = this.nextId();
