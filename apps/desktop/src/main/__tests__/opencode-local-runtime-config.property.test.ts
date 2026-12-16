@@ -216,6 +216,39 @@ describe("OpenCode config for local providers", () => {
     expect(calls).toEqual(["http://127.0.0.1:18081/v1"]);
   });
 
+  // Work bound for standalone keys: one /props request per loopback vault
+  // server per resolve, however many models it lists; remote keys and keys
+  // covered by a configured provider get none.
+  it("asks each loopback vault server once per resolve", async () => {
+    const calls: string[] = [];
+    const providers: CodexModelProviderSettings[] = [{ ...flint, contextWindowCap: 16_384 }];
+    const scenario: Scenario = {
+      providers,
+      vaultRecords: [
+        vaultRecord("lm-studio", VAULT_LOOPBACK),
+        vaultRecord("gateway", VAULT_REMOTE),
+        vaultRecord("flint-key", flint.baseUrl),
+      ],
+      probe: {},
+    };
+    const entries = vaultEntriesFor(scenario).map((entry) => ({
+      ...entry,
+      discoveredModels: [{ id: "qwen3-coder" }, { id: "qwen3-mini" }, { id: "glm-5" }],
+    }));
+    await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: () => providers,
+      resolveCodexModelProviderKeys: async () => ({}),
+      resolveEligibleOpenCodeVaultEntries: async () => entries,
+      catalog: passThroughCatalog as unknown as Parameters<typeof resolveOpenCodeRuntimeConfigWithNotice>[0]["catalog"],
+      emitProviderStatusUpdated: async () => undefined,
+      probeLocalContextWindow: async (baseUrl) => {
+        calls.push(baseUrl);
+        return 32_768;
+      },
+    });
+    expect(calls).toEqual([VAULT_LOOPBACK]);
+  });
+
   it("agrees across both resolvers and with the local-model predicate", async () => {
     await fc.assert(fc.asyncProperty(scenarioArb, replay), {
       numRuns: Number(process.env.MBT_RUNS ?? 5),
