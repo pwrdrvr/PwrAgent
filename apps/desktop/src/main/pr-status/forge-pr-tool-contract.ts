@@ -261,8 +261,14 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
   text(args, "query", 256);
   text(args, "title", 256);
   text(args, "artifactName", FORGE_ARTIFACT_NAME_MAX_CHARS);
-  if (typeof args.artifactName === "string" && [...args.artifactName].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)) {
-    fail("artifactName must not contain control characters.");
+  if (typeof args.artifactName === "string") {
+    if ([...args.artifactName].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)) {
+      fail("artifactName must not contain control characters.");
+    }
+    const trimmedArtifactName = args.artifactName.trim();
+    if (trimmedArtifactName === "." || trimmedArtifactName === "..") {
+      fail("artifactName must not be a dot path segment ('.' or '..').");
+    }
   }
   if (args.bodyFile !== undefined) {
     if (typeof args.bodyFile !== "string" || !args.bodyFile.trim() || !path.isAbsolute(args.bodyFile) || args.bodyFile.length > 4096
@@ -335,8 +341,13 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
       fail("attachments are only supported for generic Markdown artifacts, not embedded_html.");
     }
   }
-  if (operation === "delete_pull_request_artifact" && (args.artifactNumber === undefined) === (args.artifactName === undefined)) {
-    fail("delete_pull_request_artifact requires exactly one of artifactNumber or artifactName.");
+  if (operation === "delete_pull_request_artifact") {
+    if ((args.artifactNumber === undefined) === (args.artifactName === undefined)) {
+      fail("delete_pull_request_artifact requires exactly one of artifactNumber or artifactName.");
+    }
+    if (typeof args.artifactName === "string" && /^\d+$/.test(args.artifactName.trim())) {
+      fail("Pass artifactNumber instead of a numeric artifactName to delete_pull_request_artifact.");
+    }
   }
   if (operation === "get_pull_request" && args.url !== undefined && args.number !== undefined) fail("Pass number or url, not both.");
 }

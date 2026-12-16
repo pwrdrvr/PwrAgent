@@ -13,12 +13,18 @@ export const pull = (number: number, extra: Record<string, unknown> = {}) => ({
   labels: [{ name: "bug" }], requested_reviewers: [], assignees: [], html_url: `https://github.com/fixture/project/pull/${number}`, ...extra,
 });
 
-type Call = { url: string; method: string; body?: unknown; accept?: string };
+type Call = { url: string; method: string; body?: unknown; accept?: string; ifNoneMatch?: string };
 export function harness(routes: (call: Call) => Response | Promise<Response>, runGh?: GhRunner) {
   const calls: Call[] = [];
   const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    const call: Call = { url: String(input), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined, accept: headers.Accept };
+    const call: Call = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      accept: headers.Accept,
+      ...(headers["If-None-Match"] ? { ifNoneMatch: headers["If-None-Match"] } : {}),
+    };
     calls.push(call);
     return await routes(call);
   }) as unknown as typeof fetch;

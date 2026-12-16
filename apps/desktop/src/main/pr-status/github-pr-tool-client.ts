@@ -120,9 +120,8 @@ export type GhPrArtifactPublishRow = {
  */
 export function parseGhPrArtifactPublishOutput(stdout: string): GhPrArtifactPublishRow | undefined {
   for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trimEnd();
-    if (!line) continue;
-    const parts = line.split("\t");
+    if (!rawLine) continue;
+    const parts = rawLine.split("\t");
     if (parts.length < 3) continue;
     const status = parts[0];
     if (status !== "created" && status !== "updated" && status !== "skipped" && status !== "failed") continue;
@@ -296,7 +295,7 @@ export class GithubPrToolClient {
     if (r.provider !== "github") throw new ForgeReadError("unsupported_provider", "This tool supports GitHub and GitHub Enterprise repositories. GitLab supports the CI read tools.");
     const repoPath = `repos/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.repo)}`;
     let providerRequests = 0;
-    const call = async (method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", route: string, body?: unknown, extra: { accept?: string; raw?: boolean; onStatus?: (status: number) => void } = {}) => {
+    const call = async (method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", route: string, body?: unknown, extra: { accept?: string; raw?: boolean; conditional?: boolean; onStatus?: (status: number) => void } = {}) => {
       providerRequests++;
       return await this.options.ci.requestGithub(r, { method, path: `${repoPath}${route}`, body, ...extra }, ctx.signal);
     };
@@ -527,7 +526,7 @@ export class GithubPrToolClient {
       body: string,
       attachments: ForgeAttachment[],
       commitOid?: string,
-    ): Promise<GhPrArtifactPublishRow> => {
+    ): Promise<GhPrArtifactPublishRow & { warning?: string }> => {
       const validated = await validateForgeAttachments(attachments, {
         directories: ctx.directories,
         privateRoots: ctx.privateRoots,
@@ -543,7 +542,7 @@ export class GithubPrToolClient {
           const copy = path.join(copyDir, path.basename(attachment.path));
           await fs.writeFile(copy, await readValidatedAttachment(attachment), { mode: 0o600 });
           body = body.split(`](${attachment.path})`).join(`](${copy})`);
-          attachArgs.push("--attach", attachment.alt ? `${copy}#${attachment.alt}` : copy);
+          attachArgs.push(`--attach=${attachment.alt ? `${copy}#${attachment.alt}` : copy}`);
         }
         const stagedBodyFile = path.join(dir, "body.md");
         await fs.writeFile(stagedBodyFile, body, { encoding: "utf8", mode: 0o600 });
@@ -553,10 +552,10 @@ export class GithubPrToolClient {
         const ghArgs = [
           "pr-artifact", "publish", String(pullNumber),
           "-R", repoSpec,
-          "--name", artifactName,
-          "--type", "generic",
-          "--body-file", stagedBodyFile,
-          ...(commitOid !== undefined ? ["--commit", commitOid] : []),
+          `--name=${artifactName}`,
+          "--type=generic",
+          `--body-file=${stagedBodyFile}`,
+          ...(commitOid !== undefined ? [`--commit=${commitOid}`] : []),
           ...attachArgs,
         ];
         const result = await this.options.ci.withGithubAdmission(
@@ -577,10 +576,15 @@ export class GithubPrToolClient {
         if (parsed.status === "failed") {
           throw new ForgeReadError("provider_error", `gh pr-artifact publish failed: ${redactForgeLog(parsed.reason ?? (firstLine(result.stderr) || `exit ${result.exitCode}`))}`);
         }
-        if (result.exitCode !== 0 && parsed.number === undefined) {
+        if (result.exitCode !== 0 && (parsed.number === undefined || (parsed.status !== "created" && parsed.status !== "updated"))) {
           throw new ForgeReadError("provider_error", `gh pr-artifact publish failed: ${firstLine(result.stderr) || `exit ${result.exitCode}`}`);
         }
-        return parsed;
+        return {
+          ...parsed,
+          ...(result.exitCode !== 0
+            ? { warning: `Some attachments did not upload: ${firstLine(result.stderr) || `exit ${result.exitCode}`}` }
+            : {}),
+        };
       } finally {
         await fs.rm(dir, { recursive: true, force: true });
       }
@@ -819,8 +823,8 @@ export class GithubPrToolClient {
       }
       case "list_pull_request_artifacts": {
         const query = new URLSearchParams({ page: String(page), per_page: String(perPage) });
-        if (args.commitOid !== undefined) query.set("commit_oid", args.commitOid);
-        const rows = items(await call("GET", `/pulls/${args.number}/artifacts?${query}`).catch((error) => artifactPreviewError(error, "read")));
+        if (args.commitOid !== undefined) query.set("commit_oid", args.commitOid.toLowerCase());
+        const rows = items(await call("GET", `/pulls/${args.number}/artifacts?${query}`, undefined, { conditional: true }).catch((error) => artifactPreviewError(error, "read")));
         return done({
           number: args.number,
           artifacts: rows.slice(0, perPage).map((p) => pullRequestArtifactSummary(r, args.number!, p, args.includeBody === true)),
@@ -829,7 +833,7 @@ export class GithubPrToolClient {
         });
       }
       case "get_pull_request_artifact": {
-        const envelope = object(await call("GET", `/pulls/${args.number}/artifacts/${args.artifactNumber}`).catch((error) => artifactPreviewError(error, "read")));
+        const envelope = object(await call("GET", `/pulls/${args.number}/artifacts/${args.artifactNumber}`, undefined, { conditional: true }).catch((error) => artifactPreviewError(error, "read")));
         const item = unwrapPullRequestArtifact(envelope);
         const versions = pullRequestArtifactVersions(envelope.versions ?? item.versions);
         const body = pageArtifactBody(typeof item.body === "string" ? item.body : "", args);
@@ -857,7 +861,7 @@ export class GithubPrToolClient {
         if (args.attachments?.length) {
           const normalizedCommitOid = args.commitOid ? args.commitOid.toLowerCase() : args.commitOid;
           const published = await runGhPrArtifactPublish(args.number!, args.artifactName!, content, args.attachments, normalizedCommitOid);
-          let artifact: ReturnType<typeof pullRequestArtifactSummary> | undefined;
+          let artifact: (Omit<ReturnType<typeof pullRequestArtifactSummary>, "commitOid"> & { commitOid?: string | null }) | undefined;
           let readbackWarning: string | undefined;
           if (published.number !== undefined) {
             try {
@@ -870,7 +874,7 @@ export class GithubPrToolClient {
                 number: published.number,
                 name: published.name || args.artifactName!,
                 type: artifactType,
-                commitOid: normalizedCommitOid || null,
+                ...(args.commitOid === "" ? { commitOid: null } : normalizedCommitOid ? { commitOid: normalizedCommitOid } : {}),
                 creator: undefined,
                 createdAt: undefined,
                 updatedAt: undefined,
@@ -883,6 +887,7 @@ export class GithubPrToolClient {
             ...(published.status === "skipped" ? { skipped: true } : {}),
             number: args.number,
             ...(artifact ? { artifact, url: artifact.url } : {}),
+            ...(published.warning ? { warning: published.warning } : {}),
             ...(readbackWarning ? { readbackWarning } : {}),
           });
         }
@@ -892,12 +897,8 @@ export class GithubPrToolClient {
         // omit `commit_oid` when the caller explicitly passes `""`.
         let resolvedCommitOid: string | undefined;
         if (args.commitOid === undefined) {
-          try {
-            const pr = await readPullRequest(args.number!, false);
-            if (pr.head.sha) resolvedCommitOid = pr.head.sha.toLowerCase();
-          } catch (error) {
-            if (ctx.signal?.aborted) throw error;
-          }
+          const pr = await readPullRequest(args.number!, false);
+          if (pr.head.sha) resolvedCommitOid = pr.head.sha.toLowerCase();
         } else if (args.commitOid !== "") {
           resolvedCommitOid = args.commitOid.toLowerCase();
         }

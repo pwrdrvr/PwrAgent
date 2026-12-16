@@ -203,7 +203,22 @@ export async function readValidatedArtifactBodyFile(
     if (stat.size > FORGE_ARTIFACT_BODY_FILE_MAX_BYTES) {
       throw new ForgeReadError("invalid_arguments", `${filePath} exceeds the 1 MiB artifact body file limit.`);
     }
-    const buffer = await handle.readFile();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkSize = 64 * 1024;
+    while (true) {
+      const remaining = FORGE_ARTIFACT_BODY_FILE_MAX_BYTES + 1 - totalBytes;
+      const chunk = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > FORGE_ARTIFACT_BODY_FILE_MAX_BYTES) {
+        throw new ForgeReadError("invalid_arguments", `${filePath} exceeds the 1 MiB artifact body file limit.`);
+      }
+      chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+    }
+    if (totalBytes === 0) throw new ForgeReadError("invalid_arguments", `${filePath} is empty.`);
+    const buffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
     if (buffer.includes(0)) throw new ForgeReadError("invalid_arguments", `${filePath} appears to be a binary file. PR artifact bodies must be UTF-8 text.`);
     let content: string;
     try {

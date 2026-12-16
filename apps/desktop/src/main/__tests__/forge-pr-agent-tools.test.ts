@@ -735,7 +735,8 @@ describe("GitHub pull request artifacts", () => {
     const mdFile = path.join(root, "reports", "summary.md");
     let stagedBody = "";
     const runGh = vi.fn<GhRunner>(async (args) => {
-      stagedBody = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
+      const bodyFileArg = args.find((arg) => arg.startsWith("--body-file="))!;
+      stagedBody = readFileSync(bodyFileArg.slice("--body-file=".length), "utf8");
       return { stdout: "created\t7\tSummary\tbody.md\n", stderr: "", exitCode: 0 };
     });
     const { calls, client } = harness(() => json({ artifact: artifactPayload({ number: 7, name: "Summary", type: "generic" }), versions: [], has_next_page: false }), runGh);
@@ -745,8 +746,8 @@ describe("GitHub pull request artifacts", () => {
       ctx({ directories: [root], privateRoots: [privateRoot] }),
     );
     const ghArgs = runGh.mock.calls[0]![0];
-    expect(ghArgs.slice(0, 7)).toEqual(["pr-artifact", "publish", "9", "-R", "fixture/project", "--name", "Summary"]);
-    const attachArg = ghArgs[ghArgs.indexOf("--attach") + 1]!;
+    expect(ghArgs.slice(0, 6)).toEqual(["pr-artifact", "publish", "9", "-R", "fixture/project", "--name=Summary"]);
+    const attachArg = ghArgs.find((arg) => arg.startsWith("--attach="))!.slice("--attach=".length);
     expect(attachArg.endsWith("#Diagram")).toBe(true);
     const stagedSvg = attachArg.slice(0, -"#Diagram".length);
     expect(stagedBody).toContain(`](${stagedSvg})`);
