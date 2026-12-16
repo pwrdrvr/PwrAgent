@@ -474,7 +474,7 @@ test("restores an already-open Tiptap WYSIWYG reply as rendered markdown after s
   }
 });
 
-test("recovers an accidentally deleted Tiptap reply draft from another blank composer", async () => {
+test("recovers an accidentally deleted Tiptap reply draft after returning to its thread", async () => {
   const fixture = await createComposerDraftPersistenceFixture();
   const app = await launchElectronApp({
     fixturePath: fixture.fixturePath,
@@ -502,12 +502,12 @@ test("recovers an accidentally deleted Tiptap reply draft from another blank com
     await expect(tiptapInput).toHaveAttribute("data-value", "");
 
     await openDirectoryLaunchpad(app);
-    const launchpadInput = app.window.getByTestId("composer-tiptap-input");
-    await app.window.getByRole("textbox", { name: "New thread" }).focus();
-    await expect(launchpadInput).toHaveAttribute("data-value", "");
+    await openExistingThread(app);
+    await textbox.focus();
+    await expect(tiptapInput).toHaveAttribute("data-value", "");
 
     await app.window.keyboard.press("ArrowUp");
-    await expect(launchpadInput).toHaveAttribute("data-value", deletedDraft);
+    await expect(tiptapInput).toHaveAttribute("data-value", deletedDraft);
   } finally {
     await app.close();
     await fixture.cleanup();
