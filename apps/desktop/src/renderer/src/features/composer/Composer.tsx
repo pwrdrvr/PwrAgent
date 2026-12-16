@@ -285,7 +285,6 @@ import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerConfigurationPreview } from "../../lib/useComposerConfigurationPreview";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { isPendingEntryId } from "../../lib/pending-entry-id";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
@@ -322,7 +321,6 @@ import {
 import { isSameWorktreeSubthreadLaunchpad } from "../../lib/subthread-launchpads";
 import {
   buildDirectoryReferenceInsertText,
-  buildDirectoryReferenceMarkdown,
   buildFileReferenceTooltip,
   fileLabelFromPath,
   findDirectoryReferenceTrigger,
@@ -536,6 +534,8 @@ import {
   type LaunchpadBranchOption,
 } from "./BranchPicker";
 import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
+import { appendFileReferenceMarkdown, buildComposerPromptRecall } from "./composer-prompt-recall";
+import { snapshotFromDraftRecord } from "./useDurableComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
@@ -2151,29 +2151,6 @@ function reviewSubmissionKey(command: {
  * populations ($ skills, / commands, @ directories) keep the leading-run
  * highlight so the emphasis always sits on what was typed.
  */
-/**
- * Append path-only file references to outgoing text as one
- * `[@label](~/path)` line per file, separated from the typed draft by a
- * blank line. A files-only message is just the reference block.
- */
-function appendFileReferenceMarkdown(
-  text: string,
-  fileRefs: ComposerFileAttachment[],
-): string {
-  if (fileRefs.length === 0) {
-    return text;
-  }
-  const referenceBlock = fileRefs.filter((fileRef) => !fileRef.originalInput)
-    .map((fileRef) =>
-      buildDirectoryReferenceMarkdown({
-        label: fileRef.label,
-        path: fileRef.path,
-      }),
-    )
-    .join("\n");
-  return referenceBlock ? (text ? `${text}\n\n${referenceBlock}` : referenceBlock) : text;
-}
-
 /**
  * Paths carried by an explicit Composer reference. We intentionally do not
  * scan arbitrary text for filesystem-looking values: a tray attachment or an
@@ -5402,11 +5379,16 @@ function useComposerController(props: ComposerProps) {
     scopeKey: string,
     state: ComposerDraftSnapshot,
     status: "sent" | "abandoned",
+    sentText?: string,
   ): void => {
     if (!isDraftStoreScope(scopeKey)) {
       return;
     }
-    draftStore.recordHistory?.(scopeKey, state, status);
+    if (sentText === undefined) {
+      draftStore.recordHistory?.(scopeKey, state, status);
+    } else {
+      draftStore.recordHistory?.(scopeKey, state, status, sentText);
+    }
   };
   /**
    * Discard the draft for `scopeKey` without destroying it: park whatever the
@@ -5625,9 +5607,12 @@ function useComposerController(props: ComposerProps) {
     let cycle = recoveryCycleRef.current;
     if (!cycle || cycle.scopeKey !== composerScopeKey) {
       const historyLimit = 20;
+      const directoryKey = props.launchpad?.directoryKey;
+      const launchpadDirectoryKey = composerScopeKey === `launchpad:${directoryKey}` ? directoryKey : undefined;
       const response = await draftStore.listRecoveryCandidates?.({
         includeSent: true,
         includeUnsent: false,
+        ...(launchpadDirectoryKey ? { directoryKey: launchpadDirectoryKey, includeLiveDraftAliases: true } : {}),
         limit: historyLimit,
         scopeKey: composerScopeKey,
       })
@@ -5638,48 +5623,16 @@ function useComposerController(props: ComposerProps) {
       if (request && !isRecoveryLookupCurrent(request)) {
         return undefined;
       }
-      const sentTexts = new Set<string>();
-      const candidates: Array<{ snapshot: ComposerDraftSnapshot; updatedAt: number; parked: boolean }> = [];
-      for (const candidate of response ?? []) {
-        if (candidate.scopeKey !== composerScopeKey
-          || (candidate.status !== "abandoned" && candidate.status !== "sent")) {
-          continue;
-        }
-        const snapshot: ComposerDraftSnapshot = {
-          draft: candidate.text,
-          editorDocument: candidate.editorDocument as JSONContent | undefined,
-          imageAttachments: candidate.imageAttachments,
-          fileAttachments: candidate.fileAttachments,
-          skillTokens: candidate.skillTokens as ComposerSkillToken[],
-        };
-        if (!hasComposerDraftSnapshotContent(snapshot)) continue;
-        if (candidate.status === "sent") {
-          sentTexts.add(serializeDraftWithSkillTokens(snapshot.draft, snapshot.skillTokens).trim());
-        }
-        candidates.push({ snapshot, updatedAt: candidate.updatedAt, parked: candidate.status === "abandoned" });
+      const liveAlias = response?.find((candidate) => candidate.status === "unsent"
+        && candidate.journalId === undefined && candidate.scopeKey !== composerScopeKey);
+      if (launchpadDirectoryKey && liveAlias) {
+        applyRecoveredComposerDraft(snapshotFromDraftRecord(liveAlias, true));
+        return undefined;
       }
-
-      // The thread transcript also covers prompts sent on the owner and prompts
-      // that have aged out of the viewer's local draft journal.
-      const entries = props.readTranscriptEntries?.() ?? [];
-      for (let index = entries.length - 1, added = 0; index >= 0 && added < historyLimit; index -= 1) {
-        const entry = entries[index];
-        if (entry.type !== "message" || entry.role !== "user" || entry.origin || isPendingEntryId(entry.id)) {
-          continue;
-        }
-        const text = entry.text.trim();
-        if (!text || sentTexts.has(text)) continue;
-        sentTexts.add(text);
-        candidates.push({
-          snapshot: { ...createEmptyComposerDraftSnapshot(), draft: entry.text },
-          updatedAt: entry.createdAt ?? entry.startedAtMs ?? entry.turn?.startedAt ?? 0,
-          parked: false,
-        });
-        added += 1;
-      }
-      const uniqueCandidates = dedupeComposerDraftSnapshots(candidates
-        .sort((left, right) => Number(right.parked) - Number(left.parked) || right.updatedAt - left.updatedAt)
-        .map((candidate) => candidate.snapshot)).slice(0, historyLimit);
+      const uniqueCandidates = dedupeComposerDraftSnapshots(buildComposerPromptRecall(
+        response ?? [], props.readTranscriptEntries?.() ?? [], composerScopeKey,
+        composerRequestOwner === undefined, historyLimit,
+      )).slice(0, historyLimit);
       if (uniqueCandidates.length === 0) {
         return;
       }
@@ -9226,6 +9179,7 @@ function useComposerController(props: ComposerProps) {
           composerScopeKey,
           submittedSnapshot,
           "sent",
+          payload.displayText,
         );
       }
       return true;

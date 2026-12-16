@@ -5319,6 +5319,37 @@ function buildUnpricedGrokUsageLine(index: number): ThreadUsageLineRecord {
     });
   });
 
+  it("budgets the short-draft journal commit when a composer is cleared", async () => {
+    const drafts = new ComposerDraftRecoveryStore(stateDb);
+    const draft = drafts.save({ draft: {
+      scopeKey: "thread:codex:short-draft",
+      scopeKind: "thread",
+      backend: "codex",
+      threadId: "short-draft",
+      text: "how about now",
+      skillTokens: [],
+      imageAttachments: [],
+      status: "unsent",
+      createdAt: 1,
+      updatedAt: 2,
+      contentHash: "short-draft",
+      charCount: 13,
+    } });
+    const { writes } = await measureSqliteWrites(() => {
+      drafts.recordHistory({ ...draft, status: "abandoned", updatedAt: 3 });
+      drafts.clear(draft.scopeKey);
+    });
+
+    expect(drafts.listLatest()).toEqual([]);
+    expect(drafts.listCandidates({ scopeKey: draft.scopeKey, includeUnsent: false }))
+      .toMatchObject([{ text: draft.text, status: "abandoned" }]);
+    expectSqliteWriteBudget({
+      note: "Clearing one short draft commits its final journal entry and removes the live draft in a second commit.",
+      scenario: "composer-short-draft-finalization",
+      writes,
+    });
+  });
+
   it("keeps the hourly GC pass at one commit while sweeping stale drafts", async () => {
     // Added for the composer-draft staleness sweep, but it measures the WHOLE
     // `cleanupExpired` call, because that is the unit that costs a commit.

@@ -81,6 +81,8 @@ export type ComposerDraftSnapshotRecord = {
   directoryKey?: string;
   directoryPath?: string;
   text: string;
+  /** Display text accepted for a sent draft, including generated file references. */
+  sentText?: string;
   tokenMiserSend?: ComposerTokenMiserSend;
   /** Legacy launchpad import; hydrate serialized mention Markdown once in the viewer. */
   textFormat?: "canonical-markdown";
@@ -131,6 +133,8 @@ export type ListComposerDraftRecoveryCandidatesRequest = {
   includeSent?: boolean;
   /** Include still-editable drafts and legacy autosave revisions. Defaults to true. */
   includeUnsent?: boolean;
+  /** Allow a Windows launchpad to restore a verified case alias from current drafts. */
+  includeLiveDraftAliases?: boolean;
   limit?: number;
   scopeKey?: string;
   threadId?: ThreadIdentifier;

@@ -96,7 +96,7 @@ export type RewoundPrompt = {
  * the protocol URL stays only as the preview. Inline and web images resend by
  * URL. A peer's image or a file part carries no path the composer can send.
  */
-export function rewoundPrompt(message: AppServerThreadMessageEntry): RewoundPrompt {
+export function rewoundPrompt(message: AppServerThreadMessageEntry, allowLocalImages = true): RewoundPrompt {
   const imageAttachments: NavigationLaunchpadImageAttachment[] = [];
   let droppedAttachmentCount = 0;
   (message.parts ?? []).forEach((part, index) => {
@@ -108,7 +108,7 @@ export function rewoundPrompt(message: AppServerThreadMessageEntry): RewoundProm
       return;
     }
     const id = `rewound:${message.id}:image:${index}`;
-    const localPath = transcriptLocalImagePath(part.url);
+    const localPath = allowLocalImages ? transcriptLocalImagePath(part.url) : undefined;
     if (localPath) {
       const name = part.alt ?? localPath.split(/[\\/]/).pop() ?? "Image";
       imageAttachments.push({

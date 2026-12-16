@@ -114,6 +114,7 @@ export function useDurableComposerDraftStore(
       scopeKey: string,
       snapshot: ComposerDraftSnapshot,
       status: ComposerDraftLifecycle,
+      sentText?: string,
     ): void => {
       if (!desktopApi?.recordComposerDraftHistory) {
         return;
@@ -122,6 +123,7 @@ export function useDurableComposerDraftStore(
         return;
       }
       const record = buildDraftRecord(scopeKey, snapshot, status, createdAtRef);
+      if (status === "sent" && sentText !== undefined && sentText !== record.text) record.sentText = sentText;
       rememberLocalRecoveryCandidate(record);
       void desktopApi.recordComposerDraftHistory({ draft: record }).catch((error) => {
         console.warn("Failed to record composer draft history", error);
@@ -260,10 +262,11 @@ export function useDurableComposerDraftStore(
         scopeKey: string,
         snapshot: ComposerDraftSnapshot,
         status: ComposerDraftLifecycle,
+        sentText?: string,
       ): void => {
         const threadOwner = snapshot.threadOwner ?? baseStore.getScopeOwner?.(scopeKey);
         if (threadOwner) snapshot = { ...snapshot, threadOwner };
-        persistDraftHistory(scopeKey, snapshot, status);
+        persistDraftHistory(scopeKey, snapshot, status, sentText);
       },
       set: (scopeKey, snapshot) => {
         const threadOwner = snapshot.threadOwner ?? baseStore.getScopeOwner?.(scopeKey);
@@ -495,6 +498,9 @@ function scoreRecoveryCandidate(
   candidate: ComposerDraftRecoveryCandidate,
   request: ListComposerDraftRecoveryCandidatesRequest,
 ): number {
+  if (request.includeLiveDraftAliases && candidate.status === "unsent" && candidate.journalId === undefined) {
+    return 1_000;
+  }
   let score = 0;
   if (request.scopeKey && candidate.scopeKey === request.scopeKey) {
     score += 100;

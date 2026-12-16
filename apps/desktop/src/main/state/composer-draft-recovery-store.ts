@@ -245,9 +245,15 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
     verifiedProjectAliases: readonly string[],
   ): ComposerDraftRecoveryCandidate[] {
     const candidates = this.listCandidates(request);
-    const alternateDrafts = verifiedProjectAliases.flatMap((key) => this.listCandidates({
-      backend: request.backend, directoryKey: key, scopeKey: `launchpad:${key}`, limit: 1,
-    }).filter((draft) => draft.status === "unsent")).sort((left, right) => right.updatedAt - left.updatedAt);
+    if (!verifiedProjectAliases.length) return candidates;
+    const getLatest = this.stateDb.raw.prepare(
+      "SELECT payload FROM composer_draft_latest WHERE scope_key = ? AND status = 'unsent'",
+    );
+    const alternateDrafts = verifiedProjectAliases.flatMap((key) => {
+      const row = getLatest.get(`launchpad:${key}`) as { payload: string } | undefined;
+      const draft = row && parseDraftPayload(row.payload);
+      return draft && (!request.backend || draft.backend === request.backend) ? [draft] : [];
+    }).sort((left, right) => right.updatedAt - left.updatedAt);
     if (!alternateDrafts.length) return candidates;
     const currentDraft = candidates.find((draft) => draft.status === "unsent" && draft.journalId === undefined);
     return [

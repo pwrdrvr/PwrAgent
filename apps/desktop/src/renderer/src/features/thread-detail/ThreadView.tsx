@@ -1728,6 +1728,7 @@ export function ThreadView(props: ThreadViewProps) {
     transcriptRewind,
     rewindUndo,
     forkFromTurn,
+    readComposerTranscriptEntries,
   } = useThreadRewind(props, rewindOwnerBackend, peerOwnerInstanceId);
   const openLastPromptRewind = (): void => {
     const entries = props.transcriptEntries;
@@ -1885,17 +1886,8 @@ export function ThreadView(props: ThreadViewProps) {
     },
     [mcpThreadOwnerKey],
   );
-  const onSetThreadLock = props.onSetThreadLock;
-  const lockThreadFromComposer = useMemo(
-    () => onSetThreadLock
-      ? async (note: string) => await onSetThreadLock(true, note)
-      : undefined,
-    [onSetThreadLock],
-  );
+  const lockThreadFromComposer = useComposerThreadLock(props.onSetThreadLock);
   const onLoadOlder = props.onLoadOlder;
-  const composerTranscriptEntriesRef = useRef(props.transcriptEntries);
-  composerTranscriptEntriesRef.current = props.transcriptEntries;
-  const readComposerTranscriptEntries = useCallback(() => composerTranscriptEntriesRef.current, []);
   const onRenderedTranscriptEntryLimitChange =
     props.onRenderedTranscriptEntryLimitChange;
   // Shared with the Star Map's chat cards, which mount the same transcript
@@ -4738,6 +4730,15 @@ function useThreadForkFromTurn(
   );
 }
 
+function useComposerThreadLock(onSetThreadLock: ThreadViewProps["onSetThreadLock"]) {
+  return useMemo(
+    () => onSetThreadLock
+      ? async (note: string) => await onSetThreadLock(true, note)
+      : undefined,
+    [onSetThreadLock],
+  );
+}
+
 /**
  * Rewind and Fork from here: the history controls on transcript messages,
  * both offered by the thread's owner.
@@ -4790,6 +4791,7 @@ function useThreadRewind(
     : undefined;
   const transcriptEntriesRef = useRef(props.transcriptEntries);
   transcriptEntriesRef.current = props.transcriptEntries;
+  const readComposerTranscriptEntries = useCallback(() => transcriptEntriesRef.current, []);
   // What the confirmation's file dry run needs, read when it opens.
   const rewindPreviewContextRef = useRef({
     desktopApi: rewindDesktopApi, support: threadRewindSupport, thread: selectedThread,
@@ -4993,6 +4995,7 @@ function useThreadRewind(
     transcriptRewind,
     rewindUndo,
     forkFromTurn,
+    readComposerTranscriptEntries,
   };
 }
 
