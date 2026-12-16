@@ -80,7 +80,7 @@ it.each(["connected", "credentials", "handshake"])("publishes only current, rout
   }
 });
 
-it.each(["legacy", "force_legacy", "experimental_v3"])("checks %s before accessing an outbound carrier", async protocolMode => {
+it.each(["legacy", "force_legacy", "auto", "experimental_v3"])("checks %s before accessing an outbound carrier", async protocolMode => {
   mocks.protocolMode = protocolMode;
   const keys = generateKeyPairSync("ed25519");
   const pem = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
@@ -97,7 +97,7 @@ it.each(["legacy", "force_legacy", "experimental_v3"])("checks %s before accessi
   mocks.dial.mockReset().mockResolvedValue(undefined);
   try {
     await runtime.connectPwf3({ gatewayInstanceId: "gateway", gatewayPublicKeyPem: pem }, 1, 1);
-    const calls = protocolMode === "experimental_v3" ? 1 : 0;
+    const calls = protocolMode === "experimental_v3" || protocolMode === "auto" ? 1 : 0;
     expect(loadOrCreate).toHaveBeenCalledTimes(calls);
     expect(mocks.dial).toHaveBeenCalledTimes(calls);
   } finally {

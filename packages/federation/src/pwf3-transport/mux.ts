@@ -42,6 +42,7 @@ export class Credit {
 }
 
 interface Item {
+  complete?: (sent: boolean) => void;
   frame: Pwf3Frame;
   bytes: Buffer;
   queued: number;
@@ -132,13 +133,14 @@ export class Mux {
     if (!item) queue.streams.delete(id);
   }
 
-  push(frame: Pwf3Frame, queued: number, required = 0n) {
+  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"]) {
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
     const queue = this.lanes[lane]!;
     const retained = Math.max(bytes.length, frame.payload.length);
     if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
-    const item = { frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
+    if (complete && bytes.length > streamLimit) throw flow;
+    const item = { complete, frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     const request = lane === 2 && frame.frameType === 1;
     if (request && stream.request) throw protocol;
@@ -174,7 +176,7 @@ export class Mux {
     for (const lane of order) {
       for (const stream of this.lanes[lane]!.streams.values()) {
         for (let link = stream.items.first; link; link = link.next) {
-          if (link.value.required & lost) this.remove(stream, link);
+          if (link.value.required & lost) this.remove(stream, link).complete?.(false);
         }
       }
     }

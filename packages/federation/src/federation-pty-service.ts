@@ -98,6 +98,7 @@ export const FEDERATION_PTY_MAX_SESSIONS_PER_PEER = 16;
 export const FEDERATION_PTY_PAUSED_ACK_TIMEOUT_MS = 60_000;
 
 export type FederationPtyOpenRequest = {
+  pwf3StreamId?: number;
   backend: AppServerBackendKind;
   threadId: string;
   cols: number;
@@ -244,7 +245,11 @@ type FederationPtyServiceOptions = {
   readLinuxProcessStat?: (pid: number) => string;
 };
 
+type RawOutput = (sessionId: string, seq: number, data: Uint8Array) => void;
+
 type FederationPtySession = {
+  rawOutput?: RawOutput;
+  decoder?: TextDecoder;
   sessionId: string;
   peerId: FederationInstanceId;
   backend: AppServerBackendKind;
@@ -457,11 +462,12 @@ export class FederationPtyService {
   async open(
     peerId: FederationInstanceId,
     request: FederationPtyOpenRequest,
+    rawOutput?: RawOutput,
   ): Promise<FederationPtyOpenResponse> {
     // openSession yields before resolving cwd, so the record is installed
     // before any spawn can cross removal admission.
     const pending: { cwd?: string; promise: Promise<FederationPtyOpenResponse> } = {
-      promise: this.openSession(peerId, request, (cwd) => { pending.cwd = cwd; }),
+      promise: this.openSession(peerId, request, (cwd) => { pending.cwd = cwd; }, rawOutput),
     };
     this.pendingOpens.add(pending);
     try { return await pending.promise; }
@@ -472,6 +478,7 @@ export class FederationPtyService {
     peerId: FederationInstanceId,
     request: FederationPtyOpenRequest,
     onCwd: (cwd: string) => void,
+    rawOutput?: RawOutput,
   ): Promise<FederationPtyOpenResponse> {
     await this.ready;
     if (this.options.allowOpen?.() === false) throw new Error("This machine does not allow remote shells.");
@@ -537,6 +544,7 @@ export class FederationPtyService {
     }
     const sessionId = resumed?.summary.sessionId ?? randomUUID();
     const session: FederationPtySession = {
+      rawOutput,
       sessionId,
       peerId,
       backend: request.backend,
@@ -614,8 +622,14 @@ export class FederationPtyService {
   }
 
   input(peerId: FederationInstanceId, request: FederationPtyInputRequest): void {
-    const session = this.requireSession(peerId, request.sessionId);
-    session.pty.write(Buffer.from(request.dataBase64, "base64").toString("utf8"));
+    this.inputBytes(peerId, request.sessionId, Buffer.from(request.dataBase64, "base64"));
+  }
+
+  inputBytes(peerId: FederationInstanceId, sessionId: string, bytes: Uint8Array): void {
+    const session = this.requireSession(peerId, sessionId);
+    session.decoder ??= new TextDecoder("utf-8", { ignoreBOM: true });
+    const text = session.decoder.decode(bytes, { stream: true });
+    if (text) session.pty.write(text);
   }
 
   resize(peerId: FederationInstanceId, request: FederationPtyResizeRequest): void {
@@ -665,6 +679,9 @@ export class FederationPtyService {
     this.peerEpochs.set(peerId, (this.peerEpochs.get(peerId) ?? 0) + 1);
     for (const session of this.sessionsById.values()) {
       if (session.peerId === peerId) {
+        // A raw stream belongs to one transport. A surviving shell resumes
+        // through the peer's current notification route after its snapshot.
+        session.rawOutput = undefined;
         this.scheduleReap(session, "disconnect");
       }
     }
@@ -787,15 +804,19 @@ export class FederationPtyService {
     if (this.sessionsById.get(session.sessionId) !== session) return;
     // Chunk on character boundaries (never mid-code-point) but meter flow
     // control in transported bytes, matching the viewer's ack accounting.
-    for (
-      let offset = 0;
-      offset < data.length;
-      offset += FEDERATION_PTY_OUTPUT_CHUNK_CHARS
-    ) {
-      const chunk = data.slice(offset, offset + FEDERATION_PTY_OUTPUT_CHUNK_CHARS);
+    const limit = session.rawOutput ? 16 * 1024 : FEDERATION_PTY_OUTPUT_CHUNK_CHARS;
+    for (let offset = 0; offset < data.length;) {
+      let end = Math.min(data.length, offset + limit);
+      if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--;
+      const chunk = data.slice(offset, end);
+      offset = end;
       const bytes = Buffer.from(chunk, "utf8");
       session.seq = session.replay.append(chunk, this.now()).seq;
       session.unackedBytes += bytes.length;
+      if (session.rawOutput) {
+        session.rawOutput(session.sessionId, session.seq, bytes);
+        continue;
+      }
       // A false return means the peer link is down: the frame is lost (the
       // viewer surfaces the seq gap on resume, we never repair it) and the
       // disconnect reap owns cleanup. Unacked bytes still accrue, which is
@@ -1082,6 +1103,7 @@ export class FederationPtyService {
 export function registerFederationPtyHandlers(params: {
   router: FederationRouter;
   service: FederationPtyService;
+  openRaw?: (peer: string, request: FederationPtyOpenRequest) => Promise<FederationPtyOpenResponse>;
 }): void {
   const requester = (
     envelope: FederationRequestEnvelope,
@@ -1113,11 +1135,15 @@ export function registerFederationPtyHandlers(params: {
   });
   params.router.registerHandler(
     FEDERATION_PTY_METHODS.open,
-    async (envelope, sourcePeerId) =>
-      await params.service.open(
-        requester(envelope, sourcePeerId),
-        envelope.params as FederationPtyOpenRequest,
-      ),
+    async (envelope, sourcePeerId) => {
+      const peer = requester(envelope, sourcePeerId);
+      const request = envelope.params as FederationPtyOpenRequest;
+      if (request.pwf3StreamId !== undefined) {
+        if (sourcePeerId !== peer || !params.openRaw) throw new Error("Direct terminal link required");
+        return params.openRaw(peer, request);
+      }
+      return params.service.open(peer, request);
+    },
   );
   params.router.registerHandler(
     FEDERATION_PTY_METHODS.input,

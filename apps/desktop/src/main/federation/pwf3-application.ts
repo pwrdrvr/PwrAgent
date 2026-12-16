@@ -1,0 +1,351 @@
+import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
+import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { FederationBlobChunkEnvelope, FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
+import { LiveCollections } from "../app-server/pwf3-live-collections";
+import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
+import type { FederationServices } from "./federation-services";
+import type { FederationPtyService, FederationPtyOpenRequest, FederationRemotePtyOperations } from "./federation-pty-service";
+import type { CarrierConfig } from "./pwf3-carrier-host";
+import { EnvelopeLink } from "./pwf3-envelope";
+import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
+import { ThreadOrigins } from "./pwf3-thread-origins";
+import type { ProductionPolicy } from "./pwf3-production-policy";
+
+type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
+type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
+
+interface Host {
+  originRoot: string;
+  resourceCheckoutProtocol(peer: string): 2 | undefined;
+  capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
+  commit(peer: string, envelope: FederationBlobChunkEnvelope): Promise<void>;
+  connected(connection: FederationGatewayConnection): void;
+  disconnected(connection: FederationGatewayConnection): void;
+  directory(peer: string): FederationPeerSummary[];
+  callbacks(peer: string): Callbacks;
+  full(peer: string): boolean;
+  permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
+  services(): FederationServices;
+  pty(): FederationPtyService | undefined;
+  output(peer: string, id: string, seq: number, bytes: Uint8Array): void;
+}
+
+function entry(peer: FederationPeerSummary) {
+  return { peerId: peer.id, displayName: peer.label, domainProfiles: new Map<number, number>(),
+    coreFeatures: 0n, statusFlags: peer.status === "connected" ? 1 : 0 };
+}
+
+export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
+  const origins = new ThreadOrigins(host.originRoot);
+  const byPeer = new Map<string, Session>();
+  type Output = { id?: string; queued: { seq: number; bytes: Uint8Array }[]; size: number };
+  const sessions = new Map<Session, {
+    link: EnvelopeLink;
+    legacy: boolean;
+    navigation: Pwf3NavigationBridge;
+    directory: PeerDirectoryPublisher;
+    tunnels: Map<number, Tunnel>;
+    receivers: Map<number, (bytes: Buffer) => void>;
+    terminals: Map<number, string>;
+    outputs: Map<number, Output>;
+    viewerStreams: Map<string, number>;
+    ownerStreams: Map<string, number>;
+    upstream: boolean;
+  }>();
+  const get = (session: Session) => {
+    const state = sessions.get(session);
+    if (!state || session.signal.aborted) throw new Error("Inactive federation session");
+    return state;
+  };
+  const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
+    const { link, navigation, legacy } = get(session);
+    if (!await navigation.handle(frame, signal) && (!legacy || !await link.handle(frame, signal))) {
+      throw new Error("Unregistered federation RPC");
+    }
+  });
+  const removeEvents = policy.registerPwf3LaneHandler(3, async (frame, signal, session) => {
+    await get(session).navigation.handle(frame, signal);
+  });
+  const streams = policy.attachStreams(async (session, event, signal) => {
+    const { terminals, tunnels, outputs, upstream } = get(session);
+    const peer = session.peer!;
+    if (!get(session).legacy || !host.full(peer)) throw new Error("Remote stream denied");
+    const { streamId } = event;
+    if (event.frameType === 1 || event.frameType === 2) {
+      // Locally allocated IDs carry shell output only. Close can overtake
+      // bytes in flight and the owner can keep emitting during reap grace.
+      if (event.frameType === 1 && streamId % 2 === Number(upstream)) {
+        const output = outputs.get(streamId);
+        if (!output) return;
+        const payload = Buffer.from(event.bytes.buffer, event.bytes.byteOffset, event.bytes.byteLength);
+        const seq = Number(payload.readBigUInt64BE());
+        if (!Number.isSafeInteger(seq)) throw new Error("Invalid PTY replay sequence");
+        const bytes = payload.subarray(8);
+        if (output.id) host.output(peer, output.id, seq, bytes);
+        else {
+          if ((output.size += event.bytes.length) > 1024 * 1024 || output.queued.length >= 4096) {
+            throw new Error("Terminal startup queue full");
+          }
+          output.queued.push({ seq, bytes });
+        }
+        return;
+      }
+      const id = terminals.get(streamId);
+      const service = host.pty();
+      // Exit and input can cross in flight. A retired stream must never
+      // reach a resumed shell sharing the same history id.
+      if (id === undefined && streamId % 2 === Number(!upstream)) return;
+      if (!host.permissions().remoteShells || !id || !service) throw new Error("Terminal unavailable");
+      if (event.frameType === 1) service.inputBytes(peer, id, event.bytes);
+      else if ("cols" in event) service.resize(peer, { sessionId: id, cols: event.cols, rows: event.rows });
+      return;
+    }
+    if (!host.permissions().portForwarding) throw new Error("Port forwarding disabled");
+    const receivers = get(session).receivers;
+    const receiver = receivers.get(streamId);
+    if (receiver && event.frameType === 4) return receiver(Buffer.from(event.bytes));
+    if (event.frameType === 5 && receivers.delete(streamId)) return;
+    const existing = tunnels.get(streamId);
+    if (event.frameType === 3) {
+      if (existing) throw new Error("Duplicate TCP stream");
+      // TCP_OPEN names a live lease, never a caller-selected network host.
+      const tunnel = await host.services().openRaw(peer, event.target, event.port);
+      if (signal.aborted) return tunnel.close();
+      tunnels.set(streamId, tunnel);
+      const close = () => {
+        tunnels.delete(streamId);
+        tunnel.close();
+      };
+      signal.addEventListener("abort", close, { once: true });
+      void writeRealtime(streamId, 4, tunnel.socket, async frame => {
+        tunnel.check();
+        if (!host.full(peer)) throw new Error("Access revoked");
+        await session.sendStream(frame);
+      }, signal).catch(close).finally(() => {
+        signal.removeEventListener("abort", close);
+        close();
+        if (!signal.aborted) session.send(tcpClose(streamId));
+      });
+    } else if (existing) {
+      existing.check();
+      if (event.frameType === 5) existing.close();
+      else await new Promise<void>((resolve, reject) =>
+        existing.socket.write(event.bytes, error => error ? reject(error) : resolve()));
+    } else if (event.frameType !== 5) throw new Error("Unknown TCP stream");
+  }, session => async (size, _digest, offset) => {
+    // OPEN only carries length and digest. Check the authenticated purpose
+    // after staging and let the router enforce its distinct capability.
+    const allowed = () => get(session).legacy && host.full(session.peer!);
+    if (!allowed() || offset || size > 4 * 1024 * 1024) throw new Error("Blob transfer denied");
+    const chunks: Buffer[] = [];
+    return {
+      prefix: Buffer.alloc(0),
+      async append(bytes) { chunks.push(Buffer.from(bytes)); },
+      async discard() { chunks.length = 0; },
+      async commit(signal) {
+        signal.throwIfAborted();
+        const envelope = federationEnvelopeCodec.decodeEnvelope(Buffer.concat(chunks, size));
+        if (!allowed() || envelope?.kind !== "blob_chunk") throw new Error("Invalid staged blob");
+        if (envelope.purpose === "file_push" && !host.permissions().filePush) throw new Error("File push disabled");
+        await get(session).link.commitBlob(envelope, size, () => host.commit(session.peer!, envelope));
+      },
+    };
+  });
+
+  function attach(session: Session, callbacks?: Callbacks) {
+    const peer = session.peer!;
+    const capabilities = host.capabilities(peer, !!callbacks);
+    // A new SAS/CPace pin has no authenticated legacy capability list. Keep
+    // it out of the router, including all implicit relay and mutation rights.
+    if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
+    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
+      capabilities && host.resourceCheckoutProtocol(peer));
+    const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
+    const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
+    const owner = new LiveCollections({
+      index: async signal => {
+        signal.throwIfAborted();
+        if (!host.full(peer) || !capabilities?.includes("thread_navigation")) throw new Error("Navigation denied");
+        return loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true });
+      },
+      origin: (backend, id) => origins.get(backend, id),
+      peers: inventory,
+      todos: async () => { throw new Error("Unsupported profile"); },
+      dependencies: async () => { throw new Error("Unsupported profile"); },
+    });
+    const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
+      () => session.allocateRpcId(), directory);
+    sessions.set(session, { link, legacy: !!capabilities, navigation, directory, tunnels: new Map(), terminals: new Map(),
+      outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
+      receivers: new Map(), upstream: !!callbacks });
+    if (capabilities) {
+      const old = byPeer.get(peer);
+      byPeer.set(peer, session);
+      old?.close();
+    }
+    const connection = callbacks || !capabilities ? undefined : { ...link.client, peerId: peer };
+    session.signal.addEventListener("abort", () => {
+      sessions.delete(session);
+      if (byPeer.get(peer) === session) byPeer.delete(peer);
+      navigation.dispose();
+      if (connection) host.disconnected(connection);
+    }, { once: true });
+    if (connection) {
+      host.connected(connection);
+      link.client.startReceiving();
+    }
+    for (const row of inventory()) directory.change(row);
+    return link.client;
+  }
+
+  carrier.adaptClient = (session, callbacks) => attach(session, callbacks);
+  carrier.ready = session => { if (!sessions.has(session)) attach(session); };
+  return {
+    origins,
+    async connectTcp(peer: string, leaseId: string, port: number, receive: (bytes: Buffer) => void) {
+      const session = byPeer.get(peer);
+      if (!session || !(session.scopes & 128n) || !host.full(peer)) throw new Error("TCP grant unavailable");
+      const { receivers, upstream } = get(session);
+      const streamId = session.allocateRpcId() * 2 + Number(upstream);
+      receivers.set(streamId, receive);
+      await session.sendStream(tcpOpen(streamId, leaseId, port));
+      return {
+        async write(bytes: Uint8Array) {
+          if (!receivers.has(streamId)) throw new Error("TCP stream closed");
+          await writeRealtime(streamId, 4, (async function* () { yield bytes; })(),
+            frame => session.sendStream(frame), session.signal);
+        },
+        async close() {
+          if (receivers.delete(streamId)) await session.sendStream(tcpClose(streamId));
+        },
+      };
+    },
+    navigation(peer: string) {
+      const session = byPeer.get(peer);
+      return session && get(session).navigation;
+    },
+    terminalExited(peer: string, id: string, side: "owner" | "viewer") {
+      const session = byPeer.get(peer);
+      if (!session) return;
+      const state = get(session);
+      const index = side === "owner" ? state.ownerStreams : state.viewerStreams;
+      const stream = index.get(id);
+      if (stream === undefined) return;
+      index.delete(id);
+      if (side === "owner") state.terminals.delete(stream);
+      else state.outputs.delete(stream);
+    },
+    async openRaw(peer: string, request: FederationPtyOpenRequest) {
+      const session = byPeer.get(peer);
+      const service = host.pty();
+      const streamId = request.pwf3StreamId!;
+      if (!session || !service || !host.full(peer) || !(session.scopes & 64n) || !host.permissions().remoteShells
+        || !Number.isInteger(streamId) || streamId <= 0 || streamId > 0x7fffffff) throw new Error("Terminal denied");
+      const { terminals, ownerStreams, upstream } = get(session);
+      if (streamId % 2 !== Number(!upstream) || terminals.has(streamId)) throw new Error("Invalid terminal stream");
+      terminals.set(streamId, "");
+      let writing = Promise.resolve();
+      try {
+        const result = await service.open(peer, request, (_id, seq, bytes) => {
+          writing = writing.then(async () => {
+            if (!(session.scopes & 64n) || !host.full(peer) || !host.permissions().remoteShells) return;
+            // Only owner output has a replay sequence. Viewer input stays raw.
+            const payload = Buffer.allocUnsafe(8 + bytes.length);
+            payload.writeBigUInt64BE(BigInt(seq));
+            payload.set(bytes, 8);
+            await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload });
+          }).catch(() => session.close());
+        });
+        session.signal.throwIfAborted();
+        const previous = ownerStreams.get(result.sessionId);
+        if (previous !== undefined) terminals.delete(previous);
+        ownerStreams.set(result.sessionId, streamId);
+        terminals.set(streamId, result.sessionId);
+        return result;
+      } catch (error) {
+        terminals.delete(streamId);
+        throw error;
+      }
+    },
+    remotePty(peer: string, legacy: () => FederationRemotePtyOperations): FederationRemotePtyOperations {
+      const session = byPeer.get(peer);
+      if (!session) return legacy();
+      const { outputs, viewerStreams, upstream } = get(session);
+      const lookup = (id: string) => {
+        if (session.signal.aborted) return;
+        return viewerStreams.get(id);
+      };
+      return {
+        list: request => legacy().list!(request),
+        snapshot: request => legacy().snapshot!(request),
+        rename: request => legacy().rename!(request),
+        ack: request => legacy().ack(request),
+        async open(request) {
+          if (session.signal.aborted) return legacy().open(request);
+          if (!(session.scopes & 64n)) throw new Error("Terminal grant unavailable");
+          const streamId = session.allocateRpcId() * 2 + Number(upstream);
+          const output: Output = { queued: [], size: 0 };
+          outputs.set(streamId, output);
+          try {
+            const result = await legacy().open({ ...request, pwf3StreamId: streamId });
+            // Resuming saved history reuses the session id, but never its stream.
+            const previous = viewerStreams.get(result.sessionId);
+            if (previous !== undefined) outputs.delete(previous);
+            viewerStreams.set(result.sessionId, streamId);
+            output.id = result.sessionId;
+            for (const { seq, bytes } of output.queued.splice(0)) host.output(peer, result.sessionId, seq, bytes);
+            return result;
+          } catch (error) {
+            if (output.id && viewerStreams.get(output.id) === streamId) viewerStreams.delete(output.id);
+            outputs.delete(streamId);
+            throw error;
+          }
+        },
+        async input(request) {
+          const streamId = lookup(request.sessionId);
+          if (!streamId) return legacy().input(request);
+          const bytes = Buffer.from(request.dataBase64, "base64");
+          await writeRealtime(streamId, 1, (async function* () { yield bytes; })(),
+            frame => session.sendStream(frame), session.signal);
+        },
+        async resize(request) {
+          const streamId = lookup(request.sessionId);
+          if (!streamId) return legacy().resize(request);
+          await session.sendStream(resize(streamId, request.cols, request.rows));
+        },
+        async close(request) {
+          const streamId = lookup(request.sessionId);
+          await legacy().close(request);
+          if (streamId && viewerStreams.get(request.sessionId) === streamId) {
+            viewerStreams.delete(request.sessionId);
+            outputs.delete(streamId);
+          }
+        },
+      };
+    },
+    update(peer: string, peers: FederationPeerSummary[]) {
+      const session = byPeer.get(peer);
+      if (!session) return;
+      const { directory } = get(session);
+      const previous = directory.desiredPeers();
+      for (const row of peers) {
+        const old = previous.get(row.id);
+        if (old?.displayName !== row.label || old.statusFlags !== (row.status === "connected" ? 1 : 0)) {
+          directory.change(entry(row));
+        }
+        previous.delete(row.id);
+      }
+      for (const id of previous.keys()) directory.change(id);
+    },
+    dispose() {
+      for (const session of sessions.keys()) session.close();
+      streams.dispose();
+      removeEvents();
+      removeRpc();
+      policy.approval = undefined;
+    },
+  };
+}

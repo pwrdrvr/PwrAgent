@@ -4,6 +4,7 @@ import type { FederationCapability } from "@pwragent/shared/contracts/federation
 // An empty label marks wire negotiation or an encoding detail that grants no
 // action of its own, so the list leaves it out.
 const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
+  pwf3_ready_v1: "",
   peer_roles_v1: "receiver-enforced peer access",
   member_role_declaration_v1: "declare its own containment",
   outpost_model_sync_v1: "sync host proxy providers to Outposts",
