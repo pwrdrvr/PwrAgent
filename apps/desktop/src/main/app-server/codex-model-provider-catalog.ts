@@ -1,5 +1,6 @@
 import {
   codexProviderHeaderAuthScheme,
+  isCodexProviderAuthorizationHeader,
   looksLikeCredential,
   withCodexProviderQueryParams,
   type CodexProviderGatewayRequest,
@@ -668,7 +669,10 @@ export class CodexModelProviderCatalog {
         signal: controller.signal,
         headers: {
           accept: "application/json",
-          ...gateway?.headers,
+          // With its own key, the provider's Authorization is that key; a
+          // gateway Authorization would be merged into the same header.
+          ...Object.fromEntries(Object.entries(gateway?.headers ?? {})
+            .filter(([name]) => !apiKey || !isCodexProviderAuthorizationHeader({ name }))),
           ...(init.headers as Record<string, string> | undefined),
           ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
         },

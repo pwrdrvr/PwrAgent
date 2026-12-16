@@ -26,6 +26,7 @@ import {
   codexProviderEnvHttpHeaders,
   codexProviderHeaderEnvNames,
   findCodexProviderAuthorizationHeader,
+  isCodexProviderAuthorizationHeader,
   tomlInlineStringTable,
   validateCodexProviderHeaders,
   validateCodexProviderQueryParams,
@@ -708,7 +709,7 @@ export function buildCodexModelProviderConfigOverrides(
       ...(providerIdsWithKeys.has(provider.id)
         ? [`${prefix}.env_key=${tomlString(codexModelProviderApiKeyEnv(provider.id))}`]
         : []),
-      ...codexModelProviderGatewayOverrides(provider, hasEnv),
+      ...codexModelProviderGatewayOverrides(provider, hasEnv, providerIdsWithKeys.has(provider.id)),
     ];
   });
 }
@@ -716,9 +717,14 @@ export function buildCodexModelProviderConfigOverrides(
 function codexModelProviderGatewayOverrides(
   provider: CodexModelProviderSettings,
   hasEnv: (name: string) => boolean,
+  hasOwnKey: boolean,
 ): string[] {
   const prefix = `model_providers.${provider.id}`;
-  const envHeaders = codexProviderEnvHttpHeaders(provider.id, provider.headers ?? [], hasEnv);
+  // The provider's own key goes out as Authorization. Settings refuses both
+  // together, but a key saved before named keys is invisible to it, so the
+  // header is left out here too rather than sent twice.
+  const envHeaders = codexProviderEnvHttpHeaders(provider.id, provider.headers ?? [], hasEnv)
+    .filter(([name]) => !hasOwnKey || !isCodexProviderAuthorizationHeader({ name }));
   const queryParams = (provider.queryParams ?? []).map(({ name, value }) => [name, value] as const);
   return [
     ...(envHeaders.length ? [`${prefix}.env_http_headers=${tomlInlineStringTable(envHeaders)}`] : []),

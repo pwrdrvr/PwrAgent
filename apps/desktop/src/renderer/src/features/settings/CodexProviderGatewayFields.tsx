@@ -1,7 +1,10 @@
 import { evaluateApiKeyEligibility } from "@pwragent/shared/api-keys";
 import {
   CODEX_PROVIDER_HEADER_LIMIT,
+  CODEX_PROVIDER_HEADER_PREFIX_MAX_LENGTH,
+  CODEX_PROVIDER_HEADER_VALUE_MAX_LENGTH,
   CODEX_PROVIDER_QUERY_PARAM_LIMIT,
+  CODEX_PROVIDER_QUERY_VALUE_MAX_LENGTH,
   isValidCodexProviderHeaderEnvName,
   isValidCodexProviderHeaderName,
   isValidCodexProviderQueryParamName,
@@ -67,6 +70,9 @@ export function headersFromDrafts(rows: readonly GatewayHeaderDraft[]): CodexPro
     if (row.source === "value") {
       const value = row.value.trim();
       if (!value || /[\0\r\n]/u.test(value)) throw new Error(`Enter a one-line value for ${name}, or remove it.`);
+      if (value.length > CODEX_PROVIDER_HEADER_VALUE_MAX_LENGTH) {
+        throw new Error(`The ${name} value is longer than ${CODEX_PROVIDER_HEADER_VALUE_MAX_LENGTH} characters.`);
+      }
       headers.push({ name, source: "value", value });
     } else if (row.source === "env") {
       const env = row.env.trim();
@@ -76,6 +82,9 @@ export function headersFromDrafts(rows: readonly GatewayHeaderDraft[]): CodexPro
       headers.push({ name, source: "env", env });
     } else {
       if (/[\0\r\n]/u.test(row.prefix)) throw new Error(`The ${name} prefix must be one line.`);
+      if (row.prefix.length > CODEX_PROVIDER_HEADER_PREFIX_MAX_LENGTH) {
+        throw new Error(`The ${name} prefix is longer than ${CODEX_PROVIDER_HEADER_PREFIX_MAX_LENGTH} characters.`);
+      }
       headers.push({
         name,
         source: "apiKey",
@@ -97,7 +106,11 @@ export function queryParamsFromDrafts(rows: readonly GatewayQueryParamDraft[]): 
     }
     if (params.some((param) => param.name === name)) throw new Error(`The ${name} query parameter is listed twice.`);
     if (/[\0\r\n]/u.test(row.value)) throw new Error(`The ${name} value must be one line.`);
-    params.push({ name, value: row.value.trim() });
+    const value = row.value.trim();
+    if (value.length > CODEX_PROVIDER_QUERY_VALUE_MAX_LENGTH) {
+      throw new Error(`The ${name} value is longer than ${CODEX_PROVIDER_QUERY_VALUE_MAX_LENGTH} characters.`);
+    }
+    params.push({ name, value });
   });
   return params;
 }

@@ -46,7 +46,10 @@ import type {
   OpenCodeModelProviderCatalogState,
   OpenCodeSkippedVaultKey,
 } from "@pwragent/shared/contracts/backend";
-import type { CodexProviderGatewayRequest } from "@pwragent/shared/codex-provider-gateway";
+import {
+  isCodexProviderAuthorizationHeader,
+  type CodexProviderGatewayRequest,
+} from "@pwragent/shared/codex-provider-gateway";
 import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
 
 export const OPENCODE_CONFIG_SCHEMA_URL = "https://opencode.ai/config.json";
@@ -377,11 +380,13 @@ function openCodeGatewayOptions(
   gateway: CodexProviderGatewayRequest | undefined,
   env: Record<string, string>,
   usedEnvVars: Set<string>,
+  hasOwnKey: boolean,
 ): Pick<OpenCodeProviderEntryConfig["options"], "headers" | "queryParams"> {
   if (!gateway) return {};
   const headers: Record<string, string> = {};
   Object.entries(gateway.headers).forEach(([name, value], index) => {
-    if (!value) return;
+    // The provider's own key is already its Authorization header.
+    if (!value || (hasOwnKey && isCodexProviderAuthorizationHeader({ name }))) return;
     const envVar = allocateGatewayEnvVar(providerId, "HEADER", index, usedEnvVars);
     setOwnProperty(env, envVar, openCodeEnvText(value));
     setOwnProperty(headers, name, `{env:${envVar}}`);
@@ -680,6 +685,7 @@ export function buildOpenCodeProviderConfig(
           input.gateways && Object.hasOwn(input.gateways, id) ? input.gateways[id] : undefined,
           env,
           usedEnvVars,
+          Boolean(apiKeyPlaceholder),
         ),
       },
       models: buildProviderModels(provider, readOwnNumber(input.localContextWindows, id)),

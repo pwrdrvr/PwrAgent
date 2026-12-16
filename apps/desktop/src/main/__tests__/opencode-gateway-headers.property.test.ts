@@ -77,7 +77,10 @@ describe("OpenCode gateway headers", () => {
           expect(placeholder).toMatch(/^\{env:[A-Z0-9_]+\}$/u);
         }
         const options = loaded!.provider[entry.provider.id].options;
-        const headers = entry.gateway?.headers ?? {};
+        // The provider's own key is its Authorization header, so a gateway
+        // Authorization beside it (only a pre-vault key can get there) is left out.
+        const headers = Object.fromEntries(Object.entries(entry.gateway?.headers ?? {})
+          .filter(([name]) => !entry.key || name.toLowerCase() !== "authorization"));
         expect(options.headers).toEqual(Object.keys(headers).length ? headers : undefined);
         const query = Object.fromEntries(entry.gateway?.query ?? []);
         expect(options.queryParams).toEqual(Object.keys(query).length ? query : undefined);

@@ -35,9 +35,9 @@ export type CodexProviderQueryParam = { name: string; value: string };
 
 export const CODEX_PROVIDER_HEADER_LIMIT = 32;
 export const CODEX_PROVIDER_QUERY_PARAM_LIMIT = 32;
-const MAX_HEADER_VALUE_LENGTH = 4096;
-const MAX_HEADER_PREFIX_LENGTH = 64;
-const MAX_QUERY_VALUE_LENGTH = 2048;
+export const CODEX_PROVIDER_HEADER_VALUE_MAX_LENGTH = 4096;
+export const CODEX_PROVIDER_HEADER_PREFIX_MAX_LENGTH = 64;
+export const CODEX_PROVIDER_QUERY_VALUE_MAX_LENGTH = 2048;
 const MAX_NAME_LENGTH = 128;
 
 /** RFC 9110 `token`: the characters a header field name may hold. */
@@ -110,9 +110,9 @@ export function validateCodexProviderHeaders(value: unknown, label: string): Cod
     switch (entry.source) {
       case "value": {
         const headerValue = typeof entry.value === "string" ? entry.value.trim() : undefined;
-        if (headerValue === undefined || !headerValue || headerValue.length > MAX_HEADER_VALUE_LENGTH
+        if (headerValue === undefined || !headerValue || headerValue.length > CODEX_PROVIDER_HEADER_VALUE_MAX_LENGTH
           || !SINGLE_LINE.test(headerValue)) {
-          throw new Error(`${field}.value must be a nonempty single line of at most ${MAX_HEADER_VALUE_LENGTH} characters.`);
+          throw new Error(`${field}.value must be a nonempty single line of at most ${CODEX_PROVIDER_HEADER_VALUE_MAX_LENGTH} characters.`);
         }
         return { name, source: "value", value: headerValue };
       }
@@ -129,8 +129,8 @@ export function validateCodexProviderHeaders(value: unknown, label: string): Cod
           throw new Error(`${field}.apiKeyId must be a valid API key id.`);
         }
         const prefix = typeof entry.prefix === "string" ? entry.prefix : "";
-        if (prefix.length > MAX_HEADER_PREFIX_LENGTH || !SINGLE_LINE.test(prefix)) {
-          throw new Error(`${field}.prefix must be a single line of at most ${MAX_HEADER_PREFIX_LENGTH} characters.`);
+        if (prefix.length > CODEX_PROVIDER_HEADER_PREFIX_MAX_LENGTH || !SINGLE_LINE.test(prefix)) {
+          throw new Error(`${field}.prefix must be a single line of at most ${CODEX_PROVIDER_HEADER_PREFIX_MAX_LENGTH} characters.`);
         }
         return {
           name,
@@ -180,8 +180,8 @@ export function validateCodexProviderQueryParams(value: unknown, label: string):
     if (seen.has(name)) throw new Error(`${field}.name is used twice.`);
     seen.add(name);
     const paramValue = typeof entry.value === "string" ? entry.value.trim() : undefined;
-    if (paramValue === undefined || paramValue.length > MAX_QUERY_VALUE_LENGTH || !SINGLE_LINE.test(paramValue)) {
-      throw new Error(`${field}.value must be a single line of at most ${MAX_QUERY_VALUE_LENGTH} characters.`);
+    if (paramValue === undefined || paramValue.length > CODEX_PROVIDER_QUERY_VALUE_MAX_LENGTH || !SINGLE_LINE.test(paramValue)) {
+      throw new Error(`${field}.value must be a single line of at most ${CODEX_PROVIDER_QUERY_VALUE_MAX_LENGTH} characters.`);
     }
     return { name, value: paramValue };
   });
