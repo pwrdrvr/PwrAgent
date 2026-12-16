@@ -10,7 +10,7 @@ import { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
-const ceiling = 1n | 64n | 128n | 512n;
+const ceiling = 1n | 2n | 64n | 128n | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
 

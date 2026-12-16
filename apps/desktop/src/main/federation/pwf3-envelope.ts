@@ -161,6 +161,9 @@ export class EnvelopeLink {
     if (part.get(3) === true) {
       this.partial = new Parts();
       const envelope = parts.decode();
+      if (envelope.kind === "request" && envelope.method === "backend.readThread" && method !== envelope.method) {
+        throw new Error("Expected registered thread stream");
+      }
       if (envelope.kind === "blob_chunk") throw new Error("Use bulk transfer for attachments");
       if (method === "backend.readThread") {
         if (envelope.kind !== "request" || envelope.method !== method || this.reads.has(envelope.id)) {

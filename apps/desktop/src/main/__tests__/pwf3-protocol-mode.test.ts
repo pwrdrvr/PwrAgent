@@ -176,10 +176,11 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
   },
 );
 
-it.each(["gateway", "client"] as const)("migrates stored peers with %s upgraded first and preserves rollback", async first => {
+const upgradeCases = ["gateway first", "client first", "changed signing identity"] as const;
+it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
-  const gatewayKeys = generateFederationIdentityKeyPair();
+  let gatewayKeys = generateFederationIdentityKeyPair();
   const viewerKeys = generateFederationIdentityKeyPair();
   const secrets = new DbBackedSafeStorageSecretStore(createFileKeyEncryption(join(mocks.profile, "keys")), viewer);
   await secrets.setSecret("federationInstancePrivateKey", viewerKeys.privateKeyPem);
@@ -203,6 +204,7 @@ it.each(["gateway", "client"] as const)("migrates stored peers with %s upgraded 
       listenUrl: string;
       lastConnectionError?: string;
       rpcFor(target: object): { request(input: object): Promise<unknown> };
+      connectClient(endpoint: string): Promise<void>;
       migrationFailed: boolean;
       migratedGateway?: { id: string };
       client: FederationClientWebSocketClient;
@@ -233,8 +235,8 @@ it.each(["gateway", "client"] as const)("migrates stored peers with %s upgraded 
     return resolveFederationRuntimeConfig(config);
   };
   try {
-    await gateway.startAfterLeaseAcquired("gateway", configure(true, first === "gateway" ? "auto" : "legacy"));
-    await client.startAfterLeaseAcquired("client", configure(false, first === "client" ? "auto" : "legacy"));
+    await gateway.startAfterLeaseAcquired("gateway", configure(true, first === "gateway first" ? "auto" : "legacy"));
+    await client.startAfterLeaseAcquired("client", configure(false, first === "client first" ? "auto" : "legacy"));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
     await client.stop();
@@ -242,7 +244,17 @@ it.each(["gateway", "client"] as const)("migrates stored peers with %s upgraded 
     gateway = runtime("gateway_one", store);
     client = runtime("client_one", new FederationStore(viewer));
     await gateway.startAfterLeaseAcquired("gateway", configure(true));
+    // The live legacy listener retains its original key. A different identity
+    // signing the migration response must not be accepted on that channel.
+    if (first === "changed signing identity") gatewayKeys = generateFederationIdentityKeyPair();
     await client.startAfterLeaseAcquired("client", configure(false));
+    if (first === "changed signing identity") {
+      expect(client.migrationFailed).toBe(true);
+      await vi.waitFor(() => expect(client.client).toBeUndefined());
+      await expect(client.connectClient(gateway.listenUrl)).rejects.toThrow("migration failed");
+      expect(client.pwf3Session).toBeUndefined();
+      return;
+    }
     expect(client.migratedGateway?.id, client.lastConnectionError).toBe("gateway_one");
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
     const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });

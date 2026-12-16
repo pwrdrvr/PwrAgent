@@ -43,6 +43,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   type Output = { id?: string; seq: number; queued: Uint8Array[]; size: number };
   const sessions = new Map<Session, {
     link: EnvelopeLink;
+    legacy: boolean;
     navigation: Pwf3NavigationBridge;
     directory: PeerDirectoryPublisher;
     tunnels: Map<number, Tunnel>;
@@ -57,8 +58,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     return state;
   };
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
-    const { link, navigation } = get(session);
-    if (!await navigation.handle(frame, signal) && !await link.handle(frame, signal)) {
+    const { link, navigation, legacy } = get(session);
+    if (!await navigation.handle(frame, signal) && (!legacy || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
   });
@@ -68,7 +69,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const streams = policy.attachStreams(async (session, event, signal) => {
     const { terminals, tunnels } = get(session);
     const peer = session.peer!;
-    if (!host.full(peer)) throw new Error("Remote stream denied");
+    if (!get(session).legacy || !host.full(peer)) throw new Error("Remote stream denied");
     const { streamId } = event;
     if (event.frameType === 1 || event.frameType === 2) {
       const output = get(session).outputs.get(streamId);
@@ -122,7 +123,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         existing.socket.write(event.bytes, error => error ? reject(error) : resolve()));
     } else if (event.frameType !== 5) throw new Error("Unknown TCP stream");
   }, session => async (size, _digest, offset) => {
-    const allowed = () => host.full(session.peer!) && host.permissions().filePush;
+    const allowed = () => get(session).legacy && host.full(session.peer!) && host.permissions().filePush;
     if (!allowed() || offset || size > 4 * 1024 * 1024) throw new Error("Blob transfer denied");
     const chunks: Buffer[] = [];
     return {
@@ -141,14 +142,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   function attach(session: Session, callbacks?: Callbacks) {
     const peer = session.peer!;
     const capabilities = host.capabilities(peer, !!callbacks);
-    if (!capabilities || session.signal.aborted) throw new Error("No authenticated application grant");
-    const link = new EnvelopeLink(session, capabilities, callbacks ?? host.callbacks(peer), streams.blobs);
-    const inventory = () => host.directory(peer).map(entry);
+    // A new SAS/CPace pin has no authenticated legacy capability list. Keep
+    // it out of the router, including all implicit relay and mutation rights.
+    if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
+    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs);
+    const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = new LiveCollections({
       index: async signal => {
         signal.throwIfAborted();
-        if (!host.full(peer) || !capabilities.includes("thread_navigation")) throw new Error("Navigation denied");
+        if (!host.full(peer) || !capabilities?.includes("thread_navigation")) throw new Error("Navigation denied");
         return loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true });
       },
       origin: (backend, id) => origins.get(backend, id),
@@ -158,12 +161,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     });
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
-    sessions.set(session, { link, navigation, directory, tunnels: new Map(), terminals: new Map(),
+    sessions.set(session, { link, legacy: !!capabilities, navigation, directory, tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), receivers: new Map(), upstream: !!callbacks });
-    const old = byPeer.get(peer);
-    byPeer.set(peer, session);
-    old?.close();
-    const connection = callbacks ? undefined : { ...link.client, peerId: peer };
+    if (capabilities) {
+      const old = byPeer.get(peer);
+      byPeer.set(peer, session);
+      old?.close();
+    }
+    const connection = callbacks || !capabilities ? undefined : { ...link.client, peerId: peer };
     session.signal.addEventListener("abort", () => {
       sessions.delete(session);
       if (byPeer.get(peer) === session) byPeer.delete(peer);
@@ -277,7 +282,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     },
     update(peer: string, peers: FederationPeerSummary[]) {
       for (const [session, { directory }] of sessions) {
-        if (session.peer !== peer) continue;
+        if (byPeer.get(peer) !== session) continue;
         const previous = directory.snapshot().peers;
         for (const row of peers) {
           const old = previous.get(row.id);

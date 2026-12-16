@@ -6264,9 +6264,11 @@ export class DesktopFederationRuntime {
                 const pin = gatewayPin(peer.id, peer.pinnedPublicKeyPem);
                 let scopes = 1n;
                 if (peer.permissionRole === "full") {
-                  if (permissions.remoteShells) scopes |= 64n;
-                  if (permissions.portForwarding) scopes |= 128n;
-                  if (permissions.filePush || permissions.filePull) scopes |= 512n;
+                  if (peer.capabilities.includes("thread_detail")) scopes |= 2n;
+                  if (permissions.remoteShells && peer.capabilities.includes("remote_pty")) scopes |= 64n;
+                  if (permissions.portForwarding && peer.capabilities.includes("service_forward_v2")) scopes |= 128n;
+                  if (permissions.filePush && (peer.capabilities.includes("file_push")
+                    || peer.capabilities.includes("turn_input_blobs"))) scopes |= 512n;
                 }
                 pins.set(peer.id, { ...pin, scopes });
               } catch {
