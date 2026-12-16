@@ -41,6 +41,7 @@ it("lists one outline row per prompt and shows the running and failed turns", ()
   }));
   const rail = view.getByRole("button", { name: /Turn outline, 4 turns/ });
   act(() => rail.focus());
+  fireEvent.keyDown(rail, { key: "ArrowDown" });
   const items = view.container.querySelectorAll(".turn-outline__item");
   expect([...items].map(item => item.querySelector(".turn-outline__text")?.textContent)).toEqual([
     "Prompt 0", "Prompt 1", "Prompt 2", "Prompt 3",
@@ -73,11 +74,66 @@ it("jumps to a prompt the windowed transcript has not mounted or measured", () =
   const view = render(list(entries));
   expect(view.container.querySelector("[data-windowed]")).not.toBeNull();
   expect(view.container.querySelector('[data-entry-id="prompt-0"]')).toBeNull();
-  act(() => view.getByRole("button", { name: /Turn outline, 150 turns/ }).focus());
+  const rail = view.getByRole("button", { name: /Turn outline, 150 turns/ });
+  act(() => rail.focus());
+  fireEvent.keyDown(rail, { key: "ArrowDown" });
   const first = view.container.querySelector<HTMLButtonElement>(".turn-outline__item")!;
   act(() => fireEvent.click(first));
   expect(view.container.querySelector('[data-entry-id="prompt-0"]')).not.toBeNull();
   expect(first.getAttribute("aria-current")).toBe("true");
+});
+
+it("closes the outline when the pointer leaves after a mouse click", () => {
+  vi.useFakeTimers();
+  try {
+    const view = render(list(conversation(3)));
+    const nav = view.container.querySelector<HTMLElement>(".turn-outline")!;
+    const rail = view.container.querySelector<HTMLButtonElement>(".turn-outline__rail")!;
+    const panel = () => view.container.querySelector(".turn-outline__panel")!;
+    fireEvent.pointerEnter(nav, { pointerType: "mouse" });
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(panel().hasAttribute("hidden")).toBe(false);
+    // Chromium focuses a clicked button; that focus is not the keyboard's.
+    act(() => rail.focus());
+    fireEvent.click(rail, { detail: 1, clientY: 0 });
+    fireEvent.pointerLeave(nav, { pointerType: "mouse" });
+    act(() => { vi.advanceTimersByTime(600); });
+    expect(panel().hasAttribute("hidden")).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("drops a jump's landing check once the reader scrolls or jumps again", () => {
+  const view = render(list(conversation(3)));
+  const scroller = view.container.querySelector<HTMLElement>(".transcript-list__items")!;
+  const writes: number[] = [];
+  let top = 0;
+  Object.defineProperty(scroller, "scrollTop", { configurable: true, get: () => top, set: (value: number) => { top = value; writes.push(value); } });
+  const rail = view.container.querySelector<HTMLButtonElement>(".turn-outline__rail")!;
+  const item = (index: number) => view.container.querySelectorAll<HTMLButtonElement>(".turn-outline__item")[index]!;
+  act(() => rail.focus());
+  fireEvent.keyDown(rail, { key: "ArrowDown" });
+
+  // Uncorrected, the settle pass moves the pane once the scroll ends.
+  act(() => fireEvent.click(item(0)));
+  const afterJump = writes.length;
+  fireEvent(scroller, new Event("scrollend"));
+  expect(writes.length).toBeGreaterThan(afterJump);
+
+  // The reader's wheel cancels the pending check.
+  act(() => fireEvent.click(item(1)));
+  const afterSecondJump = writes.length;
+  fireEvent.wheel(scroller, { deltaY: 40 });
+  fireEvent(scroller, new Event("scrollend"));
+  expect(writes.length).toBe(afterSecondJump);
+
+  // So does a newer jump: only its own check runs.
+  act(() => fireEvent.click(item(0)));
+  act(() => fireEvent.click(item(2)));
+  const beforeSettle = writes.length;
+  fireEvent(scroller, new Event("scrollend"));
+  expect(writes.length).toBe(beforeSettle + 1);
 });
 
 it("draws the New line above the first row after the watermark and keeps it as rows arrive", () => {

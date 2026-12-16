@@ -38418,7 +38418,9 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 .turn-outline {
   position: absolute;
   top: 50%;
-  right: 6px;
+  /* Clear of the scroller's scrollbar: the same 16px strip TranscriptList
+     treats as scrollbar on pointer down. */
+  right: 16px;
   /* Above the fades (2) and the scroller's pinned rows (3-6), level with the
      jump-to-latest button, which sits bottom-centre and never meets it. */
   z-index: 7;

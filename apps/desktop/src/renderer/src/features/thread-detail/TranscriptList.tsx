@@ -1858,9 +1858,17 @@ export function TranscriptList(props: TranscriptListProps) {
   // A windowed transcript mounts an unmeasured prompt first (`reveal` scrolls
   // to its estimated offset); the rows measured on the way can still move
   // it, so the landing is checked once more when the scroll settles.
+  // At most one jump's landing check is pending. A newer jump, the reader's
+  // own scrolling, or leaving the thread cancels it, so it never pulls the
+  // pane back to a turn the reader has moved on from.
+  const cancelTurnJumpSettleRef = useRef<() => void>(undefined);
+  useLayoutEffect(() => () => {
+    cancelTurnJumpSettleRef.current?.();
+  }, [props.threadId]);
   const jumpToTurn = useEventCallback((turn: TurnOutlineItem) => {
     const container = scrollContainerRef.current;
     if (!container) return;
+    cancelTurnJumpSettleRef.current?.();
     disableBottomGlue();
     readingAnchor.clear();
     const smooth = !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -1869,16 +1877,24 @@ export function TranscriptList(props: TranscriptListProps) {
         transcriptItemBox(row).getBoundingClientRect().top
         - container.getBoundingClientRect().top
         - TURN_JUMP_TOP_INSET_PX;
-      // `fallback` is read only when `settle` runs, after it is assigned.
-      const settle = () => {
+      const inputs = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+      // `fallback` is read only when `cancel` runs, after it is assigned.
+      const cancel = () => {
         container.removeEventListener("scrollend", settle);
+        for (const input of inputs) container.removeEventListener(input, cancel, { capture: true });
         window.clearTimeout(fallback);
+        if (cancelTurnJumpSettleRef.current === cancel) cancelTurnJumpSettleRef.current = undefined;
+      };
+      const settle = () => {
+        cancel();
         if (!row.isConnected) return;
         const drift = offset();
         if (Math.abs(drift) > 1) container.scrollTop += drift;
       };
       container.addEventListener("scrollend", settle);
+      for (const input of inputs) container.addEventListener(input, cancel, { capture: true, passive: true });
       const fallback = window.setTimeout(settle, TURN_JUMP_SETTLE_MS);
+      cancelTurnJumpSettleRef.current = cancel;
       const top = container.scrollTop + offset();
       if (smooth && typeof container.scrollTo === "function") {
         container.scrollTo({ top, behavior: "smooth" });

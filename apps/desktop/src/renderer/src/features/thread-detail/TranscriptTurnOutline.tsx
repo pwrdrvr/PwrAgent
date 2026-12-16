@@ -71,6 +71,21 @@ function rowBox(row: HTMLElement): { top: number; bottom: number } {
   return first && last ? { top: first.top, bottom: last.bottom } : { top: 0, bottom: 0 };
 }
 
+/**
+ * Whether keyboard focus is inside the outline. A mouse click focuses the
+ * rail or a row too, and that focus must not hold the list open over the
+ * transcript once the pointer leaves.
+ */
+function keyboardFocusWithin(root: HTMLElement | null): boolean {
+  const active = root?.ownerDocument.activeElement;
+  if (!root || !active || !root.contains(active)) return false;
+  try {
+    return active.matches(":focus-visible");
+  } catch {
+    return false;
+  }
+}
+
 function formatTurnTime(time: number | undefined): string | undefined {
   if (time === undefined) return undefined;
   const date = new Date(time);
@@ -292,11 +307,15 @@ export const TranscriptTurnOutline = memo(function TranscriptTurnOutline({
       onPointerLeave={() => {
         clearTimeout(openTimer.current);
         closeTimer.current = setTimeout(() => {
-          if (!rootRef.current?.contains(rootRef.current.ownerDocument.activeElement)) setOpen(false);
+          if (!keyboardFocusWithin(rootRef.current)) setOpen(false);
         }, CLOSE_GRACE_MS);
       }}
-      onFocus={() => {
+      onFocus={(event) => {
         setFocusWithin(true);
+        // Keyboard arrival opens the list; a click's focus leaves it to the
+        // hover, and focus moving between the rail and rows changes nothing.
+        if (rootRef.current?.contains(event.relatedTarget as Node | null)) return;
+        if (!keyboardFocusWithin(rootRef.current)) return;
         clearTimeout(closeTimer.current);
         setOpen(true);
       }}

@@ -19,9 +19,9 @@ async function render(page: Page, width: number) {
   await page.evaluate(() => new Promise(requestAnimationFrame));
 }
 
-test("the rail never covers a message or narrows the transcript, and hides below 1020px", async ({ page }) => {
+test("the rail never covers a message, the scrollbar strip or the transcript's width, and hides below 1040px", async ({ page }) => {
   await open(page, "dark");
-  for (const width of [650, 860, 1019, 1020, 1100, 1300]) {
+  for (const width of [650, 860, 1039, 1040, 1100, 1300]) {
     await render(page, width);
     const report = await page.evaluate(() => {
       const rail = document.querySelector(".turn-outline__rail")?.getBoundingClientRect();
@@ -40,10 +40,13 @@ test("the rail never covers a message or narrows the transcript, and hides below
         padding: getComputedStyle(document.querySelector(".transcript-list__items")!).paddingRight,
         rail: Boolean(rail),
         inside: rail ? rail.left >= list.left && rail.right <= list.right && rail.top >= list.top && rail.bottom <= list.bottom : true,
+        // TranscriptList treats the scroller's right 16px as its scrollbar.
+        clearOfScrollbar: rail ? rail.right <= list.right - 16 : true,
         overlaps,
       };
     });
-    expect(report.rail, `rail at ${width}px`).toBe(width >= 1020);
+    expect(report.rail, `rail at ${width}px`).toBe(width >= 1040);
+    expect(report.clearOfScrollbar, `rail clear of the scrollbar at ${width}px`).toBe(true);
     expect(report.padding, `scroller padding at ${width}px`).toBe("12px");
     expect(report.inside, `rail inside the pane at ${width}px`).toBe(true);
     expect(report.overlaps, `messages under the rail at ${width}px`).toEqual([]);
@@ -55,6 +58,7 @@ for (const theme of ["dark", "light"] as const) {
     await open(page, theme);
     await render(page, 1100);
     await page.locator(".turn-outline__rail").focus();
+    await page.keyboard.press("ArrowDown");
     const panel = page.locator(".turn-outline__panel");
     await expect(panel).toBeVisible();
     await expect(page.locator(".turn-outline__item")).toHaveCount(12);

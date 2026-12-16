@@ -44,12 +44,13 @@ export const TURN_OUTLINE_PREVIEW_CHARS = 140;
 /**
  * The narrowest pane whose gutter beside the chat column holds the rail:
  * `--chat-column-max` (940px) plus the scroller's 16px/12px padding leaves
- * 40px on the right at this width, the rail's 6px inset and 24px button with
- * room to spare. Narrower panes (the 650px layout included) render no
- * outline. The rail never takes width from the transcript: a narrower
- * scroller reflows every row, and that moved a restored reading position.
+ * 48px on the right at this width, room for the rail's 16px scrollbar
+ * clearance, its 24px button and a margin. Narrower panes (the 650px layout
+ * included) render no outline. The rail never takes width from the
+ * transcript: a narrower scroller reflows every row, and that moved a
+ * restored reading position.
  */
-export const TURN_OUTLINE_MIN_PANE_PX = 1020;
+export const TURN_OUTLINE_MIN_PANE_PX = 1040;
 
 export type TurnOutlinePlacement = "gutter" | "hidden";
 
