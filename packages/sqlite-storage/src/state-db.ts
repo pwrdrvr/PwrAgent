@@ -3358,7 +3358,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
     db.exec(ASSIGNED_AGENT_SCHEMA);
-    if (tableExists(db, "threads") && !tableExists(db, "task_handoffs")) db.exec(TASK_HANDOFF_SCHEMA);
+    if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
+      db.exec(TASK_HANDOFF_SCHEMA);
+    }
     if (!tableColumnExists(db, "assigned_waiters", "caller")) {
       db.exec("ALTER TABLE assigned_waiters ADD COLUMN caller TEXT");
     }
@@ -4997,6 +4999,7 @@ function tableColumnExists(
   tableName:
     | "app_runtime_instances"
     | "assigned_waiters"
+    | "task_handoffs"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5112,6 +5115,7 @@ function readTableInfo(
   tableName:
     | "app_runtime_instances"
     | "assigned_waiters"
+    | "task_handoffs"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5140,6 +5144,8 @@ function readTableInfo(
       }>;
     case "assigned_waiters":
       return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
+    case "task_handoffs":
+      return db.prepare("PRAGMA table_info(task_handoffs)").all() as Array<{ name: string }>;
     case "app_runtime_instances":
       return db.prepare("PRAGMA table_info(app_runtime_instances)").all() as Array<{
         name: string;

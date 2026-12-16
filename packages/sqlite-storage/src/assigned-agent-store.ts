@@ -31,17 +31,24 @@ export const ASSIGNED_AGENT_SCHEMA = `
 `;
 
 // An expression index on threads.payload dirties a page even for a seen
-// watermark. Project only the parent key when it changes. Read titles and
-// other task metadata from the authoritative overlay at query time.
+// watermark. Project the parent key including its turn so a reused worker
+// never scans sibling overlays. Read titles from the overlay at query time.
 export const TASK_HANDOFF_SCHEMA = `
   DROP INDEX IF EXISTS task_handoff;
+  -- Replace the earlier thread-only projection from authoritative overlays.
+  DROP TRIGGER IF EXISTS task_handoff_insert;
+  DROP TRIGGER IF EXISTS task_handoff_update;
+  DROP TRIGGER IF EXISTS task_handoff_delete;
+  DROP VIEW IF EXISTS task_handoff_source;
+  DROP TABLE IF EXISTS task_handoffs;
   CREATE TABLE task_handoffs (
-    child TEXT PRIMARY KEY, parent_backend TEXT NOT NULL, parent_thread TEXT NOT NULL
+    child TEXT PRIMARY KEY, parent_backend TEXT NOT NULL, parent_thread TEXT NOT NULL, parent_turn TEXT
   ) WITHOUT ROWID;
-  CREATE INDEX task_handoff_parent ON task_handoffs(parent_backend, parent_thread);
+  CREATE INDEX task_handoff_parent ON task_handoffs(parent_backend, parent_thread, parent_turn);
   CREATE VIEW task_handoff_source AS
     SELECT thread_id AS child, json_extract(payload, '$.handoffOrigin.sourceBackend') AS parent_backend,
-      json_extract(payload, '$.handoffOrigin.sourceThreadId') AS parent_thread
+      json_extract(payload, '$.handoffOrigin.sourceThreadId') AS parent_thread,
+      json_extract(payload, '$.handoffOrigin.sourceTurnId') AS parent_turn
     FROM threads WHERE json_valid(payload) AND parent_backend IS NOT NULL AND parent_thread IS NOT NULL;
   INSERT INTO task_handoffs SELECT * FROM task_handoff_source;
   CREATE TRIGGER task_handoff_insert AFTER INSERT ON threads BEGIN
@@ -84,12 +91,12 @@ export class AssignedAgentStore {
   }
 
   private writable(agent: AssignedAgent) {
-    const waiters = this.state.raw.prepare("SELECT ticket, pid FROM assigned_waiters WHERE agent = ?")
-      .all(agent.id) as { ticket: number; pid: number }[];
-    for (const waiter of waiters) {
-      if (this.alive(waiter.pid)) throw new Error("Assigned agent has pending work");
-      this.release(waiter.ticket);
-    }
+    // Both callers hold the writer lock. Check all owners before deleting
+    // anything so a live ticket never causes speculative queue writes.
+    const owners = this.state.raw.prepare("SELECT DISTINCT pid FROM assigned_waiters WHERE agent = ?")
+      .pluck().all(agent.id) as number[];
+    if (owners.some((pid) => this.alive(pid))) throw new Error("Assigned agent has pending work");
+    if (owners.length) this.state.raw.prepare("DELETE FROM assigned_waiters WHERE agent = ?").run(agent.id);
   }
 
   upsert(input: AgentDefinition) {
@@ -269,11 +276,10 @@ export class AssignedAgentStore {
         UNION ALL
         SELECT COALESCE(e.parent_backend,h.parent_backend), COALESCE(e.parent_thread,h.parent_thread),
           CASE WHEN e.id IS NOT NULL THEN json_extract(e.metadata, '$.parent.turnId')
-            ELSE json_extract(o.payload, '$.handoffOrigin.sourceTurnId') END, p.depth+1
+            ELSE h.parent_turn END, p.depth+1
         FROM path p
         LEFT JOIN task_edges e ON e.id=json_array(p.b,p.t,p.turn)
         LEFT JOIN task_handoffs h ON e.id IS NULL AND h.child=p.b||':'||p.t
-        LEFT JOIN threads o ON o.thread_id=h.child
         WHERE p.depth<48 AND (e.id IS NOT NULL OR h.child IS NOT NULL)
       )
       SELECT b AS backend, t AS threadId, turn AS turnId, e.metadata,
@@ -344,9 +350,11 @@ export class AssignedAgentStore {
           FROM work w JOIN task_edges e ON e.parent_backend=w.b AND e.parent_thread=w.t
           AND json_extract(e.metadata,'$.parent.turnId')=w.turn
         UNION SELECT w.origin,json_extract(payload,'$.backend'),json_extract(payload,'$.threadId'),NULL
-          FROM work w JOIN task_handoffs h ON h.parent_backend=w.b AND h.parent_thread=w.t
+          FROM work w JOIN task_handoffs h ON h.parent_backend=w.b AND h.parent_thread=w.t AND w.turn IS NULL
           JOIN threads ON thread_id=h.child
-          AND (w.turn IS NULL OR json_extract(payload,'$.handoffOrigin.sourceTurnId')=w.turn)
+        UNION SELECT w.origin,json_extract(payload,'$.backend'),json_extract(payload,'$.threadId'),NULL
+          FROM work w JOIN task_handoffs h ON h.parent_backend=w.b AND h.parent_thread=w.t AND h.parent_turn=w.turn
+          JOIN threads ON thread_id=h.child
       )
       SELECT origin, COUNT(*) AS tasks,
         SUM(CASE WHEN json_extract(e.metadata,'$.status') IN ('failed','error','timeout') THEN 1 ELSE 0 END) AS failed
@@ -383,9 +391,11 @@ export class AssignedAgentStore {
 
   private readLineage(selection: TaskActor, title: string, describe: DescribeTask, options: LineageOptions) {
     const now = Date.now();
-    const allTurns = options.includeContext && !options.latest && !selection.turnId;
-    const turns = options.includeContext ? this.assignedTurns(selection, allTurns ? -1 : 32) : [];
-    const recent = turns.slice(0, 32);
+    // The desktop and MCP share the same whole-thread accounting. Caller
+    // context and the recent-turn picker are only available on the desktop.
+    const allTurns = !options.latest && !selection.turnId;
+    const turns = allTurns || options.includeContext ? this.assignedTurns(selection, allTurns ? -1 : 32) : [];
+    const recent = options.includeContext ? turns.slice(0, 32) : [];
     const root = options.latest && recent[0] ? recent[0].child : selection;
     const path = options.includeContext ? this.callerPath(root, describe, now) : this.ownTurn(root);
     if (options.includeContext && root.turnId && path[0]?.roleSlug && !recent.some((edge) => edge.child.turnId === root.turnId)) {
@@ -404,9 +414,11 @@ export class AssignedAgentStore {
           FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t
             AND json_extract(e.metadata, '$.parent.turnId')=f.turn
         UNION SELECT json_extract(payload, '$.backend'), json_extract(payload, '$.threadId'), NULL
-          FROM family f JOIN task_handoffs h ON h.parent_backend=f.b AND h.parent_thread=f.t
+          FROM family f JOIN task_handoffs h ON h.parent_backend=f.b AND h.parent_thread=f.t AND f.turn IS NULL
           JOIN threads ON thread_id=h.child
-            AND (f.turn IS NULL OR json_extract(payload, '$.handoffOrigin.sourceTurnId')=f.turn)
+        UNION SELECT json_extract(payload, '$.backend'), json_extract(payload, '$.threadId'), NULL
+          FROM family f JOIN task_handoffs h ON h.parent_backend=f.b AND h.parent_thread=f.t AND h.parent_turn=f.turn
+          JOIN threads ON thread_id=h.child
       )
       SELECT e.metadata FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t AND f.turn IS NULL
       UNION ALL
@@ -414,14 +426,14 @@ export class AssignedAgentStore {
         AND json_extract(e.metadata, '$.parent.turnId')=f.turn
       UNION ALL
       SELECT json_object(
-        'parent', json_object('backend', f.b, 'threadId', f.t, 'turnId', json_extract(payload, '$.handoffOrigin.sourceTurnId')),
+        'parent', json_object('backend', h.parent_backend, 'threadId', h.parent_thread, 'turnId', h.parent_turn),
         'child', json_object('backend', json_extract(payload, '$.backend'), 'threadId', json_extract(payload, '$.threadId')),
         'title', json_extract(payload, '$.handoffOrigin.taskTitle'), 'startedByLabel', json_extract(payload, '$.handoffOrigin.sourceTitle'),
         'startedAt', json_extract(payload, '$.handoffOrigin.createdAt'), 'status', 'handoff', 'model', json_extract(payload, '$.model')
-      ) FROM family f JOIN task_handoffs h ON h.parent_backend=f.b AND h.parent_thread=f.t
+      ) FROM family f JOIN task_handoffs h ON h.child=f.b||':'||f.t
       JOIN threads ON thread_id=h.child
-        AND (f.turn IS NULL OR json_extract(payload, '$.handoffOrigin.sourceTurnId')=f.turn)
-    `).pluck().all(root.backend, root.threadId, root.turnId ?? null) as string[];
+      WHERE f.turn IS NULL AND h.child!=?
+    `).pluck().all(root.backend, root.threadId, root.turnId ?? null, root.backend + ":" + root.threadId) as string[];
     const edges = rows.map((data) => {
       const edge = JSON.parse(data) as TaskEdge;
       if (edge.status === "handoff") {
@@ -440,6 +452,7 @@ export class AssignedAgentStore {
       finishedAt: info.status === "active" ? undefined : info.updatedAt ?? startedAt,
     };
     const dispatches = allTurns ? turns.reverse() : [];
+    if (!options.includeContext) for (const edge of dispatches) delete edge.startedByLabel;
     this.attachRuns([...path, ...edges, ...dispatches]);
     let costs = new Map<string, TaskPrice>();
     const tree = taskLineage(root, title, edges, now, (tasks) => {

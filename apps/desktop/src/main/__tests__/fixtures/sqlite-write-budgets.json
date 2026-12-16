@@ -1,4 +1,5 @@
 {
+  "assigned-edit-recovery": {"commits": 1, "note": "Edit a role after its owner abandoned 16 tickets", "observedWalBytes": 16480, "rowsChanged": 17, "statements": 2},
   "assigned-waiter-recovery": {"commits": 1, "note": "Retire 100 abandoned tickets before admitting a live owner", "observedWalBytes": 28840, "rowsChanged": 100, "statements": 1},
   "assigned-recovery": {"commits": 1, "note": "Reconcile one dead owner's running task on demand", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},
   "assigned-handoff": {"commits": 1, "note": "Record an ordinary handoff and its parent lookup in one overlay commit", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},

@@ -173,6 +173,18 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       expect(all).toMatchObject({ tasks: 5, agents: 2, root: { children: [
         { turnId: "1", children: [] }, { turnId: "2", children: [{ title: "Review" }] }, { turnId: "3", children: [] },
       ] } });
+      // A singleton asking about its own thread must see the same work,
+      // including known turn charges before a thread summary is available.
+      const self = await router.handleMcpToolCall({ ...actor, ...worker, tool: "task_lineage_get", args: {} });
+      expect.soft(self.structuredContent).toMatchObject({
+        tasks: 5, agents: 2, totalCostMicros: 600000, partial: true,
+        root: { children: [{ turnId: "1" }, { turnId: "2" }, { turnId: "3" }] },
+      });
+      expect(self.structuredContent).not.toHaveProperty("ancestors");
+      expect(self.structuredContent).not.toHaveProperty("turns");
+      expect(self.structuredContent).toHaveProperty("root.children", expect.not.arrayContaining([
+        expect.objectContaining({ startedByLabel: expect.any(String) }),
+      ]));
       const fromChild = host.assignedAgents!.lineage({ backend: "codex", threadId: "child" }, {});
       expect.soft(fromChild).toMatchObject({
         tasks: 1, ancestors: [{ threadRef: { threadId: "manager" } }, { turnId: "2", roleSlug: "lead" }],
@@ -287,6 +299,43 @@ it("preserves a singleton across profile reopens and fences mutation behind othe
     vi.unstubAllEnvs();
     first.close();
     second.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("checks each owner once and retires a dead queue in one statement when editing a role", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("assigned-edit-");
+  const db = StateDb.open(dbPath);
+  try {
+    const alive = vi.fn((pid: number) => pid === process.pid);
+    const store = new AssignedAgentStore(db, alive);
+    const definition = { ...role, toolAllowlist: [] };
+    const lead = store.upsert(definition);
+    const other = store.upsert({ ...definition, slug: "other" });
+    const unrelated = store.enqueue(other.id);
+    db.raw.transaction(() => {
+      for (let i = 0; i < 16; i++) store.enqueue(lead.id);
+      db.raw.prepare("UPDATE assigned_waiters SET pid=0 WHERE agent=?").run(lead.id);
+    })();
+    const live = store.enqueue(lead.id);
+    const refusal = await measureSqliteWrites(() => {
+      expect(() => store.delete(lead)).toThrow("pending");
+    });
+    expect.soft(alive.mock.calls.length).toBeLessThanOrEqual(2);
+    expect.soft(refusal.writes.preparedDmlAttempts).toBe(0);
+    store.release(live);
+    alive.mockClear();
+    const { writes } = await measureSqliteWrites(() => store.upsert({ ...definition, name: "Planner" }));
+    expect.soft(alive).toHaveBeenCalledTimes(1);
+    expect.soft(writes.statements).toBe(2);
+    expect(db.raw.prepare("SELECT ticket FROM assigned_waiters").pluck().all()).toEqual([unrelated]);
+    expectSqliteWriteBudget({
+      scenario: "assigned-edit-recovery", note: "Edit a role after its owner abandoned 16 tickets", writes,
+    });
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
     removeTempStateDbDir(tempDir);
   }
 });
@@ -458,6 +507,80 @@ it("counts child charges once, excludes unrelated singleton turns and flags ambi
       root: { costMicros: 800, children: [{ costMicros: 50 }, { costMicros: 150 }] } });
     add("ambiguous", "another", null, 700);
     expect(read()).toMatchObject({ totalCostMicros: 201, partial: true });
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("backfills the source turn on old handoffs and follows reassignment without changing the parent thread", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-backfill-");
+  let db = StateDb.open(dbPath);
+  try {
+    const payload = (sourceTurnId: string) => JSON.stringify({
+      backend: "codex", threadId: "child", handoffOrigin: {
+        sourceBackend: actor.backend, sourceThreadId: actor.threadId, sourceTurnId, createdAt: 1,
+      },
+    });
+    db.raw.prepare("INSERT INTO threads(thread_id,payload) VALUES ('codex:child',?)").run(payload("before"));
+    // Simulate a profile with the earlier thread-only lookup.
+    db.raw.exec(`
+      DROP INDEX task_handoff_parent;
+      ALTER TABLE task_handoffs DROP COLUMN parent_turn;
+      CREATE INDEX task_handoff_parent ON task_handoffs(parent_backend, parent_thread);
+    `);
+    db.close();
+    db = StateDb.open(dbPath);
+    const store = new AssignedAgentStore(db, () => true);
+    const tasks = (turnId: string) => store.lineage({ ...actor, turnId }, "Work", () => ({ status: "idle" })).tasks;
+    expect([tasks("before"), tasks("after")]).toEqual([2, 1]);
+    db.raw.prepare("UPDATE threads SET payload=? WHERE thread_id='codex:child'").run(payload("after"));
+    expect([tasks("before"), tasks("after")]).toEqual([1, 2]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("reads only matching handoff payloads when one caller reuses a singleton across turns", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-handoff-scale-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const worker = { backend: actor.backend, threadId: "lead" };
+    const add = db.raw.prepare("INSERT INTO threads(thread_id, payload) VALUES (?, ?)");
+    const width = 16;
+    for (let i = 0; i < width; i++) {
+      const turnId = String(i);
+      store.start({ parent: actor, child: { ...worker, turnId }, title: "Work", startedAt: i, status: "completed" });
+      const threadId = "child-" + i;
+      add.run("codex:" + threadId, JSON.stringify({ backend: "codex", threadId,
+        handoffOrigin: { sourceBackend: "codex", sourceThreadId: "lead", sourceTurnId: turnId, createdAt: i } }));
+    }
+    // A single recursive CTE used to decode every sibling overlay twice
+    // per turn, even on a focused read. Count the actual payload accesses.
+    let reads = 0;
+    db.raw.function("read_overlay", (payload: string) => { reads++; return payload; });
+    db.raw.exec("CREATE TEMP VIEW threads AS SELECT thread_id, read_overlay(payload) AS payload FROM main.threads");
+    const describe = () => ({ status: "idle" });
+    const family = store.lineage(actor, "Caller", describe);
+    expect(family.tasks).toBe(1 + 2 * width);
+    expect(family.root.children.map((row) => row.children[0]?.threadRef.threadId))
+      .toEqual(family.root.children.map((row) => "child-" + row.turnId));
+    expect(reads).toBeGreaterThan(0);
+    expect.soft(reads).toBeLessThanOrEqual(12 * width);
+    reads = 0;
+    const focus = store.lineage({ ...worker, turnId: "0" }, "Work", describe);
+    expect(focus.tasks).toBe(2);
+    expect.soft(reads).toBeLessThanOrEqual(12);
+    reads = 0;
+    const empty = store.lineage({ ...worker, turnId: "other" }, "Other turn", describe);
+    expect(empty.tasks).toBe(1);
+    expect.soft(reads).toBe(0);
+    reads = 0;
+    const desktop = store.lineage(worker, "Work", describe, { includeContext: true, latest: true });
+    expect(desktop.turns?.map((turn) => turn.tasks)).toEqual(Array(width).fill(2));
+    expect(reads).toBeLessThanOrEqual(12 + width * 2);
   } finally {
     db.close();
     removeTempStateDbDir(tempDir);
