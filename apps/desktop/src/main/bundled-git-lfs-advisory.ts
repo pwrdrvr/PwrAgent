@@ -14,9 +14,9 @@ import { gitCommandPreference } from "./git-runtime";
  * an installed git-lfs does not, so `git push` there fails with an exit code
  * and a message about a repository "configured for Git LFS".
  *
- * Detection runs after the Git commands that can install those hooks, once per
- * working directory. A repository only the agent's own Git commands touch is
- * seen the next time PwrAgent itself runs one of them there; Settings → Git
+ * Detection runs after Git commands that can install those hooks until we find
+ * them for that working directory. If the agent's own Git installs the hooks,
+ * PwrAgent sees them on its next such command there. Settings → Git
  * carries the same warning for an operator who never hits this path.
  */
 export type BundledGitLfsAdvisory = (repositoryPath: string) => void;
@@ -51,17 +51,17 @@ export function noteBundledGitCommand(
 ): void {
   if (!publish || !cwd || inspected.has(cwd)) return;
   if (!args.some((arg) => HOOK_INSTALLING_COMMANDS.has(arg))) return;
-  // One entry per working directory PwrAgent has checked, cleared wholesale
-  // rather than grown without bound. A repeat check costs a few stats.
-  if (inspected.size > 256) inspected.clear();
-  inspected.add(cwd);
   try {
     // An operator running their own Git keeps their own Git LFS setup, and
     // PwrAgent's bundled filter is not configured for it.
     if (gitCommandPreference(env)) return;
     const repositoryPath = repositoryWithLfsHooks(cwd);
+    // A later command may install the hook. Until then, retry the cheap lookup.
+    if (!repositoryPath) return;
+    if (inspected.size >= 256) inspected.clear();
+    inspected.add(cwd);
     // The hooks' own test: `command -v git-lfs` against the operator's PATH.
-    if (!repositoryPath || installedGitLfs(env)) return;
+    if (installedGitLfs(env)) return;
     publish(repositoryPath);
   } catch {
     // An advisory must never fail the Git command that triggered it.

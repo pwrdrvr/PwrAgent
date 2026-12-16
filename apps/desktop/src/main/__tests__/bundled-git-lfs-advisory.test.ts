@@ -74,6 +74,26 @@ describe("bundled Git LFS advisory", () => {
     expect(advise).toHaveBeenLastCalledWith(repo.repository);
   });
 
+  it("warns on the first eligible command after LFS hooks appear in the same cwd", () => {
+    const advise = vi.fn();
+    setBundledGitLfsAdvisory(advise);
+    const { repository, env } = fixture({ hook: "" });
+    let warned = false;
+    for (const { args, hasHook } of [
+      { args: ["checkout", "main"], hasHook: false },
+      { args: ["add", "asset.bin"], hasHook: true },
+      { args: ["commit", "-m", "asset"], hasHook: true },
+    ]) {
+      if (hasHook && !warned) {
+        writeFileSync(path.join(repository, ".git", "hooks", "pre-push"), LFS_PRE_PUSH_HOOK);
+      }
+      noteBundledGitCommand(repository, args, env);
+      // With an empty bin on PATH, the first observed LFS hook warrants one warning.
+      warned ||= hasHook;
+      expect(advise.mock.calls, args[0]).toEqual(warned ? [[repository]] : []);
+    }
+  });
+
   it("stays silent when the operator has their own git-lfs", () => {
     const advise = vi.fn();
     setBundledGitLfsAdvisory(advise);
