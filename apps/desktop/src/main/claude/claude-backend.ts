@@ -2057,6 +2057,9 @@ export class ClaudeBackend {
         unsetNames: overlay?.secretNames,
       });
       current.envFileCleanup = claudeEnvFile?.cleanup;
+      if (!claudeEnvFile && overlay?.secretNames.length && process.platform !== "win32") {
+        throw new Error("Claude environment in Settings: could not prepare the environment that keeps vault keys out of Claude's commands.");
+      }
       const filteredTurnShellEnv = filterClaudeTurnShellEnvironment(config.shellEnvironment);
       const env = applySettingsEnvOverlay(claudeEnvironment({
         ...providerEnv,

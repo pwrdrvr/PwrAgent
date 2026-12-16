@@ -6,6 +6,7 @@ import path from "node:path";
 import type { Options, Query, SDKMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClaudeBackend } from "../claude/claude-backend";
+import { createClaudeEnvFile } from "../claude/claude-env-file";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import {
   resolveProviderEnvOverlay,
@@ -32,6 +33,11 @@ const BEDROCK: ProviderEnvOverlay = {
   ],
   customModels: [{ id: "us.anthropic.claude-opus-4-1-20250805-v1:0", label: "Opus 4.1 · Bedrock", contextWindow: 200000 }],
 };
+
+vi.mock("../claude/claude-env-file", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../claude/claude-env-file")>();
+  return { ...actual, createClaudeEnvFile: vi.fn(actual.createClaudeEnvFile) };
+});
 
 let root: string;
 beforeEach(async () => { root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-env-")); });
@@ -144,6 +150,19 @@ describe("Claude Settings environment", () => {
       expect(output).not.toContain(SECRET);
       expect(output).toContain("ANTHROPIC_BASE_URL=https://llm.corp.example");
       expect(readFileSync(envFile!, "utf8")).not.toContain(SECRET);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a turn whose vault rows it cannot unset for Claude's commands", async () => {
+    vi.mocked(createClaudeEnvFile).mockReturnValueOnce(undefined);
+    const { backend, launches } = harness({ overlay: () => BEDROCK });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await expect(backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] }))
+        .rejects.toThrow(/could not prepare the environment/);
+      expect(launches).toHaveLength(0);
     } finally {
       await backend.close();
     }

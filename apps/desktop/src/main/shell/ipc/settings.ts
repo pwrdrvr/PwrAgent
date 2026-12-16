@@ -2009,7 +2009,7 @@ export function registerSettingsIpcHandlers(
       const shellEnv = await service.resolveTerminalSpawnEnvAsync().catch(() => process.env);
       // A vault key row such as GEMINI_API_KEY bills Antigravity's turns to
       // that key, so the billing check sees the rows too.
-      const overlay = await service.resolveCheckProviderEnvOverlay("acp:antigravity");
+      const overlay = await service.resolveCheckProviderEnvOverlay("acp:antigravity").catch(() => undefined);
       const env = overlay ? overlay.applyTo(shellEnv) : shellEnv;
       return await getAntigravityBillingDetector().refresh({
         launch,

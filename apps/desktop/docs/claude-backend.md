@@ -69,8 +69,10 @@ resolution in
   2.1.332) drops names it reads as credentials (`…TOKEN`, `…KEY`, `…PASS…`,
   `…AUTH…`) but keeps `GITHUB_TOKEN` and other names such as `ROUTER_BEARER`,
   so the turn's `CLAUDE_ENV_FILE` also unsets every vault row before the
-  operator's own env file and the thread's environment run. Commands Claude
-  runs never inherit a vault value. Windows launches stage no
+  operator's own env file and the thread's environment run. A turn refuses
+  to start when that file cannot be staged. Only Bash tool commands source
+  it: hooks and stdio MCP servers (in turns and in helper launches) still
+  inherit a vault row the scrub keeps. Windows launches stage no
   `CLAUDE_ENV_FILE`, so there only the scrub applies.
 - A turn refuses to start when a row's vault key cannot be used. Every other
   launch applies all rows or none: helper launches (discovery, titles, the
