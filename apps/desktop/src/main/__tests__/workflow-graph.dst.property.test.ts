@@ -498,3 +498,26 @@ it("keeps the merge fence after a completed nested graph is popped", async () =>
   expect(result.failedStepRetry).toBeFalsy();
   expect(() => f.engine().retry(f.latest(), actor, "entry")).toThrow(/unsafe/i);
 });
+
+it("persists script inference admission before a timeout and replaces the estimate without double charging", async () => {
+  for (const final of [false, true]) {
+    const pending = Promise.withResolvers<void>();
+    const estimate = { estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 };
+    const measured = { estimatedMicros: 0, measuredMicros: 312, tokens: 150 };
+    const f = fixture([graph({ id: "work", timeoutMs: 1000, type: "script", slug: "infer", inference: "bounded",
+      pin: { revision: "a".repeat(64) } })], {
+      action: async (_node, _args, _signal, _accepted, _step, _origin, spend) => {
+        spend(estimate);
+        if (final) spend(measured);
+        return pending.promise;
+      },
+      sleep: async () => undefined,
+    });
+    expect(await f.run()).toMatchObject({ status: "failed", error: "timeout" });
+    const receipt = f.latest().frames[0]!.step!.accounting;
+    expect(receipt).toEqual([expect.objectContaining({ ...(final ? measured : estimate), units: 0 })]);
+    pending.resolve();
+    await pending.promise;
+    expect(f.latest().frames[0]!.step!.accounting).toEqual(receipt);
+  }
+});

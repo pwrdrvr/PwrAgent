@@ -102,7 +102,7 @@ export type WorkflowPorts = {
   accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; estimatedMicros: number; tokens: number };
   action: (
     node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
-    accepted: (turn: WorkflowActor) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
+    accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
     reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
@@ -184,24 +184,31 @@ async function dispatch(
     const { template, selector, backend, model, reasoningEffort } = action;
     receipt.requested = { template, selector, backend, model, reasoningEffort };
   }
+  // A timeout can close the step before action() settles. Attach the single
+  // receipt at admission and update it in place as actual costs arrive.
+  let index: number | undefined;
+  const attach = () => index ??= accounting.push(receipt) - 1;
   let value: unknown;
   try {
-    value = await ports.action(action, args, signal, (turn) => {
-      if (ports.accounting) receipt.estimatedMicros = ports.accounting(action).estimatedMicros;
+    value = await ports.action(action, args, signal, (turn, effective) => {
+      if (ports.accounting) Object.assign(receipt, ports.accounting(action), { units: 0 });
+      if (effective && receipt.requested) receipt.requested.effective = effective;
       receipt.turn = turn;
-      const index = accounting.push(receipt) - 1;
-      admitted(step, index);
-    }, step, origin, usage => Object.assign(receipt, usage));
+      admitted(step, attach());
+    }, step, origin, usage => {
+      Object.assign(receipt, usage);
+      attach();
+    });
   } catch (error) {
     // A host may reject an already priced response at its post-call budget gate.
     const usage = !receipt.turn && ports.accounting?.(action);
-    if (usage && (usage.measuredMicros || usage.tokens)) accounting.push({ ...usage, units: 0 });
-    else if (!receipt.turn && (receipt.measuredMicros || receipt.tokens || action.type === "script" && receipt.estimatedMicros)) {
-      accounting.push(receipt);
+    if (usage && (usage.measuredMicros || usage.tokens)) {
+      Object.assign(receipt, usage, { units: 0 });
+      attach();
     }
     throw error;
   }
-  if (!receipt.turn) accounting.push(receipt);
+  attach();
   if (action.type !== "decision") {
     receipt.units = 1;
     if (ports.accounting) Object.assign(receipt, ports.accounting(action));
