@@ -679,8 +679,9 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
     expect(() => recovered.authorize(navigation, mutation, "turn_control")).toThrow();
     expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
+    const beforeRename = navigation.directory!.seq;
     const subscription = {
-      current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: navigation.directory!.seq },
+      current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },
       apply: async (state: number) => ({ state: state + 1, rangeRev: new Uint8Array(32) }),
       reset: vi.fn(),
     };
@@ -694,6 +695,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       id: "gateway_one", label: "Renamed", role: "gateway", status: "connected", capabilities: [],
     }]);
     await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed"));
+    expect(navigation.directory?.seq).toBe(beforeRename + 1n);
     expect(subscription.current.state).toBe(0);
     expect.soft(navigation.directory?.peers.has("temporary")).toBe(false);
     expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);

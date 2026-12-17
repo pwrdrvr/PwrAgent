@@ -203,6 +203,7 @@ export interface CollectionRead {
   known_rev?: Uint8Array;
   known_baseline?: { baseline_token: Uint8Array; range_rev: Uint8Array };
   resume_seq?: bigint;
+  resume_epoch?: bigint;
 }
 
 export function unsupportedInventoryScope({ collection_id: id, scope_params }: CollectionRead) {
@@ -228,6 +229,8 @@ interface PageMetadata extends WindowMetadata {
 export type CollectionResponse<T = DetCbor> = {
   collection_rev: Uint8Array;
   resume_seq: bigint;
+  metadata?: DetCbor;
+  resume_epoch?: bigint;
 } & (
   | { kind: "Unchanged" }
   | ({ kind: "RangeUnchanged" } & WindowMetadata)

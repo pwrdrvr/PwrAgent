@@ -3,6 +3,7 @@ import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { NavigationQueryPage, NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
+import { scopeDesktopApiToFederationTarget } from "../federation-desktop-api";
 import { getDesktopApi, type DesktopApi } from "../desktop-api";
 
 const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } };
@@ -133,4 +134,23 @@ it.each(["getNavigationQueryPage", "getNavigationSelectedDetail", "getNavigation
   const preload = Object.freeze(navigationBridgeReads(invoke));
   expect(await preload[key](request as never, "direct")).toEqual(page);
   expect(invoke).toHaveBeenCalledExactlyOnceWith({ method: "backend." + key, params: request }, "direct");
+});
+
+it("keeps owner identity and consumer leases across all three remote window reads", async () => {
+  const calls: unknown[] = [];
+  const api = navigationBridgeReads(async (request, consumer) => {
+    calls.push([request.params.federationTarget, consumer]);
+    return { ok: false, error: { code: WireErrorCode.ERR_SCOPE_DENIED, retryable: false } };
+  });
+  expose(Object.freeze(api));
+  const target = { scope: "remote", instanceId: "owner" } as const;
+  const scoped = scopeDesktopApiToFederationTarget(getDesktopApi(), target)!;
+  const selected = { protocol: 2, ref: { backend: "codex", threadId: "one" } } as const;
+  const denied = { code: WireErrorCode.ERR_SCOPE_DENIED };
+  await expect(scoped.getNavigationQueryPage!(request, "list")).rejects.toMatchObject(denied);
+  await expect(scoped.getNavigationSelectedDetail!(selected, "detail")).rejects.toMatchObject(denied);
+  await expect(scoped.getNavigationQueueProjection!(selected, "queue")).rejects.toMatchObject(denied);
+  const local = { scope: "local" } as const;
+  await expect(scoped.getNavigationQueryPage!({ ...request, federationTarget: local }, "local")).rejects.toMatchObject(denied);
+  expect(calls).toEqual([[target, "list"], [target, "detail"], [target, "queue"], [local, "local"]]);
 });

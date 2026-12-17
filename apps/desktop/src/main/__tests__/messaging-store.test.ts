@@ -1123,6 +1123,19 @@ describe("MessagingStore", () => {
       });
   });
 
+  it("resolves the signed delivery before selecting the newest matching callback", async () => {
+    const { store } = await createStore();
+    await store.upsertCallbackHandle(buildCallbackHandle({ nonce: "older" }));
+    await store.upsertCallbackHandle(buildCallbackHandle({
+      id: "callback-2", bindingId: "binding-2", nonce: "newer", updatedAt: 1100,
+    }));
+    const lookup = { actorId: "user-1", channel: buildBinding().channel, handle: "tg:short", now: 1500 };
+    expect((await store.resolveCallbackHandle({ ...lookup, nonce: "older" }))?.id).toBe("callback-1");
+    expect(await store.consumeCallbackNonce("callback-1", "older")).toBe(true);
+    expect(await store.resolveCallbackHandle({ ...lookup, nonce: "older" })).toBeUndefined();
+    expect((await store.resolveCallbackHandle(lookup))?.id).toBe("callback-2");
+  });
+
   it("fails callback handle resolution closed for wrong actor, channel, or expiry", async () => {
     const { store } = await createStore();
     await store.upsertCallbackHandle(buildCallbackHandle());

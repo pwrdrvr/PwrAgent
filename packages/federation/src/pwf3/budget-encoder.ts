@@ -17,7 +17,7 @@ export function validTotalHint(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
 }
 
-// Keys 1..9: tag, revision, sequence, range, token, rows, cursor, total, IDs.
+// Keys 1..10: tag, revision, sequence, range, token, rows, cursor, total, IDs, projection metadata.
 // Metadata is finalized after admission so the cursor covers only emitted rows.
 export function encodeCollectionPage(
   items: Iterable<DetCbor>,
@@ -50,7 +50,8 @@ export function encodeCollectionPage(
     const prefix = [
       encodeCbor(1), encodeCbor(responseTags.Page),
       encodeCbor(2), encodeCbor(meta.collection_rev),
-      encodeCbor(3), encodeCbor(meta.resume_seq),
+      encodeCbor(3), encodeCbor(meta.resume_epoch === undefined ? meta.resume_seq
+        : new Map([[1, meta.resume_epoch], [2, meta.resume_seq]])),
       encodeCbor(4), encodeCbor(meta.range_rev),
       encodeCbor(5), encodeCbor(meta.baseline_token),
       encodeCbor(6), Buffer.from(count < 24 ? [128 + count] : [152, count]),
@@ -64,12 +65,14 @@ export function encodeCollectionPage(
       check(validTotalHint(meta.total_hint));
       suffix.push(encodeCbor(8), encodeCbor(meta.total_hint));
     }
+    const metadata = meta.metadata === undefined ? [] : [encodeCbor(10), encodeCbor(meta.metadata)];
     // The map header and the string-table key each take one byte.
-    const overhead = [...prefix, ...suffix].reduce((sum, part) => sum + part.length, PWF3_HEADER_BYTES + 1);
+    const overhead = [...prefix, ...suffix, ...metadata].reduce((sum, part) => sum + part.length, PWF3_HEADER_BYTES + 1);
     if (overhead > headroom) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
     if (meta.string_table) {
       suffix.push(encodeCbor(9), encodeStringTable(meta.string_table, headroom - overhead - 1));
     }
+    suffix.push(...metadata);
     const map = Buffer.from([160 + 6 + suffix.length / 2]);
     return { ok: true, value: { bytes: Buffer.concat([map, ...prefix, ...rows, ...suffix]), count } };
   } catch (error) {
@@ -89,9 +92,15 @@ export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<Colle
       return data;
     }
     const tag = fields.get(1);
-    const seq = fields.get(3);
+    const cursorState = fields.get(3);
+    const seq = cursorState instanceof Map ? cursorState.get(2) : cursorState;
+    const epoch = cursorState instanceof Map ? cursorState.get(1) : undefined;
+    if (cursorState instanceof Map) check(cursorState.size === 2
+      && (typeof epoch === "bigint" || typeof epoch === "number") && epoch >= 0);
     check((typeof seq === "bigint" || typeof seq === "number") && seq >= 0);
-    const base = { collection_rev: binary(fields.get(2), 32), resume_seq: BigInt(seq) };
+    const base = { collection_rev: binary(fields.get(2), 32), resume_seq: BigInt(seq),
+      ...(epoch !== undefined && { resume_epoch: BigInt(epoch) }),
+      ...(fields.has(10) && { metadata: fields.get(10) }) };
     if (tag === responseTags.Unchanged) return { ok: true, value: { ...base, kind: "Unchanged" } };
     const cursor = fields.get(7);
     check(cursor === undefined || (cursor instanceof Uint8Array && cursor.length <= 64));

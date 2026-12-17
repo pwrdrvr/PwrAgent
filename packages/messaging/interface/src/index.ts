@@ -33,6 +33,7 @@ export {
   splitTextForDelivery,
   type MessageTextMeasure,
 } from "./text-splitting";
+export { readAttachmentResponse } from "./attachment-download";
 export { evictStaleStreamAnchors } from "./stream-anchors";
 export {
   MessagingRateLimitGate,
@@ -1773,6 +1774,7 @@ export type MessagingAuthorizationRejection = MessagingInboundReceipt & {
 
 export type MessagingAdapterValidationRejectionReason =
   | "callback-signature"
+  | "callback-validity-window"
   | "callback-handle-unavailable"
   | "command-authentication"
   | "webhook-authentication";
@@ -2240,6 +2242,8 @@ export type MessagingBrowseSessionRecord = {
 };
 
 export type MessagingCallbackHandleRecord = {
+  /** Present only while a single-use callback remains unclaimed. */
+  nonce?: string;
   id: string;
   actionId: string;
   allowedActorIds: string[];
@@ -2257,6 +2261,7 @@ export type MessagingCallbackHandleRecord = {
 };
 
 export type MessagingAttachmentDownloadRequest = {
+  signal?: AbortSignal;
   attachment: MessagingAttachmentDescriptor;
   maxBytes: number;
 };
@@ -2521,10 +2526,13 @@ export function truncateActionsByPriority<T extends MessagingSurfaceAction>(
 }
 
 export type MessagingCallbackHandleStore = {
+  /** Atomically remove a matching nonce, retaining the handle for controller lookups. */
+  consumeCallbackNonce?(id: string, nonce: string): Promise<boolean>;
   resolveCallbackHandle(params: {
     actorId: string;
     channel: MessagingChannelRef;
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<MessagingCallbackHandleRecord | undefined>;
   upsertCallbackHandle(

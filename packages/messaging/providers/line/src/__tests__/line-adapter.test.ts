@@ -9,9 +9,10 @@ import {
   type MessagingRejectedInboundEvent,
   type MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 import {
   LineAdapter,
+  createLineApi,
   bindAddressFromCallbackUrl,
   verifyLineSignature,
   type LineApi,
@@ -1104,7 +1105,7 @@ describe("LineAdapter", () => {
       },
       maxBytes: 10,
     })).rejects.toThrow(/download limit/);
-    expect(api.downloadMessageContent).toHaveBeenCalledWith("123");
+    expect(api.downloadMessageContent).toHaveBeenCalledWith("123", 10, undefined);
   });
 
   it("allows attachments under the request download limit", async () => {
@@ -1288,4 +1289,22 @@ describe("line automation DM addressing", () => {
     expect(await adapter.resolveDirectConversation("invalid recipient !")).toMatchObject({ outcome: "failed" });
     await adapter.stop();
   });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const adapter = new LineAdapter({
+    api: createLineApi("token"), callbackHandleStore: createCallbackStore(), config: createConfig(),
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        return response;
+      });
+      return adapter.downloadAttachment(request);
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

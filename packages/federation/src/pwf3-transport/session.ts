@@ -32,6 +32,8 @@ export interface Options extends crypto.Negotiation {
   role?: PeerRole;
   /** Restrict registered inbound operations to the installed application delegates. */
   supportsNative?: (method: string) => boolean;
+  /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
+  routedNavigation?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
   /** Enable only on a dedicated reader endpoint with an owner-side handler. */
@@ -762,7 +764,8 @@ export class Session {
       rule = [op.requiredGrantScopes, op.profileId, op.profileVersion];
     }
     // A route must never fall through to a reader of this gateway's own inventory.
-    if (envelope.has(5) && (method === "collection.read" || method === "navigation.read" || method === "relay.collection.read")) {
+    if (envelope.has(5) && (method === "navigation.read" || method === "relay.collection.read"
+      || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
       return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
     if (!rule || (method === "thread.readPage" && !this.options.transcriptPages)

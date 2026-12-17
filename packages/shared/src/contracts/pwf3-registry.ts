@@ -8,6 +8,10 @@ import {
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
+import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
+import { selection, selectionRequest } from "./pwf3-selected-detail";
+import { desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
 export type PeerRole = typeof PeerRole[keyof typeof PeerRole];
@@ -98,7 +102,7 @@ const resourceTarget = tagged("kind", 1, [
   ...searchTargets, ["owner", row({ kind: lit("owner"), owner: peer })],
 ]);
 const workScope = union(threadScope, project, row({ kind: lit("feed"), feedId: id }));
-const route = refine(row({
+export const route = refine(row({
   destination: peer, path: array(peer, 8, 1), effectiveScopeMask: scopes, delegatedCaller: opt(id),
 }), "simple route", r => new Set(r.path).size === r.path.length && !r.path.includes(r.destination));
 
@@ -137,7 +141,7 @@ export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
   linkedRepoCount: u16, unreadCount: u16, pendingCount: u16, prBadgeCount: opt(u16),
-  queueDepth: u16, linkOrigin: opt(id), rowRev: revision, backend: id,
+  queueDepth: u16, linkOrigin: opt(id), rowRev: revision, backend: id, navigation: opt(desktopEntry),
 });
 const gitSummary = row({
   dirId: id, path: text(4096, 1), repoKey: opt(id), headBranch: opt(id), headShaShort: opt(text(64, 1)),
@@ -145,10 +149,13 @@ const gitSummary = row({
 });
 const pr = row({ org: id, repo: id, number: integer(1, 0xffffffff), title: label });
 const commit = row({ sha: id, summary: label, author: id, time: u64 });
+// Keep the owner's raw Markdown bound in UTF-16 units, including multibyte link targets.
+const queueDisplay = refine(text(3 * QUEUED_DISPLAY_TEXT_MAX_RAW), "bounded queue display",
+  value => value.length <= QUEUED_DISPLAY_TEXT_MAX_RAW);
 const queueFields = {
-  queueEntryId: id, origin: id, displayText: label, createdAtMs: u64, position: u32, paused: bool, revision,
+  queueEntryId: id, origin: id, displayText: queueDisplay, createdAtMs: u64, position: u32, paused: bool, revision,
 };
-const queueSummary = row(queueFields);
+const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
 const queueEntry = row({ ...queueFields, input: body, resources });
 const todo = row({ id, title: label, status: id, thread: threadKey });
 const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
@@ -162,7 +169,7 @@ function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
   return [kind, row({ kind: lit(kind), projection, selector })] as const;
 }
 const listScope = tagged("kind", 1, [
-  listSelector("lens", row({ lensId: id, filter: opt(id), attentionLease: opt(id) })),
+  listSelector("lens", lensSelector),
   listSelector("project", row({ projectKey: id, group: opt(id) })),
   listSelector("exact", threadKey),
   listSelector("archive", array(threadKey, 200, 1)),
@@ -214,26 +221,45 @@ export function collectionRequest<K extends Id, S, A>(collectionId: K, scope: Sc
 
 export function collectionResponse<T>(item: Schema<T>) {
   const base = { collectionRev: digest, snapshot: replayCursor };
+  const metadata = opt(union(lensMetadata, queueMetadata));
   const window = { ...base, rangeRev: digest };
   const meta = { nextCursor: opt(cursor), totalHint: opt(u32), stringTable: opt(array(text(4096), 4096)) };
   const ops = array(union(pair(lit(1), u16), pair(lit(2), item)), 200);
   return tagged("kind", 1, [
-    [1, row({ kind: lit(1), ...base })],
-    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor }, {
-      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7,
+    [1, row({ kind: lit(1), ...base, metadata }, { kind: 1, collectionRev: 2, snapshot: 3, metadata: 10 })],
+    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor, metadata }, {
+      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7, metadata: 10,
     })],
-    [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta })],
-    [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta })],
+    [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta, metadata })],
+    [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta, metadata })],
   ]);
 }
 
 const header = refine(row({
   threadId: id, model: opt(id), executionMode: opt(id), providerState: opt(id), lease: opt(id),
   workspaceCount: u16, inline: array(gitSummary, 16), manifest: dictionary(row({ count: u32, rev: digest }), 13),
+  selected: opt(selectedSummary), selection: opt(selection),
 }), "inline subset", h => h.inline.length <= h.workspaceCount);
-export const describe = row({ thread: threadKey, viewOnly: bool });
+export const describe = refine(row({ thread: threadKey, viewOnly: bool, selection: opt(selectionRequest) }),
+  "read-only link lookup", request => !request.viewOnly || !request.selection?.probeWorkingStates && !request.selection?.collection);
 export const detail = refine(row({ thread: threadKey, header, snapshot: replayCursor }),
   "matching header thread", v => v.header.threadId === v.thread.threadId);
+export function descriptionFor(request: Infer<typeof describe>) {
+  return refine(detail, "matching selected thread and page", result => {
+    if (result.thread.backend !== request.thread.backend || result.thread.threadId !== request.thread.threadId) return false;
+    const answer = result.header.selection;
+    if (!answer || !request.selection) return !answer && !request.selection;
+    const expected = request.selection.collection;
+    if (answer.collectionPage) {
+      return answer.collectionPage.name === expected?.name && answer.collectionPage.revision === answer.revision
+        && !answer.configuration && !answer.unchanged;
+    }
+    if (answer.unchanged) return !expected && answer.revision === request.selection.knownRevision && !answer.configuration;
+    if (answer.identity === "present" || answer.identity === "archived") return !expected && !!answer.configuration;
+    return !answer.configuration;
+  });
+}
+
 export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor),
 }), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
@@ -773,7 +799,7 @@ function buildRegistry() {
     });
   }
 
-  register("thread.describe", 2, 1n, describe, detail);
+  register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, historyWindow);
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
@@ -961,9 +987,6 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
         || (dispatch && !sameValue(response.get(3), request.get(5)))) {
         throw new SchemaError("constraint", [method], "matching command identity");
       }
-    }
-    if (method === "thread.describe" && !sameValue(request.get(1), response.get(1))) {
-      throw new SchemaError("constraint", [method], "matching thread");
     }
     if (method === "resource.commit" && !sameValue(request.get(1), response)) {
       throw new SchemaError("constraint", [method], "matching committed resource");

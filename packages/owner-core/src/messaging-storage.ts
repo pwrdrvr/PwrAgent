@@ -264,8 +264,11 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
     actorId: string;
     channel: Records["channel"];
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<Records["callbackHandle"] | undefined>;
+
+  consumeCallbackNonce(id: string, nonce: string): Promise<boolean>;
 
   deleteCallbackHandle(id: string): Promise<void>;
 
@@ -349,6 +352,7 @@ export type MessagingStoreLike<Records extends MessagingStorageRecords> = Pick<
   | "upsertCallbackHandle"
   | "getCallbackHandle"
   | "resolveCallbackHandle"
+  | "consumeCallbackNonce"
   | "deleteCallbackHandle"
   | "deleteCallbackHandlesForBinding"
   | "cleanupExpiredCallbackHandles"

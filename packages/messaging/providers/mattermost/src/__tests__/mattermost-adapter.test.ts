@@ -8,8 +8,9 @@ import type {
   MessagingRejectedInboundEvent,
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
+import type { MattermostMessageAttachment } from "../mattermost-formatting.ts";
 import type { Client4, WebSocketClient } from "@mattermost/client";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 
 const fakeStore: MessagingCallbackHandleStore = {
   resolveCallbackHandle: async () => undefined,
@@ -1072,7 +1073,7 @@ describe("MattermostAdapter — conversation kind round-trip", () => {
     expect(persisted[0].bindingId).toBe("binding-1");
   });
 
-  it("keeps fan-out callback records scoped per routed binding", async () => {
+  it("keeps shared refresh handles scoped per routed binding", async () => {
     const persisted: MessagingCallbackHandleRecord[] = [];
     const trackingStore: MessagingCallbackHandleStore = {
       resolveCallbackHandle: async () => undefined,
@@ -1097,7 +1098,7 @@ describe("MattermostAdapter — conversation kind round-trip", () => {
       title: "Choose",
       body: "Pick one",
       allowedActorIds: ["user-1"],
-      actions: [{ id: "action-cancel", label: "Cancel" }],
+      actions: [{ id: "status:refresh", label: "Refresh" }],
     };
 
     await adapter.deliver({
@@ -1788,6 +1789,153 @@ describe("MattermostAdapter — inbound-rejected listeners", () => {
         kind: "command",
         reason: "unauthorized-actor",
       });
+    }
+  });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const adapter = new MattermostAdapter({
+    callbackHandleStore: fakeStore, config: baseConfig, logger: silentLogger,
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        return response;
+      });
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { fileId: "file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+describe("signed Mattermost button delivery", () => {
+  it("dispatches each fresh mutation once across retries and restarts, but allows repeated navigation", async () => {
+    const actor = "defghijklmnopqrstu12345678";
+    const channel = "abcdefghijklmnopqrstu12345";
+    const callbackBaseUrl = "http://127.0.0.1:47982/";
+    const records = new Map<string, MessagingCallbackHandleRecord>();
+    const store = {
+      async upsertCallbackHandle(record: MessagingCallbackHandleRecord) {
+        records.set(record.id, record);
+        return record;
+      },
+      async resolveCallbackHandle({ handle, nonce }: { handle: string; nonce?: string }) {
+        return [...records.values()].reverse().find((item) =>
+          item.handle === handle && (nonce === undefined || item.nonce === nonce),
+        );
+      },
+      async consumeCallbackNonce(id: string, nonce: string) {
+        const record = records.get(id);
+        if (!record || record.nonce !== nonce) return false;
+        delete record.nonce;
+        return true;
+      },
+    };
+    const spies = { createdPosts: [] as CreatedPost[], patchedPosts: [] as PatchedPost[] };
+    const issued = 1_700_000_000_000;
+    let now = issued;
+    const client = fakeClient4(spies);
+    const createAdapter = () => new MattermostAdapter({
+      callbackHandleStore: store,
+      client,
+      config: { ...baseConfig, callbackBaseUrl, authorizedActorIds: [{ id: actor, displayName: "" }] },
+      logger: silentLogger,
+      websocketClient: fakeWebSocketClient(),
+      now: () => now,
+    });
+    const events: MessagingInboundEvent[] = [];
+    const listener = async (event: MessagingInboundEvent) => { events.push(event); };
+    let adapter = createAdapter();
+    await adapter.start(listener);
+    try {
+      const mutations = [
+        "approval:mcp:accept", "status:set-runtime-mode", "status:set-permissions",
+        "queued-turn:retry:1", "queued-turn:steer:1", "unknown",
+      ];
+      const navigation = ["status:refresh", "browse:page:next", "help:page:prev", "todo:refresh"];
+      const actions = [...mutations, ...navigation, "status:permissions", "status:stop"];
+      const deliver = async (bindingId: string) => adapter.deliver({
+        id: "signed-buttons", kind: "confirmation", createdAt: issued, browseSessionId: "browser",
+        title: "Choose", body: "Pick one", allowedActorIds: [actor],
+        actions: actions.map((id) => ({ id, label: id })),
+        audit: {
+          bindingId,
+          channel: { channel: "mattermost", conversation: { id: channel, kind: "dm" } },
+          actor: { platformUserId: actor },
+        },
+      } as MessagingSurfaceIntent);
+      // Click the original delivery after a second binding receives the same intent.
+      await deliver("first");
+      await deliver("second");
+      // Re-rendering the same binding must leave the visible buttons
+      // usable when Mattermost rejects the replacement.
+      vi.spyOn(client, "createPost").mockRejectedValueOnce(new Error("delivery failed"));
+      expect((await deliver("first")).outcome).toBe("failed");
+      const attachments = spies.createdPosts[0]?.props?.attachments as MattermostMessageAttachment[];
+      const contexts = attachments.flatMap((item) => item.actions?.map((button) => button.integration.context) ?? []);
+      expect(contexts).toHaveLength(actions.length);
+      const submit = async (actionId: string, overrides = {}, user = actor) => {
+        const context = contexts.find((item) => item.actionId === actionId);
+        const response = await fetch(callbackBaseUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Connection: "close" },
+          body: JSON.stringify({
+            user_id: user, channel_id: channel, post_id: "bcdefghijklmnopqrstu123456",
+            context: { ...context, ...overrides },
+          }),
+        });
+        expect(response.status).toBe(200);
+        await response.text();
+      };
+      await submit(mutations[0], {}, "bcdefghijklmnopqrstu123456");
+      await submit(mutations[0], { handle: contexts[1].handle });
+      expect.soft(events).toHaveLength(0);
+      events.length = 0;
+      for (const id of mutations) {
+        await Promise.all([submit(id), submit(id)]);
+        expect.soft(events.splice(0), id).toMatchObject([{ kind: "callback", actionId: id }]);
+      }
+      await adapter.stop();
+      adapter = createAdapter();
+      await adapter.start(listener);
+      for (const id of mutations) await submit(id);
+      expect.soft(events.splice(0)).toHaveLength(0);
+      now = issued - 60_001;
+      await submit("status:stop");
+      now = issued + 15 * 60_000 + 1;
+      await submit("status:permissions");
+      expect.soft(events.splice(0)).toHaveLength(0);
+      for (const id of navigation) {
+        await submit(id);
+        await submit(id);
+        if (id === "browse:page:next") {
+          for (const event of events) {
+            if (event.kind !== "callback") throw new Error("Expected a navigation callback");
+            // The controller resolves interaction.id again to load the clicked session.
+            const clicked = await store.resolveCallbackHandle({ handle: event.interaction.id });
+            expect(clicked?.browseSessionId).toBe("browser");
+          }
+        }
+        expect(new Set(events.splice(0).map((event) => event.id)).size).toBe(2);
+      }
+      // Old records had no session id. The controller falls back to the
+      // active browser only when the interaction id misses the handle store.
+      for (const record of records.values()) delete record.browseSessionId;
+      await submit("browse:page:next");
+      expect(events.splice(0)).toMatchObject([{
+        kind: "callback", interaction: { id: "bcdefghijklmnopqrstu123456" },
+      }]);
+      now = issued + 30 * 86_400_000 + 1;
+      await submit("status:refresh");
+      expect(events).toHaveLength(0);
+    } finally {
+      await adapter.stop();
     }
   });
 });

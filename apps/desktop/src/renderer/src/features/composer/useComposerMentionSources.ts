@@ -4,6 +4,7 @@ import type { NavigationDirectoryRow, NavigationRow } from "@pwragent/shared/con
 import type { DesktopApi } from "../../lib/desktop-api";
 import { listInstanceReferences, type InstanceReference } from "../../lib/instance-references";
 import { readRendererFederationTarget } from "../../lib/federation-window";
+import type { ViewerThreadSearch } from "./useComposerThreadSearch";
 import { useFederationHealth } from "../../lib/useFederationHealth";
 import {
   getComposerMentionNavigationRevision,
@@ -39,6 +40,7 @@ export function useComposerMentionSources(params: {
   directories: readonly NavigationDirectoryRow[];
   ensureLoaded: (query?: string) => void;
   instances: readonly InstanceReference[];
+  viewerSearch?: ViewerThreadSearch;
   release: () => void;
   loading: boolean;
   ownerRankedDirectoryQuery?: string;
@@ -67,11 +69,18 @@ export function useComposerMentionSources(params: {
   ]);
   const consumerId = useId();
   const [demand, setDemand] = useState<string>();
-  const { health } = useFederationHealth({
+  const { health, identityReadPending } = useFederationHealth({
     desktopApi,
     enabled: demand !== undefined,
     suspended: demand === undefined,
   });
+  // Peer status events must not restart an in-flight local search.
+  const { instanceId, localLabel, localCelestialIcon } = health ?? {};
+  const viewerSearch = useMemo(() => viewerTarget && desktopApi ? {
+    desktopApi,
+    identityReadPending,
+    health: instanceId ? { instanceId, localLabel, localCelestialIcon } : undefined,
+  } : undefined, [desktopApi, identityReadPending, instanceId, localCelestialIcon, localLabel, viewerTarget]);
   const instances = useMemo(() => listInstanceReferences(health), [health]);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [state, setState] = useState<{
@@ -224,8 +233,8 @@ export function useComposerMentionSources(params: {
 
     // In the main window the # picker combines local threads with a
     // separate peer search, so scoping this page to the directory owner
-    // would remove local references. A remote viewer runs no peer search
-    // (`useFederatedThreadSearch`); its threads are the peer's it fronts.
+    // would remove local references. In a remote viewer this primary
+    // page covers the viewed peer, which the additional search skips.
     void desktopApi.getNavigationQueryPage({
       protocol: 2,
       consumer: "mentions",
@@ -294,6 +303,7 @@ export function useComposerMentionSources(params: {
     directories,
     threads,
     instances,
+    viewerSearch,
     ensureLoaded,
     release,
     loading: visibleState.loading,

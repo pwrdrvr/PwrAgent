@@ -17,6 +17,8 @@ export interface CollectionCodec {
 // Immutable, already authorized owner projection. Compute revisions on update,
 // never by walking the entire projection at read time.
 export interface CollectionSnapshot {
+  metadata?: DetCbor;
+  epoch?: bigint;
   revision: Uint8Array;
   seq: bigint;
   length: number;
@@ -58,10 +60,13 @@ export class Pwf3CollectionService {
       || !Number.isSafeInteger(snapshot.length) || snapshot.length < 0 || snapshot.length > 0xffffffff) {
       return failure(WireErrorCode.ERR_INTERNAL);
     }
-    if (request.resume_seq !== undefined && (request.resume_seq < 0n || request.resume_seq > snapshot.seq)) {
+    if ((request.resume_epoch !== undefined && request.resume_epoch !== snapshot.epoch)
+      || (request.resume_seq !== undefined && (request.resume_seq < 0n || request.resume_seq > snapshot.seq))) {
       return failure(WireErrorCode.ERR_CURSOR_EXPIRED);
     }
-    const common = { collection_rev: snapshot.revision, resume_seq: snapshot.seq };
+    const common = { collection_rev: snapshot.revision, resume_seq: snapshot.seq,
+      ...(snapshot.epoch !== undefined && { resume_epoch: snapshot.epoch }),
+      ...(snapshot.metadata !== undefined && { metadata: snapshot.metadata }) };
     // Thread-list revisions cover ordered rows including backend (17) and id (1).
     // Bind the binary offset to that revision, never to a bare thread ID.
     const mintCursor = (offset: number) => {

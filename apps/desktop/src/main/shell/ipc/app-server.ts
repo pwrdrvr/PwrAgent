@@ -2,9 +2,9 @@ import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
-import { readPwf3DetailPage, readPwf3Queue, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
+import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
-import { readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
+import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
 import { isAppServerBackendKind, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
@@ -14,7 +14,7 @@ import { AGENT_MEMORY_CHANNEL, AGENT_PRESETS_CHANNEL } from "../../../shared/ipc
 import type { ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import { manageDesktopAgentPresets } from "../../storage/desktop-agent-presets";
 import type { OwnerNavigationRequest } from "../../../shared/owner-request";
-import { LocalOwnerNavigationTransport } from "../../federation/local-owner-navigation-transport";
+import { ownerNavigationTransport } from "./navigation-reads";
 
 
 
@@ -405,12 +405,6 @@ function isProjectProofCoordinate(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 128;
 }
 
-const ownerNavigationTransport = new LocalOwnerNavigationTransport({
-  getNavigationQueryPage: (request, options) => appServerService.getNavigationQueryWirePage(request, options?.localConsumerId),
-  getNavigationSelectedDetail: (request, options) => appServerService.getNavigationSelectedDetail(request, options?.localConsumerId),
-  getNavigationQueueProjection: (request, options) => appServerService.getNavigationQueueProjection(request, options?.localConsumerId),
-  getNavigationLaunchpadConfig: (request, options) => appServerService.getNavigationLaunchpadConfig(request, options?.localConsumerId),
-});
 const navigationAttentionViewLeases = new NavigationAttentionViewLeases((request) => appServerService.releaseNavigationAttentionView(request));
 
 /** Sender ids that already have a destroyed-listener reaping their PR focus. */
@@ -1020,9 +1014,10 @@ export function registerAppServerIpcHandlers(
   const collections = new LiveCollections({
     attentionOrder: localAttentionOrder,
     detailPage: readPwf3DetailPage,
-    queue: readPwf3Queue,
+    queue: readPwf3Queue, queueMode: readPwf3QueueMode,
+    scopeKey: "pwf3-local", selected: readPwf3Selection,
     scheduled: readPwf3Scheduled,
-    index: () => loadLocalNavigationQueryIndex({ callerReason: "collection.read", reuseSettledLive: true }),
+    index: (signal, backend) => loadLocalNavigationQueryIndex({ signal, backend, callerReason: "collection.read", reuseSettledLive: true }),
     todos: async thread => (await localThreadTodoOperations.listTodos({
       backend: thread.source, threadId: thread.id, status: "all",
     })).todos,
@@ -1035,6 +1030,13 @@ export function registerAppServerIpcHandlers(
     })),
   });
   ipcMain.removeHandler("pwf3:collection.read");
+  ipcMain.removeHandler("pwf3:thread.describe");
+  ipcMain.handle("pwf3:thread.describe", (event, bytes: Uint8Array) => {
+    const target = federationWindowTargetForWebContents(event.sender);
+    return describeThreadIpc(bytes, async request => target
+      ? getDesktopFederationRuntime().describePwf3Thread(target, request)
+      : { ok: true, value: await collections.describe(request, AbortSignal.timeout(5000)) });
+  });
   ipcMain.handle("pwf3:collection.read", async (event, bytes: Uint8Array) => {
     const target = federationWindowTargetForWebContents(event.sender);
     if (target) {
@@ -2142,6 +2144,7 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   threadSearchControllers.clear();
   ipcMain.removeHandler(NAVIGATION_SNAPSHOT_CHANNEL);
   ipcMain.removeHandler("pwf3:collection.read");
+  ipcMain.removeHandler("pwf3:thread.describe");
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_REMOVE_DIRECTORY_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_SET_BROWSE_MODE_CHANNEL);
