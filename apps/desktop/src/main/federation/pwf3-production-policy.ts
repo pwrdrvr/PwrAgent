@@ -1,3 +1,4 @@
+import { PWF3_THREADS_CORE } from "@pwragent/shared/contracts/pwf3";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { renameSync, linkSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -159,7 +160,7 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 168n, profiles: new Map([[1, 1], [2, 2], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
+      features: 168n, profiles: new Map([[1, 1], [PWF3_THREADS_CORE, 2], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
       now: () => performance.now(),
       pins,
       subscribePins: listener => {
