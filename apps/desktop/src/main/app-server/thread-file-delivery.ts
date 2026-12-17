@@ -108,11 +108,17 @@ export async function createInboxDirectory(bytes: number, root = threadInboxRoot
   }
 }
 
+export type StagedThreadFiles = {
+  files: readonly InboxFile[];
+  manifest: string;
+  discard: () => Promise<void>;
+};
+
 export async function stageThreadFiles(
   files: readonly ThreadFileSource[],
   access: FileAccess,
   root = threadInboxRoot(),
-): Promise<string> {
+): Promise<StagedThreadFiles> {
   const sources = await prepareThreadFiles(files, access);
   let remaining = sources.reduce((sum, source) => sum + source.sizeBytes!, 0);
   const directory = await createInboxDirectory(remaining, root);
@@ -151,24 +157,39 @@ export async function stageThreadFiles(
         await handle.close();
       }
     }
-    return threadFileManifest(manifest);
+    return {
+      files: manifest,
+      manifest: threadFileManifest(manifest),
+      discard: () => rm(directory, { recursive: true, force: true }),
+    };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
 }
 
+type InboxQueueEntry = { input: readonly { type: string; text?: string }[] };
+
 // Moving a file claims it. Never follow links or delete a directory outside this inbox.
 export async function sweepThreadInbox(
-  queued: () => Iterable<{ input: readonly { type: string; text?: string }[] }>,
+  queued: () => Iterable<InboxQueueEntry>,
   root = threadInboxRoot(),
   now = Date.now(),
+  stores: readonly ({ inboxInputs(): Iterable<InboxQueueEntry> } | undefined)[] = [],
 ): Promise<void> {
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
   const entries = await readdir(root, { withFileTypes: true });
   if (!entries.length) return;
   const pending = new Set<string>();
-  for (const entry of queued()) {
+  // Finish all reads before deleting anything. A failed store read must
+  // abort the sweep, never turn into an empty set of protected files.
+  function* inputs() {
+    yield* queued();
+    for (const store of stores) {
+      if (store) yield* store.inboxInputs();
+    }
+  }
+  for (const entry of inputs()) {
     for (const item of entry.input) {
       if (item.type !== "text" || !item.text?.includes("thread-inbox")) continue;
       for (const match of item.text.matchAll(/in-(?:[A-Za-z0-9]{6}|[a-f0-9]{16}-\d{1,10})(?=[/\\])/gu)) pending.add(match[0]);

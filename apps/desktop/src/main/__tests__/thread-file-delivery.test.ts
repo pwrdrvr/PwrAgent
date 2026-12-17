@@ -1,3 +1,6 @@
+import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { RestartContinuationStore } from "../state/restart-continuation-store";
+import { ProjectHeldWakeupStore } from "../state/project-held-wakeup-store";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,11 +14,11 @@ let inbox: string;
 const day = 86_400_000;
 const script = Buffer.from("if True:\n    print('keep indentation')\n");
 const binary = Buffer.alloc(512 * 1024 + 3, Buffer.from([0, 1, 255]));
-const send = (names: string[]) => stageThreadFiles(
+const send = async (names: string[]) => (await stageThreadFiles(
   names.map((name) => ({ sourcePath: path.join(workspace, name) })),
   { allowedRoots: [workspace], privateStorageRoots: [] },
   inbox,
-);
+)).manifest;
 
 beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), "delivery-"));
@@ -71,4 +74,27 @@ it("admits at most the remaining profile budget across concurrent deliveries", a
   expect(await readdir(inbox)).toHaveLength(1 + accepted);
   if (!accepted) await send(["big.py"]);
   await expect(send(["big.py"])).rejects.toThrow(/budget/);
+});
+
+it.each(["restart", "held"])("retains another instance's durable %s input until release", async (kind) => {
+  const db = openInMemoryStateDb();
+  try {
+    const text = await send(["big.py"]);
+    const entry = { id: "pending", backend: "codex", threadId: "target", createdAt: 1,
+      input: [{ type: "text", text }] } as const;
+    const restart = new RestartContinuationStore(db.raw);
+    const held = new ProjectHeldWakeupStore(db.raw);
+    if (kind === "restart") restart.saveAll("offline", [{ ...entry, input: [...entry.input], kind: "queued" }]);
+    else held.save("offline", { ...entry, input: [...entry.input], origin: "agent", holdReason: "paused",
+      projectHold: { directoryKey: "work", source: "other", summary: "waiting" } });
+    const stores = [new RestartContinuationStore(db.raw), new ProjectHeldWakeupStore(db.raw)];
+    const now = Date.now();
+    await sweepThreadInbox(() => [], inbox, now + 8 * day, stores);
+    expect(await readdir(inbox)).toHaveLength(1);
+    (kind === "restart" ? restart : held).remove(entry.id);
+    await sweepThreadInbox(() => [], inbox, now + 16 * day, stores);
+    expect(await readdir(inbox)).toEqual([]);
+  } finally {
+    db.close();
+  }
 });

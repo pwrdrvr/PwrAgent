@@ -86,6 +86,9 @@ function createMemoryRestartContinuationStore(
     initial.map((entry) => [entry.id, { owner: "instance-a", entry }]),
   );
   return {
+    *inboxInputs() {
+      for (const { entry } of rows.values()) yield entry;
+    },
     saveAll(instanceId, continuations) {
       const saved: StoredRestartContinuation[] = [];
       for (const entry of continuations) {

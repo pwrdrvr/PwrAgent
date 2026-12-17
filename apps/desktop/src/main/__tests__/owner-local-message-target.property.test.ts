@@ -1,9 +1,9 @@
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
+import { stageThreadFiles, threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { FederationTurnInputAttachmentReceiver, prepareOutgoingFederationTurnInput } from "../federation/federation-turn-input-attachments";
 import type { AppServerThreadSummary, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -203,12 +203,42 @@ it("replays an accepted steer after retransmission but rejects changed files or 
   }));
 });
 
+it("local steering compares verified file contents across fresh inbox paths", async () => {
+  await withAttachment(async (sourcePath) => withOwner({ localInstanceId, peers }, async ({ registry }) => {
+    await registry.publishLocalEvent({ backend: "codex", notification: { method: "turn/started", params: {
+      threadId: "sender", turnId: "turn", turn: { id: "turn" },
+    } } });
+    vi.spyOn(registry, "stageAgentFiles").mockImplementation(async (_source, files) =>
+      stageThreadFiles(files, { allowedRoots: [join(sourcePath, "..")], privateStorageRoots: [] }));
+    vi.spyOn(registry, "listBackends").mockResolvedValue({
+      backends: [{ kind: "codex", available: true, capabilities: { steerTurn: true } }],
+    } as Awaited<ReturnType<DesktopBackendRegistry["listBackends"]>>);
+    const submit = vi.spyOn(registry as unknown as { submitActiveTurnControl: DesktopBackendRegistry["controlActiveTurn"] },
+      "submitActiveTurnControl").mockResolvedValue({
+      backend: "codex", threadId: "target", requestId: "retry", ok: true, turnId: "active", disposition: "steered",
+    });
+    const steer = () => (registry as unknown as Internals).performThreadTurnControlWithFallback({
+      operation: "steer_thread", context: { backend: "codex", threadId: "sender", turnId: "turn" },
+      args: { backend: "codex", threadId: "target", instanceId: localInstanceId,
+        prompt: "Review", requestId: "retry", attachments: [{ sourcePath }] },
+    });
+    expect(await steer()).toMatchObject({ ok: true });
+    const delivered = await readdir(threadInboxRoot());
+    expect(delivered).toHaveLength(1);
+    expect(await steer()).toMatchObject({ ok: true, data: { idempotentReplay: true } });
+    await writeFile(sourcePath, "other");
+    expect(await steer()).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+    expect(await readdir(threadInboxRoot())).toEqual(delivered);
+    expect(submit).toHaveBeenCalledTimes(1);
+  }));
+});
+
 it.each(["local", "remote"])("reuses %s steer files on idle fallback even if the source disappears", async (route) => {
   await withAttachment(async (sourcePath) => withOwner({ localInstanceId, peers }, async ({ registry, submit }) => {
     await registry.publishLocalEvent({ backend: "codex", notification: { method: "turn/started", params: {
       threadId: "sender", turnId: "turn", turn: { id: "turn" },
     } } });
-    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValueOnce("\nmanifest").mockRejectedValue(new Error("gone"));
+    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValueOnce({ manifest: "\nmanifest", files: [], discard: async () => {} }).mockRejectedValue(new Error("gone"));
     const prepare = vi.spyOn(registry, "prepareRemoteAgentFiles").mockResolvedValue([
       { type: "localFile", path: sourcePath, name: "big.py", mimeType: THREAD_FILE_MIME },
     ]);
@@ -254,7 +284,7 @@ it("resolves the owner before choosing local staging or remote attachment prepar
       threadId: "sender", turnId: "turn", turn: { id: "turn" },
     } } });
     const sender = registry as unknown as Internals;
-    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValue("\nmanifest");
+    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValue({ manifest: "\nmanifest", files: [], discard: async () => {} });
     const context = { backend: "codex" as const, threadId: "sender", turnId: "turn" };
     const args = {
       backend: "codex" as const, threadId: "target", prompt: "Review",

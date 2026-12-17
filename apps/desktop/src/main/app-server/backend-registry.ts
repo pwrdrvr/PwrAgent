@@ -1,4 +1,4 @@
-import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity } from "./thread-file-delivery";
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
@@ -1264,7 +1264,7 @@ function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): numb
 }
 
 type SteerFileDelivery = {
-  localManifest?: string;
+  localBatch?: StagedThreadFiles;
   remoteFiles?: AppServerTurnInputItem[];
 };
 
@@ -2642,7 +2642,10 @@ export class DesktopBackendRegistry {
 
   private startInboxSweepTimer(): NodeJS.Timeout {
     const timer = setInterval(() => {
-      void sweepThreadInbox(() => this.threadTurnQueue.getAllQueuedEntries()).catch((error) => {
+      void sweepThreadInbox(
+        () => this.threadTurnQueue.getAllQueuedEntries(), undefined, Date.now(),
+        [this.restartContinuationStore, this.projectHeldWakeupStore],
+      ).catch((error) => {
         backendRegistryLog.warn("thread inbox cleanup failed", { error: String(error) });
       });
     }, 60 * 60 * 1000);
@@ -3968,7 +3971,7 @@ export class DesktopBackendRegistry {
     return await this.resolveThreadEnvironmentCwd(backend, threadId, overlay);
   }
 
-  async stageAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<string> {
+  async stageAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<StagedThreadFiles> {
     return await stageThreadFiles(files, await this.threadFileAccess(source));
   }
 
@@ -27595,8 +27598,9 @@ export class DesktopBackendRegistry {
         }
       }
       if (localThread && request.args.attachments) {
-        message.text += options?.steerFiles?.localManifest
+        const batch = options?.steerFiles?.localBatch
           ?? await this.stageAgentFiles(request.context, request.args.attachments);
+        message.text += batch.manifest;
       }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
@@ -28126,10 +28130,20 @@ export class DesktopBackendRegistry {
             );
           }
           if (request.operation === "steer_thread" && request.args.attachments && remoteRequest.input) {
-            steerFiles.localManifest = await this.stageAgentFiles(request.context, request.args.attachments);
-            remoteRequest.input = [{ type: "text", text: request.args.prompt + steerFiles.localManifest }];
+            steerFiles.localBatch = await this.stageAgentFiles(request.context, request.args.attachments);
+            remoteRequest.input = [verifiedThreadFilePrompt(
+              { type: "text", text: request.args.prompt }, steerFiles.localBatch.files,
+            )];
           }
           const controlled = await this.controlActiveTurn(remoteRequest);
+          // The original request owns its files. A replay or rejected control
+          // never consumes the new copy, except when falling back to a send.
+          if (steerFiles.localBatch && (controlled.ok ? controlled.idempotentReplay
+            : controlled.error.code !== "no_active_turn" && controlled.error.code !== "stale_target")) {
+            await steerFiles.localBatch.discard().catch((error) => {
+              backendRegistryLog.warn("unused steer file cleanup failed", { error: String(error) });
+            });
+          }
           if (!controlled.ok) {
             return threadOrchestrationFailure(
               controlled.error.code,

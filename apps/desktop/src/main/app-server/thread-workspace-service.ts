@@ -1,3 +1,4 @@
+import type { StagedThreadFiles } from "./thread-file-delivery";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import type { RegistryHostPorts } from "./registry-host-ports";
@@ -273,7 +274,7 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse>;
-  stageAgentFiles(source: { backend: AppServerBackendKind; threadId: string }, files: ThreadFileSource[]): Promise<string>;
+  stageAgentFiles(source: { backend: AppServerBackendKind; threadId: string }, files: ThreadFileSource[]): Promise<StagedThreadFiles>;
   getTurnInputAttachments(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -2870,6 +2871,22 @@ export class ThreadWorkspaceService {
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
     options?: { callerOrigin?: ProviderInvocationCallerOrigin },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
+    const pending: { batch?: StagedThreadFiles } = {};
+    try {
+      return await this.launchHandoffTask(request, pending, onCreated, options);
+    } finally {
+      await pending.batch?.discard().catch((error) => {
+        backendRegistryLog.warn("unused handoff file cleanup failed", { error: String(error) });
+      });
+    }
+  }
+
+  private async launchHandoffTask(
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
+    pending: { batch?: StagedThreadFiles },
+    onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
+  ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceBackend = request.context.backend;
     const sourceThreadId = request.context.threadId;
     const sourceTurnId = request.context.turnId?.trim();
@@ -3061,14 +3078,6 @@ export class ThreadWorkspaceService {
         continueAfter: parsedContinueAfter,
         reason,
       });
-    }
-    let fileManifest = "";
-    if (request.args.attachments) {
-      try {
-        fileManifest = await this.host().stageAgentFiles(request.context, request.args.attachments);
-      } catch (error) {
-        return threadOrchestrationFailure("invalid_arguments", error instanceof Error ? error.message : String(error));
-      }
     }
     const handoffStartedAt = request.context.now ?? Date.now();
     const handoffId = [
@@ -3380,6 +3389,16 @@ export class ThreadWorkspaceService {
           progressThread: { backend: sourceBackend, threadId: sourceThreadId },
         }
       : undefined;
+    if (request.args.attachments) {
+      try {
+        request.signal?.throwIfAborted();
+        pending.batch = await this.host().stageAgentFiles(request.context, request.args.attachments);
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.failPendingThreadHandoff(handoffId, failure);
+        return threadOrchestrationFailure("invalid_arguments", failure.message);
+      }
+    }
     let threadId: string;
     let createdLinkedDirectory: LinkedDirectorySummary | undefined;
     let createdWorkspaceMode = workspaceMode;
@@ -3599,7 +3618,7 @@ export class ThreadWorkspaceService {
         backend,
         threadId,
         input: [
-          { type: "text", text: prompt + fileManifest },
+          { type: "text", text: prompt + (pending.batch?.manifest ?? "") },
           ...this.host().getTurnInputAttachments({
             backend: sourceBackend,
             threadId: sourceThreadId,
@@ -3615,6 +3634,7 @@ export class ThreadWorkspaceService {
         approvalPolicy: inheritedSettings.approvalPolicy,
         sandbox: inheritedSettings.sandbox,
       });
+      pending.batch = undefined; // The accepted turn owns its inbox paths.
       turnId = turn.turnId;
       this.updatePendingThreadHandoff(handoffId, { turnId });
     } catch (error) {
