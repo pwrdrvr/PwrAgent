@@ -6,7 +6,7 @@ import {
 } from "@pwragent/shared/workflow-setup";
 
 export type WorkflowEntry = Pick<WorkflowGraph, "id" | "slug" | "version"> & { builtin?: boolean };
-export type WorkflowTarget = { slug: string; action: "use" | "copy" | "inspect"; event?: WorkflowForgeEvent };
+export type WorkflowTarget = { slug: string; action: "use" | "copy" | "inspect" | "triggers"; event?: WorkflowForgeEvent };
 
 export const forgeLabels: Record<WorkflowForgeEvent, string> = {
   "merge-conflict": "Merge conflict",
@@ -84,7 +84,9 @@ export function WorkflowCatalog({ catalog, open, actor, request, project }: {
           <h3>{title}</h3>
           {description && <><p>{description}</p><code>{slug}</code></>}
           <div className="wf-tools">
-            <button type="button" className="wf-primary" onClick={() => open({ slug, action: "use", event })}>{action}</button>
+            <button type="button" className="wf-primary" onClick={() => open({
+              slug, action: setup?.priorBinding && !setup.priorForge ? "triggers" : "use", event,
+            })}>{action}</button>
             <button type="button" onClick={() => open({ slug, action: "copy", event })}>Copy template</button>
             <button type="button" onClick={() => open({ slug, action: "inspect", event })}>Inspect</button>
           </div>

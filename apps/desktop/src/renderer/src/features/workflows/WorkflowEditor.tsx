@@ -89,7 +89,8 @@ function NodeFields({ node, change }: { node: WorkflowNode; change: (node: Workf
   </>;
 }
 
-export function WorkflowEditor({ graph, initialNode, busy, cancel, publish }: {
+export function WorkflowEditor({ graph, initialNode, busy, blockSave, cancel, publish }: {
+  blockSave: boolean;
   initialNode: string;
   graph: WorkflowGraph; busy: boolean; cancel: () => void;
   publish: (operation: "workflow_upsert" | "workflow_patch_node", args: WorkflowValues) => Promise<void>;
@@ -147,7 +148,7 @@ export function WorkflowEditor({ graph, initialNode, busy, cancel, publish }: {
     {error && <p role="alert">{error}</p>}
     {candidate && changed && <WorkflowChanges before={graph} after={candidate} />}
     <div className="wf-tools">
-      <button type="button" className="wf-primary" disabled={busy || !changed}
+      <button type="button" className="wf-primary" disabled={busy || blockSave || !changed}
         onClick={() => { if (candidate) void save(candidate); }}>Save version</button>
       <button type="button" onClick={cancel} disabled={busy}>Cancel editing</button>
     </div>

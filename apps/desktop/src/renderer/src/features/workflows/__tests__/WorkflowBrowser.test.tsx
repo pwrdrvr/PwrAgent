@@ -5,7 +5,7 @@ import {
   effectiveSetup, type WorkflowDesktopRequest, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { cleanup, fireEvent, render, screen, within } from "../../../test/phase-probes";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "../../../test/phase-probes";
 import { chooseSelectOption } from "../../../test/select";
 import { WorkflowBrowser } from "../WorkflowBrowser";
 
@@ -29,21 +29,26 @@ const stock: WorkflowGraph = {
 const button = (name: string) => screen.getByRole("button", { name });
 
 function fixture(options: {
-  prior?: boolean;
+  prior?: boolean | "paused" | "schedule";
+  custom?: { version: number; revision: number; event: "pr-review" | "ci-failure" };
+  onOpenAgent?: () => void;
   runs?: boolean;
   refuseEntry?: boolean;
+  unavailable?: boolean;
   project?: string;
   onOpenPrompts?: (section: string) => void;
 } = {}) {
-  const graphs = [stock];
+  const custom = { ...stock, slug: "review-copy", id: "review-copy" };
+  const graphs = [stock, custom];
+  let retried = false;
   const schema = stock.setup!;
   const bySlug = new Map<string, WorkflowPreview>();
   const initial: WorkflowPreview = {
     version: 1, revision: 0, schema, values: {}, ...effectiveSetup(schema, {}), valid: true,
-    ...(options.prior ? {
-      priorBinding: true, activeVersion: 1,
+    ...(options.prior === "schedule" ? { priorBinding: true, activeVersion: 1 } : options.prior ? {
+      priorBinding: options.prior !== "paused", activeVersion: 1,
       priorForgeValues: { attempts: 0, resolveTemplate: "mine" },
-      priorForge: { kind: "forge" as const, enabled: true, event: "merge-conflict" as const, scope: "only" as const,
+      priorForge: { kind: "forge" as const, enabled: options.prior !== "paused", event: "merge-conflict" as const, scope: "only" as const,
         projects: ["/src/Example"], input: { notify: false } },
     } : {}),
     scope: "agent", availability: { scriptPins: true, forge: true, schedule: true, turn_completed: true }, history: [],
@@ -51,8 +56,14 @@ function fixture(options: {
   const request = vi.fn(async ({ operation, args }: WorkflowDesktopRequest) => {
     const graph = graphs.find(item => item.slug === args.slug && item.version === args.version);
     switch (operation) {
-      case "workflow_list": return [{ slug: stock.slug, version: options.prior ? 2 : 1, id: stock.id, builtin: true }];
-      case "workflow_get": return options.prior ? { ...stock, version: 2 } : graph;
+      case "workflow_list": return [
+        { slug: stock.slug, version: options.prior ? 2 : 1, id: stock.id, builtin: true },
+        ...(options.custom ? [{ slug: custom.slug, version: options.custom.version, id: custom.id }] : []),
+      ];
+      case "workflow_get":
+        if (options.unavailable) throw new Error("Definition unavailable.");
+        if (options.custom && args.slug === custom.slug) return { ...custom, version: args.version };
+        return options.prior ? { ...stock, version: 2 } : graph;
       case "workflow_versions": return graphs.filter(item => item.slug === args.slug).map(item => item.version);
       case "workflow_copy": {
         const copy = { ...stock, slug: String(args.newSlug), id: String(args.newId) };
@@ -68,21 +79,39 @@ function fixture(options: {
       case "workflow_upsert":
         graphs.push(args.graph as WorkflowGraph);
         return args.graph;
-      case "workflow_runs": return options.runs ? {
-        runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
-          node: "approve", count: 1, micros: 0, completion: "Merge acknowledged" }],
-        proposal: "Prepare release notes",
-      } : { runs: [] };
+      case "workflow_runs":
+        if (retried && !args.runId) throw new Error("Run list unavailable.");
+        if (args.runId === "run-2") return {
+          runs: [{ slug: stock.slug, version: 1, id: "run-2", status: "running", node: "approve", count: 1, micros: 0,
+            retryOf: "run-1" }],
+        };
+        if (!options.runs) return { runs: [] };
+        return {
+          runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
+            node: "approve", count: 1, micros: 0, completion: "Merge acknowledged" }],
+          proposal: "Prepare release notes",
+          steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
+            accounting: [{
+              measuredMicros: 12300, estimatedMicros: 20000,
+              requested: { template: "merge-verify", selector: "team-verify", backend: "codex", model: "initial",
+                reasoningEffort: "medium", effective: { backend: "claude", model: "routed", reasoningEffort: "high" } },
+            }, { measuredMicros: 0, estimatedMicros: 1000 }] }],
+        };
       case "workflow_retry":
         if (options.refuseEntry) throw new Error("Unsafe effect may already have committed.");
+        retried = true;
         return { id: "run-2" };
       case "workflow_setup": {
         const slug = String(args.slug);
         const setup = bySlug.get(slug) ?? initial;
+        if (args.action === "read" && options.custom && slug === custom.slug) return {
+          ...setup, version: args.version, revision: options.custom.revision,
+          binding: { kind: "forge", event: options.custom.event, enabled: true, scope: "all", projects: [], input: { notify: false } },
+        };
         if (args.action === "read") return { ...setup, version: args.version };
         const values = { ...setup.priorForgeValues, ...setup.values, ...args.values as object };
         for (const [key, value] of Object.entries(values)) if (value === null) delete values[key];
-        const next = { ...setup, version: Number(args.version), values, ...effectiveSetup(schema, values), binding: args.binding as WorkflowPreview["binding"] };
+        const next = { ...setup, revision: Number(args.revision), version: Number(args.version), values, ...effectiveSetup(schema, values), binding: args.binding as WorkflowPreview["binding"] };
         if (args.action === "preview") return next;
         const saved = { ...next, revision: setup.revision + 1 };
         bySlug.set(slug, saved);
@@ -93,7 +122,7 @@ function fixture(options: {
   });
   const threads = [{ source: "codex", id: "agent-1", agent: { name: "Reviewer" } }] as NavigationThreadSummary[];
   render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} project={options.project}
-    onOpenPrompts={options.onOpenPrompts}
+    onOpenPrompts={options.onOpenPrompts} onOpenAgent={options.onOpenAgent}
     directories={[{ kind: "directory", label: "Example", path: "/src/Example" },
       { kind: "unlinked", label: "Unlinked" },
       { kind: "directory", label: "Unmounted", path: "/remote", localAvailability: "unconfigured" }]} />);
@@ -104,10 +133,10 @@ it("previews and enables exactly the typed setup and linked paths the operator r
   const request = fixture();
   fireEvent.click(within(await screen.findByRole("article", { name: stock.slug })).getByRole("button", { name: "Use template" }));
   chooseSelectOption(await screen.findByLabelText("Project scope"), "Only selected projects");
-  expect(screen.queryByRole("button", { name: "/remote" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /\/remote/ })).toBeNull();
   fireEvent.click(button("Preview applicability"));
   expect(await screen.findByText("Select at least one project.")).toBeTruthy();
-  fireEvent.click(button("/src/Example"));
+  fireEvent.click(button("Example /src/Example Select"));
   chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
   fireEvent.change(screen.getByLabelText("Maximum repair attempts"), { target: { value: "0" } });
   fireEvent.click(button("Preview applicability"));
@@ -132,7 +161,7 @@ it("previews and enables exactly the typed setup and linked paths the operator r
 it("preselects the project from the Forge shortcut but allows a deliberate change to all projects", async () => {
   const request = fixture({ project: "/src/Example" });
   fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
-  expect((await screen.findByRole("button", { name: "/src/Example" })).getAttribute("aria-pressed")).toBe("true");
+  expect((await screen.findByRole("button", { name: "Example /src/Example Selected" })).getAttribute("aria-pressed")).toBe("true");
   chooseSelectOption(screen.getByLabelText("Project scope"), "All projects");
   chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "true");
   fireEvent.click(button("Preview applicability"));
@@ -163,6 +192,15 @@ it("links to the relevant prompt and selector settings only from a clean draft",
   expect(selectors.matches(":disabled")).toBe(true);
 });
 
+it("keeps navigation available if a copy cannot load its source", async () => {
+  fixture({ unavailable: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Copy template" }));
+  await screen.findByText("Definition unavailable.");
+  expect(button("All templates").matches(":disabled")).toBe(false);
+  fireEvent.click(button("All templates"));
+  await within(screen.getByRole("article", { name: stock.slug })).findByText("Not set up");
+});
+
 it("keeps each glob on its own line through copy, edit, preview, enable and reopen", async () => {
   const request = fixture();
   fireEvent.click(await screen.findByRole("button", { name: "Copy template" }));
@@ -183,6 +221,7 @@ it("keeps each glob on its own line through copy, edit, preview, enable and reop
   const proposals = request.mock.calls.flatMap(([req]) => req.operation === "workflow_setup"
     && req.args.action !== "read" ? [req.args] : []);
   expect(proposals).toMatchObject(["preview", "bind"].map(action => ({ action, slug, values: { highRiskPathPatterns: edited } })));
+  await waitFor(() => expect(button("All templates").matches(":disabled")).toBe(false));
   fireEvent.click(button("All templates"));
   fireEvent.click(within(screen.getByRole("article", { name: slug })).getByRole("button", { name: "Set up" }));
   expect((await screen.findByLabelText("High-risk paths") as HTMLTextAreaElement).value).toBe(edited);
@@ -234,7 +273,7 @@ it("shows the active version's choices before an explicit upgrade and preserves 
   fireEvent.click(await screen.findByRole("button", { name: "Move trigger to v2" }));
   expect((await screen.findByLabelText("Maximum repair attempts") as HTMLInputElement).value).toBe("0");
   expect((screen.getByLabelText("Resolver template") as HTMLInputElement).value).toBe("mine");
-  expect(button("/src/Example").getAttribute("aria-pressed")).toBe("true");
+  expect(button("Example /src/Example Selected").getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(button("Reset Resolver template to default"));
   fireEvent.click(button("Preview applicability"));
   await screen.findByText("Replaces the trigger on v1.");
@@ -252,7 +291,11 @@ it("displays the selected receipt and retries at a failed step only with owner e
   fireEvent.click(button("Retry approve"));
   expect(request).toHaveBeenCalledWith({ operation: "workflow_retry", actor: { backend: "codex", threadId: "agent-1" },
     args: { runId: "run-1", from: "failed_step" } });
-  await screen.findByText("Prepare release notes");
+  await screen.findByText("Run list unavailable.");
+  await screen.findByText(/Retry of run-1/);
+  expect(screen.queryByText("Prepare release notes")).toBeNull();
+  expect(screen.queryByText("Merge acknowledged")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry approve" })).toBeNull();
 });
 
 it("warns about repeated effects and displays the owner's entry refusal", async () => {
@@ -263,4 +306,114 @@ it("warns about repeated effects and displays the owner's entry refusal", async 
   fireEvent.click(button("Rerun from entry"));
   await screen.findByText("Unsafe effect may already have committed.");
   expect(request.mock.lastCall?.[0].args).toEqual({ runId: "run-1", from: "entry" });
+});
+
+it("pairs requested and routed models with the cost on the accounted step only", async () => {
+  fixture({ runs: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Runs" }));
+  await screen.findByText("Prepare release notes");
+  const measured = screen.getByText(/Measured \$0\.0123/);
+  const summary = measured.parentElement!;
+  expect(summary.textContent).toContain("Requested · codex / initial / medium");
+  expect(summary.textContent).toContain("Template merge-verify · Selector team-verify");
+  expect(summary.textContent).toContain("Routed · claude / routed / high");
+  expect(screen.getAllByText(/Requested ·/)).toHaveLength(1);
+});
+
+it("keeps a paused Forge upgrade paused with its prior inputs, scope and the new values", async () => {
+  const request = fixture({ prior: "paused" });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  fireEvent.change(await screen.findByLabelText("Resolver template"), { target: { value: "override" } });
+  expect(screen.queryByRole("button", { name: "Save setup" })).toBeNull();
+  fireEvent.click(button("Save paused workflow"));
+  await screen.findByText("Agent setup · revision 1");
+  expect(request.mock.lastCall?.[0].args).toMatchObject({ action: "bind", version: 2, values: { resolveTemplate: "override" },
+    binding: { enabled: false, scope: "only", projects: ["/src/Example"], input: { notify: false }, event: "merge-conflict" } });
+  expect((screen.getByLabelText("Maximum repair attempts") as HTMLInputElement).value).toBe("0");
+});
+
+it("routes a previous non-Forge trigger to Triggers", async () => {
+  fixture({ prior: "schedule" });
+  fireEvent.click(await screen.findByRole("button", { name: "Move trigger to v2" }));
+  await screen.findByRole("combobox", { name: "Trigger source" });
+  expect(button("Triggers").getAttribute("aria-pressed")).toBe("true");
+});
+
+function customVersion() {
+  return { version: 1, revision: 1, event: "pr-review" as "pr-review" | "ci-failure" };
+}
+
+it("shows the event retained in a stale scope draft and sends that event after keeping edits", async () => {
+  const custom = customVersion();
+  const request = fixture({ custom });
+  fireEvent.click(await screen.findByRole("button", { name: "Set up" }));
+  chooseSelectOption(await screen.findByLabelText("Project scope"), "All except selected projects");
+  fireEvent.click(screen.getByRole("button", { name: /\/src\/Example/ }));
+  custom.event = "ci-failure";
+  custom.revision++;
+  fireEvent.click(button("Refresh"));
+  fireEvent.click(await screen.findByRole("button", { name: "Keep edits on revision 2" }));
+  expect(screen.getByLabelText("Forge event").textContent).toContain("Pull request review");
+  expect(screen.queryByText(/Enable Auto-fix PR/)).toBeNull();
+  fireEvent.click(button("Preview applicability"));
+  await screen.findByText("Applicability preview");
+  expect(request.mock.lastCall?.[0].args.binding).toMatchObject({ event: "pr-review", scope: "except", projects: ["/src/Example"] });
+});
+
+it("keeps all three drafts on their original version until the operator chooses to discard them", async () => {
+  const custom = customVersion();
+  fixture({ custom });
+  fireEvent.click(await screen.findByRole("button", { name: "Set up" }));
+  fireEvent.change(await screen.findByLabelText("Resolver template"), { target: { value: "my-draft" } });
+  fireEvent.click(button("Triggers"));
+  fireEvent.change(screen.getByLabelText("project"), { target: { value: "/draft/path" } });
+  fireEvent.click(button("Definition"));
+  fireEvent.click(button("Edit graph"));
+  fireEvent.change(screen.getByLabelText("Approval message"), { target: { value: "New approval" } });
+  custom.version++;
+  fireEvent.click(button("Refresh"));
+  const discard = await screen.findByRole("button", { name: "Discard edits and open v2" });
+  expect((screen.getByLabelText("Approval message") as HTMLTextAreaElement).value).toBe("New approval");
+  fireEvent.click(button("Triggers"));
+  expect((screen.getByLabelText("project") as HTMLInputElement).value).toBe("/draft/path");
+  fireEvent.click(button("Setup"));
+  expect((screen.getByLabelText("Resolver template") as HTMLInputElement).value).toBe("my-draft");
+  fireEvent.click(discard);
+  await screen.findByText(/v2 · Custom/);
+  expect((await screen.findByLabelText("Resolver template") as HTMLInputElement).value).toBe("resolve");
+});
+
+it("guards prompt and Agent links while another tab owns a draft", async () => {
+  const onOpenAgent = vi.fn();
+  const onOpenPrompts = vi.fn();
+  fixture({ custom: customVersion(), onOpenAgent, onOpenPrompts });
+  fireEvent.click(await screen.findByRole("button", { name: "Set up" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Definition" }));
+  fireEvent.click(button("Edit graph"));
+  fireEvent.change(screen.getByLabelText("Approval message"), { target: { value: "Graph draft" } });
+  fireEvent.click(button("Setup"));
+  fireEvent.click(button("Open model selectors"));
+  fireEvent.click(button("Open saved prompts"));
+  expect(onOpenPrompts).not.toHaveBeenCalled();
+  fireEvent.click(button("Definition"));
+  fireEvent.click(button("Cancel editing"));
+  fireEvent.click(button("Triggers"));
+  fireEvent.change(screen.getByLabelText("project"), { target: { value: "/draft/path" } });
+  fireEvent.click(button("Definition"));
+  fireEvent.click(screen.getByText("Customize with an Agent"));
+  fireEvent.click(button("Open Agent thread"));
+  expect(onOpenAgent).not.toHaveBeenCalled();
+  fireEvent.click(button("Triggers"));
+  fireEvent.click(button("Discard trigger edits"));
+  fireEvent.click(button("Setup"));
+  fireEvent.change(screen.getByLabelText("Resolver template"), { target: { value: "my-draft" } });
+  fireEvent.click(button("Definition"));
+  fireEvent.click(screen.getByText("Customize with an Agent"));
+  fireEvent.click(button("Open Agent thread"));
+  expect(onOpenAgent).not.toHaveBeenCalled();
+  fireEvent.click(button("Setup"));
+  fireEvent.click(button("Discard edits"));
+  fireEvent.click(button("Open saved prompts"));
+  expect(onOpenPrompts).toHaveBeenCalledOnce();
 });

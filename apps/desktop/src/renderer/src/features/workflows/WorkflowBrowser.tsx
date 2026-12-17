@@ -18,11 +18,29 @@ import { WorkflowEditor, WorkflowChanges } from "./WorkflowEditor";
 import "./workflows.css";
 
 type Request = NonNullable<DesktopApi["workflow"]>;
+type StepAccounting = NonNullable<NonNullable<WorkflowReceipt["steps"]>[number]["accounting"]>[number];
 
 const sections = ["Definition", "Setup", "Triggers", "Runs", "Savings", "Versions"] as const;
 type Section = typeof sections[number];
 const money = (micros: number) => "$" + (micros / 1e6).toFixed(4);
 const message = (error: unknown) => error instanceof Error ? error.message : "Workflow request failed";
+
+function StepCost({ charge }: { charge: StepAccounting }) {
+  const { requested, turn } = charge;
+  const routed = requested?.effective;
+  const model = requested && [requested.backend, requested.model, requested.reasoningEffort].filter(Boolean).join(" / ");
+  const source = requested && [
+    requested.template && "Template " + requested.template, requested.selector && "Selector " + requested.selector,
+  ].filter(Boolean).join(" · ");
+  return <div>
+    <small>Measured {money(charge.measuredMicros)} · Estimated {money(charge.estimatedMicros)}
+      {turn && " · Child " + turn.threadId + " / " + turn.turnId}</small>
+    {source && <small>{source}</small>}
+    {model && <small>Requested · {model}</small>}
+    {routed && <small>Routed · {[routed.backend, routed.model, routed.reasoningEffort].filter(Boolean).join(" / ")}
+      {!!routed.skipped?.length && " · Skipped " + routed.skipped.join(", ")}</small>}
+  </div>;
+}
 
 export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent }: WorkflowProjects & {
   onOpenAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
@@ -40,6 +58,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const [catalogRead] = useState(() => new WorkflowRead());
   const [error, setError] = useState("");
   const [target, open] = useState<WorkflowTarget>();
+  // Pin the mounted definition across catalog refreshes while any tab has edits.
+  const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
   const [actorKey, setActorKey] = useState("");
   const [generation, refresh] = useState(0);
   const agents = useMemo(() => (desktopApi.getNavigationQueryPage
@@ -54,25 +74,38 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     }, e => setError(message(e)));
     return () => catalogRead.invalidate();
   }, [generation, request, catalogRead]);
-  const entry = catalog?.find(item => item.slug === target?.slug);
+  const latest = catalog?.find(item => item.slug === target?.slug);
+  const entry = draftEntry ?? latest;
+  const newer = draftEntry && latest && latest.version > draftEntry.version ? latest : undefined;
   const published = (graph: WorkflowGraph) => {
     catalogRead.invalidate();
+    setDraftEntry(undefined);
     setCatalog(items => [...(items ?? []).filter(item => item.slug !== graph.slug),
       { slug: graph.slug, version: graph.version, id: graph.id }]);
     open({ slug: graph.slug, action: "inspect", event: target?.event ?? (target && stockEvent(target.slug)) });
   };
   return <section className="wf" aria-label="Workflow browser">
     <div className="wf-tools">
-      {target && <button type="button" onClick={() => open(undefined)}>All templates</button>}
-      <Select aria-label="Workflow definition" placeholder="Browse workflows" value={entry?.slug ?? ""}
+      {target && <button type="button" disabled={!!draftEntry} onClick={() => open(undefined)}>All templates</button>}
+      <Select aria-label="Workflow definition" disabled={!!draftEntry} placeholder="Browse workflows" value={entry?.slug ?? ""}
         onChange={slug => open({ slug, action: "inspect" })}
-        options={(catalog ?? []).map(item => ({ value: item.slug, label: item.slug + " · v" + item.version }))} />
-      {(filter || page?.nextCursor) && <input type="search" aria-label="Find local Agent"
+        options={(catalog ?? []).map(item => ({ value: item.slug, label: item.slug + " · v" + (item.slug === draftEntry?.slug ? draftEntry.version : item.version) }))} />
+      {(filter || page?.nextCursor) && <input type="search" disabled={!!draftEntry} aria-label="Find local Agent"
         value={filter} onChange={e => setFilter(e.target.value)} placeholder="Find Agent" />}
-      <Select aria-label="Run as Agent" value={agent?.value ?? ""} placeholder="Choose a local Agent"
+      <Select aria-label="Run as Agent" disabled={!!draftEntry} value={agent?.value ?? ""} placeholder="Choose a local Agent"
         options={agents} onChange={setActorKey} />
-      <button type="button" onClick={() => { void inventory.refresh(); refresh(v => v + 1); }}>Refresh</button>
+      <button type="button" onClick={() => {
+        // A changed Agent list can replace an implicit single-Agent selection.
+        if (!draftEntry) void inventory.refresh();
+        refresh(v => v + 1);
+      }}>Refresh</button>
     </div>
+    {draftEntry && <div className="wf-tools">
+      {newer ? <>
+        <span>Your edits are on v{draftEntry.version}. A newer version is available.</span>
+        <button type="button" onClick={() => setDraftEntry(undefined)}>Discard edits and open v{newer.version}</button>
+      </> : <small>Save or discard edits before changing workflows or Agents.</small>}
+    </div>}
     {inventory.state?.error && <p role="alert">{inventory.state.error}</p>}
     {error && <p role="alert">{error}</p>}
     {project && <small>New triggers start with this project · {project}</small>}
@@ -80,26 +113,35 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {catalog && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog}
       actor={agent?.actor} request={request} project={project} open={open} />}
     {catalog && entry && target && <WorkflowView catalog={catalog} key={entry.slug + ":" + entry.version + ":" + agent?.value}
-      entry={entry} actor={agent?.actor} agentName={agent?.label} target={target}
+      entry={entry} setDraftEntry={setDraftEntry} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
       onOpenAgent={agent && onOpenAgent ? () => onOpenAgent(agent.actor) : undefined}
       request={request} generation={generation} published={published} />}
   </section>;
 }
 
-function WorkflowView({ catalog, entry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent }: {
+function WorkflowView({
+  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent,
+}: {
+  setDraftEntry: (entry?: WorkflowEntry) => void;
   onOpenAgent?: () => void;
   catalog: WorkflowEntry[]; entry: WorkflowEntry; actor: WorkflowDesktopRequest["actor"]; agentName?: string; request: Request; generation: number;
   target: WorkflowTarget; projects: WorkflowProjects; published: (graph: WorkflowGraph) => void; onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
 }) {
-  const [section, setSection] = useState<Section>(target.action === "use" ? "Setup" : "Definition");
+  const [section, setSection] = useState<Section>(target.action === "use" ? "Setup"
+    : target.action === "triggers" ? "Triggers" : "Definition");
+  const [graph, setGraph] = useState<WorkflowGraph>();
   const [copying, setCopying] = useState(target.action === "copy");
   const [editing, setEditing] = useState<string>();
+  const [setupDirty, setSetupDirty] = useState(false);
+  const [triggerDirty, setTriggerDirty] = useState(false);
+  const formDirty = setupDirty || triggerDirty;
+  const dirty = !!editing || (!!graph && !!actor && copying) || formDirty;
+  useEffect(() => setDraftEntry(dirty ? entry : undefined), [dirty, entry, setDraftEntry]);
   const [setupRead] = useState(() => new WorkflowRead());
   const [compareRead] = useState(() => new WorkflowRead());
   const [publishRead] = useState(() => new WorkflowRead());
   useEffect(() => () => publishRead.invalidate(), [publishRead]);
-  const [graph, setGraph] = useState<WorkflowGraph>();
   const [versions, setVersions] = useState<number[]>([]);
   const [previous, setPrevious] = useState<WorkflowGraph>();
   const [setup, setSetup] = useState<WorkflowPreview>();
@@ -136,7 +178,8 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
     return () => { current = false; setupRead.invalidate(); };
   }, [generation, revision, slug, version, threadId, call, setupRead]);
 
-  const id = runs.find(run => run.id === runId)?.id ?? runs[0]?.id;
+  // A trigger or retry can return before the run list contains the new ID.
+  const id = runId || runs[0]?.id;
   useEffect(() => {
     let current = true;
     setReceipt(undefined);
@@ -144,7 +187,8 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
     if (id && threadId && (section === "Runs" || section === "Savings")) void (async () => {
       const detail = await call("workflow_runs", { slug, runId: id, baseline }) as WorkflowReceipt;
       const run = detail.runs[0];
-      if (!run || !current) return;
+      if (!current) return;
+      if (!run || run.id !== id) throw new Error("The selected run is unavailable.");
       const definition = await call("workflow_get", { slug, version: run.version }) as WorkflowGraph;
       if (current) { setReceipt(detail); setPinned(definition); }
     })().catch(e => { if (current) setError(message(e)); });
@@ -195,6 +239,13 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
   }
 
   const run = receipt?.runs[0]?.id === id ? receipt?.runs[0] : undefined;
+  const options = runs.map(item => {
+    const r = run?.id === item.id ? run : item;
+    return { value: r.id, label: (r.source ?? "Run") + " · " + r.status + " · v" + r.version + " · " + r.id.slice(0, 8) };
+  });
+  if (id && !runs.some(r => r.id === id)) {
+    options.unshift({ value: id, label: (run?.status ?? "Selected run") + " · " + id.slice(0, 8) });
+  }
   const proposal = run && receipt?.proposal;
   const spend = receipt?.spend;
   // Keep drafts mounted across refresh, but never submit an old form against
@@ -208,38 +259,43 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
         {graph.limits.maxCostUsd !== undefined && " · $" + graph.limits.maxCostUsd + " limit"}</small>
     </header>
     {!actor && <p>Choose a local full-access Agent above to copy, edit or set up a workflow.</p>}
-    {copying && <WorkflowCopy catalog={catalog} graph={graph} busy={busy || !actor} cancel={() => setCopying(false)}
+    {copying && <WorkflowCopy catalog={catalog} graph={graph} busy={busy || !actor || formDirty || !!editing} cancel={() => setCopying(false)}
       copy={newSlug => void publish("workflow_copy", { slug, version, newSlug, newId: newSlug })} />}
     <div className="wf-tabs">
       {sections.map(label => <button type="button" key={label} aria-pressed={section === label}
         onClick={() => setSection(label)}>{label}</button>)}
     </div>
+    {(setupDirty || triggerDirty || editing) && <small>
+      Unsaved changes in {[editing && "Definition", setupDirty && "Setup", triggerDirty && "Triggers"].filter(Boolean).join(", ")}
+    </small>}
     {error && <p role="alert">{error}</p>}
     {!form && actor && !error && section !== "Definition" && section !== "Versions" && <p role="status">Loading Agent settings…</p>}
     {section === "Definition" && !editing && <>
       <div className="wf-tools">
         <button type="button" className="wf-primary" onClick={() => setSection("Setup")}>{entry.builtin ? "Use template" : "Set up"}</button>
         {!copying && <button type="button" onClick={() => setCopying(true)}>{entry.builtin ? "Copy template" : "Copy workflow"}</button>}
-        {!entry.builtin && <button type="button" disabled={!actor || busy} onClick={() => setEditing(graph.nodes[0]!.id)}>Edit graph</button>}
+        {!entry.builtin && <button type="button" disabled={!actor || busy || copying} onClick={() => setEditing(graph.nodes[0]!.id)}>Edit graph</button>}
       </div>
       {!entry.builtin && <details>
         <summary>Customize with an Agent</summary>
         <p>Tell your Agent which steps to change in <code>{slug}</code> v{version}. Ask it to validate the graph
           and save a new version. Refresh here to compare versions before moving the trigger.</p>
-        {onOpenAgent && <button type="button" disabled={busy} onClick={onOpenAgent}>Open Agent thread</button>}
+        {onOpenAgent && <button type="button" disabled={busy || dirty} onClick={onOpenAgent}>Open Agent thread</button>}
+        {onOpenAgent && dirty && <p>Save or discard edits before opening the Agent thread.</p>}
       </details>}
       {setup && !setup.availability.scriptPins && graph.nodes.some(node =>
         node.type === "script" && node.pin || node.type === "foreach" && node.action.type === "script" && node.action.pin)
         && <p role="alert">This owner cannot execute pinned script revisions.</p>}
       <WorkflowInspector key={graph.version} graph={graph}
-        editNode={!entry.builtin && actor && !busy ? setEditing : undefined} />
+        editNode={!entry.builtin && actor && !busy && !copying ? setEditing : undefined} />
     </>}
     {editing && !entry.builtin && <div hidden={section !== "Definition"}>
-      <WorkflowEditor graph={graph} initialNode={editing} busy={busy} cancel={() => setEditing(undefined)} publish={publish} />
+      {formDirty && <p>Save or discard changes in Setup and Triggers before publishing a version.</p>}
+      <WorkflowEditor graph={graph} initialNode={editing} busy={busy} blockSave={formDirty || copying} cancel={() => setEditing(undefined)} publish={publish} />
     </div>}
     {setup?.version === version && setup.priorBinding && <div className="wf-tools">
       <strong>Automatic trigger still runs v{setup.activeVersion}.</strong>
-      <button type="button" onClick={() => setSection("Setup")}>Move trigger to v{version}</button>
+      <button type="button" onClick={() => setSection(setup.priorForge ? "Setup" : "Triggers")}>Move trigger to v{version}</button>
       <button type="button" disabled={busy} onClick={async () => {
         setBusy(true);
         try {
@@ -253,10 +309,10 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
     </div>}
     {form && <div hidden={section !== "Setup"}>
       <SetupForm {...form} graph={graph} projects={projects} agentName={agentName} suggestedEvent={target.event}
-        onOpenPrompts={onOpenPrompts} />
+        onOpenPrompts={onOpenPrompts} otherDraft={triggerDirty || copying || !!editing} onDirty={setSetupDirty} />
     </div>}
     {form && <div hidden={section !== "Triggers"}><TriggerForm {...form} graph={graph}
-      run={input => void control("workflow_trigger", { slug, version, input, setupRevision: form.setup.revision })} /></div>}
+      onDirty={setTriggerDirty} run={input => void control("workflow_trigger", { slug, version, input, setupRevision: form.setup.revision })} /></div>}
     {section === "Versions" && <>
       <h3>Compare with v{graph.version}</h3>
       <div className="wf-tools">{versions.map(v => <button key={v} type="button"
@@ -274,10 +330,8 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
           {" · "}{new Date(row.at).toLocaleString()}</p>)}</>}
     </>}
     {form && (section === "Runs" || section === "Savings") && <>
-      {!runs.length && <p>No runs for this Agent.</p>}
-      {!!runs.length && <div className="wf-tools"><Select aria-label="Workflow run" value={id ?? ""} onChange={setRunId}
-        options={runs.map(r => ({ value: r.id, label: (r.source ?? "Run") + " · " + r.status
-          + " · v" + r.version + " · " + r.id.slice(0, 8) }))} />
+      {!id && <p>No runs for this Agent.</p>}
+      {id && <div className="wf-tools"><Select aria-label="Workflow run" value={id} onChange={setRunId} options={options} />
         {section === "Savings" && <Select aria-label="Savings baseline" value={baseline} onChange={setBaseline}
           options={savingsPresets.map(value => ({ label: value, value }))} />}
         {run && ["failed", "cancelled"].includes(run.status) && <button type="button" disabled={busy}
@@ -313,8 +367,7 @@ function WorkflowView({ catalog, entry, actor, agentName, request, generation, t
           {!!step.recovered && <strong> · {step.recovered} recovered failure{step.recovered === 1 ? "" : "s"}</strong>}
           <small>{new Date(step.started).toLocaleString()} · Input {step.inputShape ?? "unavailable"}
             {" · Output "}{step.outputShape ?? "unavailable"} · Reserved {money(step.micros)}</small>
-          {step.accounting?.map((a, i) => <small key={i}>Measured {money(a.measuredMicros)}
-            {" · Estimated "}{money(a.estimatedMicros)} {a.turn && " · Child " + a.turn.threadId + " / " + a.turn.turnId}</small>)}
+          {step.accounting?.map((charge, i) => <StepCost key={i} charge={charge} />)}
         </div>)}
       </>}
     </>}

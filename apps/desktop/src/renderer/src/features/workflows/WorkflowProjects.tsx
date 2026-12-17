@@ -41,9 +41,9 @@ export function ProjectPicker({ desktopApi, directories, selected, change, disab
     </div>}
     <div className="wf-project-list">
       {[...choices].map(([path, label]) => <button type="button" key={path} aria-pressed={selection.has(path)}
-        aria-label={path} disabled={disabled} onClick={() => change(selection.has(path)
+        disabled={disabled} onClick={() => change(selection.has(path)
           ? selected.filter(item => item !== path) : [...selected, path])}>
-        <span>{label}</span> <code>{path}</code>
+        <span>{label}</span> <code>{path}</code>{" "}
         <strong>{selection.has(path) ? excluded ? "Excluded" : "Selected" : excluded ? "Exclude" : "Select"}</strong>
       </button>)}
       {loading && <p role="status">Loading projects…</p>}
