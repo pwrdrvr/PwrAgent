@@ -63,7 +63,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     ownerInstanceId: id,
     storage: new SqliteDurableTurnRequestStore({ raw } as ConstructorParameters<typeof SqliteDurableTurnRequestStore>[0]),
     authorize: async (scope, request) => {
-      assert.equal(scope, durableFederationCallerScope(id, "lite:device-" + approved));
+      assert.equal(scope, durableFederationCallerScope(id, "phone:device-" + approved));
       assert.equal(request.threadId, "a");
       assert.equal(request.backend, "codex");
     },
@@ -84,7 +84,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       ownerId: () => id,
       submit: async (scope, submission) => {
         const { clientRequest, request } = submission;
-        assert.equal(scope, "lite:device-" + approved);
+        assert.equal(scope, "phone:device-" + approved);
         if (request.input[0].text === "Recover this draft.") {
           assert.equal(refusedReply, undefined);
           refusedReply = clientRequest.id;
@@ -102,7 +102,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         return receipt;
       },
       get: async (scope, request) => {
-        assert.equal(scope, "lite:device-" + approved);
+        assert.equal(scope, "phone:device-" + approved);
         if (request.id === refusedReply) {
           missing++;
           return null;

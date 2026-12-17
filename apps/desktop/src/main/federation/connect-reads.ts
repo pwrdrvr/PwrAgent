@@ -128,7 +128,9 @@ export class ConnectReads {
         session.refresh();
         signal.throwIfAborted();
         if (!thread || (session.scopes & 7n) !== 7n) return refuse(E.ERR_SCOPE_DENIED);
-        const scope = "lite:" + peer;
+        // This persisted caller identity predates the Lite route. Both lookup
+        // and retry must address the same receipt across host upgrades.
+        const scope = `phone:${peer}`;
         let receipt: DurableTurnReceipt | null;
         if (method === "thread.reply") {
           const createdAt = args.get(4);

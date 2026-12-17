@@ -5015,8 +5015,8 @@ describe("sqlite write metrics", () => {
     clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", { clientRequest, request })).digest("hex");
     const { writes } = await measureSqliteWrites(async () => {
       for (let i = 0; i < 2; i++) {
-        expect((await service.submit("lite:device", { request, clientRequest })).state).toBe("dispatched");
-        expect((await service.get("lite:device", { backend: "codex", threadId: "a", id: clientRequest.id }))?.state).toBe("dispatched");
+        expect((await service.submit("phone:device", { request, clientRequest })).state).toBe("dispatched");
+        expect((await service.get("phone:device", { backend: "codex", threadId: "a", id: clientRequest.id }))?.state).toBe("dispatched");
       }
     });
     expect(dispatch).toHaveBeenCalledTimes(1);

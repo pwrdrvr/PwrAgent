@@ -378,7 +378,7 @@ Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer ma
 | `EventStream 0x04 SUB_CLOSE` | `{ 1: sub_id (u32), 2?: reason_code (u16) }` |
 | `EventStream 0x05 SUB_RESET` | `{ 1: sub_id (u32), 2: current_seq (u64), 3: reason_code (u16) }` |
 
-Lite uses Lane 2 profile `2` version 1 for `thread.readPage` (transport mask 2, Lite owner mask 3), `thread.reply` and `thread.receipt` (both require mask 7 and local reply support). The latter two share a durable caller namespace prefixed with `lite:`. A grant renewal may retain or clear any granted bits, never restore them. Return credit per terminal RPC stream. On the persistent invalidation stream, aggregate consumed frame bytes up to a 32 KiB threshold before returning credit.
+Lite uses Lane 2 profile `2` version 1 for `thread.readPage` (transport mask 2, Lite owner mask 3), `thread.reply` and `thread.receipt` (both require mask 7 and local reply support). The latter two MUST use the same durable caller identity across upgrades. Connect retains the original `phone:device-<key>` storage namespace independently of the Lite route so retries recover the original receipt. A grant renewal may retain or clear any granted bits, never restore them. Return credit per terminal RPC stream. On the persistent invalidation stream, aggregate consumed frame bytes up to a 32 KiB threshold before returning credit.
 
 ---
 

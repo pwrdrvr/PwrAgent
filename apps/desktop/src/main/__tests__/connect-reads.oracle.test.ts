@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { allowedPins, startConnectHost } from "@pwragent/federation/pwf3-transport/connect-host";
@@ -8,10 +8,15 @@ import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
+import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { durableFederationCallerScope, type DurableTurnReceipt, type SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { AppServerThreadMessageOriginKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { ConnectReads } from "../federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
+import { StateDb } from "../state/state-db";
+import { SqliteDurableTurnRequestStore } from "../storage/durable-turn-request-store";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const owner = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
 const pin = { ...owner, scopes: 8191n };
@@ -135,6 +140,45 @@ it("projects only the origin kind of each message and the current title", async 
   } finally { f.close(); }
 });
 
+it("recovers a pre-Lite receipt and deduplicates the same reply after reconnect", async () => {
+  const { dbPath, tempDir } = createTempStateDb("connect-upgrade-");
+  const db = StateDb.open(dbPath);
+  const dispatch = vi.fn(async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }));
+  const ledger = () => new DurableTurnRequestService({
+    storage: new SqliteDurableTurnRequestStore(db), ownerInstanceId: owner.id, authorize: async () => {}, dispatch,
+  });
+  const id = randomUUID(), createdAt = Date.now();
+  const submission: SubmitDurableTurnRequest = {
+    clientRequest: { version: 1, id, createdAt, payloadHash: "" },
+    request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
+  };
+  submission.clientRequest.payloadHash = createHash("sha256")
+    .update(canonicalDurableTurnRequest(owner.id, submission)).digest("hex");
+  try {
+    // Freeze the old persisted identity independently of the current route.
+    const prior = JSON.stringify(["federation", owner.id, "phone:device-" + key]);
+    expect((await ledger().submit(prior, submission)).state).toBe("dispatched");
+    const current = ledger();
+    const f = await fixture(async () => empty, {
+      ownerId: () => owner.id,
+      submit: (scope, value) => current.submit(durableFederationCallerScope(owner.id, scope), value),
+      get: (scope, lookup) => current.get(durableFederationCallerScope(owner.id, scope), lookup),
+    }, true);
+    try {
+      const receipt = await f.call("thread.receipt", tuple("a", "codex", id));
+      const retry = await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello"));
+      expect({
+        receipt: record(body(receipt.payload).get(1)).get(1),
+        retry: record(body(retry.payload).get(1)).get(1),
+        dispatches: dispatch.mock.calls.length,
+      }).toEqual({ receipt: "dispatched", retry: "dispatched", dispatches: 1 });
+    } finally { f.close(); }
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("projects a confirmed queue entry only after the owner's queue result, on submit and lookup", async () => {
   const id = randomUUID();
   const base = { version: 1, id, payloadHash: "hash", ownerInstanceId: owner.id, backend: "codex",
@@ -175,7 +219,7 @@ it.each([false, true])("only permits exact text turns from a locally approved se
     }
     await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello", "extra"));
     expect(submit).toHaveBeenCalledTimes(Number(send));
-    if (send) expect(submit).toHaveBeenCalledWith("lite:" + viewer.id, {
+    if (send) expect(submit).toHaveBeenCalledWith("phone:device-" + key, {
       clientRequest: { id, createdAt, version: 1, payloadHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
       request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
     });
