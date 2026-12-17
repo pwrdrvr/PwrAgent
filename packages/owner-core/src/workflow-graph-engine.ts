@@ -6,10 +6,15 @@ import {
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
+import { effectiveSetup } from "@pwragent/shared/workflow-setup";
 import { decisionSpend } from "./automation-savings-ledger";
 
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
 export type WorkflowStep = {
+  port?: string;
+  recovered?: number;
+  inputShape?: string;
+  outputShape?: string;
   accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor }[];
   seq: number;
   slug: string;
@@ -24,6 +29,7 @@ type Frame = {
   slug: string;
   version: number;
   input: string;
+  setup?: WorkflowData;
   outputs: Record<string, string>;
   trail: string[];
   cycles: Record<string, number>;
@@ -35,6 +41,9 @@ type Frame = {
 export type WorkflowRun = {
   id: string;
   actor: WorkflowActor;
+  source?: "manual" | "schedule" | "turn_completed" | "retry";
+  setupRevision?: number;
+  retryOf?: string;
   revision: number;
   frames: Frame[];
   status: WorkflowStep["status"];
@@ -43,7 +52,7 @@ export type WorkflowRun = {
   exit?: string;
   error?: string;
 };
-export type WorkflowSummary = Pick<WorkflowRun, "id" | "count" | "micros" | "status" | "exit" | "error">
+export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error">
   & { slug: string; version: number; node: string };
 
 export class StaleWorkflowCheckpoint extends Error {}
@@ -71,7 +80,9 @@ export type WorkflowPorts = {
   sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 };
 
-function frame(graph: WorkflowGraph, input: WorkflowData, store: WorkflowStore): Frame {
+function frame(graph: WorkflowGraph, input: WorkflowData, store: WorkflowStore, values: WorkflowData = {}): Frame {
+  const { effective, missing } = effectiveSetup(graph.setup ?? {}, values);
+  workflowCheck(!missing.length, "missing setup " + missing.join(", "));
   workflowObject(input, Object.keys(graph.inputs));
   for (const [key, type] of Object.entries(graph.inputs)) {
     const value = input[key];
@@ -80,8 +91,16 @@ function frame(graph: WorkflowGraph, input: WorkflowData, store: WorkflowStore):
   }
   return {
     slug: graph.slug, version: graph.version, node: graph.nodes[0]!.id,
-    input: store.write(input), outputs: {}, trail: [], cycles: {}, count: 0, micros: 0,
+    input: store.write(input), setup: effective, outputs: {}, trail: [], cycles: {}, count: 0, micros: 0,
   };
+}
+
+// Receipt metadata describes payloads without retaining arguments or output.
+function shape(value: unknown) {
+  if (Array.isArray(value)) return "array (" + value.length + ")";
+  if (value === null || value === undefined) return "none";
+  if (typeof value === "object") return "object (" + Object.keys(value).length + " fields)";
+  return typeof value;
 }
 
 function lookup(value: unknown, path: string[]): unknown {
@@ -176,13 +195,15 @@ async function join(
   await Promise.all(Array.from({ length: Math.min(tasks.length, node.concurrency) }, worker));
   signal.throwIfAborted();
   if (failed && node.failure === "fail") throw new Error("Fan-out failed");
+  if (failed) step.recovered = results.filter(result => "failed" in result).length;
   return { port: failed ? "partial" : "ok", value: results };
 }
 
 export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { id, count, micros, status, exit, error } = run;
   const { slug, version } = run.frames[0]!;
-  return { id, slug, version, count, micros, status, exit, error, node: run.frames.at(-1)!.node };
+  return { id, slug, version, count, micros, status, exit, error,
+    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, node: run.frames.at(-1)!.node };
 }
 
 export class WorkflowEngine {
@@ -195,9 +216,10 @@ export class WorkflowEngine {
 
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
-  create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor): WorkflowRun {
+  create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
+    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
-      id: randomUUID(), actor, revision: 0, frames: [frame(graph, input, this.store)],
+      id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",
     };
     this.store.save(run);
@@ -247,6 +269,7 @@ export class WorkflowEngine {
     const cache = new Map<string, unknown>();
     const resolve = (path: string, item?: unknown) => {
       const [scope, ...rest] = path.split(".");
+      if (scope === "setup") return lookup(f.setup, rest);
       if (scope === "item") return lookup(item, rest);
       const key = scope === "input" ? f.input : scope === "nodes" ? f.outputs[workflowKey(rest.shift())] : undefined;
       workflowCheck(typeof key === "string", "reference");
@@ -283,7 +306,14 @@ export class WorkflowEngine {
   ): Promise<Result> {
     const { tasks, resolve, bind } = prepared;
     switch (node.type) {
-      case "match": return { port: String(matches(node, resolve(node.path))), value: null };
+      case "match": {
+        const actual = resolve(node.path);
+        // Only expose public scalar setup in a predicate receipt. Event
+        // payloads, model answers and free text stay out of SQLite.
+        f.step!.inputShape = node.path.startsWith("setup.") && (typeof actual === "number" || typeof actual === "boolean")
+          ? node.path + " = " + actual : shape(actual);
+        return { port: String(matches(node, actual)), value: null };
+      }
       case "foreach": return join(this.ports, node, tasks, signal, f.step!, admitted);
       case "wait":
         if (node.when === "timer") {
@@ -313,6 +343,8 @@ export class WorkflowEngine {
       const step = f.step!;
       const edge = this.index(f).edges.get(f.node + ":" + result.port);
       workflowCheck(edge, "unwired result");
+      step.port = result.port;
+      step.outputShape = result.value === null ? "port " + result.port : shape(result.value);
       if (edge.to) {
         f.outputs[f.node] = this.store.write(result.value ?? null);
         f.node = edge.to;
@@ -368,6 +400,8 @@ export class WorkflowEngine {
             seq: run.count, slug: graph.slug, version: graph.version, node: f.node, started,
             deadline: Math.min(started + node.timeoutMs, run.frames.at(-2)?.step?.deadline ?? Infinity),
             status: run.status, micros,
+            inputShape: prepared.tasks.length === 1 ? shape(prepared.tasks[0]!.args)
+              : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
         }
         this.store.save(run, f.step);

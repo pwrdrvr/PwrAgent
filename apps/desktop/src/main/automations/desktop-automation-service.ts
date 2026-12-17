@@ -76,7 +76,7 @@ import { computeNextAutomationRunAt } from "./automation-schedule.js";
 import { ShellAutomationGateRunner } from "./automation-gate-runner.js";
 import { parseAutomationOutputDecision } from "./automation-output-decision.js";
 import { HeadlessAutomationRunner } from "./automation-runner.js";
-import { AutomationScheduler, type AutomationSchedulerOptions } from "./automation-scheduler.js";
+import { AutomationScheduler, type AutomationSchedulerOptions, type WorkflowSchedules } from "./automation-scheduler.js";
 import type { AutomationRecord, AutomationStorage, StartupReconciliationResult } from "@pwragent/owner-core/automation-storage";
 import {
   anyAutomationInboundMatch,
@@ -191,6 +191,19 @@ export function disposeDesktopAutomationService(): void {
 
 export class DesktopAutomationService {
   private readonly scheduler: AutomationScheduler;
+  private workflows?: WorkflowSchedules;
+
+  // Completion events belong to their local owner, independent of the
+  // background scheduling lease. Runtime disable and shutdown still apply.
+  workflowEventsEnabled(): boolean {
+    return !this.shuttingDown && !this.options.runtime?.disabled;
+  }
+
+  setWorkflowSchedules(workflows?: WorkflowSchedules) {
+    if (this.shuttingDown) return;
+    this.workflows = workflows;
+    if (workflows) this.startSchedulerIfEnabled();
+  }
   private readonly inspectionBus: AutomationInspectionBus;
   private unsubscribeRegistryEvents?: () => void;
   private shuttingDown = false;
@@ -265,6 +278,7 @@ export class DesktopAutomationService {
     },
   ) {
     this.scheduler = new AutomationScheduler({
+      workflows: () => this.workflows,
       store: options.store,
       scripts: options.scripts,
       onScriptComplete: (automation, run, result) => this.publishAutomationRunUpdate({
@@ -2030,7 +2044,7 @@ export class DesktopAutomationService {
   }
 
   private startSchedulerIfEnabled(): void {
-    if (this.options.runtime?.disabled) return;
+    if (this.shuttingDown || this.options.runtime?.disabled) return;
     // Another instance holds scheduling; its timer reads the same rows.
     if (!this.schedulingLeaseHeld && this.schedulingLeaseManager()) return;
     this.scheduler.start();

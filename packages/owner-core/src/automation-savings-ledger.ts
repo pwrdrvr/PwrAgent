@@ -37,6 +37,21 @@ const assumptions = {
   ultra: { usd: range(3), minutes: range(30) },
 };
 
+export function workflowSpend(events: SavingsEvent[], baseline: SavingsRequest["baseline"]) {
+  const unit = Math.round(assumptions[baseline].usd.p50 * 1e6);
+  let measured = 0;
+  let estimated = 0;
+  let saved = 0;
+  for (const event of events) {
+    measured += event.measuredMicros;
+    estimated += event.estimatedMicros;
+    if (!dreamingOverhead(event.kind, event.slug)) {
+      saved += Math.max(0, unit * event.units - event.measuredMicros - event.estimatedMicros);
+    }
+  }
+  return { measured, estimated, saved, baseline };
+}
+
 type Group = { slug: string; micros: number; runs: Set<string> };
 function leaders(groups: Map<string, Group>): SavingsLeader[] {
   const ranked = [...groups.values()].sort((a, b) => b.micros - a.micros || a.slug.localeCompare(b.slug));

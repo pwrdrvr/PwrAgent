@@ -11,6 +11,8 @@ import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helper
 
 const caller = { backend: "codex", threadId: "owner", turnId: "parent", transport: "mcp" } as const;
 
+type TurnStore = WorkflowStore & { setup: Pick<WorkflowGraphStore["setup"], "read"> };
+
 type Job = { outcome: "completed" | "cancelled" | "refused"; noise: number };
 const clean: Job = { outcome: "completed", noise: 0 };
 
@@ -29,7 +31,14 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
   const files: unknown[] = [];
   const exits: string[] = [];
   const admissions: string[] = [];
-  const store: WorkflowStore = {
+  const store: TurnStore = {
+    setup: {
+      read: (_actor, _slug, version) => ({
+        version, revision: 1, history: [{ version, revision: 1, at: 0, action: "reset" }],
+        values: {}, activeVersion: version,
+        priorBinding: false, binding: undefined, nextAt: undefined, delivered: false,
+      }),
+    },
     admitTurn(_run, step, index) {
       const receipt = step.accounting![index]!;
       expect(receipt.units).toBe(0);
@@ -152,7 +161,8 @@ it("cannot create an orphan run when owner shutdown overtakes trigger authorizat
     limits: { maxIterations: 1, maxStepsPerRun: 1 },
   });
   const writes: string[] = [];
-  const store: WorkflowStore = {
+  const store: TurnStore = {
+    setup: { read() { throw new Error("Unexpected setup read after shutdown"); } },
     admitTurn() { writes.push("admission"); },
     get: () => graph,
     write: () => String(writes.push("input")),

@@ -47,6 +47,7 @@ import {
 import { AutomationRunHistoryItem } from "./ThreadAutomationsPanel";
 import { useAutomationRuns, useAutomations } from "./useAutomations";
 import { useExpandedIds } from "./useExpandedIds";
+import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
 import { BrandLockup } from "../chrome/BrandLockup";
 
 type AutomationsScreenProps = {
@@ -66,6 +67,7 @@ type EditorMode =
 
 export function AutomationsScreen(props: AutomationsScreenProps) {
   const automations = useAutomations(props.desktopApi);
+  const [workflows, setWorkflows] = useState(false);
   // The screen is a two-level stack: the list, and one editor pushed over it.
   // The editor used to open as a panel above the table on the same page, with
   // the breadcrumb and heading unchanged, so the only exit on screen was
@@ -81,6 +83,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
     if (!editorMode) {
       listScrollTopRef.current = contentRef.current?.scrollTop ?? 0;
     }
+    setWorkflows(false);
     setEditorMode(mode);
   };
   const closeEditor = (): void => setEditorMode(undefined);
@@ -165,13 +168,19 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
         </button>
         <p className="settings-nav__group-label">Schedules</p>
         <button
-          aria-current="page"
-          className="settings-nav__button is-active"
+          aria-current={!workflows ? "page" : undefined}
+          className={"settings-nav__button" + (!workflows ? " is-active" : "")}
           type="button"
-          onClick={closeEditor}
+          onClick={() => { setWorkflows(false); closeEditor(); }}
         >
           All Automations
         </button>
+        {props.desktopApi?.workflow && !readRendererFederationTarget() && <button
+          aria-current={workflows ? "page" : undefined}
+          className={"settings-nav__button" + (workflows ? " is-active" : "")}
+          type="button"
+          onClick={() => { closeEditor(); setWorkflows(true); }}
+        >Workflows</button>}
       </nav>
 
       <div className="automations-main">
@@ -206,7 +215,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
                 </span>
               </>
             ) : (
-              <span className="settings-titlebar__current">All Automations</span>
+              <span className="settings-titlebar__current">{workflows ? "Workflows" : "All Automations"}</span>
             )}
           </div>
           <div className="settings-titlebar__spacer" />
@@ -217,7 +226,9 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
           />
         </header>
 
-        <div className="automations-content" ref={contentRef}>
+        {workflows && props.desktopApi?.workflow
+          ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads} />
+          : <div className="automations-content" ref={contentRef}>
           <div className="automations-toolbar">
             <div>
               {editorMode ? (
@@ -334,7 +345,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
               })}
             </div>
           )}
-        </div>
+        </div>}
       </div>
     </section>
   );

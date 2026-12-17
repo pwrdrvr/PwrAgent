@@ -4393,6 +4393,11 @@ class DesktopAppServerService {
 
   private workflows?: WorkflowService;
 
+  async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
+    if (!this.workflows) throw new Error("Workflows require an active profile.");
+    return this.workflows.desktop(request);
+  }
+
   async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
     if (!this.workflows) throw new Error("Dreaming requires an active profile.");
     return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
@@ -4417,7 +4422,14 @@ class DesktopAppServerService {
         && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
         && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
     }, canonicalize);
-    this.workflows.start();
+    const automations = getDesktopAutomationService();
+    const schedules = this.workflows.schedules;
+    this.workflows.start({
+      available: () => automations.getSchedulingStatus().state === "active",
+      eventsEnabled: () => automations.workflowEventsEnabled(),
+      changed: () => automations.setWorkflowSchedules(schedules),
+    });
+    automations.setWorkflowSchedules(schedules);
   }
 
   async startOwnerNavigation(): Promise<void> {
