@@ -43,8 +43,29 @@ export const guestBootstrap = String.raw`
   const log = (level, args) => {
     if (++logs <= 64) send("log", [level, args]);
   };
+  const prompts = {
+    list: () => invoke("prompt_template_list"),
+    get: name => invoke("prompt_template_get", { name }),
+    upsert: spec => invoke("prompt_template_upsert", spec),
+    delete: name => invoke("prompt_template_delete", { name }),
+    preview: (name, vars) => invoke("prompt_template_preview", { name, vars }),
+    render: async (name, vars) => {
+      const result = await invoke("prompt_template_render", { name, vars });
+      if (typeof result?.text !== "string") throw Error("Invalid template result");
+      return result.text;
+    },
+  };
+  const expand = async (spec, field, submit) => {
+    const { template, vars, ...args } = spec;
+    delete args.provenance;
+    if (template !== undefined) {
+      if (args[field] !== undefined) throw Error("Choose inline text or a template");
+      args[field] = await prompts.render(template, vars);
+    }
+    return submit(args);
+  };
   const ctx = freeze({
-    input, tools,
+    input, tools, prompts,
     kv: {
       digest: value => call("kv.digest", { value }),
       get: key => call("kv.get", { key }),
@@ -52,11 +73,18 @@ export const guestBootstrap = String.raw`
       delete: key => call("kv.delete", { key }),
     },
     decisions: {
+      available: () => call("decisions.available", {}),
       invoke: (decisionId, input) => call("decisions.invoke", { decisionId, input }),
       invokeBatch: (decisionId, inputs) => call("decisions.invokeBatch", { decisionId, inputs }),
       classify: spec => call("decisions.classify", spec),
     },
-    agent: { prompt: spec => call("agent.prompt", spec) },
+    agent: {
+      select: spec => call("agent.select", spec),
+      prompt: spec => expand(spec, "prompt", args => call("agent.prompt", args)),
+      start: spec => expand(spec, "task", args => invoke("handoff_task", args)),
+      status: ({ backend, threadId }) => invoke("get_thread_status", { backend, threadId }),
+    },
+    embeddings: { embed: request => invoke("call_mcp_tool", request) },
     log: (...args) => log("log", args),
     warn: (...args) => log("warn", args),
     error: (...args) => log("error", args),

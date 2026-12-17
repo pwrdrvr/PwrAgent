@@ -50,7 +50,7 @@ function fixture() {
   });
   const history = vi.fn();
   const triggers = vi.fn();
-  const route = vi.fn(async (context: unknown) => ({ effective: context, diagnostics: [] }));
+  const route = vi.fn(async (context: object) => ({ effective: { ...context, model: "live-mini" }, diagnostics: [] }));
   const call = async (name: string, args: Record<string, unknown>) => {
     const row = { id: 8, commentId: 8, body: { text: settings.text, truncated: false } };
     switch (name) {
@@ -80,7 +80,6 @@ function fixture() {
     resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
     isResearchDecisionsReady: async () => settings.decisions,
-    readBackendModelOptions: async () => ({ models: [{ id: "premium" }, { id: "live-mini" }] }),
     turnRouting: { test: route },
     generateStructuredObject: generate,
     recordWorkflowCompletion: notice,
@@ -238,7 +237,7 @@ it("requires an explicit revision for every inference node", () => {
       if (node.type !== "script" || !node.inference) continue;
       const copy = structuredClone(graph);
       const edited = copy.nodes.find(n => n.id === node.id)!;
-      if (edited.type === "script") delete edited.revision;
+      if (edited.type === "script") delete edited.pin;
       expect(() => validateWorkflowGraph(copy)).toThrow("pinned inference");
     }
   }

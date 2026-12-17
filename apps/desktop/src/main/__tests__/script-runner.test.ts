@@ -137,3 +137,21 @@ it("exposes only declared tool methods and returns typed errors without forwardi
     [...Array(4).fill("VALIDATION_ERROR"), "CAPABILITY_DENIED"], "accepted"]);
   expect(tool).toHaveBeenCalledOnce();
 });
+
+it("denies even a one-item workflow batch before a prompt, and cannot infer again", async () => {
+  const script = defineScript({ slug: "one", capabilities: { decisions: true, agentPrompt: true } },
+    `export default async function(ctx) {
+      const code = error => error.code;
+      return [
+        await ctx.decisions.invokeBatch("id", [{}]).catch(code),
+        await ctx.agent.prompt({ prompt: "only" }),
+        await ctx.decisions.invoke("id", {}).catch(code),
+      ];
+    }`);
+  const decision = vi.fn();
+  expect(await runScript(script, {}, { ...caller, workflow: true, decision })).toMatchObject({
+    status: "succeeded", agentPromptCount: 1, decisionCallCount: 0,
+    result: ["CAPABILITY_DENIED", "ok", "CAPABILITY_DENIED"],
+  });
+  expect(decision).not.toHaveBeenCalled();
+});

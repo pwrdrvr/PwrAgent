@@ -57,6 +57,8 @@ export function scriptDispatch(
   function decision(decode: () => ScriptData) {
     if (capabilities.decisions !== true || record.decisionCallCount >= 8) denied();
     const request = validate(decode);
+    // Reserve before crossing an async boundary, including calls that later reject.
+    if (caller.workflow && (record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
     record.decisionCallCount++;
     return caller.decision(request, signal).then((answer) => {
       signal.throwIfAborted();
@@ -86,11 +88,18 @@ export function scriptDispatch(
       case "kv.set": return kv("set", args);
       case "kv.delete": return kv("delete", args);
       case "kv.digest": return kv("digest", args);
+      case "decisions.available":
+        if (capabilities.decisions !== true) denied();
+        return Promise.resolve(caller.decisionsAvailable?.()).then(ready => ready === true);
+      case "agent.select":
+        if (!caller.select || !permitsScriptTool("routing_rule_test", capabilities.tools, caller.toolAllowlist)) denied();
+        record.toolCallCount++;
+        return caller.select(args, signal);
       case "decisions.invoke": return decision(() => decisionArgs("invoke", args));
       case "decisions.invokeBatch": return decision(() => decisionArgs("invokeBatch", args));
       case "decisions.classify": return decision(() => classification(args));
       case "agent.prompt": {
-        if (capabilities.agentPrompt !== true || record.agentPromptCount >= 1) denied();
+        if (capabilities.agentPrompt !== true || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
         const spec = validate(() => scriptPrompt(args));
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) throw Error("Script deadline exceeded");

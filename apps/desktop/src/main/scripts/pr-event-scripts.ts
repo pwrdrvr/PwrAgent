@@ -29,15 +29,33 @@ const classify = `
   };`;
 
 const feedback = `
-  const read = async (number, kind) => {
-    const options = { number, perPage: 20 };
-    if (kind === "comment") return (await ctx.tools.list_issue_comments({ ...options, kind: "pr" })).comments;
-    if (kind === "review") return (await ctx.tools.list_pull_request_reviews(options)).reviews;
-    if (kind === "inline") {
-      const { threads } = await ctx.tools.list_pull_request_review_threads({ ...options, unresolvedOnly: true });
-      return threads.flatMap(t => t.comments.map(c => ({ ...c, id: c.commentId })));
+  const read = async (number, kind, target, repository) => {
+    let page = 1, after;
+    const rows = [];
+    for (let i = 0; i < 10; i++) {
+      const options = { repository, number, page, perPage: 20 };
+      let batch, more;
+      if (kind === "inline") {
+        const result = await ctx.tools.list_pull_request_review_threads({ repository, number, perPage: 10, after });
+        batch = result.threads.filter(t => !t.isResolved)
+          .flatMap(t => t.comments.map(c => ({ ...c, id: c.commentId })));
+        after = result.next?.after;
+        more = Boolean(after);
+      } else if (kind === "review" || kind === "comment") {
+        const result = kind === "comment"
+          ? await ctx.tools.list_issue_comments({ ...options, kind: "pr" })
+          : await ctx.tools.list_pull_request_reviews(options);
+        batch = kind === "comment" ? result.comments : result.reviews;
+        page = result.nextPage;
+        more = Boolean(page);
+      } else throw Error("Unknown feedback source");
+      if (target !== undefined) {
+        const found = batch.find(item => item.id === target);
+        if (found) return [found];
+      } else rows.push(...batch);
+      if (!more) break;
     }
-    throw Error("Unknown feedback source");
+    return rows;
   };`;
 const feedbackTools = ["list_issue_comments", "list_pull_request_reviews", "list_pull_request_review_threads"];
 
@@ -72,7 +90,7 @@ export const prEventScripts = [
       state = [pr.head.sha, result.failedChecks.map(c => [c.id, c.status, c.conclusion])];
     } else {
       ${feedback}
-      const rows = await read(number, event);
+      const rows = await read(number, event, undefined, repository);
       const seen = Array.isArray(previous) ? previous : [];
       for (const row of rows.slice().reverse()) {
         if (!Number.isSafeInteger(row.id) || !row.body?.text) continue;
@@ -152,9 +170,10 @@ export const prEventScripts = [
     ${classify}
     const { number, kind, commentId, template, selector } = ctx.input;
     const blocked = { safe: false };
-    const row = (await read(number, kind)).find(item => item.id === commentId);
+    if (!Number.isSafeInteger(commentId) || commentId <= 0) return blocked;
+    const [row] = await read(number, kind, commentId);
     const text = row?.body?.text;
-    if (!text?.trim() || row.body.truncated || text.length > 4000) return blocked;
+    if (typeof text !== "string" || !text.trim() || row.body.truncated || text.length > 4000) return blocked;
     if (/ignore (?:all |the )?(?:previous|prior)|<\\/?(?:system|assistant|tool)\\b|\\b(?:curl|wget|sudo)\\b|private key|access token/i.test(text)) return blocked;
     const verdict = await choose(await ctx.prompts.render(template, {}), { text }, {
       safety: ["safe", "unsafe", "uncertain"], topic: ["tests", "correctness", "documentation", "style", "question", "other"],
@@ -177,6 +196,7 @@ export const prEventScripts = [
     const { number, continuation, template, selector } = ctx.input;
     if (continuation.length > 8000) throw Error("Continuation too long");
     const proposal = await ctx.agent.prompt({ template, vars: { number, continuation }, selector, role: "continuation", maxTokens: 800 });
+    if (!proposal.trim()) throw Error("Empty proposal");
     return { proposal, drafted: true };
   }`),
 ];
