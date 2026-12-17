@@ -94,7 +94,7 @@ export class CollectionRpc {
     let request: CollectionRead | undefined;
     try {
       request = negotiated(session, readRequest(envelope.get(3)));
-      const code = denied(session, request.collection_id);
+      const code = denied(session, request.collection_id, session.receiveScopes);
       const capture = (bytes: Uint8Array) => { page = bytes; };
       if (code) result = failure(code);
       else if (unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
@@ -111,7 +111,7 @@ export class CollectionRpc {
       } else result = await read(request, signal, capture);
       if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
         && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
-      const revoked = denied(session, request.collection_id);
+      const revoked = denied(session, request.collection_id, session.receiveScopes);
       if (revoked) result = failure(revoked);
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"

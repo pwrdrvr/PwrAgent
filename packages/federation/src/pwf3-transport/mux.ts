@@ -46,6 +46,23 @@ export class Credit {
   }
 }
 
+// Batch only while more work is already in flight. A drained stream
+// always returns its tail, including idle feeds and cancelled calls.
+export class ConsumedCredit {
+  private readonly pending = new Map<string, number>();
+
+  consume(lane: number, stream: number, size: number, flush: boolean) {
+    const key = lane + "/" + stream;
+    const delta = (this.pending.get(key) ?? 0) + size;
+    if (flush || delta >= Math.min(streamLimit / 2, 32 * 1024)) {
+      this.pending.delete(key);
+      return delta;
+    }
+    this.pending.set(key, delta);
+    return 0;
+  }
+}
+
 interface Item {
   complete?: (sent: boolean) => void;
   frame: Pwf3Frame;
@@ -213,10 +230,13 @@ export class Mux {
     return true;
   }
 
-  discardRevoked(lost: bigint) {
+  discardRevoked(lost: bigint, local?: boolean, transfer = true) {
     for (const lane of order) {
       for (const stream of this.lanes[lane]!.streams.values()) {
         for (let link = stream.items.first; link; link = link.next) {
+          const { frameType } = link.value.frame;
+          const applies = lane === 2 ? frameType !== 1 : lane === 3 ? frameType !== 2 : undefined;
+          if (local !== undefined && (applies === undefined ? !transfer : applies !== local)) continue;
           if (link.value.required & lost) this.remove(stream, link).complete?.(false);
         }
       }

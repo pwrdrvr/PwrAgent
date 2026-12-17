@@ -127,7 +127,7 @@ it("shares the gateway port and requires v3 subprotocol and encrypted binary tra
   const hosts: string[] = [];
   const legacy = generateFederationIdentityKeyPair();
   const unsubscribe = vi.fn();
-  const common = { scopes: 1n, features: 0n, profiles: new Map([[1, 1]]), now: () => performance.now() };
+  const common = { scopes: 1n, features: 256n, profiles: new Map([[1, 1]]), now: () => performance.now() };
   let delivered!: (peer: string | undefined) => void;
   const received = new Promise<string | undefined>(resolve => { delivered = resolve; });
   const gateway = new FederationGatewayWebSocketServer({

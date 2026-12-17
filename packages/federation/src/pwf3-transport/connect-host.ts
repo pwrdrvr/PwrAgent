@@ -1,3 +1,4 @@
+import { Pwf3PeerRole } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { Socket } from "node:net";
@@ -136,7 +137,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
         const session = bindSocket(ws, {
-          identity, features: 32n, profiles: new Map([[1, 1], [2, 1]]), scopes: options.local ? 7n : 3n,
+          identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: options.local ? 7n : 3n,
           pins, transcriptPages: true, liteReplies: !!options.local,
           observePairing: options.local?.observe,
           now: () => performance.now(),

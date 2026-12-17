@@ -34,10 +34,10 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
       void Promise.resolve().then(done);
     } };
   }
-  const shared = { features, scopes: 8191n, profiles: new Map([[1, 2]]), now: () => time, handle };
+  const shared = { features: features | 256n, receiveScopes: 8191n, scopes: 8191n, profiles: new Map([[1, 2], [10, 1], [11, 1]]), now: () => time, handle };
   const server: Session = new Session(port(() => client), { ...shared, identity: host, pins: () => [pin] });
   const client: Session = new Session(port(() => server), {
-    ...shared, features: 5n, profiles: new Map([[1, 1]]), identity: viewer, pins: () => [host],
+    ...shared, features: 261n, profiles: new Map([[1, 1], [10, 1], [11, 1]]), identity: viewer, pins: () => [host],
   }, host);
   async function drain() {
     for (let i = 0; i < 100; i++) {
@@ -76,7 +76,7 @@ it("renews the narrowed grant first, rekeys, then wipes binding on revocation", 
   expect(decodeClientInit(p.flights[0]).pq).toHaveLength(1184);
   expect(decodeServerAccept(p.flights[1]).pq).toHaveLength(1088);
   expect(p.client.scopes).toBe(1n);
-  expect(p.server.features).toBe(1n);
+  expect(p.server.features).toBe(257n);
   expect(p.server.profiles?.get(1)).toBe(1);
   expect(p.client.sessionBindingId).toEqual(p.server.sessionBindingId);
   p.advance(3600000);
@@ -423,7 +423,7 @@ it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a 
   }
   const caller = new AbortController();
   await Promise.resolve();
-  p.client.request(1, "relay.pty", 1000, Buffer.alloc(512), caller.signal);
+  p.client.request(1, "backend.readThread", 1000, Buffer.alloc(512), caller.signal);
   p.client.send({ ...frame, frameType: 2, payload: fields(true) });
   const before = p.queue.length;
   if (mode === "renewal") {

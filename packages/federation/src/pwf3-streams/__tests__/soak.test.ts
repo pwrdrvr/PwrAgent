@@ -35,7 +35,7 @@ it("keeps RPCs and keepalives moving through an opaque relay during 10 MiB and P
       queue.push(() => { target().receive(bytes); done(); });
     } };
   }
-  const common = { features: 0n, scopes: 8191n, profiles: new Map([[1, 1]]), now: () => performance.now() };
+  const common = { features: 256n, scopes: 8191n, profiles: new Map([[1, 1], [10, 1], [11, 1]]), now: () => performance.now() };
   const server: Session = new Session(port(() => client), {
     ...common, identity: host, pins: () => [viewer],
     async handle(frame, signal, session) {

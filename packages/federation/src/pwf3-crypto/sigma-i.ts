@@ -163,7 +163,7 @@ function snapshotNegotiation({ features, scopes, profiles }: Negotiation) {
 
 export class NegotiationError extends Pwf3CryptoError {
   constructor(readonly code: E) {
-    super(code === E.ERR_UNSUPPORTED_VERSION ? "CORE_NATIVE required" : "invalid negotiation");
+    super(code === E.ERR_UNSUPPORTED_VERSION ? "Unexpected federation auth response (CORE_NATIVE required)" : "invalid negotiation");
   }
 }
 
