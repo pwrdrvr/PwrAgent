@@ -22,7 +22,7 @@ export interface Port {
 
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
 export interface FrameObserver {
-  selected(method: string): void;
+  selected(method: string, routed?: boolean): void;
   sent(lane: number, frameType: number, bytes: number, method?: string): void;
   received(lane: number, frameType: number, bytes: number, error?: E): void;
 }
@@ -66,7 +66,6 @@ function uint(value: DetCbor | undefined) {
 }
 
 const methods = new Map<string, readonly [bigint, number, number]>([
-  ["relay.collection.read", [1n, 1, 1]],
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
@@ -79,7 +78,7 @@ const methods = new Map<string, readonly [bigint, number, number]>([
 
 function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   const base = typeof method === "string" ? methods.get(method) : undefined;
-  if (!base || !(params instanceof Map) || (method !== "relay.collection.read" && method !== "navigation.read" && method !== "collection.subscribe")) return base;
+  if (!base || !(params instanceof Map) || (method !== "navigation.read" && method !== "collection.subscribe")) return base;
   const collection = collectionRule(params.get(1));
   return collection ? [collection[0], collection[1], 1] as const : base;
 }
@@ -339,7 +338,7 @@ export class Session {
     signal.throwIfAborted();
     if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
-    this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other");
+    this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other", !!route);
     const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
     if (route) envelope.set(5, new Map<number, DetCbor>([
       [1, route.destination], [2, route.path], [3, route.effectiveScopeMask],
@@ -771,7 +770,7 @@ export class Session {
       rule = [op.requiredGrantScopes, op.profileId, op.profileVersion];
     }
     // A route must never fall through to a reader of this gateway's own inventory.
-    if (envelope.has(5) && (method === "navigation.read" || method === "relay.collection.read"
+    if (envelope.has(5) && (method === "navigation.read"
       || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
       return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }

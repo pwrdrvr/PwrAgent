@@ -1,7 +1,8 @@
 import { remainingBudget, StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
-import type { CollectionRoute, RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { registeredProjection, type CollectionRoute, type RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
@@ -12,7 +13,7 @@ import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-co
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
-import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
@@ -308,7 +309,35 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         throw Object.assign(new Error("Collection access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
       }
     };
-    return new LiveCollections({
+    // Older inventory projections omit the thread key on todos and both
+    // endpoints on dependencies. Supply them before native page budgeting.
+    const prerequisites = new Map<string, ReturnType<typeof tuple>>();
+    class ApplicationCollections extends LiveCollections {
+      override async forRead(request: CollectionRead, signal: AbortSignal) {
+        const sources = await super.forRead(request, signal);
+        const { collection_id: id, scope_params: thread } = request;
+        if (!registeredProjection(request) || (id !== Pwf3CollectionId.THREAD_TODOS
+          && id !== Pwf3CollectionId.THREAD_DEPENDENCIES)) return sources;
+        const snapshot = sources[id](thread);
+        sources[id] = () => ({
+          ...snapshot,
+          row(index) {
+            const row = snapshot.row(index);
+            if (row.oversized || !(row.item instanceof Map)) return row;
+            const item = new Map(row.item);
+            item.set(4, thread);
+            if (id === Pwf3CollectionId.THREAD_DEPENDENCIES) {
+              const target = prerequisites.get(String(item.get(1)));
+              if (!target) throw Object.assign(new Error("Dependency unavailable"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+              item.set(5, target);
+            }
+            return { ...row, item };
+          },
+        });
+        return sources;
+      }
+    }
+    return new ApplicationCollections({
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode,
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend) => {
@@ -324,9 +353,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("thread_detail");
         return host.todos(thread);
       },
-      dependencies: thread => {
+      dependencies: async thread => {
         requireCapability("turn_control");
-        return host.dependencies(peer, thread);
+        const dependencies = await host.dependencies(peer, thread);
+        for (const dependency of dependencies) {
+          const { conditions } = dependency as import("@pwragent/shared/contracts/thread-dependencies").ThreadDependency;
+          const target = conditions?.find(condition => condition.threadId);
+          if (!target) continue;
+          prerequisites.set(dependency.id, tuple(target.threadId, target.backend));
+          if (prerequisites.size > 4096) prerequisites.delete(prerequisites.keys().next().value!);
+        }
+        return dependencies;
       },
       detailPage: (thread, name, cursor, signal) => {
         requireCapability("thread_detail");

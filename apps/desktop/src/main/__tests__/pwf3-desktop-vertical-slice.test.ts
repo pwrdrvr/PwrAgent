@@ -265,7 +265,6 @@ it.each([false, true])("dispatches window reads through the desktop runtime (gat
     validatePwf3Response(method, params, body(replies[i].payload).get(1)!, 0x100n);
   });
   expect(emissions["navigation.read"] ?? 0).toBe(0);
-  expect(emissions["relay.collection.read"] ?? 0).toBe(0);
   expect(emissions["collection.read"]).toBe(2 * hops);
 });
 
