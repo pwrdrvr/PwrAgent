@@ -7,6 +7,7 @@ import {
   type AppServerThreadActivityDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
+import { providerAutomationDisplayName } from "@pwragent/shared/provider-automation-policy";
 import {
   type DesktopApplicationsSnapshot,
   type MarkdownFileViewerContext,
@@ -84,7 +85,10 @@ type ThreadToolPresentation = {
   link?: ResolvedThreadLink;
   messages: ThreadToolMessage[];
   prompt?: string;
-  queued?: { position?: number; blocker?: string };
+  /** The receiving queue as the call left it: a snapshot, never refreshed. */
+  queueNote?: string;
+  /** A send or steer still on its way; it may yet be refused. */
+  sending?: boolean;
   tool: "read_thread" | "send_message_to_thread" | "steer_thread";
 };
 
@@ -119,13 +123,14 @@ export function TranscriptThreadToolActivity(props: {
     return <TranscriptCommandOutput {...props} />;
   }
 
-  const { queued } = presentation;
+  const { queueNote, sending } = presentation;
+  const queued = queueNote !== undefined;
   const actionLabel = presentation.tool === "read_thread"
     ? "Read thread"
-    : queued ? "Message queued for" : "Message sent to";
-  const statusText = queued
-    ? [queued.position ? `#${queued.position}` : undefined, queued.blocker].filter(Boolean).join(" · ")
-    : formatCommandStatus(props.detail);
+    : sending ? "Sending to" : queued ? "Message queued for" : "Message sent to";
+  // A queued row has not succeeded at anything the operator waits on yet, so
+  // it shows its queue note instead of the call's "Success".
+  const statusText = queued ? undefined : formatCommandStatus(props.detail);
   return (
     <aside
       className="transcript-activity transcript-thread-tool"
@@ -162,11 +167,16 @@ export function TranscriptThreadToolActivity(props: {
           ) : null}
         </span>
       </header>
+      {queueNote ? (
+        <p className="transcript-thread-tool__queue">{queueNote}</p>
+      ) : null}
       {props.expanded ? (
         <div className="transcript-thread-tool__body">
           {presentation.prompt ? (
             <section className="transcript-thread-tool__message">
-              <p className="transcript-thread-tool__role">{queued ? "Queued message" : "Sent message"}</p>
+              <p className="transcript-thread-tool__role">
+                {sending ? "Message" : queued ? "Queued message" : "Sent message"}
+              </p>
               <ThreadMarkdown
                 applications={props.applications}
                 desktopApi={props.desktopApi}
@@ -400,16 +410,40 @@ export function TranscriptPullRequestWatchActivity(props: {
   );
 }
 
-function queueBlockerLabel(blocker: unknown): string | undefined {
+/**
+ * One line for a queued receipt, in the receiving composer's queue words:
+ * "Next" or "#n" for the place, "Paused" and "Held for retry" for its row
+ * states, "Waiting for {provider} slot" for capacity.
+ */
+function describeQueueReceipt(
+  result: Record<string, unknown>,
+  backend: string | undefined,
+): string {
+  const blocker = result.queueBlocker;
+  // The composer numbers no paused row, so a paused message shows no place.
+  if (blocker === "paused") {
+    return "Paused";
+  }
+  const position = readNumber(result, "position");
+  const place = position === undefined || position < 1
+    ? "Queued"
+    : position === 1 ? "Next in queue" : `#${position} in queue`;
+  const reason = queueBlockerLabel(blocker, backend);
+  return reason ? `${place} · ${reason}` : place;
+}
+
+function queueBlockerLabel(blocker: unknown, backend: string | undefined): string | undefined {
   switch (blocker) {
     case "review_auto_fix": return "Waiting for Auto-fix";
-    case "earlier_turn": return "Earlier task ahead";
-    case "active_turn": return "Waiting for active turn";
+    case "earlier_turn": return "Behind an earlier message";
+    case "active_turn": return "Waiting for the current turn";
     case "held": return "Held for retry";
-    case "paused": return "Paused";
-    case "provider_capacity": return "Waiting for provider";
-    case "dispatch_in_flight": return "Earlier delivery in progress";
-    case "dispatch_suspended": return "Dispatch paused";
+    case "provider_capacity":
+      return backend && isAppServerBackendKind(backend)
+        ? `Waiting for ${providerAutomationDisplayName(backend)} slot`
+        : "Waiting for a provider slot";
+    case "dispatch_in_flight": return "An earlier message is sending";
+    case "dispatch_suspended": return "Delivery paused";
     default: return undefined;
   }
 }
@@ -429,11 +463,14 @@ function buildThreadToolPresentation(
   const args = parseJsonPayload(command.displayCommand);
   const output = parseJsonPayload(command.output);
   const result = readRecord(output?.read) ?? output;
-  // Leave refusals, to-do redirects and incomplete calls in the generic
-  // command view, where the actual tool output remains available.
-  if (tool !== "read_thread" && (commandStatusTone(detail) !== "success" || !result
+  // A send still running keeps this row, so it does not flip from a raw
+  // command to a thread chip when it lands; it claims no delivery yet.
+  // Refusals, to-do redirects and cancelled calls stay in the generic command
+  // view, where the actual tool output remains available.
+  const sending = tool !== "read_thread" && commandStatusTone(detail) === "running";
+  if (tool !== "read_thread" && !sending && (commandStatusTone(detail) !== "success" || !result
     || result.error || result.ok === false || result.redirectedToTodo || result.turnError)) return undefined;
-  const queued = result?.queueStatus === "queued" || result?.disposition === "queued";
+  const queued = !sending && (result?.queueStatus === "queued" || result?.disposition === "queued");
   const backendValue = readString(result, "backend") ?? readString(args, "backend");
   const threadId = readString(result, "threadId") ?? readString(args, "threadId");
   const instanceId = readString(result, "instanceId") ?? readString(args, "instanceId");
@@ -484,10 +521,8 @@ function buildThreadToolPresentation(
     }];
   });
   return {
-    ...(queued ? { queued: {
-      position: typeof result.position === "number" ? result.position : undefined,
-      blocker: queueBlockerLabel(result.queueBlocker),
-    } } : {}),
+    ...(queued && result ? { queueNote: describeQueueReceipt(result, backend) } : {}),
+    ...(sending ? { sending } : {}),
     fallbackLabel: title,
     link,
     messages,

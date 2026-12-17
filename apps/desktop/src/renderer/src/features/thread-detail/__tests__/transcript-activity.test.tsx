@@ -342,26 +342,87 @@ describe("TranscriptActivity", () => {
     ).toBeInTheDocument();
   });
 
-  it.each(["send_message_to_thread", "steer_thread"])("shows %s queue admission without claiming delivery", tool => {
-    render(<TranscriptActivity entry={{
-      type: "activity", id: "queued", summary: tool, status: "completed",
+  describe("coordination receipts", () => {
+    const renderReceipt = (params: {
+      tool: string;
+      status: "in_progress" | "completed" | "failed";
+      output?: Record<string, unknown>;
+    }) => render(<TranscriptActivity entry={{
+      type: "activity", id: "receipt", summary: params.tool, status: params.status,
       details: [{
-        id: "result", kind: "command", label: tool, status: "completed",
+        id: "result", kind: "command", label: params.tool, status: params.status,
         command: {
-          rawCommand: `pwragent/${tool}`, displayCommand: JSON.stringify({ prompt: "Check timing" }),
-          output: JSON.stringify({
-            backend: "codex", threadId: "worker", queueEntryId: "pending",
-            ...(tool === "steer_thread" ? { disposition: "queued" } : { queueStatus: "queued" }),
-            position: 3, queueBlocker: "review_auto_fix",
-          }),
+          rawCommand: `pwragent/${params.tool}`,
+          displayCommand: JSON.stringify({ backend: "codex", threadId: "worker", prompt: "Check timing" }),
+          ...(params.output ? { output: JSON.stringify(params.output) } : {}),
           source: "tool",
         },
       }],
     }} />);
-    fireEvent.click(screen.getByRole("button", { name: "Message queued for" }));
-    expect(screen.getByText(/Auto-fix/)).toBeInTheDocument();
-    expect(screen.getByText("Check timing")).toBeInTheDocument();
-    expect(screen.queryByText(/Sent message|Message sent to|Success/)).not.toBeInTheDocument();
+    const claims = /^(?:Message sent to|Message queued for|Sending to)$/;
+    const claim = () => screen.queryAllByText(claims).map(node => node.textContent);
+
+    // The header claims only what the tool result proves: delivery after a
+    // start or steer, admission after a queue, nothing yet while it runs, and
+    // nothing in the thread row for a refusal (the raw output shows instead).
+    const dispositions = [undefined, "started", "steered", "queued"] as const;
+    const cases = ["send_message_to_thread", "steer_thread"].flatMap(tool =>
+      (["in_progress", "completed", "failed"] as const).flatMap(status =>
+        dispositions.map(disposition => ({ tool, status, disposition }))));
+    it.each(cases)("$tool $status $disposition claims what the result proves", ({ tool, status, disposition }) => {
+      const queued = disposition === "queued";
+      renderReceipt({
+        tool, status,
+        output: status === "in_progress" ? undefined : {
+          backend: "codex", threadId: "worker", turnId: "turn",
+          ...(disposition && tool === "steer_thread" ? { disposition } : {}),
+          ...(queued && tool === "send_message_to_thread" ? { queueStatus: "queued", disposition } : {}),
+          ...(queued ? { queueEntryId: "pending", position: 3, queueBlocker: "review_auto_fix" } : {}),
+        },
+      });
+      const expected = status === "failed" ? []
+        : status === "in_progress" ? ["Sending to"]
+          : queued ? ["Message queued for"] : ["Message sent to"];
+      expect(claim()).toEqual(expected);
+      if (status === "completed") {
+        expect(screen.queryByText("Success") !== null).toBe(!queued);
+        expect(screen.queryByText("#3 in queue · Waiting for Auto-fix") !== null).toBe(queued);
+      }
+      if (status === "in_progress") {
+        expect(screen.getByText("Running")).toBeInTheDocument();
+      }
+    });
+
+    it.each([
+      [{ position: 1 }, "Next in queue"],
+      [{ position: 3, queueBlocker: "review_auto_fix" }, "#3 in queue · Waiting for Auto-fix"],
+      [{ position: 1, queueBlocker: "active_turn" }, "Next in queue · Waiting for the current turn"],
+      [{ position: 2, queueBlocker: "earlier_turn" }, "#2 in queue · Behind an earlier message"],
+      [{ position: 2, queueBlocker: "held" }, "#2 in queue · Held for retry"],
+      [{ position: 4, queueBlocker: "paused" }, "Paused"],
+      [{ position: 1, queueBlocker: "provider_capacity" }, "Next in queue · Waiting for Codex slot"],
+      [{ position: 2, queueBlocker: "dispatch_in_flight" }, "#2 in queue · An earlier message is sending"],
+      [{ position: 1, queueBlocker: "dispatch_suspended" }, "Next in queue · Delivery paused"],
+      [{}, "Queued"],
+      [{ queueBlocker: "some_future_gate" }, "Queued"],
+    ])("words queue receipt %j as the composer's queue does", (receipt, note) => {
+      renderReceipt({
+        tool: "send_message_to_thread", status: "completed",
+        output: { backend: "codex", threadId: "worker", turnId: "pending", queueStatus: "queued", ...receipt },
+      });
+      expect(screen.getByText(note)).toHaveClass("transcript-thread-tool__queue");
+    });
+
+    it("keeps the queued message one click away", () => {
+      renderReceipt({
+        tool: "steer_thread", status: "completed",
+        output: { backend: "codex", threadId: "worker", turnId: "pending", disposition: "queued", position: 2 },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Message queued for" }));
+      expect(screen.getByText("Queued message")).toBeInTheDocument();
+      expect(screen.getByText("Check timing")).toBeInTheDocument();
+      expect(screen.queryByText(/Sent message/)).not.toBeInTheDocument();
+    });
   });
 
   it("renders send_message_to_thread as a linked, expandable message", () => {

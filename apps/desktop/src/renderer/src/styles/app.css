@@ -47305,6 +47305,15 @@ div.composer-error-row__toggle {
   font-size: 12px;
 }
 
+/* A queued receipt's place and blocker, on its own line under the header so
+   the receiving thread's chip keeps its width. Indented with the body. */
+.transcript-thread-tool__queue {
+  margin: 2px 0 0 18px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .transcript-thread-tool__body {
   display: flex;
   flex-direction: column;
