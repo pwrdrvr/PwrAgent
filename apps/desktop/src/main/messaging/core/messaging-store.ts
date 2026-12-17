@@ -812,6 +812,7 @@ export class MessagingStore {
     actorId: string;
     channel: MessagingChannelRef;
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<MessagingCallbackHandleRecord | undefined> {
     const channelKey = buildMessagingConversationKey(params.channel);
@@ -822,6 +823,7 @@ export class MessagingStore {
           .filter(
             (handle) =>
               handle.handle === params.handle &&
+              (params.nonce === undefined || handle.nonce === params.nonce) &&
               handle.expiresAt > now &&
               (handle.audience === "conversation" || handle.allowedActorIds.includes(params.actorId)) &&
               buildMessagingConversationKey(handle.channel) === channelKey,
@@ -829,6 +831,15 @@ export class MessagingStore {
           .sort((a, b) => b.updatedAt - a.updatedAt)[0],
       ),
     );
+  }
+
+  async consumeCallbackNonce(id: string, nonce: string): Promise<boolean> {
+    return await this.withData((data) => {
+      const record = data.callbackHandles[id];
+      if (!record || record.nonce !== nonce) return false;
+      delete record.nonce;
+      return true;
+    });
   }
 
   async deleteCallbackHandle(id: string): Promise<void> {

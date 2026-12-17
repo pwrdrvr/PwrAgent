@@ -373,6 +373,7 @@ const REJECTED_ROUTE_AGENT_METADATA_TTL_MS = 60_000;
 const ADAPTER_VALIDATION_ACTIVITY_INTERVAL_MS = 30 * 60 * 1000;
 const ADAPTER_VALIDATION_ACTIVITY_RETRY_MS = 60 * 1000;
 const ADAPTER_VALIDATION_ACTIVITY_SUMMARY = {
+  "callback-validity-window": "Rejected callback outside its validity window",
   "callback-signature": "Rejected callback with an invalid signature",
   "callback-handle-unavailable": "Rejected callback with an unavailable action handle",
   "command-authentication": "Rejected command with invalid authentication",
