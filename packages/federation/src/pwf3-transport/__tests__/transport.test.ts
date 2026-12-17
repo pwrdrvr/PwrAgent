@@ -433,3 +433,42 @@ it("flushes a crossed reply when cancellation removes a credit-blocked request",
   await p.drain();
   expect(received).toEqual([5, 5, 2]);
 });
+
+it.each([1, 2, 4])("assembles %i full records plus a tail without recopying prefixes", async count => {
+  const payload = Buffer.alloc(count * 65535, 42);
+  const received: Uint8Array[] = [];
+  const p = pair(async frame => { received.push(frame.payload); });
+  await p.drain();
+  p.client.send({ ...bulk(1), payload });
+  const concat = vi.spyOn(Buffer, "concat");
+  try {
+    await p.drain();
+    const assembled = concat.mock.results.reduce((sum, result) =>
+      sum + (result.value.length > 65535 ? result.value.length : 0), 0);
+    expect(assembled).toBeLessThanOrEqual(payload.length + 16);
+  } finally {
+    concat.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
+  expect(received).toHaveLength(1);
+  expect(payload.equals(received[0])).toBe(true);
+});
+
+it.each(["resolve", "reject"] as const)("ignores a stopped dial settling after restart (%s)", async outcome => {
+  const retry = new RetrySupervisor(() => 0);
+  let settle!: () => void;
+  const previous = vi.fn(() => new Promise<void>((resolve, reject) => {
+    settle = outcome === "resolve" ? resolve : reject;
+  }));
+  const current = vi.fn(async () => {});
+  retry.start("peer", previous);
+  retry.stop("peer");
+  retry.start("peer", current);
+  settle();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(previous).toHaveBeenCalledTimes(1);
+  expect(current).toHaveBeenCalledTimes(2);
+  retry.stop("peer");
+  expect(vi.getTimerCount()).toBe(0);
+});

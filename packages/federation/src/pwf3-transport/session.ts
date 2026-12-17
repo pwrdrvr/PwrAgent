@@ -91,7 +91,7 @@ export class Session {
   private txEpoch = 0;
   private rxEpoch = 0;
   private expected = 0n;
-  private partial = Buffer.alloc(0);
+  private partial?: { parts: Buffer[]; remaining: number };
   private readonly codec = { zstd: false };
   private mux = new Mux(this.codec);
   private lastRequestId = 0;
@@ -208,6 +208,7 @@ export class Session {
       rpc.remove();
       this.dispatchError(id, code);
     }
+    this.partial = undefined;
     this.deliveries.clear();
     this.port.close(code);
   }
@@ -399,19 +400,32 @@ export class Session {
       const part = this.rx.receive(bytes);
       this.expected++;
       // The count-based rotation can land between consecutive fragments.
-      if (this.partial.length && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
+      if (this.partial && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
         const update = unwrap(Pwf3Codec.decode(part, this.codec));
         if (update.lane !== 1 || update.frameType !== 7) throw protocol;
         return this.onControl(update);
       }
-      const data = this.partial.length ? Buffer.concat([this.partial, part]) : part;
-      const header = unwrap(Pwf3Codec.decodeHeader(data, this.codec));
-      if (data.length < header.payloadLen + 16) {
-        if (part.length !== 65535) throw protocol;
-        this.partial = Buffer.from(data);
-        return;
+      // Retain the decrypted records and copy each byte once at completion.
+      let data = part;
+      if (this.partial) {
+        this.partial.remaining -= part.length;
+        if (this.partial.remaining < 0) throw protocol;
+        this.partial.parts.push(part);
+        if (this.partial.remaining > 0) {
+          if (part.length !== 65535) throw protocol;
+          return;
+        }
+        data = Buffer.concat(this.partial.parts);
+        this.partial = undefined;
+      } else {
+        const header = unwrap(Pwf3Codec.decodeHeader(part, this.codec));
+        const remaining = header.payloadLen + 16 - part.length;
+        if (remaining > 0) {
+          if (part.length !== 65535) throw protocol;
+          this.partial = { parts: [part], remaining };
+          return;
+        }
       }
-      this.partial = Buffer.alloc(0);
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (frame.lane === 1) this.onControl(frame);
       else this.deliver(frame, data.length);
