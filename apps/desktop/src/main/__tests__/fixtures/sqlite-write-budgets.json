@@ -6,7 +6,7 @@
   "workflow-forge-read": {"commits": 0, "note": "Inspect, match and reject conflicting Forge rules", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-forge-bind": {"commits": 1, "note": "Bind a Forge trigger and index its scope", "observedWalBytes": 16512, "rowsChanged": 3, "statements": 3},
   "merge-conflict-evidence": {"commits": 39, "note": "Pinned script and Decision judge before and after verification", "observedWalBytes": 729240, "rowsChanged": 84, "statements": 86},
-  "workflow-retry-step": {"commits": 5, "note": "Resume nested approval, consume child output and exit", "observedWalBytes": 94760, "rowsChanged": 15, "statements": 15},
+  "workflow-retry-step": {"commits": 4, "note": "Resume nested approval, consume child output and exit", "observedWalBytes": 82400, "rowsChanged": 13, "statements": 13},
   "workflow-child-cancelled": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
   "workflow-child-failed": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
   "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

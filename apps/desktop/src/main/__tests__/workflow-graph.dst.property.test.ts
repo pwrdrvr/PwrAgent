@@ -521,3 +521,62 @@ it("persists script inference admission before a timeout and replaces the estima
     expect(f.latest().frames[0]!.step!.accounting).toEqual(receipt);
   }
 });
+
+it.each(["entry", "failed_step"] as const)("permits %s after a failed reservation, never after an uncertain dispatch", async from => {
+  let calls = 0;
+  let fail = true;
+  const f = fixture([graph(leaf)], { action: async () => {
+    if (++calls === 1) return new Promise<never>(() => {});
+    throw new Error("duplicate");
+  } }, run => {
+    if (fail && run.count === 1) {
+      fail = false;
+      throw new Error("cannot commit reservation");
+    }
+  });
+  expect((await f.run()).status).toBe("failed");
+  expect(calls).toBe(0);
+  const engine = f.engine();
+  const attempt = engine.retry(f.latest(), actor, from);
+  const running = engine.drive(attempt);
+  engine.suspend();
+  await running;
+  expect(await f.engine().drive(f.latest())).toMatchObject({ status: "failed", error: "interrupted", count: 1 });
+  expect(calls).toBe(1);
+  expect(() => engine.retry(f.latest(), actor, from)).toThrow(/unsafe/i);
+});
+
+it("does not advertise a gate retry for a custom merge-conflict binding", async () => {
+  const custom = graph({ id: "check", type: "wait", when: "ci_passed", timeoutMs: 1000 });
+  const f = fixture([custom], { gate: async () => { throw new Error("offline"); } });
+  const run = Object.assign(f.first.create(custom, {}, actor), {
+    forge: {
+      event: "merge-conflict" as const, project: "/project", prKey: "org/repo#1", owner: actor,
+      repository: { provider: "github" as const, host: "github.com", owner: "org", repo: "repo" },
+    },
+  });
+  const result = await f.first.drive(run);
+  expect(result.status).toBe("failed");
+  expect(result.failedStepRetry).toBeFalsy();
+  expect(() => f.engine().retry(f.latest(), actor, "entry")).toThrow(/unsafe/i);
+});
+
+it("claims a retried wait exactly once per owner, including after restart", async () => {
+  const versions: number[] = [];
+  const f = fixture([graph({ id: "check", type: "wait", when: "ci_passed", timeoutMs: 1000 })], {
+    gate: async () => {
+      versions.push(f.latest().revision);
+      if (versions.length === 1) throw new Error("offline");
+      if (versions.length === 2) return new Promise<never>(() => {});
+      return "ok";
+    },
+  });
+  await f.run();
+  const fresh = f.engine();
+  const attempt = fresh.retry(f.latest(), actor, "failed_step");
+  const running = fresh.drive(attempt);
+  fresh.suspend();
+  await running;
+  expect(await f.engine().drive(f.latest())).toMatchObject({ status: "succeeded" });
+  expect(versions).toEqual([2, 1, 2]);
+});

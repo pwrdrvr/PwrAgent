@@ -23,6 +23,8 @@ export type WorkflowRequest = {
 export type WorkflowStep = {
   port?: string;
   replayedFrom?: string;
+  // Set only when the owner failed to save a reservation before dispatch.
+  undispatched?: true;
   recovered?: number;
   inputShape?: string;
   outputShape?: string;
@@ -273,6 +275,9 @@ export class WorkflowEngine {
     edges: Map<string, WorkflowGraph["edges"][number]>;
   }>();
   private readonly controller = new AbortController();
+  // Only the admitting owner can consume a gate's initial revision. A loaded
+  // checkpoint (even in this process) still needs a compare-and-advance claim.
+  private readonly freshGates = new WeakSet<WorkflowStep>();
 
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
@@ -286,14 +291,15 @@ export class WorkflowEngine {
     return run;
   }
 
-  private retryPolicy(run: WorkflowRun) {
+  private retryPolicy(run: WorkflowRun & { forge?: { event: string } }) {
     const leaf = run.frames.at(-1)!;
     const node = this.index(leaf).nodes.get(leaf.node);
     // The incident owner alone holds the transient checkout and push grant.
-    const incident = run.requiresIncident || run.frames.some(f => this.index(f).requiresIncident);
+    const incident = run.requiresIncident || run.forge?.event === "merge-conflict"
+      || run.frames.some(f => this.index(f).requiresIncident);
     // Absence of a turn receipt cannot prove that a dispatch had no effect.
     // A child reservation is safe only before the first charge in that child.
-    const safe = node && (node.type === "wait" || node.type === "approval" || node.type === "match"
+    const safe = node && (leaf.step?.undispatched || node.type === "wait" || node.type === "approval" || node.type === "match"
       || (node.type === "sub_workflow" && leaf.step?.seq === run.count));
     return {
       entry: !incident && !leaf.returned && (!leaf.step || safe),
@@ -342,6 +348,7 @@ export class WorkflowEngine {
     });
     run.status = steps.at(-1)!.status;
     this.store.save(run, ...steps);
+    if (run.status === "waiting" || run.status === "approval") this.freshGates.add(steps.at(-1)!);
     return run;
   }
 
@@ -538,7 +545,8 @@ export class WorkflowEngine {
         // The parent's reservation is durable before the child starts. Once
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
-        if (f.step && node.type !== "approval" && node.type !== "wait" && node.type !== "match" && !beforeChild) {
+        const undispatched = !f.step || f.step.undispatched;
+        if (!undispatched && node.type !== "approval" && node.type !== "wait" && node.type !== "match" && !beforeChild) {
           throw new Error("interrupted");
         }
         const prepared = this.prepare(f, node, run);
@@ -563,7 +571,15 @@ export class WorkflowEngine {
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
         }
-        this.store.save(run, f.step);
+        // A retried action must durably clear this proof before it can run.
+        // On a storage failure only a known new reservation may retain it.
+        delete f.step.undispatched;
+        try {
+          if (!this.freshGates.delete(f.step)) this.store.save(run, f.step);
+        } catch (error) {
+          if (undispatched) f.step.undispatched = true;
+          throw error;
+        }
         const remaining = f.step.deadline - this.ports.now();
         if (remaining <= 0) throw new Error("timeout");
         if (node.type === "sub_workflow") {

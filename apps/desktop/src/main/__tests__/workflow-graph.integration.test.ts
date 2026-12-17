@@ -418,10 +418,11 @@ it("forks a pinned failed step once, keeping child outputs, receipts and admissi
   const { dbPath, tempDir } = createTempStateDb("workflow-retry-");
   const db = StateDb.open(dbPath);
   const terminal = Promise.withResolvers<WorkflowRun>();
+  let watched: string | undefined;
   class ObservedStore extends WorkflowGraphStore {
     override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
       super.save(run, ...steps);
-      if (run.retryOf && ["succeeded", "failed"].includes(run.status)) terminal.resolve(run);
+      if (watched && run.retryOf === watched && ["succeeded", "failed"].includes(run.status)) terminal.resolve(run);
     }
   }
   const store = new ObservedStore(db, path.join(tempDir, "graphs"), []);
@@ -462,12 +463,15 @@ it("forks a pinned failed step once, keeping child outputs, receipts and admissi
     store.publish({ ...graph, version: 2 });
     const prior = store.runs(actor, source.id);
     expect(prior.runs[0]).toMatchObject({ failedStepRetry: true, activeChild: { slug: "gate", version: 1, node: "sign" } });
-    const stale = store.load(actor, source.id);
-    const retry = () => owner.handle("workflow_retry", { runId: source.id, from: "failed_step" }, { ...actor, transport: "mcp" });
+    const middle = engine.retry(store.load(actor, source.id), actor, "failed_step");
+    expect((await engine.drive(middle)).status).toBe("failed");
+    watched = middle.id;
+    const stale = store.load(actor, middle.id);
+    const retry = () => owner.handle("workflow_retry", { runId: middle.id, from: "failed_step" }, { ...actor, transport: "mcp" });
     await expect(retry()).rejects.toThrow("full-access");
     allowed = true;
     const { writes } = await measureSqliteWrites(async () => {
-      expect(await retry()).toMatchObject({ version: 1, setupRevision: 7, retryOf: source.id, retryFrom: "failed_step" });
+      expect(await retry()).toMatchObject({ version: 1, setupRevision: 7, retryOf: middle.id, retryFrom: "failed_step" });
       expect(await terminal.promise).toMatchObject({ status: "succeeded", count: 4 });
     });
     expect(calls).toEqual([["report", { value: "PRIVATE BODY" }]]);
@@ -480,12 +484,74 @@ it("forks a pinned failed step once, keeping child outputs, receipts and admissi
     expect(result.steps?.find(step => step.node === "ci")?.accounting?.[0]?.turn).toEqual(actor);
     expect(() => engine.retry(stale, actor, "failed_step")).toThrow();
     expect(store.runs(actor, source.id).steps).toEqual(prior.steps);
+    // Pricing may arrive after multiple attempts. Only the admission owns it.
+    db.raw.prepare("UPDATE automation_savings SET measured = ? WHERE run_id = ?").run(1234, source.id);
+    const priced = store.runs(actor, attempt.id);
+    expect(priced.steps?.find(step => step.node === "ci")).toMatchObject({
+      replayedFrom: source.id, accounting: [{ turn: actor, measuredMicros: 1234 }],
+    });
+    expect(priced.spend).toEqual(result.spend);
     expect(store.read(store.load(actor, source.id).frames[1]!.outputs.ci!)).toEqual({ value: "PRIVATE BODY" });
     expect(JSON.stringify(result)).not.toContain("PRIVATE BODY");
     expectSqliteWriteBudget({ scenario: "workflow-retry-step", note: "Resume nested approval, consume child output and exit", writes });
   } finally {
     db.close();
     vi.unstubAllEnvs();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("reclaims rolled-back outputs and replays a durable child result through a second disk failure", async () => {
+  const { dbPath, tempDir } = createTempStateDb("workflow-double-failure-");
+  const dir = path.join(tempDir, "graphs");
+  const graph: WorkflowGraph = {
+    ...gate, inputs: {},
+    nodes: [
+      { id: "work", type: "tool", name: "inspect", timeoutMs: 1000 },
+      { id: "finish", type: "tool", name: "report", args: { value: "$nodes.work.value" }, timeoutMs: 1000 },
+    ],
+    edges: [{ from: "work", port: "ok", to: "finish" }, { from: "finish", port: "ok", exit: "done" }],
+  };
+  let db = StateDb.open(dbPath);
+  let store = new WorkflowGraphStore(db, dir, [graph]);
+  const calls: unknown[] = [];
+  const engine = () => new WorkflowEngine(store, {
+    now: () => 0, sleep: async () => new Promise<void>(() => {}), gate: async () => "ok",
+    action: async (_, args, _signal, admitted, step) => {
+      calls.push([step.node, args]);
+      if (step.node === "work") admitted(actor);
+      return { value: 42 };
+    },
+  });
+  try {
+    const first = engine();
+    const source = first.create(graph, {}, actor);
+    db.raw.exec(`CREATE TEMP TRIGGER fail_transition BEFORE INSERT ON workflow_graph_steps
+      WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(ABORT, 'transaction failed'); END`);
+    expect(await first.drive(source)).toMatchObject({ status: "failed", failedStepRetry: true });
+    db.raw.exec("DROP TRIGGER fail_transition");
+    const row = db.raw.prepare("SELECT checkpoint FROM workflow_graph_runs WHERE id = ?").get(source.id) as { checkpoint: string };
+    const leaf = source.frames[0]!;
+    expect.soft(fs.readdirSync(dir).sort()).toEqual([row.checkpoint, leaf.input, leaf.returned!].sort());
+    const second = engine();
+    const replay = second.retry(store.load(actor, source.id), actor, "failed_step");
+    const fault = vi.spyOn(store, "write").mockImplementation(() => { throw new Error("disk full"); });
+    await expect(second.drive(replay)).rejects.toThrow("disk full");
+    expect(fault).toHaveBeenCalledTimes(2);
+    fault.mockRestore();
+    expect(store.failActive(replay.id, replay.revision, "persistence_failed")).toBe(true);
+    db.close();
+    db = StateDb.open(dbPath);
+    store = new WorkflowGraphStore(db, dir, [graph]);
+    expect(store.runs(actor, replay.id).runs[0]).toMatchObject({ error: "persistence_failed", failedStepRetry: true });
+    const third = engine();
+    const final = third.retry(store.load(actor, replay.id), actor, "failed_step");
+    expect(await third.drive(final)).toMatchObject({ status: "succeeded", count: 2 });
+    expect(calls).toEqual([["work", {}], ["finish", { value: 42 }]]);
+    expect(store.savings().workflowReceipts(replay.id)).toEqual([]);
+    expect(store.runs(actor, final.id).steps?.find(step => step.node === "work")?.replayedFrom).toBe(source.id);
+  } finally {
+    db.close();
     removeTempStateDbDir(tempDir);
   }
 });

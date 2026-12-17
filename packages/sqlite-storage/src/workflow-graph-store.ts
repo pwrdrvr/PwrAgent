@@ -205,6 +205,7 @@ export class WorkflowGraphStore implements WorkflowStore {
     if (fork) this.copyPayloads(run);
     const summary = JSON.stringify(workflowSummary(run));
     const active = Number(["waiting", "approval", "running"].includes(run.status));
+    const prior = this.committed.get(run);
     let previous: string | undefined;
     let checkpoint: string | undefined;
     try {
@@ -217,10 +218,10 @@ export class WorkflowGraphStore implements WorkflowStore {
               WHERE id = ? AND scope = ? AND active = 0 AND json_extract(summary, '$.failedStepRetry') = 1`)
               .run(run.retryOf, scope(run.actor));
             if (!claim.changes) throw new StaleWorkflowCheckpoint("Workflow step already retried");
-            // Only the last 100 receipts are visible. Older history and live
-            // pricing remain available under the original run ID.
+            // Keep the original admission across any number of attempts.
+            // json_insert leaves an existing origin unchanged.
             db.prepare(`INSERT INTO workflow_graph_steps (run, seq, status, metadata)
-              SELECT ?, seq, status, metadata FROM workflow_graph_steps
+              SELECT ?, seq, status, json_insert(metadata, '$.replayedFrom', run) FROM workflow_graph_steps
               WHERE run = ? AND status = 'succeeded' ORDER BY seq DESC LIMIT 100`)
               .run(run.id, run.retryOf);
           }
@@ -253,12 +254,15 @@ export class WorkflowGraphStore implements WorkflowStore {
       }).immediate();
     } catch (error) {
       if (checkpoint) this.remove(checkpoint);
-      if (revision === 1) for (const key of references(run)) this.remove(key);
+      // An unwind rolls back its stack, so discard only the files it staged.
+      // A failed reservation still needs its new frame for the failure save.
+      if (revision === 1 || (prior && (!active || steps.some(step => step.status === "succeeded")))) {
+        for (const key of references(run)) if (!prior?.has(key)) this.remove(key);
+      }
       throw error;
     }
     run.revision = revision;
     const current = references(run);
-    const prior = this.committed.get(run);
     this.committed.set(run, current);
     if (previous) this.remove(previous);
     if (prior) for (const key of prior) if (!current.has(key)) this.remove(key);
@@ -305,6 +309,13 @@ export class WorkflowGraphStore implements WorkflowStore {
         .get(id, revision) as { summary: string } | undefined;
       if (!row) return false;
       const summary = { ...JSON.parse(row.summary), status: "failed", error };
+      // Only a running replay step proves that its result was already
+      // committed with the attempt. Inherited history alone proves nothing.
+      if (error === "persistence_failed" && summary.retryFrom === "failed_step"
+        && db.prepare(`SELECT 1 FROM workflow_graph_steps WHERE run = ? AND seq = ? AND status = 'running'
+          AND json_type(metadata, '$.replayedFrom') = 'text'`).get(id, summary.count)) {
+        summary.failedStepRetry = true;
+      }
       db.prepare("UPDATE workflow_graph_runs SET revision = revision + 1, active = 0, summary = ? WHERE id = ?")
         .run(JSON.stringify(summary), id);
       db.prepare("UPDATE workflow_graph_steps SET status = 'failed' WHERE run = ? AND status IN ('running', 'approval', 'waiting')")
@@ -361,15 +372,22 @@ export class WorkflowGraphStore implements WorkflowStore {
     const rows = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? ORDER BY seq DESC LIMIT 100")
       .all(id) as { metadata: string; status: WorkflowStep["status"] }[];
     const steps = rows.map(({ metadata, status }) => ({ ...(JSON.parse(metadata) as WorkflowStep), status }));
-    const events = this.savings().workflowReceipts(id);
+    const savings = this.savings();
+    const events = savings.workflowReceipts(id);
+    // Resolve late prices once per distinct admission owner in the visible
+    // history. Spend below counts only this attempt's own ledger entries.
+    const origins = new Set(steps.flatMap(step => step.replayedFrom && step.accounting?.some(item => item.turn)
+      ? [step.replayedFrom] : []));
+    const inherited = [...origins].flatMap(origin => savings.workflowReceipts(origin));
     // A turn can be admitted after the dispatch checkpoint, even if the
     // owner never writes a terminal step. Merge by numeric fan-out position.
     const bySeq = new Map(steps.map(step => [step.seq, step]));
-    const prefix = "workflow:" + id + ":";
-    for (const event of events) {
+    for (const event of [...events, ...inherited]) {
+      const prefix = "workflow:" + event.runId + ":";
       const [seq, index] = event.id.slice(prefix.length).split(":").map(Number);
       const step = bySeq.get(seq);
-      if (!step || !Number.isSafeInteger(index) || index < 0 || index >= 256) continue;
+      if (!step || (step.replayedFrom ?? id) !== event.runId
+        || !Number.isSafeInteger(index) || index < 0 || index >= 256) continue;
       const { backend, threadId, turnId, units, measuredMicros, estimatedMicros, tokens } = event;
       const accounting = step.accounting ??= [];
       const turn = backend && threadId && turnId ? { backend, threadId, turnId } : accounting[index]?.turn;
