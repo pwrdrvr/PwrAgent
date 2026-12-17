@@ -162,7 +162,7 @@ export async function withConflictWorktree<T>(
     throw new Error("Expected distinct PR and base refs with full commit IDs.");
   }
   // Git otherwise searches ancestors and can silently select a different project.
-  if (!path.isAbsolute(cwd) || await git(cwd, "rev-parse", "--show-prefix")) {
+  if (!path.isAbsolute(cwd) || await git(cwd, "rev-parse", "--is-inside-work-tree", "--show-prefix") !== "true") {
     throw new Error("Expected the authorized checkout root.");
   }
   for (const ref of [branch, baseRefName]) await git(cwd, "check-ref-format", "refs/heads/" + ref);

@@ -5,6 +5,11 @@ import { expect, it, vi } from "vitest";
 import type { WorkflowEngine, WorkflowStore } from "@pwragent/owner-core/workflow-graph-engine";
 import { DEFAULT_MERGE_CONFLICT_WORKFLOW } from "@pwragent/shared/contracts/settings";
 import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { ScriptRegistry, scriptRevision } from "@pwragent/owner-core/script-registry";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ScriptService } from "../scripts/script-service";
+import { compileScript } from "../scripts/script-worker";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -212,7 +217,7 @@ function copyFixture() {
     input: { prKey: input.prKey, headSha: input.headSha, baseRefName: input.baseRefName, baseSha: input.baseSha, project: input.cwd },
     version: graph.version, values: {}, revision: 7, runScript,
   };
-  const pin = { scope: "agent" as const, revision: "d".repeat(64) };
+  const pin = { scope: "profile" as const, revision: "d".repeat(64) };
   graph.nodes.push({
     id: "reviewChanges", type: "script", slug: "compare", pin, timeoutMs: 5000,
     args: { project: "$input.project", inspected: "$nodes.inspect.clean" },
@@ -240,17 +245,23 @@ function copyFixture() {
 
 it("runs pinned evidence on a renamed copy with the matched version, inputs and setup", async () => {
   const f = copyFixture();
-  f.match.values = { lowRiskMaxFiles: 0, highRiskSelector: "team-high", judgeTemplate: "team-judge" };
+  const highRiskSelector = "@team/resolver/" + "a".repeat(100);
+  f.match.values = { lowRiskMaxFiles: 0, highRiskSelector, judgeTemplate: "team.review" };
   const render = f.ports.render;
-  f.ports.render = (name, vars) => render(name === "team-judge" ? "merge-judge" : name, vars);
+  const templates: string[] = [];
+  f.ports.render = (name, vars) => {
+    templates.push(name);
+    return render(name === "team.review" ? "merge-judge" : name, vars);
+  };
   const turn = vi.fn(f.ports.turn);
   f.ports.turn = turn;
   const get = vi.spyOn(f.memory, "get");
   await f.runCopy();
   expect(get).toHaveBeenCalledWith("team-merge", 3);
   expect(f.runScript).toHaveBeenCalledWith("compare", { project: "/owner", inspected: true }, expect.any(AbortSignal), f.pin);
-  expect(turn.mock.calls[0]?.[5]).toBe("team-high");
+  expect(turn.mock.calls[0]?.[5]).toBe(highRiskSelector);
   expect(turn.mock.calls[1]?.[2]).toContain("keep both changes");
+  expect(templates).toEqual(["merge-resolve", "team.review"]);
   expect(f.tree.push).toHaveBeenCalledOnce();
   expect(f.notice).toHaveBeenCalledOnce();
   expect(f.memory.save).toHaveBeenCalledWith(expect.objectContaining({ source: "forge", setupRevision: 7 }), expect.anything());
@@ -266,5 +277,127 @@ it("rejects an otherwise valid graph starting directly at inspection even on a c
   validateWorkflowGraph(graph);
   await expect(f.run()).rejects.toThrow(/preflight/);
   expect(f.tree.push).not.toHaveBeenCalled();
+  expect(f.notice).not.toHaveBeenCalled();
+});
+
+it("runs the pinned QuickJS revision and supplies fresh evidence for each Decision judge", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("conflict-evidence-");
+  const db = StateDb.open(dbPath);
+  try {
+    const f = copyFixture();
+    const sources = new Map<string, string>();
+    const registry = new ScriptRegistry(new ScriptStore(db), {
+      read: key => sources.get(key)!, write: (key, value) => { sources.set(key, value); }, repository: () => [],
+    }, [], compileScript);
+    const scripts = new ScriptService({
+      getThreadAgentMetadata: async () => ({}),
+      resolveThreadFileAccessRoots: async () => [input.cwd],
+      resolveAgentCallerExecutionMode: async () => "full-access",
+    } as unknown as DesktopBackendRegistry, registry);
+    const manifest = registry.upsert({
+      slug: "compare", source: "export default async function(ctx) { return { verified: ctx.input.checked }; }",
+    });
+    f.pin.revision = scriptRevision(manifest);
+    registry.upsert({ slug: "compare", source: "export default async function() { throw Error('wrong revision'); }", expectedVersion: 1 });
+    const node = f.graph.nodes.find(n => n.id === "reviewChanges")!;
+    if (node.type !== "script") throw new Error("Expected script");
+    node.args = { checked: "$nodes.inspect.checked" };
+    f.match.runScript = (...args) => scripts.workflow(actor, ...args);
+    f.match.values = { classifier: "none", verificationPolicy: "always" };
+    f.settings.verificationPolicy = "never";
+    f.ports.ready = async () => true;
+    const invoke = vi.fn(async (_args: unknown) => ({ answers: ["yes", "skip_mechanical"].map(choice => ({ choice })) }));
+    f.ports.invoke = invoke;
+    const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+    for (const version of [1, 2, 3]) store.publish({ ...f.graph, version });
+    const { writes } = await measureSqliteWrites(() => f.run(store, f.match));
+    expect(invoke.mock.calls.map(([args]) => args)).toMatchObject([false, true].map(verified => ({
+      input: { scripts: { reviewChanges: { verified } } },
+    })));
+    expect(f.tree.push).toHaveBeenCalledOnce();
+    expect(f.notice).toHaveBeenCalledOnce();
+    expectSqliteWriteBudget({ scenario: "merge-conflict-evidence", note: "Pinned script and Decision judge before and after verification", writes });
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each(["unpinned", "inference", "oversize", "shadow", "literal", "selector", "skip"] as const)(
+  "escalates %s without a push or a success notice", async edit => {
+    const f = copyFixture();
+    const script = f.graph.nodes.find(n => n.id === "reviewChanges")!;
+    const policy = f.graph.nodes.find(n => n.id === "apply")!;
+    if (script.type !== "script" || policy.type !== "script") throw new Error("Expected scripts");
+    switch (edit) {
+      case "unpinned": delete script.pin; break;
+      case "inference": script.inference = "bounded"; break;
+      case "oversize": f.runScript.mockResolvedValue({ summary: "é".repeat(2048) }); break;
+      case "shadow": policy.pin!.scope = "profile"; break;
+      case "literal": policy.args = { decision: { correct: "yes", checked: true } }; break;
+      case "selector": f.match.values = { lowRiskSelector: "invalid selector" }; break;
+      case "skip":
+        f.match.values = { verificationPolicy: "always" };
+        f.graph.nodes = f.graph.nodes.filter(n => n.id !== "verify");
+        f.graph.edges = f.graph.edges.filter(edge => edge.from !== "verify");
+        f.graph.edges.find(edge => edge.to === "verify")!.to = "push";
+        break;
+    }
+    validateWorkflowGraph(f.graph);
+    await expect(f.runCopy()).rejects.toThrow(edit === "selector" ? /failed/ : /Invalid workflow/);
+    expect(f.tree.push).not.toHaveBeenCalled();
+    expect(f.notice).not.toHaveBeenCalled();
+    expect(f.active.size).toBe(0);
+  },
+);
+
+it("keeps the checkout until a push already accepted by Git reports its outcome", async () => {
+  const f = fixture(true);
+  const accepted = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  f.tree.push.mockImplementation(async () => {
+    accepted.resolve();
+    await published.promise;
+    return { newHeadSha: "c".repeat(40), localWorktreeSynced: false };
+  });
+  const task = f.run();
+  await accepted.promise;
+  for (const engine of f.active.values()) engine.cancel();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const held = f.active.size;
+  published.resolve();
+  await expect(task).resolves.toContain("PR #9 rebased");
+  expect(held).toBe(1);
+  expect(f.notice).toHaveBeenCalledOnce();
+});
+
+it("records an early graph exit as failure even if the author names it resolved", async () => {
+  const f = fixture(true);
+  f.graph.nodes = f.graph.nodes.slice(0, 1);
+  f.graph.edges = [{ from: "preflight", port: "ok", exit: "resolved" }];
+  await expect(f.run()).rejects.toThrow(/No verified push/);
+  expect(f.memory.save).toHaveBeenLastCalledWith(expect.objectContaining({ status: "failed" }));
+  expect(f.tree.push).not.toHaveBeenCalled();
+  expect(f.notice).not.toHaveBeenCalled();
+});
+
+it("records requested and routed models separately and reports skipped candidates on escalation", async () => {
+  const f = fixture();
+  const turn = f.ports.turn;
+  f.ports.turn = (...args) => {
+    args[6]?.({ backend: "claude", model: "selected", reasoningEffort: "medium" }, ["unavailable"]);
+    return turn(...args);
+  };
+  f.verdicts.length = 0;
+  await expect(f.run()).rejects.toThrow(/requested codex\/lowRisk routed claude\/selected skipped unavailable/);
+  expect(f.memory.save).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    node: "resolve", accounting: [expect.objectContaining({
+      requested: expect.objectContaining({
+        selector: "merge-low", backend: "codex", model: "lowRisk",
+        effective: { backend: "claude", model: "selected", reasoningEffort: "medium", skipped: ["unavailable"] },
+      }),
+    })],
+  }));
   expect(f.notice).not.toHaveBeenCalled();
 });

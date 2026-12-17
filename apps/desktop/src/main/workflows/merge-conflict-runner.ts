@@ -1,5 +1,6 @@
 import type { PromptValues } from "@pwragent/shared/prompt-template";
-import { routeId } from "@pwragent/shared/turn-routing";
+import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
+import { isSavedPromptName } from "@pwragent/shared/saved-prompts";
 import { scriptRevision } from "@pwragent/owner-core/script-registry";
 import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import { conflictControls, conflictPolicy } from "./merge-conflict-graph";
@@ -30,7 +31,10 @@ export type ConflictPorts = {
   ready: () => Promise<boolean>;
   model: (tier: Tier) => Promise<Model>;
   invoke: (args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
-  turn: (model: Model, role: string, prompt: string, signal: AbortSignal, accepted: Accept, selector: string) => Promise<string>;
+  turn: (
+    model: Model, role: string, prompt: string, signal: AbortSignal, accepted: Accept, selector: string,
+    routed?: (target: Model, skipped?: string[]) => void,
+  ) => Promise<string>;
   notice: (id: string, text: string) => void;
 };
 
@@ -94,6 +98,9 @@ export async function resolveConflict(
   let requested: WorkflowRequest | undefined;
   let verdict = "pending";
   let receipt = "";
+  let publishing: ReturnType<ConflictWorktree["push"]> | undefined;
+  let pushSignal: AbortSignal | undefined;
+  const publicationDeadline = new AbortController();
   let failure = "";
   const tried: string[] = [];
   const budget = Math.floor(Math.min(thresholds.maxCostUsd, graph.limits.maxCostUsd ?? Infinity) * 1e6);
@@ -128,13 +135,23 @@ export async function resolveConflict(
     // Same pre-admission estimates as stock BB-4 agent_turn nodes.
     reserve(tier === "highRisk" ? 1_000_000 : 100_000);
     const model = modelPlan[tier] ?? await ports.model(tier);
-    requested = { ...requested, selector: routeId(selector), backend: model.backend, model: model.model, reasoningEffort: model.reasoningEffort };
-    tried.push(role + "/" + model.model);
+    const selectorId = parseTurnRouteContext({ backend: model.backend, selector }).selector!;
+    const request: WorkflowRequest = {
+      ...requested, selector: selectorId, backend: model.backend, model: model.model, reasoningEffort: model.reasoningEffort,
+    };
+    requested = request;
+    const label = role + " requested " + model.backend + "/" + model.model;
+    const index = tried.push(label) - 1;
     signal.throwIfAborted();
-    return ports.turn(model, role, guard + prompt, signal, accepted, routeId(selector));
+    return ports.turn(model, role, guard + prompt, signal, accepted, selectorId, (target, skipped) => {
+      const { backend, model, reasoningEffort } = target;
+      request.effective = { backend, model, reasoningEffort, skipped };
+      tried[index] = label + " routed " + backend + "/" + model + (skipped?.length ? " skipped " + skipped.join(", ") : "");
+    });
   }
 
   const action: WorkflowPorts["action"] = async (node, args, signal, accepted, step, origin) => {
+    if (node.type === "tool" && node.name === "merge_conflict_push") pushSignal = signal;
     usage = { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
     requested = undefined;
     signal.throwIfAborted();
@@ -171,7 +188,8 @@ export async function resolveConflict(
     }
     workflowCheck(node.type === "tool" && node.name === "merge_conflict_" + next, "expected " + next);
     const render = async (vars: PromptValues) => {
-      const template = routeId(args.template);
+      const template = args.template;
+      workflowCheck(typeof template === "string" && isSavedPromptName(template), "prompt template name");
       const body = await ports.render(template, vars);
       requested = { template, renderedSha256: createHash("sha256").update(body).digest("hex") };
       return body;
@@ -248,7 +266,10 @@ export async function resolveConflict(
       }
       case "push": {
         next = "done";
-        const { newHeadSha, localWorktreeSynced } = await tree.push({ canAdmit: input.canAdmit, signal });
+        publishing = tree.push({
+          canAdmit: input.canAdmit, signal: AbortSignal.any([signal, publicationDeadline.signal]),
+        });
+        const { newHeadSha, localWorktreeSynced } = await publishing;
         receipt = "PR #" + input.prNumber + " rebased " + headSha.slice(0, 10) + " → " + newHeadSha.slice(0, 10)
           + " · " + (highestRisk ? highestRisk + " risk" : "clean rebase") + " · judge " + (highestRisk || attempts || Object.keys(scripts).length ? verdict : "not needed")
           + " · checks " + (checked ? "passed" : "skipped") + " · localWorktreeSynced: " + localWorktreeSynced
@@ -270,7 +291,23 @@ export async function resolveConflict(
 
   const engine = new WorkflowEngine(store, {
     now: Date.now,
-    sleep: (ms, signal) => sleep(ms, undefined, { signal }),
+    completion: () => {
+      workflowCheck(receipt, "verified push");
+      return receipt;
+    },
+    sleep: async (ms, signal) => {
+      try {
+        await sleep(ms, undefined, { signal });
+      } finally {
+        // Stop a pending admission on expiry. Once Git has accepted a push,
+        // the timeout/cancellation race must not release its checkout or lose
+        // its verified receipt while the remote result is still in flight.
+        if (signal === pushSignal && publishing) {
+          publicationDeadline.abort();
+          await publishing.catch(() => {});
+        }
+      }
+    },
     gate: async () => { throw new Error("Unexpected gate"); },
     accounting: node => ({ units: node.type === "tool" && node.name === "merge_conflict_push" ? 1 : 0,
       ...usage, ...(requested ? { requested } : {}) }),
@@ -293,7 +330,7 @@ export async function resolveConflict(
     if (!receipt) {
       throw new Error([failure || result.error || result.status, "files " + ([...conflicts].slice(0, 5).join(", ") || "none"),
         "models " + (tried.join(", ") || "none"), "judge " + verdict, "checks attempted " + attempts,
-        receipt || "No verified push"].join(" · ").slice(0, 900));
+        "No verified push"].join(" · ").slice(0, 900));
     }
     return receipt;
   } finally {

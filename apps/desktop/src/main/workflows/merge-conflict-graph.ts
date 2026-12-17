@@ -1,3 +1,4 @@
+import { SAVED_PROMPT_NAME_MAX_LENGTH } from "@pwragent/shared/saved-prompts";
 import { scriptRevision } from "@pwragent/owner-core/script-registry";
 import { builtinScripts } from "../scripts/builtin-scripts";
 import { DEFAULT_MERGE_CONFLICT_WORKFLOW as defaults, type MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
@@ -22,14 +23,14 @@ const setup = {
   },
   classifier: { type: "choice", label: "Decision classifier", choices: ["default", "none"], default: defaults.modelPlan.classifier },
   judge: { type: "choice", label: "Judge model", choices: ["default", "lowRisk"], default: defaults.modelPlan.judge },
-  classifyTemplate: { type: "string", label: "Classification template", default: "merge-classify", min: 1, max: 80 },
-  resolveTemplate: { type: "string", label: "Resolver template", default: "merge-resolve", min: 1, max: 80 },
-  judgeTemplate: { type: "string", label: "Judge template", default: "merge-judge", min: 1, max: 80 },
-  verifyTemplate: { type: "string", label: "Verification template", default: "merge-verify", min: 1, max: 80 },
-  lowRiskSelector: { type: "string", label: "Low-risk model selector", default: "merge-low", min: 1, max: 80 },
-  highRiskSelector: { type: "string", label: "High-risk model selector", default: "merge-high", min: 1, max: 80 },
-  judgeSelector: { type: "string", label: "Judge model selector", default: "merge-judge", min: 1, max: 80 },
-  verifySelector: { type: "string", label: "Verification model selector", default: "merge-verify", min: 1, max: 80 },
+  classifyTemplate: { type: "string", label: "Classification template", default: "merge-classify", min: 1, max: SAVED_PROMPT_NAME_MAX_LENGTH },
+  resolveTemplate: { type: "string", label: "Resolver template", default: "merge-resolve", min: 1, max: SAVED_PROMPT_NAME_MAX_LENGTH },
+  judgeTemplate: { type: "string", label: "Judge template", default: "merge-judge", min: 1, max: SAVED_PROMPT_NAME_MAX_LENGTH },
+  verifyTemplate: { type: "string", label: "Verification template", default: "merge-verify", min: 1, max: SAVED_PROMPT_NAME_MAX_LENGTH },
+  lowRiskSelector: { type: "string", label: "Low-risk model selector", default: "merge-low", min: 1, max: 160 },
+  highRiskSelector: { type: "string", label: "High-risk model selector", default: "merge-high", min: 1, max: 160 },
+  judgeSelector: { type: "string", label: "Judge model selector", default: "merge-judge", min: 1, max: 160 },
+  verifySelector: { type: "string", label: "Verification model selector", default: "merge-verify", min: 1, max: 160 },
 } satisfies WorkflowSchema;
 
 // A copy can add fields or change defaults. Check its effective controls against

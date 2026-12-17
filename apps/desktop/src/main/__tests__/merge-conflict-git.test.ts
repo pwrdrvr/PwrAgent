@@ -178,7 +178,7 @@ it("routes an ordinary PR thread through isolated workers without requiring an A
     expect(scheduler.getState().waitQueueByProvider.get("codex")).toHaveLength(1);
     expect(roles).toEqual([]);
     scheduler.releaseSlot("codex", "existing", "completed");
-    expect(await outcome).toHaveProperty("receipt");
+    await expect(result).resolves.toContain("PR #1 rebased");
     expect(scheduler.getState().inFlightByProvider.get("codex")?.size ?? 0).toBe(0);
     expect(roles).toEqual(["low-risk-resolver", "judge"]);
     expect(recordWorkflowCompletion).toHaveBeenCalledWith(expect.objectContaining(owner), expect.any(String), await result);
@@ -289,4 +289,20 @@ it("refuses to expand an authorized subdirectory into its enclosing checkout", a
   const callback = vi.fn();
   await expect(withConflictWorktree({ ...input, cwd: nested }, callback)).rejects.toThrow(/checkout root/);
   expect(callback).not.toHaveBeenCalled();
+});
+
+it("cannot overwrite a PR update between the remote probe and the leased push", async () => {
+  const { input, cwd, remote } = await fixture(false);
+  await withConflictWorktree(input, async run => {
+    await run.inspect();
+    await expect(run.push({
+      ...allowed,
+      canAdmit: async () => {
+        await git(remote, "update-ref", "refs/heads/topic", input.baseSha, input.headSha);
+        return true;
+      },
+    })).rejects.toThrow(/push failed/);
+  });
+  expect(await git(remote, "rev-parse", "topic")).toBe(input.baseSha);
+  expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
 });
