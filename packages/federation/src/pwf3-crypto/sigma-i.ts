@@ -1,3 +1,6 @@
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { checkNegotiation, CORE_NATIVE, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
+import { Pwf3CryptoError } from "./errors";
 import { createNodeHybridKem } from "./node-kem";
 import { createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes, verify } from "node:crypto";
 import { CborReader, cborBytes, cborProfileMap, cborText, cborUint, cborUintMap } from "./cbor-mini";
@@ -88,7 +91,7 @@ export function canonicalProfiles(map: ReadonlyMap<number, number>): Buffer {
   let offset = 2;
   for (const [id, version] of [...map].sort(([a], [b]) => a - b)) {
     check(Number.isInteger(id) && id > 0 && id <= 0xffff, "invalid profile id");
-    check(Number.isInteger(version) && version >= 0 && version <= 0xffff, "invalid profile version");
+    check(Number.isInteger(version) && version > 0 && version <= 0xffff, "invalid profile version");
     bytes.writeUInt16BE(id, offset);
     bytes.writeUInt16BE(version, offset + 2);
     offset += 4;
@@ -101,6 +104,8 @@ export function canonicalProfiles(map: ReadonlyMap<number, number>): Buffer {
 // selected features, and optional PQ KEM artifacts.
 export function transcript(client: ClientInit, server: HandshakeHeader): Buffer {
   check(client.version === 3 && server.version === 3);
+  requireNative(client.features);
+  requireNative(server.features);
   check((server.features & ~client.features) === 0n, "feature escalation");
   check(!!client.pq === !!server.pq, "hybrid mismatch");
   return join(
@@ -156,7 +161,19 @@ function snapshotNegotiation({ features, scopes, profiles }: Negotiation) {
   return { features, scopes, profiles: new Map(profiles) };
 }
 
+export class NegotiationError extends Pwf3CryptoError {
+  constructor(readonly code: E) {
+    super(code === E.ERR_UNSUPPORTED_VERSION ? "CORE_NATIVE required" : "invalid negotiation");
+  }
+}
+
+function requireNative(features: bigint) {
+  if (!(features & CORE_NATIVE)) throw new NegotiationError(E.ERR_UNSUPPORTED_VERSION);
+}
+
 function validateInit(init: ClientInit): void {
+  requireNative(init.features);
+  check(!(init.scopes & ~8191n));
   check(init.version === 3);
   fixed(init.ephemeral);
   fixed(init.nonce);
@@ -164,19 +181,21 @@ function validateInit(init: ClientInit): void {
   if (init.pq !== undefined) fixed(init.pq, 1184);
   for (const [id, version] of init.profiles) {
     check(Number.isInteger(id) && id > 0 && id <= 0xffff);
-    check(Number.isInteger(version) && version >= 0 && version <= 0xffff);
+    check(Number.isInteger(version) && version > 0 && version <= 0xffff);
   }
   encodeClientInit(init);
 }
 
 function validateSelection(offer: Negotiation, selection: Negotiation): void {
-  check((selection.features & ~offer.features) === 0n, "feature escalation");
-  check((selection.scopes & ~offer.scopes) === 0n, "scope escalation");
+  const error = checkNegotiation(
+    { coreFeatureBits: offer.features, profiles: offer.profiles },
+    { coreFeatureBits: selection.features, profiles: selection.profiles },
+    offer.scopes, selection.scopes,
+  );
+  if (error) throw new NegotiationError(error);
   for (const [id, version] of selection.profiles) {
-    check(Number.isInteger(id) && id > 0 && id <= 0xffff, "invalid profile id");
-    check(Number.isInteger(version) && version >= 0 && version <= 0xffff, "invalid profile version");
-    const offeredVersion = offer.profiles.get(id);
-    check(offeredVersion !== undefined && version <= offeredVersion, "profile escalation");
+    check(Number.isInteger(id) && id >= ProfileId.NAVIGATION && id <= ProfileId.RESOURCE_CHECKOUTS);
+    check(Number.isInteger(version));
   }
 }
 
@@ -395,6 +414,7 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
     check(active);
     let keys: ReturnType<typeof schedule> | undefined;
     try {
+      requireNative(reply.features);
       encodeServerAccept(reply);
       const th = hash(transcript(saved, reply));
       keys = schedule(secret, reply.ephemeral, th, hybrid?.decapsulate(reply.pq!));

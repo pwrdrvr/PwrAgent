@@ -17,8 +17,8 @@ function identity(id: string, privateKey: KeyObject = generateKeyPairSync("ed255
 
 const host = identity("peer-host-01", createPrivateKey({ key: hostSeed, format: "der", type: "pkcs8" }), "Mac Studio");
 const viewer = identity("peer-viewer-01", createPrivateKey({ key: viewerSeed, format: "der", type: "pkcs8" }), "MacBook Pro");
-const offer = { features: 31n, scopes: 15n, profiles: new Map([[1, 1], [2, 3]]) };
-const selection = { features: 15n, scopes: 7n, profiles: new Map([[1, 1], [2, 2]]) };
+const offer = { features: 287n, scopes: 15n, profiles: new Map([[1, 1], [2, 3]]) };
+const selection = { features: 271n, scopes: 7n, profiles: new Map([[1, 1], [2, 2]]) };
 
 it("constant-time Elligator 2 matches exact GF(2^255-19) mathematical oracle across edge and random inputs", () => {
   const p = (1n << 255n) - 19n;
@@ -221,7 +221,7 @@ it("rejects wrong pins, revoked peers, tampered auth, low order points and escal
   expect(() => crypto.respond(host, { ...client.init, ephemeral: fill(0) }, selection)).toThrow();
   for (const changes of [
     { scopes: 16n },
-    { features: 32n },
+    { features: 288n },
     { profiles: new Map([[2, 4]]) },
     { profiles: new Map([[9, 1]]) },
   ]) {
@@ -353,7 +353,7 @@ it("consumes hybrid adapter secrets and binds the ciphertext to both sessions", 
 });
 
 it("rejects selections that exceed the original offer even if modified in transit", () => {
-  for (const changes of [{ features: 32n }, { scopes: 32n }, { profiles: new Map([[3, 1]]) }]) {
+  for (const changes of [{ features: 288n }, { scopes: 32n }, { profiles: new Map([[3, 1]]) }]) {
     const client = crypto.initiate(viewer, offer, host);
     const server = crypto.respond(host, { ...client.init, ...changes }, { ...selection, ...changes });
     expect(() => client.accept(server.reply)).toThrow();
