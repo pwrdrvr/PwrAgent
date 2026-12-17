@@ -17,6 +17,8 @@ import {
   answerAcpSessionCancel,
   createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import type { ListInstanceProjectsResult } from "@pwragent/shared/contracts/federation-tools";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { launchpadStorageKey } from "@pwragent/shared/contracts/navigation";
@@ -1007,6 +1009,63 @@ describe("DesktopBackendRegistry", () => {
     } finally {
       await registry.close();
     }
+  });
+
+  it.each(["model list", "config option"])("starts the first OpenCode prompt on the provider returned by discovery via %s", async (source) => {
+    const backend = "acp:opencode" as AcpBackendId;
+    const models = ["first/summary", "second/summary"].map((id) => ({ id, label: "Summary" }));
+    const installedAgent = {
+      ...createKimiAgentRecord(backend, {
+        schemaVersion: 1, status: "discovered", checkedAt: 1000,
+        models: { currentModelId: models[0]!.id, availableModels: models },
+        ...(source === "config option" ? { configOptions: [{
+          id: "engine", category: "model", label: "Model", type: "select" as const, currentValue: models[0]!.id,
+          values: models.map(({ id, label }) => ({ value: id, label })),
+        }] } : {}),
+      }),
+      registryId: "opencode", name: "OpenCode",
+    };
+    const codexClient = new MockBackendClient({
+      threads: [{ id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 }],
+    });
+    const { registry, acpClient, sessions } = createKimiAcpRegistry({ installedAgent, codexClient, sessionId: "child" });
+    onTestFinished(() => registry.close());
+    const settings = vi.spyOn(await import("../settings/desktop-settings-singleton"), "getDesktopSettingsService")
+      .mockReturnValue({ readFederationConfig: () => ({ instanceLabel: "Local" }) } as never);
+    onTestFinished(() => { settings.mockRestore(); });
+    const discover = createFederationAgentToolsHandler({
+      runtime: () => ({
+        health: async () => ({ instanceId: "pwr_local", peers: [] }),
+        localBackend: () => ({
+          listBackends: registry.listBackends.bind(registry),
+          getNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [] }),
+        }),
+      }) as never,
+      collectHostInfo: async () => { throw new Error("No host info"); },
+    });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
+    } });
+    const context = { backend: "codex" as const, threadId: "parent", turnId: "turn", callId: "list" };
+    const result = await discover({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const catalog = (result.data as ListInstanceProjectsResult).backends?.find((entry) => entry.backend === backend);
+    const selected = catalog?.modelOptions?.find((model) => model.providerId === "second" && model.label === "Summary");
+    expect(selected?.id).toBe(models[1]!.id);
+    const response = await callRegistryMcpTool({
+      registry, ...context, callId: "handoff", tool: "handoff_task",
+      args: { task: "Summarize the changelog.", backend: catalog?.backend, model: selected?.id, workspaceMode: "none" },
+    });
+    expect(response.structuredContent).toMatchObject({ inheritedSettings: { backend, model: models[1]!.id } });
+    const expected = source === "model list"
+      ? { currentModelId: models[1]!.id }
+      : { configValues: { engine: models[1]!.id } };
+    expect(acpClient.startSession).toHaveBeenCalledWith(expect.objectContaining({
+      acpRuntime: expect.objectContaining(expected),
+    }));
+    expect(sessions.find((session) => session.sessionId === "child")?.acpRuntime).toMatchObject(expected);
+    expect(acpClient.startPrompt).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "child" }));
   });
 
   it("rejects a Grok model on an inherited Codex backend and accepts an explicit Grok backend", async () => {
