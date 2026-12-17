@@ -73250,29 +73250,43 @@ select.composer__review-input {
 .federation-chip__tag--tailscale, .federation-chip__tag--ts-funnel { border-color: var(--border-strong); color: var(--text-secondary); }
 .federation-chip__offline { width: 6px; height: 6px; border-radius: 999px; background: var(--text-muted); }
 
-/* A static picture of the Star Map that is also the instance list; nothing
-   in it moves. Each body is a button placed by FederationStarMapPreview's
-   slot table (px from the top, % across), so the sky's height is fixed. */
-.federation-sky { position: relative; width: 100%; height: 172px; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: 8px; background: radial-gradient(70px 44px at 24% 30%, var(--accent-soft), transparent 70%), radial-gradient(80px 46px at 76% 70%, var(--accent-soft), transparent 70%), var(--bg-panel); color: var(--text-primary); cursor: pointer; }
+/* A static picture of the Star Map that is also the list of who is online;
+   nothing in it moves. FederationStarMapPreview places each planet on the
+   outer orbit (px from the top, % across; ORBIT_TOP 66, ORBIT_RX 18%,
+   ORBIT_RY 50), so the sky's height is fixed. A planet's name runs outward
+   from it, away from the sun, so names never cross the orbit's middle. */
+.federation-sky { position: relative; width: 100%; height: 172px; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: 8px; background: radial-gradient(130px 72px at 50% 66px, var(--accent-soft), transparent 72%), var(--bg-panel); color: var(--text-primary); cursor: pointer; }
 .federation-sky:hover { border-color: var(--border-strong); }
-.federation-sky__orbit { position: absolute; left: 50%; top: 70px; border: 1px solid var(--border-subtle); border-radius: 999px; transform: translate(-50%, -50%); }
-.federation-sky__orbit--inner { width: 72px; height: 34px; }
-.federation-sky__orbit--outer { width: 78%; height: 124px; }
-.federation-sky__sun { position: absolute; left: 50%; top: 70px; width: 14px; height: 14px; border-radius: 999px; background: var(--text-primary); box-shadow: 0 0 0 4px var(--bg-panel), 0 0 0 5px var(--border-strong); transform: translate(-50%, -50%); }
-.federation-sky__body { position: absolute; display: inline-flex; align-items: center; gap: 4px; max-width: min(150px, 39%); height: 20px; margin: 0; padding: 0 6px; border: 1px solid var(--border-subtle); border-radius: 5px; background: var(--bg-panel-elevated); color: var(--text-secondary); font: 550 9.5px/1.2 var(--font-sans, sans-serif); white-space: nowrap; cursor: pointer; transform: translate(-50%, -50%); }
-.federation-sky__body--online { border-color: var(--accent-border); color: var(--text-primary); }
-.federation-sky__body:hover, .federation-sky__body:focus-visible { z-index: 1; border-color: var(--border-strong); background: var(--bg-panel-hover); color: var(--text-primary); box-shadow: 0 3px 8px var(--shadow-tint-faint); }
-.federation-sky__body--online:hover, .federation-sky__body--online:focus-visible { border-color: var(--accent); }
+.federation-sky__links { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.federation-sky__link { stroke: var(--accent-border); stroke-width: 1; stroke-dasharray: 2 3; }
+/* Reached directly rather than through a relay: one unbroken line. */
+.federation-sky__link--direct { stroke: var(--accent); stroke-dasharray: none; }
+.federation-sky__orbit { position: absolute; left: 50%; top: 66px; border: 1px solid var(--border-subtle); border-radius: 50%; transform: translate(-50%, -50%); }
+.federation-sky__orbit--inner { width: 64px; height: 30px; }
+.federation-sky__orbit--outer { width: 36%; height: 100px; }
+.federation-sky__sun { position: absolute; left: 50%; top: 66px; width: 14px; height: 14px; border-radius: 999px; background: var(--text-primary); box-shadow: 0 0 0 4px var(--bg-panel), 0 0 0 5px var(--border-strong); transform: translate(-50%, -50%); }
+/* The planet's centre is the placed point: a right-flank body hangs its name
+   to the right of the planet, a left-flank body to the left. */
+.federation-sky__body { position: absolute; display: inline-flex; align-items: center; gap: 5px; max-width: calc(32% + 1px); height: 20px; margin: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-primary); font: var(--font-weight-medium) 10.5px/1.2 var(--font-sans, sans-serif); white-space: nowrap; cursor: pointer; }
+.federation-sky__body--right { transform: translate(-9px, -50%); }
+.federation-sky__body--left { flex-direction: row-reverse; transform: translate(calc(-100% + 9px), -50%); }
+.federation-sky__planet { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: 1px solid var(--accent-border); border-radius: 999px; background: var(--bg-panel-elevated); color: var(--text-secondary); box-shadow: 0 0 0 3px var(--bg-panel); }
+.federation-sky__name { display: inline-flex; align-items: center; gap: 3px; min-width: 0; padding: 1px 5px; border-radius: 5px; }
+.federation-sky__body:hover, .federation-sky__body:focus-visible { z-index: 1; }
+.federation-sky__body:hover .federation-sky__planet, .federation-sky__body:focus-visible .federation-sky__planet { border-color: var(--accent); color: var(--text-primary); }
+.federation-sky__body:hover .federation-sky__name, .federation-sky__body:focus-visible .federation-sky__name { background: var(--bg-panel-hover); }
 .federation-sky__body:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.federation-sky__body--more { padding: 0 8px; font-weight: var(--font-weight-medium); }
-/* Only the host gives way: the profile is the one thing that tells two
-   profiles on a machine apart, and the tag and dot are a few px. */
+.federation-sky__body--more { color: var(--text-secondary); font-weight: var(--font-weight-medium); }
+.federation-sky__body--more .federation-sky__planet { border-style: dashed; border-color: var(--border-strong); }
+/* The host gives way first, but the profile is capped so a long one cannot
+   squeeze the host to nothing or push the name out of the sky (or, on the
+   left flank, back over its planet and the sun). The full name is in the
+   body's tooltip and accessible name. */
 .federation-sky__host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.federation-sky__profile { flex: none; color: var(--text-primary); font-weight: 700; }
+.federation-sky__profile { flex: none; max-width: 6em; overflow: hidden; color: var(--text-primary); font-weight: 650; text-overflow: ellipsis; }
 .federation-sky__profile::before { content: "/"; margin-right: 2px; color: var(--text-muted); font-weight: 450; }
-.federation-sky__body .federation-chip__tag, .federation-sky__body .federation-chip__offline { flex: none; }
-.federation-sky__body .federation-chip__tag { padding: 0 3px; font-size: 8px; }
-.federation-sky__alone { position: absolute; left: 50%; top: 92px; color: var(--text-muted); font-size: 11px; white-space: nowrap; transform: translateX(-50%); }
+/* The panel colour lets the orbit's ring pass behind the message. */
+.federation-sky__alone { position: absolute; left: 50%; top: 92px; padding: 0 6px; border-radius: 4px; background: var(--bg-panel); color: var(--text-muted); font-size: 11px; white-space: nowrap; transform: translateX(-50%); }
 .federation-sky__caption { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .federation-sky__label { min-width: 0; overflow: hidden; padding: 3px 8px; border-radius: 6px; background: var(--bg-panel-elevated); color: var(--text-secondary); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 .federation-sky__label strong { color: var(--text-primary); font-weight: 650; }
