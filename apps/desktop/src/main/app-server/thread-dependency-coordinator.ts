@@ -1,3 +1,4 @@
+import { describeTurnError, threadTurnError } from "@pwragent/shared/turn-error";
 import { createHash, randomUUID } from "node:crypto";
 import { RemoteTurnWatches, turnKey, type RemoteTurnBatch, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import type {
@@ -2856,7 +2857,16 @@ export function evaluateCondition(condition: ThreadDependencyCondition, snapshot
   });
   if (condition.when === "turn_completed") {
     if (turn?.status === "completed") return result("satisfied", `Turn ${turn.id} completed`);
-    if (turn?.status && ["failed", "cancelled", "interrupted"].includes(turn.status)) return result("failed", `Turn ${turn.id} ${turn.status}`);
+    if (turn?.status === "failed") {
+      const turnError = turn.error
+        ? { ...turn.error, message: turn.error.message.slice(0, 1024) }
+        : threadTurnError(turn.id, { message: "" }, turn.completedAt);
+      return {
+        ...result("failed", `Turn ${turn.id} failed ${describeTurnError(turnError)}`),
+        turnError,
+      };
+    }
+    if (turn?.status === "cancelled" || turn?.status === "interrupted") return result("failed", `Turn ${turn.id} ${turn.status}`);
     return result("waiting", `Waiting for turn ${condition.turnId}`);
   }
   if (condition.when === "compaction_completed") return result("waiting", "Waiting for future live compaction");

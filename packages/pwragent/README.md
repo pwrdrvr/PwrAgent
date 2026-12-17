@@ -334,7 +334,10 @@ enforce it:
 - **The member itself.** Its owner refuses the federation requests it would
   send, on direct and backpressured sends, and audits each refusal without
   recording the request payload. Its models see and can call only a short
-  list of read-only PwrAgent tools. This half runs in the same container as
+  list of PwrAgent tools. On an Outpost these include reminders, checklists
+  and Start thread proposals owned by the calling thread. Authorized viewers
+  can inspect the prompt and choose where to start it. The agent cannot
+  launch it or choose a destination. This half runs in the same container as
   the model's commands, so in Full Access it is a convenience, not a
   boundary: those commands can read the member's federation keys and
   connect as it. Its peers' half still holds.

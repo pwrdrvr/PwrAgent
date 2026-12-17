@@ -13,6 +13,7 @@ it("retains the script binding through unrelated edits without changing thread p
     const binding = {
       executionMode: "script" as const,
       scriptSlug: "check",
+      scriptScope: "repository" as const,
       scriptInput: { branch: "main" },
       executionProfile: { executionMode: "default" as const },
     };
@@ -33,6 +34,7 @@ it("retains the script binding through unrelated edits without changing thread p
     expect(store.getAutomation(record.id)?.schedule).toEqual(record.schedule);
     const agent = store.updateAutomation(record.id, { executionMode: "agent" });
     expect(agent?.scriptSlug).toBeUndefined();
+    expect(agent?.scriptScope).toBeUndefined();
     expect(store.getAutomation(record.id)?.scriptInput).toBeUndefined();
   } finally {
     db.close();
@@ -85,14 +87,14 @@ it("returns the admitted manual row despite a queued successor and publishes tim
   const store = new AutomationStore(db);
   const record = store.createAutomation({
     backend: "codex", threadId: "thread", name: "poll", taskPrompt: "",
-    executionMode: "script", scriptSlug: "poll", scriptRevision: "original",
+    executionMode: "script", scriptSlug: "poll", scriptScope: "agent", scriptRevision: "original",
     schedule: { kind: "interval", every: 5, unit: "minutes" },
   });
   const started = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   const events = vi.fn();
   const scripts = {
-    bind: async () => ({ executionMode: "script", scriptSlug: "poll", scriptRevision: "later" }),
+    bind: async (_actor: unknown, binding: { scriptScope?: string }) => ({ ...binding, scriptRevision: "later" }),
     automate: async () => {
       started.resolve();
       await finish.promise;
@@ -125,6 +127,8 @@ it("returns the admitted manual row despite a queued successor and publishes tim
     }
     await service.update({ ...request, executionMode: "script", name: "Renamed" });
     expect(store.getAutomation(record.id)?.scriptRevision).toBe("original");
+    await service.update({ ...request, scriptScope: "profile" });
+    expect(store.getAutomation(record.id)).toMatchObject({ scriptScope: "profile", scriptRevision: "later" });
     await service.update({ ...request, scriptSlug: "poll" });
     expect(store.getAutomation(record.id)?.scriptRevision).toBe("later");
   } finally {

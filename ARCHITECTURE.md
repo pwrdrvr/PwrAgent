@@ -58,6 +58,37 @@ handles the owner lock, Codex sandbox preflight, local socket and signals.
 `startOwnerServices` in active-profile mode. Socket requests go through
 `handleOutpostCommand` to the shared registry and federation services.
 
+**Local script boundary**
+
+The desktop and headless owners launch a fresh `script-executor.js` worker per
+run. QuickJS runs inside WebAssembly with a 16 MiB allocator limit and a
+512 KiB stack. The owner enforces the wall deadline independently and terminates
+the worker on every exit. There is no native execution fallback. Only the owner
+holds the caller, authorization checks, revision, cursor and abort controller.
+
+Protocol v1 uses JSON tuples. A request carries version, consecutive sequence
+number starting at one, exact operation and payload. A reply carries version,
+request sequence, outcome and data. Requests are limited to 64 KiB and replies
+to 256 KiB. A run has at most 64 calls, including denied and invalid attempts,
+eight decision calls and one prompt. The eighth validation error disconnects
+the run. Invalid frames, unknown operations and that validation limit quarantine
+the published revision. A permission denial never grants a retry extra rights.
+
+Quarantine is local to the active profile. Each incident creates a separate
+file under `state/script-quarantine/<revision>/active/<runId>.json`. The
+owner checks for active markers before starting, dispatching and replying.
+When an owner records a violation it also cancels its other live runs of
+that revision in the same profile. The incident contains
+identifiers and the violation category only. Recovery requires local profile
+write authority and a reason. The maintenance command
+`node scripts/recover-script-quarantine.mjs <profile-directory> <revision> <runId> "<reason>"`
+archives that incident with the OS user and time before removing its block.
+An incomplete marker is archived byte-for-byte as base64. If recovery stops
+after archiving, retrying verifies the original audit against the active
+incident before removing the marker. Other incidents remain active. Neither
+the script SDK nor MCP exposes recovery. Fixture-only `script_test` runs
+disconnect on violations without reading or changing live quarantine state.
+
 A few invariants worth knowing up front:
 
 - The renderer may only import `@pwragent/shared` from the workspace.

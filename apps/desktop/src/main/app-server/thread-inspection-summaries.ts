@@ -1,3 +1,4 @@
+import { threadTurnError } from "@pwragent/shared/turn-error";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   type AppServerThreadEntry,
@@ -129,6 +130,13 @@ export function toThreadReadEntrySummary(
       };
     }
     case "activity": {
+      const activityTurn = entry.turn?.error ? {
+        ...entry.turn,
+        error: threadTurnError(entry.turn.id, {
+          ...entry.turn.error,
+          message: typeof entry.turn.error.message === "string" ? entry.turn.error.message.slice(0, maxCharsPerEntry) : "",
+        }, entry.turn.error.occurredAt),
+      } : entry.turn;
       const summary = truncateThreadInspectionTextWithFlag(
         entry.summary,
         maxCharsPerEntry,
@@ -183,7 +191,7 @@ export function toThreadReadEntrySummary(
         summary: summary.value,
         ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
         ...(entry.status ? { status: entry.status } : {}),
-        ...(entry.turn ? { turn: entry.turn } : {}),
+        ...(entry.turn ? { turn: activityTurn } : {}),
         details,
         ...(summary.truncated || entry.details.length > details.length
           ? { truncated: true }

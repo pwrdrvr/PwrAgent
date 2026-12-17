@@ -79,9 +79,12 @@ export function usageActivityScope(
  */
 export function isOverlayOwnedTranscriptEntry(
   entry: AppServerThreadEntry,
+  backend?: string,
 ): boolean {
   return (
-    OVERLAY_OWNED_ENTRY_ID_PREFIXES.some((prefix) => entry.id.startsWith(prefix))
+    // Claude failure activities come from the owner log. ACP pages its own.
+    (backend === "claude" && entry.id.startsWith("turn-failed:"))
+    || OVERLAY_OWNED_ENTRY_ID_PREFIXES.some((prefix) => entry.id.startsWith(prefix))
     || isUsageActivityEntry(entry)
     || (entry.type === "message" && entry.origin?.systemReason === "thread-correspondence")
   );

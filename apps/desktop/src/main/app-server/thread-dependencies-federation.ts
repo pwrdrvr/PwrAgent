@@ -1,3 +1,4 @@
+import { threadTurnError } from "@pwragent/shared/turn-error";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadTurnMetadata } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
@@ -161,7 +162,7 @@ function withinPeerTimeout<T>(request: Promise<T>, message: string, { ref = true
 }
 
 const TURN_FIELDS = {
-  id: true, status: true, rootTurnId: false, startedAt: false, completedAt: false, durationMs: false,
+  id: true, status: true, error: false, rootTurnId: false, startedAt: false, completedAt: false, durationMs: false,
 } satisfies Record<keyof AppServerThreadTurnMetadata, boolean>;
 const turnKeys = Object.entries(TURN_FIELDS).filter(([, forward]) => forward).map(([field]) => field);
 const turnStatuses = {
@@ -181,8 +182,15 @@ export function dependencyTurnSnapshot(value: DependencyTurnSnapshot | undefined
   const turns = value.turns.map((turn) => {
     if (!validId(turn?.id) || (turn.status !== undefined
       && (typeof turn.status !== "string" || !Object.hasOwn(turnStatuses, turn.status)))) throw new Error(invalid);
-    return Object.fromEntries(turnKeys.filter((field) => Object.hasOwn(turn, field))
+    const projected = Object.fromEntries(turnKeys.filter((field) => Object.hasOwn(turn, field))
       .map((field) => [field, turn[field as keyof typeof turn]])) as DependencyTurnSnapshot["turns"][number];
+    // Bind the error to the projected turn. Never forward arbitrary provider details.
+    if (turn.status === "failed" && typeof turn.error?.message === "string") {
+      projected.error = threadTurnError(turn.id, {
+        ...turn.error, message: turn.error.message.slice(0, 1024),
+      }, turn.error.occurredAt);
+    }
+    return projected;
   });
   if (value.ancestors !== undefined && (!Array.isArray(value.ancestors) || value.ancestors.length > 32)) throw new Error(invalid);
   const ancestors = value.ancestors?.map((ancestor) => {

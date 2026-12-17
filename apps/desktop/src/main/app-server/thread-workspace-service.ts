@@ -1,4 +1,5 @@
 import type { StagedThreadFiles } from "./thread-file-delivery";
+import { describeTurnError } from "@pwragent/shared/turn-error";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import type { RegistryHostPorts } from "./registry-host-ports";
@@ -3624,6 +3625,7 @@ export class ThreadWorkspaceService {
     };
     let turnId: string | undefined;
     let turnStartFailure: HandoffTaskResult["turnStartFailure"];
+    let turnError: HandoffTaskResult["turnError"];
     try {
       this.updatePendingThreadHandoff(handoffId, {
         phase: "starting_turn",
@@ -3654,6 +3656,7 @@ export class ThreadWorkspaceService {
       });
       pending.batch = undefined; // The accepted turn owns its inbox paths.
       turnId = turn.turnId;
+      turnError = turn.turnError;
       this.updatePendingThreadHandoff(handoffId, { turnId });
     } catch (error) {
       turnStartFailure = {
@@ -3751,11 +3754,12 @@ export class ThreadWorkspaceService {
         });
       }
     }
+    const initialError = turnStartFailure?.message ?? (turnError && describeTurnError(turnError));
     this.updatePendingThreadHandoff(handoffId, {
-      status: turnStartFailure ? "failed" : "completed",
-      phase: turnStartFailure ? "failed" : "completed",
-      ...(turnStartFailure ? { error: turnStartFailure.message } : {}),
-      message: turnStartFailure
+      status: initialError ? "failed" : "completed",
+      phase: initialError ? "failed" : "completed",
+      ...(initialError ? { error: initialError } : {}),
+      message: initialError
         ? "The child thread was created, but its initial turn failed. Use the returned threadId instead of retrying the handoff."
         : "Handoff creation completed. Use the returned threadId for follow-up status checks.",
     });
@@ -3784,6 +3788,7 @@ export class ThreadWorkspaceService {
           : {}),
         ...(autoPinFailure ? { autoPinFailure } : {}),
         ...(turnStartFailure ? { turnStartFailure } : {}),
+        ...(turnError ? { turnError } : {}),
         ...(continueAfter ? { continueAfter } : {}),
       },
     };

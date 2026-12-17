@@ -1,9 +1,19 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { compileScript } from "../scripts/script-worker";
-import { expect, it, vi } from "vitest";
 import { defineScript } from "@pwragent/owner-core/script-registry";
 import type { ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import { runScript } from "../scripts/script-runner";
 import { builtinScripts } from "../scripts/builtin-scripts";
+
+beforeAll(() => {
+  const home = mkdtempSync(path.join(tmpdir(), "script-runner-"));
+  vi.stubEnv("PWRAGENT_HOME", home);
+  return () => rmSync(home, { force: true, recursive: true });
+});
+afterAll(() => { vi.unstubAllEnvs(); });
 
 const caller: ScriptCaller = {
   project: "/repo",
@@ -107,4 +117,23 @@ it.each(["stopped", "cancelled", "completed"])("rejects incomplete %s batches be
 it("rejects schemas incompatible with the JSON object context", async () => {
   const script = defineScript({ slug: "bad", inputSchema: { type: "string" } }, "export default function() {}");
   expect(() => compileScript(script)).toThrow(/object/);
+});
+
+it("exposes only declared tool methods and returns typed errors without forwarding invalid arguments", async () => {
+  const tool = vi.fn(async () => "accepted");
+  const script = defineScript({ slug: "boundary", capabilities: { tools: ["inspect"] } }, `
+    export default async function(ctx) {
+      const errors = [];
+      for (const args of [null, false, [], "bad"]) {
+        try { await ctx.tools.inspect(args); } catch (error) { errors.push(error.code); }
+      }
+      try { await ctx.tools.call("other", {}); } catch (error) { errors.push(error.code); }
+      return [typeof ctx.tools.other, typeof ctx.tools.constructor, typeof eval,
+        typeof Function, errors, await ctx.tools.inspect({})];
+    }
+  `);
+  const record = await runScript(script, {}, { ...caller, tool });
+  expect(record.result).toEqual(["undefined", "undefined", "undefined", "undefined",
+    [...Array(4).fill("VALIDATION_ERROR"), "CAPABILITY_DENIED"], "accepted"]);
+  expect(tool).toHaveBeenCalledOnce();
 });

@@ -7,7 +7,7 @@ import {
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { getOwnerHostServices } from "./owner-host";
 import type { OwnerApprovals } from "./owner-runtime-policy";
-import { isAgentToolCallAllowed, OUTPOST_AGENT_TOOL_ALLOWLIST } from "./headless/outpost-agent-tools";
+import { CONTAINED_AGENT_TOOL_ALLOWLIST, isAgentToolCallAllowed, OUTPOST_AGENT_TOOL_ALLOWLIST } from "./headless/outpost-agent-tools";
 import { getExistingDesktopConfigStore } from "./settings/config-store/desktop-config-store-singleton";
 import { isAppStateInitialized } from "./storage/desktop-runtime-storage";
 import { desktopFederationState } from "./storage/desktop-federation-storage";
@@ -34,8 +34,9 @@ export function resolveMemberRole(setting: {
 }
 
 /** The agent tools a member's models may see and call; undefined means every tool. */
-export function agentToolAllowlistForRole(role: FederationPeerRole): readonly string[] | undefined {
-  return role === "contained" ? OUTPOST_AGENT_TOOL_ALLOWLIST : undefined;
+export function agentToolAllowlistForRole(role: FederationPeerRole, outpost = false): readonly string[] | undefined {
+  if (role !== "contained") return undefined;
+  return outpost ? OUTPOST_AGENT_TOOL_ALLOWLIST : CONTAINED_AGENT_TOOL_ALLOWLIST;
 }
 
 type ApprovalReviewer = "user" | "auto_review";
@@ -178,7 +179,7 @@ export function forgetCachedGatewayAssignedMemberRole(): void {
 }
 
 export function localAgentToolAllowlist(): readonly string[] | undefined {
-  return agentToolAllowlistForRole(localMemberRole());
+  return agentToolAllowlistForRole(localMemberRole(), Boolean(getOwnerHostServices().runtimePolicy));
 }
 
 /**

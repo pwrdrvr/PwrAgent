@@ -351,6 +351,7 @@ export type ThreadDependencyPrerequisiteActivity = {
 };
 
 export type ThreadDependencyEvidence = {
+  turnError?: AppServerThreadTurnMetadata["error"];
   condition: ThreadDependencyCondition;
   state: "waiting" | "satisfied" | "failed";
   reason: string;
@@ -561,7 +562,7 @@ export type ManageThreadDependenciesRequest = {
 /** Provider order for supersession, with no transcript or attachment data. */
 export type DependencyTurnSnapshot = {
   activeTurnId?: string;
-  turns: Pick<AppServerThreadTurnMetadata, "id" | "status">[];
+  turns: Pick<AppServerThreadTurnMetadata, "id" | "status" | "error">[];
   ended?: "settled" | "archived";
   /** Owner-local ancestors whose settlement also ends this prerequisite. */
   ancestors?: { backend: AppServerBackendKind; threadId: string }[];
