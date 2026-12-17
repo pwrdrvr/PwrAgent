@@ -184,14 +184,14 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
         return
       }
       Task { @MainActor in
-        do {
-          let result = try await access.handle(input, window: window)
-          if input["action"] == "close", access.idle, connections[slot] === access {
+        // A superseded open can finish by throwing after the close returned.
+        defer {
+          if access.idle, connections[slot] === access {
             connections.removeValue(forKey: slot)
             access.dispose()
           }
-          replyHandler(result, nil)
         }
+        do { replyHandler(try await access.handle(input, window: window), nil) }
         catch { replyHandler(nil, "Cloudflare Access connection failed.") }
       }
       return

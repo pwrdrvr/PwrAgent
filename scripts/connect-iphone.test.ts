@@ -84,10 +84,18 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     },
   });
   let ledger = owner();
+  let listed = false;
+  const rotationStarted = Promise.withResolvers<void>();
+  const resumeRotation = Promise.withResolvers<void>();
   const service = new ConnectReads({
-    index: async () => ({ threads: [{ id: "a", title: receipts === 4 ? "Renamed thread" : "Review the iPhone preview",
-      source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
-      checkoutProject: { label: "Mobile", key: "mobile" }, summary: "The preview is ready. Which screen should we check first?" }] }),
+    index: async () => {
+      listed = true;
+      return { threads: [{
+        id: "a", title: receipts === 4 ? "Renamed thread" : "Review the iPhone preview",
+        source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+        checkoutProject: { label: "Mobile", key: "mobile" }, summary: "The preview is ready. Which screen should we check first?",
+      }] };
+    },
     read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
     replies: {
       ownerId: () => id,
@@ -197,6 +205,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     }
     if (url.pathname === "/register") {
       const registration = JSON.parse(raw);
+      if (registration.resource === "https://office.example.com") resumeRotation.resolve();
       assert.equal(registration.token_endpoint_auth_method, "none");
       redirect = registration.redirect_uris[0];
       assert.match(redirect, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
@@ -224,15 +233,28 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         return json({ access_token: "first", refresh_token: "rotate+once", expires_in: 10 });
       }
       assert.equal(form.get("grant_type"), "refresh_token");
-      assert.equal(form.get("refresh_token"), "rotate+once");
+      if (form.get("refresh_token") !== (refreshes ? "rotated-" + refreshes : "rotate+once")) {
+        result.reject(new Error("Reused a consumed refresh token after navigation"));
+        return res.writeHead(401).end();
+      }
       refreshes++;
-      return json({ access_token: "next", refresh_token: "rotated", expires_in: 900 });
+      // Keep grants short until the first inventory is shown. Hold the next
+      // rotation across navigation, after consuming the old token.
+      if (listed) {
+        rotationStarted.resolve();
+        await resumeRotation.promise;
+      }
+      return json({ access_token: "next", refresh_token: "rotated-" + refreshes, expires_in: listed ? 900 : 10 });
     }
     res.writeHead(401).end();
   });
   proxy.on("upgrade", (request, socket, head) => {
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
+      if (event === "switch-owner") {
+        void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+      }
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       if (seen.has(event)) return;
       if (!event.startsWith("code/") || pair.current?.candidate) seen.add(event);
@@ -357,7 +379,9 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         if (q(".thread")) {
           if (!paired) {
             paired = true;
-            window.pairPhone("pwragent-mobile://pair?${secondParams}");
+            const gate = new RealSocket("${endpoint}/test/switch-owner");
+            gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
+            q("#refresh").click();
             return;
           }
           const rows = [...document.querySelectorAll(".thread")];
@@ -441,7 +465,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
   assert.equal(signIns, 3);
-  assert.equal(refreshes, 1);
+  assert.ok(refreshes >= 2);
   assert.equal(sends, 1);
   assert.equal(missing, 1);
   assert.equal(receipts, 4);

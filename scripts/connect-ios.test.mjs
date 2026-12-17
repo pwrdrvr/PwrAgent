@@ -32,11 +32,11 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function phone({ width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ page, write, reply, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   dom = new JSDOM(source("Web/index.html"));
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: "owner", hostname: "test.example.com", label: "Owner", team: "team", device: "AA" };
   const calls = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", id: "office" }] : [host];
@@ -46,6 +46,7 @@ async function phone({ width = 3, multiple = false, reviews = [], local = new Ma
   window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
     if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
     if (action === "readLocal") return local.get(slot) ?? "";
+    if (action === "writeLocal" || action === "write") await write?.(action, data);
     if (action === "writeLocal") local.set(slot, data);
     if (action === "public") return "AA==";
     if (action === "open") return "ready";
@@ -62,7 +63,7 @@ async function phone({ width = 3, multiple = false, reviews = [], local = new Ma
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
       calls.push([_host.id, method, args.get(1), args.get(2)]);
-      if (method === "thread.reply") return tuple("dispatched", undefined, args.get(3));
+      if (method === "thread.reply") return reply?.(args.get(3)) ?? tuple("dispatched", undefined, args.get(3));
       const cursor = Number(args.get(3) ?? 0);
       reads.push([method, cursor]);
       const list = method === "navigation.read";
@@ -70,13 +71,16 @@ async function phone({ width = 3, multiple = false, reviews = [], local = new Ma
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
         if (!list) return tuple(id, "assistant", id);
         const row = tuple(id, undefined, undefined, "Thread " + id);
+        if (updated) row.set(8, updated);
         row.set(17, "codex");
         row.set(18, "Review");
         row.set(21, reviews);
         return row;
       });
       const next = String(cursor + 1);
-      return list ? new Map([[6, rows], [7, next]]) : tuple(rows, next, _host.id !== "office");
+      if (!list) return tuple(rows, next, _host.id !== "office");
+      const result = new Map([[6, rows], [7, next]]);
+      return page ? page(result, cursor) : result;
     } };
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -239,4 +243,106 @@ it("keeps queue, checks in progress, revision and known zero changes separate", 
   expect(main.textContent).toContain("0 files");
   expect(main.textContent).toContain("0123456789");
   expect(main.textContent).not.toContain("0 commits");
+});
+
+it.each(["dispatched", "failed", "manual"])("persists draft before dropping the %s receipt", async outcome => {
+  const local = new Map();
+  const gate = Promise.withResolvers();
+  const atClear = [];
+  const stored = () => JSON.parse(local.get("owner")).drafts.map(([, value]) => value);
+  let sending = false;
+  const { main, tick } = await phone({
+    local,
+    write: (action, data) => {
+      if (action === "write" && !data) atClear.push(stored());
+      if (action === "writeLocal" && sending) {
+        const deleting = JSON.parse(data).drafts.length === 0;
+        if (deleting === (outcome === "dispatched")) return gate.promise;
+      }
+    },
+    reply: id => outcome === "failed" ? tuple("completed", "failed", id)
+      : tuple(outcome === "manual" ? "missing" : outcome, undefined, id),
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Test";
+  editor.dispatchEvent(new window.Event("input"));
+  await tick(400);
+  expect(stored()).toEqual(["Test"]);
+  sending = true;
+  document.getElementById("send").click();
+  await tick();
+  if (outcome === "manual") {
+    const click = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name).click();
+    await tick(400);
+    expect(stored()).toEqual([]);
+    click("Resolve");
+    click("Restore draft");
+    await tick();
+  }
+  expect(atClear).toEqual([]);
+  gate.resolve();
+  await tick();
+  expect(atClear).toEqual([outcome === "dispatched" ? [] : ["Test"]]);
+});
+
+it("retains a scheduled invalidation across an expired in-flight cursor", async () => {
+  const gate = Promise.withResolvers();
+  const { main, invalidate, tick, reads } = await phone({ page: (result, cursor) => cursor ? gate.promise : result });
+  invalidate();
+  main.lastElementChild.click();
+  await tick(650);
+  gate.reject(new Error("Cursor expired"));
+  await tick(650);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
+  expect(document.getElementById("status").textContent).toContain("1 computer live");
+});
+
+it("keeps the browsed range and signals freshness until explicit refresh", async () => {
+  const { main, tick, invalidate, reads } = await phone();
+  main.lastElementChild.click();
+  await tick();
+  const last = [...main.querySelectorAll(".thread")].at(-1);
+  last.focus();
+  invalidate();
+  await tick(1300);
+  expect(main.querySelectorAll(".thread")).toHaveLength(5);
+  expect(document.activeElement).toBe(last);
+  expect(main.textContent).toContain("New activity");
+  expect(reads).toHaveLength(2);
+  main.querySelector(".notice").click();
+  await tick();
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
+  expect(reads.at(-1)).toEqual(["navigation.read", 0]);
+  expect(main.textContent).not.toContain("New activity");
+});
+
+it("distinguishes empty incomplete inventory from a completed empty inventory", async () => {
+  let state = "degraded";
+  const { main, tick, invalidate } = await phone({ width: 0, page: result => result.set(10, tuple(state)) });
+  expect(main.textContent).toContain("unavailable");
+  expect(main.textContent).not.toContain("No matches");
+  state = "checking";
+  invalidate();
+  await tick(650);
+  expect(main.textContent).toContain("updating");
+  state = "complete";
+  invalidate();
+  await tick(650);
+  expect(main.textContent).toContain("No matches");
+});
+
+it("refreshes age in place without a network read and stops the clock on exit", async () => {
+  const { main, reads, tick } = await phone({ updated: Date.now() });
+  const row = main.querySelector(".thread");
+  row.focus();
+  expect(row.textContent).toContain("Now");
+  await tick(120000);
+  expect(row.textContent).toContain("2m");
+  expect(document.activeElement).toBe(row);
+  expect(reads).toHaveLength(1);
+  row.click();
+  await tick(120000);
+  expect(row.textContent).toContain("2m");
 });

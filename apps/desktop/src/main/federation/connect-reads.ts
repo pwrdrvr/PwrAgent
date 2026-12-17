@@ -65,6 +65,14 @@ function attention(thread: NavigationThreadSummary, index: Inventory, now: numbe
   return isNavigationThreadRunning(thread) ? "Running" : "Review";
 }
 
+// Budgets count UTF-16 units. Keep a complete scalar at the cut so one
+// presentation field cannot make the entire CBOR inventory unencodable.
+function boundedText(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+}
+
 function project(index: Inventory, seq: bigint) {
   const now = index.evaluatedAt ?? Date.now();
   const members = new Map<string, NavigationThreadSummary>();
@@ -80,10 +88,10 @@ function project(index: Inventory, seq: bigint) {
     row.set(18, state);
     row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
     const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
-    if (projectLabel) row.set(20, projectLabel.slice(0, 100));
+    if (projectLabel) row.set(20, boundedText(projectLabel, 100));
     if (thread.prs?.length) {
       row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
-        pr.provider, pr.org, pr.repo, pr.number, pr.title?.slice(0, 160),
+        pr.provider, pr.org, pr.repo, pr.number, pr.title === undefined ? undefined : boundedText(pr.title, 160),
         pr.checksAllSkipped ? "skipped" : resolveCheckState(pr),
         resolveLifecycleState(pr), pr.reviewState ?? (pr.state === "draft" ? "draft" : undefined),
         pr.baseRefName, pr.headRefName, pr.mergeState, pr.headSha,
@@ -94,15 +102,18 @@ function project(index: Inventory, seq: bigint) {
       )));
       row.set(22, thread.prs.length);
     }
-    if (thread.summary) row.set(23, thread.summary.slice(0, 160));
+    if (thread.summary) row.set(23, boundedText(thread.summary, 160));
     if (index.coverage && index.coverage.state !== "complete") row.set(24, true);
     if (thread.pinnedRank !== undefined || thread.isPinned) row.set(25, true);
-    if (thread.model) row.set(26, thread.model.slice(0, 120));
+    if (thread.model) row.set(26, boundedText(thread.model, 120));
     if (thread.createdAt !== undefined) row.set(27, thread.createdAt);
     if (state === "Recent") otherRows.push(row);
     else attentionRows.push(row);
   }
-  return { members, snapshot: projectCollection(attentionRows.concat(otherRows), seq) };
+  // Field 24 remains for older viewers. Collection metadata also covers
+  // empty inventories and participates in the revision used by cursors.
+  const projection = index.coverage ? { scope: null, metadata: tuple(index.coverage.state) } : undefined;
+  return { members, snapshot: projectCollection(attentionRows.concat(otherRows), seq, undefined, projection) };
 }
 
 export class ConnectReads {

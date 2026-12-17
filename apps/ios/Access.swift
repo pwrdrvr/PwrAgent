@@ -203,7 +203,9 @@ final class Access {
   private var authorizing = false
   private var generation = 0
 
-  var idle: Bool { current == nil }
+  // Navigation can close the socket while a consumed refresh token is
+  // being rotated. Let handle store the replacement before disposal.
+  var idle: Bool { current == nil && !authorizing }
 
   func dispose() {
     reset()

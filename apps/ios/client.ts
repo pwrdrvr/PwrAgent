@@ -107,9 +107,13 @@ function saveLocal(host: Computer) {
   return vault("writeLocal", host.id, data);
 }
 
-function changeDraft(host: Computer, key: string, value: string) {
+function setDraft(key: string, value: string) {
   if (value) drafts.set(key, value);
   else drafts.delete(key);
+}
+
+function changeDraft(host: Computer, key: string, value: string) {
+  setDraft(key, value);
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.set(host, setTimeout(() => void saveLocal(host).catch(storageFailure), 400));
 }
@@ -169,6 +173,9 @@ type Owner = {
   viewer?: Viewer;
   load?: (cursor?: Cursor) => Promise<void>;
   busy?: boolean;
+  coverage?: "checking" | "degraded";
+  paged?: boolean;
+  refreshPending?: boolean;
 };
 
 let tab: Tab = "Attention";
@@ -191,6 +198,15 @@ function home() {
   const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
+  // Tick only the timestamp text. Keep focus and the current page intact.
+  function refreshAges() {
+    for (const stamp of content.querySelectorAll<HTMLTimeElement>("time[data-updated]")) {
+      const relative = age(Number(stamp.dataset.updated));
+      if (stamp.textContent !== relative) stamp.textContent = relative;
+    }
+  }
+  const clock = setInterval(refreshAges, 60000);
+  signal.addEventListener("abort", () => clearInterval(clock), { once: true });
   const all = () => owners.flatMap(owner => [...owner.items.values()]);
   rejoin = home;
   tabs.hidden = refresh.hidden = false;
@@ -253,7 +269,13 @@ function home() {
     for (const owner of problems) {
       if (owner.state === "Sign in") nodes.push(button("Sign in · " + owner.host.label, () => connect(owner.host), "notice"));
     }
-    if (visible.some(item => item.partial)) nodes.push(element("p", "Some providers haven’t finished updating."));
+    const included = owners.filter(owner => !filter || filter === owner.host.id);
+    for (const owner of included) {
+      if (owner.coverage) {
+        const warning = owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
+        nodes.push(element("p", owner.host.label + " · " + warning));
+      }
+    }
     const ids = new Set<string>(), duplicates = new Set<string>();
     for (const item of items) {
       if (ids.has(item.id)) duplicates.add(item.id);
@@ -262,7 +284,10 @@ function home() {
     const start = nodes.length;
     const append = (item: Work) => {
       const key = route(item.host, item);
-      const label = duplicates.has(item.id) || filter || problems.some(o => o.host === item.host) ? item.host.label : "";
+      // A paged snapshot already names its owner in the refresh prompt.
+      // Don't replace every retained focus target just to add that label.
+      const label = duplicates.has(item.id) || filter || problems.some(o => o.host === item.host && !o.paged)
+        ? item.host.label : "";
       const signature = JSON.stringify([item, label, watched.has(key)]);
       let node = mounted.get(key);
       if (!node || versions.get(node) !== signature) {
@@ -314,10 +339,16 @@ function home() {
         if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + item.host.label));
       }
     }
-    if (nodes.length === start) nodes.push(element("p", !live.length ? "Waiting for a live computer…"
-      : "No matches in the loaded threads."));
-    for (const owner of owners) {
-      if (owner.next && (!filter || owner.host.id === filter)) {
+    if (nodes.length === start && !included.some(owner => owner.coverage)) {
+      nodes.push(element("p", included.some(owner => owner.state === "Live")
+        ? "No matches in the loaded threads." : "Waiting for a live computer…"));
+    }
+    for (const owner of included) {
+      if (owner.refreshPending) {
+        const reload = button("New activity · Refresh " + owner.host.label, () => void owner.load?.(), "notice");
+        reload.disabled = !!owner.busy;
+        nodes.push(reload);
+      } else if (owner.next) {
         const more = button("More threads · " + owner.host.label, () => void owner.load?.(owner.next));
         more.disabled = !!owner.busy;
         nodes.push(more);
@@ -338,6 +369,7 @@ function home() {
       const current = content.children[index];
       if (current !== node) content.insertBefore(node, current ?? null);
     });
+    refreshAges();
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
   }
@@ -360,8 +392,13 @@ function workButton(item: Work, label: string) {
   mark.setAttribute("aria-hidden", "true");
   const body = element("span", item.title);
   const detail = element("small", "");
-  const meta = [item.project, label, age(item.updated)].filter(Boolean).join(" · ");
+  const meta = [item.project, label].filter(Boolean).join(" · ");
   detail.append(element("strong", item.state || item.backend), meta ? " · " + meta : "");
+  if (item.updated) {
+    const stamp = element("time", age(item.updated));
+    stamp.dataset.updated = String(item.updated);
+    detail.append(" · ", stamp);
+  }
   body.append(detail);
   if (item.summary) body.append(element("small", item.summary, "summary"));
   node.append(mark, body);
@@ -432,7 +469,8 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       clearTimeout(update);
       update = undefined;
       owner.viewer = owner.next = owner.pending = undefined;
-      owner.busy = false;
+      owner.busy = owner.paged = owner.refreshPending = false;
+      owner.coverage = undefined;
       owner.items.clear();
       owner.state = state;
       socket.close();
@@ -443,7 +481,20 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       if (signal.aborted || stopped) return;
       if (owner.busy) { dirty = true; return; }
       if (update !== undefined) return;
-      update = setTimeout(() => { update = undefined; void load(); }, 650);
+      update = setTimeout(() => {
+        update = undefined;
+        if (signal.aborted || stopped) return;
+        if (owner.busy) { dirty = true; return; }
+        // Cursors are revision-bound. Replacing only page one would lose
+        // older work. Let the operator decide when to leave a paged snapshot.
+        if (owner.paged) {
+          if (!owner.refreshPending) {
+            owner.refreshPending = true;
+            owner.state = "Stale";
+            render();
+          }
+        } else void load();
+      }, 650);
     }
     async function load(cursor?: Cursor) {
       if (signal.aborted || stopped || owner.busy || !owner.viewer) return;
@@ -454,7 +505,14 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         const rows = page.get(6);
         check(Array.isArray(rows));
         const incoming = rows.map(row => work(host, row));
+        const metadata = page.get(10);
+        const coverage = metadata instanceof Map ? metadata.get(1) : undefined;
+        const legacyPartial = incoming.some(item => item.partial) || (!!cursor && owner.coverage !== undefined);
+        owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage
+          : coverage === undefined && legacyPartial ? "checking" : undefined;
         if (!cursor) owner.items.clear();
+        owner.paged = !!cursor;
+        owner.refreshPending = false;
         for (const item of incoming) owner.items.set(route(host, item), item);
         owner.next = page.get(7) as Cursor | undefined;
         owner.state = "Live";
@@ -683,11 +741,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (restore) {
         // A newer draft belongs to the operator. Keep both texts available.
         if (hasDraft()) return resolvePending(outcome);
-        changeDraft(host, key, item.text);
+        setDraft(key, item.text);
         if (same(item.thread)) editor.value = item.text;
       }
       submitting = true;
       try {
+        // An earlier restore can have failed while the receipt survived.
+        // Flush the visible draft even when the operator now chooses Clear.
+        await saveLocal(host);
         await finish(item, restore ? "Draft restored. Check the thread before sending again." : "Receipt cleared");
       } catch { storageFailure(); }
       finally { submitting = false; }
@@ -723,8 +784,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         await vault("write", host.id, JSON.stringify(item));
         if (signal.aborted) return;
         const key = draftKey(item.thread);
-        if (drafts.get(key) === item.text) changeDraft(host, key, "");
+        if (drafts.get(key) === item.text) setDraft(key, "");
         if (same(item.thread) && editor.value === item.text) editor.value = "";
+        // The pending receipt is already durable. Commit the draft transition
+        // before dispatch so even a lost reply cannot revive a sent draft.
+        await saveLocal(host);
+        if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
       }
       const result = await viewer.read(submit ? "thread.reply" : "thread.receipt",
         tuple(item.thread.id, item.thread.backend, item.id, submit ? item.created : undefined, submit ? item.text : undefined));
@@ -733,8 +798,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const state = result.get(1), outcome = result.get(2);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
         if (drafts.get(draftKey(item.thread))) return showPending(outcome);
-        changeDraft(host, draftKey(item.thread), item.text);
+        setDraft(draftKey(item.thread), item.text);
         if (same(item.thread) && !editor.value) editor.value = item.text;
+        await saveLocal(host);
         await finish(item, "Turn " + outcome + ". Check the thread before resending.");
       } else if (state === "dispatched" || state === "completed") {
         await finish(item, state === "completed" ? "Completed" : "Sent");

@@ -36,7 +36,7 @@ const empty = { replay: { entries: [], messages: [], pagination: { supportsPagin
 async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
   delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false) {
   const lifetime = new AbortController();
-  let index = { threads: [local, foreign] };
+  let index: Awaited<ReturnType<ConstructorParameters<typeof ConnectReads>[0]["index"]>> = { threads: [local, foreign] };
   let granted = true;
   const handler = new ConnectReads({ index: async () => index, read, replies: delivery });
   let refresh = () => {};
@@ -64,6 +64,7 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
     close: () => lifetime.abort(),
     revoke: () => { granted = false; refresh(); },
     remove: () => { index = { threads: [] }; },
+    replace: (value: typeof index) => { index = value; handler.invalidate(); },
     nextEvent: () => new Promise<Pwf3Frame>(resolve => { replies.set(0, resolve); }),
     invalidate: (keys: string[]) => handler.invalidate(new Set(keys)),
     peer,
@@ -295,5 +296,44 @@ it("refuses an oversized transcript page and continues serving bounded pages", a
   try {
     expect(code(await f.call("thread.readPage", tuple("a", "codex")))).toBe(E.ERR_ITEM_TOO_LARGE);
     expect((await f.call("thread.readPage", tuple("a", "codex", "earlier"))).frameType).toBe(2);
+  } finally { f.close(); }
+});
+
+it("keeps the entire local inventory readable at UTF-16 presentation boundaries", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    for (const offset of [1, 2]) {
+      const input = (limit: number) => "a".repeat(limit - offset) + "📱!";
+      const expected = (limit: number) => "a".repeat(limit - offset) + (offset === 2 ? "📱" : "");
+      const other = { ...local, id: "other", summary: input(160), model: input(120),
+        checkoutProject: { key: "key", label: input(100) },
+        prs: [{ ...local.prs![0]!, title: input(160) }] };
+      f.replace({ threads: [local, other] });
+      const page = await f.call("navigation.read", tuple(Id.THREAD_LIST, null));
+      expect(page.frameType).toBe(2);
+      const rows = record(body(page.payload).get(1)).get(6);
+      if (!Array.isArray(rows)) throw new Error("Missing inventory");
+      const row = record(rows[1]);
+      const reviews = row.get(21);
+      if (!Array.isArray(reviews)) throw new Error("Missing reviews");
+      expect([row.get(20), row.get(23), row.get(26), record(reviews[0]).get(5)])
+        .toEqual([expected(100), expected(160), expected(120), expected(160)]);
+      expect((await f.call("thread.readPage", tuple("a", "codex"))).frameType).toBe(2);
+    }
+  } finally { f.close(); }
+});
+
+it("publishes coverage changes on empty pages and binds them to the revision", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const versions = new Set<string>();
+    for (const state of ["checking", "degraded", "complete"]) {
+      f.replace({ threads: [foreign], coverage: { state } });
+      const page = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1));
+      expect(page.get(6)).toEqual([]);
+      expect(page.get(10)).toEqual(tuple(state));
+      versions.add(String(page.get(2)));
+    }
+    expect(versions.size).toBe(3);
   } finally { f.close(); }
 });
