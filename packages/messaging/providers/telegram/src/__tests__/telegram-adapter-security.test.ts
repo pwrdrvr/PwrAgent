@@ -573,7 +573,11 @@ it("cancels oversized downloads and preserves metadata at the byte limit", async
   const fetchSpy = vi.spyOn(globalThis, "fetch");
   try {
     await checkAttachmentDownload((request, response) => {
-      fetchSpy.mockResolvedValueOnce(response);
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        expect(bot.api.getFile).toHaveBeenLastCalledWith("file", request.signal);
+        return response;
+      });
       return adapter.downloadAttachment({
         ...request,
         attachment: { ...request.attachment, state: { opaque: { fileId: "file" } } },

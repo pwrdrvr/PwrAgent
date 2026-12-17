@@ -130,6 +130,7 @@ export async function checkAttachmentDownload(
       mimeType: "text/plain",
     },
     maxBytes: 4,
+    signal: new AbortController().signal,
   };
   for (const [length, pulls] of [["5", 0], [undefined, 3], ["1", 3], ["4", 3], ["invalid", 3]] as const) {
     const { response, stats } = attachmentStreamFixture(length);

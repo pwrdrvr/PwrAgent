@@ -181,8 +181,8 @@ export type SlackApi = {
     messageTs: string;
   }): Promise<string | undefined>;
   deleteMessage(params: { channel: string; ts: string }): Promise<void>;
-  downloadFile(params: { url: string; maxBytes: number }): Promise<Uint8Array>;
-  filesInfo(params: { file: string }): Promise<SlackFileInfo | undefined>;
+  downloadFile(params: { url: string; maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array>;
+  filesInfo(params: { file: string }, signal?: AbortSignal): Promise<SlackFileInfo | undefined>;
   postMessage(params: SlackPostBody): Promise<SlackMessageResult>;
   startStream?(params: {
     channel: string;
@@ -1094,7 +1094,7 @@ export class SlackAdapter implements SlackProviderAdapter {
       if (!validation.ok) {
         throw new Error(`Invalid Slack file id: ${validation.reason}`);
       }
-      const info = await this.api.filesInfo({ file: request.attachment.id });
+      const info = await this.api.filesInfo({ file: request.attachment.id }, request.signal);
       file = {
         fileId: info?.id ?? request.attachment.id,
         mimeType: info?.mimetype,
@@ -1107,6 +1107,7 @@ export class SlackAdapter implements SlackProviderAdapter {
       throw new Error("Slack attachment is missing a private download URL");
     }
     const data = await this.api.downloadFile({
+      signal: request.signal,
       url: file.url,
       maxBytes: request.maxBytes,
     });
@@ -4377,6 +4378,7 @@ export function createSlackApi(botToken: string): SlackApi {
     },
     async downloadFile(params) {
       const response = await fetch(params.url, {
+        signal: params.signal,
         headers: { Authorization: `Bearer ${botToken}` },
       });
       return readAttachmentResponse(response, params.maxBytes, {
@@ -4384,8 +4386,15 @@ export function createSlackApi(botToken: string): SlackApi {
         limit: "Slack file exceeds configured download limit",
       });
     },
-    async filesInfo(params) {
-      const response = await client.files.info(params);
+    async filesInfo(params, signal) {
+      // Slack accepts fetch options per client. Keep this deadline local to
+      // the lookup and prevent SDK retries after the slot has been released.
+      const lookup = signal ? new WebClient(botToken, {
+        rejectRateLimitedCalls: true,
+        retryConfig: { retries: 0 },
+        fetch: (url, init) => fetch(url, { ...init, signal }),
+      }) : client;
+      const response = await lookup.files.info(params);
       return response.file as SlackFileInfo | undefined;
     },
     async getPermalink(params) {

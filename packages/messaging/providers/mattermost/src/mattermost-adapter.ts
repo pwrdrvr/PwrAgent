@@ -962,6 +962,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
 
     const url = `${this.config.serverUrl.replace(/\/+$/, "")}/api/v4/files/${encodeURIComponent(fileId)}`;
     const response = await fetch(url, {
+      signal: request.signal,
       headers: {
         Authorization: `Bearer ${this.config.botToken}`,
         "User-Agent": "PwrAgent",

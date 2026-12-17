@@ -450,7 +450,11 @@ Providers expose metadata and transport:
 - capability hints for inbound download and outbound file/image upload limits
 
 The desktop attachment processor runs one download at a time per message
-and up to four across all connections in the process. Up to 32 more downloads
+and up to four across all connections in the process. Each admitted download
+has a 60-second deadline including metadata lookup and body consumption.
+Providers pass the request signal to the transport. The processor aborts the
+request and releases its slot at the deadline even if cleanup stalls.
+Up to 32 more downloads
 can wait in arrival order. When the queue fills, the processor rejects further
 attachments with a request to resend them later. Providers must enforce
 the request's `maxBytes` while reading. Use `readAttachmentResponse` for fetch

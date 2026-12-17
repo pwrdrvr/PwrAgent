@@ -81,21 +81,35 @@ const DEFAULT_DEPENDENCIES: MessagingAttachmentProcessingDependencies = {
 // Each message already processes attachments serially. Share the remaining
 // budget across simultaneous inbound messages from all connections.
 const MAX_CONCURRENT_DOWNLOADS = 4;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+class AttachmentDownloadTimeout extends Error {}
 // Each waiter retains a message and potentially its earlier attachment data.
 const MAX_WAITING_DOWNLOADS = 32;
 let activeDownloads = 0;
 const waitingDownloads: Array<() => void> = [];
 
-async function withDownloadSlot<T>(download: () => Promise<T>): Promise<T | undefined> {
+async function withDownloadSlot<T>(download: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
   if (activeDownloads < MAX_CONCURRENT_DOWNLOADS) {
     activeDownloads++;
   } else {
     if (waitingDownloads.length >= MAX_WAITING_DOWNLOADS) return undefined;
     await new Promise<void>((resolve) => waitingDownloads.push(resolve));
   }
+  // Start only after admission. Progress never resets this deadline, and
+  // a slow abort handler must not delay the next connection's turn.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new AttachmentDownloadTimeout();
+      reject(error);
+      controller.abort(error);
+    }, DOWNLOAD_TIMEOUT_MS);
+  });
   try {
-    return await download();
+    return await Promise.race([download(controller.signal), deadline]);
   } finally {
+    clearTimeout(timer);
     // Transfer the occupied slot directly to the oldest waiter.
     const next = waitingDownloads.shift();
     if (next) next();
@@ -173,7 +187,8 @@ export async function processMessagingAttachments(params: {
 
     let originalRetained = false;
     try {
-      const downloaded = await withDownloadSlot(() => download({
+      const downloaded = await withDownloadSlot((signal) => download({
+        signal,
         attachment,
         maxBytes: policy.maxAttachmentBytes,
       }));
@@ -356,7 +371,11 @@ export async function processMessagingAttachments(params: {
           reason: "Attachment type is not supported.",
         });
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AttachmentDownloadTimeout) {
+        rejections.push({ name: attachment.name, reason: "Attachment download timed out. Please resend the file." });
+        continue;
+      }
       rejections.push({
         name: attachment.name,
         reason: originalRetained

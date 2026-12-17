@@ -457,3 +457,42 @@ it("bounds retained messages during a stalled burst and drains admitted download
     expect(result.rejections[0]?.reason).toMatch(/busy/);
   }
 });
+
+it("aborts four stalled transfers at their absolute deadline and starts the next connection", async () => {
+  vi.useFakeTimers();
+  const aborted: string[] = [];
+  const started: string[] = [];
+  let release!: () => void;
+  const stall = new Promise<void>((resolve) => { release = resolve; });
+  const adapter: MessagingAdapter = {
+    ...createAdapter({}),
+    async downloadAttachment({ attachment, signal }) {
+      started.push(attachment.id);
+      signal?.addEventListener("abort", () => aborted.push(attachment.id));
+      // A transport can take arbitrarily long to settle even after abort.
+      await stall;
+      throw new Error("closed");
+    },
+  };
+  const requests = Array.from({ length: 5 }, (_, i) => processMessagingAttachments({
+    adapter: i < 4 ? adapter : createAdapter({ "note.txt": bytes("next connection") }),
+    attachments: [{ id: String(i), kind: "file", disposition: "available", name: "note.txt" }],
+  }));
+  try {
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(started).toEqual(["0", "1", "2", "3"]);
+    expect(aborted).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(aborted).toEqual(started);
+    const results = await Promise.all(requests);
+    for (const result of results.slice(0, 4)) {
+      expect(result.rejections[0]?.reason).toMatch(/timed out/);
+    }
+    expect(results[4].input).toMatchObject([{ text: expect.stringContaining("next connection") }]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    release();
+    await Promise.allSettled(requests);
+    vi.useRealTimers();
+  }
+});

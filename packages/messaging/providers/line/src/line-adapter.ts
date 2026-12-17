@@ -89,7 +89,7 @@ export type LineBotInfo = {
 };
 
 export type LineApi = {
-  downloadMessageContent(messageId: string, maxBytes?: number): Promise<Uint8Array>;
+  downloadMessageContent(messageId: string, maxBytes?: number, signal?: AbortSignal): Promise<Uint8Array>;
   getBotInfo(): Promise<LineBotInfo>;
   pushMessage(params: { messages: LineMessage[]; to: string }): Promise<LineSendResult>;
   showLoadingAnimation?(
@@ -569,7 +569,7 @@ export class LineAdapter implements LineProviderAdapter {
     ) {
       throw new Error("LINE attachment exceeds the configured download limit");
     }
-    const data = await this.api.downloadMessageContent(messageId, maxBytes);
+    const data = await this.api.downloadMessageContent(messageId, maxBytes, request.signal);
     if (maxBytes !== undefined && data.byteLength > maxBytes) {
       throw new Error("LINE attachment exceeds the configured download limit");
     }
@@ -1370,11 +1370,11 @@ export function createLineApi(channelAccessToken: string): LineApi {
     async showLoadingAnimation(params) {
       return await client.showLoadingAnimation(params);
     },
-    async downloadMessageContent(messageId, maxBytes = LINE_DOWNLOAD_LIMIT_BYTES) {
+    async downloadMessageContent(messageId, maxBytes = LINE_DOWNLOAD_LIMIT_BYTES, signal) {
       // The SDK's Node stream wrapper does not forward cancellation to fetch.
       const response = await fetch(
         `https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`,
-        { headers: { Authorization: `Bearer ${channelAccessToken}` } },
+        { headers: { Authorization: `Bearer ${channelAccessToken}` }, signal },
       );
       return readAttachmentResponse(response, maxBytes, {
         http: `LINE attachment download failed: HTTP ${response.status}`,

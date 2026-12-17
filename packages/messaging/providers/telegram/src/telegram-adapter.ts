@@ -149,7 +149,7 @@ type TelegramPendingStreamCleanup = {
   failures: number;
 };
 
-type FetchLike = (url: string) => Promise<Response>;
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 type TelegramTypingSignal = {
   interval: ReturnType<typeof setInterval>;
@@ -376,7 +376,7 @@ export type TelegramBotApi = {
   }>;
   reopenForumTopic(request: TelegramForumTopicActionRequest): Promise<boolean>;
   getWebhookInfo(signal?: AbortSignal): Promise<{ url: string }>;
-  getFile(fileId: string): Promise<{ file_path?: string }>;
+  getFile(fileId: string, signal?: AbortSignal): Promise<{ file_path?: string }>;
   pinChatMessage(request: TelegramPinChatMessageRequest): Promise<boolean>;
   sendChatAction(request: TelegramSendChatActionRequest): Promise<boolean>;
   sendDocument(request: TelegramSendDocumentRequest): Promise<TelegramSentMessage>;
@@ -452,7 +452,7 @@ export type TelegramGrammyBotLike = {
       userId: number | string,
     ): Promise<TelegramChatMember>;
     getWebhookInfo(signal?: AbortSignal): Promise<{ url: string }>;
-    getFile(fileId: string): Promise<{ file_path?: string }>;
+    getFile(fileId: string, signal?: AbortSignal): Promise<{ file_path?: string }>;
     pinChatMessage(
       chatId: number | string,
       messageId: number,
@@ -1038,12 +1038,13 @@ export class TelegramAdapter implements TelegramProviderAdapter {
     if (typeof fileId !== "string" || !fileId) {
       throw new Error("Telegram attachment file id is missing.");
     }
-    const file = await this.bot.api.getFile(fileId);
+    const file = await this.bot.api.getFile(fileId, request.signal);
     if (!file.file_path) {
       throw new Error("Telegram did not return a downloadable file path.");
     }
     const response = await this.fetch(
       `https://api.telegram.org/file/bot${this.options.config.botToken}/${file.file_path}`,
+      { signal: request.signal },
     );
     const data = await readAttachmentResponse(response, request.maxBytes, {
       http: `Telegram attachment download failed: ${response.status} ${response.statusText}`,
@@ -3385,7 +3386,7 @@ export function adaptGrammyBot(bot: TelegramGrammyBotLike): TelegramBotLike {
           request.message_thread_id,
         ),
       getWebhookInfo: async (signal) => await bot.api.getWebhookInfo(signal),
-      getFile: async (fileId) => await bot.api.getFile(fileId),
+      getFile: async (fileId, signal) => await bot.api.getFile(fileId, signal),
       pinChatMessage: async (request) => {
         const { chat_id, message_id, ...other } = request;
         return await bot.api.pinChatMessage(chat_id, message_id, other);

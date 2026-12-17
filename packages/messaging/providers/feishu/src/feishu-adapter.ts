@@ -112,6 +112,7 @@ type FeishuMessageResourceType = "file" | "image";
 export type FeishuApi = {
   deleteMessage(params: { messageId: string }): Promise<void>;
   downloadFile(params: {
+    signal?: AbortSignal;
     fileKey: string;
     maxBytes: number;
     messageId: string;
@@ -748,6 +749,7 @@ export class FeishuAdapter implements FeishuProviderAdapter {
       throw new Error("Feishu attachment is missing message id");
     }
     const data = await this.api.downloadFile({
+      signal: request.signal,
       fileKey,
       maxBytes: request.maxBytes,
       messageId,
@@ -2057,16 +2059,18 @@ class DirectFeishuApi implements FeishuApi {
   }
 
   async downloadFile(params: {
+    signal?: AbortSignal;
     fileKey: string;
     maxBytes: number;
     messageId: string;
     resourceType: FeishuMessageResourceType;
   }): Promise<Uint8Array> {
-    const token = await this.getTenantAccessToken();
+    const token = await this.getTenantAccessToken(params.signal);
     const response = await fetch(
       `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/resources/${encodeURIComponent(params.fileKey)}?type=${params.resourceType}`,
       {
         headers: { authorization: `Bearer ${token}` },
+        signal: params.signal,
       },
     );
     return readAttachmentResponse(response, params.maxBytes, {
@@ -2103,12 +2107,13 @@ class DirectFeishuApi implements FeishuApi {
     return (parsed.data ?? (parsed.bot ? { bot: parsed.bot } : {}) as T) as T;
   }
 
-  private async getTenantAccessToken(): Promise<string> {
+  private async getTenantAccessToken(signal?: AbortSignal): Promise<string> {
     const now = Date.now();
     if (this.tenantAccessToken && this.tenantAccessToken.expiresAt > now + 60_000) {
       return this.tenantAccessToken.value;
     }
     const response = await fetch(`${this.baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({

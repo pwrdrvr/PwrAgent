@@ -2402,7 +2402,11 @@ it("cancels oversized Feishu downloads at the first excess chunk or header", asy
   );
   try {
     await checkAttachmentDownload((request, response) => {
-      fetchSpy.mockResolvedValueOnce(response);
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        expect(fetchSpy.mock.calls[0]?.[1]?.signal).toBe(request.signal);
+        return response;
+      });
       return adapter.downloadAttachment({
         ...request,
         attachment: { ...request.attachment, state: { opaque: { fileKey: "file", messageId: "om_file" } } },

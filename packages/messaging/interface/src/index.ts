@@ -2258,6 +2258,7 @@ export type MessagingCallbackHandleRecord = {
 };
 
 export type MessagingAttachmentDownloadRequest = {
+  signal?: AbortSignal;
   attachment: MessagingAttachmentDescriptor;
   maxBytes: number;
 };
