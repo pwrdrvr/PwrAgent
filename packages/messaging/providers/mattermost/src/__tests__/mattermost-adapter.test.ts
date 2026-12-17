@@ -1839,7 +1839,7 @@ describe("signed Mattermost button delivery", () => {
       const navigation = ["status:refresh", "browse:page:next", "help:page:prev", "todo:refresh"];
       const actions = [...mutations, ...navigation, "status:permissions", "status:stop"];
       const deliver = async (bindingId: string) => adapter.deliver({
-        id: "signed-buttons", kind: "confirmation", createdAt: issued,
+        id: "signed-buttons", kind: "confirmation", createdAt: issued, browseSessionId: "browser",
         title: "Choose", body: "Pick one", allowedActorIds: [actor],
         actions: actions.map((id) => ({ id, label: id })),
         audit: {
@@ -1860,7 +1860,10 @@ describe("signed Mattermost button delivery", () => {
         const response = await fetch(callbackBaseUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", Connection: "close" },
-          body: JSON.stringify({ user_id: user, channel_id: channel, context: { ...context, ...overrides } }),
+          body: JSON.stringify({
+            user_id: user, channel_id: channel, post_id: "bcdefghijklmnopqrstu123456",
+            context: { ...context, ...overrides },
+          }),
         });
         expect(response.status).toBe(200);
         await response.text();
@@ -1886,6 +1889,14 @@ describe("signed Mattermost button delivery", () => {
       for (const id of navigation) {
         await submit(id);
         await submit(id);
+        if (id === "browse:page:next") {
+          for (const event of events) {
+            if (event.kind !== "callback") throw new Error("Expected a navigation callback");
+            // The controller resolves interaction.id again to load the clicked session.
+            const clicked = await store.resolveCallbackHandle({ handle: event.interaction.id });
+            expect(clicked?.browseSessionId).toBe("browser");
+          }
+        }
         expect(new Set(events.splice(0).map((event) => event.id)).size).toBe(2);
       }
       now = issued + 30 * 86_400_000 + 1;

@@ -2787,6 +2787,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
           ...(nonce ? { nonce } : {}),
           handle,
           pendingIntentId: params.intent.id,
+          browseSessionId: "browseSessionId" in params.intent ? params.intent.browseSessionId : undefined,
           ...(action.value !== undefined ? { value: action.value } : {}),
         })
         .catch((error) => {
