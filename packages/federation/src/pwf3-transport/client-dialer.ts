@@ -1,3 +1,5 @@
+import type { Duplex } from "node:stream";
+import { outerSocketAgent } from "../outer-socket-agent";
 import WebSocket from "ws";
 import { pinnedScopes, type Pin } from "../pwf3-crypto/index";
 import { RetrySupervisor } from "./retry";
@@ -6,16 +8,21 @@ import { bindSocket, subprotocol } from "./ws-carrier";
 
 export interface DialOptions extends Options {
   endpoint: string;
+  headers?: Record<string, string>;
+  clientCertificate?: string | Buffer;
+  clientPrivateKey?: string | Buffer;
+  createSocket?: () => Duplex;
   securePairing: boolean;
   pin: Pin;
   subscribePins(refresh: () => void): () => void;
 }
 
-export function carrierUrl(endpoint: string, securePairing: boolean) {
+export function carrierUrl(endpoint: string, securePairing: boolean, createSocket?: DialOptions["createSocket"]) {
   const url = new URL(endpoint);
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol === "http:") url.protocol = "ws:";
-  if (url.username || url.password || (url.protocol !== "wss:" && (securePairing || url.protocol !== "ws:"))) {
+  if (createSocket && url.protocol !== "ws:") throw new Error("Invalid SSH federation route");
+  if (url.username || url.password || (url.protocol !== "wss:" && ((securePairing && !createSocket) || url.protocol !== "ws:"))) {
     throw new Error("Invalid federation route");
   }
   return new URL("/v3/fed/ws", url);
@@ -32,9 +39,12 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
     throw new Error("Unexpected federation auth response (untrusted PWF3 peer)", { cause });
   }
   if (!scopes || pin.revoked) throw new Error("Unexpected federation auth response (PWF3 grant denied)");
-  const url = carrierUrl(options.endpoint, options.securePairing);
+  const { headers, clientCertificate, clientPrivateKey, createSocket, ...sessionOptions } = options;
+  const url = carrierUrl(options.endpoint, options.securePairing, createSocket);
   return new Promise<{ session: Session; closed: Promise<void> } | undefined>((resolve, reject) => {
     const socket = new WebSocket(url, subprotocol, {
+      headers,
+      ...(createSocket ? { agent: outerSocketAgent(createSocket) } : { cert: clientCertificate, key: clientPrivateKey }),
       perMessageDeflate: false, maxPayload: 65559, followRedirects: false, handshakeTimeout: 10000,
     });
     let unsubscribe: (() => void) | undefined;
@@ -60,7 +70,9 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
     socket.once("unexpected-response", (_, response) => {
       if (!signal.aborted && (response.statusCode === 404 || response.statusCode === 426)) resolve(undefined);
       else if (response.statusCode === 401 || response.statusCode === 403) {
-        reject(new Error("Unexpected federation auth response (PWF3 upgrade refused)"));
+        reject(Object.assign(new Error("Unexpected federation auth response (PWF3 upgrade refused)"), {
+          statusCode: response.statusCode,
+        }));
       } else reject(new Error("PWF3 upgrade failed (HTTP " + response.statusCode + ")"));
       response.destroy();
       abort();
@@ -73,7 +85,7 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
     socket.once("open", () => {
       try {
         const session = bindSocket(socket, {
-          ...options, scopes,
+          ...sessionOptions, scopes,
           ready(active) {
             clearTimeout(timer);
             signal.throwIfAborted();

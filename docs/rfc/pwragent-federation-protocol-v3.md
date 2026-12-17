@@ -869,10 +869,16 @@ Changing the switch writes `auto` or `legacy`. An unchanged effective configurat
 
 ### 11.2 Direct gateway migration
 
-1. For an eligible paired route without saved state, start on authenticated legacy. Advertise `pwf3_ready_v1` only when ready. If either side lacks support, keep the legacy link. Pending invitations, SSH endpoints and Cloudflare routes using mTLS, Access or sign-in retain their existing connection paths.
+1. For an eligible paired route without saved state, start on authenticated legacy. Advertise `pwf3_ready_v1` only when ready. If either side lacks support, keep the legacy link. Only pending invitations stay on the enrollment path. Paired LAN, Tailscale, Cloudflare and SSH endpoints share the migration decision.
 2. Only direct authenticated peers advertising readiness may use `federation.pwf3.prepareMigration`. Verify the signed proofs against the pinned identities, intended recipient and legacy session. Persist `gatewayPwf3Migration` with session ID, gateway proof, legacy capabilities and checkout-v2 support before closing the old client. The reconnect supervisor schedules one immediate replacement.
 3. On restart verify the saved proof again. It selects the carrier. Authorization MUST come from the new handshake and current grants (§6.2). Invalid saved state fails the attempt. If an eligible migrated endpoint lacks PWF3, the client MUST NOT silently retry legacy on it. The endpoint walker may still try another configured route under the same pin.
 4. Rollback to a legacy mode bypasses the saved migration. Re-enabling an upgrade mode reuses a valid record without repeating preparation.
+
+**Desktop routes.** On the designated Cloudflare endpoint, the client presents the Access service token headers or a Sign-In OAuth bearer token and, when configured, the mTLS client certificate and key. Credentials MUST stay scoped to that endpoint and out of diagnostics. The SSH carrier opens `ws://` over the authenticated forward socket. A secure pairing MUST reject ordinary cleartext WebSockets. Every route still requires the pinned SIGMA-I handshake with hybrid X25519/ML-KEM-768 and end-to-end encryption.
+
+For Cloudflare ingress, the gateway MUST require an enabled, loopback-delivered tunnel and a successful `verifyCloudflareAccessAssertion` before upgrading `/v3/fed/ws` or serving `/v3/fed/pair/*`. Missing or invalid assertions and unavailable verifiers fail closed. The upgrade returns 403 and pairing preserves the legacy concealed 404. The phone route verifies separately. `closeCloudflareConnections()` destroys pending and active Cloudflare carriers while preserving direct LAN and Tailscale sessions.
+
+HTTP 401/403 invalidate a cached Sign-In access token so the next attempt can refresh it. Service-token and mTLS 403 responses surface a credential refusal. Authentication, certificate and pin failures MUST NOT select legacy. Only route absence (404/426 or a legacy upgrade without a subprotocol) can indicate compatibility, and never overrides a saved migration. While connected, the client refreshes OAuth access tokens in the background without interrupting PWF3 and warns before the grant expires. A grant requiring renewed sign-in closes the connection.
 
 ### 11.3 Relay compatibility and 1.7.0 removal (PWR-767)
 

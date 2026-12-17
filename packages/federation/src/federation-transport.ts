@@ -1,3 +1,4 @@
+import { outerSocketAgent } from "./outer-socket-agent";
 import { createConnectRoute, litePath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
@@ -403,7 +404,7 @@ export type FederationGatewayWebSocketServerOptions = {
   cloudflareEnabled?: () => boolean;
   /**
    * Cryptographic verifier for `cf-access-jwt-assertion` headers on
-   * Cloudflare-proxied short-code pairing requests. When unset or returning
+   * Cloudflare-proxied pairing and PWF3 upgrades. When unset or returning
    * false, every Cloudflare-proxied pairing request receives 404 so plain
    * Cloudflare Tunnels without verified Access JWTs never expose pairing.
    */
@@ -613,6 +614,8 @@ export async function assertNoWildcardListener(host: string, port: number): Prom
 export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
   private readonly envelopeDiagnostics = new FederationEnvelopeDiagnostics();
+  private readonly cloudflareCarriers = new Set<Duplex>();
+  private cloudflareEpoch = 0;
   private pwf3?: ReturnType<typeof createRoutes>;
   private phone?: ReturnType<typeof createConnectRoute>;
 
@@ -672,7 +675,7 @@ export class FederationGatewayWebSocketServer {
         return;
       }
       if (this.pwf3 && request.url?.startsWith("/v3/fed/pair/")) {
-        void this.pwf3.handle(request, response);
+        void this.handleCarrierPairing(request, response);
         return;
       }
       const pairingAction = matchPairingHttpRoute(request.url);
@@ -716,7 +719,9 @@ export class FederationGatewayWebSocketServer {
       }
       if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
         .some(value => value.trim() === "pwragent-fed.v3")) {
-        if (this.pwf3) this.pwf3.upgrade(request, socket, head);
+        if (this.pwf3 && hasCloudflareIngressHeaders(request)) {
+          void this.upgradeCloudflareCarrier(request, socket, head);
+        } else if (this.pwf3) this.pwf3.upgrade(request, socket, head);
         else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
@@ -785,6 +790,7 @@ export class FederationGatewayWebSocketServer {
     this.httpServer = undefined;
     this.phone?.close();
     this.phone = undefined;
+    this.closeCloudflareCarriers();
     this.pwf3?.stop();
     this.pwf3 = undefined;
     this.connections.clear();
@@ -819,6 +825,50 @@ export class FederationGatewayWebSocketServer {
       && (typeof request.headers["cf-ray"] === "string" || typeof request.headers["cf-connecting-ip"] === "string");
   }
 
+  private async verifyIngress(request: http.IncomingMessage): Promise<boolean> {
+    const verify = this.options.verifyCloudflareAccessAssertion;
+    const assertion = request.headers["cf-access-jwt-assertion"];
+    const token = typeof assertion === "string" ? assertion.trim() : "";
+    if (!verify || !token || !isLoopbackAddress(request.socket.remoteAddress)
+      || this.options.cloudflareEnabled?.() === false) return false;
+    const epoch = this.cloudflareEpoch;
+    try {
+      return await verify({ token, request }) === true && epoch === this.cloudflareEpoch
+        && this.options.cloudflareEnabled?.() !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  private async handleCarrierPairing(request: http.IncomingMessage, response: http.ServerResponse) {
+    const routes = this.pwf3;
+    if (hasCloudflareIngressHeaders(request) && !await this.verifyIngress(request)) {
+      if (!response.destroyed) writePairingHttpResponse(response, { status: 404 });
+      return;
+    }
+    if (!response.destroyed && routes === this.pwf3) await routes?.handle(request, response);
+  }
+
+  private async upgradeCloudflareCarrier(request: http.IncomingMessage, socket: Duplex, head: Buffer) {
+    // Include pending upgrades so disabling the tunnel also cancels a slow verifier.
+    this.cloudflareCarriers.add(socket);
+    socket.once("close", () => this.cloudflareCarriers.delete(socket));
+    socket.once("error", () => socket.destroy());
+    const verified = await this.verifyIngress(request);
+    if (socket.destroyed) return;
+    if (!verified || !this.pwf3) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", () => socket.destroy());
+      return;
+    }
+    this.pwf3.upgrade(request, socket, head);
+  }
+
+  private closeCloudflareCarriers() {
+    this.cloudflareEpoch++;
+    for (const socket of this.cloudflareCarriers) socket.destroy();
+    this.cloudflareCarriers.clear();
+  }
+
   private async handlePairingHttpRequest(
     request: http.IncomingMessage,
     response: http.ServerResponse,
@@ -826,22 +876,7 @@ export class FederationGatewayWebSocketServer {
   ): Promise<void> {
     const cloudflareIngress = hasCloudflareIngressHeaders(request);
     if (cloudflareIngress) {
-      const verifier = this.options.verifyCloudflareAccessAssertion;
-      const rawAssertion = request.headers["cf-access-jwt-assertion"];
-      const token = typeof rawAssertion === "string" ? rawAssertion.trim() : "";
-      let verified = false;
-      if (
-        this.options.cloudflareEnabled?.() !== false
-        && typeof verifier === "function"
-        && isLoopbackAddress(request.socket.remoteAddress)
-        && token.length > 0
-      ) {
-        try {
-          verified = (await verifier({ token, request })) === true;
-        } catch {
-          verified = false;
-        }
-      }
+      const verified = await this.verifyIngress(request);
       if (response.writableEnded || response.destroyed) return;
       if (!verified) {
         writePairingHttpResponse(response, { status: 404 });
@@ -911,6 +946,7 @@ export class FederationGatewayWebSocketServer {
   }
 
   closeCloudflareConnections(): void {
+    this.closeCloudflareCarriers();
     this.phone?.close();
     this.phone = undefined;
     for (const connection of this.connections.values()) {
@@ -1919,16 +1955,6 @@ class FederationFrameReader {
       this.pending = { resolve, reject };
     });
   }
-}
-
-// One-shot http.Agent that hands the WebSocket upgrade an externally created
-// stream (e.g. an SSH stdio forward) instead of dialing TCP itself.
-function outerSocketAgent(createSocket: () => Duplex): http.Agent {
-  const agent = new http.Agent({ keepAlive: false });
-  (
-    agent as http.Agent & { createConnection: () => Duplex }
-  ).createConnection = () => createSocket();
-  return agent;
 }
 
 function rawDataToBuffer(raw: WebSocket.RawData): Buffer {
