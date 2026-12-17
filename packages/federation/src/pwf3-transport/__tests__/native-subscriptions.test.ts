@@ -1,0 +1,316 @@
+import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { afterEach, expect, it, vi } from "vitest";
+import { Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PeerRole, reset, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import type { Pwf3Frame } from "../../pwf3/codec";
+import { MobileTranscripts, NativeSubscriptionClient } from "../native-subscriptions-client";
+import { NativeSubscriptionServer } from "../native-subscriptions-server";
+import { ReplayLog } from "../replay-log";
+import { Session } from "../session";
+import { eventFields, eventFrame, handleSubscriptionReply, openParams, subscriptionReset } from "../subscriptions";
+
+const { SUB_OPEN, SUB_RESET, SUB_CLOSE, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+const thread = { backend: "codex", threadId: "t" };
+const target = { owner: "A", topic: "thread", scope: thread };
+const turn = (turnId: string) => ({ turnId, items: [] });
+type Turn = ReturnType<typeof turn>;
+const log = (limit = 8) => new ReplayLog<Turn, string[]>([], (s, t) => [...s, t.turnId], limit, 7n);
+const sessions: Session[] = [];
+afterEach(() => {
+  for (const session of sessions.splice(0)) session.close();
+});
+
+function identity(id: string) {
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
+  return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
+}
+
+function link(from: string, to: string, destination: NativeSubscriptionServer, source?: NativeSubscriptionServer) {
+  const left = identity(from);
+  const right = identity(to);
+  const received: Pwf3Frame[] = [];
+  const sent: Pwf3Frame[] = [];
+  let bytes = 0;
+  const port = (other: () => Session) => ({
+    pause() {}, resume() {}, close() {},
+    write(data: Buffer, done: () => void) {
+      bytes += data.length;
+      queueMicrotask(() => { other().receive(data); done(); });
+    },
+  });
+  const options = {
+    now: () => 0, profiles: new Map([[1, 1], [2, 1]]), features: 0x1a8n, scopes: 8191n,
+  };
+  const server: Session = new Session(port(() => client), {
+    ...options, identity: right, pins: () => [left], ready: destination.ready,
+    role: to.startsWith("G") ? PeerRole.gateway : PeerRole.owner,
+    async handle(frame, signal, session) {
+      sent.push(frame);
+      await destination.handle(frame, signal, session);
+    },
+  });
+  const client: Session = new Session(port(() => server), {
+    ...options, identity: left, pins: () => [right], ready: source?.ready,
+    role: source ? PeerRole.gateway : PeerRole.client,
+    async handle(frame, signal, session) {
+      received.push(frame);
+      if (source) await source.handle(frame, signal, session);
+      else handleSubscriptionReply(frame, session);
+    },
+  }, right);
+  sessions.push(server, client);
+  return {
+    client, server, sent, received, bytes: () => bytes,
+    narrow(scopes: bigint) { left.scopes = scopes; server.refresh(); },
+  };
+}
+
+function router(localId: string, next?: Session, grants = () => 8191n) {
+  return new NativeSubscriptionServer({
+    localId, routes: () => next ? [next] : [],
+    authorize: (session, path) => path[0] === "C" && path.at(-1) === session.peer
+      ? { caller: "phone:C", grants: grants() } : undefined,
+  });
+}
+
+function transcript(source: ReturnType<typeof log>, scope = thread, owner = "A") {
+  const read = vi.fn(async () => source.snapshot());
+  const failed = vi.fn();
+  const view = new NativeSubscriptionClient<string[], Turn>({
+    ...target, scope, owner, caller: "C", read, failed,
+    apply: (state, batch) => state.concat(batch.events.map(t => t.turnId)),
+  });
+  return { view, read, failed };
+}
+
+it("captures a point-in-time projection and replays strictly after it, even during ACK", () => {
+  const source = log(2);
+  source.append(turn("one"));
+  const snapshot = source.snapshot();
+  source.append(turn("two"));
+  const delivered: string[] = [];
+  const expired = vi.fn();
+  source.follow(snapshot.cursor, new AbortController().signal, () => source.append(turn("three")),
+    update => delivered.push(update.event.turnId), expired);
+  expect(snapshot).toEqual({ state: ["one"], cursor: { epoch: 7n, seq: 1n } });
+  expect(delivered).toEqual(["two", "three"]);
+  expect(source.replay(snapshot.cursor)).toMatchObject({ ok: true, value: [{ seq: 2n }, { seq: 3n }] });
+  for (const cursor of [{ epoch: 7n, seq: 0n }, { epoch: 7n, seq: 4n }, { epoch: 6n, seq: 3n }]) {
+    expect(source.replay(cursor)).toMatchObject({ ok: false, error: { code: 0x0401 } });
+  }
+  source.rotate();
+  source.append(turn("four"));
+  expect(expired).toHaveBeenCalledWith({ epoch: 8n, seq: 0n });
+  expect(delivered).toEqual(["two", "three"]);
+  expect(Buffer.from(subscriptionReset(1, E.ERR_CURSOR_EXPIRED, { epoch: 8n, seq: 10n }).payload).toString("hex"))
+    .toBe("a3010102a20108020a03190401");
+});
+
+it("installs before open, replays snapshot races, resets on rotation and rejects late data", async () => {
+  const owner = router("A");
+  const source = log();
+  owner.register("phone:C", target, source);
+  const { client, sent, received } = link("C", "A", owner);
+  const { view, read } = transcript(source);
+  await tick();
+  const started = view.resume(client);
+  source.append(turn("a"));
+  expect(sent).toHaveLength(0);
+  await started;
+  expect(view.cursor?.seq).toBe(0n);
+  await tick();
+  expect(received.map(f => f.frameType)).toEqual([SUB_ACK, EVENT_BATCH]);
+  expect(view.current).toEqual(source.snapshot());
+  const old = received[1];
+  source.rotate();
+  source.append(turn("b"));
+  await tick();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(view.current).toEqual(source.snapshot());
+  expect(handleSubscriptionReply(old, client)).toBe(false);
+  expect(sent.filter(f => f.frameType === SUB_OPEN)).toHaveLength(2);
+  view.suspend();
+  for (let i = 0; i < 9; i++) source.append(turn(String(i)));
+  await view.resume(client);
+  await tick();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(view.current).toEqual(source.snapshot());
+});
+
+it("rejects an entire malformed batch and a sequence gap without committing a prefix", async () => {
+  const source = log();
+  const owner = router("A");
+  owner.register("phone:C", target, source);
+  const { client, received } = link("C", "A", owner);
+  await tick();
+  const { view, read } = transcript(source);
+  await view.resume(client);
+  source.append(turn("one"));
+  await tick();
+  const good = received[1];
+  const fields = eventFields(good);
+  const events = fields.get(4);
+  if (!Array.isArray(events)) throw new Error("Missing events");
+  fields.set(2, 1).set(3, 3).set(4, [...events, new Map()]);
+  handleSubscriptionReply(eventFrame(EVENT_BATCH, fields), client);
+  expect(view.current).toEqual(source.snapshot());
+  await tick();
+  const gap = eventFields(good).set(1, eventFields(received.at(-1)!).get(1)!).set(2, 2).set(3, 3);
+  handleSubscriptionReply(eventFrame(EVENT_BATCH, gap), client);
+  await tick();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(view.current).toEqual(source.snapshot());
+});
+
+it("routes C → G1 → G2 → A, excludes unrelated producers and tears down every hop", async () => {
+  const owner = router("A");
+  const source = log();
+  const other = log();
+  const busy = log();
+  const independent = log();
+  owner.register("phone:C", target, source);
+  owner.register("phone:C", { ...target, scope: { ...thread, backend: "other" } }, other);
+  owner.register("another caller", target, independent);
+  router("B").register("phone:C", { ...target, owner: "B" }, busy);
+  const last = link("G2", "A", owner, router("G2"));
+  const g2 = router("G2", last.client);
+  const middle = link("G1", "G2", g2, router("G1"));
+  const first = link("C", "G1", router("G1", middle.client));
+  const hops = [first, middle, last];
+  const bytes = () => hops.map(h => h.bytes());
+  await tick();
+  const { view } = transcript(source);
+  await view.resume(first.client);
+  await tick();
+  expect(hops.map(h => (eventFields(h.sent[0]).get(5) as Map<number, string[]>).get(2)))
+    .toEqual([["C"], ["C", "G1"], ["C", "G1", "G2"]]);
+  const initial = bytes();
+  for (let i = 0; i < 100; i++) {
+    for (const unrelated of [other, busy, independent]) unrelated.append(turn(String(i)));
+  }
+  await tick();
+  expect(bytes()).toEqual(initial);
+  source.append(turn("live"));
+  await tick();
+  expect(view.current).toEqual(source.snapshot());
+  view.suspend();
+  await tick();
+  expect(hops.map(h => h.sent.at(-1)?.frameType)).toEqual([SUB_CLOSE, SUB_CLOSE, SUB_CLOSE]);
+  const closed = bytes();
+  source.append(turn("late"));
+  await tick();
+  expect(bytes()).toEqual(closed);
+});
+
+it.each(["session", "owner"])("stops delivery immediately on %s grant loss", async kind => {
+  let grants = 3n;
+  const owner = router("A", undefined, () => grants);
+  const source = log();
+  owner.register("phone:C", target, source);
+  const hop = link("C", "A", owner);
+  const { view, failed } = transcript(source);
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  if (kind === "session") hop.narrow(1n);
+  else {
+    grants = 1n;
+    owner.refresh();
+  }
+  source.append(turn("forbidden"));
+  await tick();
+  expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+  expect(hop.received.some(f => f.frameType === EVENT_BATCH)).toBe(false);
+  expect(hop.received.at(-1)?.frameType).toBe(SUB_RESET);
+  expect(view.cursor?.seq).toBe(0n);
+});
+
+it("rejects forged paths, caller attestations and masks before selecting a producer", async () => {
+  const hop = link("C", "G1", router("G1"));
+  await tick();
+  for (const [i, route] of [{ path: ["X"] }, { delegatedCaller: "admin" }, { effectiveScopeMask: 1n }].entries()) {
+    hop.client.send(eventFrame(SUB_OPEN, openParams({
+      subId: i, topic: "thread", scope: thread, resume: { epoch: 1n, seq: 0n },
+      route: { destination: "A", path: ["C"], effectiveScopeMask: 3n, ...route },
+    })));
+  }
+  await tick();
+  expect(hop.received.map(f => decodeValue(reset, eventFields(f)).reasonCode)).toEqual(Array(3).fill(E.ERR_SCOPE_DENIED));
+});
+
+it.each([2, 3, 4] as const)("retains cached cursors across LRU eviction and background at cap %i", async cap => {
+  const owner = router("A");
+  const logs = new Map<string, ReturnType<typeof log>>();
+  const keys: ThreadKey[] = Array.from({ length: cap + 1 }, (_, i) => ({ ...thread, threadId: String(i) }));
+  for (const scope of keys) {
+    const source = log();
+    logs.set(scope.threadId, source);
+    owner.register("phone:C", { ...target, scope }, source);
+  }
+  const hop = link("C", "A", owner);
+  const reads = vi.fn();
+  const mobile = new MobileTranscripts<string[], Turn>(cap, (id, scope) => {
+    const source = logs.get(scope.threadId)!;
+    const result = transcript(source, scope, id);
+    result.read.mockImplementation(async () => { reads(); return source.snapshot(); });
+    return result.view;
+  });
+  await tick();
+  const select = (scope: ThreadKey) => mobile.select(hop.client, "A", scope);
+  await select(keys[0]);
+  expect(mobile.interest.liveTranscriptsLru).toHaveLength(1);
+  for (const key of keys.slice(1, cap)) await select(key);
+  await select(keys[0]);
+  await select(keys[cap]);
+  await tick();
+  expect(mobile.interest.liveTranscriptsLru).toHaveLength(cap);
+  expect(hop.sent.map(f => f.frameType)).toEqual([...Array(cap).fill(SUB_OPEN), SUB_CLOSE, SUB_OPEN]);
+  expect(eventFields(hop.sent[cap]).get(1)).toBe(eventFields(hop.sent[1]).get(1));
+  const evicted = logs.get("1")!;
+  evicted.append(turn("cold"));
+  const view = await select(keys[1]);
+  await tick();
+  expect(view.current).toEqual(evicted.snapshot());
+  mobile.background();
+  await tick();
+  expect(mobile.interest.liveTranscriptsLru).toHaveLength(0);
+  evicted.append(turn("background"));
+  await select(keys[1]);
+  await tick();
+  expect(view.current).toEqual(evicted.snapshot());
+  expect(reads).toHaveBeenCalledTimes(cap + 1);
+});
+
+it("filters events.subscribe by topic and refuses a different lifecycle owner", async () => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const lifecycle = { owner: "A", topic: "update", scope: { owner: "A" } };
+  type Progress = { state: "running"; progress: number };
+  const make = () => new ReplayLog<Progress, number>(0, (_, event) => event.progress);
+  const updates = make();
+  const shutdown = make();
+  owner.register("phone:C", lifecycle, updates);
+  owner.register("phone:C", { ...lifecycle, topic: "shutdown" }, shutdown);
+  const view = new NativeSubscriptionClient<number, Progress>({
+    ...lifecycle, caller: "C", read: async () => updates.snapshot(), failed: vi.fn(),
+    apply: (_, batch) => batch.events[0].progress,
+  });
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  const before = hop.bytes();
+  shutdown.append({ state: "running", progress: 70 });
+  await tick();
+  expect(hop.bytes()).toBe(before);
+  updates.append({ state: "running", progress: 50 });
+  await tick();
+  expect(view.current).toEqual(updates.snapshot());
+  hop.client.send(eventFrame(SUB_OPEN, openParams({
+    subId: 1, topic: "update", scope: { owner: "B" }, resume: updates.current,
+  })));
+  await tick();
+  expect(decodeValue(reset, eventFields(hop.received.at(-1)!)).reasonCode).toBe(E.ERR_SCOPE_DENIED);
+});
