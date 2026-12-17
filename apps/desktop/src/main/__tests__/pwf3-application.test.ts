@@ -20,7 +20,10 @@ function fixture(count = 1, policy = new ProductionPolicy()) {
   const originRoot = mkdtempSync(join(tmpdir(), "pwf3-application-"));
   const carrier = {} as CarrierConfig;
   cleanup.push(() => rmSync(originRoot, { recursive: true, force: true }));
+  const connected = vi.fn();
+  const disconnected = vi.fn();
   const app = bindApplication(policy, carrier, {
+    connected, disconnected, callbacks: () => ({ onEnvelope: vi.fn() }),
     originRoot, capabilities: () => [], resourceCheckoutProtocol: () => undefined, directory: () => [],
   } as unknown as Parameters<typeof bindApplication>[2]);
   cleanup.unshift(() => app.dispose());
@@ -44,7 +47,7 @@ function fixture(count = 1, policy = new ProductionPolicy()) {
     },
     input: vi.fn(), close: vi.fn(), ack: vi.fn(), resize: vi.fn(),
   }));
-  return { app, sent, opened, pty, deltas, carrier };
+  return { app, sent, opened, pty, deltas, carrier, connected, disconnected };
 }
 
 const request = { backend: "codex" as const, threadId: "thread", cols: 80, rows: 24 };
@@ -137,4 +140,20 @@ it("ignores late gateway readiness after disposal and preserves replacement hand
   app.dispose();
   expect(policy.gatewayReady).toBe(true);
   replacement.app.dispose();
+});
+
+it("attaches a live gateway session once across repeated readiness notifications", () => {
+  const { app, carrier, connected, disconnected } = fixture(0);
+  const controller = new AbortController();
+  const close = vi.fn(() => controller.abort());
+  const session = {
+    peer: "gateway", sessionBindingId: Buffer.alloc(32), signal: controller.signal, close,
+  } as unknown as Session;
+  carrier.ready!(session);
+  carrier.ready!(session);
+  expect(connected).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ peerId: "gateway" }));
+  expect(close).not.toHaveBeenCalled();
+  app.dispose();
+  expect(close).toHaveBeenCalledOnce();
+  expect(disconnected).toHaveBeenCalledExactlyOnceWith(connected.mock.calls[0][0]);
 });
