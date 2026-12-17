@@ -293,6 +293,9 @@ async function hashFile(filePath: string): Promise<string> {
 
 export class FederationTurnInputAttachmentReceiver {
   private readonly transfers = new Map<string, IncomingTransfer>();
+  // Completed receipts stay available for retries for ten minutes. Admission
+  // must only account for unfinished work, independent of that history.
+  private readonly incompleteBySource = new Map<FederationInstanceId, number>();
   private bufferedBytes = 0;
 
   constructor(
@@ -314,24 +317,30 @@ export class FederationTurnInputAttachmentReceiver {
     const key = transferKey(sourceInstanceId, envelope.transferId);
     const transfer = this.getOrCreateTransfer(key, sourceInstanceId);
     const metadata = metadataFromEnvelope(envelope);
+    // Once all chunks are in, persistence owns settlement. A conflicting
+    // replay cannot cancel that write or release its slot a second time.
+    const publishing = transfer.chunks.size === transfer.metadata?.chunkCount;
     if (transfer.metadata && !sameMetadata(transfer.metadata, metadata)) {
-      this.failTransfer(key, transfer, new Error("Federation blob metadata changed between chunks."));
-      throw new Error("Federation blob metadata changed between chunks.");
+      const error = new Error("Federation blob metadata changed between chunks.");
+      if (!publishing) this.failTransfer(key, transfer, error);
+      throw error;
     }
     // A completed inbox file may already have been claimed. A repeated
     // chunk must never recreate the file or replace the original receipt.
-    if (transfer.settled && envelope.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)) return;
+    if (transfer.settled) return;
     transfer.metadata ??= metadata;
 
     const previous = transfer.chunks.get(envelope.chunkIndex);
-    const chunk = Buffer.from(envelope.data);
     if (previous) {
-      if (!previous.equals(chunk)) {
-        this.failTransfer(key, transfer, new Error("Federation blob chunk was replayed with different bytes."));
-        throw new Error("Federation blob chunk was replayed with different bytes.");
+      if (!previous.equals(envelope.data)) {
+        const error = new Error("Federation blob chunk was replayed with different bytes.");
+        if (!publishing) this.failTransfer(key, transfer, error);
+        throw error;
       }
+      if (publishing) await transfer.completion;
       return;
     }
+    const chunk = Buffer.from(envelope.data);
     if (
       this.bufferedBytes + chunk.byteLength
       > MAX_BUFFERED_FEDERATION_BLOB_BYTES
@@ -362,9 +371,7 @@ export class FederationTurnInputAttachmentReceiver {
         metadata,
         transfer.chunks,
       );
-      transfer.settled = true;
-      this.releaseBufferedChunks(transfer);
-      clearTimeout(transfer.timeout);
+      this.settleTransfer(transfer);
       transfer.resolve(attachment);
       const cleanup = setTimeout(() => {
         if (this.transfers.get(key) === transfer) {
@@ -427,11 +434,7 @@ export class FederationTurnInputAttachmentReceiver {
     if (existing) {
       return existing;
     }
-    const incompleteForSource = [...this.transfers.values()].filter(
-      (transfer) =>
-        !transfer.settled
-        && transfer.sourceInstanceId === sourceInstanceId,
-    ).length;
+    const incompleteForSource = this.incompleteBySource.get(sourceInstanceId) ?? 0;
     if (incompleteForSource >= MAX_INCOMPLETE_FEDERATION_BLOBS_PER_SOURCE) {
       throw new Error(
         "Too many incomplete federation blob transfers from this peer.",
@@ -460,6 +463,7 @@ export class FederationTurnInputAttachmentReceiver {
     } satisfies IncomingTransfer;
     clearTimeout(transfer.timeout);
     this.armTransferTimeout(key, transfer);
+    this.incompleteBySource.set(sourceInstanceId, incompleteForSource + 1);
     this.transfers.set(key, transfer);
     return transfer;
   }
@@ -487,16 +491,20 @@ export class FederationTurnInputAttachmentReceiver {
     if (transfer.settled) {
       return;
     }
-    transfer.settled = true;
-    clearTimeout(transfer.timeout);
-    this.releaseBufferedChunks(transfer);
+    this.settleTransfer(transfer);
     transfer.reject(error);
     if (this.transfers.get(key) === transfer) {
       this.transfers.delete(key);
     }
   }
 
-  private releaseBufferedChunks(transfer: IncomingTransfer): void {
+  private settleTransfer(transfer: IncomingTransfer): void {
+    transfer.settled = true;
+    clearTimeout(transfer.timeout);
+    const source = transfer.sourceInstanceId;
+    const remaining = this.incompleteBySource.get(source)! - 1;
+    if (remaining === 0) this.incompleteBySource.delete(source);
+    else this.incompleteBySource.set(source, remaining);
     this.bufferedBytes = Math.max(
       0,
       this.bufferedBytes - transfer.receivedBytes,

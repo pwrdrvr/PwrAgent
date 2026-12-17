@@ -518,3 +518,52 @@ it("delivers verified PWF3 files by reference, checking input type and peer iden
   }
   expect(await receiver.resolveInput(wire, "sender")).toEqual(input);
 });
+
+function inboxChunk(id: number) {
+  return blobEnvelope({ transferId: `thread-file:${id}`, name: "big.py", inputType: "localFile" });
+}
+
+it("thread inbox admissions never enumerate retained transfer receipts", async () => {
+  await createTestRoot();
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  const transfers = (receiver as unknown as { transfers: Map<string, unknown> }).transfers;
+  const scans = vi.spyOn(transfers, "values");
+  for (let index = 0; index < 4; index++) {
+    await receiver.receive(inboxChunk(index), "sender");
+  }
+  expect(scans).not.toHaveBeenCalled();
+});
+
+it("thread inbox final chunk replay waits for publication before acknowledging delivery", async () => {
+  await createTestRoot();
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  const chunk = inboxChunk(1);
+  const writing = receiver.receive(chunk, "sender");
+  try {
+    await receiver.receive(chunk, "sender");
+    const input = await receiver.resolveInput([
+      { type: "text", text: "Review" },
+      { type: "federationBlob", transferId: chunk.transferId },
+    ], "sender");
+    expect(input).toMatchObject([{ type: "text", text: expect.stringContaining(chunk.sha256) }]);
+  } finally {
+    await writing;
+  }
+});
+
+it("thread inbox rejects conflicting replays without losing the original publication", async () => {
+  await createTestRoot();
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  const chunk = inboxChunk(1);
+  const writing = receiver.receive(chunk, "sender");
+  try {
+    await expect(receiver.receive({ ...chunk, data: Uint8Array.of(2) }, "sender")).rejects.toThrow(/different bytes/);
+    await expect(receiver.receive({ ...chunk, name: "other.py" }, "sender")).rejects.toThrow(/metadata/);
+  } finally {
+    await writing;
+  }
+  await expect(receiver.resolveInput([
+    { type: "text", text: "Review" },
+    { type: "federationBlob", transferId: chunk.transferId },
+  ], "sender")).resolves.toMatchObject([{ type: "text", text: expect.stringContaining(chunk.sha256) }]);
+});
