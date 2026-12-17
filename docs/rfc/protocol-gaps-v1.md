@@ -2,8 +2,8 @@
 
 ```text
 Document:       protocol-gaps-v1 (Companion to pwragent-federation-protocol-v3.md)
-Status:         Audit Complete — Pre-v3 Redesign Baseline (12 P0 Open, 10 P1 Open, 6 P2 Deferred)
-Cutover Plan:   Introduce PWF3 in PwrAgent 1.6.x; remove legacy v1 & nav-v2 completely in 1.7.0
+Status:         Historical audit (12 P0, 10 P1, 6 P2) with native cutover gates below
+Cutover Plan:   Native-only PWF3 before default auto in 1.6.x, standalone removal in 1.7.0
 Baseline SHA:   889676ad885f8983354c40c80fa6392537532f87 (apps/desktop v1.6.22)
 Scope:          Audit of packages/shared/src/contracts/{federation,navigation}.ts,
                 packages/federation/src/**, packages/owner-core/src/**,
@@ -19,7 +19,7 @@ Sibling Refs:   Dormer DRM1 (dormer/docs/rfc/protocol-gaps-v1.md, dormer-protoco
 
 ## Purpose
 
-This register catalogs every structural wire-format defect, security/cryptographic gap, schema bloat failure, byte-budgeting inconsistency, error-handling anti-pattern, and scalability hazard uncovered while auditing PwrAgent's current Federation v1 (`FEDERATION_PROTOCOL_VERSION = 1`) and Navigation Query v2 (`NAVIGATION_QUERY_PROTOCOL_VERSION = 2`) protocols to author [`pwragent-federation-protocol-v3.md`](pwragent-federation-protocol-v3.md) (`PWF3`).
+This register catalogs every structural wire-format defect, security/cryptographic gap, schema bloat failure, byte-budgeting inconsistency, error-handling anti-pattern, and scalability hazard uncovered while auditing PwrAgent's baseline Federation v1 (`FEDERATION_PROTOCOL_VERSION = 1`) and Navigation Query v2 (`NAVIGATION_QUERY_PROTOCOL_VERSION = 2`) protocols to author [`pwragent-federation-protocol-v3.md`](pwragent-federation-protocol-v3.md) (`PWF3`).
 
 The audit was triggered by recurring production failures across multi-repository federated deployments:
 - `[navigation_item_too_large]` failures on remote threads with 17+ linked repositories blowing the 252 KiB selected-detail budget due to unpaged, 5×-duplicated Git branch arrays in `workspaceDirectories`.
@@ -31,15 +31,23 @@ Where our sibling PwrDrvr protocols (**Dormer DRM1**, **Riser `riser-ssh/1`**) a
 
 ---
 
-## 1.6.x status at `d1f54911a`
+## 1.6.x status at `c39327baf` and `9e206c5bd`
 
-The counts below describe the original v1/nav-v2 baseline. [PWF3 §11](pwragent-federation-protocol-v3.md#11-16x--170-implementation-order-of-operations--legacy-removal) defines the opt-in rollout and rollback rules.
+The [pre-freeze review](https://linear.app/pwrdrvr/document/pwf3-pre-freeze-review-desktop-payload-adoption-gateway-compatibility-4eec203ac1ef) audited `c39327baf`. Source inspection at `9e206c5bd` confirms the separation below. The transport shipped. Desktop application adoption remains incomplete. Legacy remains the default. The operator reported graph failures on 1.6.27. The source audit did not reproduce them or measure traffic. Counts and proposed resolutions below describe the original baseline. The [normative RFC](pwragent-federation-protocol-v3.md) controls current requirements.
 
-- Native PWF3 links provide credit scheduling, bounded decoding, typed errors, negotiated grants and carrier authentication. Post-land corrections enforce the §4.3 resume threshold and §4.4 positive map keys. Legacy remains the default.
-- Native collection reads use authorized projections, bounded retention and typed cursor recovery (P0-10, P0-11). Direct peers can exchange directory deltas and raw I/O (P1-1, P1-2). Relays still use the compatibility router.
-- Keep legacy framing, paging, cancellation and capability findings open for the remaining paths until PWR-767 removes them in 1.7.0. Successful migration alone does not close those findings.
+| Area | Evidence at review | Remaining gate |
+|---|---|---|
+| Transport and grants (P0-1/2/6/8/9) | Authenticated carrier, bounded mux, deterministic codec, typed errors and profile checks exist. Production offers `0xa8` and profiles 1–6 v1. Session gates both relays under 1. | §6 requires authenticated bit 8 (`0x100`), rejects incompatible 1.6.27 links, separates role, support, grant and interest, and binds PTY/TCP to 10/11. One typed registry drives validation and fixtures. |
+| Desktop payloads (P0-3/4/5/10/11) | [Selected detail](../../apps/desktop/src/renderer/src/lib/useNavigationSelectedDetail.ts) requests protocol 2. Native collection IPC and direct/routed readers exist alongside [EnvelopeLink](../../apps/desktop/src/main/federation/pwf3-envelope.ts), even between upgraded desktops. | Trace selection and serialization. Prove sidebar → detail → queue direct and routed, then migrate every §8.9 disposition (183 backend names plus separate registries). |
+| Collections and events (P0-10/12, P1-8) | Owner Delta can carry key 8 while the shared type and budget decoder drop it and RPC patches it. [Desktop](../../apps/desktop/src/main/app-server/pwf3-owner-projections.ts) anchors list rows by ID alone. [Connect](../../apps/desktop/src/main/federation/connect-reads.ts) emits sparse rows. | Require bounded u32 totals, composite backend/thread anchors, validated projections and scope rejection. Separate bounded history, gap fill and atomic state/replay cursors. Verify TypeScript and Swift vectors. |
+| Directory, streams and resources (P1-1/2/3/6) | Native deltas coexist with replacement broadcasts. Lane 4 carries raw I/O alongside old PTY controls. Thread stream items and Lane 5 still carry serialized legacy bytes. | One publication per peer, typed controls and durable receipts, raw resource bytes and explicit purpose. Preserve #5570 verification, per-hop blob-write, local manifest and steer fallback (reviewed separately at `a1e5ed522`). |
+| Client and graph | Lite has a separate endpoint and method subset. Native collection relay checks the next hop. Graph operation remains unproven. | Remove Lite and all embedded capabilities and codecs. A phone initiates through a gateway without publishing or forwarding. Filter upstream, start with one transcript, cap live LRU at 2–4, resume applied cursors, watch Git selectively and detach without closing PTYs. |
 
-## Priority Summary
+**Release decision.** [RFC §11](pwragent-federation-protocol-v3.md#11-16x--170-implementation-order-of-operations--legacy-removal) requires Tier 1 instrumentation, desktop parity, schema vectors and two-gateway graph proof before freeze. Change preferred route and lose an intermediate during transcript, PTY and mutation activity. Measure bytes and subscriptions. Require bounded native forwarding, preserved identity and grants, no duplicates, explicit interruption or resync, exactly one mutation effect and zero unrelated fanout. No compatible next hop means `ERR_UPGRADE_REQUIRED`. No translation.
+
+Tier 2 blocks default `auto` until **all** embedded legacy and Lite paths are gone and a build gate prevents reintroduction. Only the isolated standalone `/` listener may remain through 1.6.x. PWR-767 removes it and residual v1/nav-v2 machinery in 1.7.0. Tier 3 adds mobile screens and refinements on the same wire contract.
+
+## Priority Summary (original audit)
 
 | Tier | Count | Redesign Gate | Summary |
 |---|---:|---|---|
@@ -203,7 +211,7 @@ The counts below describe the original v1/nav-v2 baseline. [PWF3 §11](pwragent-
   - **No single-boundary decode validation:** Envelope field bounds, string lengths, and domain invariants are validated ad-hoc across router, runtime, and handlers rather than fail-closed at one codec boundary.
 - **Impact:** Enrolled-but-contained or compromised peers can trigger main-thread DoS stalls; Noise wire records cannot interoperate with standard Noise implementations; decode bugs recur across layers.
 - **Sibling Precedent:** **Dormer P0-5 / P0-6** moved every frame bound (`MAX_CURSOR_EDGE`, `MAX_TILE_EDGE`, `validate_mic()`, per-lane `max_payload_len()`) directly into `Frame::decode` before allocation (`dormer-protocol-v1.md` §4.3). **Riser** enforces `MAX_FRAME_SIZE = 262,144` before allocation across all streams and rejects all-zero X25519 shared secrets explicitly (`draft-riser-ssh-over-quic-00.adoc` §3).
-- **Proposed v3 Resolution:** Cap every single `PWF3` frame (compressed AND decompressed) at **`256 KiB`** (`64 KiB` on Control/Event/Realtime; `4 KiB` pre-auth); stream larger payloads (transcripts, files, blobs) as sequential chunks on Lane 5; retire `federation-noise.ts` completely in favor of `64 KiB` max directional AES-256-GCM records (Dormer `noise.rs` record format with 128-record sliding replay window, `2^24` key-update trigger, `2^32` hard ceiling, and explicit all-zero X25519 shared-secret rejection); validate all frame/field bounds fail-closed inside a single `Pwf3Codec.decode()` boundary.
+- **Proposed v3 Resolution:** Cap every single `PWF3` frame (compressed AND decompressed) at **`256 KiB`** (`64 KiB` on Control/Event/Realtime; `4 KiB` pre-auth); page typed history on Lane 2 and stream raw resource bytes on Lane 5; retire `federation-noise.ts` completely in favor of `64 KiB` max directional AES-256-GCM records (Dormer `noise.rs` record format with 128-record sliding replay window, `2^24` key-update trigger, `2^32` hard ceiling, and explicit all-zero X25519 shared-secret rejection); validate all frame/field bounds fail-closed inside a single `Pwf3Codec.decode()` boundary.
 
 ---
 
@@ -268,7 +276,7 @@ The counts below describe the original v1/nav-v2 baseline. [PWF3 §11](pwragent-
   - `apps/desktop/src/main/federation/federation-runtime.ts:7409-7441` (`broadcastPeerDirectory`, invoked on every connect `6857`, disconnect `6891`, role change `3486`, and capability update `3512`) iterates over every connected peer, rebuilds the complete peer directory (`buildPeerDirectory`, `7369-7403`, including every peer's ~76 capability strings and `host` block), chunks it into full replacement pages (`federation-replacement-pages.ts:7-17`), and broadcasts the entire directory to every peer.
   - Even `docs/federation-collection-budgets.md:21` acknowledges: *"Total broadcast work remains O(peers²)."*
 - **Impact:** A single peer flapping triggers `O(P²)` serialization and wire traffic; a gateway restart with `P` peers reconnecting simultaneously triggers `O(P³)` work across the federation.
-- **Proposed v3 Resolution:** Introduce incremental `PeerDirectoryDelta` (`directory_epoch: u64`, `seq: u64`, `PeerUpsert` / `PeerRemove`) over Lane 1 (`O(P)` per join/leave, `O(P²)` worst-case on full reconnect storm, with coalesced 100 ms debounce windows), reserving paged full sync strictly for initial connect or epoch gaps.
+- **Proposed v3 Resolution:** Introduce incremental `PeerDirectoryDelta` (`directory_epoch: u64`, `seq: u64`, `PeerUpsert` / `PeerRemove`) over Lane 1 (`O(P)` per join/leave, `O(P²)` worst-case on full reconnect storm, with coalesced 100 ms debounce windows), reserving paged full sync strictly for requested initial snapshots or gap recovery.
 
 ---
 
@@ -291,7 +299,7 @@ The counts below describe the original v1/nav-v2 baseline. [PWF3 §11](pwragent-
   - `packages/federation/src/federation-rpc.ts:140-144, 198-209` stamps `deadlineAt = now + timeoutMs` in sender wall-clock epoch milliseconds, and `packages/federation/src/federation-router.ts:551-561` rejects incoming requests using receiver `this.now()` (`envelope.deadlineAt <= this.now()` → `"deadline_expired"`).
   - `packages/federation/src/federation-rpc.ts:39-40, 310-320, 414-416` — `AbortSignal` cancels an RPC only if it has not yet left `FederationOutboundQueue`; once written to the socket, **no cancel frame is transmitted** to the gateway or remote owner.
 - **Impact:** A few seconds of NTP drift between a laptop and an Outpost or VM causes deterministic `deadline_expired` failures on every 10-second navigation read; cancelled UI queries continue burning remote owner CPU, SQLite scans, and bandwidth until completion.
-- **Proposed v3 Resolution:** Replace absolute `deadlineAt` on the wire with relative `remaining_budget_ms: u32` (decremented by each hop's monotonic elapsed time), and add a first-class `CANCEL { stream_id }` frame on Lane 1 (and QUIC `STOP_SENDING` / `RESET_STREAM`) forwarded end-to-end across gateways.
+- **Proposed v3 Resolution:** Replace absolute `deadlineAt` on the wire with relative `remaining_budget_ms: u32` (decremented by each hop's monotonic elapsed time), and add a first-class `RPC_CANCEL` frame on Lane 2 (and QUIC `STOP_SENDING` / `RESET_STREAM`) forwarded end-to-end across gateways.
 
 ---
 
@@ -302,7 +310,7 @@ The counts below describe the original v1/nav-v2 baseline. [PWF3 §11](pwragent-
   - `packages/federation/src/federation-transport.ts:412-416, 927, 1551` — When `noiseStatic` is omitted, the transport silently enters unencrypted plaintext "tunnel mode" (`channelBinding = ""`), relying solely on an unverified assumption of outer TLS.
 - **Impact:** Misconfigured proxies or cross-protocol clients can upgrade WebSocket connections before failing at application framing; leaving plaintext mode in the transport API creates an accidental downgrade surface for new hosts or tests.
 - **Sibling Precedent:** **Dormer P0-1 / P1-4** mandates `Sec-WebSocket-Protocol: dormer.v1` fail-closed on `/ws` and removed all unauthenticated/unencrypted transport modes.
-- **Proposed v3 Resolution:** Require canonical `Sec-WebSocket-Protocol: pwragent-fed.v3` fail-closed on WebSocket upgrade (`/v3/fed/ws`) and permanently remove plaintext tunnel mode—every WebSocket/SSH connection MUST run the authenticated inner E2E SIGMA-I session (protecting traffic end-to-end across Cloudflared, Tailscale Funnel, reverse proxies, and LAN), and QUIC MUST run TLS 1.3 + exporter-bound mutual Ed25519 proofs.
+- **Proposed v3 Resolution:** Require canonical `Sec-WebSocket-Protocol: pwragent-fed.v3` fail-closed on WebSocket upgrade (`/v3/fed/ws`) with mandatory authenticated `CORE_NATIVE` negotiation and permanently remove plaintext tunnel mode—every WebSocket/SSH connection MUST run the authenticated inner E2E SIGMA-I session (protecting traffic end-to-end across Cloudflared, Tailscale Funnel, reverse proxies, and LAN), and QUIC MUST run TLS 1.3 + exporter-bound mutual Ed25519 proofs.
 
 ---
 
