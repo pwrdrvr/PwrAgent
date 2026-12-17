@@ -13,12 +13,16 @@ const report: Tool = {
   inputSchema: { type: "object", properties: {} },
 };
 
+// A server may leave an optional field out or send it as null.
+const optional = <T>(value: fc.Arbitrary<T>) =>
+  fc.option(fc.option(value, { nil: null }), { nil: undefined });
+
 const entryArb = fc.record({
   workspace: fc.string({ minLength: 1, maxLength: 8 }).filter((value) => value.trim().length > 0),
-  name: fc.option(fc.string({ maxLength: 8 }), { nil: undefined }),
-  role: fc.option(fc.string({ maxLength: 8 }), { nil: undefined }),
-  platform: fc.option(fc.boolean(), { nil: undefined }),
-  production: fc.option(fc.boolean(), { nil: undefined }),
+  name: optional(fc.string({ maxLength: 8 })),
+  role: optional(fc.string({ maxLength: 8 })),
+  platform: optional(fc.boolean()),
+  production: optional(fc.boolean()),
   permissions: fc.array(fc.string({ minLength: 1, maxLength: 8 }).filter((value) => value.trim().length > 0), { maxLength: 6 }),
 }, { requiredKeys: ["workspace", "permissions"] });
 
@@ -61,6 +65,18 @@ describe("parseMcpAccessReport", () => {
         });
       },
     ));
+  });
+
+  it("reads a null optional field as absent", () => {
+    expect(parseMcpAccessReport("list_workspaces", {
+      structuredContent: {
+        workspaces: [{ workspace: "w1", name: null, role: null, platform: null, production: null, permissions: ["read"] }],
+      },
+    })).toEqual({
+      state: "reported",
+      source: "list_workspaces",
+      workspaces: [{ id: "w1", name: "w1", permissions: ["read"] }],
+    });
   });
 
   it("fails on an error result or a result of another shape", () => {

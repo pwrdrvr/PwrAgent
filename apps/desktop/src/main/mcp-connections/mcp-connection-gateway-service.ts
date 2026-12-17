@@ -466,6 +466,8 @@ export type McpConnectionGatewayServiceOptions = {
   findGh?: () => Promise<string | undefined>;
   /** Test seam: `gh`'s token for `host` (default `github.com`). Null or a throw means signed out. */
   readGhToken?: (command: string, host: string) => Promise<string | null>;
+  /** Test seam: how long a GitHub row's account answer is reused (default a minute). */
+  githubAccountTtlMs?: number;
   /** Test seam: enterprise hosts discovered via `gh auth status --json hosts`. */
   discoverEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
 };
@@ -888,7 +890,18 @@ export class McpConnectionGatewayService {
   private enterpriseDiscoveryPending: Promise<GithubEnterpriseDiscovery> | undefined;
   private enterpriseDiscoveryGen = 0;
   /** The account line each GitHub row shows. A connect never reads it. */
-  private readonly githubAccounts = new GithubMcpAccountStatusCache();
+  private readonly githubAccounts: GithubMcpAccountStatusCache;
+  /**
+   * Per GitHub row, for one account configuration (`key`): the account its
+   * tools and revision were last read under (`row`), and the one its thread
+   * sessions were last reset for (`sessions`). Only answers from GitHub land
+   * here: an unreachable one says nothing about the account.
+   */
+  private readonly githubSettledAccounts = new Map<string, {
+    key: string;
+    row: GithubMcpAccountCheck;
+    sessions: GithubMcpAccountCheck;
+  }>();
   /** Live local command processes, per connection, on this machine. */
   private readonly stdioProcessCounts = new Map<string, number>();
   /** Settings tests in flight, so shutdown can stop them too. */
@@ -1008,6 +1021,7 @@ export class McpConnectionGatewayService {
       host === GITHUB_MCP_PUBLIC_HOST
         ? await readGithubDotComAuthToken(command)
         : await readEnterpriseGithubToken(command, host, undefined));
+    this.githubAccounts = new GithubMcpAccountStatusCache(options.githubAccountTtlMs);
     this.discoverEnterpriseAccounts = options.discoverEnterpriseAccounts
       ?? (options.findGh
         ? (async () => ({ state: (await this.findGh()) ? "ready" : "missing", servers: [] }))
@@ -2021,18 +2035,27 @@ export class McpConnectionGatewayService {
     }
     if (connection.kind === "github") {
       // The sign-in lives in gh or in the stored token. Re-reading it is
-      // the one thing "authorize" can mean here. When the account or its
-      // grant changed, the tools read under the old one are stale, and the
-      // new revision tells Settings to read the row again. With no earlier
-      // answer to compare, the change cannot be ruled out.
-      const previous = this.githubAccounts.lastKnown(connection.id, githubAccountCacheKey(connection.github!));
+      // the one thing "authorize" can mean here; the read itself moves the
+      // row's revision when the account or its grant changed. A thread's
+      // open session connected with the account it was last reset for, so
+      // it closes when that one differs, as it does when a connection's
+      // headers or secrets change. With no earlier answer to compare, the
+      // change cannot be ruled out. An unreachable GitHub says nothing about
+      // the account, so it changes nothing.
+      const key = githubAccountCacheKey(connection.github!);
+      const before = this.githubSettledAccounts.get(connection.id);
+      const compared = before?.key === key;
       this.githubAccounts.forget(connection.id);
       const status = await this.connectionStatus(connection);
       const current = status.githubAccount;
-      if (!current || (previous && sameGithubMcpAccount(previous, current))) {
+      const settled = this.githubSettledAccounts.get(connection.id);
+      if (!current || current.state === "unreachable" || !settled || settled.key !== key) {
         return this.announced(status);
       }
-      this.invalidateConnectionTools(connection.id);
+      if (compared && sameGithubMcpAccount(settled.sessions, current)) return this.announced(status);
+      settled.sessions = current;
+      // Closing also drops the tools and moves the revision.
+      await this.closeConnectionSessions(connection.id);
       return this.announced({ ...status, discovery: this.discoveryStatus(connection.id) });
     }
     if (isPwrSuiteRelayKind(connection.kind)) {
@@ -3172,6 +3195,7 @@ export class McpConnectionGatewayService {
       this.invalidateConnectionTools(connectionId);
       this.discoveryHealth.delete(connectionId);
       this.githubAccounts.forget(connectionId);
+      this.githubSettledAccounts.delete(connectionId);
       // Secrets first: if storage refuses, the row stays and Remove can be
       // tried again, rather than leaving a token with no row to reach it.
       await this.stdioSecrets.delete(connectionId);
@@ -4251,6 +4275,7 @@ export class McpConnectionGatewayService {
     } else if (!account) {
       account = await this.githubAccounts.read(connection.id, cacheKey, read);
     }
+    if (account) this.settleGithubAccount(connection.id, cacheKey, account);
     let githubSetupProblem: "server_missing" | "needs_local_server" | undefined;
     let setupDetail: string | undefined;
     if (github.server === "hosted" && !githubMcpHostedUrl(host)) {
@@ -4282,6 +4307,27 @@ export class McpConnectionGatewayService {
       ...(running > 0 ? { localProcesses: running } : {}),
       discovery: this.discoveryStatus(connection.id),
     };
+  }
+
+  /**
+   * Record the account a GitHub row shows. When it differs from the one the
+   * row's tools were read under, those tools are stale whichever read
+   * noticed: a Settings list, a test or a reauthorization. The new revision
+   * tells every window to read the row again. Thread sessions are left to
+   * Reauthorize, which closes them; a background read must not end a turn's
+   * session.
+   */
+  private settleGithubAccount(connectionId: string, key: string, account: GithubMcpAccountCheck): void {
+    if (account.state === "unreachable") return;
+    const settled = this.githubSettledAccounts.get(connectionId);
+    if (!settled || settled.key !== key) {
+      this.githubSettledAccounts.set(connectionId, { key, row: account, sessions: account });
+      return;
+    }
+    if (sameGithubMcpAccount(settled.row, account)) return;
+    settled.row = account;
+    this.evictConnectionToolInventory(connectionId);
+    this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
   }
 
   /**

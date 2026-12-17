@@ -1581,6 +1581,68 @@ describe("PluginsSettings", () => {
       expect(screen.queryByText("Broker restarting")).toBeNull();
     });
 
+    /** Holds each list read until the test answers it, oldest first unless told otherwise. */
+    function heldListReads(api: DesktopApi) {
+      const held: Array<(connections: McpConnectionStatus[]) => void> = [];
+      vi.mocked(api.listMcpConnections!).mockImplementation(
+        () => new Promise((resolve) => {
+          held.push((connections) => resolve({ connections }));
+        }),
+      );
+      return held;
+    }
+
+    it("shares list reads across a burst of change events", async () => {
+      const api = managedApi([managed()]);
+      let announce: ((event: { connectionIds: string[] }) => void) | undefined;
+      api.onMcpConnectionsChanged = vi.fn((listener) => {
+        announce = listener;
+        return () => undefined;
+      });
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await findRow("Datadog");
+      const before = vi.mocked(api.listMcpConnections!).mock.calls.length;
+      const held = heldListReads(api);
+
+      // Before the fix each event started its own full list read.
+      await act(async () => {
+        for (let event = 0; event < 5; event++) announce?.({ connectionIds: ["datadog"] });
+      });
+      expect(vi.mocked(api.listMcpConnections!).mock.calls.length - before).toBe(1);
+
+      // The events that came in while it ran share one more read.
+      await act(async () => held[0]!([managed()]));
+      expect(vi.mocked(api.listMcpConnections!).mock.calls.length - before).toBe(2);
+      await act(async () => held[1]!([managed()]));
+      expect(vi.mocked(api.listMcpConnections!).mock.calls.length - before).toBe(2);
+    });
+
+    it("keeps a newer list answer when an older read answers last", async () => {
+      const api = managedApi([managed()]);
+      let announce: ((event: { connectionIds: string[] }) => void) | undefined;
+      api.onMcpConnectionsChanged = vi.fn((listener) => {
+        announce = listener;
+        return () => undefined;
+      });
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      const row = within(openDrawer(await findRow("Datadog")));
+      const held = heldListReads(api);
+      const linear = managed({ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp" });
+
+      // A background read starts, then an action's read starts after it and answers first.
+      await act(async () => {
+        announce?.({ connectionIds: ["datadog"] });
+      });
+      chooseSelectOption(row.getByRole("combobox", { name: "Tool approval" }), "Allow all tools");
+      await waitFor(() => expect(held).toHaveLength(2));
+      await act(async () => held[1]!([managed(), linear]));
+      expect(await screen.findByText("Linear")).toBeInTheDocument();
+
+      // Before the fix the older answer replaced the newer one and Linear vanished.
+      await act(async () => held[0]!([managed()]));
+      expect(screen.getByText("Linear")).toBeInTheDocument();
+    });
+
     const linearConnection = (overrides: Partial<McpConnectionStatus> = {}) =>
       managed({
         id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",

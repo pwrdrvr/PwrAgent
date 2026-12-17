@@ -264,15 +264,6 @@ export class GithubMcpAccountStatusCache {
     return elapsed >= 0 && elapsed < this.ttlMs ? entry.check : undefined;
   }
 
-  /**
-   * The last answer recorded for this configuration, however old. Only for
-   * telling whether a re-read changed anything; the row uses `cached`.
-   */
-  lastKnown(connectionId: string, key: string): GithubMcpAccountCheck | undefined {
-    const entry = this.entries.get(connectionId);
-    return entry && entry.key === key ? entry.check : undefined;
-  }
-
   async read(
     connectionId: string,
     key: string,
