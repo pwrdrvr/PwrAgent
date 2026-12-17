@@ -1212,18 +1212,34 @@ export class ThreadTurnQueue {
     });
   }
 
-  /** Report the current gate without starting a capability check or reserving a slot. */
-  private queueBlocker(entry: ThreadTurnQueueEntry, head?: ThreadTurnQueueEntry): QueueReceipt["queueBlocker"] {
-    if (entry.paused) return "paused";
-    if (entry.manualReleaseRequired || head?.manualReleaseRequired) return "held";
-    if (this.hasActiveReviewAutoFix(entry)) return "review_auto_fix";
-    if (this.isDispatchSuspended(entry) || this.isDispatchHeld(entry)) return "dispatch_suspended";
-    if (this.hasDispatchInFlight(entry)) return "dispatch_in_flight";
-    if (head && head !== entry && !isCombinableEntry(head)) return "earlier_turn";
-    if (head?.concurrencyWait) return "provider_capacity";
-    if (head && (this.runningEntries.has(this.keyFor(head)) || this.options.hasActiveTurn?.(head))
-      && !(head.delivery === "queued-steer" && this.options.canSteerThread?.(head))) return "active_turn";
-    return undefined;
+  /** Project the same first delivery as startNext. All sender rows share
+   * its gates, even when an operator task separates two agent messages. */
+  private queueBlockers(queue: readonly ThreadTurnQueueEntry[]) {
+    const first = nextWaitingIndex(queue);
+    const head = queue[first];
+    const gate = (): QueueReceipt["queueBlocker"] => {
+      if (!head) return undefined;
+      if (head.manualReleaseRequired) return "held";
+      if (this.hasActiveReviewAutoFix(head)) return "review_auto_fix";
+      if (this.isDispatchSuspended(head) || this.isDispatchHeld(head)) return "dispatch_suspended";
+      if (this.hasDispatchInFlight(head)) return "dispatch_in_flight";
+      const scheduler = this.options.providerConcurrency;
+      if (scheduler ? scheduler.waitStateForEntry(head.id) : head.concurrencyWait) return "provider_capacity";
+      if ((this.runningEntries.has(this.keyFor(head)) || this.options.hasActiveTurn?.(head))
+        && !(head.delivery === "queued-steer" && this.options.canSteerThread?.(head))) return "active_turn";
+      return undefined;
+    };
+    const blocker = gate();
+    const window = queue.slice(first, first + COMBINED_DELIVERY_MAX_MESSAGES);
+    const count = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 0;
+    return (entry: ThreadTurnQueueEntry, index: number): QueueReceipt["queueBlocker"] => {
+      if (entry.paused) return "paused";
+      if (entry.manualReleaseRequired) return "held";
+      if (index >= first + count && (!blocker || blocker === "active_turn" || blocker === "provider_capacity")) {
+        return "earlier_turn";
+      }
+      return blocker;
+    };
   }
 
   queueReceipt(entry: ThreadTurnQueueEntry, admittedPosition?: number): QueueReceipt {
@@ -1233,7 +1249,7 @@ export class ThreadTurnQueue {
       : queue?.findIndex(row => row.id === entry.id) ?? -1;
     const current = queue?.[index];
     if (!current || !queue) return { queueEntryId: entry.id };
-    const queueBlocker = this.queueBlocker(current, queue[nextWaitingIndex(queue)]);
+    const queueBlocker = this.queueBlockers(queue)(current, index);
     return { queueEntryId: entry.id, position: index + 1, ...(queueBlocker ? { queueBlocker } : {}) };
   }
 
@@ -1243,11 +1259,11 @@ export class ThreadTurnQueue {
     sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
   ) {
     const queue = this.queuedEntries.get(this.keyFor(target))?.entries ?? [];
-    const head = queue[nextWaitingIndex(queue)];
+    const blockerFor = this.queueBlockers(queue);
     return queue.flatMap((entry, index) => {
       if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)
         || entry.messageOrigin.operatorApproved || entry.operatorEdited || entry.agentMessageOrigins || entry.agentMessages) return [];
-      const queueBlocker = this.queueBlocker(entry, head);
+      const queueBlocker = blockerFor(entry, index);
       return [{ entry, position: index + 1, ...(queueBlocker ? { queueBlocker } : {}) }];
     });
   }
@@ -1292,8 +1308,9 @@ export class ThreadTurnQueue {
     return this.admissions.size > 0 || this.steerPreflights.size > 0 || this.runningEntries.size > 0;
   }
 
-  cancelEntry(entryId: string, reason?: string, options?: { retainQueueHold?: boolean }): ThreadTurnQueueEntry | undefined {
+  cancelEntry(entryId: string, reason?: string, options?: { retainQueueHold?: boolean; replacementId?: string }): ThreadTurnQueueEntry | undefined {
     for (const [key, fifo] of this.queuedEntries) {
+      if (!fifo.has(entryId)) continue;
       const queue = fifo.entries;
       const index = queue.findIndex((entry) => entry.id === entryId);
       if (index === -1) continue;
@@ -1301,7 +1318,8 @@ export class ThreadTurnQueue {
       const hadQueueHold = this.heldQueues.has(key);
       const [entry] = fifo.remove(index, 1);
       this.heldAdmissionReasons.delete(entryId);
-      this.options.providerConcurrency?.cancelWait(entryId);
+      if (options?.replacementId) this.options.providerConcurrency?.replaceWait(entryId, options.replacementId);
+      else this.options.providerConcurrency?.cancelWait(entryId);
       if (queue.length === 0) this.queuedEntries.delete(key);
       if (!options?.retainQueueHold) this.dropSpentHold(key);
       const droppedHold = hadQueueHold && !this.heldQueues.has(key);
@@ -1505,8 +1523,8 @@ export class ThreadTurnQueue {
       if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)) return undefined;
       // The operator approved the text they saw. A replacement can neither
       // take that approval nor add it.
-      if (origin && (origin.kind !== "agent" || !sentBy(origin.sourceThread, sender)
-        || Boolean(origin.operatorApproved) !== Boolean(entry.messageOrigin.operatorApproved))) return undefined;
+      if (Boolean(origin?.operatorApproved) !== Boolean(entry.messageOrigin.operatorApproved)) return undefined;
+      if (origin && (origin.kind !== "agent" || !sentBy(origin.sourceThread, sender))) return undefined;
       const { id: _oldId, createdAt: _oldCreatedAt, title: _staleTitle, ...rest } = entry;
       const replacement = {
         ...rest,
@@ -1523,12 +1541,19 @@ export class ThreadTurnQueue {
       // Cancellation observers may synchronously retire earlier rows. Count
       // surviving predecessors so later work cannot jump the replacement.
       const before = this.queuedEntries.get(current.key)!.entries.slice(0, current.position - 1);
-      this.cancelEntry(entry.id, "Replaced before dispatch", { retainQueueHold: true });
-      if (this.closed) { this.dropSpentHold(current.key); return undefined; }
-      const fifo = this.queuedEntries.get(current.key);
-      const queueIndex = before.filter(row => fifo?.has(row.id)).length;
-      const result = await this.submit(replacement, { queueIndex });
-      return result.entry;
+      try {
+        this.cancelEntry(entry.id, "Replaced before dispatch", { retainQueueHold: true, replacementId: replacement.id });
+        if (this.closed) { this.dropSpentHold(current.key); return undefined; }
+        const fifo = this.queuedEntries.get(current.key);
+        const queueIndex = before.filter(row => fifo?.has(row.id)).length;
+        const result = await this.submit(replacement, { queueIndex });
+        return result.entry;
+      } finally {
+        // A synchronous shutdown can interrupt the handoff between IDs.
+        if (!this.queuedEntries.get(current.key)?.has(replacement.id)) {
+          this.options.providerConcurrency?.cancelWait(replacement.id);
+        }
+      }
     });
   }
 
