@@ -1,7 +1,8 @@
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { Duplex } from "node:stream";
 import { outerSocketAgent } from "../outer-socket-agent";
 import WebSocket from "ws";
-import { pinnedScopes, type Pin } from "../pwf3-crypto/index";
+import { NegotiationError, pinnedScopes, type Pin } from "../pwf3-crypto/index";
 import { RetrySupervisor } from "./retry";
 import type { Options, Session } from "./session";
 import { bindSocket, subprotocol } from "./ws-carrier";
@@ -47,11 +48,15 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
   const url = carrierUrl(options.endpoint, options.securePairing, createSocket);
   return new Promise<{ session: Session; closed: Promise<void> } | undefined>((resolve, reject) => {
     const socket = new WebSocket(url, subprotocol, {
+      // Let the dial promise install application handlers after SESSION_ROLE
+      // even if the first application record arrived in the same socket read.
+      allowSynchronousEvents: false,
       headers,
       ...(createSocket ? { agent: outerSocketAgent(createSocket) } : { cert: clientCertificate, key: clientPrivateKey }),
       perMessageDeflate: false, maxPayload: 65559, followRedirects: false, handshakeTimeout: 10000,
     });
     let opened = false;
+    let receivedFlight = false;
     let unsubscribe: (() => void) | undefined;
     const abort = () => socket.terminate();
     const timer = setTimeout(abort, 15000);
@@ -62,7 +67,7 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
       unsubscribe?.();
       // Only an interrupted, already upgraded socket can select trial fallback.
       // TLS errors precede open. Protocol and policy closes remain rejections.
-      if (opened && code === 1006 && !signal.aborted) {
+      if (opened && !receivedFlight && code === 1006 && !signal.aborted) {
         reject(new Pwf3CarrierUnavailableError("PWF3 transport closed during handshake"));
       } else {
         reject(new Error(code === 1003 || code === 1008
@@ -113,7 +118,10 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
         // Session verifies ServerAccept synchronously. Preserve an explicit
         // authentication failure even if the peer never echoes our close code.
         socket.once("message", () => {
-          if (!signal.aborted && socket.readyState === WebSocket.CLOSING) {
+          receivedFlight = true;
+          if (session.closeCode === E.ERR_UNSUPPORTED_VERSION) {
+            reject(new NegotiationError(session.closeCode));
+          } else if (!signal.aborted && socket.readyState === WebSocket.CLOSING) {
             reject(new Error("Unexpected federation auth response (invalid PWF3 ServerAccept)"));
           }
         });

@@ -23,6 +23,8 @@ export interface CollectionRoute {
 
 export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
 
+// The inventory adapter uses scalar resume sequences and its own item projections.
+// Keep it separate from registry collection.read, which requires typed scopes and ReplayCursor.
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {
   private readonly pending = new Map<number, (result: Result) => void>();
@@ -56,7 +58,7 @@ export class CollectionRpc {
           params.set(9, route.target);
           params.set(10, route.path);
         }
-        session.request(id, route ? "relay.collection.read" : "collection.read", budget, params, signal);
+        session.request(id, route ? "relay.collection.read" : "navigation.read", budget, params, signal);
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -88,13 +90,13 @@ export class CollectionRpc {
     }
     const envelope = body(payload);
     const routed = envelope.get(1) === "relay.collection.read";
-    if (!routed && envelope.get(1) !== "collection.read") return false;
+    if (!routed && envelope.get(1) !== "navigation.read") return false;
     let result: Result;
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;
     try {
       request = negotiated(session, readRequest(envelope.get(3)));
-      const code = denied(session, request.collection_id);
+      const code = denied(session, request.collection_id, session.receiveScopes);
       const capture = (bytes: Uint8Array) => { page = bytes; };
       if (code) result = failure(code);
       else if (unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
@@ -111,7 +113,7 @@ export class CollectionRpc {
       } else result = await read(request, signal, capture);
       if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
         && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
-      const revoked = denied(session, request.collection_id);
+      const revoked = denied(session, request.collection_id, session.receiveScopes);
       if (revoked) result = failure(revoked);
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"

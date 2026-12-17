@@ -25,7 +25,7 @@ it.each([101, 404, 426, 401, 403, 500, 502, 503, -1, -2, -3, -4])("classifies up
   const host = identity("host");
   const viewer = identity("viewer");
   const shared = {
-    features: 0n, profiles: new Map(), scopes: 8191n, now: Date.now,
+    features: 256n, profiles: new Map(), scopes: 8191n, now: Date.now,
     subscribePins: () => () => {}, handle: async () => {},
   };
   const routes = createRoutes({
@@ -87,7 +87,7 @@ it("requires verified Cloudflare ingress and tears down only those carriers", as
   const host = identity("host");
   const viewer = identity("viewer");
   const shared = {
-    features: 0n, profiles: new Map(), scopes: 8191n, now: Date.now,
+    features: 256n, profiles: new Map(), scopes: 8191n, now: Date.now,
     subscribePins: () => () => {}, handle: async () => {},
   };
   const routes = createRoutes({
@@ -169,7 +169,7 @@ it("passes the mTLS identity to TLS and rejects a failed certificate handshake",
   try {
     await expect(dial({
       identity: identity("viewer"), endpoint: "wss://127.0.0.1", securePairing: true, pin: host, pins: () => [host],
-      features: 0n, profiles: new Map(), scopes: 8191n, now: Date.now,
+      features: 256n, profiles: new Map(), scopes: 8191n, now: Date.now,
       subscribePins: () => () => {}, handle: async () => {},
       clientCertificate: "fixture-cert", clientPrivateKey: "fixture-key",
     }, new AbortController().signal)).rejects.toThrow("bad certificate");

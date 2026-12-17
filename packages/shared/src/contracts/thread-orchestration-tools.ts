@@ -518,6 +518,8 @@ export type HandoffTaskContinueAfterResult =
     };
 
 export type HandoffTaskResult = {
+  /** Accepted, but failed before dispatch returned. */
+  turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   handoffId?: string;
   threadId: ThreadIdentifier;
@@ -551,6 +553,8 @@ export type HandoffTaskResult = {
 };
 
 export type SendMessageToThreadResult = {
+  /** Accepted, but failed before dispatch returned. */
+  turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   /** Owning remote instance when the target is federated. */

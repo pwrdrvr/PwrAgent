@@ -1542,7 +1542,7 @@ function eventClassAllowedByCapabilities(
     case "directory_set":
       return capabilities.includes("thread_navigation");
     case "todo_feed":
-      return capabilities.includes("thread_navigation") && capabilities.includes("thread_todo_feed");
+      return capabilities.includes("thread_navigation") && capabilities.includes("thread_detail") && capabilities.includes("thread_todo_feed");
     case "agent_notifications":
       // It names only a thread; the notices themselves are read with
       // thread_detail.
@@ -2771,6 +2771,11 @@ export class DesktopFederationRuntime {
   }
 
   async stop(): Promise<void> {
+    this.pendingGatewayMigration = undefined;
+    await this.stopTransport();
+  }
+
+  private async stopTransport(): Promise<void> {
     this.stopping = true;
     const cloneDrain = this.remoteProjectService?.drainClones();
     this.localEventStream.flush();
@@ -2786,7 +2791,6 @@ export class DesktopFederationRuntime {
     this.pwf3Session = undefined;
     this.legacyLinks.clear();
     this.gatewayCheckoutV2 = false;
-    this.pendingGatewayMigration = undefined;
     this.migrationFailed = false;
     this.application?.dispose();
     this.application = undefined;
@@ -5831,7 +5835,9 @@ export class DesktopFederationRuntime {
 
   private async restartNow(): Promise<void> {
     try {
-      await this.stop();
+      // A queued restart can replace the reconnect timer after migration.
+      // Keep its verified trial until the dial, a new invite, reset or shutdown.
+      await this.stopTransport();
       this.shortNames.revive();
       const config = this.readRuntimeConfig();
       this.instanceLabel =
@@ -5952,6 +5958,8 @@ export class DesktopFederationRuntime {
         ? ((envelope.params as FederationMessagingDestinationOperation)?.kind === "request"
           && (envelope.params as { request?: { operation?: string } }).request?.operation === "send_messaging_file"
           ? ["thread_navigation", "file_push"] : ["thread_navigation"])
+        : envelope.method === FEDERATION_THREAD_TODO_METHODS.viewerStart
+        ? ["thread_detail", "environment_actions"]
         : envelope.method === FEDERATION_THREAD_TODO_METHODS.runAction
         ? ["environment_actions"]
         : envelope.method === THREAD_HANDOFF_METHODS.import
@@ -6957,12 +6965,14 @@ export class DesktopFederationRuntime {
     };
     const eligible = !pendingInviteToken;
     const production = this.productionCarrier;
-    const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
+    // Enrollment can negotiate migration on the authenticated legacy link.
+    // Only dialing PWF3 requires enrollment to have already completed.
+    const canMigrate = production?.adaptClient !== undefined && production === this.activeCarrier();
     const { protocolMode = DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT, gatewayUrl: pairingUrl } =
       settingsService.readFederationConfig();
     const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
       ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
-    const trial = canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
+    const trial = eligible && canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
     const proof = savedMigration || trial;
     const migrated = proof ? restoreGatewayMigration(proof,
       gatewayPin(gatewayInstanceId, gatewayPublicKeyPem), gatewayPublicKeyPem, options.peerInstanceId) : undefined;
@@ -10080,6 +10090,8 @@ export class DesktopFederationRuntime {
       && envelope.method === FEDERATION_BACKEND_EVENT_METHOD
       && eventClass !== "star_map") {
       const event = (envelope as FederationBackendEventNotification & typeof envelope).params;
+      if (event.notification.method === "thread/todos/delta"
+        && !this.router?.getConnection(subscription.viaPeerId)?.capabilities.includes("thread_detail")) return false;
       if (!eventMatchesThreadSelection(event as AgentEvent, eventClass,
         selectionForEventClass(subscription, eventClass))) return false;
     }
@@ -10373,6 +10385,8 @@ export class DesktopFederationRuntime {
       // direct connection, or one whose `todo_feed` subscription reached us.
       // A gateway that predates them would not relay them as navigation
       // events, and an older viewer reads To-dos through markers.
+      if (event.notification.method === "thread/todos/delta"
+        && !this.router?.getConnection(subscription.viaPeerId)?.capabilities.includes("thread_detail")) continue;
       if (event.notification.method === "thread/todos/delta"
         && !subscription.eventClasses.has("todo_feed")
         && !this.directPeerAdvertises(subscriberInstanceId, subscription.viaPeerId, "thread_todo_feed")) continue;
@@ -11529,8 +11543,11 @@ function localBackendOperations(
         ...request,
         origin: "manual",
       }, turnInputSource);
+      const turnError = submitted.status === "started"
+        ? getDesktopBackendRegistry().getTurnError(request.backend, request.threadId, submitted.turnId) : undefined;
       return submitted.status === "started"
         ? {
+            ...(turnError ? { turnError } : {}),
             backend: submitted.entry.backend,
             threadId: submitted.entry.threadId,
             turnId: submitted.turnId,

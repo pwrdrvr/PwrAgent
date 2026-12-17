@@ -93,6 +93,16 @@ describe("threadTodoRunRaisesToFullAccess", () => {
 });
 
 describe("withSeenExecutionMode", () => {
+  it("pins inherited access to the remote thread mode the operator saw", () => {
+    const todo: ThreadTodo = {
+      ...handoffTodo(), federationTarget: { scope: "remote", instanceId: "owner" },
+      dispatchDefaults: { thread: { backend: "codex" }, startThroughViewer: true, threadExecutionMode: "auto" },
+    };
+    expect(withSeenExecutionMode(todo, { startOnInstanceId: "viewer" })).toMatchObject({
+      startThroughViewer: true, seenExecutionMode: "inherit", seenSourceExecutionMode: "auto",
+    });
+  });
+
   // The owner compares this with its stored card, so it must be the access
   // of the same copy the gate judged.
   it.each([

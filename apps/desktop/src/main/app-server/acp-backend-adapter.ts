@@ -1,3 +1,4 @@
+import { acpTurnError } from "../acp/acp-turn-error";
 import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
@@ -6245,15 +6246,6 @@ export class AcpBackendAdapter {
             });
           }
         }
-        const errorRecord = typeof error === "object" && error !== null
-          ? (error as { code?: unknown; status?: unknown })
-          : undefined;
-        const errorCode = typeof errorRecord?.code === "number" && Number.isFinite(errorRecord.code)
-          ? errorRecord.code
-          : undefined;
-        const httpStatusCode = typeof errorRecord?.status === "number" && Number.isFinite(errorRecord.status)
-          ? errorRecord.status
-          : undefined;
         await this.emit({
           backend: agent.backendId,
           notification: {
@@ -6266,10 +6258,8 @@ export class AcpBackendAdapter {
                 status: "failed",
                 completedAt: Date.now(),
                 error: {
-                  message: error instanceof Error ? error.message : String(error),
+                  ...acpTurnError(error),
                   ...(quotaHeldUntil !== undefined ? { quotaHeldUntil } : {}),
-                  ...(errorCode !== undefined ? { errorCode } : {}),
-                  ...(httpStatusCode !== undefined ? { httpStatusCode } : {}),
                 },
               },
             },

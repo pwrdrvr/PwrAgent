@@ -283,3 +283,16 @@ it("checks nested values even when the frame discards the decoded tree", () => {
     expect(Pwf3Codec.encode({ ...raw, lane: 2, payload })).toEqual(failure());
   }
 });
+
+it.each([1, 2])("rejects pre-freeze HELLO flight %i in both codec directions", frameType => {
+  const payload = encodeCbor(new Map<number, DetCbor>([
+    [1, 3], [2, "peer"], [3, Buffer.alloc(32)], [4, 0xa8], [5, new Map()], [6, 1], [7, Buffer.alloc(64)],
+  ]));
+  const frame = { lane: 1 as const, streamId: 0, flags: 0, frameType, payload };
+  const error = failure(WireErrorCode.ERR_UNSUPPORTED_VERSION);
+  expect(Pwf3Codec.encode(frame)).toEqual(error);
+  const wire = Pwf3Codec.encode({ ...frame, frameType: 3 });
+  if (!wire.ok) throw new Error("missing test frame");
+  wire.value[7] = frameType;
+  expect(Pwf3Codec.decode(wire.value)).toEqual(error);
+});

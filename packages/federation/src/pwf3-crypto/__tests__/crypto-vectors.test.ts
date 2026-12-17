@@ -60,7 +60,7 @@ it("verifies all 43 cross-implementation crypto vectors against TypeScript and i
     version: 3,
     ephemeral: eC,
     nonce: nC,
-    features: 0x1fn,
+    features: 0x12fn,
     profiles: new Map([[1, 1], [2, 3]]),
     scopes: 0x0fn,
   };
@@ -72,7 +72,7 @@ it("verifies all 43 cross-implementation crypto vectors against TypeScript and i
     version: 3,
     ephemeral: eS,
     nonce: nS,
-    features: 0x0fn,
+    features: 0x12cn,
   };
   const t12 = crypto.transcript(clientInit, serverHeader);
   expect(t12).toEqual(vectors.get("7.transcript_1_2"));

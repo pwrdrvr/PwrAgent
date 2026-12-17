@@ -58,7 +58,7 @@ async function phone({ width = 3, failVault = false } = {}) {
     return { read: async (method, args) => {
       const cursor = Number(args.get(3) ?? 0);
       reads.push([method, cursor]);
-      const list = method === "collection.read";
+      const list = method === "navigation.read";
       const rows = Array.from({ length: width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
         if (!list) return tuple(id, "assistant", id);
@@ -118,7 +118,7 @@ it("does not replay the list's pending refresh on a newly opened thread", async 
   invalidate();
   main.querySelector(".thread").click();
   await tick(600);
-  expect(reads).toEqual([["collection.read", 0], ["thread.readPage", 0]]);
+  expect(reads).toEqual([["navigation.read", 0], ["thread.readPage", 0]]);
 });
 
 it("refreshes an active transcript during a steady stream of invalidations", async () => {

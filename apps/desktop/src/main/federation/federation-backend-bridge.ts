@@ -1771,12 +1771,13 @@ export function registerFederationBackendHandlers(params: {
       const alreadyPaged = response.replay.pagination.supportsPagination;
       const pagedReplay = alreadyPaged
         ? response.replay
-        : pageNormalizedReplay(response.replay, request);
+        : pageNormalizedReplay(response.replay, { ...request, backend: response.backend });
       // Count the response wrapper once. Replacing its JSON null with the
       // replay adds exactly the replay's serialized size minus four bytes.
       const responseWrapperBytes =
         Buffer.byteLength(JSON.stringify({ ...response, replay: null }), "utf8") - 4;
       const replay = fitNormalizedReplayWithinByteBudget({
+        backend: response.backend,
         // `response.backend` rather than `request.backend`: the request field
         // is optional and the remote forwarding path passes it through
         // undefined, while the response always names the backend the owner

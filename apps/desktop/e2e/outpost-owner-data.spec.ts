@@ -1,6 +1,6 @@
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -99,7 +99,7 @@ test("the mounted Node owner keeps one native turn and distinct immutable queued
   } finally { await app?.close(); await outpost.close(); }
 });
 
-async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: string) {
+async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: string, withDestination = false) {
   const outpost = await startOutpostDaemon({ packageRoot: path.resolve(specDir, "../../../packages/pwragent"), capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "turn_queue_pause"] });
   let app: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
   try {
@@ -109,7 +109,23 @@ async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: strin
     const file = path.join(outpost.env.PWRAGENT_TEST_DATA!, `invite-${randomUUID()}.json`);
     await writeFile(file, "{}");
     const invite = JSON.parse((await promisify(execFile)(process.execPath, [outpost.cli, "federation-invite", "--params-file", file], { env: outpost.env })).stdout);
-    app = await launchElectronApp({ secretStorage: "memory", fixturePath: path.join(specDir, "fixtures/smoke/replay.fixture.json") });
+    let fixturePath = path.join(specDir, "fixtures/smoke/replay.fixture.json");
+    if (withDestination) {
+      // The viewer has its own checkout with the same folder name as the Outpost.
+      const data = outpost.env.PWRAGENT_TEST_DATA!;
+      const repo = path.join(data, "viewer", path.basename(outpost.workspace));
+      await mkdir(repo, { recursive: true });
+      const fixture = JSON.parse(await readFile(fixturePath, "utf8"));
+      fixture.steps[0].result.methods.push("thread/start", "turn/start");
+      fixture.steps[1].result[0].linkedDirectories = [{ id: `directory:${repo}`, label: "w", path: repo, kind: "local" }];
+      fixture.steps.push(
+        { id: "start", kind: "response", method: "thread/start", result: { threadId: "review-worker" } },
+        { id: "turn", kind: "response", method: "turn/start", result: { threadId: "review-worker", turnId: "review-turn" } },
+      );
+      fixturePath = path.join(data, "viewer.fixture.json");
+      await writeFile(fixturePath, JSON.stringify(fixture));
+    }
+    app = await launchElectronApp({ secretStorage: "memory", fixturePath });
     await app.window.evaluate(async encoded => {
       await (window as unknown as { pwragent: DesktopApi }).pwragent.importFederationInvite!({ invite: encoded });
     }, invite.invite);
@@ -212,5 +228,68 @@ test("viewer pause, order and held Retry controls act on the mounted owner's que
   } finally {
     if (missing) await rename(displaced, outpost.workspace);
     await app.close(); await outpost.close();
+  }
+});
+
+test("an operator reviews mounted Outpost cards and starts the proposal from To-dos", async ({ startOutpostDaemon }) => {
+  test.skip(process.platform === "win32", "The executable Outpost supports Linux and macOS");
+  test.setTimeout(120_000);
+  const { outpost, app, identity } = await mountOutpost(startOutpostDaemon, "Outpost planning", true);
+  const data = outpost.env.PWRAGENT_TEST_DATA!;
+  const calls = async () => (await readFile(path.join(data, "calls.jsonl"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line));
+  const starts = async () => (await calls()).filter((call) => call.method === "thread/start" && !call.params.ephemeral);
+  const draft = async (args: unknown) => {
+    const text = "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true });
+    const { turnId } = await outpost.client.startTurn({ ...identity, input: [{ type: "text", text }] });
+    await expect.poll(async () => (await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBe(turnId);
+    await writeFile(path.join(data, turnId + ".admitted"), "ready");
+    await expect.poll(async () => (await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBeUndefined();
+  };
+  try {
+    const stack = app.window.getByRole("region", { name: "To-dos for this thread" });
+    const prompt = "Review the release checklist and summarize open questions.";
+    await draft({ title: "Release checklist", items: ["Read notes", "Verify examples"] });
+    await expect(stack).toContainText("Release checklist");
+    await draft({ title: "Review proposal", action: { type: "start_thread", prompt } });
+    await expect(stack).toContainText("1/2");
+    if (!(await stack.getByText("Review proposal", { exact: true }).count())) {
+      await stack.getByRole("button", { name: "Next to-do" }).click();
+    }
+    await stack.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await expect(stack.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
+    await app.window.getByRole("tab", { name: /^To-dos/ }).click();
+    const panel = app.window.getByRole("tabpanel", { name: /^To-dos/ });
+    await expect(panel).toContainText("Release checklist");
+    const proposal = panel.locator(".thread-todo-card").filter({ hasText: "Review proposal" });
+    await proposal.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await expect(proposal.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
+    const machine = "Machine for the new thread";
+    await proposal.getByRole("button", { name: /^Machine for the new thread:/ }).click();
+    await app.window.getByRole("menu", { name: machine }).getByRole("menuitemradio", { checked: false }).click();
+    const model = proposal.getByRole("button", { name: /^Model for the new thread:/ });
+    await model.click();
+    const picker = app.window.getByRole("dialog", { name: "Model for the new thread", exact: true });
+    await picker.getByRole("listbox", { name: "Provider" }).getByRole("option", { name: "OpenAI" }).click();
+    await picker.getByRole("listbox", { name: "Model", exact: true }).getByRole("option", { name: "GPT-5.5", exact: true }).click();
+    await picker.locator('[data-effort="xhigh"]').click();
+    await app.window.keyboard.press("Escape");
+    await expect(model).toHaveAccessibleName(/OpenAI, GPT-5.5, xhigh effort/);
+    expect(await app.getLastStartTurn()).toBeUndefined();
+    await expect(starts()).resolves.toHaveLength(1);
+    await proposal.getByRole("button", { name: "Start thread", exact: true }).click();
+    await expect.poll(() => app.getLastStartTurn()).toMatchObject({
+      model: "gpt-5.5", reasoningEffort: "xhigh", input: [{ type: "text", text: prompt }],
+    });
+    expect(await starts()).toHaveLength(1);
+    await expect.poll(() => outpost.rpc.request({ method: "threadTodos.list", params: { ...identity, status: "done" } }))
+      .toMatchObject({ todos: [{ title: "Review proposal", startedThread: { backend: "codex", threadId: "review-worker" } }] });
+  } catch (error) {
+    console.error(await app.window.getByRole("tabpanel", { name: /^To-dos/ }).ariaSnapshot().catch(() => "Panel closed"));
+    console.error(await app.window.getByRole("dialog", { name: "Model for the new thread" }).allTextContents());
+    throw error;
+  } finally {
+    await app.close();
+    await outpost.close();
   }
 });

@@ -75,6 +75,11 @@ it.each(["EOF", "a rejected read"] as const)("retires a Claude turn when its fir
       }),
     }));
     expect(registry.getActiveTurnForThread(turn)).toBeUndefined();
+    const transcript = await registry.readThread({ backend: "claude", threadId, includeTurns: true });
+    expect(transcript.replay.entries.at(-1)?.turn).toMatchObject({
+      id: turn.turnId, status: "failed",
+      error: { category: "error", message: exit === "EOF" ? "Claude exited before completing the turn." : providerError.message },
+    });
   } finally {
     eof();
     deliverTerminal.resolve();
