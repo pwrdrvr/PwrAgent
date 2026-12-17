@@ -7,7 +7,7 @@ import type { Pwf3Frame } from "../../pwf3/codec";
 import { MobileTranscripts, NativeSubscriptionClient } from "../native-subscriptions-client";
 import { NativeSubscriptionServer } from "../native-subscriptions-server";
 import { ReplayLog } from "../replay-log";
-import { Session } from "../session";
+import { fields, Session } from "../session";
 import { eventFields, eventFrame, handleSubscriptionReply, openParams, subscriptionReset } from "../subscriptions";
 
 const { SUB_OPEN, SUB_RESET, SUB_CLOSE, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
@@ -105,7 +105,7 @@ it("captures a point-in-time projection and replays strictly after it, even duri
   const delivered: string[] = [];
   const expired = vi.fn();
   source.follow(snapshot.cursor, new AbortController().signal, () => source.append(turn("three")),
-    update => delivered.push(update.event.turnId), expired);
+    update => { delivered.push(update.event.turnId); }, expired);
   expect(snapshot).toEqual({ state: ["one"], cursor: { epoch: 7n, seq: 1n } });
   expect(delivered).toEqual(["two", "three"]);
   expect(source.replay(snapshot.cursor)).toMatchObject({ ok: true, value: [{ seq: 2n }, { seq: 3n }] });
@@ -441,8 +441,8 @@ it.each([20, 256])("bounds replay of %i large events without disconnecting", asy
   await opening;
   await tick();
   expect(hop.server.closeCode).toBeUndefined();
-  expect(hop.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(count === 20 ? count : 0);
-  if (count === 256) expect(hop.received.map(f => f.frameType)).toEqual([SUB_RESET, SUB_ACK]);
+  expect(hop.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(count);
+  expect(hop.received.some(f => f.frameType === SUB_RESET)).toBe(false);
   expect(view.current).toEqual(source.snapshot());
 });
 
@@ -549,4 +549,170 @@ it("discards the oldest cold projection and keeps recently evicted cursors", asy
   mobile.background();
   await tick();
   expect(create).toHaveBeenCalledTimes(6);
+});
+
+it("drops queued publications when policy removes interest behind a blocked ACK", async () => {
+  let grants = 3n;
+  const owner = router("A", undefined, () => grants);
+  const source = log();
+  owner.register("phone:C", target, source);
+  const hop = link("C", "A", owner);
+  const { view, failed } = transcript(source);
+  await tick();
+  hop.block();
+  await view.resume(hop.client);
+  await tick();
+  source.append(turn("queued"));
+  grants = 0n;
+  owner.refresh();
+  hop.release();
+  await tick();
+  expect(hop.received.map(f => f.frameType)).toEqual([SUB_ACK, SUB_RESET]);
+  expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+});
+
+it.each(["policy", "detach", "rotate"])("removes only the queued publication invalidated by %s", async cause => {
+  let grants = 3n;
+  const other = { ...thread, threadId: "other" };
+  const owner = new NativeSubscriptionServer({
+    localId: "A",
+    authorize: (_, __, request) => ({
+      caller: "C", grants: (request.scope as ThreadKey).threadId === other.threadId ? 3n : grants,
+    }),
+  });
+  const source = log();
+  const independent = log();
+  owner.register("C", target, source);
+  owner.register("C", { ...target, scope: other }, independent);
+  const hop = link("C", "A", owner);
+  const { view } = transcript(source);
+  const keep = transcript(independent, other).view;
+  await tick();
+  await view.resume(hop.client);
+  await keep.resume(hop.client);
+  await tick();
+  hop.block();
+  independent.append(turn("holds writer"));
+  await tick();
+  source.append(turn("withdrawn"));
+  await tick();
+  if (cause === "policy") {
+    grants = 0n;
+    owner.refresh();
+  } else if (cause === "detach") view.suspend();
+  else source.rotate([]);
+  await tick();
+  independent.append(turn("survives"));
+  hop.release();
+  await tick();
+  expect(view.current?.state).toEqual([]);
+  expect(keep.current).toEqual(independent.snapshot());
+  expect(hop.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(2);
+  expect(hop.server.closeCode).toBeUndefined();
+});
+
+it("paces gateway replay against the blocked downstream writer and returns credit on drain", async () => {
+  const owner = router("A");
+  const last = link("G", "A", owner, router("G"));
+  const first = link("C", "G", router("G", last.client));
+  const source = new ReplayLog<ReturnType<typeof largeTurn>, number>(0, n => n + 1);
+  owner.register("phone:C", target, source);
+  const read = vi.fn(async () => source.snapshot());
+  const view = new NativeSubscriptionClient<number, unknown>({
+    ...target, caller: "C", read, apply: (n, batch) => n + batch.events.length, failed: vi.fn(),
+  });
+  await tick();
+  first.block();
+  const opening = view.resume(first.client);
+  for (let i = 0; i < 256; i++) source.append(largeTurn());
+  await opening;
+  await tick();
+  expect(first.received.map(f => f.frameType)).toEqual([SUB_ACK]);
+  expect(last.received.map(f => f.frameType)).toEqual([SUB_ACK]);
+  first.release();
+  await tick();
+  expect(view.current).toEqual(source.snapshot());
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(last.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(256);
+});
+
+it.each(["queued ACK", "queued batch"])("purges a %s when a gateway route is replaced", async stage => {
+  const owner = router("A");
+  const source = log();
+  owner.register("phone:C", target, source);
+  const original = link("G", "A", owner, router("G"));
+  const alternative = link("G", "A", owner, router("G"));
+  let selected = original.client;
+  const gateway = new NativeSubscriptionServer({
+    localId: "G", routes: () => [selected],
+    authorize: () => ({ caller: "phone:C", grants: 3n }),
+  });
+  const first = link("C", "G", gateway);
+  const { view, failed } = transcript(source);
+  await tick();
+  if (stage === "queued batch") {
+    await view.resume(first.client);
+    await tick();
+  }
+  // Hold an unrelated control write so the next publication sits in the
+  // downstream mux. The old owner must be released before the writer drains.
+  first.block();
+  first.server.send({ lane: 1, frameType: Pwf3FrameType.Control.GRANT_RENEW,
+    streamId: 0, flags: 0, payload: fields(8191n) });
+  await tick();
+  if (stage === "queued ACK") await view.resume(first.client);
+  else source.append(turn("old route"));
+  await tick();
+  expect(original.received.at(-1)?.frameType).toBe(stage === "queued ACK" ? SUB_ACK : EVENT_BATCH);
+  selected = alternative.client;
+  gateway.refresh();
+  await tick();
+  expect(original.sent.at(-1)?.frameType).toBe(SUB_CLOSE);
+  first.release();
+  await tick();
+  expect(first.received.map(f => f.frameType)).toEqual(stage === "queued ACK" ? [SUB_RESET] : [SUB_ACK, SUB_RESET]);
+  expect(failed).toHaveBeenCalledWith(E.ERR_PEER_DISCONNECTED);
+  expect(view.current?.state).toEqual([]);
+  expect(first.server.closeCode).toBeUndefined();
+});
+
+it("expires a paused replay as soon as the next undispatched event is evicted", async () => {
+  const source = log(1);
+  let release!: () => void;
+  const blocked = new Promise<void>(done => { release = done; });
+  const expired = vi.fn();
+  const deliver = vi.fn();
+  source.follow(source.current, new AbortController().signal, () => blocked, deliver, expired);
+  source.append(turn("one"));
+  expect(expired).not.toHaveBeenCalled();
+  source.append(turn("two"));
+  expect(expired).toHaveBeenCalledWith(source.current);
+  release();
+  await blocked;
+  expect(deliver).not.toHaveBeenCalled();
+  expect(expired).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the link alive when simultaneous feeds fill the outbound lane", async () => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const source = new ReplayLog<ReturnType<typeof largeTurn>, number>(0, n => n + 1);
+  owner.register("phone:C", target, source);
+  const failed = vi.fn();
+  const viewers = Array.from({ length: 70 }, () => new NativeSubscriptionClient<number, unknown>({
+    ...target, caller: "C", read: async () => source.snapshot(), apply: n => n + 1, failed,
+  }));
+  await tick();
+  await Promise.all(viewers.map(view => view.resume(hop.client)));
+  await tick();
+  hop.block();
+  source.append(largeTurn(3));
+  await tick();
+  hop.release();
+  await tick();
+  expect(hop.server.closeCode).toBeUndefined();
+  const applied = viewers.filter(view => view.current?.state === 1).length;
+  expect(applied).toBeGreaterThan(0);
+  expect(applied + failed.mock.calls.length).toBe(viewers.length);
+  for (const [code] of failed.mock.calls) expect(code).toBe(E.ERR_OVERLOADED_BUSY);
 });

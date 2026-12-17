@@ -42,6 +42,7 @@ async function simulate(steps: readonly Action[]) {
   const admission = new NativeSubscriptions();
   const owner = { ...common, role: PeerRole.owner, peerRole: PeerRole.client, peer: "C",
     send(frame: Pwf3Frame) { queue.push(frame); },
+    async sendStream(frame: Pwf3Frame) { queue.push(frame); },
   } as unknown as Session;
   const viewer = { ...common, role: PeerRole.client, peerRole: PeerRole.owner, peer: "A",
     send(frame: Pwf3Frame) {

@@ -1,4 +1,4 @@
-import { PWF3_HEADER_BYTES, Pwf3FrameType, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3FrameType, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   getPwf3Operation, PeerRole, validatePwf3Request, validatePwf3StreamItem,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -13,8 +13,6 @@ import {
 } from "./subscriptions";
 
 const { SUB_OPEN, SUB_CLOSE, SUB_ACK, SUB_RESET, EVENT_BATCH } = Pwf3FrameType.EventStream;
-const replayWindowBytes = 512 * 1024;
-const replayFrameLimit = 1024;
 type Source = Pick<ReplayLog<unknown, unknown>, "current" | "follow">;
 
 export interface SubscriptionPolicy {
@@ -148,25 +146,17 @@ export class NativeSubscriptionServer {
     };
     this.checks.add(check);
     signal.addEventListener("abort", stop, { once: true });
-    // Stage the initial owner replay before publishing even the ACK. A
-    // history larger than one Lane 3 stream window needs a new snapshot.
-    // Keep both encoded bytes and frame count bounded for small updates.
-    let initial: Pwf3Frame[] | undefined;
-    let bytes = 0;
     const send = (type: number, value: DetCbor) => {
       if (!check()) return;
       try {
         if (type === EVENT_BATCH) validatePwf3StreamItem(method, params, value, session.features);
         const reply = eventFrame(type, value);
         if (reply.payload.length > 65536) return reset(E.ERR_ITEM_TOO_LARGE);
-        if (initial) {
-          bytes += reply.payload.length + PWF3_HEADER_BYTES;
-          if (bytes > replayWindowBytes || initial.length >= replayFrameLimit) return reset(E.ERR_CURSOR_EXPIRED);
-          initial.push(reply);
-          return;
+        if (type === SUB_RESET) {
+          stop();
+          return session.send(reply);
         }
-        if (type === SUB_RESET) stop();
-        session.send(reply);
+        return session.sendStream(reply).catch(() => reset(E.ERR_PEER_DISCONNECTED));
       } catch {
         reset(E.ERR_INVALID_REQUEST);
       }
@@ -175,15 +165,14 @@ export class NativeSubscriptionServer {
     try {
       if (leg) {
         watchSubscription(leg.next, leg.outgoing, task.signal, (type, fields) => {
-          send(type, new Map(fields).set(1, subId));
+          return send(type, new Map(fields).set(1, subId));
         });
       } else {
-        initial = [];
         source!.follow(resume, task.signal,
           current => send(SUB_ACK, encodeValue(op.responseSchema, { subId, current })),
           ({ epoch, seq, event }) => {
             try {
-              send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
+              return send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
                 subId, epoch, baseSeq: seq - 1n, newSeq: seq, events: [event],
               }));
             } catch {
@@ -191,12 +180,6 @@ export class NativeSubscriptionServer {
             }
           },
           () => reset(E.ERR_CURSOR_EXPIRED));
-        const replay = initial;
-        initial = undefined;
-        for (const reply of replay) {
-          if (task.signal.aborted) break;
-          session.send(reply);
-        }
       }
     } catch {
       reset(E.ERR_INVALID_REQUEST);

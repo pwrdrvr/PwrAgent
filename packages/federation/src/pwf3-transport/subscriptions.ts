@@ -157,7 +157,7 @@ export function subscriptionError(session: Session, sending: boolean, method: st
     responder === PeerRole.gateway ? PeerRole.owner : responder);
 }
 
-type Receiver = (type: number, fields: Map<number, DetCbor>) => void;
+type Receiver = (type: number, fields: Map<number, DetCbor>) => void | Promise<void>;
 interface Link {
   next: number;
   receivers: Map<number, Receiver>;
@@ -167,7 +167,7 @@ const links = new WeakMap<Session, Link>();
 // Share a monotonic allocator between local viewers and forwarded opens.
 // Retired IDs are never recycled within a session.
 export function watchSubscription(session: Session, request: Omit<SubscriptionOpen, "subId">,
-  signal: AbortSignal, receive: (type: number, fields: Map<number, DetCbor>, params: Map<number, DetCbor>) => void) {
+  signal: AbortSignal, receive: (type: number, fields: Map<number, DetCbor>, params: Map<number, DetCbor>) => void | Promise<void>) {
   signal.throwIfAborted();
   session.signal.throwIfAborted();
   let link = links.get(session);
@@ -198,7 +198,7 @@ export function watchSubscription(session: Session, request: Omit<SubscriptionOp
       receivers.delete(subId);
       signal.removeEventListener("abort", stop);
     }
-    receive(type, fields, params);
+    return receive(type, fields, params);
   });
   session.send(frame);
   return params;
@@ -211,6 +211,8 @@ export function handleSubscriptionReply(frame: Pwf3Frame, session: Session) {
   const fields = eventFields(frame);
   const receive = links.get(session)?.receivers.get(fields.get(1) as number);
   if (!receive) return false;
-  receive(frame.frameType, fields);
-  return true;
+  // Session returns inbound credit when its handler settles. A forwarder
+  // holds it until the corresponding downstream write has completed.
+  const pending = receive(frame.frameType, fields);
+  return pending ? pending.then(() => true) : true;
 }

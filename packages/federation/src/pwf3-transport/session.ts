@@ -86,6 +86,11 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
 
 const blobScope = 512n;
 
+function isPublication({ lane, frameType }: Pwf3Frame) {
+  return lane === 3 && (frameType === Pwf3FrameType.EventStream.SUB_ACK
+    || frameType === Pwf3FrameType.EventStream.EVENT_BATCH);
+}
+
 function dataScope({ lane, frameType }: Pwf3Frame) {
   if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
   if (lane === 5) return blobScope;
@@ -399,7 +404,7 @@ export class Session {
   // decision, so competing producers cannot race on a stale readiness check.
   sendStream(frame: Pwf3Frame): Promise<void> {
     return new Promise((resolve, reject) => {
-      if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5
+      if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5 || isPublication(frame)
         || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
       const closed = () => complete(false);
       const complete = (sent: boolean) => {
@@ -417,24 +422,36 @@ export class Session {
   }
 
   private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void) {
-    if (this.closed || !this.tx) return;
+    if (this.closed || !this.tx) return complete?.(false);
     try {
       if (!this.remoteRole && frame.lane !== 1) throw protocol;
       let required = dataScope(frame);
+      let lifetime: AbortSignal | undefined;
       if (frame.lane === 4 && (!this.realtimeAllowed(required)
         || this.streamSignal(required, frame.streamId).aborted)) return complete?.(false);
       if (frame.lane === 3) {
         const map = body(frame);
         const id = uint(map.get(1));
         const policy = this.subscriptions.admit(this, true, frame.frameType, id, map);
-        if (policy === null) return;
-        if (policy?.invalidBatch) return this.send(subscriptionReset(id, E.ERR_INVALID_REQUEST));
+        if (policy === null || (!policy && complete)) return complete?.(false);
+        if (policy?.invalidBatch) {
+          complete?.(false);
+          return this.send(subscriptionReset(id, E.ERR_INVALID_REQUEST));
+        }
         if (policy?.error) {
           void this.notifyError(subscriptionReset(id, policy.error), this.signal).catch(() => this.close(protocol));
           return;
         }
-        if (policy) required = policy.required;
-        else if (frame.frameType === 5) required = 0n;
+        if (policy) {
+          required = policy.required;
+          if (isPublication(frame)) {
+            if (!this.mux.canPublish(frame.payload.length)) {
+              complete?.(false);
+              return this.send(subscriptionReset(id, E.ERR_OVERLOADED_BUSY));
+            }
+            lifetime = policy.signal;
+          }
+        } else if (frame.frameType === 5) required = 0n;
         else if (!this.navigationAllowed(frame, true)) return;
         else if (eventCollection !== undefined) {
           const rule = collectionRule(eventCollection);
@@ -455,7 +472,11 @@ export class Session {
           required = rpc?.required ?? 0n;
         }
       }
-      this.mux.push(frame, this.options.now(), required, complete);
+      this.mux.push(frame, this.options.now(), required, lifetime ? sent => {
+        // Cancellation can expose a smaller frame that already has credit.
+        if (!sent) this.scheduleFlush();
+        complete?.(sent);
+      } : complete, lifetime);
       this.flush();
     } catch (error) {
       this.close(error === flow ? flow : protocol);

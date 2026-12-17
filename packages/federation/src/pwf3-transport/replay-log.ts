@@ -55,50 +55,61 @@ export class ReplayLog<T, S = readonly T[]> {
     this.notify();
   }
 
-  replay(after: ReplayCursor): Pwf3IpcResult<Update<T>[]> {
+  private canReplay(after: ReplayCursor) {
     const { epoch, seq } = this.head.cursor;
-    if (after.epoch !== epoch || after.seq > seq || after.seq < seq - BigInt(this.history.size)) {
-      return failure(E.ERR_CURSOR_EXPIRED);
-    }
+    return after.epoch === epoch && after.seq <= seq && after.seq >= seq - BigInt(this.history.size);
+  }
+
+  replay(after: ReplayCursor): Pwf3IpcResult<Update<T>[]> {
+    if (!this.canReplay(after)) return failure(E.ERR_CURSOR_EXPIRED);
+    const { seq } = this.head.cursor;
     const value: Update<T>[] = [];
     for (let i = after.seq + 1n; i <= seq; i++) value.push(structuredClone(this.history.get(i)!));
     return { ok: true, value };
   }
 
-  // Register before ACK. Pull again after callbacks so even synchronous
-  // appends during ACK/replay cannot overtake the backlog or fall in a gap.
-  follow(after: ReplayCursor, signal: AbortSignal, ack: (cursor: ReplayCursor) => void,
-    deliver: (update: Update<T>) => void, expired: (current: ReplayCursor) => void) {
+  // Register before ACK. Keep one write outstanding and pull its successor
+  // directly from the bounded log. Rotation or eviction invalidates a slow
+  // feed immediately, even while the writer is waiting for credit.
+  follow(after: ReplayCursor, signal: AbortSignal, ack: (cursor: ReplayCursor) => void | Promise<void>,
+    deliver: (update: Update<T>) => void | Promise<void>, expired: (current: ReplayCursor) => void) {
     let sending = false;
     let acknowledged = false;
     const stop = () => {
       this.listeners.delete(pump);
       signal.removeEventListener("abort", stop);
     };
+    const expire = () => {
+      if (!this.listeners.has(pump)) return;
+      stop();
+      expired(this.current);
+    };
+    const resume = () => {
+      sending = false;
+      pump();
+    };
     const pump = () => {
-      if (sending || signal.aborted) return;
+      if (!this.listeners.has(pump)) return;
+      if (!this.canReplay(after)) return expire();
+      if (sending) return;
       sending = true;
-      try {
-        do {
-          const replay = this.replay(after);
-          if (!replay.ok) {
-            stop();
-            expired(this.current);
-            return;
-          }
-          if (!acknowledged) {
-            acknowledged = true;
-            ack(this.current);
-          }
-          for (const update of replay.value) {
-            if (signal.aborted || update.epoch !== this.head.cursor.epoch) break;
-            after = update;
-            deliver(update);
-          }
-        } while (!signal.aborted && (after.epoch !== this.head.cursor.epoch || after.seq !== this.head.cursor.seq));
-      } finally {
-        sending = false;
+      while (this.listeners.has(pump)) {
+        let pending: void | Promise<void>;
+        if (!acknowledged) {
+          acknowledged = true;
+          pending = ack(this.current);
+        } else {
+          if (after.seq === this.head.cursor.seq) break;
+          const update = this.history.get(after.seq + 1n)!;
+          after = update;
+          pending = deliver(structuredClone(update));
+        }
+        if (pending) {
+          void pending.then(resume, expire);
+          return;
+        }
       }
+      sending = false;
     };
     if (signal.aborted) return;
     this.listeners.add(pump);
