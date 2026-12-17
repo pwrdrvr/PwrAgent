@@ -150,6 +150,30 @@
       }
     },
     {
+      "name": "collection.RangeUnchanged",
+      "hex": "a50102025820000000000000000000000000000000000000000000000000000000000000000003a2010702090458200000000000000000000000000000000000000000000000000000000000000000074109",
+      "expected": {
+        "kind": 2,
+        "collectionRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        },
+        "rangeRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "nextCursor": {
+          "bytes": "09"
+        }
+      }
+    },
+    {
       "name": "thread.describe",
       "hex": "a201a20161740265636f64657802f5",
       "expected": {
@@ -417,7 +441,7 @@
     },
     {
       "name": "resource.prepare",
-      "hex": "a8016675706c6f6164025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06190384076a74687265616446696c6508a20161740265636f646578",
+      "hex": "a8016675706c6f6164025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06190384076a74687265616446696c6508a2016674687265616402a20161740265636f646578",
       "expected": {
         "direction": "upload",
         "length": {
@@ -433,9 +457,54 @@
           "uint64": "900"
         },
         "target": {
-          "threadId": "t",
-          "backend": "codex"
+          "kind": "thread",
+          "thread": {
+            "threadId": "t",
+            "backend": "codex"
+          }
         }
+      }
+    },
+    {
+      "name": "resource.prepare.project",
+      "hex": "a40168646f776e6c6f6164026866696c6550756c6c03a2016770726f6a65637402617004a101696e6f7465732e747874",
+      "expected": {
+        "direction": "download",
+        "purpose": "filePull",
+        "target": {
+          "kind": "project",
+          "projectKey": "p"
+        },
+        "selector": {
+          "path": "notes.txt"
+        }
+      }
+    },
+    {
+      "name": "search.content.project",
+      "hex": "a301a2016770726f6a6563740261700261710301",
+      "expected": {
+        "scope": {
+          "kind": "project",
+          "projectKey": "p"
+        },
+        "query": "q",
+        "limit": 1
+      }
+    },
+    {
+      "name": "search.content.thread",
+      "hex": "a301a2016674687265616402a2016770726f6a6563740261700261710301",
+      "expected": {
+        "scope": {
+          "kind": "thread",
+          "thread": {
+            "threadId": "project",
+            "backend": "p"
+          }
+        },
+        "query": "q",
+        "limit": 1
       }
     },
     {

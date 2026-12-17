@@ -60,6 +60,9 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
   }
   add("collection.Delta", collectionResponse(compactRow), delta);
   add("collection.Delta.zero", collectionResponse(compactRow), { ...delta, totalHint: 0 });
+  add("collection.RangeUnchanged", collectionResponse(compactRow), {
+    kind: 2, collectionRev: zero, snapshot, rangeRev: zero, nextCursor: Uint8Array.of(9),
+  });
   add("thread.describe", describe, { thread, viewOnly: true });
   add("thread.detail", detail, {
     thread, header: { threadId: "t", workspaceCount: 0, inline: [], manifest: new Map() }, snapshot,
@@ -92,7 +95,15 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
     }
   }
   add("resource.prepare", request("resource.prepare"), {
-    direction: "upload", ...file, requestedLifetime: 900n, target: thread,
+    direction: "upload", ...file, requestedLifetime: 900n, target: { kind: "thread", thread },
+  });
+  const project = { kind: "project", projectKey: "p" };
+  add("resource.prepare.project", request("resource.prepare"), {
+    direction: "download", purpose: "filePull", target: project, selector: { path: "notes.txt" },
+  });
+  add("search.content.project", request("search.content"), { scope: project, query: "q", limit: 1 });
+  add("search.content.thread", request("search.content"), {
+    scope: { kind: "thread", thread: { threadId: "project", backend: "p" } }, query: "q", limit: 1,
   });
   add("resource.commit", request("resource.commit"), { ref });
   add("ResourceRef", resourceRef, ref);

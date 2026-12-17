@@ -91,6 +91,12 @@ const project = row({ kind: lit("project"), projectKey: id });
 const ownerTarget = row({ owner: peer });
 const directory = row({ dirId: id });
 const threadScope = row({ kind: lit("thread"), thread: threadKey });
+// A bare ThreadKey can contain any two strings, including ["project", "p"].
+// Keep the exact pair inside the thread variant wherever target types mix.
+const searchTargets = [["thread", threadScope], ["project", project]] as const;
+const resourceTarget = tagged("kind", 1, [
+  ...searchTargets, ["owner", row({ kind: lit("owner"), owner: peer })],
+]);
 const workScope = union(threadScope, project, row({ kind: lit("feed"), feedId: id }));
 const route = refine(row({
   destination: peer, path: array(peer, 8, 1), effectiveScopeMask: scopes, delegatedCaller: opt(id),
@@ -112,10 +118,10 @@ const status = row({
 const prepare = tagged("direction", 1, [
   ["upload", row({
     direction: lit("upload"), ...resourceMetadata, requestedLifetime: u64,
-    purpose: uploadPurpose, target: union(threadKey, project, ownerTarget),
+    purpose: uploadPurpose, target: resourceTarget,
   })],
   ["download", row({
-    direction: lit("download"), purpose: downloadPurpose, target: union(threadKey, project, ownerTarget),
+    direction: lit("download"), purpose: downloadPurpose, target: resourceTarget,
     selector: union(row({ path: id }), row({ turnId: id, itemId: id })),
   })],
 ]);
@@ -213,7 +219,9 @@ export function collectionResponse<T>(item: Schema<T>) {
   const ops = array(union(pair(lit(1), u16), pair(lit(2), item)), 200);
   return tagged("kind", 1, [
     [1, row({ kind: lit(1), ...base })],
-    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor })],
+    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor }, {
+      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7,
+    })],
     [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta })],
     [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta })],
   ]);
@@ -224,7 +232,8 @@ const header = refine(row({
   workspaceCount: u16, inline: array(gitSummary, 16), manifest: dictionary(row({ count: u32, rev: digest }), 13),
 }), "inline subset", h => h.inline.length <= h.workspaceCount);
 export const describe = row({ thread: threadKey, viewOnly: bool });
-export const detail = row({ thread: threadKey, header, snapshot: replayCursor });
+export const detail = refine(row({ thread: threadKey, header, snapshot: replayCursor }),
+  "matching header thread", v => v.header.threadId === v.thread.threadId);
 export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor),
 }), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
@@ -273,14 +282,6 @@ const flag = row({ enabled: bool });
 function query(profileId: ProfileId, mask: bigint) {
   return <S, T>(selector: Schema<S>, result: Schema<T>) => ({ profileId, mask, selector, result });
 }
-const nav = query(1, 1n);
-const metadata = query(2, 1n);
-const sensitive = query(2, 3n);
-const git = query(5, 17n);
-const messaging = query(7, 2048n);
-const production = query(8, 1024n);
-const research = query(9, 3n);
-const admin = query(1, 4096n);
 const terminalScope = row({ sessionId: id, lease: id });
 const terminalState = row({
   sessionId: id, state: one("attached", "detached", "exit", "interrupted"), exitCode: opt(u32),
@@ -293,77 +294,90 @@ function atomic<T>(typedState: Schema<T>) {
   return row({ typedState, snapshot: replayCursor });
 }
 
-export const queries = {
-  "directory.roots": nav(listing, list(named)),
-  "directory.browse": nav(row({ path: id, ...page }), list(file)),
-  "directory.launchpad": nav(directory, row({ command: label, path: id })),
-  "thread.admission": metadata(threadKey, state),
-  "thread.skills": metadata(threadPage, list(named)),
-  "thread.backends": metadata(listing, list(named)),
-  "model.recents": metadata(listing, list(model)),
-  "usage.activity": sensitive(threadPage, list(totals)),
-  "usage.pricing": sensitive(threadKey, totals),
-  "usage.analysis": sensitive(threadKey, totals),
-  "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32 }), row({ text: body, end: bool })),
-  "tools.history": sensitive(threadPage, list(row({ tool: id, calls: u32, tokens: u64 }))),
-  "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
-  "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
-  "mcp.connections": sensitive(listing, list(state)),
-  "mcp.threadConnections": sensitive(threadPage, list(state)),
-  "mcp.describe": sensitive(threadPage, list(named)),
-  "mcp.app": sensitive(row({ appId: id }), named),
-  "mcp.servers": sensitive(threadPage, list(named)),
-  "agent.memory": sensitive(threadKey, row({ text: body, revision })),
-  "files.recent": sensitive(threadPage, list(file)),
-  "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
-  "git.forge": git(projectPage, list(pr)),
-  "git.preflight": git(pull, row({ head: id, base: id, mergeable: bool, checksPassed: bool })),
-  "git.heldWakes": git(projectPage, list(state)),
-  "git.drift": git(directory, row({ expected: id, actual: id })),
-  "git.plan": git(directory, list(file)),
-  "git.pullRequests": git(threadPage, list(pr)),
-  "git.status": git(directory, atomic(gitSummary)),
-  "git.workingState": git(threadPage, list(gitSummary)),
-  "git.commits": git(row({ dirId: id, ...page }), list(commit)),
-  "git.diff": git(row({ dirId: id, base: id, head: id, ...page }), list(row({ path: id, patch: body }))),
-  "git.lock": git(directory, row({ holder: opt(threadKey), revision })),
-  "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
-  "pty.list": query(10, 64n)(listing, list(pty)),
-  "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-  "tcp.services": query(11, 128n)(listing, list(row({ serviceId: id, name: id, port: positive }))),
-  "messaging.pdf": messaging(destination, flag),
-  "messaging.platforms": messaging(listing, list(state)),
-  "messaging.destinations": messaging(listing, list(destination)),
-  "messaging.binding": messaging(destination, state),
-  "admin.workspace": admin(directory, flag),
-  "admin.applications": admin(listing, list(named)),
-  "admin.capture": admin(empty, state),
-  "admin.load": admin(empty, row({ busy: u16, capacity: u16 })),
-  "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
-  "admin.update": admin(ownerTarget, atomic(lifecycle)),
-  "admin.hostPolicy": admin(empty, policy),
-  "admin.peers": admin(listing, list(access)),
-  "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
-  "factory.items": production(projectPage, list(factory)),
-  "factory.prStates": production(projectPage, list(pr)),
-  "factory.projects": production(listing, list(named)),
-  "factory.policies": production(projectPage, list(policy)),
-  "todo.review": query(3, 1n)(workScope, list(review)),
-  "todo.environment": query(3, 1n)(threadKey, state),
-  "todo.autoFix": query(3, 1n)(threadKey, policy),
-  "operator.requests": sensitive(row({ thread: threadKey, filter: one("all", "pending", "dismissed"), ...page }), list(notification)),
-  "notifications.snapshot": sensitive(threadPage, list(notification)),
-  "research.snapshot": research(run, atomic(state)),
-  "research.changes": research(row({ runId: id, since: u64, ...page }), list(researchItem)),
-  "research.events": research(row({ runId: id, ...page }), list(state)),
-  "research.search": research(row({ runId: id, query: id, ...page }), list(researchItem)),
-  "research.readItem": research(row({ runId: id, itemId: id }), researchItem),
-  "research.harnessStatus": research(run, state),
-  "research.harnessCheck": research(run, policy),
-  "research.listMathosSwarms": research(listing, list(named)),
-  "checkout.discovery": query(12, 1024n)(listing, list(named)),
-  "checkout.status": query(12, 1024n)(allocation, state),
-};
+function buildQueries() {
+  const nav = query(1, 1n);
+  const metadata = query(2, 1n);
+  const sensitive = query(2, 3n);
+  const git = query(5, 17n);
+  const messaging = query(7, 2048n);
+  const production = query(8, 1024n);
+  const research = query(9, 3n);
+  const admin = query(1, 4096n);
+
+  return {
+    "directory.roots": nav(listing, list(named)),
+    "directory.browse": nav(row({ path: id, ...page }), list(file)),
+    "directory.launchpad": nav(directory, row({ command: label, path: id })),
+    "thread.admission": metadata(threadKey, state),
+    "thread.skills": metadata(threadPage, list(named)),
+    "thread.backends": metadata(listing, list(named)),
+    "model.recents": metadata(listing, list(model)),
+    "usage.activity": sensitive(threadPage, list(totals)),
+    "usage.pricing": sensitive(threadKey, totals),
+    "usage.analysis": sensitive(threadKey, totals),
+    "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32 }), row({ text: body, end: bool })),
+    "tools.history": sensitive(threadPage, list(row({ tool: id, calls: u32, tokens: u64 }))),
+    "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
+    "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
+    "mcp.connections": sensitive(listing, list(state)),
+    "mcp.threadConnections": sensitive(threadPage, list(state)),
+    "mcp.describe": sensitive(threadPage, list(named)),
+    "mcp.app": sensitive(row({ appId: id }), named),
+    "mcp.servers": sensitive(threadPage, list(named)),
+    "agent.memory": sensitive(threadKey, row({ text: body, revision })),
+    "files.recent": sensitive(threadPage, list(file)),
+    "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
+    "git.forge": git(projectPage, list(pr)),
+    "git.preflight": git(pull, row({ head: id, base: id, mergeable: bool, checksPassed: bool })),
+    "git.heldWakes": git(projectPage, list(state)),
+    "git.drift": git(directory, row({ expected: id, actual: id })),
+    "git.plan": git(directory, list(file)),
+    "git.pullRequests": git(threadPage, list(pr)),
+    "git.status": git(directory, atomic(gitSummary)),
+    "git.workingState": git(threadPage, list(gitSummary)),
+    "git.commits": git(row({ dirId: id, ...page }), list(commit)),
+    "git.diff": git(row({ dirId: id, base: id, head: id, ...page }), list(row({ path: id, patch: body }))),
+    "git.lock": git(directory, row({ holder: opt(threadKey), revision })),
+    "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
+    "pty.list": query(10, 64n)(listing, list(pty)),
+    "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
+    "tcp.services": query(11, 128n)(listing, list(row({ serviceId: id, name: id, port: positive }))),
+    "messaging.pdf": messaging(destination, flag),
+    "messaging.platforms": messaging(listing, list(state)),
+    "messaging.destinations": messaging(listing, list(destination)),
+    "messaging.binding": messaging(destination, state),
+    "admin.workspace": admin(directory, flag),
+    "admin.applications": admin(listing, list(named)),
+    "admin.capture": admin(empty, state),
+    "admin.load": admin(empty, row({ busy: u16, capacity: u16 })),
+    "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
+    "admin.update": admin(ownerTarget, atomic(lifecycle)),
+    "admin.hostPolicy": admin(empty, policy),
+    "admin.peers": admin(listing, list(access)),
+    "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
+    "factory.items": production(projectPage, list(factory)),
+    "factory.prStates": production(projectPage, list(pr)),
+    "factory.projects": production(listing, list(named)),
+    "factory.policies": production(projectPage, list(policy)),
+    "todo.review": query(3, 1n)(workScope, list(review)),
+    "todo.environment": query(3, 1n)(threadKey, state),
+    "todo.autoFix": query(3, 1n)(threadKey, policy),
+    "operator.requests": sensitive(row({ thread: threadKey, filter: one("all", "pending", "dismissed"), ...page }), list(notification)),
+    "notifications.snapshot": sensitive(threadPage, list(notification)),
+    "research.snapshot": research(run, atomic(state)),
+    "research.changes": research(row({ runId: id, since: u64, ...page }), list(researchItem)),
+    "research.events": research(row({ runId: id, ...page }), list(state)),
+    "research.search": research(row({ runId: id, query: id, ...page }), list(researchItem)),
+    "research.readItem": research(row({ runId: id, itemId: id }), researchItem),
+    "research.harnessStatus": research(run, state),
+    "research.harnessCheck": research(run, policy),
+    "research.listMathosSwarms": research(listing, list(named)),
+    "checkout.discovery": query(12, 1024n)(listing, list(named)),
+    "checkout.status": query(12, 1024n)(allocation, state),
+  };
+}
+
+export const queries = /* @__PURE__ */ buildQueries();
 
 type QueryTag = keyof typeof queries;
 function queryRequest<K extends QueryTag>(tag: K) {
@@ -391,203 +405,210 @@ function command(profileId: ProfileId, mask: bigint) {
   }
   return define;
 }
-const place = command(1, 8n);
-const manage = command(2, 8n);
-const submit = command(2, 7n);
-const operate = command(2, 4n);
-const todos = command(3, 8n);
-const writeGit = command(5, 32n);
-const schedule = command(6, 8n);
-const deliver = command(7, 2048n);
-const build = command(8, 1024n);
-const investigate = command(9, 1028n);
-const shell = command(10, 64n);
-const forward = command(11, 128n);
-const checkout = command(12, 1024n);
-const host = command(1, 4096n);
 
-const expected = { expectedTurnId: id };
-const message = { input: body, resources: opt(resources) };
-const turnInput = row({ ...message, queuePolicy: one("reject", "queue") });
-const queued = { queueEntryId: id, expectedRevision: revision };
-const scheduled = { actionId: id, expectedRevision: revision };
-const scheduleTarget = tagged("kind", 1, [
-  ["thread", row({ kind: lit("thread"), ...message })],
-  ["prReview", row({ kind: lit("prReview"), pull })],
-  ["extendedReview", row({ kind: lit("extendedReview"), instructions: body })],
-]);
-const approval = row({ ...expected, requestId: id, decision: one("approve", "decline", "cancel") });
-const branch = row({ branch: id, expectedHead: id });
-const move = row({ dirId: id, destination: id, expectedHead: id });
-const work = row({ runId: id, itemId: id, revision });
-const todoAction = { itemId: id, revision };
-const request = row({ requestId: id });
-const action = row({ actionId: id });
-const setting = row({ name: id, value: union(id, bool, u32) });
-const order = row({ threads: array(threadKey, 200), revision });
-const binding = { lease: id, streamId: integer(1, 0xffffffff) };
-const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
+const bindingId = integer(1, 0x7fffffff);
 
-export const commands = {
-  "directory.register": place(ownerTarget, row({ path: id, name: label }), directory),
-  "directory.remove": place(directory, changed),
-  "directory.archive": place(directory, changed),
-  "directory.seen": place(directory, changed),
-  "attention.release": place(ownerTarget, row({ lease: id })),
-  "thread.create": manage(ownerTarget, row({ backend: id, projectKey: opt(id), model: opt(id), title: opt(label) }), threadKey),
-  "thread.fork": manage(threadKey, row({ turnId: opt(id), title: opt(label) }), threadKey),
-  "thread.archive": manage(threadKey, changed),
-  "thread.restore": manage(threadKey, changed),
-  "thread.undoArchive": manage(threadKey, request),
-  "thread.rename": manage(threadKey, row({ title: label })),
-  "thread.seen": manage(threadKey, row({ seq: u64 })),
-  "thread.reaction": manage(threadKey, row({ reaction: label })),
-  "thread.lock": manage(threadKey, flag),
-  "thread.hibernate": manage(threadKey, flag),
-  "thread.pin": manage(threadKey, flag),
-  "thread.settle": manage(threadKey, flag),
-  "directory.settle": manage(directory, changed),
-  "thread.snooze": manage(threadKey, row({ until: u64 })),
-  "thread.undoPlacement": manage(threadKey, request),
-  "thread.reorderPins": manage(project, order),
-  "directory.pin": manage(directory, flag),
-  "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision })),
-  "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey })),
-  "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
-  "thread.order": manage(threadKey, order),
-  "thread.collapse": manage(threadKey, flag),
-  "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
-  "turn.steer": submit(threadKey, row({ ...message, ...expected, fallback: one("none", "queue", "start") }), row({ turnId: id })),
-  "turn.queue": submit(threadKey, row(message), row({ queueEntryId: id })),
-  "turn.restart": operate(threadKey, row(expected)),
-  "queue.edit": operate(threadKey, row({ ...queued, ...message })),
-  "queue.cancel": operate(threadKey, row(queued)),
-  "queue.release": operate(threadKey, row(queued)),
-  "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
-  "queue.pause": operate(threadKey, row({ ...queued, paused: bool })),
-  "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry") })),
-  "review.start": operate(threadKey, row({ ...expected, instructions: body })),
-  "review.pr": operate(threadKey, row({ ...expected, pull })),
-  "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id })),
-  "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination })),
-  "turn.control": operate(threadKey, row({ ...expected, action: one("pause", "resume", "stop") })),
-  "turn.interrupt": operate(threadKey, row(expected)),
-  "agent.stop": operate(threadKey, row({ ...expected, agentId: id })),
-  "agent.dismissFailed": operate(threadKey, row(expected)),
-  "thread.compact": operate(threadKey, row(expected)),
-  "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
-  "thread.undoRewind": operate(threadKey, request),
-  "schedule.upsert": schedule(threadKey, row({
-    existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget,
-  }), action),
-  "schedule.cancel": schedule(threadKey, row(scheduled)),
-  "schedule.run": schedule(threadKey, row(scheduled)),
-  "mcp.configure": manage(threadKey, row({ connections: array(id, 100) })),
-  "execution.set": manage(threadKey, row({ mode: id })),
-  "execution.queue": manage(threadKey, row({ mode: id, ...expected })),
-  "execution.cancel": manage(threadKey, request),
-  "runtime.option": manage(threadKey, setting),
-  "thread.agent": manage(threadKey, row({ agentId: id })),
-  "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
-  "thread.tokenMiser": manage(threadKey, flag),
-  "thread.jobMonitor": manage(threadKey, flag),
-  "thread.model": manage(threadKey, model),
-  "model.record": manage(ownerTarget, model),
-  "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64) })),
-  "approval.decide": operate(threadKey, approval),
-  "approval.guardian": operate(threadKey, approval),
-  "environment.continue": operate(threadKey, action),
-  "environment.acknowledge": operate(threadKey, action),
-  "environment.run": operate(threadKey, action),
-  "environment.stop": operate(threadKey, action),
-  "environment.set": manage(threadKey, row({ environmentId: id })),
-  "launchpad.ensure": manage(directory, empty),
-  "directory.attach": manage(threadKey, directory),
-  "directory.detach": manage(threadKey, directory),
-  "launchpad.materialize": manage(directory, changed),
-  "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision })),
-  "files.record": manage(threadKey, row({ files: array(file, 100) })),
-  "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
-  "git.cancelClone": writeGit(project, request),
-  "git.detach": writeGit(threadKey, pull),
-  "git.autoDispatch": writeGit(pull, flag),
-  "git.cancelDispatch": writeGit(pull, request),
-  "git.dispatch": writeGit(pull, row({ expectedHead: id })),
-  "git.watch": writeGit(pull, flag),
-  "git.automation": writeGit(project, policy),
-  "git.resolveWake": writeGit(project, row({ wakeId: id, decision: one("resume", "dismiss") })),
-  "git.squashMerge": writeGit(pull, row({ expectedHead: id, expectedBase: id, strategy: lit("squash") }), row({ sha: id })),
-  "git.expectedBranch": writeGit(directory, branch),
-  "git.retainDrift": writeGit(directory, branch),
-  "git.switch": writeGit(directory, branch),
-  "git.draft": writeGit(directory, branch, row({ message: body })),
-  "git.commitPush": writeGit(directory, row({ expectedHead: id, message: body, branch: id })),
-  "git.handoff": writeGit(threadKey, move),
-  "git.newWorktree": writeGit(threadKey, move),
-  "git.recreate": writeGit(threadKey, move),
-  "git.moveMain": writeGit(threadKey, move),
-  "git.remove": writeGit(threadKey, row({ dirId: id, lease: id })),
-  "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id) }), pty),
-  "pty.resize": shell(terminal, row({ ...binding, ...size })),
-  "pty.detach": shell(terminal, row(binding)),
-  "pty.reattach": shell(terminal, row({ ...binding, lastOutputSeq: u64 }), snapshot),
-  "pty.close": shell(terminal, row({ lease: id })),
-  "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
-  "tcp.renew": forward(service, lease, lease),
-  "tcp.release": forward(service, lease),
-  "tcp.open": forward(service, tcpBinding, tcpBinding),
-  "tcp.close": forward(service, tcpBinding),
-  "tcp.remove": forward(service, lease),
-  "dependency.write": command(4, 8n)(threadKey, row({ action: one("upsert", "remove"), edge, revision })),
-  "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
-  "todo.review": todos(workScope, review),
-  "todo.resolve": todos(workScope, row(todoAction)),
-  "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
-  "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
-  "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
-  "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
-  "todo.action": todos(workScope, row({ ...todoAction, actionId: id })),
-  "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
-  "todo.disarm": todos(workScope, row(todoAction)),
-  "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),
-  "todo.ack": todos(row({ feedId: id }), row({ seq: u64 })),
-  "operator.reply": operate(threadKey, row({ requestId: id, text: body })),
-  "notifications.seen": operate(threadKey, request),
-  "notifications.dismiss": operate(threadKey, request),
-  "notifications.manage": operate(threadKey, row({ requestId: id, enabled: bool })),
-  "handoff.prepare": manage(threadKey, row({ destination: peer }), ref),
-  "handoff.send": manage(threadKey, row({ destination: peer, resources })),
-  "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
-  "messaging.deliver": deliver(destination, row(message)),
-  "messaging.upload": deliver(destination, ref),
-  "factory.step": build(project, factory),
-  "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
-  "factory.continuation": build(threadKey, row({ factory, enabled: bool })),
-  "factory.autopilot": build(project, policy),
-  "factory.refinery": build(project, row({ factory, assignee: peer })),
-  "research.work": investigate(run, work),
-  "research.prepare": investigate(run, row({ instructions: body })),
-  "research.withdraw": investigate(run, work),
-  "research.update": investigate(run, researchItem),
-  "research.harnessStart": investigate(run, model),
-  "research.harnessReconcile": investigate(run, work),
-  "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer }), allocation),
-  "checkout.extend": checkout(allocation, row({ expiry: u64 }), allocation),
-  "checkout.release": checkout(allocation, empty),
-  "checkout.cancel": checkout(ownerTarget, request),
-  "checkout.delegate": checkout(allocation, row({ delegate: peer }), allocation),
-  "admin.reloadMcp": host(ownerTarget, empty),
-  "admin.launch": host(ownerTarget, row({ applicationId: id })),
-  "admin.trust": host(project, flag),
-  "admin.icon": host(ownerTarget, row({ icon: id })),
-  "admin.name": host(ownerTarget, row({ shortName: id })),
-  "admin.intake": host(ownerTarget, row({ peerId: peer })),
-  "admin.peerPolicy": host(ownerTarget, access),
-  "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
-  "outpost.modelSync": host(ownerTarget, model),
-  "outpost.update": host(ownerTarget, row({ version: id })),
-  "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
-};
+function buildCommands() {
+  const place = command(1, 8n);
+  const manage = command(2, 8n);
+  const submit = command(2, 7n);
+  const operate = command(2, 4n);
+  const todos = command(3, 8n);
+  const writeGit = command(5, 32n);
+  const schedule = command(6, 8n);
+  const deliver = command(7, 2048n);
+  const build = command(8, 1024n);
+  const investigate = command(9, 1028n);
+  const shell = command(10, 64n);
+  const forward = command(11, 128n);
+  const checkout = command(12, 1024n);
+  const host = command(1, 4096n);
+
+  const expected = { expectedTurnId: id };
+  const message = { input: body, resources: opt(resources) };
+  const turnInput = row({ ...message, queuePolicy: one("reject", "queue") });
+  const queued = { queueEntryId: id, expectedRevision: revision };
+  const scheduled = { actionId: id, expectedRevision: revision };
+  const scheduleTarget = tagged("kind", 1, [
+    ["thread", row({ kind: lit("thread"), ...message })],
+    ["prReview", row({ kind: lit("prReview"), pull })],
+    ["extendedReview", row({ kind: lit("extendedReview"), instructions: body })],
+  ]);
+  const approval = row({ ...expected, requestId: id, decision: one("approve", "decline", "cancel") });
+  const branch = row({ branch: id, expectedHead: id });
+  const move = row({ dirId: id, destination: id, expectedHead: id });
+  const work = row({ runId: id, itemId: id, revision });
+  const todoAction = { itemId: id, revision };
+  const request = row({ requestId: id });
+  const action = row({ actionId: id });
+  const setting = row({ name: id, value: union(id, bool, u32) });
+  const order = row({ threads: array(threadKey, 200), revision });
+  const binding = { lease: id, streamId: bindingId };
+  const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
+
+  return {
+    "directory.register": place(ownerTarget, row({ path: id, name: label }), directory),
+    "directory.remove": place(directory, changed),
+    "directory.archive": place(directory, changed),
+    "directory.seen": place(directory, changed),
+    "attention.release": place(ownerTarget, row({ lease: id })),
+    "thread.create": manage(ownerTarget, row({ backend: id, projectKey: opt(id), model: opt(id), title: opt(label) }), threadKey),
+    "thread.fork": manage(threadKey, row({ turnId: opt(id), title: opt(label) }), threadKey),
+    "thread.archive": manage(threadKey, changed),
+    "thread.restore": manage(threadKey, changed),
+    "thread.undoArchive": manage(threadKey, request),
+    "thread.rename": manage(threadKey, row({ title: label })),
+    "thread.seen": manage(threadKey, row({ seq: u64 })),
+    "thread.reaction": manage(threadKey, row({ reaction: label })),
+    "thread.lock": manage(threadKey, flag),
+    "thread.hibernate": manage(threadKey, flag),
+    "thread.pin": manage(threadKey, flag),
+    "thread.settle": manage(threadKey, flag),
+    "directory.settle": manage(directory, changed),
+    "thread.snooze": manage(threadKey, row({ until: u64 })),
+    "thread.undoPlacement": manage(threadKey, request),
+    "thread.reorderPins": manage(project, order),
+    "directory.pin": manage(directory, flag),
+    "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision })),
+    "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey })),
+    "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
+    "thread.order": manage(threadKey, order),
+    "thread.collapse": manage(threadKey, flag),
+    "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
+    "turn.steer": submit(threadKey, row({ ...message, ...expected, fallback: one("none", "queue", "start") }), row({ turnId: id })),
+    "turn.queue": submit(threadKey, row(message), row({ queueEntryId: id })),
+    "turn.restart": operate(threadKey, row(expected)),
+    "queue.edit": operate(threadKey, row({ ...queued, ...message })),
+    "queue.cancel": operate(threadKey, row(queued)),
+    "queue.release": operate(threadKey, row(queued)),
+    "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
+    "queue.pause": operate(threadKey, row({ ...queued, paused: bool })),
+    "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry") })),
+    "review.start": operate(threadKey, row({ ...expected, instructions: body })),
+    "review.pr": operate(threadKey, row({ ...expected, pull })),
+    "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id })),
+    "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination })),
+    "turn.control": operate(threadKey, row({ ...expected, action: one("pause", "resume", "stop") })),
+    "turn.interrupt": operate(threadKey, row(expected)),
+    "agent.stop": operate(threadKey, row({ ...expected, agentId: id })),
+    "agent.dismissFailed": operate(threadKey, row(expected)),
+    "thread.compact": operate(threadKey, row(expected)),
+    "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
+    "thread.undoRewind": operate(threadKey, request),
+    "schedule.upsert": schedule(threadKey, row({
+      existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget,
+    }), action),
+    "schedule.cancel": schedule(threadKey, row(scheduled)),
+    "schedule.run": schedule(threadKey, row(scheduled)),
+    "mcp.configure": manage(threadKey, row({ connections: array(id, 100) })),
+    "execution.set": manage(threadKey, row({ mode: id })),
+    "execution.queue": manage(threadKey, row({ mode: id, ...expected })),
+    "execution.cancel": manage(threadKey, request),
+    "runtime.option": manage(threadKey, setting),
+    "thread.agent": manage(threadKey, row({ agentId: id })),
+    "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
+    "thread.tokenMiser": manage(threadKey, flag),
+    "thread.jobMonitor": manage(threadKey, flag),
+    "thread.model": manage(threadKey, model),
+    "model.record": manage(ownerTarget, model),
+    "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64) })),
+    "approval.decide": operate(threadKey, approval),
+    "approval.guardian": operate(threadKey, approval),
+    "environment.continue": operate(threadKey, action),
+    "environment.acknowledge": operate(threadKey, action),
+    "environment.run": operate(threadKey, action),
+    "environment.stop": operate(threadKey, action),
+    "environment.set": manage(threadKey, row({ environmentId: id })),
+    "launchpad.ensure": manage(directory, empty),
+    "directory.attach": manage(threadKey, directory),
+    "directory.detach": manage(threadKey, directory),
+    "launchpad.materialize": manage(directory, changed),
+    "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision })),
+    "files.record": manage(threadKey, row({ files: array(file, 100) })),
+    "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
+    "git.cancelClone": writeGit(project, request),
+    "git.detach": writeGit(threadKey, pull),
+    "git.autoDispatch": writeGit(pull, flag),
+    "git.cancelDispatch": writeGit(pull, request),
+    "git.dispatch": writeGit(pull, row({ expectedHead: id })),
+    "git.watch": writeGit(pull, flag),
+    "git.automation": writeGit(project, policy),
+    "git.resolveWake": writeGit(project, row({ wakeId: id, decision: one("resume", "dismiss") })),
+    "git.squashMerge": writeGit(pull, row({ expectedHead: id, expectedBase: id, strategy: lit("squash") }), row({ sha: id })),
+    "git.expectedBranch": writeGit(directory, branch),
+    "git.retainDrift": writeGit(directory, branch),
+    "git.switch": writeGit(directory, branch),
+    "git.draft": writeGit(directory, branch, row({ message: body })),
+    "git.commitPush": writeGit(directory, row({ expectedHead: id, message: body, branch: id })),
+    "git.handoff": writeGit(threadKey, move),
+    "git.newWorktree": writeGit(threadKey, move),
+    "git.recreate": writeGit(threadKey, move),
+    "git.moveMain": writeGit(threadKey, move),
+    "git.remove": writeGit(threadKey, row({ dirId: id, lease: id })),
+    "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id) }), pty),
+    "pty.resize": shell(terminal, row({ ...binding, ...size })),
+    "pty.detach": shell(terminal, row(binding)),
+    "pty.reattach": shell(terminal, row({ ...binding, lastOutputSeq: u64 }), snapshot),
+    "pty.close": shell(terminal, row({ lease: id })),
+    "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
+    "tcp.renew": forward(service, lease, lease),
+    "tcp.release": forward(service, lease),
+    "tcp.open": forward(service, tcpBinding, tcpBinding),
+    "tcp.close": forward(service, tcpBinding),
+    "tcp.remove": forward(service, lease),
+    "dependency.write": command(4, 8n)(threadKey, row({ action: one("upsert", "remove"), edge, revision })),
+    "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
+    "todo.review": todos(workScope, review),
+    "todo.resolve": todos(workScope, row(todoAction)),
+    "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
+    "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
+    "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
+    "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
+    "todo.action": todos(workScope, row({ ...todoAction, actionId: id })),
+    "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
+    "todo.disarm": todos(workScope, row(todoAction)),
+    "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),
+    "todo.ack": todos(row({ feedId: id }), row({ seq: u64 })),
+    "operator.reply": operate(threadKey, row({ requestId: id, text: body })),
+    "notifications.seen": operate(threadKey, request),
+    "notifications.dismiss": operate(threadKey, request),
+    "notifications.manage": operate(threadKey, row({ requestId: id, enabled: bool })),
+    "handoff.prepare": manage(threadKey, row({ destination: peer }), ref),
+    "handoff.send": manage(threadKey, row({ destination: peer, resources })),
+    "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
+    "messaging.deliver": deliver(destination, row(message)),
+    "messaging.upload": deliver(destination, ref),
+    "factory.step": build(project, factory),
+    "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
+    "factory.continuation": build(threadKey, row({ factory, enabled: bool })),
+    "factory.autopilot": build(project, policy),
+    "factory.refinery": build(project, row({ factory, assignee: peer })),
+    "research.work": investigate(run, work),
+    "research.prepare": investigate(run, row({ instructions: body })),
+    "research.withdraw": investigate(run, work),
+    "research.update": investigate(run, researchItem),
+    "research.harnessStart": investigate(run, model),
+    "research.harnessReconcile": investigate(run, work),
+    "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer }), allocation),
+    "checkout.extend": checkout(allocation, row({ expiry: u64 }), allocation),
+    "checkout.release": checkout(allocation, empty),
+    "checkout.cancel": checkout(ownerTarget, request),
+    "checkout.delegate": checkout(allocation, row({ delegate: peer }), allocation),
+    "admin.reloadMcp": host(ownerTarget, empty),
+    "admin.launch": host(ownerTarget, row({ applicationId: id })),
+    "admin.trust": host(project, flag),
+    "admin.icon": host(ownerTarget, row({ icon: id })),
+    "admin.name": host(ownerTarget, row({ shortName: id })),
+    "admin.intake": host(ownerTarget, row({ peerId: peer })),
+    "admin.peerPolicy": host(ownerTarget, access),
+    "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
+    "outpost.modelSync": host(ownerTarget, model),
+    "outpost.update": host(ownerTarget, row({ version: id })),
+    "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
+  };
+}
+
+export const commands = /* @__PURE__ */ buildCommands();
 
 type Command = typeof commands;
 export type CommandTag = keyof Command;
@@ -680,164 +701,194 @@ const owners = [PeerRole.owner, PeerRole.dual];
 const gateways = [PeerRole.gateway, PeerRole.dual];
 const servers = [...owners, PeerRole.gateway];
 const relayFeature = Feature.CORE_STREAM_RELAY;
-const variants = new Map<string, Map<string | number | undefined, Operation>>();
-type Options = Partial<Omit<Operation, "method" | "profileId" | "requiredGrantScopes" | "resolve">>;
 
-function register<T>(
-  method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
-  options: Options = {}, specialize?: (request: T) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
-) {
-  const operation: Operation = {
-    method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
-    allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
-    requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
-    coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
-    resolve(request) {
-      const value = decodeValue(requestSchema, request);
-      return specialize ? { ...operation, ...specialize(value) } : operation;
-    },
-  };
-  const family = variants.get(method) ?? new Map();
-  if (family.has(operation.variant)) throw RangeError("duplicate operation " + method);
-  family.set(operation.variant, operation);
-  variants.set(method, family);
-}
+// Construct the index privately so bundlers can drop all registrations when
+// an import only needs a standalone contract or replay helper.
+function buildRegistry() {
+  const variants = new Map<string, Map<string | number | undefined, Operation>>();
+  type Options = Partial<Omit<Operation, "method" | "profileId" | "requiredGrantScopes" | "resolve">>;
 
-function subscription(topic: string, scope: Schema) {
-  return row({ subId: u32, topic: lit(topic), scope, resume: replayCursor, route: opt(route) });
-}
-function subscribe(topic: string, profile: ProfileId, mask: bigint, scope: Schema, event: Schema) {
-  register(topic === "thread" ? "thread.subscribe" : "events.subscribe", profile, mask,
-    subscription(topic, scope), ack,
-    { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event) });
-}
+  function register<T>(
+    method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
+    options: Options = {}, specialize?: (request: T) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
+  ) {
+    const operation: Operation = {
+      method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
+      allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
+      requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
+      coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
+      resolve(request) {
+        const value = decodeValue(requestSchema, request);
+        return specialize ? { ...operation, ...specialize(value) } : operation;
+      },
+    };
+    const family = variants.get(method) ?? new Map();
+    if (family.has(operation.variant)) throw RangeError("duplicate operation " + method);
+    family.set(operation.variant, operation);
+    variants.set(method, family);
+  }
 
-for (const key of Object.values(Id)) {
-  const { scope, item, profileId, mask } = collections[key];
-  const request = collectionRequest<Id, unknown, unknown>(key, scope, key === Id.THREAD_LIST ? threadKey : id);
-  register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
-    variant: key, additionalProfiles: profileId === 1 ? [] : [[1, 1]],
-    allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
-  }, value => {
-    if (key === Id.THREAD_LIST) {
-      const selected = listScope.parse(value.scope, "encode", []).value;
-      return { responseSchema: collectionResponse<unknown>(selected.projection === "full" ? fullRow : compactRow) };
-    }
-    if (key === Id.THREAD_QUEUE) {
-      const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
+  function subscription<S>(topic: string, scope: Schema<S>) {
+    return row({ subId: u32, topic: lit(topic), scope, resume: replayCursor, route: opt(route) });
+  }
+  function subscribe<S, T>(
+    topic: string, profile: ProfileId, mask: bigint, scope: Schema<S>, event: Schema<T>,
+    matches?: (scope: S, event: T) => boolean,
+  ) {
+    register(topic === "thread" ? "thread.subscribe" : "events.subscribe", profile, mask,
+      subscription(topic, scope), ack,
+      { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event) },
+      matches ? request => ({
+        streamItemSchema: eventBatch(refine(event, "matching subscription scope", v => matches(request.scope, v))),
+      }) : undefined);
+  }
+
+  for (const key of Object.values(Id)) {
+    const { scope, item, profileId, mask } = collections[key];
+    const request = collectionRequest<Id, unknown, unknown>(key, scope, key === Id.THREAD_LIST ? threadKey : id);
+    register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
+      variant: key, additionalProfiles: profileId === 1 ? [] : [[1, 1]],
+      allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
+    }, value => {
+      let projection: Schema = item;
+      let requiredGrantScopes = mask;
+      if (key === Id.THREAD_LIST) {
+        const selected = listScope.parse(value.scope, "encode", []).value;
+        projection = selected.projection === "full" ? fullRow : compactRow;
+      } else if (key === Id.THREAD_QUEUE) {
+        const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
+        requiredGrantScopes = entry ? 3n : mask;
+        projection = entry ? queueEntry : queueSummary;
+      }
       return {
-        requiredGrantScopes: entry ? 3n : mask,
-        responseSchema: collectionResponse<unknown>(entry ? queueEntry : queueSummary),
+        requiredGrantScopes,
+        responseSchema: refine(collectionResponse(projection), "matching reuse revision", response => {
+          if (response.kind === 1) return !!value.knownRev && sameValue(value.knownRev, response.collectionRev);
+          if (response.kind === 2) {
+            return !!value.knownBaseline && sameValue(value.knownBaseline.rangeRev, response.rangeRev);
+          }
+          return true;
+        }),
       };
-    }
-    return {};
-  });
-}
+    });
+  }
 
-register("thread.describe", 2, 1n, describe, detail);
-register("thread.history", 2, 3n, history, historyWindow);
-register("search.content", 1, 3n,
-  row({ scope: union(threadKey, project), query: id, limit }), row({ count: u32 }), {
-    streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
-    streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
-  });
-for (const tag of Object.keys(queries) as QueryTag[]) {
-  const q = queries[tag];
-  register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
-}
+  register("thread.describe", 2, 1n, describe, detail);
+  register("thread.history", 2, 3n, history, historyWindow);
+  register("search.content", 1, 3n,
+    row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
+      streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
+      streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
+    });
+  for (const tag of Object.keys(queries) as QueryTag[]) {
+    const q = queries[tag];
+    register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
+  }
 
-function attached(input: unknown): boolean {
-  if (!input || typeof input !== "object") return false;
-  if ("ref" in input) return true;
-  if ("resources" in input && Array.isArray(input.resources) && input.resources.length) return true;
-  return "target" in input && attached(input.target);
-}
+  function attached(input: unknown): boolean {
+    if (!input || typeof input !== "object") return false;
+    if ("ref" in input) return true;
+    if ("resources" in input && Array.isArray(input.resources) && input.resources.length) return true;
+    return "target" in input && attached(input.target);
+  }
 
-for (const tag of Object.keys(commands) as CommandTag[]) {
-  const { profileId, mask } = commands[tag];
-  const { dispatch, lookup, receipt } = commandSchemas(tag);
-  const additionalProfiles: Gate["additionalProfiles"] =
-    tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
-  const shared = {
-    variant: tag, additionalProfiles,
-    coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
-  };
-  register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-    if (!attached(v.typedInput)) return {};
-    return {
-      requiredGrantScopes: mask | 512n | (profileId === 7 ? 1n : 0n),
-      additionalProfiles: [...additionalProfiles, [2, 2]],
+  for (const tag of Object.keys(commands) as CommandTag[]) {
+    const { profileId, mask } = commands[tag];
+    const { dispatch, lookup, receipt } = commandSchemas(tag);
+    const additionalProfiles: Gate["additionalProfiles"] =
+      tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+    const shared = {
+      variant: tag, additionalProfiles,
+      coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
-  });
-  register("command.receipt", profileId, mask, lookup, receipt, shared);
-}
+    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if (!attached(v.typedInput)) return {};
+      return {
+        requiredGrantScopes: mask | 512n | (profileId === 7 ? 1n : 0n),
+        additionalProfiles: [...additionalProfiles, [2, 2]],
+      };
+    });
+    register("command.receipt", profileId, mask, lookup, receipt, shared);
+  }
 
-const bulk = { profileVersion: 2 };
-function resourceGate(purpose: ResourceRef["purpose"], resume = false) {
-  const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
-  return {
-    requiredGrantScopes: (read ? 256n : 512n)
-      | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
-      | (purpose === "messagingAttachment" ? 2049n : 0n),
-    additionalProfiles: purpose === "messagingAttachment" ? [[7, 1]] as const : [],
-    coreFeatureBits: CORE_NATIVE | (resume ? Feature.CORE_BULK_RESUME : 0n),
-  };
-}
-
-register("resource.prepare", 2, 512n, prepare, row({ ref: resourceRef, status }), bulk,
-  v => resourceGate(v.purpose));
-const open = refine(row({
-  ref: resourceRef, direction: one("upload", "download"), streamId: integer(1, 0xffffffff),
-  verifiedOffset: u64, prefixDigest: opt(digest),
-}), "direction and verified prefix", v =>
-  (v.direction === "download") === !!(resourceGate(v.ref.purpose).requiredGrantScopes & 256n)
-  && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
-register("resource.open", 2, 512n, open, row({ acceptedOffset: u64, streamId: u32 }),
-  { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
-  v => resourceGate(v.ref.purpose, !!v.verifiedOffset));
-for (const method of ["resource.status", "resource.commit", "resource.abort"]) {
-  register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
-    v => resourceGate(v.ref.purpose));
-}
-for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
-  register(method, profile, grant, relay, relayed, {
-    streaming: "duplex_lane4", coreFeatureBits: relayFeature, streamItemSchema: bytes(65536),
-  });
-}
-
-subscribe("thread", 2, 3n, threadKey, turn);
-subscribe("git", 5, 17n, directory, gitSummary);
-subscribe("terminal", 10, 64n, terminalScope, terminalState);
-subscribe("research", 9, 3n, run, researchItem);
-for (const topic of ["shutdown", "update"]) subscribe(topic, 1, 4096n, ownerTarget, lifecycle);
-
-// Subscriptions inherit the exact same access and projection as their read.
-function subscribeFamily(topic: "collection" | "command", method: string, name: string) {
-  const sources = [...variants.get(method)!.values()].filter(op => op.variant !== Id.PEER_DIRECTORY);
-  const cases = sources.map(op => [op.variant!, op.requestSchema] as const);
-  const scope = tagged(name, 1, cases);
-  register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
-    variant: topic, lane: 3, streaming: "server_stream",
-    streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
-  }, v => {
-    const source = resolveOperation(method, encodeValue(scope, v.scope));
+  const bulk = { profileVersion: 2 };
+  function resourceGate(purpose: ResourceRef["purpose"], resume = false) {
+    const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
     return {
-      profileId: source.profileId, profileVersion: source.profileVersion, additionalProfiles: source.additionalProfiles,
-      requiredGrantScopes: source.requiredGrantScopes, allowedResponderRoles: source.allowedResponderRoles,
-      coreFeatureBits: source.coreFeatureBits, streamItemSchema: eventBatch(source.responseSchema),
+      requiredGrantScopes: (read ? 256n : 512n)
+        | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
+        | (purpose === "messagingAttachment" ? 2049n : 0n),
+      additionalProfiles: purpose === "messagingAttachment" ? [[7, 1]] as const : [],
+      coreFeatureBits: CORE_NATIVE | (resume ? Feature.CORE_BULK_RESUME : 0n),
     };
-  });
-}
-subscribeFamily("command", "command.receipt", "tag");
-subscribeFamily("collection", "collection.read", "collectionId");
-// Control PEER_DIR_DELTA travels from the gateway to an interested peer.
-// No Lane 3 SUB_OPEN or additional wire RPC is involved.
-register("directory", 1, 1n, row({ kind: lit("visible") }), peerDirDelta, {
-  lane: 1, streaming: "server_stream", allowedResponderRoles: gateways,
-  coreFeatureBits: Feature.CORE_PEER_DIR_DELTA, streamItemSchema: peerDirDelta,
-});
+  }
 
-export const pwf3Operations: readonly Operation[] = Array.from(variants.values()).flatMap(v => [...v.values()]);
+  register("resource.prepare", 2, 512n, prepare, row({ ref: resourceRef, status }), bulk,
+    v => resourceGate(v.purpose));
+  const open = refine(row({
+    ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
+    verifiedOffset: u64, prefixDigest: opt(digest),
+  }), "direction and verified prefix", v =>
+    (v.direction === "download") === !!(resourceGate(v.ref.purpose).requiredGrantScopes & 256n)
+    && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
+  const opened = row({ acceptedOffset: u64, streamId: bindingId });
+  register("resource.open", 2, 512n, open, opened,
+    { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
+    v => ({
+      ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
+      responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
+    }));
+  for (const method of ["resource.status", "resource.commit", "resource.abort"]) {
+    register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
+      v => resourceGate(v.ref.purpose));
+  }
+  for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
+    register(method, profile, grant, relay, relayed, {
+      streaming: "duplex_lane4", coreFeatureBits: relayFeature, streamItemSchema: bytes(65536),
+    });
+  }
+
+  subscribe("thread", 2, 3n, threadKey, turn);
+  subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
+  subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
+  subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);
+  for (const topic of ["shutdown", "update"]) subscribe(topic, 1, 4096n, ownerTarget, lifecycle);
+
+  // Subscriptions inherit the exact same access and projection as their read.
+  function subscribeFamily(topic: "collection" | "command", method: string, name: string) {
+    const sources = [...variants.get(method)!.values()].filter(op => op.variant !== Id.PEER_DIRECTORY);
+    const cases = sources.map(op => [op.variant!, op.requestSchema] as const);
+    const scope = tagged(name, 1, cases);
+    register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
+      variant: topic, lane: 3, streaming: "server_stream",
+      streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
+    }, v => {
+      const source = resolveOperation(method, encodeValue(scope, v.scope));
+      return {
+        profileId: source.profileId, profileVersion: source.profileVersion, additionalProfiles: source.additionalProfiles,
+        requiredGrantScopes: source.requiredGrantScopes, allowedResponderRoles: source.allowedResponderRoles,
+        coreFeatureBits: source.coreFeatureBits, streamItemSchema: eventBatch(source.responseSchema),
+      };
+    });
+  }
+  subscribeFamily("command", "command.receipt", "tag");
+  subscribeFamily("collection", "collection.read", "collectionId");
+  // Control PEER_DIR_DELTA travels from the gateway to an interested peer.
+  // No Lane 3 SUB_OPEN or additional wire RPC is involved.
+  register("directory", 1, 1n, row({ kind: lit("visible") }), peerDirDelta, {
+    lane: 1, streaming: "server_stream", allowedResponderRoles: gateways,
+    coreFeatureBits: Feature.CORE_PEER_DIR_DELTA, streamItemSchema: peerDirDelta,
+  });
+  return variants;
+}
+
+const variants = /* @__PURE__ */ buildRegistry();
+
+function allOperations(): readonly Operation[] {
+  return Array.from(variants.values()).flatMap(family => [...family.values()]);
+}
+
+export const pwf3Operations = /* @__PURE__ */ allOperations();
 
 export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
 export function getPwf3Operation(method: string): {
@@ -951,6 +1002,7 @@ export function authorizePwf3Operation(
   role: PeerRole, support: OperationSupport, grants: bigint, method: string, request: DetCbor,
   responder: PeerRole = PeerRole.owner,
   interest?: SubscriptionInterestPolicy,
+  authenticatedOwner?: string,
 ): E | undefined {
   if (!(support.coreFeatureBits & CORE_NATIVE)) return E.ERR_UNSUPPORTED_VERSION;
   let op: Operation;
@@ -968,6 +1020,12 @@ export function authorizePwf3Operation(
   }
   // Transport support and grants can be checked independently at setup.
   // Supply the current viewer's interest again at delivery time.
+  if (interest && method === "thread.subscribe" && request instanceof Map) {
+    const thread = decodeValue(threadKey, request.get(3));
+    if (!authenticatedOwner || !interest.liveTranscriptsLru.some(live =>
+      live.owner === authenticatedOwner && live.thread.threadId === thread.threadId
+      && live.thread.backend === thread.backend)) return E.ERR_SCOPE_DENIED;
+  }
   if (interest && method === "events.subscribe" && request instanceof Map) {
     const scope = request.get(3);
     if (scope instanceof Map && ((op.variant === "git" && !interest.watchedWorkspaces.has(scope.get(1)))

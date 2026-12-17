@@ -135,13 +135,14 @@ it("pins identical JSON for Swift and TypeScript, including the RFC byte example
   }
 });
 
+function wire(name: string): Map<number, DetCbor> {
+  const example = examples.find(v => v.name === name)!;
+  const result = encodeValue(example.schema, example.expected);
+  if (!(result instanceof Map)) throw Error(name);
+  return result;
+}
+
 it("binds the dispatch to the same receipt, including the hash and the exact target", () => {
-  function wire(name: string) {
-    const sample = examples.find(v => v.name === name)!;
-    const result = encodeValue(sample.schema, sample.expected);
-    if (!(result instanceof Map)) throw Error(name);
-    return result;
-  }
   const dispatch = wire("command.dispatch.turn.start");
   const receipt = wire("command.receipt.uncertain");
   const decoded = validatePwf3Request("command.dispatch", dispatch);
@@ -491,15 +492,10 @@ it("enforces RFC vector 11 and rechecks grants, features and profile versions", 
 });
 
 it("gates Delta and refuses full fields in a compact page", () => {
-  const wire = (name: string) => {
-    const v = examples.find(e => e.name === name)!;
-    return encodeValue(v.schema, v.expected);
-  };
   const request = wire("collection.read.codex");
   const delta = wire("collection.Delta.zero");
   expect(() => validatePwf3Response("collection.read", request, delta)).toThrow(SchemaError);
   expect(validatePwf3Response("collection.read", request, delta, CORE_NATIVE | 4n)).toMatchObject({ totalHint: 0 });
-  if (!(delta instanceof Map)) throw Error();
   delta.set(1, 3);
   delta.set(6, [new Map<number, DetCbor>([[1, "t"], [4, "a"], [6, 1], [10, 1], [17, "codex"]])]);
   expect(() => validatePwf3Response("collection.read", request, delta)).toThrow(SchemaError);
@@ -516,17 +512,12 @@ it("applies only contiguous replay after the snapshot, without advancing on dupl
 });
 
 it("rejects a malformed batch as a whole and never accepts a scalar cursor", () => {
-  const input = (name: string) => {
-    const example = examples.find(e => e.name === name)!;
-    const map = encodeValue(example.schema, example.expected);
-    if (!(map instanceof Map)) throw Error(name);
-    return map;
-  };
-  const request = input("events.subscribe");
-  const batch = input("events.subscribe.update");
+  const request = wire("events.subscribe");
+  const batch = wire("events.subscribe.update");
   const parse = () => validatePwf3StreamItem("events.subscribe", request, batch, CORE_NATIVE);
   expect(parse()).toMatchObject({ epoch: 7n });
   const events = batch.get(4);
+  if (!Array.isArray(events)) throw Error();
   batch.set(3, 11);
   for (const invalid of [new Map([[1, "unknown"]]), new Map([[1, "d"], [2, "bad"]])]) {
     batch.set(4, [...events, invalid]);
@@ -553,4 +544,138 @@ it("keeps explicit interest scoped to owner and exact backend at the LRU cap", (
   expect(gate()).toBe(E.ERR_SCOPE_DENIED);
   policy.watchedWorkspaces.add("d");
   expect(gate()).toBeUndefined();
+});
+
+it.each(["upload", "download", "search"])("round trips otherwise colliding %s targets", kind => {
+  const schema = getPwf3Operation(kind === "search" ? "search.content" : "resource.prepare")!.requestSchema;
+  const targets = [
+    { kind: "project", projectKey: "p" },
+    { kind: "thread", thread: { threadId: "project", backend: "p" } },
+    ...(kind === "search" ? [] : [{ kind: "owner", owner: "p" }]),
+  ];
+  const encodings = new Set<string>();
+  for (const target of targets) {
+    const value = kind === "search" ? { scope: target, query: "q", limit: 1 }
+      : kind === "download" ? { direction: kind, target, purpose: "filePull", selector: { path: "a" } }
+        : { direction: kind, target, purpose: "filePush", name: "a", mediaType: "text/plain",
+          length: 1n, digest: new Uint8Array(32), requestedLifetime: 10n };
+    const encoded = encodeCanonical(codec, schema, value);
+    expect(decodeCanonical(codec, schema, encoded)).toEqual(value);
+    encodings.add(hex(encoded));
+  }
+  expect(encodings.size).toBe(targets.length);
+});
+
+it("keeps RangeUnchanged keys 5 and 6 reserved, including when a cursor is present", () => {
+  const schema = getPwf3Operation("collection.read", 1)!.responseSchema;
+  const value = {
+    kind: 2, collectionRev: new Uint8Array(32), snapshot: { epoch: 7n, seq: 1n },
+    rangeRev: new Uint8Array(32), nextCursor: Uint8Array.of(9),
+  };
+  const expected = "a50102025820" + "00".repeat(32) + "03a201070201045820" + "00".repeat(32) + "074109";
+  expect(hex(encodeCanonical(codec, schema, value))).toBe(expected);
+  expect(decodeCanonical(codec, schema, fromHex(expected))).toEqual(value);
+  for (const key of ["05", "06"]) {
+    expect(() => decodeCanonical(codec, schema, fromHex(expected.slice(0, -6) + key + "4109"))).toThrow(SchemaError);
+  }
+});
+
+it.each([1, 2])("rejects reuse without matching request evidence for collection variant %i", kind => {
+  const request = wire("collection.read.codex");
+  const revision = new Uint8Array(32);
+  const response = new Map<number, DetCbor>([
+    [1, kind], [2, revision], [3, new Map([[1, 7], [2, 1]])],
+  ]);
+  if (kind === 2) response.set(4, revision);
+  const read = () => validatePwf3Response("collection.read", request, response, CORE_NATIVE | 4n);
+  expect(read).toThrow(SchemaError);
+  const evidence = (rev: Uint8Array) => kind === 1 ? rev : new Map([[1, new Uint8Array(16)], [2, rev]]);
+  request.set(kind === 1 ? 6 : 7, evidence(new Uint8Array(32).fill(1)));
+  expect(read).toThrow(SchemaError);
+  request.set(kind === 1 ? 6 : 7, evidence(revision.slice()));
+  expect(read()).toMatchObject({ kind });
+});
+
+it.each(["command.dispatch", "command.receipt"])("requires management mask 8 for fork via %s (§8.6)", method => {
+  const request = sample(getPwf3Operation(method, "thread.fork")!.requestSchema.describe());
+  expect(authorizePwf3Operation(client, support, 4n, method, request)).toBe(E.ERR_SCOPE_DENIED);
+  expect(authorizePwf3Operation(client, support, 8n, method, request)).toBeUndefined();
+});
+
+it("requires current transcript interest for the authenticated owner and exact thread", () => {
+  const policy = {
+    maxLiveTranscripts: 1 as const, liveTranscriptsLru: [],
+    watchedWorkspaces: new Set<string>(), attachedTerminals: new Set<string>(),
+  };
+  const scope = { backend: "codex", threadId: "t" };
+  const request = encodeValue(getPwf3Operation("thread.subscribe")!.requestSchema, {
+    topic: "thread", scope, subId: 1, resume: { epoch: 7n, seq: 1n },
+  });
+  const gate = (interest: Parameters<typeof selectTranscript>[0], owner?: string) =>
+    authorizePwf3Operation(client, support, 3n, "thread.subscribe", request, PeerRole.owner, interest, owner);
+  const live = selectTranscript(policy, "a", scope).policy;
+  expect(gate(live, "a")).toBeUndefined();
+  expect(gate(live)).toBe(E.ERR_SCOPE_DENIED);
+  expect(gate(live, "b")).toBe(E.ERR_SCOPE_DENIED);
+  expect(gate(policy, "a")).toBe(E.ERR_SCOPE_DENIED);
+  for (const change of [{ backend: "claude" }, { threadId: "other" }]) {
+    const after = selectTranscript(live, "a", { ...scope, ...change }).policy;
+    expect(gate(after, "a")).toBe(E.ERR_SCOPE_DENIED);
+  }
+});
+
+it("rejects a foreign detail header under a matching outer ThreadKey", () => {
+  const response = wire("thread.detail");
+  const header = response.get(2);
+  if (!(header instanceof Map)) throw Error();
+  header.set(1, "other");
+  expect(() => validatePwf3Response("thread.describe", wire("thread.describe"), response)).toThrow(SchemaError);
+});
+
+it.each(["git", "terminal", "research"])("rejects the whole %s batch if only the last event is foreign", topic => {
+  const op = getPwf3Operation("events.subscribe", topic)!;
+  const request = sample(op.requestSchema.describe());
+  const batch = sample(op.streamItemSchema!.describe());
+  if (!(batch instanceof Map)) throw Error();
+  const events = batch.get(4);
+  if (!Array.isArray(events) || !(events[0] instanceof Map)) throw Error();
+  const event = events[0];
+  batch.set(3, 2);
+  batch.set(4, [event, event]);
+  const parse = () => validatePwf3StreamItem("events.subscribe", request, batch, CORE_NATIVE);
+  expect(parse).not.toThrow();
+  batch.set(4, [event, new Map(event).set(topic === "research" ? 2 : 1, "foreign")]);
+  expect(parse).toThrow(SchemaError);
+});
+
+function openRequest(streamId: number, length = 0n) {
+  const ref = wire("ResourceRef").set(3, length);
+  return new Map<number, DetCbor>([[1, ref], [2, "upload"], [3, streamId], [4, 0]]);
+}
+
+it.each(["pty.resize", "tcp.open", "resource.open", "resource.reply"])("uses nonzero 31-bit stream IDs for %s", kind => {
+  function parse(streamId: number) {
+    if (kind === "resource.open") return validatePwf3Request(kind, openRequest(streamId));
+    if (kind === "resource.reply") {
+      return validatePwf3Response("resource.open", openRequest(1), new Map([[1, 0], [2, streamId]]));
+    }
+    const op = getPwf3Operation("command.dispatch", kind)!;
+    const dispatch = sample(op.requestSchema.describe());
+    if (!(dispatch instanceof Map)) throw Error();
+    const input = dispatch.get(7);
+    if (!(input instanceof Map)) throw Error();
+    input.set(2, streamId);
+    return validatePwf3Request("command.dispatch", dispatch);
+  }
+  for (const id of [1, 0x7fffffff]) expect(() => parse(id)).not.toThrow();
+  for (const id of [0, 0x80000000, 0xffffffff]) expect(() => parse(id)).toThrow(SchemaError);
+});
+
+it("never accepts an offset beyond the length of the requested resource", () => {
+  for (const length of [0n, 1n, 2n ** 53n]) {
+    const read = (offset: bigint) => validatePwf3Response("resource.open", openRequest(1, length),
+      new Map<number, DetCbor>([[1, offset], [2, 1]]));
+    expect(read(length)).toMatchObject({ acceptedOffset: length });
+    expect(() => read(length + 1n)).toThrow(SchemaError);
+  }
 });
