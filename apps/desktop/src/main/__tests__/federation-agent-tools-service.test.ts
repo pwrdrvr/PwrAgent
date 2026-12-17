@@ -142,6 +142,41 @@ it("admission checks the actual project mode and deduplicates accepted creation 
   expect(launch).toHaveBeenCalledOnce();
 });
 
+it("reads shared backend menus once per capability group during discovery", async () => {
+  let reads = 0;
+  const tiers = ["flex", "priority", "ultrafast"];
+  const catalog = new Proxy(tiers, {
+    get(target, key) {
+      if (/^\d+$/.test(String(key))) reads++;
+      return Reflect.get(target, key);
+    },
+  });
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        serviceTiers: catalog,
+        reasoningEfforts: catalog,
+        models: [true, false, true, false].map((supportsFast, i) => ({
+          id: String(i), supportsFast, supportsReasoning: true, defaultReasoningEffort: "priority",
+        })),
+      } }] }),
+    })) as never }),
+  });
+  const list = async () => {
+    reads = 0;
+    const result = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    if (!result.ok) throw new Error(result.error.message);
+    // One effort menu and separate tier menus with and without Fast.
+    expect(reads).toBeLessThanOrEqual(3 * tiers.length);
+    return (result.data as ListInstanceProjectsResult).backends?.[0]?.modelOptions?.map((model) => model.serviceTiers);
+  };
+  expect(await list()).toEqual([["flex", "priority"], ["flex"], ["flex", "priority"], ["flex"]]);
+  tiers[0] = "standard";
+  expect(await list()).toEqual([["standard", "priority"], ["standard"], ["standard", "priority"], ["standard"]]);
+});
+
 it("honors owner Fast policy in discovery and before materialization", async () => {
   const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
     threadKeys: [], needsAttentionCount: 0 };

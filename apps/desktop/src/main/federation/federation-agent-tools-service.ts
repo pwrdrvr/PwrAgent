@@ -8,7 +8,7 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { describeModelOptions, resolveModelOptions } from "@pwragent/shared/model-option-selections";
+import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
@@ -574,6 +574,7 @@ async function listInstanceBackends(
         .filter((summary) => summary.available)
         .map((summary): FederationInstanceBackendSummary => {
           const models = summary.launchpadOptions?.models ?? [];
+          const describe = createModelOptionDescriber(summary.kind, summary.launchpadOptions);
           const defaultModel = models.find((model) => model.current)?.id;
           return {
             backend: summary.kind,
@@ -581,9 +582,7 @@ async function listInstanceBackends(
             models: models.map((model) => model.id),
             // Labels can carry a version that the launch alias does not. Keep
             // the UI's mapping rather than making callers guess a model ID.
-            modelOptions: models.map((model) => describeModelOptions(
-              summary.kind, ownerModelOption(summary, model), summary.launchpadOptions,
-            )),
+            modelOptions: models.map((model) => describe(ownerModelOption(summary, model))),
             ...(defaultModel ? { defaultModel } : {}),
             ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };
