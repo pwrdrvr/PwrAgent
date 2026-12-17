@@ -8,8 +8,10 @@ encrypts its session with the computer. Ad hoc Federation stays independent.
 
 ## Build for iOS
 
-Run `pnpm install` at the repository root. The iOS Simulator builds from a
-clean checkout with a separate example bundle ID and no Apple team.
+Run `pnpm install` at the repository root. Use Xcode 26 or newer to compile
+the [shared app icon](../desktop/build/icon.icon) and its iOS 18 fallback.
+The iOS Simulator builds from a clean checkout with a separate example
+bundle ID and no Apple team.
 
 For an iPhone, sign in to Xcode with your Apple account. Debug and Release
 default to the PwrDrvr team (`T44CNHC4UH`) and bundle ID
