@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -177,12 +177,85 @@ it("binds final use to caller, target, purpose and the live grant", async () => 
   const prompt = (thread = target.thread, caller = "viewer") =>
     owner.app.resources.threadPrompt(server, caller, thread, [ref], "Review");
   await resources.upload(ref, data);
-  expect(() => prompt()).toThrow();
+  await expect(prompt()).rejects.toThrow();
   await resources.commit(ref);
-  expect(() => prompt({ ...target.thread, threadId: "foreign" })).toThrow();
-  expect(() => prompt(target.thread, "foreign")).toThrow();
-  expect(prompt().text).toContain(Buffer.from(ref.digest).toString("hex"));
+  await expect(prompt({ ...target.thread, threadId: "foreign" })).rejects.toThrow();
+  await expect(prompt(target.thread, "foreign")).rejects.toThrow();
+  expect((await prompt()).text).toContain(Buffer.from(ref.digest).toString("hex"));
+  await expect(prompt()).rejects.toThrow();
   pin.scopes = 256n;
   server.refresh();
-  expect(() => prompt()).toThrow();
+  await expect(prompt()).rejects.toThrow();
+});
+
+it("publishes no receipt over the shared inbox budget, and retries without retransmission", async () => {
+  const { owner, resources } = await topology(1);
+  const { ref } = await resources.prepare("owner", metadata());
+  await resources.upload(ref, data);
+  const reservation = join(owner.inbox, "in-0000000000000000-1073741824");
+  mkdirSync(reservation, { recursive: true });
+  await expect(resources.commit(ref)).rejects.toMatchObject({ code: E.ERR_STORAGE_IO });
+  expect((await resources.status(ref)).state).toBe("transferring");
+  expect(readdirSync(owner.inbox)).toHaveLength(1);
+  rmSync(reservation, { recursive: true });
+  await resources.commit(ref);
+  expect(readdirSync(owner.inbox)).toHaveLength(1);
+});
+
+it("checks the on-disk digest before using a committed file", async () => {
+  const { owner, resources, links } = await topology(1);
+  const { ref } = await resources.prepare("owner", metadata());
+  await resources.upload(ref, data);
+  await resources.commit(ref);
+  writeFileSync(join(owner.inbox, readdirSync(owner.inbox)[0], "evidence.bin"), Buffer.alloc(4));
+  await expect(owner.app.resources.threadPrompt(links[0].server, "viewer", target.thread, [ref], "Review"))
+    .rejects.toMatchObject({ code: E.ERR_CONFLICT });
+});
+
+it("does not select the inbox from the media type or file name", async () => {
+  const { resources, owner } = await topology(1);
+  const { ref } = await resources.prepare("owner", { ...metadata(), purpose: "turnInput",
+    mediaType: "application/vnd.pwragent.thread-file", name: "thread-file:foo" });
+  await resources.upload(ref, data);
+  await resources.commit(ref);
+  expect(existsSync(owner.inbox)).toBe(false);
+});
+
+it("only accepts contiguous offsets, even on the first chunk", async () => {
+  const { resources, links } = await topology(3);
+  const { ref } = await resources.prepare("owner", metadata());
+  const { sent, client } = links[0];
+  sent.mockImplementationOnce(frame => {
+    const payload = Buffer.from(frame.payload);
+    payload.writeBigUInt64BE(1n);
+    return Session.prototype.sendStream.call(client, { ...frame, payload });
+  });
+  await expect(resources.upload(ref, data)).rejects.toThrow();
+  expect((await resources.status(ref)).verifiedOffset).toBe(0n);
+  await expect(resources.commit(ref)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+});
+
+it("models terminal states as absorbing across all three-operation commit and abort histories", async () => {
+  const { resources, owner } = await topology(1);
+  const empty = Buffer.alloc(0);
+  for (let history = 0; history < 8; history++) {
+    const { ref } = await resources.prepare("owner", metadata(empty));
+    await resources.upload(ref, empty);
+    const state = history & 1 ? "committed" : "aborted";
+    for (let i = 0; i < 3; i++) {
+      if (!(history & (1 << i))) expect((await resources.abort(ref)).state).toBe(state);
+      else if (state === "committed") expect(await resources.commit(ref)).toEqual(ref);
+      else await expect(resources.commit(ref)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+      expect((await resources.status(ref)).state).toBe(state);
+    }
+  }
+  expect(readdirSync(owner.inbox)).toHaveLength(4);
+});
+
+it("limits incomplete transfers per authenticated source and releases the slot on abort", async () => {
+  const { resources } = await topology(1);
+  const refs = await Promise.all(Array.from({ length: 8 }, () => resources.prepare("owner", metadata())));
+  await expect(resources.prepare("owner", metadata())).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
+  await resources.abort(refs[0].ref);
+  expect((await resources.prepare("owner", metadata())).status.state).toBe("prepared");
 });

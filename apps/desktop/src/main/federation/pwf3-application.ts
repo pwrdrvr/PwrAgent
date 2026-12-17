@@ -254,7 +254,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       signal.addEventListener("abort", close, { once: true });
       void writeRealtime(streamId, 4, tunnel.socket, async frame => {
         tunnel.check();
-        if (!host.full(peer)) throw new Error("Access revoked");
+        if (signal.aborted || !(session.receiveScopes & 128n) || !host.full(peer) || !host.permissions().portForwarding) {
+          throw new Error("Access revoked");
+        }
         await session.sendStream(frame);
       }, signal).catch(close).finally(() => {
         signal.removeEventListener("abort", close);
@@ -477,6 +479,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
 
   // Advertise the registered methods only while both the owner and relay
   // handlers are installed. Bare carriers must continue to reject key 5.
+  const directionalStreams = carrier.directionalStreams;
+  carrier.directionalStreams = true;
+  const features = carrier.features;
+  if (features !== undefined) carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME;
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
@@ -721,6 +727,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       streams.dispose();
       removeEvents();
       removeRpc();
+      carrier.directionalStreams = directionalStreams;
+      carrier.features = features;
       carrier.supportsNative = supportsNative;
       carrier.routedNavigation = routedNavigation;
       policy.approval = undefined;

@@ -12,7 +12,7 @@ import {
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { resourceRef, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { PeerRole, resourceRef, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createInboxDirectory, verifiedThreadFilePrompt } from "../app-server/thread-file-delivery";
@@ -48,6 +48,8 @@ type Receipt = Prepared & {
   publishing?: Promise<ResourceRef>;
   file?: { path: string; bytes: number; sha256: string };
   timer: ReturnType<typeof setTimeout>;
+  idle: ReturnType<typeof setTimeout>;
+  claimed?: boolean;
 };
 
 export interface ResourceHost {
@@ -105,12 +107,13 @@ export class ResourceRpc {
   private readonly pending = new WeakMap<Session, Map<number, (frame: Pwf3Frame) => void>>();
   private readonly reservations = new Map<string, number>();
   private reserved = 0;
+  private preparing = 0;
 
   constructor(private readonly host: ResourceHost, private readonly blobs: BlobBridge) {}
 
   private next(owner: string) {
     const routing = this.host.routing;
-    const peer = routing?.next(owner);
+    const peer = this.host.session(owner) ? owner : routing?.next(owner);
     const session = peer && this.host.session(peer);
     if (!routing || !peer || !session || routing.revoked(peer) || routing.revoked(owner)
       || !this.host.full(peer) || !this.host.full(owner)) fail();
@@ -151,7 +154,7 @@ export class ResourceRpc {
   async prepare(owner: string, request: Prepare, signal?: AbortSignal) {
     const result = await this.request(owner, "resource.prepare", request, signal) as Prepared;
     const { ref } = result;
-    if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)
+    if (result.status.verifiedOffset > ref.length || ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)
       || ref.lifetime <= BigInt(Date.now()) || (request.direction === "upload"
         && (ref.length !== request.length || !Buffer.from(ref.digest).equals(request.digest)))) fail(E.ERR_INVALID_REQUEST);
     return result;
@@ -238,6 +241,7 @@ export class ResourceRpc {
       const from = session.peer!;
       const caller = route?.path[0] ?? from;
       if (!routing || (route && !validPath(route.path, routing.local, from, route.target))) fail();
+      if (route && session.peerRole === PeerRole.client && route.path.length !== 1) fail();
       const owner = route?.target ?? routing.local;
       const request = call.request as Prepare | Open | { ref: ResourceRef };
       const ref = "ref" in request ? request.ref : undefined;
@@ -321,6 +325,7 @@ export class ResourceRpc {
   }
 
   private discard(entry: Receipt, state: Status["state"]) {
+    clearTimeout(entry.idle);
     entry.stream?.abort();
     if (entry.bytes) this.release(entry.caller, entry.bytes.length);
     entry.bytes = undefined;
@@ -331,14 +336,16 @@ export class ResourceRpc {
   private async reserve(caller: string, request: Prepare, check: () => void, signal: AbortSignal) {
     const owner = this.host.routing!.local;
     const target = request.target;
-    if (target.kind === "owner" && target.owner !== owner) fail();
+    if ((target.kind === "owner" && target.owner !== owner)
+      || (request.purpose === "threadFile" && target.kind !== "thread")) fail();
     const upload = request.direction === "upload";
     const size = upload ? Number(request.length) : maxBytes;
     if (size > maxBytes || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
     const count = this.reservations.get(caller) ?? 0;
-    if (count >= 8 || this.reserved + size > 2 * maxBytes || this.receipts.size >= 1024) fail(E.ERR_OVERLOADED_BUSY);
+    if (count >= 8 || this.reserved + size > 2 * maxBytes || this.receipts.size + this.preparing >= 1024) fail(E.ERR_OVERLOADED_BUSY);
     this.reservations.set(caller, count + 1);
     this.reserved += size;
+    this.preparing++;
     try {
       const source = upload ? undefined : await (this.host.resources?.download?.(request, caller) ?? readSource(request));
       signal.throwIfAborted();
@@ -355,17 +362,22 @@ export class ResourceRpc {
       wireRef(ref);
       const status: Status = { state: "prepared", verifiedOffset: 0n };
       const entry: Receipt = { request, caller, ref, status, bytes, barrier: false,
+        idle: setTimeout(() => {
+          if (!entry.publishing) this.discard(entry, "aborted");
+        }, 30000).unref(),
         timer: setTimeout(() => {
-          this.receipts.delete(ref.transferId);
           this.discard(entry, "expired");
-        }, duration) };
-      entry.timer.unref();
+          this.receipts.delete(ref.transferId);
+        }, duration).unref(),
+      };
       this.reserved -= size - bytes.length;
       this.receipts.set(ref.transferId, entry);
       return { ref, status };
     } catch (error) {
       this.release(caller, size);
       throw error;
+    } finally {
+      this.preparing--;
     }
   }
 
@@ -406,16 +418,20 @@ export class ResourceRpc {
         check();
       }
       if (!entry.barrier || status.verifiedOffset !== ref.length) fail(E.ERR_CONFLICT);
-      entry.publishing ??= this.publish(entry, check).finally(() => { entry.publishing = undefined; });
+      entry.publishing ??= this.publish(entry, check).finally(() => {
+        entry.publishing = undefined;
+        if (entry.status.state === "transferring") entry.idle.refresh();
+      });
       return entry.publishing;
     }
     const { bytes } = entry;
     const start = open.verifiedOffset;
     const upload = open.direction === "upload";
-    if (!bytes || entry.stream || entry.publishing || open.direction !== entry.request.direction
+    if (!bytes || entry.stream || entry.publishing || status.state === "committed" || open.direction !== entry.request.direction
       || (upload && start > status.verifiedOffset)
       || (start && !hash(bytes.subarray(0, Number(start))).equals(open.prefixDigest!))) fail(E.ERR_CONFLICT);
     const progress = (offset: bigint, barrier: boolean) => {
+      entry.idle.refresh();
       status.verifiedOffset = offset;
       entry.barrier = barrier;
     };
@@ -440,8 +456,16 @@ export class ResourceRpc {
   private async publish(entry: Receipt, check: () => void) {
     const { bytes, ref } = entry;
     if (!bytes || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
-    if (entry.request.direction === "upload") {
-      const directory = await createInboxDirectory(bytes.length, this.host.resources?.inbox);
+    // Only threadFile selects the durable inbox. Other uploads remain
+    // bounded, purpose-specific content until the owner's consumer takes them.
+    if (entry.request.direction === "upload" && ref.purpose !== "threadFile") {
+      clearTimeout(entry.idle);
+      entry.status.state = "committed";
+      return ref;
+    }
+    if (ref.purpose === "threadFile") {
+      const directory = await createInboxDirectory(bytes.length, this.host.resources?.inbox)
+        .catch(() => fail(E.ERR_STORAGE_IO));
       try {
         const file = path.join(directory, ref.name);
         await writeFile(file, bytes, { flag: "wx", mode: 0o600 });
@@ -449,27 +473,45 @@ export class ResourceRpc {
         entry.file = { path: file, bytes: bytes.length, sha256: Buffer.from(ref.digest).toString("hex") };
       } catch (error) {
         await rm(directory, { recursive: true, force: true });
-        throw error;
+        if (error instanceof Error && "code" in error && typeof error.code === "number") throw error;
+        fail(E.ERR_STORAGE_IO);
       }
     }
     this.discard(entry, "committed");
     return ref;
   }
 
-  threadPrompt(session: Session, caller: string, target: ThreadKey, refs: ResourceRef[], text: string) {
-    if (!refs.length || refs.length > 8 || (session.profiles?.get(2) ?? 0) < 2 || !(session.receiveScopes & 512n)
-      || !this.host.full(caller) || !this.host.capabilities(session)?.includes("turn_input_blobs")
-      || this.host.session(session.peer!) !== session || this.host.routing?.revoked(caller)
-      || (caller !== session.peer && !this.host.routing?.source(caller, session.peer!, "turn_input_blobs"))) fail();
+  // Claim all references atomically. A safe steer fallback reuses the
+  // verified prompt object. A fresh invocation needs fresh transfer IDs.
+  async threadPrompt(session: Session, caller: string, target: ThreadKey, refs: ResourceRef[], text: string) {
+    const check = () => {
+      const from = session.peer!;
+      if (session.signal.aborted || (session.profiles?.get(2) ?? 0) < 2 || !(session.receiveScopes & 512n)
+        || !this.host.full(caller) || !this.host.full(from) || this.host.session(from) !== session
+        || !this.host.capabilities(session)?.includes("turn_input_blobs")
+        || this.host.routing?.revoked(caller) || this.host.routing?.revoked(from)
+        || (caller !== from && !this.host.routing?.source(caller, from, "turn_input_blobs")?.includes("turn_input_blobs"))) fail();
+    };
+    check();
+    if (!refs.length || refs.length > 8 || new Set(refs.map(ref => ref.transferId)).size !== refs.length) fail();
     let remaining = maxBytes;
-    const files = refs.map(ref => {
-      const { status, file, request } = this.lookup(caller, ref);
-      if (!file || status.state !== "committed" || ref.lifetime <= BigInt(Date.now()) || ref.purpose !== "threadFile"
+    const entries = refs.map(ref => {
+      const entry = this.lookup(caller, ref);
+      const { file, request } = entry;
+      if (!file || entry.claimed || entry.status.state !== "committed" || ref.purpose !== "threadFile"
         || request.target.kind !== "thread" || request.target.thread.threadId !== target.threadId
         || request.target.thread.backend !== target.backend || (remaining -= file.bytes) < 0) fail();
-      return file;
+      return { entry, file };
     });
-    return verifiedThreadFilePrompt({ type: "text", text }, files);
+    for (const { file } of entries) {
+      const { bytes } = await readSafeRegularFileBounded(file.path, { maxBytes: file.bytes });
+      if (bytes.length !== file.bytes || hash(bytes).toString("hex") !== file.sha256) fail(E.ERR_CONFLICT);
+    }
+    check();
+    if (entries.some(({ entry }) => entry.claimed || entry.status.state !== "committed"
+      || entry.ref.lifetime <= BigInt(Date.now()))) fail();
+    for (const { entry } of entries) entry.claimed = true;
+    return verifiedThreadFilePrompt({ type: "text", text }, entries.map(({ file }) => file));
   }
 
   dispose() {

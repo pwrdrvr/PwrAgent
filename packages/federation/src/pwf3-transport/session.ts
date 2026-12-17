@@ -34,6 +34,8 @@ export interface Options extends crypto.Negotiation {
   supportsNative?: (method: string) => boolean;
   /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
   routedNavigation?: boolean;
+  /** Desktop direct streams use the same opener parity as relay bindings. */
+  directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
   /** Enable only on a dedicated reader endpoint with an owner-side handler. */
@@ -215,7 +217,8 @@ export class Session {
   }
 
   streamSignal(scope: bigint, streamId = 0) {
-    const reverse = streamId !== 0 && streamId % 2 === 0;
+    const reverse = reverseRelay(streamId)
+      || (!!this.options.directionalStreams && streamId !== 0 && streamId % 2 === 0);
     const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
     if (this.closed || (scope & ~grant)) return AbortSignal.abort();
     return this.dataSignal(scope, reverse);
@@ -476,7 +479,7 @@ export class Session {
         if (bulk.signal.aborted) return complete?.(false);
         required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
       }
-      if (frame.lane === 4 && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
+      if (frame.lane === 4 && this.options.directionalStreams && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
         required <<= reverseMaskShift;
       }
       this.mux.push(frame, this.options.now(), required, complete);

@@ -245,11 +245,18 @@ export class RawBinding {
 
   async push(bytes: Uint8Array) {
     try {
-      for (const frame of blobFrames(this.id, bytes, Number(this.options.start))) {
-        if (frame.frameType === 1) continue;
-        if (frame.frameType === 2) this.offset += BigInt(frame.payload.length - 8);
-        await this.send(frame, this.offset);
+      // Keep the entire encoded frame within one stream credit window.
+      const chunkSize = 256 * 1024 - 16 - 8;
+      while (this.offset < bytes.length) {
+        const start = Number(this.offset);
+        const chunk = bytes.subarray(start, start + chunkSize);
+        const payload = Buffer.allocUnsafe(8 + chunk.length);
+        payload.writeBigUInt64BE(this.offset);
+        payload.set(chunk, 8);
+        this.offset += BigInt(chunk.length);
+        await this.send(blobFrame(this.id, 2, payload), this.offset);
       }
+      await this.send(blobFrame(this.id, 4), this.offset);
     } catch (error) {
       this.abort();
       throw error;
