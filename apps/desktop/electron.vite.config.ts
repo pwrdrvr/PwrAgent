@@ -146,6 +146,8 @@ export default defineConfig(({ command }) => {
       build: {
         externalizeDeps: {
           exclude: [
+            "@jitl/quickjs-singlefile-mjs-release-sync",
+            "quickjs-emscripten-core",
             "@pwragent/shared",
             "@pwragent/federation",
             "@pwragent/owner-core",
@@ -175,6 +177,7 @@ export default defineConfig(({ command }) => {
             index: resolve(desktopRoot, "src/main/index.ts"),
             "chromium-trace-worker": resolve(desktopRoot, "src/main/diagnostics/chromium-trace-worker.ts"),
             "chromium-trace-utility": resolve(desktopRoot, "src/main/shell/diagnostics/chromium-trace-utility.ts"),
+            "script-executor": resolve(desktopRoot, "src/main/scripts/script-executor.ts"),
             "file-outline-worker": resolve(desktopRoot, "src/main/file-outline/file-outline-worker.ts"),
             "automation-savings-worker": resolve(desktopRoot, "src/main/storage/automation-savings-worker.ts"),
             "storage-maintenance-worker": resolve(desktopRoot, "src/main/state/storage-maintenance-worker.ts"),

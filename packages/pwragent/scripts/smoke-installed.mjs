@@ -1,6 +1,7 @@
 // Runs the installed Node owner and a copied, test-owned App Server.
 import assert from "node:assert/strict";
 import { fork, spawn, spawnSync } from "node:child_process";
+import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,6 +54,17 @@ await new Promise(resolve => terminal.onExit(event => { assert.equal(event.exitC
 
 // Public entry filenames are also process boundaries. Exercise the packed
 // workers and fail-closed bridge/hook, not just the owner's exported API.
+const executor = new Worker(installed.resolve("../dist/script-executor.js"), {
+  env: {}, execArgv: [],
+  workerData: JSON.stringify([1, "(async ctx => [ctx.input.n, typeof process, typeof Function])", { n: 42 }, [], 5000]),
+});
+try {
+  const [reply] = await once(executor, "message", { signal: AbortSignal.timeout(6000) });
+  assert.deepEqual(JSON.parse(reply), [1, 1, "result", [42, "undefined", "undefined"]]);
+} finally {
+  await executor.terminate();
+}
+
 async function workerReply(name, request, accepts = () => true) {
   const child = fork(path.join(installedRoot, "dist", name), [], {
     cwd: temporary, env: { ...env, CLAUDE_CONFIG_DIR: fs.mkdtempSync(path.join(temporary, "claude-worker-")) }, execArgv: [], silent: true,
