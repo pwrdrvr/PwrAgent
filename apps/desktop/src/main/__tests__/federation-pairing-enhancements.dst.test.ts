@@ -258,6 +258,53 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
       ).toBe(true);
     });
 
+    it("shares a failed rotation refresh across waves without renewing cached keys", async () => {
+      let elapsed = 0;
+      let fetches = 0;
+      let available = true;
+      const verifier = new CloudflareAccessJwtVerifier({
+        now: () => 1_750_000_000_000 + elapsed,
+        monotonicNow: () => elapsed,
+        fetchImpl: async () => {
+          fetches += 1;
+          if (!available) return new Response(null, { status: 503 });
+          return new Response(JSON.stringify({ keys: [elapsed ? jwkRsaB : jwkRsaA] }));
+        },
+      });
+      const token = (kid: string, privateKey: KeyObject) => makeSignedJwt({
+        alg: "RS256", kid, privateKey, exp: 1_750_003_600,
+      });
+      const a = token("rsa-a", rsaA.privateKey);
+      const b = token("rsa-b", rsaB.privateKey);
+      const verify = (jwt: string) => verifier.verify({
+        token: jwt, expectedAud: EXPECTED_AUD, teamDomain: TEAM_DOMAIN,
+      });
+
+      expect(await verify(a)).toBe(true);
+      available = false;
+      elapsed = 30_000;
+      expect(await Promise.all([verify(b), verify(b)])).toEqual([false, false]);
+      elapsed += 29_999;
+      expect(await verify(b)).toBe(false);
+      expect(await verify(a)).toBe(true);
+      expect(fetches).toBe(2);
+
+      elapsed += 1;
+      expect(await verify(b)).toBe(false);
+      expect(fetches).toBe(3);
+
+      // A failed retry near expiry must not extend the original ten-minute TTL.
+      elapsed = 599_999;
+      expect(await verify(b)).toBe(false);
+      expect(fetches).toBe(4);
+      elapsed += 1;
+      expect(await verify(a)).toBe(false);
+      expect(fetches).toBe(5);
+      available = true;
+      expect(await verify(b)).toBe(true);
+      expect(fetches).toBe(6);
+    });
+
     it("refreshes once after four rotations and a partial rollback during a shared fetch", async () => {
       let nowMs = 1_750_000_000_000;
       let elapsedMs = 0;

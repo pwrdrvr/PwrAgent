@@ -28,6 +28,7 @@ type CachedJwksEntry = {
   allKeys: KeyObject[];
   fetchedAt: number;
   fetchedAtMonotonic: number;
+  refreshAttempt?: { wall: number; monotonic: number };
 };
 
 type CloudflareAccessJwtHeader = {
@@ -220,19 +221,25 @@ export class CloudflareAccessJwtVerifier {
     const monotonicAge = existing ? monotonicNow - existing.fetchedAtMonotonic : -1;
     const elapsed = Math.max(wallAge, monotonicAge);
     const existingUnexpired = wallAge >= 0 && monotonicAge >= 0 && elapsed < JWKS_CACHE_TTL_MS;
-    if (existing && existingUnexpired) {
-      if (!forceRefresh) {
-        return existing;
-      }
-      if (elapsed < JWKS_REFRESH_COOLDOWN_MS) {
-        return existing;
-      }
+    const fallbackIfUnexpired = existingUnexpired ? existing : undefined;
+    if (fallbackIfUnexpired && !forceRefresh) {
+      return fallbackIfUnexpired;
     }
     const active = this.inFlight.get(teamDomain);
     if (active) {
       return await active;
     }
-    const fallbackIfUnexpired = existingUnexpired ? existing : undefined;
+    if (fallbackIfUnexpired) {
+      const attempt = fallbackIfUnexpired.refreshAttempt;
+      const sinceAttempt = attempt
+        ? Math.max(now - attempt.wall, monotonicNow - attempt.monotonic)
+        : elapsed;
+      if (sinceAttempt < JWKS_REFRESH_COOLDOWN_MS) {
+        return fallbackIfUnexpired;
+      }
+      // Rate-limit unsuccessful key misses too, without renewing the keys' TTL.
+      fallbackIfUnexpired.refreshAttempt = { wall: now, monotonic: monotonicNow };
+    }
     const url = `https://${teamDomain}/cdn-cgi/access/certs`;
     const fetchPromise = (async (): Promise<CachedJwksEntry | undefined> => {
       const controller = new AbortController();
