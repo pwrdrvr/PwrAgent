@@ -1,5 +1,5 @@
 import {
-  latestReplayError, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
+  latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
 import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
@@ -1277,6 +1277,12 @@ export class DesktopBackendRegistry {
   readonly context: RegistryContext;
   // A failure can beat the admission response, before the owner has flushed its overlay.
   private readonly recentTurnErrors = new Map<string, ThreadTurnError>();
+
+  private rememberTurnError(backend: AppServerBackendKind, threadId: string, notification: AppServerNotification): void {
+    const error = terminalTurnError(notification, Date.now())!;
+    this.recentTurnErrors.set(buildActiveTurnKey(backend, threadId, error.turnId), error);
+    if (this.recentTurnErrors.size > 256) this.recentTurnErrors.delete(this.recentTurnErrors.keys().next().value!);
+  }
 
   getTurnError(backend: AppServerBackendKind, threadId: string, turnId: string): ThreadTurnError | undefined {
     return this.recentTurnErrors.get(buildActiveTurnKey(backend, threadId, turnId));
@@ -10247,7 +10253,7 @@ export class DesktopBackendRegistry {
         return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
       }
       const pagedReplay = await this.claudeBackend.readThread(request.threadId, {
-        before: request.before,
+        before: providerReplayCursor(request.before),
         limit: request.limit,
         includeTurns: request.includeTurns,
         ...(this.threadTodoHandler?.importReviews ? {
@@ -10309,7 +10315,7 @@ export class DesktopBackendRegistry {
         await client.readThread({
           threadId: request.threadId,
           includeTurns: request.includeTurns,
-          before: request.before,
+          before: providerReplayCursor(request.before),
           limit: request.limit,
           ...(request.display?.resource === "transcript" && request.display.deferCommandOutput
             ? { deferCommandOutput: true } : {}),
@@ -10530,8 +10536,8 @@ export class DesktopBackendRegistry {
         : {}),
       ...(!request.before && overlay?.turnFailureLog?.length
         ? { lastError: recordedTurnError(overlay.turnFailureLog.at(-1)!) } : {}),
-      replay: request.includeTurns === false || request.display
-        ? page : withTurnFailures(page, overlay?.turnFailureLog, request.before),
+      replay: withTurnFailures(page, overlay?.turnFailureLog, request.before,
+        request.includeTurns === false || request.display !== undefined),
     };
   }
 
@@ -15814,6 +15820,8 @@ export class DesktopBackendRegistry {
           throw new ThreadAlreadyActiveError("A turn is already active for this thread.");
         }
         startReservation = this.context.turnState.reserveStart(params.threadId, "turn");
+        // A rejected admission and a subsequent unnamed response share this stand-in.
+        this.recentTurnErrors.delete(buildActiveTurnKey("codex", params.threadId, pendingTurnId));
         this.context.turnState.setCollaboration(
           { backend: "codex", threadId: params.threadId, turnId: pendingTurnId },
           params.collaborationMode?.mode ?? "default",
@@ -16258,7 +16266,7 @@ export class DesktopBackendRegistry {
     // the real ID, unless the matching notification already settled it.
     if (immediateFailure && immediateFailure.params.turnId === result.turnId
       && !retryTerminalObserved() && !this.getTurnError("codex", result.threadId, result.turnId)) {
-      await this.emit({ backend: "codex", notification: immediateFailure }).catch((error: unknown) => {
+      await this.clientHandlers("codex", this.codexClient).onNotification(immediateFailure).catch((error: unknown) => {
         backendRegistryLog.warn("accepted_turn_finalization_failed", {
           backend: params.backend, threadId: result.threadId, turnId: result.turnId, stage: "terminal",
           error: error instanceof Error ? error.message : String(error),
@@ -22865,8 +22873,15 @@ export class DesktopBackendRegistry {
   }
 
   private subscribeClient(backend: AppServerBackendKind, client: BackendClient): void {
-    this.unsubscribers.push(
-      client.onNotification(async (notification) => {
+    const handlers = this.clientHandlers(backend, client);
+    this.unsubscribers.push(client.onNotification(handlers.onNotification));
+    if (client.onRequest) this.unsubscribers.push(client.onRequest(handlers.onRequest));
+  }
+
+  private clientHandlers(backend: AppServerBackendKind, client: BackendClient) {
+    return {
+      onRequest: (request: AppServerPendingRequestNotification) => this.handleServerRequest(backend, request),
+      onNotification: async (notification: AppServerNotification) => {
         if (backend === "codex" && notification.method === "thread/goal/updated") {
           const { threadId, goal } = (notification as Extract<AppServerNotification, { method: "thread/goal/updated" }>).params;
           this.threadGoals.observe(threadId, goal);
@@ -22903,6 +22918,12 @@ export class DesktopBackendRegistry {
         if (codexTerminal) {
           const { threadId } = codexTerminal.params;
           const turnId = turnIdFromTerminalNotification(codexTerminal);
+          // A terminal turn/start response can race or precede its own wire
+          // notification. Claim the failure before the first observer awaits.
+          if (codexTerminal.method === "turn/failed" && turnId) {
+            if (this.getTurnError("codex", threadId, turnId)) return;
+            this.rememberTurnError("codex", threadId, codexTerminal);
+          }
           observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
           if (turnId) {
             this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
@@ -23046,23 +23067,17 @@ export class DesktopBackendRegistry {
               this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
             }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            if (codexTerminal) {
-              await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-                codexTerminal, observedCodexTerminal,
-              );
-            }
           }
         } finally {
           if (codexStartDelivery) this.context.turnState.endStartDelivery(codexStartDelivery);
+          if (codexTerminal) {
+            await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
+              codexTerminal, observedCodexTerminal,
+            );
+          }
         }
-      }),
-    );
-
-    if (client.onRequest) {
-      this.unsubscribers.push(
-        client.onRequest(async (request) => await this.handleServerRequest(backend, request)),
-      );
-    }
+      },
+    };
   }
 
   private async recordObservedCodexSettings(
@@ -29401,9 +29416,7 @@ export class DesktopBackendRegistry {
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
     if (notification.method === "turn/failed" && event.federationTarget?.scope !== "remote") {
-      const error = terminalTurnError(notification, Date.now())!;
-      this.recentTurnErrors.set(buildActiveTurnKey(event.backend, notification.params.threadId, error.turnId), error);
-      if (this.recentTurnErrors.size > 256) this.recentTurnErrors.delete(this.recentTurnErrors.keys().next().value!);
+      this.rememberTurnError(event.backend, notification.params.threadId, notification);
     }
     if (
       codexStatusSequence === undefined

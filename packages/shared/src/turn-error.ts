@@ -82,12 +82,34 @@ export function latestReplayError(replay: AppServerThreadReplay): ThreadTurnErro
   return replay.entries.findLast((entry) => entry.turn?.error)?.turn?.error ?? replay.lastError;
 }
 
+function mergeFailure(error: ThreadTurnError, saved: ThreadTurnFailure): ThreadTurnError {
+  const fallback = recordedTurnError(saved);
+  const generic = error.message === MISSING_REASON || error.message === "Turn failed.";
+  return threadTurnError(error.turnId, {
+    message: generic ? fallback.message : error.message,
+    errorCode: error.errorCode ?? fallback.errorCode,
+    codexErrorInfo: error.codexErrorInfo ?? fallback.codexErrorInfo,
+    httpStatusCode: error.httpStatusCode ?? fallback.httpStatusCode,
+  }, error.occurredAt ?? saved.occurredAt);
+}
+
+// A provider cursor alone cannot locate a failure in the gap between
+// pages. Carry the newer page's exclusive time bound on owner reads.
+const FAILURE_PAGE = /^pwragent-failures-v1:(\d+):/;
+
+export function providerReplayCursor(before?: string): string | undefined {
+  return before?.replace(FAILURE_PAGE, "");
+}
+
 /** Keep a failure on its own page, after the last item of that turn. */
 export function withTurnFailures(
   replay: AppServerThreadReplay, failures: readonly ThreadTurnFailure[] | undefined, before?: string,
+  reconcileOnly = false,
 ): AppServerThreadReplay {
   if (!failures?.length) return replay;
   const byTurn = new Map(failures.map((failure) => [failure.turnId, failure]));
+  const compact = replay.lastError && byTurn.get(replay.lastError.turnId);
+  if (compact && replay.lastError) replay = { ...replay, lastError: mergeFailure(replay.lastError, compact) };
   const last = new Map<string, number>();
   const replacements = new Map<number, AppServerThreadActivityEntry>();
   const recorded = new Set<string>();
@@ -98,25 +120,43 @@ export function withTurnFailures(
       recorded.add(entry.turn.id);
       // A compact history may have lost the reason after the live event.
       const saved = byTurn.get(entry.turn.id);
-      if (saved && (entry.turn.error.message === MISSING_REASON || entry.turn.error.message === "Turn failed.")) {
-        replacements.set(index, turnFailureEntry(recordedTurnError(saved), entry.turn));
-      }
+      if (saved) replacements.set(index, turnFailureEntry(mergeFailure(entry.turn.error, saved), entry.turn));
     }
   }
+  // Display already injects the owner's log. Only enrich existing rows there.
+  if (reconcileOnly) {
+    return replacements.size
+      ? { ...replay, entries: replay.entries.map((entry, index) => replacements.get(index) ?? entry) }
+      : replay;
+  }
   const insert = new Map<number, ThreadTurnError[]>();
+  const boundary = before && FAILURE_PAGE.exec(before);
+  const upper = boundary ? Number(boundary[1]) : before
+    ? (replay.entries.findLast((entry) => entry.createdAt !== undefined)?.createdAt ?? 0) + 1 : Infinity;
+  const lower = replay.pagination.hasPreviousPage
+    ? replay.entries.find((entry) => entry.createdAt !== undefined)?.createdAt ?? upper
+    : -Infinity;
+  let olderFailure = false;
   for (const failure of failures) {
     if (recorded.has(failure.turnId)) continue;
     let index = last.get(failure.turnId);
     if (index === undefined) {
-      if (before) continue;
-      // A turn may fail before the provider records even a user message.
-      const first = replay.entries[0];
-      if (replay.pagination.hasPreviousPage && first && failure.occurredAt < (first.createdAt ?? Infinity)) continue;
+      if (failure.occurredAt >= upper) continue;
+      if (failure.occurredAt < lower) {
+        olderFailure = true;
+        continue;
+      }
       index = replay.entries.findLastIndex((entry) => (entry.createdAt ?? 0) <= failure.occurredAt);
     }
     const rows = insert.get(index) ?? [];
     rows.push(recordedTurnError(failure));
     insert.set(index, rows);
+  }
+  const { previousCursor } = replay.pagination;
+  if (olderFailure && previousCursor && Number.isFinite(lower)) {
+    replay = { ...replay, pagination: {
+      ...replay.pagination, previousCursor: `pwragent-failures-v1:${lower}:${previousCursor}`,
+    } };
   }
   if (!insert.size && !replacements.size) return replay;
   const entries: AppServerThreadReplay["entries"] = [];

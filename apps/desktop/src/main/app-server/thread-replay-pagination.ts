@@ -51,7 +51,7 @@ export function pageNormalizedReplay(
   options: PageNormalizedReplayOptions,
 ): AppServerThreadReplay {
   return pageThreadReplay(replay, options, {
-    isCursorEntry: isProviderCursorEntry,
+    isCursorEntry: (entry) => isProviderCursorEntry(entry, options.backend),
     onUnresolvedCursor: () => {
       threadReplayPaginationLog.warn("unresolved_transcript_pagination_cursor", {
         backend: options.backend,
@@ -64,6 +64,7 @@ export function pageNormalizedReplay(
 }
 
 export function fitNormalizedReplayWithinByteBudget(params: {
+  backend?: AppServerBackendKind;
   cursorIdSpace: ThreadReplayCursorIdSpace;
   replay: AppServerThreadReplay;
   maxBytes: number;
@@ -71,7 +72,7 @@ export function fitNormalizedReplayWithinByteBudget(params: {
 }): AppServerThreadReplay {
   return fitThreadReplayWithinByteBudget({
     ...params,
-    isCursorEntry: isProviderCursorEntry,
+    isCursorEntry: (entry) => isProviderCursorEntry(entry, params.backend),
   });
 }
 
@@ -92,6 +93,6 @@ export function fitNormalizedReplayWithinByteBudget(params: {
  * sentinel would keep firing it, and each request would resolve having loaded
  * nothing.
  */
-function isProviderCursorEntry(entry: AppServerThreadEntry): boolean {
-  return !isOverlayOwnedTranscriptEntry(entry);
+function isProviderCursorEntry(entry: AppServerThreadEntry, backend?: AppServerBackendKind): boolean {
+  return !isOverlayOwnedTranscriptEntry(entry, backend);
 }
