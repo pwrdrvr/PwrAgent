@@ -3314,6 +3314,7 @@ export function ThreadView(props: ThreadViewProps) {
         };
   const { workspaceRecoverySlot, composerReplacedByRecovery } = useWorkspaceRecovery({
     props, selectedThread, selectedThreadKey, threadView,
+    adoptedComposer: Boolean(nextSlotLineage.adoptedThreadScope),
   });
   // ThreadView's one composer: the launchpad's centred column, or a flex item
   // of the thread's `.thread-view__primary` (the thread slot is
@@ -4552,11 +4553,12 @@ function LaunchpadConnectionTiles({ view, launchpad, onOpenSettings: openSetting
   );
 }
 
-function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, threadView }: {
+function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, threadView, adoptedComposer }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
   selectedThreadKey: string | undefined;
   threadView: boolean;
+  adoptedComposer: boolean;
 }) {
   // A thread whose worktree folder is gone gets the recovery card in the
   // composer's place. During a live turn the composer stays, so Stop is
@@ -4584,7 +4586,7 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
   const missingWorkspaceTurnActive = Boolean(props.activeTurnId);
   const owner = selectedThread?.federation?.ref.target ?? props.activeFederationTarget ?? readRendererFederationTarget();
   const claudeRecovery = useClaudeSessionRecovery(
-    threadView && selectedThread?.source === "claude" && owner?.scope !== "remote"
+    threadView && !adoptedComposer && selectedThread?.source === "claude" && owner?.scope !== "remote"
       && !archivedThread && !missingWorkspace && !selectedThread.lock ? selectedThread.id : undefined,
     props.desktopApi,
   );

@@ -381,6 +381,13 @@ class ClaudeStartupSessionGoneError extends Error {
   }
 }
 
+/** The CLI resolves a relative config directory at launch. Neither the
+ * desktop SDK nor the reader worker runs in the thread's directory. */
+function claudeSessionReadEnv(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+  const dir = env.CLAUDE_CONFIG_DIR;
+  return dir && !path.isAbsolute(dir) ? { ...env, CLAUDE_CONFIG_DIR: path.resolve(cwd, dir) } : env;
+}
+
 /**
  * Whether the SDK's session reads (`getSessionInfo`, `getSessionMessages`)
  * see the sessions of a Claude launched with `env`. They read this process's
@@ -1789,7 +1796,7 @@ export class ClaudeBackend {
     const candidates = known && sessionIds.includes(known.sessionId)
       ? [known]
       : sessionIds.flatMap((sessionId) => [{ sessionId, dir }, { sessionId, dir: undefined }]);
-    const messages = await this.withSessionReader(async (reader) => {
+    const messages = await this.withSessionReader(session.cwd, async (reader) => {
       for (const candidate of candidates) {
         // A session written before a move sits under another project folder.
         const found = await reader.getSubagentMessages(candidate.sessionId, taskId,
@@ -2083,7 +2090,7 @@ export class ClaudeBackend {
       }, { contextWindow: config.contextWindow }), overlay);
       if (overlay?.hasSecrets) current.redactSecrets = (text) => overlay.redact(text);
       controller.signal.throwIfAborted();
-      current.titleEnv = env;
+      current.titleEnv = claudeSessionReadEnv(env, session.cwd);
       // Only the account the Settings sign-in can reach may affect its status.
       const configDir = env.CLAUDE_CONFIG_DIR;
       const signInConfigDir = providerEnv.CLAUDE_CONFIG_DIR;
@@ -4964,7 +4971,7 @@ export class ClaudeBackend {
   private async rewindPoint(session: ClaudeSession, target: ThreadRewindTarget): Promise<ClaudeRewindPoint> {
     if (!session.sdkSessionId) throw new Error("Claude has no conversation to rewind yet.");
     const sdkSessionId = session.sdkSessionId;
-    return await this.withSessionReader(async (reader) => await this.findRewindPoint(session, sdkSessionId, target, reader));
+    return await this.withSessionReader(session.cwd, async (reader) => await this.findRewindPoint(session, sdkSessionId, target, reader));
   }
 
   /**
@@ -4972,8 +4979,8 @@ export class ClaudeBackend {
    * see this process's account, not the one turns launch with, and another
    * account's store would read as a missing prompt or a deleted session.
    */
-  private async withSessionReader<T>(work: (reader: ClaudeSessionReads) => Promise<T>): Promise<T> {
-    const env = await this.launchEnvironment();
+  private async withSessionReader<T>(cwd: string, work: (reader: ClaudeSessionReads) => Promise<T>): Promise<T> {
+    const env = claudeSessionReadEnv(await this.launchEnvironment(), cwd);
     const { getSessionMessages, getSessionInfo, getSubagentMessages } = this.options;
     const readsHere = claudeSessionReadsSee(env);
     // Injected readers need no SDK, so a fully injected reader never loads it.
@@ -5023,11 +5030,12 @@ export class ClaudeBackend {
       if (session.ephemeral || !target || this.sessions.has(threadId) || this.closing) return false;
       if (this.recovering.has(threadId)) continue;
       const revision = this.options.providerEnvRevision?.();
-      const gone = await this.withSessionReader((reader) => claudeSessionGone(target, reader));
+      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader));
       if (this.recovering.has(threadId) || revision !== this.options.providerEnvRevision?.()) continue;
       if (!gone || this.sessions.has(threadId) || this.closing) return false;
       const current = await this.store.read(threadId);
-      if (this.recovering.has(threadId) || (current.sdkSessionId ?? current.forkFromSdkSessionId) !== target) continue;
+      if (this.recovering.has(threadId) || current.cwd !== session.cwd
+        || (current.sdkSessionId ?? current.forkFromSdkSessionId) !== target) continue;
       return !this.sessions.has(threadId) && !this.closing;
     }
     return false;
@@ -5052,13 +5060,15 @@ export class ClaudeBackend {
       if (session.ephemeral) throw new Error("This thread has no Claude session to replace.");
       const previous = session.sdkSessionId ?? session.forkFromSdkSessionId;
       if (!previous) throw new Error("This thread has no Claude session to replace.");
-      if (!await this.withSessionReader(async (reader) => await claudeSessionGone(previous, reader))) {
+      const revision = this.options.providerEnvRevision?.();
+      if (!await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(previous, reader))) {
         throw new Error(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
       }
       await this.store.withMetadataMutation(threadId, async () => {
         if (busyOther()) throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
         const current = await this.store.read(threadId);
-        if ((current.sdkSessionId ?? current.forkFromSdkSessionId) !== previous) {
+        if (current.cwd !== session.cwd || revision !== this.options.providerEnvRevision?.()
+          || (current.sdkSessionId ?? current.forkFromSdkSessionId) !== previous) {
           throw new Error("This thread's Claude session changed. Send your message again.");
         }
         current.sessionRestarts = [...current.sessionRestarts ?? [], { at: Date.now(), previousSdkSessionId: previous }];

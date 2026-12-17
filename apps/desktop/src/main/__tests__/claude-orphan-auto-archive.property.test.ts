@@ -324,6 +324,10 @@ describe("automatic archiving of orphaned Claude threads", () => {
       })).rejects.toThrow(CLAUDE_SESSION_GONE_MESSAGE);
       expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeDefined();
       await h.registry.continueClaudeThreadInNewSession({ threadId });
+      expect(h.events).toContainEqual(expect.objectContaining({
+        backend: "claude",
+        notification: { method: "thread/claudeSession/recovered", params: { threadId } },
+      }));
       expect(await h.registry.isClaudeResumeSessionMissing({ threadId })).toBe(false);
       expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeUndefined();
     } finally {

@@ -3525,6 +3525,10 @@ export type AppServerNotification =
       };
     }
   | {
+      method: "thread/claudeSession/recovered";
+      params: { threadId: string };
+    }
+  | {
       method: "thread/rewound";
       params: {
         threadId: string;

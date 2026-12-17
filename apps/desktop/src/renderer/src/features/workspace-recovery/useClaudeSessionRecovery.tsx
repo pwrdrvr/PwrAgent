@@ -5,6 +5,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
  * must not inherit an earlier check or an in-flight recovery. */
 export function useClaudeSessionRecovery(threadId: string | undefined, api: DesktopApi | undefined) {
   const check = api?.isClaudeResumeSessionMissing;
+  const onAgentEvent = api?.onAgentEvent;
   const selection = useMemo(() => threadId && check ? { threadId, check } : undefined, [threadId, check]);
   const [result, setResult] = useState<{
     selection: NonNullable<typeof selection>;
@@ -14,13 +15,24 @@ export function useClaudeSessionRecovery(threadId: string | undefined, api: Desk
   useEffect(() => {
     if (!selection) return;
     let current = true;
+    const unsubscribe = onAgentEvent?.((event) => {
+      if (event.backend !== "claude" || event.federationTarget?.scope === "remote"
+        || event.notification.method !== "thread/claudeSession/recovered"
+        || event.notification.params.threadId !== selection.threadId) return;
+      // A committed recovery supersedes even a preflight still in flight.
+      current = false;
+      setResult({ selection, missing: false });
+    });
     void selection.check({ threadId: selection.threadId }).then(
       (missing) => { if (current) setResult({ selection, missing }); },
       // A failed lookup is not evidence that Claude deleted the session.
       () => { if (current) setResult({ selection, missing: false }); },
     );
-    return () => { current = false; };
-  }, [selection]);
+    return () => {
+      current = false;
+      unsubscribe?.();
+    };
+  }, [selection, onAgentEvent]);
 
   if (!selection) return null;
   if (result?.selection !== selection) {
@@ -31,7 +43,14 @@ export function useClaudeSessionRecovery(threadId: string | undefined, api: Desk
     <ClaudeSessionRecoveryCard
       key={selection.threadId}
       onContinue={api?.continueClaudeThreadInNewSession ? async () => {
-        await api.continueClaudeThreadInNewSession!({ threadId: selection.threadId });
+        const request = { threadId: selection.threadId };
+        try {
+          await api.continueClaudeThreadInNewSession!(request);
+        } catch (error) {
+          // Another window may have continued already, or Claude's original
+          // session may have returned. Preserve the error if still blocked.
+          if (await selection.check(request).catch(() => true)) throw error;
+        }
         setResult((previous) => previous === result ? { selection, missing: false } : previous);
       } : undefined}
     />

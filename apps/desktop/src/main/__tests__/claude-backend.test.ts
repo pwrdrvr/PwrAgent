@@ -2774,6 +2774,28 @@ describe("Claude SDK backend", () => {
         errors: [`No conversation found with session ID: ${sessionId}`] } as unknown as SDKMessage;
     }
 
+    it("resolves relative Claude session directories from the launch cwd for selection and recovery", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      const relative = "project-account";
+      const absolute = path.resolve(session.cwd, relative);
+      vi.stubEnv("CLAUDE_CONFIG_DIR", relative);
+      f.backendOptions.resolveEnv = async () => ({ CLAUDE_CONFIG_DIR: relative });
+      const openSessionReader = vi.fn((env: NodeJS.ProcessEnv) => ({
+        getSessionMessages: vi.fn(), getSubagentMessages: vi.fn(), close: vi.fn(),
+        getSessionInfo: vi.fn().mockResolvedValue(env.CLAUDE_CONFIG_DIR === absolute ? { sessionId: SDK_SESSION } : undefined),
+      }));
+      Object.assign(f.backendOptions, { openSessionReader });
+      const missing = await f.backend.isResumeSessionMissing(threadId);
+      await expect(f.backend.continueInNewSession(threadId)).rejects.toThrow(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
+      expect(missing).toBe(false);
+      expect(openSessionReader.mock.calls.map(([env]) => env.CLAUDE_CONFIG_DIR)).toEqual([absolute, absolute]);
+      expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
+    });
+
     it("checks the actual resume target before composing without launching or changing the thread", async () => {
       const f = await fixture();
       const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });

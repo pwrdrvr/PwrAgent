@@ -18079,6 +18079,10 @@ export class DesktopBackendRegistry {
     }
     try {
       const result = await this.claudeBackend.continueInNewSession(request.threadId);
+      await this.emit({
+        backend: "claude",
+        notification: { method: "thread/claudeSession/recovered", params: { threadId: request.threadId } },
+      });
       const summary = await this.claudeBackend.readThreadSummary(request.threadId);
       if (summary?.archivedAt !== undefined) {
         await this.restoreThread({ backend: "claude", threadId: request.threadId });
