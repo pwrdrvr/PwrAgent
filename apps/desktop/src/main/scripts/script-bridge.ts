@@ -8,6 +8,7 @@ export const scriptOperations = [
 export type ScriptOperation = typeof scriptOperations[number];
 export type ScriptViolation = "INVALID_FRAME" | "UNKNOWN_OPERATION" | "VALIDATION_LIMIT";
 export type ScriptError = "VALIDATION_ERROR" | "CAPABILITY_DENIED" | "CALL_FAILED" | "OUTPUT_LIMIT";
+const maxReplyBytes = 262_144;
 type Call = { id: number; op: ScriptOperation; args: unknown };
 type Frame = Call
   | { id: number; op: "log"; args: ["log" | "warn" | "error", unknown[]] }
@@ -87,11 +88,23 @@ export class ScriptBridge {
     return { violation: "INVALID_FRAME" };
   }
 
-  reply(id: number, outcome: "ok" | ScriptError, data: unknown): string | undefined {
+  reply(
+    id: number, outcome: "ok" | ScriptError, data: unknown,
+    redact?: (key: string, value: unknown) => unknown,
+  ): string | undefined {
     if (!this.pending.delete(id)) return;
     try {
-      const wire = JSON.stringify([1, id, outcome, data]);
-      if (Buffer.byteLength(wire) <= 262_144 && validScriptData(JSON.parse(wire)[3])) return wire;
+      // Charge a lower bound on the raw JSON during traversal, before copying
+      // strings or expanding more repeated rows. Array indexes aren't on wire.
+      let remaining = maxReplyBytes;
+      const wire = JSON.stringify([1, id, outcome, data], function (key, value: unknown) {
+        if (!Array.isArray(this)) remaining -= key.length;
+        remaining -= typeof value === "string" ? value.length + 2 : 1;
+        if (remaining < 0) throw new RangeError("Script response limit");
+        return redact ? redact(key, value) : value;
+      });
+      // Escapes, UTF-8 and redaction can all change the final byte count.
+      if (Buffer.byteLength(wire) <= maxReplyBytes && validScriptData(JSON.parse(wire)[3])) return wire;
     } catch {
       // Never expose serializer exceptions, cyclic objects or raw host data.
     }

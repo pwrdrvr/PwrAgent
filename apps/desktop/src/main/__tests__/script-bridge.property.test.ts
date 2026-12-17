@@ -58,3 +58,14 @@ it("limits calls, correlates replies once, and fences replies on disconnect", ()
   expect(channel.receive('[1,65,"kv.get",{}]')).toEqual({ violation: "INVALID_FRAME" });
   expect(channel.reply(1, "ok", "late")).toBeUndefined();
 });
+
+it("counts UTF-8 and escaping at the exact reply limit without charging array indexes", () => {
+  const channel = new ScriptBridge();
+  const prefix = Array(128).fill("é\n");
+  const empty = JSON.stringify([1, 1, "ok", [...prefix, ""]]);
+  const fill = "x".repeat(262_144 - Buffer.byteLength(empty));
+  channel.receive(wire);
+  expect(channel.reply(1, "ok", [...prefix, fill])).toBe(JSON.stringify([1, 1, "ok", [...prefix, fill]]));
+  channel.receive(JSON.stringify([1, 2, "kv.get", {}]));
+  expect(channel.reply(2, "ok", [...prefix, fill + "x"])).toContain("OUTPUT_LIMIT");
+});

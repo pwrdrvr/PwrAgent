@@ -7,12 +7,19 @@ import { resolveActiveProfilePath } from "../profile";
 // If no marker could be created, keep this owner blocked. A partial marker
 // itself blocks admission until the operator archives its original bytes.
 const failedWrites = new Set<string>();
+// At most eight engines share this owner. Use the full marker directory so
+// only runs of this revision in this profile are stopped together.
+const liveRuns = new Map<string, { active: string; stop: () => void }>();
 
 export function scriptQuarantine(manifest: ScriptManifest, runId: string) {
   const revision = scriptRevision(manifest);
   const active = path.join(resolveActiveProfilePath("state"), "script-quarantine", revision, "active");
   const { slug, version, sourceHash } = manifest;
   return {
+    watch(signal: AbortSignal, stop: () => void) {
+      liveRuns.set(runId, { active, stop });
+      signal.addEventListener("abort", () => liveRuns.delete(runId), { once: true });
+    },
     blocked() {
       if (failedWrites.has(active)) return true;
       try {
@@ -32,6 +39,11 @@ export function scriptQuarantine(manifest: ScriptManifest, runId: string) {
       } catch {
         if (!existsSync(marker)) failedWrites.add(active);
         throw new Error("Cannot persist script quarantine");
+      } finally {
+        // The block must be visible before any abort listener can re-enter.
+        for (const [id, run] of liveRuns) {
+          if (id !== runId && run.active === active) run.stop();
+        }
       }
     },
   };

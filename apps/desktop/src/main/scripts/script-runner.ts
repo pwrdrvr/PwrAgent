@@ -18,13 +18,15 @@ function redact(value: string): string {
   return redactSecretStringValue(value).replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8,}/g, "[redacted]");
 }
 
+function redactField(key: string, part: unknown): unknown {
+  if (isSecretFieldName(key)) return "[redacted]";
+  return typeof part === "string" ? redact(part) : part;
+}
+
 function clean(value: unknown): unknown {
   // Preserve JSON structure, including repeated references. Display truncation
   // would change script inputs and values read back from the cursor.
-  return JSON.parse(JSON.stringify(value ?? null, (key, part) => {
-    if (isSecretFieldName(key)) return "[redacted]";
-    return typeof part === "string" ? redact(part) : part;
-  }));
+  return JSON.parse(JSON.stringify(value ?? null, redactField));
 }
 
 let running = 0;
@@ -132,6 +134,7 @@ async function executeScript(
       const timeout = () => end("timed_out", "Script deadline exceeded");
       const abort = () => end("failed", "Script cancelled");
       const timer = setTimeout(timeout, Math.max(0, deadline - performance.now()));
+      quarantine?.watch(signal, () => end("failed", "Script revision quarantined"));
       cancel?.addEventListener("abort", abort, { once: true });
       isolate.once("error", () => {
         if (performance.now() >= deadline) timeout();
@@ -144,8 +147,11 @@ async function executeScript(
         if (signal.aborted) return;
         if (performance.now() >= deadline) return timeout();
         try {
-          const wire = bridge.reply(id, outcome, data);
-          if (wire) isolate.postMessage(wire);
+          // Another owner can write a marker while the host call is pending.
+          if (quarantine?.blocked()) return end("failed", "Script revision quarantined");
+          const wire = bridge.reply(id, outcome, data, redactField);
+          if (performance.now() >= deadline) return timeout();
+          if (wire && !signal.aborted) isolate.postMessage(wire);
         } catch {
           end("failed", "Script response failed");
         }
@@ -153,7 +159,7 @@ async function executeScript(
       async function respond(id: number, op: ScriptOperation, args: unknown) {
         try {
           const answer = await dispatch(op, args);
-          if (!signal.aborted) reply(id, "ok", clean(answer));
+          reply(id, "ok", answer);
         } catch (error) {
           if (signal.aborted) return;
           const code = callError(error);

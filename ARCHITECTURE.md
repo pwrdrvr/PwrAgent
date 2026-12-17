@@ -76,7 +76,9 @@ the published revision. A permission denial never grants a retry extra rights.
 
 Quarantine is local to the active profile. Each incident creates a separate
 file under `state/script-quarantine/<revision>/active/<runId>.json`. The
-owner checks it before starting and before dispatch. The incident contains
+owner checks for active markers before starting, dispatching and replying.
+When an owner records a violation it also cancels its other live runs of
+that revision in the same profile. The incident contains
 identifiers and the violation category only. Recovery requires local profile
 write authority and a reason. The maintenance command
 `node scripts/recover-script-quarantine.mjs <profile-directory> <revision> <runId> "<reason>"`
