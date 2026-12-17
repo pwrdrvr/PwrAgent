@@ -118,6 +118,13 @@ it("requires verified Cloudflare ingress and tears down only those carriers", as
       expect(await pair(headers)).toBe(404);
       await expect(dial({ ...options, headers }, controller.signal)).rejects.toMatchObject({ statusCode: 403 });
     }
+    const validVerifier = verify;
+    verify = async () => { throw new Error("private-error-marker"); };
+    expect(await pair(ingress)).toBe(404);
+    await expect(dial({ ...options, headers: ingress }, controller.signal)).rejects.toMatchObject({
+      statusCode: 503, message: expect.stringContaining("Cloudflare"),
+    });
+    verify = validVerifier;
     expect(await pair(ingress)).toBe(204);
     expect(handle).toHaveBeenCalledOnce();
     const direct = await dial(options, controller.signal);

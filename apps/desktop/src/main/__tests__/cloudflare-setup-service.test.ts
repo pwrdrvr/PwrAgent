@@ -80,6 +80,27 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
   };
 }
 
+it("reports missing verification metadata until an authenticated audit backfills it", async () => {
+  const h = harness("oauth");
+  await h.connect();
+  await h.provision();
+  h.service.disconnect();
+  const state = h.state()!;
+  delete state.applicationAud;
+  delete state.teamDomain;
+  const requests = h.calls.length;
+  const check = async () => (await h.service.status()).checks?.find(entry => entry.label === "Cloudflare Access JWT verification");
+  expect(await check()).toMatchObject({ passed: false, detail: expect.stringContaining("Audit Cloudflare settings") });
+  expect(h.calls).toHaveLength(requests);
+  const base = "/accounts/" + state.accountId + "/access";
+  h.resources.get(base + "/apps/" + state.applicationId)!.aud = "fixture-aud";
+  h.resources.set(base + "/organizations", { auth_domain: "team.cloudflareaccess.com" });
+  await h.connect();
+  await h.service.audit();
+  expect(h.state()).toMatchObject({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  expect(await check()).toBeUndefined();
+});
+
 // Both gates ride the same provisioning order, audit, and revocation flow, so
 // every one of these runs twice. The credential is the only thing that differs.
 // `oauth` has its own block below: it issues no per-client credential, so the
