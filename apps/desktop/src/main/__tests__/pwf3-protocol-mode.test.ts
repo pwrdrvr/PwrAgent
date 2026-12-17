@@ -1,3 +1,4 @@
+import { prepareThreadFiles } from "../app-server/thread-file-delivery";
 import { dial, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
 import { CloudflareAccessRefusedError } from "../federation/cloudflare-access-oauth";
@@ -5,7 +6,7 @@ import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConnection, createServer } from "node:net";
@@ -18,6 +19,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createFederationEnrollmentInvite } from "../federation/federation-enrollment";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair, generateNoiseStaticKeyPair } from "../federation/federation-noise";
+import { migrationMethod } from "../federation/pwf3-migration";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
 import { dialFederationSshEndpoint } from "../federation/federation-ssh";
@@ -33,6 +35,9 @@ const mocks = vi.hoisted(() => ({
   warn: vi.fn(),
   profile: "",
   shellInput: vi.fn(),
+  submit: vi.fn(async (entry: { input: { type: string; text?: string }[] }) => ({
+    status: "started", entry: { ...entry, id: "file-entry" }, turnId: "file-turn",
+  })),
   emit: (_text: string) => {},
   transcript: "text".repeat(200000),
 }));
@@ -67,6 +72,15 @@ vi.mock("../state/app-state", () => ({ isAppStateInitialized: () => false, getAp
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
     onEvent: () => () => {},
+    submitTurn: mocks.submit,
+    getTurnError: () => undefined,
+    materializeDirectoryLaunchpad: async (_request: unknown, options: { resolveInput: () => Promise<unknown[]> }) => {
+      const input = await options.resolveInput();
+      expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Start/) }]);
+      return { backend: "codex", threadId: "file-child", workMode: "worktree" };
+    },
+    assertProjectAcceptsThreadMessage: () => {},
+    getLocalFilePrivateStorageRoots: () => [],
     listThreads: async () => [{ id: "thread_one", linkedDirectories: [], projectKey: "/tmp" }],
     isThreadActiveForService: async () => true,
     readThread: async () => ({ replay: { entries: [], messages: [], pagination: { supportsPagination: true } }, text: mocks.transcript }),
@@ -232,7 +246,8 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
   },
 );
 
-const upgradeCases = ["gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
+const upgradeCases = ["enroll once", "restart during enroll", "restart during migration", "restart after close",
+  "gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
   "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
   "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
@@ -247,7 +262,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
   const noise = generateFederationNoiseStaticKeyPair();
   const viewerNoise = generateFederationNoiseStaticKeyPair();
   const store = new FederationStore(db);
-  store.upsertPeer({ peer: {
+  const enrolling = first === "enroll once" || first.startsWith("restart ");
+  if (!enrolling) store.upsertPeer({ peer: {
     id: "client_one", label: "Viewer", role: "client", status: "disconnected",
     pinnedPublicKeyPem: viewerKeys.publicKeyPem, protocolVersion: 1, capabilities: ["remote_window"],
   }, updatedAt: Date.now() });
@@ -264,6 +280,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       rpcFor(target: object): { request(input: object): Promise<unknown> };
       connectClient(endpoint: string): Promise<void>;
       connectToGateway(): Promise<void>;
+      restart(): Promise<void>;
       scheduleReconnect(migration?: boolean): number | undefined;
       migrationFailed: boolean;
       client: FederationClientWebSocketClient;
@@ -273,6 +290,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       application: ReturnType<typeof bindApplication>;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
+      remoteBackend: DesktopFederationRuntime["remoteBackend"];
       remotePty: DesktopFederationRuntime["remotePty"];
       onRemotePtyEvent: DesktopFederationRuntime["onRemotePtyEvent"];
       stop(): Promise<void>;
@@ -319,10 +337,62 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       : carrier.dial(options, signal));
   }
   try {
+    if (enrolling) {
+      await gateway.startAfterLeaseAcquired("gateway", configure(true));
+      configure(false);
+      const invite = createFederationEnrollmentInvite({ store, token: "fixture-token", gatewayInstanceId: "gateway_one",
+        generatedAt: Date.now(), expiresAt: Date.now() + 60000 });
+      viewer.setMeta("federation_pending_invite_token", invite.token);
+      const legacy = await vi.importActual<typeof import("../federation/federation-transport")>("../federation/federation-transport");
+      let restart: Promise<void> | undefined;
+      let migrationStart: { token: unknown; dials: number } | undefined;
+      vi.mocked(dial).mockClear();
+      vi.mocked(connectFederationClient).mockClear().mockImplementationOnce(async options => {
+        const connecting = legacy.connectFederationClient(options);
+        if (first === "restart during enroll") restart = client.restart();
+        const link = await connecting;
+        const send = link.sendEnvelope.bind(link);
+        link.sendEnvelope = (envelope, callbacks) => {
+          send(envelope, callbacks);
+          if ("method" in envelope && envelope.method === migrationMethod) {
+            migrationStart = { token: viewer.getMeta("federation_pending_invite_token"), dials: vi.mocked(dial).mock.calls.length };
+            if (first === "restart during migration") restart = client.restart();
+          }
+        };
+        const close = link.close.bind(link);
+        link.close = () => {
+          close();
+          if (migrationStart && first === "restart after close") restart ??= client.restart();
+        };
+        return link;
+      });
+      // The enrolling link itself must negotiate migration, even if another
+      // startup pass would otherwise hide a missed offer on reconnect.
+      await client.restart();
+      await restart;
+      expect(vi.mocked(connectFederationClient).mock.calls[0]?.[0].mode).toBe("enroll");
+      expect(viewer.getMeta("federation_pending_invite_token")).toBeFalsy();
+      expect(migrationStart).toEqual({ token: "", dials: 0 });
+      expect(Boolean(restart)).toBe(first !== "enroll once");
+      expect(client.migrationFailed).toBe(false);
+      await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"));
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeTruthy();
+      expect(connectFederationClient).toHaveBeenCalledOnce();
+      return;
+    }
     await gateway.startAfterLeaseAcquired("gateway", configure(true, first === "gateway first" || first === "Cloudflare fallback" ? "auto" : "legacy"));
     await client.startAfterLeaseAcquired("client", configure(false, first === "client first" || first === "OAuth" ? "auto" : "legacy", [endpoint()], edge));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
+    if (first === "gateway first") {
+      const sourcePath = join(mocks.profile, "legacy.py");
+      writeFileSync(sourcePath, "pass");
+      const files = await prepareThreadFiles([{ sourcePath }], { allowedRoots: [mocks.profile], privateStorageRoots: [] });
+      const peer = client.remoteBackend({ scope: "remote", instanceId: "gateway_one" });
+      await expect(peer.startTurn({
+        backend: "codex", threadId: "thread_one", input: [{ type: "text", text: "Review" }, ...files],
+      })).rejects.toThrow(/PWF3/);
+    }
     const checkout = () => [
       client.router.getConnection("gateway_one")?.resourceCheckoutProtocol,
       gateway.router.getConnection("client_one")?.resourceCheckoutProtocol,
@@ -431,6 +501,32 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       expect(dial).toHaveBeenCalledOnce();
       expect(connectFederationClient).not.toHaveBeenCalled();
       return;
+    }
+    if (first === "gateway first") {
+      const sourcePath = join(mocks.profile, "big.py");
+      const bytes = Buffer.from("if True:\n    print('keep whitespace')\n");
+      writeFileSync(sourcePath, bytes);
+      const files = await prepareThreadFiles([{ sourcePath }], { allowedRoots: [mocks.profile], privateStorageRoots: [] });
+      const peer = client.remoteBackend({ scope: "remote", instanceId: "gateway_one" });
+      const config = mocks.settings().readFederationConfig();
+      config.allowFilePush = false;
+      const child = await peer.materializeDirectoryLaunchpad({
+        directoryKey: "test", input: [{ type: "text", text: "Start" }, ...files],
+      });
+      const sent = await peer.startTurn({
+        backend: child.backend, threadId: child.threadId, input: [{ type: "text", text: "Review" }, ...files],
+        messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "sender" } },
+      });
+      expect(sent.turnId).toBe("file-turn");
+      const input = mocks.submit.mock.calls.at(-1)![0].input;
+      expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Review/) }]);
+      const prompt = input[0]!.text!;
+      expect(prompt).not.toContain("keep whitespace");
+      const file = JSON.parse(prompt.split("\n").at(-1)!) as { path: string; sha256: string };
+      expect(file.path).not.toBe(sourcePath);
+      expect(file.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+      expect(readFileSync(file.path).equals(bytes)).toBe(true);
+      config.allowFilePush = true;
     }
     if (edge || first === "SSH fallback") {
       const fallback = endpoint();
@@ -583,12 +679,13 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
     expect(() => recovered.authorize(navigation, mutation, "turn_control")).toThrow();
     expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
+    const beforeRename = navigation.directory!.seq;
     const subscription = {
-      current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: navigation.directory!.seq },
+      current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },
       apply: async (state: number) => ({ state: state + 1, rangeRev: new Uint8Array(32) }),
       reset: vi.fn(),
     };
-    navigation.events.open(123, request, subscription);
+    expect(() => navigation.events.open(123, request, subscription)).toThrow();
     await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
     gateway.application.update("client_one", [
       { id: "temporary", label: "Transient", role: "client", status: "connected", capabilities: [] },
@@ -597,11 +694,11 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     gateway.application.update("client_one", [{
       id: "gateway_one", label: "Renamed", role: "gateway", status: "connected", capabilities: [],
     }]);
-    await vi.waitFor(() => expect(subscription.current.state).toBe(1));
-    expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed");
+    await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed"));
+    expect(navigation.directory?.seq).toBe(beforeRename + 1n);
+    expect(subscription.current.state).toBe(0);
     expect.soft(navigation.directory?.peers.has("temporary")).toBe(false);
     expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);
-    navigation.events.close(123);
     const data = Buffer.alloc(512 * 1024, 17);
     const sha256 = createHash("sha256").update(data).digest("hex");
     await client.client.sendEnvelopeWithBackpressure!({

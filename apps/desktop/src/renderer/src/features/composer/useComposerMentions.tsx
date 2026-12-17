@@ -48,10 +48,7 @@ import {
   searchEmojiShortcodes,
 } from "../../lib/emoji-shortcodes";
 import { useEmojiShortcodeCatalog } from "../../lib/useEmojiShortcodeCatalog";
-import {
-  FEDERATED_THREAD_SEARCH_LIMIT,
-  useFederatedThreadSearch,
-} from "../../lib/useFederatedThreadSearch";
+import { useComposerThreadSearch, type ViewerThreadSearch } from "./useComposerThreadSearch";
 import type {
   ComposerInputHandle,
   ComposerSkillToken,
@@ -128,6 +125,8 @@ export type ComposerMentionSources = {
    * shared hook otherwise falls back to this window's own bridge.
    */
   searchRemoteThreads?: DesktopApi["jumpSearchRemoteThreads"];
+  /** In a remote window, also search the viewing machine for named references. */
+  viewerSearch?: ViewerThreadSearch;
   /** Skills behind `$`. Thread-scoped, so the host owns this fetch. */
   skills?: readonly AppServerSkillSummary[];
   /** Local threads (and, through them, pull requests) behind `#`. */
@@ -323,9 +322,9 @@ export function useComposerMentions(params: {
     loading: remoteSearchLoading,
     results: remoteThreads,
     settledQuery: remoteSettledQuery,
-  } = useFederatedThreadSearch({
-    query: remoteSearch ? (hashQuery ?? "") : "",
-    limit: FEDERATED_THREAD_SEARCH_LIMIT,
+  } = useComposerThreadSearch({
+    query: remoteSearch || sources?.viewerSearch ? (hashQuery ?? "") : "",
+    viewerSearch: sources?.viewerSearch,
     search: remoteSearch,
   });
 
@@ -540,7 +539,7 @@ export function useComposerMentions(params: {
   // search hook's effect, so for one commit after a keystroke it still
   // reads `false` while holding the previous query's results.
   const remoteSearchSettled =
-    !remoteSearch
+    (!remoteSearch && !sources?.viewerSearch)
     || !remoteSearchAvailable
     || (!remoteSearchLoading
       && remoteSettledQuery === (rawHashTrigger?.query ?? "").trim());

@@ -63,7 +63,7 @@ function runtime(id: string): Runtime {
  * serves the viewer's remote To-do window. `legacyGateway` stands in for a
  * gateway built before the `todo_feed` class: its class filter drops it.
  */
-function relayed(options: { legacyGateway?: boolean } = {}) {
+function relayed(options: { legacyGateway?: boolean; navigationOnly?: boolean } = {}) {
   const viewer = runtime("viewer_one");
   const gateway = runtime("gateway_one");
   const ownerRuntime = runtime("owner_one");
@@ -80,8 +80,10 @@ function relayed(options: { legacyGateway?: boolean } = {}) {
       : envelope;
     gateway.applyEventSubscription(relayed as FederationProtocolEnvelope, "viewer_one");
   }));
-  gateway.router.registerConnection(connection("viewer_one",
-    (envelope) => viewer.publishRemoteBackendEvent(envelope, "gateway_one")));
+  gateway.router.registerConnection({
+    ...connection("viewer_one", (envelope) => viewer.publishRemoteBackendEvent(envelope, "gateway_one")),
+    capabilities: CAPABILITIES.filter((cap) => !options.navigationOnly || cap !== "thread_detail"),
+  });
   gateway.router.registerConnection(connection("owner_one",
     (envelope) => ownerRuntime.applyEventSubscription(envelope, "gateway_one")));
   ownerRuntime.router.registerConnection(connection("gateway_one", (envelope) => {
@@ -132,6 +134,13 @@ function relayed(options: { legacyGateway?: boolean } = {}) {
 const upserted = (sent: ThreadTodoFeedDelta[]) => sent.flatMap((delta) => delta.upserts ?? []).map((todo) => todo.id);
 
 describe("To-do feed through a gateway relay", () => {
+  it("keeps prompts out of navigation-only subscriptions", async () => {
+    const { hub, ownerAdds, ownerFrames } = relayed({ navigationOnly: true });
+    await hub.snapshot(owner);
+    ownerAdds(card("private", 2));
+    expect(ownerFrames).not.toContain("thread/todos/delta");
+  });
+
   it("classifies the acknowledgement as a threadless class of its own", () => {
     expect(federationEventClassForMethod("thread/todos/feedAcknowledged")).toBe("todo_feed");
     expect(federationEventClassForMethod("thread/todos/delta")).toBe("navigation");

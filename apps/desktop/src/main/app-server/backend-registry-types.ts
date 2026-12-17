@@ -420,6 +420,7 @@ export type BackendClient = {
     threadId: string;
     clientUserMessageId?: string;
     onFactoryBuilderConfigReplaced?: () => void;
+    onTerminalResult?: Parameters<CodexAppServerClient["startTurn"]>[0]["onTerminalResult"];
     agentMemoryContext?: string;
     additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
@@ -903,6 +904,7 @@ export type TaskMonitorDelegationRecord = {
   cancellation?: TaskMonitorCancellationState;
   finalizationStarted?: boolean;
   recoveryAttempted?: boolean;
+  terminalFailure?: string;
   recoveredAfter?: "completed" | "failed" | "cancelled";
   staleInterruptAttempted?: boolean;
   /**

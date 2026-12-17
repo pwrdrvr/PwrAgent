@@ -242,6 +242,7 @@ export class MessagingTodoWorkflow {
   }
 
   async handleThreadTodosChanged(event: ThreadTodosChangedEvent): Promise<void> {
+    if (event.viewerOnly) return;
     if (!this.context.backend.listThreadTodos) return;
     const isTargeted = Boolean(event.backend && event.threadId);
     const rawBindings = isTargeted

@@ -4,6 +4,8 @@ import {
   Pwf3Flag, Pwf3FrameType, Pwf3Lane, WireErrorCode, wireRetryable,
   type DetCbor, type Pwf3IpcResult, type WireError,
 } from "@pwragent/shared/contracts/pwf3";
+import { CORE_NATIVE, hello, sessionRole } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeCbor, failure, isCanonicalCbor } from "./cbor";
 import { encodeCollectionPage } from "./budget-encoder";
 
@@ -62,6 +64,27 @@ function decodeHeader(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<F
   return { ok: true, value };
 }
 
+function controlError(type: number, payload: Uint8Array) {
+  const { HELLO, HELLO_ACK, SESSION_ROLE } = Pwf3FrameType.Control;
+  if (type !== HELLO && type !== HELLO_ACK && type !== SESSION_ROLE) return;
+  const decoded = decodeCbor(payload);
+  if (!decoded.ok) return WireErrorCode.ERR_PROTOCOL_VIOLATION;
+  const value = decoded.value;
+  try {
+    if (type === SESSION_ROLE) decodeValue(sessionRole, value);
+    else {
+      const bits = value instanceof Map ? value.get(4) : undefined;
+      if ((typeof bits === "number" || typeof bits === "bigint") && !(BigInt(bits) & CORE_NATIVE)) {
+        return WireErrorCode.ERR_UNSUPPORTED_VERSION;
+      }
+      const message = decodeValue(hello, value);
+      if (type === HELLO_ACK && (message.features & ~511n)) return WireErrorCode.ERR_PROTOCOL_VIOLATION;
+    }
+  } catch {
+    return WireErrorCode.ERR_PROTOCOL_VIOLATION;
+  }
+}
+
 function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Frame> {
   const header = decodeHeader(bytes, options);
   if (!header.ok) return header;
@@ -87,6 +110,8 @@ function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Fra
     if (payload.length !== size) return failure();
   }
   if (fields.lane <= 3 && !isCanonicalCbor(payload)) return failure();
+  const error = fields.lane === 1 && controlError(fields.frameType, payload);
+  if (error) return failure(error);
   const route = routeLen ? { route: bytes.subarray(PWF3_HEADER_BYTES, start) } : {};
   return { ok: true, value: { ...fields, ...route, payload } };
 }
@@ -99,6 +124,8 @@ function encode(frame: Pwf3Frame, options: Options = {}): Pwf3IpcResult<Buffer> 
   const ceiling = limit(lane, options);
   if (payload.length + routeLen > ceiling) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
   if (lane <= 3 && !isCanonicalCbor(payload)) return failure();
+  const error = lane === 1 && controlError(frameType, payload);
+  if (error) return failure(error);
   const compressed = flags & Pwf3Flag.COMPRESSED_ZSTD;
   const body = compressed ? zstdCompressSync(payload) : payload;
   const length = routeLen + (compressed ? 4 : 0) + body.length;

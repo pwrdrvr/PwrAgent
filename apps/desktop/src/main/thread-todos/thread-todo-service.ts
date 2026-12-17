@@ -1,10 +1,13 @@
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoProjectIdentity, type ThreadTodoProjectCandidate } from "./thread-todo-projects";
 import { randomUUID } from "node:crypto";
 import type {
   AppServerBackendKind,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  RunThreadTodoActionRequest,
   ListThreadTodosRequest,
   ReviewThreadTodoCiDeploymentRequest,
   ThreadTodo,
@@ -131,6 +134,8 @@ export type ThreadTodoActionRunners = {
   }>;
   /** The same, on a federation peer, in that peer's copy of `project`. */
   startThreadOnInstance?: (params: {
+    remoteSource?: boolean;
+    sourceExecutionMode?: ThreadExecutionMode;
     instanceId: string;
     sourceBackend: AppServerBackendKind;
     sourceThreadId: string;
@@ -265,7 +270,43 @@ export type ThreadTodoServiceOptions = {
   newId?: () => string;
 };
 
+export function isThreadTodoDraft(todo: ThreadTodo): boolean {
+  return !todo.dependencyId && !todo.ownerKind && !todo.reviewId && !todo.ciApprovals?.length
+    && (!todo.action || (todo.action.type === "start_thread"
+      && !todo.action.continueAfter && !todo.action.directorDestination));
+}
+
+function startPlan(todo: ThreadTodo, action: StartThreadAction): ThreadTodoPlan | undefined {
+  // Prerequisites belong to the operator. Only plain steps go to the new thread.
+  const items = threadTodoSteps(todo).map((item) => item.text);
+  return items.length ? { title: action.title ?? todo.title, items } : undefined;
+}
+
+function startResult(started: ThreadTodoInstanceStartedThread) {
+  const { backend, threadId, instanceId, instanceLabel } = started;
+  const setupFailure = started.setupFailure?.trim().slice(0, THREAD_TODO_SETUP_FAILURE_MAX_LENGTH);
+  const result = [
+    started.instanceLabel ? `Started thread on ${started.instanceLabel}` : "Started thread",
+    ...(setupFailure ? ["Its environment setup failed"] : []),
+    ...(started.notice ? [started.notice] : []),
+  ].join(". ");
+  return {
+    result,
+    startedThread: {
+      backend, threadId,
+      ...(instanceId ? { instanceId } : {}),
+      ...(instanceLabel ? { instanceLabel } : {}),
+      ...(setupFailure ? { setupFailure } : {}),
+    },
+  };
+}
+
+export type ViewerStartRequest =
+  | (RunThreadTodoActionRequest & { phase: "claim" })
+  | { id: string; phase: "complete"; token: string; started?: ThreadTodoInstanceStartedThread; error?: string };
+
 export class ThreadTodoService {
+  private readonly viewerStarts = new Map<string, { token: string; instanceId: string; updatedAt: number; expiry: NodeJS.Timeout }>();
   private readonly store: ThreadTodoStorage;
   private readonly readCiApprovals: ThreadTodoServiceOptions["readCiApprovals"];
   private ciDeploymentReviewer: ThreadTodoCiDeploymentReviewer | undefined;
@@ -288,7 +329,7 @@ export class ThreadTodoService {
   }
 
   private readDispatchSettings: ((thread: { backend: AppServerBackendKind; threadId: string }) => Promise<
-    Pick<NonNullable<ThreadTodo["dispatchDefaults"]>, "thread" | "threadSpeed">
+    Pick<NonNullable<ThreadTodo["dispatchDefaults"]>, "thread" | "threadSpeed" | "threadExecutionMode">
   >) | undefined;
 
   setDispatchSettingsReader(reader: NonNullable<ThreadTodoService["readDispatchSettings"]>): void {
@@ -337,6 +378,7 @@ export class ThreadTodoService {
    * turn keeps one card instead of stacking them.
    */
   add(params: {
+    draftsOnly?: boolean;
     backend: AppServerBackendKind;
     threadId: string;
     cwd?: string;
@@ -368,6 +410,10 @@ export class ThreadTodoService {
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
       if (existing) {
+        if (params.draftsOnly && !isThreadTodoDraft(existing)) {
+          throw new ThreadTodoError("conflict", "Choose a different card key.");
+        }
+        if (this.running.has(existing.id)) throw new ThreadTodoError("conflict", "This to-do is already running.");
         const todo = this.store.replaceContent({
           id: existing.id,
           kind,
@@ -417,7 +463,7 @@ export class ThreadTodoService {
       });
       return { todo, created: true };
     });
-    this.emit(result.todo);
+    this.emit(result.todo, params.draftsOnly);
     return result;
   }
 
@@ -840,6 +886,7 @@ export class ThreadTodoService {
 
   /** Operator resolve or reopen (Undo), from the card or the panel. */
   resolve(params: {
+    draftsOnly?: boolean;
     id: string;
     status: ThreadTodoStatus;
     resolution?: ThreadTodoResolution;
@@ -879,7 +926,7 @@ export class ThreadTodoService {
         ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[params.resolution] } }
         : {}),
     });
-    this.emit(todo);
+    this.emit(todo, params.draftsOnly);
     return todo;
   }
 
@@ -984,6 +1031,7 @@ export class ThreadTodoService {
 
   /** The thread resolves one of its own cards, by id or key. */
   resolveFromThread(params: {
+    draftsOnly?: boolean;
     backend: AppServerBackendKind;
     threadId: string;
     id?: string;
@@ -995,6 +1043,7 @@ export class ThreadTodoService {
   }): ThreadTodo {
     const target = this.findForThread(params);
     return this.resolve({
+      draftsOnly: params.draftsOnly,
       id: target.id,
       status: params.status,
       ...(params.resolution ? { resolution: params.resolution } : {}),
@@ -1022,6 +1071,7 @@ export class ThreadTodoService {
 
   /** One of the calling thread's cards, by id or by an open card's key. */
   findForThread(params: {
+    draftsOnly?: boolean;
     backend: AppServerBackendKind;
     threadId: string;
     id?: string;
@@ -1038,6 +1088,7 @@ export class ThreadTodoService {
         : undefined;
     if (
       !target
+      || (params.draftsOnly && !isThreadTodoDraft(target))
       || target.backend !== params.backend
       || target.threadId !== params.threadId
     ) {
@@ -1056,6 +1107,7 @@ export class ThreadTodoService {
    * clears a failed run's error, since the card now says something else.
    */
   update(params: {
+    draftsOnly?: boolean;
     id: string;
     title?: string;
     detail?: string | null;
@@ -1080,6 +1132,7 @@ export class ThreadTodoService {
     // allowed while a merge or a handoff runs.
     if (!contentChanges) {
       return this.setItemsChecked({
+        draftsOnly: params.draftsOnly,
         id: params.id,
         check: params.check ?? [],
         uncheck: params.uncheck ?? [],
@@ -1092,7 +1145,7 @@ export class ThreadTodoService {
       }
       return this.replaceOpenContent(current, params);
     });
-    this.emit(todo);
+    this.emit(todo, params.draftsOnly);
     return todo;
   }
 
@@ -1148,6 +1201,7 @@ export class ThreadTodoService {
    * not resolve the card: Done stays the operator's click.
    */
   setItemsChecked(params: {
+    draftsOnly?: boolean;
     id: string;
     check: readonly string[];
     uncheck: readonly string[];
@@ -1173,7 +1227,7 @@ export class ThreadTodoService {
         now: this.now(),
       });
     });
-    this.emit(todo);
+    this.emit(todo, params.draftsOnly);
     return todo;
   }
 
@@ -1227,6 +1281,96 @@ export class ThreadTodoService {
     });
   }
 
+  private assertNoUnconfirmedStart(todo: ThreadTodo): void {
+    if (this.viewerStarts.get(todo.id)?.updatedAt === todo.updatedAt) {
+      throw new ThreadTodoError("conflict", "The previous launch is unconfirmed. Reconnect the original viewer or verify the destination and edit the proposal before starting again.");
+    }
+  }
+
+  /** Reserve the exact reviewed proposal on its owner without making an outbound request. */
+  async claimViewerStart(
+    request: Extract<ViewerStartRequest, { phase: "claim" }>,
+    listProjects: () => Promise<readonly ThreadTodoProjectCandidate[]>,
+  ): Promise<{ todo: ThreadTodo; token: string }> {
+    const { id } = request;
+    const original = this.require(id);
+    const [[shown], projects] = await Promise.all([this.withDispatchDefaults([original]), listProjects()]);
+    const todo = this.require(id);
+    const action = todo.action;
+    if (this.running.has(id)) throw new ThreadTodoError("conflict", "This to-do is already running.");
+    if (todo.updatedAt !== original.updatedAt || todo.threadId !== original.threadId || todo.backend !== original.backend
+      || todo.status !== "open" || action?.type !== "start_thread" || !isThreadTodoDraft(todo)
+      || !request.startOnInstanceId || action.prompt !== request.seenPrompt
+      || (!action.executionMode && (request.seenSourceExecutionMode ?? "default") !== (shown.dispatchDefaults?.threadExecutionMode ?? "default"))
+      || threadTodoStartAccessChanged(action, request.seenExecutionMode, request.seenNativeAccessMode)) {
+      throw new ThreadTodoError("conflict", "The proposal changed. Review it before starting.");
+    }
+    this.assertNoUnconfirmedStart(todo);
+    const resolved = {
+      ...todo,
+      dispatchDefaults: shown.dispatchDefaults,
+      ...(todo.sourceProject ? { sourceProject: threadTodoProjectIdentity(todo.sourceProject, projects) } : {}),
+      ...(todo.targetProject ? { targetProject: threadTodoProjectIdentity(todo.targetProject, projects) } : {}),
+    };
+    if (request.allowOpenItems !== true) assertNoBlockingItems(todo);
+    const token = randomUUID();
+    this.running.add(id);
+    // Release the edit lock on disconnect. Keep the receipt valid until the
+    // card changes so a delayed completion can still settle this launch.
+    const expiry = setTimeout(() => this.running.delete(id), 15 * 60_000);
+    expiry.unref();
+    this.viewerStarts.set(id, { token, instanceId: request.startOnInstanceId, updatedAt: todo.updatedAt, expiry });
+    return { todo: resolved, token };
+  }
+
+  completeViewerStart(request: Extract<ViewerStartRequest, { phase: "complete" }>): { todo: ThreadTodo } {
+    const { id, started } = request;
+    const todo = this.require(id);
+    // A lost reply can arrive again after the status has already committed.
+    if (request.phase === "complete" && todo.status === "done" && started?.instanceId && todo.startedThread
+      && started.backend === todo.startedThread.backend && started.threadId === todo.startedThread.threadId
+      && started.instanceId === todo.startedThread.instanceId) return { todo };
+    const pending = this.viewerStarts.get(id);
+    if (request.phase !== "complete" || !pending || pending.token !== request.token
+      || todo.status !== "open" || todo.updatedAt !== pending.updatedAt
+      || (request.started && (request.started.instanceId !== pending.instanceId
+        || typeof request.started.threadId !== "string" || !request.started.threadId.trim()
+        || !isAppServerBackendKind(request.started.backend)))) {
+      throw new ThreadTodoError("conflict", "This viewer start is no longer active.");
+    }
+    const completed = started
+      ? this.finish(id, startResult(started))
+      : this.store.setError({ id, error: request.error || "Start failed.", now: this.now() });
+    clearTimeout(pending.expiry);
+    this.viewerStarts.delete(id);
+    this.running.delete(id);
+    if (!started) this.emit(completed);
+    return { todo: completed };
+  }
+
+  /** Only the operator's viewer has a route to the selected destination. */
+  async startReviewedProposal(todo: ThreadTodo, request: RunThreadTodoActionRequest): Promise<ThreadTodoInstanceStartedThread> {
+    const action = todo.action;
+    const start = this.runners?.startThreadOnInstance;
+    if (!start || !request.startOnInstanceId || action?.type !== "start_thread"
+      || (!action.executionMode && (request.seenSourceExecutionMode ?? "default") !== (todo.dispatchDefaults?.threadExecutionMode ?? "default"))
+      || action.prompt !== request.seenPrompt || !request.modelSettings || request.messageTarget
+      || threadTodoStartAccessChanged(action, request.seenExecutionMode, request.seenNativeAccessMode)) {
+      throw new ThreadTodoError("conflict", "Review the proposal and select a destination and model.");
+    }
+    return start({
+      instanceId: request.startOnInstanceId,
+      sourceBackend: todo.backend, sourceThreadId: todo.threadId,
+      project: threadTodoActionProject(todo), crossProject: true, remoteSource: true,
+      sourceExecutionMode: todo.dispatchDefaults?.threadExecutionMode,
+      plan: startPlan(todo, action),
+      action: { type: "start_thread", prompt: request.seenPrompt, executionMode: action.executionMode },
+      todo: { id: todo.id, title: todo.title },
+      modelSettings: request.modelSettings, speed: request.speed,
+      environment: request.environment, workMode: request.workMode,
+    });
+  }
+
   /**
    * Run a card's main-process action. Success marks the card done with its
    * result. Failure keeps the card open with the error, so the operator can
@@ -1237,6 +1381,7 @@ export class ThreadTodoService {
     options: {
       mergeMethod?: ThreadTodoMergeMethod;
       rememberMergeMethod?: boolean;
+      seenPrompt?: string;
       startOnInstanceId?: string;
       startNewThread?: boolean;
       messageTarget?: ThreadTodoMessageTarget;
@@ -1258,6 +1403,9 @@ export class ThreadTodoService {
     const startAction = threadTodoStartActionForRun(todo.action, options);
     if (options.startNewThread && !startAction) {
       throw new ThreadTodoError("invalid_arguments", "Choose a handoff and a single destination to start a new thread.");
+    }
+    if (options.seenPrompt !== undefined && startAction?.prompt !== options.seenPrompt) {
+      throw new ThreadTodoError("conflict", "The proposal changed. Review it before starting.");
     }
     const action = startAction ?? todo.action;
     if (!action || action.type === "start_review") {
@@ -1283,6 +1431,7 @@ export class ThreadTodoService {
     if (this.running.has(id)) {
       throw new ThreadTodoError("conflict", "This to-do's action is already running.");
     }
+    this.assertNoUnconfirmedStart(todo);
     const runners = this.runners;
     if (!runners) {
       throw new Error("Thread to-do actions are not available.");
@@ -1396,12 +1545,7 @@ export class ThreadTodoService {
         ...(options.environment ? { environment: options.environment } : {}),
         ...(options.speed ? { speed: options.speed } : {}),
       };
-      // Prerequisites were the operator's; the plain steps are the new
-      // thread's work, so only those go along.
-      const steps = threadTodoSteps(todo).map((item) => item.text);
-      const plan: ThreadTodoPlan | undefined = steps.length > 0
-        ? { title: action.title ?? todo.title, items: steps }
-        : undefined;
+      const plan = startPlan(todo, action);
       const started: Awaited<ReturnType<ThreadTodoActionRunners["startThread"]>> & Pick<ThreadTodoInstanceStartedThread, "notice"> = startOnInstance && dispatchInstanceId
         ? await startOnInstance({
             instanceId: dispatchInstanceId,
@@ -1435,22 +1579,7 @@ export class ThreadTodoService {
         this.store.rememberDispatch(todo.backend, todo.threadId,
           started.dispatchSettings.settings, started.dispatchSettings.source);
       }
-      const { backend, threadId, instanceId, instanceLabel } = started;
-      const setupFailure = started.setupFailure?.trim().slice(0, THREAD_TODO_SETUP_FAILURE_MAX_LENGTH);
-      const result = [
-        started.instanceLabel ? `Started thread on ${started.instanceLabel}` : "Started thread",
-        ...(setupFailure ? ["Its environment setup failed"] : []),
-        ...(started.notice ? [started.notice] : []),
-      ].join(". ");
-      return this.finish(id, {
-        result,
-        startedThread: {
-          backend, threadId,
-          ...(instanceId ? { instanceId } : {}),
-          ...(instanceLabel ? { instanceLabel } : {}),
-          ...(setupFailure ? { setupFailure } : {}),
-        },
-      });
+      return this.finish(id, startResult(started));
     } catch (error) {
       const failed = this.store.setError({
         id,
@@ -1499,8 +1628,10 @@ export class ThreadTodoService {
     return todo;
   }
 
-  private emit(todo: ThreadTodo): void {
+  private emit(todo: ThreadTodo, viewerOnly = false): void {
+    if (!this.running.has(todo.id)) this.viewerStarts.delete(todo.id);
     this.onChanged?.({
+      ...(viewerOnly ? { viewerOnly: true } : {}),
       at: this.now(),
       backend: todo.backend,
       threadId: todo.threadId,

@@ -667,7 +667,7 @@ export function normalizeRenamedTitleSource(
   return value === "derived" ? "derived" : "explicit";
 }
 
-export type AppServerThreadStatus = "active" | "idle" | "notLoaded" | "unknown";
+export type AppServerThreadStatus = "active" | "idle" | "notLoaded" | "systemError" | "unknown";
 
 /**
  * A live command owned by the agent backend, not a PwrAgent environment
@@ -1078,6 +1078,8 @@ export type AppServerThreadTurnStatus =
 export type ProviderResponseBlock = "contentFilter";
 
 export type AppServerThreadTurnMetadata = {
+  /** Present on the terminal failure activity, never copied onto every transcript row. */
+  error?: import("../turn-error").ThreadTurnError;
   id: string;
   /** Server-reported attribution. Null or absent means unknown. */
   rootTurnId?: string | null;
@@ -1468,6 +1470,8 @@ export type AppServerThreadReplayPagination = {
 };
 
 export type AppServerThreadReplay = {
+  /** A compact status read can carry a failure without loading transcript items. */
+  lastError?: import("../turn-error").ThreadTurnError;
   /** Latest context occupancy; separate from billed token totals. */
   contextWindow?: {
     usedTokens: number;
@@ -2127,6 +2131,8 @@ export type AppServerThreadAutoCompactionStatus = {
 };
 
 export type AppServerReadThreadResponse = {
+  /** Most recent known failure. A later turn may already be active or have succeeded. */
+  lastError?: import("../turn-error").ThreadTurnError;
   /** Isolated invocation bodies; never a transcript page or a complete activity group. */
   toolInvocationDetails?: { turnId: string; itemId: string; details: AppServerThreadActivityDetail[] };
   display?: ThreadDisplayData;

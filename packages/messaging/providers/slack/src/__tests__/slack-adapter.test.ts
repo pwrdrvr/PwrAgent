@@ -21,7 +21,7 @@ import type {
   MessagingRejectedInboundEvent,
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 
 describe("createSlackApi", () => {
   it("calls Agent Session methods through the generic Web API surface", async () => {
@@ -6193,4 +6193,46 @@ describe("SlackAdapter inbound-rejected listeners", () => {
       });
     }
   });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const adapter = new SlackAdapter({
+    config: baseConfig, callbackHandleStore: fakeStore(), socketClient: fakeSocket(),
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        return response;
+      });
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { url: "https://example.test/file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+it("uses the download deadline for Slack file URL lookup", async () => {
+  const signal = new AbortController().signal;
+  const fetchSpy = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ ok: true, file: { url_private_download: "https://example.test/file" } }))
+    .mockResolvedValueOnce(new Response("ok"));
+  try {
+    const adapter = new SlackAdapter({
+      config: baseConfig, callbackHandleStore: fakeStore(), socketClient: fakeSocket(),
+    });
+    await adapter.downloadAttachment({
+      attachment: { id: "F012ABCDEF0", kind: "file", name: "f.txt", disposition: "available" },
+      maxBytes: 10,
+      signal,
+    });
+    expect(fetchSpy.mock.calls).toHaveLength(2);
+    for (const [, init] of fetchSpy.mock.calls) expect(init?.signal).toBe(signal);
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

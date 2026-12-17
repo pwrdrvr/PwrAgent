@@ -36,6 +36,7 @@ export interface SqliteMessagingStorageRecords<Records extends MessagingStorageR
   callbackHandle: TimedRecord & {
     bindingId?: string; browseSessionId?: string; channel: Records["channel"]; expiresAt: number; allowedActorIds: string[]; handle: string;
     audience?: "conversation";
+    nonce?: string;
   };
   delivery: { id: string; bindingId?: string; deliveredAt?: number };
 }
@@ -1185,23 +1186,39 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
     actorId: string;
     channel: Records["channel"];
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<Records["callbackHandle"] | undefined> {
     const channelKey = this.policy.buildMessagingConversationKey(params.channel);
     const now = params.now ?? Date.now();
     const rows = this.stateDb.raw
-      .prepare("SELECT payload FROM callback_handles WHERE expires_at > ?")
-      .all(now) as { payload: string }[];
+      .prepare(
+        `SELECT payload FROM callback_handles
+         WHERE json_valid(payload) AND json_extract(payload, '$.handle') = ? AND expires_at > ?`,
+      )
+      .all(params.handle, now) as { payload: string }[];
     const matches = rows
       .map((r) => JSON.parse(r.payload) as Records["callbackHandle"])
       .filter(
         (handle) =>
           handle.handle === params.handle &&
+          (params.nonce === undefined || handle.nonce === params.nonce) &&
           (handle.audience === "conversation" || handle.allowedActorIds.includes(params.actorId)) &&
           this.policy.buildMessagingConversationKey(handle.channel) === channelKey,
       )
       .sort((a, b) => b.updatedAt - a.updatedAt);
     return matches[0];
+  }
+
+  async consumeCallbackNonce(id: string, nonce: string): Promise<boolean> {
+    // A single conditional write arbitrates concurrent clicks across owners.
+    const result = this.stateDb.raw
+      .prepare(
+        `UPDATE callback_handles SET payload = json_remove(payload, '$.nonce')
+         WHERE handle_id = ? AND json_extract(payload, '$.nonce') = ?`,
+      )
+      .run(id, nonce);
+    return result.changes === 1;
   }
 
   async deleteCallbackHandle(id: string): Promise<void> {

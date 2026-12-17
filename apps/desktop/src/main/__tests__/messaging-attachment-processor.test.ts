@@ -400,3 +400,99 @@ describe("processMessagingAttachments", () => {
     });
   });
 });
+
+it("limits simultaneous downloads across messages and releases slots after failures", async () => {
+  let active = 0;
+  let peak = 0;
+  let started = 0;
+  const results = await Promise.all(Array.from({ length: 9 }, () => processMessagingAttachments({
+    adapter: {
+      ...createAdapter({}),
+      async downloadAttachment() {
+        started++;
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        throw new Error("download failed");
+      },
+    },
+    attachments: [{ id: "file", kind: "file", disposition: "available", name: "test.txt" }],
+    text: "",
+  })));
+  expect(peak).toBe(4);
+  expect(started).toBe(results.length);
+});
+
+it("bounds retained messages during a stalled burst and drains admitted downloads in order", async () => {
+  const count = 48;
+  let resume!: () => void;
+  const blocked = new Promise<void>((resolve) => { resume = resolve; });
+  const started: number[] = [];
+  let settled = 0;
+  const requests = Array.from({ length: count }, (_, index) => processMessagingAttachments({
+    adapter: {
+      ...createAdapter({}),
+      async downloadAttachment() {
+        started.push(index);
+        await blocked;
+        if (index % 2) throw new Error("download failed");
+        return { data: bytes("ok"), fileName: "file.txt", mimeType: "text/plain", sizeBytes: 2 };
+      },
+    },
+    attachments: [{ id: String(index), kind: "file", disposition: "available", name: "file.txt" }],
+  }).finally(() => { settled++; }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const pending = count - settled;
+  const active = started.length;
+  resume();
+  const results = await Promise.all(requests);
+  expect(active).toBe(4);
+  expect(pending).toBe(36);
+  expect(started).toEqual(Array.from({ length: pending }, (_, index) => index));
+  for (const [index, result] of results.slice(0, pending).entries()) {
+    expect(result.input.length).toBe(index % 2 ? 0 : 1);
+    expect(result.rejections.length).toBe(index % 2 ? 1 : 0);
+  }
+  for (const result of results.slice(pending)) {
+    expect(result.rejections[0]?.reason).toMatch(/busy/);
+  }
+});
+
+it("aborts four stalled transfers at their absolute deadline and starts the next connection", async () => {
+  vi.useFakeTimers();
+  const aborted: string[] = [];
+  const started: string[] = [];
+  let release!: () => void;
+  const stall = new Promise<void>((resolve) => { release = resolve; });
+  const adapter: MessagingAdapter = {
+    ...createAdapter({}),
+    async downloadAttachment({ attachment, signal }) {
+      started.push(attachment.id);
+      signal?.addEventListener("abort", () => aborted.push(attachment.id));
+      // A transport can take arbitrarily long to settle even after abort.
+      await stall;
+      throw new Error("closed");
+    },
+  };
+  const requests = Array.from({ length: 5 }, (_, i) => processMessagingAttachments({
+    adapter: i < 4 ? adapter : createAdapter({ "note.txt": bytes("next connection") }),
+    attachments: [{ id: String(i), kind: "file", disposition: "available", name: "note.txt" }],
+  }));
+  try {
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(started).toEqual(["0", "1", "2", "3"]);
+    expect(aborted).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(aborted).toEqual(started);
+    const results = await Promise.all(requests);
+    for (const result of results.slice(0, 4)) {
+      expect(result.rejections[0]?.reason).toMatch(/timed out/);
+    }
+    expect(results[4].input).toMatchObject([{ text: expect.stringContaining("next connection") }]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    release();
+    await Promise.allSettled(requests);
+    vi.useRealTimers();
+  }
+});

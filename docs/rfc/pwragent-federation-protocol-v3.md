@@ -540,6 +540,48 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 **Starting point only.** At `9e206c5bd`, [ProductionPolicy](../../apps/desktop/src/main/federation/pwf3-production-policy.ts) offers `0xa8`, profiles 1–6 v1 and ceiling `1+2+16+64+128+512`. [Session](../../packages/federation/src/pwf3-transport/session.ts) gates relay setup under 1. Neither table defines the native target. §6.3 preserves the existing [collection masks](../../packages/federation/src/pwf3-navigation/policy.ts) and assigns realtime setup and data to 10/11 on every hop.
 
+### 6.1.1 THREADS_CORE v2 — agent thread inbox (desktop compatibility)
+
+This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
+
+**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 12 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+
+**Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
+
+For B → A → C → D, B can preflight B → A only. A and C must check their incoming and outgoing sessions and D must check its incoming session. If A → C selects v1 or loses blob write, A refuses the transfer or reference. Never send the prompt without its files or fall back to a legacy transport. A v1 selection still permits ordinary v1 composer blobs. The separate `/v3/fed/lite` offer remains at profile 2 version 1 without blob write.
+
+**Data and references.** Use existing Lane 5 (§4.2) and the existing turn-bearing request. There is no new RPC, CBOR key, blob purpose or destination path. The sender authorizes absolute workspace source paths locally. It sends one file per transfer with a fresh `thread-file:`-prefixed ID (desktop appends a UUID). The prefix selects the inbox. Omit `purpose` and never use `file_push`. The owner chooses the destination, so `allow_file_push = false` does not disable inbox delivery.
+
+Each logical chunk is a separate BulkBlob stream carrying exactly `ASCII("PWRBLOB1") || u32_be(header_bytes) || header || data`. The UTF-8 JSON header is `{"kind":"envelope","envelope":{…}}` with normal routing fields and the following fields inside `envelope`. Relays preserve source and transfer identity and update hop count. The binary tail is excluded from JSON.
+
+| Field | JSON type and constraint |
+|---|---|
+| `kind`, `inputType` | Strings `blob_chunk`, `localFile` |
+| `transferId`, `name` | Nonempty strings, at most 120 and 200 UTF-16 code units respectively. Sanitize the name as a basename. |
+| `mimeType` | Optional string. Desktop sends `application/vnd.pwragent.thread-file`. |
+| `totalSize`, `chunkCount`, `chunkIndex` | Integers in bytes, chunks and zero-based index. For size S, count is max(1, ceil(S / 524288)). Each tail is 524288 bytes except the last, which carries the remainder including zero for an empty file. |
+| `sha256` | 64 lowercase hex characters over the entire original file |
+
+`0x01 BLOB_OPEN` carries `u64_be(encoded_length) || u64_be(0) || SHA256(encoded_chunk)[32]`. Each `0x02 BLOB_CHUNK` carries `u64_be(offset) || bytes`. Wait for `0x03 BLOB_ACK` with the next byte offset (u64 big-endian) after open, each frame and the empty `0x04 STREAM_BARRIER`. A relay waits for downstream commit before acknowledging the barrier. The final logical chunk's barrier requires whole-file size and digest verification and successful owner publication.
+
+Only then send the ordinary request with `params.input` containing a text prompt and ordered `{"type":"federationBlob","transferId":"thread-file:…"}` entries. Lane 2 `federation.envelope` uses its existing RPC arguments map `{1: fragment_index (uint, from zero), 2: bytes (bstr), 3: final (bool)}` over the UTF-8 JSON socket message. The owner replaces references with a manifest appended to the first text item, one JSON record per file with owner-local `path` (string), `bytes` (integer) and `sha256` (hex string).
+
+**Bounds and retries.** Allow 1–8 files totaling ≤128 MiB per attachment batch. Desktop accepts eight incomplete transfers per source, 256 MiB of buffered logical chunks per receiver and eight simultaneous incoming Lane 5 streams per session. Incomplete transfers time out after 30 seconds without progress. The owner keys receipts by authenticated origin and transfer ID. Identical duplicate chunks wait for any pending publication and never republish a completed file. Reject conflicting metadata or bytes. Discard unfinished conflicting transfers, preserving publication in progress or already completed.
+
+A completed receipt resolves for ten minutes from publication, independently of the connection, while the owner process retains it. An immediate idle-steer fallback may reuse it. Missing, expired or foreign references fail without waiting. After expiry or owner restart, retransmit the batch with fresh transfer IDs before retrying the same logical request. For accepted steering retries compare the original prompt and ordered verified names, lengths and digests independently of temporary paths.
+
+Desktop reserves up to 1 GiB and 1,024 directories per profile across local and remote inbox deliveries. Reserve before writing, including pending writes. Use private directories under `state/thread-inbox` and exclusive file creation. Refuse over-budget admission without evicting queued files. A local handoff releases its reservation if it fails before delivery. The hourly sweep protects prompts in the local queue and in every profile owner’s durable restart and project-hold queues. It refreshes referenced directories, removes empty directories after an hour and expires unclaimed directories after seven days. This file lifetime does not extend the wire receipt.
+
+**Failure mapping.** Local preflight fails before upload on an unsupported first hop. A router refusal uses the existing inner `capability_denied` error. A rejected Lane 5 stage signals `0x05 BLOB_ABORT` without a typed payload. Neither is a new §7.1 wire code. Native profile and scope errors remain `0x0303 ERR_PROFILE_UNSUPPORTED` and `0x0202 ERR_SCOPE_DENIED`. Never acknowledge successful publication on an integrity or storage failure.
+
+**Encoding vector.** For the single byte `61` (hex), use the following exact 325-byte header without a newline.
+
+```json
+{"kind":"envelope","envelope":{"id":"a","kind":"blob_chunk","protocolVersion":1,"sourceInstanceId":"B","targetInstanceId":"D","createdAt":1,"transferId":"thread-file:1","chunkIndex":0,"chunkCount":1,"totalSize":1,"sha256":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb","name":"a","inputType":"localFile"}}
+```
+
+Prefix hex `505752424c4f423100000145`, encoded length 338, open digest `6b6ebf4d8d0de965198e4307fb5574ae42dae2d54dd63025e012629fdbe40091`. ACK offsets for open, one data frame and barrier are 0, 338, 338. The final ACK payload is `0000000000000152`.
+
 ### 6.2 Strict Intersection, Anti-Escalation & Static Per-RPC Enforcement
 - **Server Intersection:**
   - `effective_features = client.offered_features & server.supported_features`
@@ -1125,9 +1167,9 @@ The old `pwf3_ready_v1` signal, migration proof and saved `gatewayPwf3Migration`
 
 **Desktop routes.** On the designated Cloudflare endpoint, the client presents the Access service token headers or a Sign-In OAuth bearer token and, when configured, the mTLS client certificate and key. Credentials MUST stay scoped to that endpoint and out of diagnostics. The SSH carrier opens `ws://` over the authenticated forward socket. A secure pairing MUST reject ordinary cleartext WebSockets. Every route still requires the pinned SIGMA-I handshake and encryption under §3.2.3.
 
-For Cloudflare ingress, the gateway MUST require an enabled, loopback-delivered tunnel and a successful `verifyCloudflareAccessAssertion` before upgrading `/v3/fed/ws` or serving `/v3/fed/pair/*`. Missing or invalid assertions and unavailable verifiers fail closed. The upgrade returns 403 and pairing preserves the legacy concealed 404. Apply the same checks to device sessions. `closeCloudflareConnections()` destroys pending and active Cloudflare carriers while preserving direct LAN and Tailscale sessions.
+For Cloudflare ingress, the gateway MUST require an enabled, loopback-delivered tunnel and a successful `verifyCloudflareAccessAssertion` before upgrading `/v3/fed/ws` or serving `/v3/fed/pair/*`. Missing or invalid assertions fail closed with 403 on upgrade and the legacy concealed 404 on pairing. Unavailable or misconfigured verifiers return HTTP 503 and MUST NOT invalidate a cached Sign-In OAuth token. Apply the same checks to device sessions. `closeCloudflareConnections()` destroys pending and active Cloudflare carriers while preserving direct LAN and Tailscale sessions.
 
-HTTP 401/403 invalidate a cached Sign-In access token so the next attempt can refresh it. Service-token and mTLS 403 responses surface a credential refusal. Authentication, certificate and pin failures MUST NOT select legacy. A 404, 426 or missing subprotocol cannot authorize downgrade. While connected, the client refreshes OAuth access tokens in the background without interrupting PWF3 and warns before the grant expires. A grant requiring renewed sign-in closes the connection.
+Only genuine Cloudflare Access 401/403 token rejections invalidate a cached Sign-In OAuth token so the next attempt can refresh it. Service-token and mTLS 403 responses surface a credential refusal. Authentication, certificate and pin failures MUST NOT select legacy. A 404, 426 or missing subprotocol cannot authorize downgrade. While connected, the client refreshes OAuth access tokens in the background without interrupting PWF3 and warns before the grant expires. A grant requiring renewed sign-in closes the connection.
 
 ### 11.3 Multi-hop graph protocol
 

@@ -1,9 +1,11 @@
+import { PWF3_THREADS_CORE, Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
 import type { FederationCapability, FederationProtocolEnvelope as Envelope } from "@pwragent/shared/contracts/federation";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body, record, tuple, uint } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { streamRpcItems } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import { federationEnvelopeCodec as codec, type FederationClientWebSocketClient } from "./federation-transport";
+import { carriesThreadFiles } from "./federation-router";
 import { recordEnvelopeMethod, selectPwf3Method } from "./pwf3-telemetry";
 import type { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
@@ -11,6 +13,8 @@ import type { CarrierConfig } from "./pwf3-carrier-host";
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 const limit = 32 * 1024 * 1024;
 const chunk = 128 * 1024;
+
+class ThreadFileGrantLost extends Error {}
 
 class Parts {
   private readonly chunks: Buffer[] = [];
@@ -61,7 +65,7 @@ export class EnvelopeLink {
     const send: FederationClientWebSocketClient["sendEnvelope"] = (envelope, hooks) => {
       void enqueue(envelope, hooks).catch(error => {
         hooks?.onSendError?.(error);
-        session.close();
+        if (!(error instanceof ThreadFileGrantLost)) session.close();
       });
     };
     const enqueue = (envelope: Envelope, hooks?: Parameters<typeof send>[1]) => {
@@ -72,13 +76,22 @@ export class EnvelopeLink {
         signal.throwIfAborted();
         const next = hooks?.beforeWrite ? hooks.beforeWrite(envelope) : envelope;
         if (!next) return;
+        // GRANT_RENEW can arrive after routing but before this queue drains.
+        if (carriesThreadFiles(next) && !this.client.pwf3ThreadFiles?.()) {
+          throw new ThreadFileGrantLost("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
+        }
         await this.transmit(next);
         hooks?.onDispatched?.();
       }).finally(() => { this.count--; });
-      this.outgoing = work.catch(() => session.close());
+      this.outgoing = work.catch((error) => {
+        if (!(error instanceof ThreadFileGrantLost)) session.close();
+      });
       return work;
     };
     this.client = {
+      pwf3ThreadFiles: () => !session.signal.aborted
+        && (session.profiles?.get(PWF3_THREADS_CORE) ?? 0) >= 2
+        && Boolean(session.scopes & Pwf3GrantScope.SCOPE_BLOB_WRITE),
       streamBarrier: true, capabilities, resourceCheckoutProtocol, navigationQueryProtocol: 2, peerDirectoryPaging: true,
       sessionId: "federation-session:" + Buffer.from(session.sessionBindingId!).toString("hex"),
       close: () => session.close(), sendEnvelope: send, sendEnvelopeWithBackpressure: envelope => enqueue(envelope),

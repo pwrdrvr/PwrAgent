@@ -71,10 +71,12 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // transcript accounting indexes, pending ACP compaction storage, Factory
   // workflow tables (review coverage verdicts too), the active merge-hold
   // lookup, active notice protection, Factory owner device name, turn routing,
-  // workflow setup and bindings, automation savings and Dreaming correction indexes.
+  // workflow setup and bindings, automation savings, Dreaming correction indexes
+  // and the callback handle lookup index.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
+    && row.name !== "idx_callback_handles_handle_expiry"
     && row.tbl_name !== "automation_savings"
     && row.tbl_name !== "automation_savings_usage"
     && row.name !== "automation_runs_completed"

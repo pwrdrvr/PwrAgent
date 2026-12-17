@@ -3181,6 +3181,11 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(MESSAGING_ACTIVITY_SUMMARY_SCHEMA);
     db.exec(MESSAGING_DEFAULT_AGENT_ASSIGNMENT_SCHEMA);
     db.exec(MESSAGING_OBSERVED_SURFACE_SCHEMA);
+    if (tableExists(db, "callback_handles")) {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_callback_handles_handle_expiry
+        ON callback_handles(json_extract(payload, '$.handle'), expires_at)
+        WHERE json_valid(payload)`);
+    }
     db.exec(THREAD_SEARCH_SCHEMA);
     db.exec(PR_STATUS_CACHE_SCHEMA);
     db.exec(PR_LOOKUP_CACHE_SCHEMA);

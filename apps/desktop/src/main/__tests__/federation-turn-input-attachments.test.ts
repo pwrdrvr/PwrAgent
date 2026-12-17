@@ -1,3 +1,4 @@
+import { prepareThreadFiles } from "../app-server/thread-file-delivery";
 import { probe } from "../../test-setup/phase-probes";
 import { createHash } from "node:crypto";
 import {
@@ -480,3 +481,106 @@ function blobEnvelope(
 function sha256(data: Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
+
+it("delivers verified PWF3 files by reference, checking input type and peer identity", async () => {
+  const root = await createTestRoot();
+  const script = Buffer.from("if True:\n    print('indentation')\n");
+  const binary = Buffer.alloc(FEDERATION_BLOB_CHUNK_BYTES + 1, 0x80);
+  const files = [{ sourcePath: path.join(root, "big.py") }, { sourcePath: path.join(root, "bytes.bin") }];
+  await writeFile(files[0]!.sourcePath, script);
+  await writeFile(files[1]!.sourcePath, binary);
+  const sources = await prepareThreadFiles(files, { allowedRoots: [root], privateStorageRoots: [] });
+  const chunks: FederationBlobChunkEnvelope[] = [];
+  const wire = await prepareOutgoingFederationTurnInput({
+    input: [{ type: "text", text: "Review" }, ...sources],
+    localInstanceId: "sender", targetInstanceId: "owner", sendEnvelope: collectBlobChunks(chunks),
+  });
+  expect(chunks).toHaveLength(3);
+  expect(JSON.stringify(wire)).not.toContain(root);
+  expect(chunks.every((chunk) => chunk.transferId.startsWith("thread-file:"))).toBe(true);
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  await expect(receiver.receive({ ...chunks[0]!, inputType: "localImage" }, "sender")).rejects.toThrow(/localFile/);
+  await expect(receiver.receive({ ...chunks[0]!, sha256: "0".repeat(64) }, "sender")).rejects.toThrow(/SHA-256/);
+  for (const chunk of chunks) await receiver.receive(chunk, "sender");
+  await expect(receiver.resolveInput(wire, "other")).rejects.toThrow(/unavailable/);
+  const input = await receiver.resolveInput(wire, "sender");
+  expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Review/) }]);
+  const prompt = input[0];
+  if (prompt?.type !== "text") throw new Error("Expected manifest");
+  expect(prompt.text).not.toContain("indentation");
+  const manifest = prompt.text.split("\n").slice(-2);
+  for (const [i, bytes] of [script, binary].entries()) {
+    const file = JSON.parse(manifest[i]!) as { bytes: number; sha256: string; path: string };
+    expect(file.bytes).toBe(bytes.length);
+    expect(file.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    expect(path.basename(path.dirname(file.path))).toMatch(/^in-[a-f0-9]{16}-\d+$/);
+    expect((await readFile(file.path)).equals(bytes)).toBe(true);
+  }
+  expect(await receiver.resolveInput(wire, "sender")).toEqual(input);
+});
+
+function inboxChunk(id: number) {
+  return blobEnvelope({ transferId: `thread-file:${id}`, name: "big.py", inputType: "localFile" });
+}
+
+it("thread inbox admissions never enumerate retained transfer receipts", async () => {
+  await createTestRoot();
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  const transfers = (receiver as unknown as { transfers: Map<string, unknown> }).transfers;
+  const scans = vi.spyOn(transfers, "values");
+  for (let index = 0; index < 4; index++) {
+    await receiver.receive(inboxChunk(index), "sender");
+  }
+  expect(scans).not.toHaveBeenCalled();
+});
+
+it("thread inbox final chunk replay waits for publication before acknowledging delivery", async () => {
+  await createTestRoot();
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  const chunk = inboxChunk(1);
+  const writing = receiver.receive(chunk, "sender");
+  try {
+    await receiver.receive(chunk, "sender");
+    const input = await receiver.resolveInput([
+      { type: "text", text: "Review" },
+      { type: "federationBlob", transferId: chunk.transferId },
+    ], "sender");
+    expect(input).toMatchObject([{ type: "text", text: expect.stringContaining(chunk.sha256) }]);
+  } finally {
+    await writing;
+  }
+});
+
+it("thread inbox rejects conflicting replays without losing the original publication", async () => {
+  await createTestRoot();
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  const chunk = inboxChunk(1);
+  const writing = receiver.receive(chunk, "sender");
+  try {
+    await expect(receiver.receive({ ...chunk, data: Uint8Array.of(2) }, "sender")).rejects.toThrow(/different bytes/);
+    await expect(receiver.receive({ ...chunk, name: "other.py" }, "sender")).rejects.toThrow(/metadata/);
+  } finally {
+    await writing;
+  }
+  await receiver.receive(chunk, "sender");
+  await expect(receiver.receive({ ...chunk, data: Uint8Array.of(2) }, "sender")).rejects.toThrow(/different bytes/);
+  await expect(receiver.resolveInput([
+    { type: "text", text: "Review" },
+    { type: "federationBlob", transferId: chunk.transferId },
+  ], "sender")).resolves.toMatchObject([{ type: "text", text: expect.stringContaining(chunk.sha256) }]);
+});
+
+it("expires a receipt independently of timer scheduling and accepts a fresh transfer", async () => {
+  await createTestRoot();
+  let now = 0;
+  const receiver = new FederationTurnInputAttachmentReceiver({ now: () => now });
+  const resolve = (transferId: string) => receiver.resolveInput([
+    { type: "text", text: "Review" },
+    { type: "federationBlob", transferId },
+  ], "sender");
+  await receiver.receive(inboxChunk(1), "sender");
+  now = 600_000;
+  await expect(resolve(inboxChunk(1).transferId)).rejects.toThrow(/unavailable/);
+  await receiver.receive(inboxChunk(2), "sender");
+  await expect(resolve(inboxChunk(2).transferId)).resolves.toHaveLength(1);
+});

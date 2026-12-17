@@ -5,13 +5,29 @@ import type {
   FederationJumpSearchRequest,
   FederationJumpSearchResponse,
 } from "@pwragent/shared/contracts/navigation";
+import { readRendererFederationTarget } from "../federation-window";
 import { FEDERATED_THREAD_SEARCH_DEBOUNCE_MS, useFederatedThreadSearch } from "../useFederatedThreadSearch";
 
-vi.mock("../federation-window", () => ({ readRendererFederationTarget: () => undefined }));
+vi.mock("../federation-window", () => ({ readRendererFederationTarget: vi.fn() }));
 vi.mock("../desktop-api", () => ({ getDesktopApi: () => undefined }));
 afterEach(() => vi.useRealTimers());
 
 describe("federated search scheduling", () => {
+  it("keeps jump navigation scoped to the remote window", async () => {
+    vi.useFakeTimers();
+    vi.mocked(readRendererFederationTarget).mockReturnValue({ scope: "remote", instanceId: "mini" });
+    const search = vi.fn(async () => ({ results: [] }));
+    const hook = renderHook(() => useFederatedThreadSearch({ query: "transfer", search }));
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(FEDERATED_THREAD_SEARCH_DEBOUNCE_MS); });
+      expect(hook.result.current.available).toBe(false);
+      expect(search).not.toHaveBeenCalled();
+    } finally {
+      hook.unmount();
+      vi.mocked(readRendererFederationTarget).mockReset();
+    }
+  });
+
   it("retains upgrade guidance with an empty partial result and clears it for a new query", async () => {
     vi.useFakeTimers();
     const search = vi.fn(async () => ({ results: [], incomplete: true,

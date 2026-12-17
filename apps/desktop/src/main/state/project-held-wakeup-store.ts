@@ -66,8 +66,8 @@ function parseWakeup(row: Row): StoredProjectHeldWakeup | undefined {
 
 /**
  * One commit per hold, one per edit, one per release, and one startup claim
- * when an exited instance left rows behind. Nothing runs on a timer or per
- * turn.
+ * when an exited instance left rows behind. The hourly inbox sweep only reads
+ * pending inputs.
  */
 export class ProjectHeldWakeupStore {
   constructor(private readonly db: Database.Database, private readonly options: {
@@ -93,6 +93,17 @@ export class ProjectHeldWakeupStore {
   update(wakeup: StoredProjectHeldWakeup): void {
     this.db.prepare("UPDATE project_held_wakeups SET payload = ? WHERE entry_id = ?")
       .run(JSON.stringify(wakeup), wakeup.id);
+  }
+
+  // Read all profile owners without claiming or modifying their queue.
+  *inboxInputs(): Iterable<{ input: AppServerTurnInputItem[] }> {
+    const rows = this.db.prepare(
+      "SELECT entry_id, owner_instance_id, owner_pid, payload FROM project_held_wakeups WHERE instr(payload, 'thread-inbox') > 0",
+    );
+    for (const row of rows.iterate()) {
+      const entry = parseWakeup(row as Row);
+      if (entry) yield entry;
+    }
   }
 
   remove(entryId: string): void {

@@ -1,3 +1,6 @@
+import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
+import type { DescribeRequest } from "../../shared/pwf3-navigation";
+import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
@@ -1542,7 +1545,7 @@ function eventClassAllowedByCapabilities(
     case "directory_set":
       return capabilities.includes("thread_navigation");
     case "todo_feed":
-      return capabilities.includes("thread_navigation") && capabilities.includes("thread_todo_feed");
+      return capabilities.includes("thread_navigation") && capabilities.includes("thread_detail") && capabilities.includes("thread_todo_feed");
     case "agent_notifications":
       // It names only a thread; the notices themselves are read with
       // thread_detail.
@@ -2771,6 +2774,11 @@ export class DesktopFederationRuntime {
   }
 
   async stop(): Promise<void> {
+    this.pendingGatewayMigration = undefined;
+    await this.stopTransport();
+  }
+
+  private async stopTransport(): Promise<void> {
     this.stopping = true;
     const cloneDrain = this.remoteProjectService?.drainClones();
     this.localEventStream.flush();
@@ -2786,7 +2794,6 @@ export class DesktopFederationRuntime {
     this.pwf3Session = undefined;
     this.legacyLinks.clear();
     this.gatewayCheckoutV2 = false;
-    this.pendingGatewayMigration = undefined;
     this.migrationFailed = false;
     this.application?.dispose();
     this.application = undefined;
@@ -4279,6 +4286,12 @@ export class DesktopFederationRuntime {
     return await this.remoteBackend(target).remoteProject(request);
   }
 
+  requireThreadFileRoute(instanceId: string): void {
+    const hop = this.router?.getConnection(instanceId) ? instanceId : this.nextHopPeerId(instanceId);
+    const next = hop ? this.router?.getConnection(hop) : undefined;
+    if (!next?.pwf3ThreadFiles?.()) throw new Error("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
+  }
+
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {
     return new FederationRemoteBackendClient(
       this.rpcFor(target),
@@ -4303,6 +4316,9 @@ export class DesktopFederationRuntime {
           throw new Error(
             `${this.peerErrorLabel(target.instanceId)} does not support binary turn attachments.`,
           );
+        }
+        if (input.some((item) => item.type === "localFile" && item.mimeType === THREAD_FILE_MIME)) {
+          this.requireThreadFileRoute(target.instanceId);
         }
         return await prepareOutgoingFederationTurnInput({
           input,
@@ -4893,14 +4909,27 @@ export class DesktopFederationRuntime {
     return this.application?.remotePty(target.instanceId, client) ?? client();
   }
 
+  private nativeReader(target: FederationRemoteTarget) {
+    return this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
+  }
+
+  private desktopNavigation(target: FederationRemoteTarget, options?: FederationRpcRequestOptions) {
+    const reader = this.nativeReader(target);
+    return reader && new Pwf3DesktopNavigation(reader, target.instanceId, options);
+  }
+
+  private missingNativeReader(target: FederationRemoteTarget) {
+    const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
+      ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
+    return { ok: false as const, error: { code, retryable: wireRetryable[code] } };
+  }
+
   async readPwf3Collection(target: FederationRemoteTarget, request: CollectionRead) {
-    const navigation = this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
-    if (!navigation) {
-      const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
-        ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
-      return { ok: false as const, error: { code, retryable: wireRetryable[code] } };
-    }
-    return navigation.read(request, 5000, AbortSignal.timeout(5000));
+    return this.nativeReader(target)?.read(request, 5000, AbortSignal.timeout(5000)) ?? this.missingNativeReader(target);
+  }
+
+  async describePwf3Thread(target: FederationRemoteTarget, request: DescribeRequest) {
+    return this.nativeReader(target)?.describe(request, 5000, AbortSignal.timeout(5000)) ?? this.missingNativeReader(target);
   }
 
   onRemotePtyEvent(
@@ -4947,6 +4976,10 @@ export class DesktopFederationRuntime {
     request: FederationNavigationPageRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationNavigationPageResult> {
+    if (request.consumer === "main-sidebar" && request.query.kind === "lens") {
+      const native = this.desktopNavigation(target, rpcOptions);
+      if (native) return native.page(navigationRequestForOwner(request, target));
+    }
     this.assertRemoteNavigationQueryProtocol(target);
     if (request.inventory === "viewer") throw new Error("Viewer navigation inventory is available only on its local machine.");
     // The viewer resolves owners itself. The flag never travels to an owner.
@@ -5087,11 +5120,12 @@ export class DesktopFederationRuntime {
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
-    this.assertRemoteNavigationQueryProtocol(target);
-    const backend = this.remoteBackend(target);
-    if (!backend.getNavigationSelectedDetail) {
-      throw this.navigationUpgradeRequired(target.instanceId);
+    const native = this.desktopNavigation(target, rpcOptions);
+    if (!native) {
+      this.assertRemoteNavigationQueryProtocol(target);
     }
+    const backend = native ? undefined : this.remoteBackend(target);
+    if (!native && !backend?.getNavigationSelectedDetail) throw this.navigationUpgradeRequired(target.instanceId);
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
       backend: ownerRequest.ref.backend,
@@ -5099,10 +5133,9 @@ export class DesktopFederationRuntime {
     };
     let response: NavigationSelectedDetailResponse;
     try {
-      response = await backend.getNavigationSelectedDetail(
-        { ...ownerRequest, ref: ownerRef },
-        rpcOptions,
-      );
+      response = native
+        ? await native.selected({ ...ownerRequest, ref: ownerRef })
+        : await backend!.getNavigationSelectedDetail!({ ...ownerRequest, ref: ownerRef }, rpcOptions);
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
         throw this.navigationUpgradeRequired(target.instanceId);
@@ -5147,21 +5180,21 @@ export class DesktopFederationRuntime {
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    this.assertRemoteNavigationQueryProtocol(target);
-    const backend = this.remoteBackend(target);
-    if (!backend.getNavigationQueueProjection) {
-      throw this.navigationUpgradeRequired(target.instanceId);
+    const native = this.desktopNavigation(target, rpcOptions);
+    if (!native) {
+      this.assertRemoteNavigationQueryProtocol(target);
     }
+    const backend = native ? undefined : this.remoteBackend(target);
+    if (!native && !backend?.getNavigationQueueProjection) throw this.navigationUpgradeRequired(target.instanceId);
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
       backend: ownerRequest.ref.backend,
       threadId: ownerRequest.ref.threadId,
     };
     try {
-      const response = await backend.getNavigationQueueProjection(
-        { ...ownerRequest, ref: ownerRef },
-        rpcOptions,
-      );
+      const response = native
+        ? await native.queue({ ...ownerRequest, ref: ownerRef })
+        : await backend!.getNavigationQueueProjection!({ ...ownerRequest, ref: ownerRef }, rpcOptions);
       if (Buffer.byteLength(JSON.stringify(response), "utf8") > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
@@ -5831,7 +5864,9 @@ export class DesktopFederationRuntime {
 
   private async restartNow(): Promise<void> {
     try {
-      await this.stop();
+      // A queued restart can replace the reconnect timer after migration.
+      // Keep its verified trial until the dial, a new invite, reset or shutdown.
+      await this.stopTransport();
       this.shortNames.revive();
       const config = this.readRuntimeConfig();
       this.instanceLabel =
@@ -5952,6 +5987,8 @@ export class DesktopFederationRuntime {
         ? ((envelope.params as FederationMessagingDestinationOperation)?.kind === "request"
           && (envelope.params as { request?: { operation?: string } }).request?.operation === "send_messaging_file"
           ? ["thread_navigation", "file_push"] : ["thread_navigation"])
+        : envelope.method === FEDERATION_THREAD_TODO_METHODS.viewerStart
+        ? ["thread_detail", "environment_actions"]
         : envelope.method === FEDERATION_THREAD_TODO_METHODS.runAction
         ? ["environment_actions"]
         : envelope.method === THREAD_HANDOFF_METHODS.import
@@ -6957,12 +6994,14 @@ export class DesktopFederationRuntime {
     };
     const eligible = !pendingInviteToken;
     const production = this.productionCarrier;
-    const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
+    // Enrollment can negotiate migration on the authenticated legacy link.
+    // Only dialing PWF3 requires enrollment to have already completed.
+    const canMigrate = production?.adaptClient !== undefined && production === this.activeCarrier();
     const { protocolMode = DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT, gatewayUrl: pairingUrl } =
       settingsService.readFederationConfig();
     const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
       ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
-    const trial = canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
+    const trial = eligible && canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
     const proof = savedMigration || trial;
     const migrated = proof ? restoreGatewayMigration(proof,
       gatewayPin(gatewayInstanceId, gatewayPublicKeyPem), gatewayPublicKeyPem, options.peerInstanceId) : undefined;
@@ -7066,6 +7105,7 @@ export class DesktopFederationRuntime {
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
       streamBarrier: client.streamBarrier,
+      pwf3ThreadFiles: client.pwf3ThreadFiles,
       peerDirectoryPaging: client.peerDirectoryPaging,
       resourceCheckoutProtocol: client.resourceCheckoutProtocol,
       navigationQueryProtocol: client.navigationQueryProtocol,
@@ -7486,6 +7526,7 @@ export class DesktopFederationRuntime {
       capabilities: connection.capabilities,
       relaySupported: connection.relaySupported ?? connection.capabilities.includes("gateway_relay"),
       streamBarrier: connection.streamBarrier,
+      pwf3ThreadFiles: connection.pwf3ThreadFiles,
       peerDirectoryPaging: connection.peerDirectoryPaging,
       resourceCheckoutProtocol: connection.resourceCheckoutProtocol,
       navigationQueryProtocol: connection.navigationQueryProtocol,
@@ -10080,6 +10121,8 @@ export class DesktopFederationRuntime {
       && envelope.method === FEDERATION_BACKEND_EVENT_METHOD
       && eventClass !== "star_map") {
       const event = (envelope as FederationBackendEventNotification & typeof envelope).params;
+      if (event.notification.method === "thread/todos/delta"
+        && !this.router?.getConnection(subscription.viaPeerId)?.capabilities.includes("thread_detail")) return false;
       if (!eventMatchesThreadSelection(event as AgentEvent, eventClass,
         selectionForEventClass(subscription, eventClass))) return false;
     }
@@ -10373,6 +10416,8 @@ export class DesktopFederationRuntime {
       // direct connection, or one whose `todo_feed` subscription reached us.
       // A gateway that predates them would not relay them as navigation
       // events, and an older viewer reads To-dos through markers.
+      if (event.notification.method === "thread/todos/delta"
+        && !this.router?.getConnection(subscription.viaPeerId)?.capabilities.includes("thread_detail")) continue;
       if (event.notification.method === "thread/todos/delta"
         && !subscription.eventClasses.has("todo_feed")
         && !this.directPeerAdvertises(subscriberInstanceId, subscription.viaPeerId, "thread_todo_feed")) continue;
@@ -11529,8 +11574,11 @@ function localBackendOperations(
         ...request,
         origin: "manual",
       }, turnInputSource);
+      const turnError = submitted.status === "started"
+        ? getDesktopBackendRegistry().getTurnError(request.backend, request.threadId, submitted.turnId) : undefined;
       return submitted.status === "started"
         ? {
+            ...(turnError ? { turnError } : {}),
             backend: submitted.entry.backend,
             threadId: submitted.entry.threadId,
             turnId: submitted.turnId,

@@ -1,3 +1,4 @@
+import { Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 
@@ -79,7 +80,7 @@ const observer: FrameObserver = {
 };
 
 export function observePwf3Session(session: Session) {
-  for (let id = 1; id <= 6; id++) {
+  for (const id of Object.values(Pwf3ProfileId)) {
     const version = session.profiles?.get(id);
     if (version) add(counts.profiles, id + "/" + (version === 1 ? "1" : "other"));
   }

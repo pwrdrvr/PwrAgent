@@ -1,3 +1,5 @@
+import type { StagedThreadFiles } from "./thread-file-delivery";
+import { describeTurnError } from "@pwragent/shared/turn-error";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import type { RegistryHostPorts } from "./registry-host-ports";
@@ -75,6 +77,7 @@ import {
   type PwrAgentThreadOrchestrationResponse,
   type HandoffTaskContinueAfterResult,
   type HandoffTaskResult,
+  type ThreadFileSource,
   type HandoffTaskSeedMode,
   type HandoffTaskGroupingMode,
   type HandoffTaskWorkspaceMode,
@@ -274,6 +277,7 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse>;
+  stageAgentFiles(source: { backend: AppServerBackendKind; threadId: string }, files: ThreadFileSource[]): Promise<StagedThreadFiles>;
   getTurnInputAttachments(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -2870,6 +2874,22 @@ export class ThreadWorkspaceService {
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
     options?: { callerOrigin?: ProviderInvocationCallerOrigin },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
+    const pending: { batch?: StagedThreadFiles } = {};
+    try {
+      return await this.launchHandoffTask(request, pending, onCreated, options);
+    } finally {
+      await pending.batch?.discard().catch((error) => {
+        backendRegistryLog.warn("unused handoff file cleanup failed", { error: String(error) });
+      });
+    }
+  }
+
+  private async launchHandoffTask(
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
+    pending: { batch?: StagedThreadFiles },
+    onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
+  ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceBackend = request.context.backend;
     const sourceThreadId = request.context.threadId;
     const sourceTurnId = request.context.turnId?.trim();
@@ -3053,7 +3073,7 @@ export class ThreadWorkspaceService {
       const reason =
         automationPolicy.reason
         ?? formatProviderAutomationRestrictionReason({ provider: backend });
-      if (callerOrigin !== "agent") {
+      if (callerOrigin !== "agent" || request.args.attachments) {
         backendRegistryLog.warn("blocked automated handoff targeting restricted provider", {
           backend,
           callerOrigin,
@@ -3388,6 +3408,16 @@ export class ThreadWorkspaceService {
           progressThread: { backend: sourceBackend, threadId: sourceThreadId },
         }
       : undefined;
+    if (request.args.attachments) {
+      try {
+        request.signal?.throwIfAborted();
+        pending.batch = await this.host().stageAgentFiles(request.context, request.args.attachments);
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.failPendingThreadHandoff(handoffId, failure);
+        return threadOrchestrationFailure("invalid_arguments", failure.message);
+      }
+    }
     let threadId: string;
     let createdLinkedDirectory: LinkedDirectorySummary | undefined;
     let createdWorkspaceMode = workspaceMode;
@@ -3595,6 +3625,7 @@ export class ThreadWorkspaceService {
     };
     let turnId: string | undefined;
     let turnStartFailure: HandoffTaskResult["turnStartFailure"];
+    let turnError: HandoffTaskResult["turnError"];
     try {
       this.updatePendingThreadHandoff(handoffId, {
         phase: "starting_turn",
@@ -3607,7 +3638,7 @@ export class ThreadWorkspaceService {
         backend,
         threadId,
         input: [
-          { type: "text", text: prompt },
+          { type: "text", text: prompt + (pending.batch?.manifest ?? "") },
           ...this.host().getTurnInputAttachments({
             backend: sourceBackend,
             threadId: sourceThreadId,
@@ -3623,7 +3654,9 @@ export class ThreadWorkspaceService {
         approvalPolicy: inheritedSettings.approvalPolicy,
         sandbox: inheritedSettings.sandbox,
       });
+      pending.batch = undefined; // The accepted turn owns its inbox paths.
       turnId = turn.turnId;
+      turnError = turn.turnError;
       this.updatePendingThreadHandoff(handoffId, { turnId });
     } catch (error) {
       turnStartFailure = {
@@ -3721,11 +3754,12 @@ export class ThreadWorkspaceService {
         });
       }
     }
+    const initialError = turnStartFailure?.message ?? (turnError && describeTurnError(turnError));
     this.updatePendingThreadHandoff(handoffId, {
-      status: turnStartFailure ? "failed" : "completed",
-      phase: turnStartFailure ? "failed" : "completed",
-      ...(turnStartFailure ? { error: turnStartFailure.message } : {}),
-      message: turnStartFailure
+      status: initialError ? "failed" : "completed",
+      phase: initialError ? "failed" : "completed",
+      ...(initialError ? { error: initialError } : {}),
+      message: initialError
         ? "The child thread was created, but its initial turn failed. Use the returned threadId instead of retrying the handoff."
         : "Handoff creation completed. Use the returned threadId for follow-up status checks.",
     });
@@ -3754,6 +3788,7 @@ export class ThreadWorkspaceService {
           : {}),
         ...(autoPinFailure ? { autoPinFailure } : {}),
         ...(turnStartFailure ? { turnStartFailure } : {}),
+        ...(turnError ? { turnError } : {}),
         ...(continueAfter ? { continueAfter } : {}),
       },
     };

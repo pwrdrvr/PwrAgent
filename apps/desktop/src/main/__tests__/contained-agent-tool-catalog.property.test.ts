@@ -1,3 +1,6 @@
+import { getOwnerHostServices } from "../owner-host";
+import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
+import { buildPwrAgentThreadTodoToolRouter } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Query, SDKMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
@@ -137,6 +140,33 @@ it.each([
   } finally {
     await transport.closeAll();
     await registry.close();
+  }
+});
+
+it("exposes only caller card tools over the contained OpenCode MCP connection", async () => {
+  const host = getOwnerHostServices();
+  const original = host.runtimePolicy;
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => [{ id: "thread_todos", router: buildPwrAgentThreadTodoToolRouter(undefined) }],
+    resolveCallContext: () => ({ backend: "acp:opencode", threadId: "bound", turnId: "turn" }),
+    authorizeToolCall: ({ tool }) => localAgentToolRefusal(tool),
+    isToolAdvertised: isAgentToolAdvertisedLocally,
+  });
+  try {
+    host.runtimePolicy = { ...createOutpostRuntimePolicy({}), memberRole: "contained" };
+    const { server: config } = await server.registerClient({ backend: "acp:opencode", threadId: "bound" });
+    const agent = await connectAndList(config.url, Object.fromEntries(config.headers.map(({ name, value }) => [name, value])));
+    try {
+      expect(agent.tools).toEqual(["add_todo", "list_todos", "resolve_todo", "update_todo"]);
+      const catalog = await agent.client.listTools();
+      expect(JSON.stringify(catalog.tools.find(({ name }) => name === "add_todo")?.inputSchema))
+        .not.toMatch(/instanceId|send_message|merge_pull_request/);
+    } finally {
+      await agent.client.close();
+    }
+  } finally {
+    host.runtimePolicy = original;
+    await server.close();
   }
 });
 

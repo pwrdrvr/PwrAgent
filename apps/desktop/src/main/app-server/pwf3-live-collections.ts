@@ -1,5 +1,8 @@
+import { registeredProjection } from "@pwragent/federation/pwf3-navigation/rpc";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
-import { ownerProjection, type AuthorizedInventory } from "./pwf3-owner-projections";
+import { randomBytes } from "node:crypto";
+import type { DescribeRequest } from "../../shared/pwf3-navigation";
+import { describeThread, ownerProjection, type AuthorizedInventory } from "./pwf3-owner-projections";
 import type { CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type { CollectionSnapshot, CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { Pwf3CollectionId as Id, WireErrorCode, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -8,6 +11,7 @@ import { bindOwnerCollections, projectCollection, type OwnerCollections } from "
 // Share only revision metadata across requests. A relay session has one
 // bounded cache, keyed by authenticated origin as well as collection scope.
 export class CollectionRevisions {
+  readonly epoch = randomBytes(8).readBigUInt64BE();
   sequence = 0n;
   readonly entries = new Map<string, { revision: Uint8Array; seq: bigint }>();
 }
@@ -31,11 +35,27 @@ export class LiveCollections {
     this.sources = bindOwnerCollections(owner);
   }
 
+  // Access may change while a rank read or an admitted pool operation waits.
+  authorizeRead(id: Id | "thread.describe") {
+    if (id !== Id.PEER_DIRECTORY) this.inventory?.authorizeNavigation?.();
+    if (id === Id.THREAD_QUEUE || id === "thread.describe") this.inventory?.authorizeDetail?.();
+  }
+
+  async describe(request: DescribeRequest, signal: AbortSignal) {
+    if (!this.inventory) throw Object.assign(new Error("No authorized inventory"), { code: WireErrorCode.ERR_SCOPE_DENIED });
+    const result = await describeThread(this.inventory, request, { epoch: this.revisions.epoch, seq: ++this.revisions.sequence }, signal);
+    signal.throwIfAborted();
+    this.authorizeRead("thread.describe");
+    return result;
+  }
+
   async forRead(request: CollectionRead, signal: AbortSignal): Promise<CollectionSources> {
     if (!this.inventory) return this.sources;
     const key = JSON.stringify([this.origin, this.key(request.collection_id, request.scope_params)]);
     const snapshot = await ownerProjection(this.inventory, request, ++this.revisions.sequence, signal);
     signal.throwIfAborted();
+    this.authorizeRead(request.collection_id);
+    if (registeredProjection(request)) snapshot.epoch = this.revisions.epoch;
     const revisions = this.revisions.entries;
     const old = revisions.get(key);
     if (old && Buffer.from(snapshot.revision).equals(old.revision)) snapshot.seq = old.seq;

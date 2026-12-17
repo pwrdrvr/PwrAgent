@@ -114,6 +114,7 @@ import { isCodexHardwareKeyReauthenticationRequired } from "@pwragent/shared/cod
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { normalizeCodexAsyncQuestions } from "@pwragent/shared/codex-async-questions";
+import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { parseCodexTurnErrorMessage } from "@pwragent/shared/codex-turn-error";
 import {
   resolveHelperModel,
@@ -1689,18 +1690,19 @@ function normalizeFailedTurnCompletedNotification(
   }
   const turn = asRecord(record.turn);
   if (!turn) return undefined;
+  const turnId = pickString(turn, ["id", "turnId", "turn_id"]) ?? metadata.turnId;
   const status = pickString(turn, ["status"]);
-  const turnError = asRecord(turn.error);
+  const completion = turnId ? failedTaskCompletion(turn, turnId) : undefined;
+  const turnError = asRecord(turn.error) ?? asRecord(completion?.error);
   // Codex stopped this turn, not the operator, so report it as a failure.
   const deniedTooOften =
     status === "interrupted"
     && (pickString(turnError ?? {}, ["codexErrorInfo"]) === "tooManyDenials"
       || guardianDenialLimitMessage !== undefined);
-  if (status !== "failed" && !deniedTooOften) {
+  if (status !== "failed" && !deniedTooOften && !completion && !(status === "completed" && turnError)) {
     return undefined;
   }
 
-  const turnId = pickString(turn, ["id", "turnId", "turn_id"]) ?? metadata.turnId;
   const threadId =
     metadata.threadId ?? pickString(record, ["threadId", "thread_id"]);
   if (!turnId || !threadId) {
@@ -1728,11 +1730,11 @@ function normalizeFailedTurnCompletedNotification(
     pickNumber(turn, ["startedAt", "started_at"]),
   );
   const completedAt = normalizeEpochTimestamp(
-    pickNumber(turn, ["completedAt", "completed_at"]),
+    pickNumber(turn, ["completedAt", "completed_at"]) ?? pickNumber(completion ?? {}, ["completed_at"]),
   );
   const durationMs = pickFiniteNumber(turn, ["durationMs", "duration_ms"]);
 
-  const rawCodexErrorInfo = turnError?.codexErrorInfo;
+  const rawCodexErrorInfo = turnError?.codexErrorInfo ?? turnError?.codex_error_info;
   const sanitizedCodexErrorInfo = sanitizeCodexErrorInfoForTurnFailure(rawCodexErrorInfo);
 
   return {
@@ -3623,6 +3625,19 @@ function readThreadStatus(value: unknown): AppServerThreadStatus | undefined {
       pickString(record, ["status", "state"]) ??
       pickString(threadRecord ?? {}, ["status", "state"])
   );
+}
+
+// Some App Server replay items carry the terminal event instead of a
+// Turn.error. Only accept a completion for this turn, never a nested worker.
+function failedTaskCompletion(turn: Record<string, unknown>, id: string): Record<string, unknown> | undefined {
+  if (turn.type === "task_complete" && turn.turn_id === id && asRecord(turn.error)) return turn;
+  if (!Array.isArray(turn.items)) return undefined;
+  for (let index = turn.items.length - 1; index >= 0; index--) {
+    const item = asRecord(turn.items[index]);
+    const payload = item?.type === "event_msg" ? asRecord(item.payload) : item;
+    if (payload?.type === "task_complete" && payload.turn_id === id && asRecord(payload.error)) return payload;
+  }
+  return undefined;
 }
 
 function extractTurnMetadata(
@@ -6139,6 +6154,11 @@ function extractThreadEntries(
   for (const turn of turns) {
     const turnStartIndex = entries.length;
     const turnMetadata = extractTurnMetadata(turn);
+    const completion = turnMetadata && failedTaskCompletion(turn, turnMetadata.id);
+    if (turnMetadata && (completion || (turnMetadata.status === "completed" && asRecord(turn.error)))) {
+      turnMetadata.status = "failed";
+      turnMetadata.completedAt ??= normalizeEpochTimestamp(pickNumber(completion ?? {}, ["completed_at"]));
+    }
     const turnPricingContext = extractTokenUsagePricingContext(turn);
     const createdAt = normalizeEpochTimestamp(
       pickNumber(turn, ["startedAt", "createdAt", "timestamp", "time"])
@@ -6360,6 +6380,17 @@ function extractThreadEntries(
       : undefined;
     if (blockEntry) {
       pushEntry(blockEntry);
+    }
+    if (turnMetadata?.status === "failed") {
+      const failure = asRecord(turn.error) ?? asRecord(completion?.error) ?? {};
+      const message = pickString(failure, ["message"]);
+      const error = threadTurnError(turnMetadata.id, {
+        message: message ? parseCodexTurnErrorMessage(message) : "",
+        codexErrorInfo: sanitizeCodexErrorInfoForTurnFailure(failure.codexErrorInfo ?? failure.codex_error_info),
+        errorCode: failure.code ?? block,
+        httpStatusCode: failure.httpStatusCode,
+      }, turnMetadata.completedAt);
+      pushEntry(turnFailureEntry(error, turnMetadata));
     }
   }
 
@@ -6583,7 +6614,8 @@ export function extractThreadReplayFromReadResult(
     }
   }
 
-  const threadStatus = readThreadStatus(value);
+  const threadStatus = thread?.status === "systemError" || asRecord(thread?.status)?.type === "systemError"
+    ? "systemError" : readThreadStatus(value);
   return {
     entries,
     messages,
@@ -13140,6 +13172,23 @@ export class CodexAppServerClient {
       if (params.includeTurns === false) {
         const record = asRecord(result) ?? {};
         const thread = asRecord(record.thread) ?? {};
+        if (thread.status === "systemError" || asRecord(thread.status)?.type === "systemError") {
+          // Cold inspection can lack the live failure marker. Request only
+          // the last turn's metadata, never its tool outputs.
+          const latest = Array.isArray(thread.turns) ? thread.turns.at(-1) : undefined;
+          const turn = latest ?? await this.connection.request("thread/turns/list", {
+            threadId: params.threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+          } satisfies CodexThreadTurnsListParams, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)
+            .then((page) => (page as CodexThreadTurnsListResponse).data[0]).catch(() => undefined);
+          const replay = extractThreadReplayFromReadResult({
+            ...record, thread: { ...thread, turns: turn ? [turn] : [] },
+          });
+          const lastError = replay.entries.at(-1)?.turn?.error;
+          return {
+            threadStatus: "systemError", entries: [], messages: [], pagination: replay.pagination,
+            ...(lastError ? { lastError } : {}),
+          };
+        }
         result = {
           ...record,
           thread: {
@@ -13774,7 +13823,7 @@ export class CodexAppServerClient {
     /** Hosts with durable jobs can retain a terminal response before the call returns. */
     onTerminalResult?: (result: {
       threadId: string;
-      turn: { id: string; status: "completed" | "failed" | "interrupted"; error?: { message: string } };
+      turn: { id: string; status: "completed" | "failed" | "interrupted"; error?: { message: string; codexErrorInfo?: unknown } };
     }) => void;
     agentMemoryContext?: string;
     additionalContext?: CodexTurnStartParams["additionalContext"];
@@ -14009,11 +14058,18 @@ export class CodexAppServerClient {
     const threadId = extractThreadIdFromValue(result) ?? params.threadId;
     const turnId = extractTurnIdFromValue(result) ?? buildPendingTurnId(threadId);
     const turn = asRecord(asRecord(result)?.turn);
-    const terminalStatus = pickString(turn ?? {}, ["status"]);
+    const status = pickString(turn ?? {}, ["status"]);
+    const completion = turn && failedTaskCompletion(turn, turnId);
+    const failure = asRecord(turn?.error) ?? asRecord(completion?.error);
+    const terminalStatus = completion || (status === "completed" && failure) ? "failed" : status;
     if (terminalStatus === "completed" || terminalStatus === "failed" || terminalStatus === "interrupted") {
-      const message = pickString(asRecord(turn?.error) ?? {}, ["message"]);
+      const message = pickString(failure ?? {}, ["message"]);
+      const codexErrorInfo = sanitizeCodexErrorInfoForTurnFailure(failure?.codexErrorInfo ?? failure?.codex_error_info);
       params.onTerminalResult?.({ threadId, turn: { id: turnId, status: terminalStatus,
-        ...(message ? { error: { message } } : {}) } });
+        ...(message || terminalStatus === "failed" ? { error: {
+          message: parseCodexTurnErrorMessage(message),
+          ...(codexErrorInfo !== undefined ? { codexErrorInfo } : {}),
+        } } : {}) } });
     } else {
       this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
         kind: "turn-accepted",

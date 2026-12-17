@@ -1895,7 +1895,7 @@ export function MessagingSettings(props: {
           <SegmentedField
             disabled={props.saving}
             label="Event subscription"
-            sub="Persistent connection is the default. After App ID and App Secret are configured, go online in Lark Developer to verify and enable Event Configuration and Callback Configuration."
+            sub="Persistent connection is the default. Before selecting Webhook, set a Verification Token or Encryption Key below. After setting App ID and App Secret, go online in Lark Developer to enable Event Configuration and Callback Configuration."
             options={FEISHU_INBOUND_MODE_OPTIONS}
             source={sourceBadge(feishu.inboundMode)}
             value={feishu.inboundMode.value}
@@ -1961,7 +1961,7 @@ export function MessagingSettings(props: {
           <SecretField
             disabled={props.saving || !feishu.verificationToken.writable}
             label="Verification Token"
-            sub="Stored in the system keychain. Used to verify event callbacks."
+            sub="Required for webhooks without an Encryption Key. If set, the token must match every callback."
             secret="feishuVerificationToken"
             state={feishu.verificationToken}
             onClearSecret={props.onClearSecret}
@@ -1970,7 +1970,7 @@ export function MessagingSettings(props: {
           <SecretField
             disabled={props.saving || !feishu.encryptKey.writable}
             label="Encryption Key"
-            sub="Recommended. Stored in the system keychain. Used to decrypt encrypted persistent and webhook event payloads."
+            sub="Recommended. Decrypts events in both modes and verifies webhook signatures."
             secret="feishuEncryptKey"
             state={feishu.encryptKey}
             onClearSecret={props.onClearSecret}

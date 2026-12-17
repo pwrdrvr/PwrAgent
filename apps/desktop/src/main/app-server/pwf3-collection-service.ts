@@ -77,16 +77,24 @@ function projectRow(item: DetCbor) {
 }
 
 // Build once per owner projection change. Read requests only visit the admitted window.
-export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>): Pwf3CollectionProjection {
+export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>,
+  projection?: { scope: DetCbor; metadata: DetCbor }): Pwf3CollectionProjection {
   const rows = items.map(projectRow);
   const digest = createHash("sha256");
   let backingBytes = 64;
+  if (projection) {
+    // Identical bytes in distinct scopes cannot confirm the viewer's baseline.
+    const encoded = encodeCbor(projection.metadata);
+    digest.update(revision(encodeCbor(projection.scope)));
+    digest.update(revision(encoded));
+    backingBytes += encoded.length;
+  }
   for (const row of rows) {
     digest.update(row.revision);
     backingBytes += row.backingBytes;
   }
   return {
-    revision: digest.digest(),
+    revision: digest.digest(), metadata: projection?.metadata,
     seq, backingBytes, length: rows.length, row: (index) => rows[index], anchor: (id) => anchors?.get(id),
   };
 }

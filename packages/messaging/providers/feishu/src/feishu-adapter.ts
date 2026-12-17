@@ -12,7 +12,6 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { Readable } from "node:stream";
 import type {
   MessagingPrivateConversationResolveResult,
   MessagingActorIdentity,
@@ -47,6 +46,7 @@ import {
   extractMessagingPairingToken,
   MESSAGING_CALLBACK_HANDLE_TTL_MS,
   messagingInlineImageBytes,
+  readAttachmentResponse,
   splitTextForDelivery,
   notifyEachListener,
   notifyEachListenerAsync,
@@ -112,6 +112,7 @@ type FeishuMessageResourceType = "file" | "image";
 export type FeishuApi = {
   deleteMessage(params: { messageId: string }): Promise<void>;
   downloadFile(params: {
+    signal?: AbortSignal;
     fileKey: string;
     maxBytes: number;
     messageId: string;
@@ -335,6 +336,8 @@ export class FeishuAdapter implements FeishuProviderAdapter {
   private readonly now: () => number;
   private server: Server | undefined;
   private readonly signingSecret: string;
+  private readonly webhookToken: string | undefined;
+  private readonly webhookKey: string | undefined;
   private readonly wsClientFactory: FeishuWsClientFactory;
   private authorizedActorIdsValue: string[];
   private botAccount: string | undefined;
@@ -348,6 +351,8 @@ export class FeishuAdapter implements FeishuProviderAdapter {
   private readonly inboundRejectedListeners = new Set<MessagingInboundRejectedListener>();
   private readonly rateLimitListeners = new Set<(info: MessagingRateLimitInfo) => void>();
   private readonly recentlyHandledInboundKeys = new Map<string, number>();
+  private lastInboundExpiry = 0;
+  private unorderedUntil = 0;
   // Group chats an enabled automation or open editor preview watches, pushed
   // by the desktop runtime. There, a sender outside the actor allowlist is
   // forwarded observedOnly instead of rejected; without it a Feishu group
@@ -371,6 +376,9 @@ export class FeishuAdapter implements FeishuProviderAdapter {
 
   constructor(options: FeishuAdapterOptions) {
     this.config = options.config;
+    const { verificationToken, encryptKey } = options.config;
+    this.webhookToken = verificationToken?.trim() ? verificationToken : undefined;
+    this.webhookKey = encryptKey?.trim() ? encryptKey : undefined;
     this.api = options.api ?? createFeishuApi(options.config);
     this.callbackHandleStore = options.callbackHandleStore;
     this.logger = options.logger ?? {};
@@ -481,6 +489,11 @@ export class FeishuAdapter implements FeishuProviderAdapter {
 
   async start(listener: FeishuInboundListener): Promise<void> {
     if (this.started) return;
+    if (this.config.inboundMode === "webhook" && !this.webhookToken && !this.webhookKey) {
+      throw new Error(
+        "Set a Verification Token or Encryption Key in Feishu / Lark settings before enabling Webhook, or select Persistent connection.",
+      );
+    }
     const lifecycleGeneration = ++this.lifecycleGeneration;
     this.listener = listener;
     const botInfo = await this.api.getBotInfo();
@@ -748,6 +761,7 @@ export class FeishuAdapter implements FeishuProviderAdapter {
       throw new Error("Feishu attachment is missing message id");
     }
     const data = await this.api.downloadFile({
+      signal: request.signal,
       fileKey,
       maxBytes: request.maxBytes,
       messageId,
@@ -767,10 +781,23 @@ export class FeishuAdapter implements FeishuProviderAdapter {
     reportValidationRejection: FeishuValidationRejectionReporter =
       (reason) => this.deferValidationRejection(reason, receivedAt),
   ): Promise<unknown> {
+    return this.dispatchWebhookPayload({ payload, encrypted: false }, receivedAt, reportValidationRejection);
+  }
+
+  private async dispatchWebhookPayload(
+    { payload, encrypted }: ParsedFeishuWebhook,
+    receivedAt: number,
+    reportValidationRejection: FeishuValidationRejectionReporter,
+  ): Promise<unknown> {
     this.logReceivedEvent("webhook", payload);
     const isChallenge = payload.type === "url_verification" && typeof payload.challenge === "string";
     const token = isChallenge ? payload.token : payload.header?.token ?? payload.token;
-    if (!this.isValidWebhookToken(token)) {
+    // Only the HTTP parser can establish envelope verification. A configured
+    // token remains mandatory even after successful signature verification.
+    const authenticated = this.webhookToken
+      ? typeof token === "string" && safeEqual(token, this.webhookToken)
+      : encrypted;
+    if (!authenticated || (this.webhookKey && !encrypted)) {
       reportValidationRejection("webhook-authentication");
       return { status: 401 };
     }
@@ -1098,7 +1125,12 @@ export class FeishuAdapter implements FeishuProviderAdapter {
   ): boolean {
     const now = this.now();
     for (const [key, expiresAt] of this.recentlyHandledInboundKeys) {
-      if (expiresAt > now) continue;
+      // Equal TTLs put deadlines in insertion order unless the clock moved
+      // backwards. Stop at the first live entry once that overlap has expired.
+      if (expiresAt > now) {
+        if (now >= this.unorderedUntil) break;
+        continue;
+      }
       this.recentlyHandledInboundKeys.delete(key);
     }
     if (this.recentlyHandledInboundKeys.has(dedupKey)) {
@@ -1109,10 +1141,12 @@ export class FeishuAdapter implements FeishuProviderAdapter {
       });
       return true;
     }
-    this.recentlyHandledInboundKeys.set(
-      dedupKey,
-      now + FEISHU_INBOUND_DEDUP_TTL_MS,
-    );
+    const expiry = now + FEISHU_INBOUND_DEDUP_TTL_MS;
+    if (expiry < this.lastInboundExpiry) {
+      this.unorderedUntil = Math.max(this.unorderedUntil, this.lastInboundExpiry);
+    }
+    this.lastInboundExpiry = expiry;
+    this.recentlyHandledInboundKeys.set(dedupKey, expiry);
     while (this.recentlyHandledInboundKeys.size > FEISHU_INBOUND_DEDUP_MAX) {
       const oldest = this.recentlyHandledInboundKeys.keys().next().value;
       if (oldest === undefined) break;
@@ -1886,12 +1920,12 @@ export class FeishuAdapter implements FeishuProviderAdapter {
     let validationRejection: MessagingAdapterValidationRejectionReason | undefined;
     try {
       const body = await readRequestBody(request, FEISHU_WEBHOOK_BODY_LIMIT_BYTES);
-      const payload = parseFeishuWebhookPayload(
+      const webhook = parseFeishuWebhookPayload(
         body,
         request.headers,
-        this.config.encryptKey,
+        this.webhookKey,
       );
-      const result = await this.handleWebhookPayload(payload, receivedAt, (reason) => {
+      const result = await this.dispatchWebhookPayload(webhook, receivedAt, (reason) => {
         validationRejection = reason;
       });
       if (
@@ -1932,11 +1966,6 @@ export class FeishuAdapter implements FeishuProviderAdapter {
         });
       }
     }
-  }
-
-  private isValidWebhookToken(token: unknown): boolean {
-    if (!this.config.verificationToken) return true;
-    return typeof token === "string" && safeEqual(token, this.config.verificationToken);
   }
 }
 
@@ -2057,42 +2086,24 @@ class DirectFeishuApi implements FeishuApi {
   }
 
   async downloadFile(params: {
+    signal?: AbortSignal;
     fileKey: string;
     maxBytes: number;
     messageId: string;
     resourceType: FeishuMessageResourceType;
   }): Promise<Uint8Array> {
-    const token = await this.getTenantAccessToken();
+    const token = await this.getTenantAccessToken(params.signal);
     const response = await fetch(
       `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/resources/${encodeURIComponent(params.fileKey)}?type=${params.resourceType}`,
       {
         headers: { authorization: `Bearer ${token}` },
+        signal: params.signal,
       },
     );
-    if (!response.ok) {
-      throw new Error(`Feishu file download failed: ${response.status}`);
-    }
-    const length = Number(response.headers.get("content-length"));
-    if (Number.isFinite(length) && length > params.maxBytes) {
-      throw new Error("Feishu attachment exceeds download limit");
-    }
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for await (const chunk of Readable.fromWeb(response.body as never)) {
-      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer);
-      total += bytes.byteLength;
-      if (total > params.maxBytes) {
-        throw new Error("Feishu attachment exceeds download limit");
-      }
-      chunks.push(bytes);
-    }
-    const data = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      data.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return data;
+    return readAttachmentResponse(response, params.maxBytes, {
+      http: `Feishu file download failed: ${response.status}`,
+      limit: "Feishu attachment exceeds download limit",
+    });
   }
 
   private async request<T>(path: string, init: RequestInit): Promise<T> {
@@ -2123,12 +2134,13 @@ class DirectFeishuApi implements FeishuApi {
     return (parsed.data ?? (parsed.bot ? { bot: parsed.bot } : {}) as T) as T;
   }
 
-  private async getTenantAccessToken(): Promise<string> {
+  private async getTenantAccessToken(signal?: AbortSignal): Promise<string> {
     const now = Date.now();
     if (this.tenantAccessToken && this.tenantAccessToken.expiresAt > now + 60_000) {
       return this.tenantAccessToken.value;
     }
     const response = await fetch(`${this.baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({
@@ -2667,6 +2679,11 @@ function setMetadataField(
 
 class FeishuWebhookAuthError extends Error {}
 
+interface ParsedFeishuWebhook {
+  payload: FeishuEventEnvelope;
+  encrypted: boolean;
+}
+
 /**
  * Authenticates and decodes one webhook request body.
  *
@@ -2687,13 +2704,13 @@ class FeishuWebhookAuthError extends Error {}
  * learns nothing about the decryption.
  *
  * Without a key, Feishu sends plaintext callbacks with no signature, and the
- * in-body token check in `handleWebhookPayload` remains the only check.
+ * in-body token check in `dispatchWebhookPayload` remains the only check.
  */
 function parseFeishuWebhookPayload(
   body: Buffer,
   headers: IncomingHttpHeaders,
   encryptKey: string | undefined,
-): FeishuEventEnvelope {
+): ParsedFeishuWebhook {
   const parsed = JSON.parse(body.toString("utf8")) as unknown;
   const envelope = objectRecord(parsed);
   const encryptedPayload = stringField(envelope.encrypt);
@@ -2701,7 +2718,7 @@ function parseFeishuWebhookPayload(
     if (encryptedPayload) {
       throw new Error("Feishu encrypted webhook payload requires an encryption key.");
     }
-    return parsed as FeishuEventEnvelope;
+    return { payload: parsed as FeishuEventEnvelope, encrypted: false };
   }
   if (!encryptedPayload) {
     throw new FeishuWebhookAuthError(
@@ -2714,7 +2731,7 @@ function parseFeishuWebhookPayload(
     throw new FeishuWebhookAuthError("Feishu webhook signature is invalid.");
   }
   if (signature === "missing") {
-    return parseUnsignedFeishuChallenge(encryptedPayload, encryptKey);
+    return { payload: parseUnsignedFeishuChallenge(encryptedPayload, encryptKey), encrypted: true };
   }
   const decryptedEnvelope = objectRecord(JSON.parse(
     decryptFeishuEncryptedPayload(encryptedPayload, encryptKey),
@@ -2722,9 +2739,9 @@ function parseFeishuWebhookPayload(
   const passthrough = { ...envelope };
   delete passthrough.encrypt;
   return {
-    ...decryptedEnvelope,
-    ...passthrough,
-  } as FeishuEventEnvelope;
+    payload: { ...decryptedEnvelope, ...passthrough } as FeishuEventEnvelope,
+    encrypted: true,
+  };
 }
 
 function parseUnsignedFeishuChallenge(

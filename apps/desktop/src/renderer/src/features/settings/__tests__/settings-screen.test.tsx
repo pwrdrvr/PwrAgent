@@ -7155,6 +7155,7 @@ describe("SettingsScreen", () => {
 
     expect(screen.getAllByText(/Required before going online/)).toHaveLength(2);
     expect(screen.getByText(/go online in Lark Developer/)).toBeInTheDocument();
+    expect(screen.getByText(/Before selecting Webhook, set a Verification Token or Encryption Key/)).toBeInTheDocument();
     expect(screen.getByText(/Feishu is China only/)).toBeInTheDocument();
     expect(screen.getByLabelText("Tenant URL")).toHaveValue("");
     expect(screen.getByText(/Leave blank to use/)).toBeInTheDocument();

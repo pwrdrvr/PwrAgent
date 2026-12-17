@@ -1,3 +1,8 @@
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
+import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
+import {
+  latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
+} from "@pwragent/shared/turn-error";
 import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
@@ -1266,6 +1271,11 @@ function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): numb
   return 0;
 }
 
+type SteerFileDelivery = {
+  localBatch?: StagedThreadFiles;
+  remoteFiles?: AppServerTurnInputItem[];
+};
+
 export class DesktopBackendRegistry {
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
@@ -1274,6 +1284,19 @@ export class DesktopBackendRegistry {
     providerMayHaveStarted: boolean;
   }>();
   readonly context: RegistryContext;
+  // A failure can beat the admission response, before the owner has flushed its overlay.
+  private readonly recentTurnErrors = new Map<string, ThreadTurnError>();
+
+  private rememberTurnError(backend: AppServerBackendKind, threadId: string, notification: AppServerNotification): void {
+    const error = terminalTurnError(notification, Date.now())!;
+    this.recentTurnErrors.set(buildActiveTurnKey(backend, threadId, error.turnId), error);
+    if (this.recentTurnErrors.size > 256) this.recentTurnErrors.delete(this.recentTurnErrors.keys().next().value!);
+  }
+
+  getTurnError(backend: AppServerBackendKind, threadId: string, turnId: string): ThreadTurnError | undefined {
+    return this.recentTurnErrors.get(buildActiveTurnKey(backend, threadId, turnId));
+  }
+
   /** Native search may narrow the declarations Codex received, never add a checkout tool mid-turn. */
   private readonly codexCheckoutDeclarations = new Map<string, readonly string[]>();
   /** Codex can continue a goal without a registry turn start. Never infer its tools from live settings. */
@@ -1582,6 +1605,7 @@ export class DesktopBackendRegistry {
   private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
+  private readonly inboxSweepTimer: NodeJS.Timeout;
   private readonly taskMonitorWatchdogTimer?: NodeJS.Timeout;
   private readonly runtimeInstanceId: string;
   private readonly registrySessionId: string;
@@ -2573,6 +2597,7 @@ export class DesktopBackendRegistry {
     // Providers call back into the registry; bind only after every dependency is assigned.
     connect(this.constructionPorts());
 
+    this.inboxSweepTimer = this.startInboxSweepTimer();
     this.taskMonitorWatchdogTimer = setInterval(() => {
       void this.subAgentMonitorService.checkStaleTaskMonitors().catch((error) => {
         backendRegistryLog.warn("task monitor stale watchdog failed", {
@@ -2640,6 +2665,19 @@ export class DesktopBackendRegistry {
     this.codexClient.provideThreadSkillExclusions?.(async (threadId) =>
       (await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId }))
         ?.codexSkillProfile?.hiddenSkills);
+  }
+
+  private startInboxSweepTimer(): NodeJS.Timeout {
+    const timer = setInterval(() => {
+      void sweepThreadInbox(
+        () => this.threadTurnQueue.getAllQueuedEntries(), undefined, Date.now(),
+        [this.restartContinuationStore, this.projectHeldWakeupStore],
+      ).catch((error) => {
+        backendRegistryLog.warn("thread inbox cleanup failed", { error: String(error) });
+      });
+    }, 60 * 60 * 1000);
+    timer.unref?.();
+    return timer;
   }
 
   /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
@@ -2753,6 +2791,7 @@ export class DesktopBackendRegistry {
       getPendingThreadWorkspaceMovesForInspection: (...args: Parameters<ThreadWorkspaceService["getPendingThreadWorkspaceMovesForInspection"]>) => this.threadWorkspaceService.getPendingThreadWorkspaceMovesForInspection(...args),
       getPendingTurnForThread: (...args: Parameters<typeof this.getPendingTurnForThread>) => this.getPendingTurnForThread(...args),
       getQueuedExecutionModesSnapshot: (...args: Parameters<typeof this.getQueuedExecutionModesSnapshot>) => this.getQueuedExecutionModesSnapshot(...args),
+      stageAgentFiles: (source: ThreadAssetOwner, files: ThreadFileSource[]) => this.stageAgentFiles(source, files),
       getTurnInputAttachments: (...args: Parameters<typeof this.getTurnInputAttachments>) => this.getTurnInputAttachments(...args),
       get gitDirectoryService() { return current().gitDirectoryService; },
       get gitWorkingStateService() { return current().gitWorkingStateService; },
@@ -3980,6 +4019,21 @@ export class DesktopBackendRegistry {
   ): Promise<string | undefined> {
     const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
     return await this.resolveThreadEnvironmentCwd(backend, threadId, overlay);
+  }
+
+  async stageAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<StagedThreadFiles> {
+    return await stageThreadFiles(files, await this.threadFileAccess(source));
+  }
+
+  async prepareRemoteAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<AppServerTurnInputItem[]> {
+    return await prepareThreadFiles(files, await this.threadFileAccess(source));
+  }
+
+  private async threadFileAccess(source: ThreadAssetOwner) {
+    return {
+      allowedRoots: await this.resolveThreadFileAccessRoots(source.backend, source.threadId),
+      privateStorageRoots: [...this.localFilePrivateStorageRoots, resolvePwragentRoot()],
+    };
   }
 
   /**
@@ -8049,6 +8103,7 @@ export class DesktopBackendRegistry {
 
     const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
     const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
+    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay);
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
@@ -8206,6 +8261,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
+      ...(lastError ? { lastError } : {}),
       replay: contextWindow ? { ...transcript, contextWindow } : transcript,
     };
   }
@@ -10244,7 +10300,7 @@ export class DesktopBackendRegistry {
         return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
       }
       const pagedReplay = await this.claudeBackend.readThread(request.threadId, {
-        before: request.before,
+        before: providerReplayCursor(request.before),
         limit: request.limit,
         includeTurns: request.includeTurns,
         ...(this.threadTodoHandler?.importReviews ? {
@@ -10278,7 +10334,12 @@ export class DesktopBackendRegistry {
           : undefined,
         this.readAutomaticTokenMiserState(backend, request.threadId),
       ]);
-      return { ...target, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus,
+      const failures = (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog;
+      const last = latestRecordedFailure(failures);
+      return { ...target, fetchedAt: Date.now(),
+        replay: request.includeTurns === false || request.display ? replay : withTurnFailures(replay, failures, request.before),
+        ...(last && !request.before ? { lastError: recordedTurnError(last) } : {}),
+        pendingRequest, threadStatus: replay.threadStatus,
         ...tokenMiserState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
     }
     if (isAcpBackendId(backend)) {
@@ -10301,7 +10362,7 @@ export class DesktopBackendRegistry {
         await client.readThread({
           threadId: request.threadId,
           includeTurns: request.includeTurns,
-          before: request.before,
+          before: providerReplayCursor(request.before),
           limit: request.limit,
           ...(request.display?.resource === "transcript" && request.display.deferCommandOutput
             ? { deferCommandOutput: true } : {}),
@@ -10504,6 +10565,8 @@ export class DesktopBackendRegistry {
         })
       : undefined;
 
+    const page = contextWindow ? { ...finalReplay, contextWindow } : finalReplay;
+    const last = !request.before ? latestRecordedFailure(overlay?.turnFailureLog) : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -10519,7 +10582,9 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: contextWindow ? { ...finalReplay, contextWindow } : finalReplay,
+      ...(last ? { lastError: recordedTurnError(last) } : {}),
+      replay: withTurnFailures(page, overlay?.turnFailureLog, request.before,
+        request.includeTurns === false || request.display !== undefined),
     };
   }
 
@@ -15361,13 +15426,14 @@ export class DesktopBackendRegistry {
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
-  }, turnInputSource?: TurnInputSource): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+  }, turnInputSource?: TurnInputSource): Promise<StartTurnResponse> {
     this.assertThreadOwnership();
     await this.assertThreadCodexInferenceAvailable(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
     const result = await this.startDirectTurn({ ...params, turnInputSource });
     await this.publishIncomingWork({ ...params, threadId: result.threadId }, result.turnId);
-    return result;
+    const turnError = this.getTurnError(params.backend, result.threadId, result.turnId);
+    return turnError ? { ...result, turnError } : result;
   }
 
   private async publishIncomingWork(params: {
@@ -15835,6 +15901,8 @@ export class DesktopBackendRegistry {
           throw new ThreadAlreadyActiveError("A turn is already active for this thread.");
         }
         startReservation = this.context.turnState.reserveStart(params.threadId, "turn");
+        // A rejected admission and a subsequent unnamed response share this stand-in.
+        this.recentTurnErrors.delete(buildActiveTurnKey("codex", params.threadId, pendingTurnId));
         this.context.turnState.setCollaboration(
           { backend: "codex", threadId: params.threadId, turnId: pendingTurnId },
           params.collaborationMode?.mode ?? "default",
@@ -16030,6 +16098,7 @@ export class DesktopBackendRegistry {
       reviewFix: params.reviewFix,
       input: params.input,
     });
+    let immediateFailure: Extract<AppServerNotification, { method: "turn/failed" }> | undefined;
     const submitted = await this.threadStarts.submitCodex({
       identity: params,
       pendingTurnId: syntheticStartedTurnId,
@@ -16104,6 +16173,13 @@ export class DesktopBackendRegistry {
           ].filter(Boolean).join(" ");
           const start = () => listingDiagnostics.trace("workflow", { query: "provider-turn-start" }, () => client.startTurn({
             threadId: params.threadId,
+            onTerminalResult: ({ threadId, turn }) => {
+              if (turn.status === "failed" && turn.error) {
+                immediateFailure = { method: "turn/failed", params: {
+                  threadId, turnId: turn.id, turn: { id: turn.id, status: "failed", error: turn.error },
+                } };
+              }
+            },
             ...(builderRun ? { onFactoryBuilderConfigReplaced: () => {
               if (this.factoryBuilderStarts.get(params.threadId) === builderRun) this.factoryBuilderStarts.delete(params.threadId);
             } } : {}),
@@ -16197,7 +16273,7 @@ export class DesktopBackendRegistry {
     const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
       && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
     if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
-    return await this.threadStarts.finalizeCodex({
+    const accepted = await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: preferenceSettings, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
       bindRetry: () => {
@@ -16259,7 +16335,7 @@ export class DesktopBackendRegistry {
         turnId: result.turnId,
         input,
       }),
-      scheduleReplay: () => this.scheduleCompletedTurnFromReplay({
+      scheduleReplay: () => !immediateFailure && this.scheduleCompletedTurnFromReplay({
         backend: params.backend, threadId: result.threadId, turnId: result.turnId,
       }),
       forgetTitleInput: () => this.threadTitles.forgetPendingInput(params),
@@ -16269,6 +16345,18 @@ export class DesktopBackendRegistry {
         error: error instanceof Error ? error.message : String(error),
       }),
     });
+    // A terminal response is still an accepted turn. Deliver it after binding
+    // the real ID, unless the matching notification already settled it.
+    if (immediateFailure && immediateFailure.params.turnId === result.turnId
+      && !retryTerminalObserved() && !this.getTurnError("codex", result.threadId, result.turnId)) {
+      await this.clientHandlers("codex", this.codexClient).onNotification(immediateFailure).catch((error: unknown) => {
+        backendRegistryLog.warn("accepted_turn_finalization_failed", {
+          backend: params.backend, threadId: result.threadId, turnId: result.turnId, stage: "terminal",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return accepted;
   }
 
   private retireCodexTurnStart(params: { backend: AppServerBackendKind; threadId: string }, pendingTurnId: string, reserved: object | undefined,
@@ -16616,6 +16704,9 @@ export class DesktopBackendRegistry {
         backend: params.backend,
         threadId: params.threadId,
       });
+      // A partial answer is not proof of success after a terminal failure.
+      if (this.getTurnError(params.backend, params.threadId, params.turnId)
+        || replay.replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
       output = assistantOutputForTurn(replay.replay, params.turnId);
     } catch (error) {
       backendRegistryLog.warn("failed to read completed turn replay for local event", {
@@ -16778,7 +16869,7 @@ export class DesktopBackendRegistry {
     const signature = createHash("sha256")
       .update(JSON.stringify({
         expectedTurnId: request.expectedTurnId ?? null,
-        input: request.input ?? [],
+        input: request.input?.map(turnControlInputIdentity) ?? [],
         messageOrigin: withoutTurnAttribution(request.messageOrigin) ?? null,
         operation: request.operation,
       }))
@@ -21229,6 +21320,7 @@ export class DesktopBackendRegistry {
     await Promise.allSettled(this.orphanClaudeArchives.values());
     await Promise.all(this.transcriptRepairs.values());
     this.threadDirectoryService.flushCodexEnvironmentActionLiveOutputsForShutdown();
+    clearInterval(this.inboxSweepTimer);
     this.threadTurnQueue.close();
     this.queuedMessageTitler.close();
     for (const key of [...this.threadArchiveCoordinator.archiveCleanupOverflowRecords.keys()]) this.threadArchiveCoordinator.cancelArchiveCleanupOverflow(key);
@@ -22865,8 +22957,15 @@ export class DesktopBackendRegistry {
   }
 
   private subscribeClient(backend: AppServerBackendKind, client: BackendClient): void {
-    this.unsubscribers.push(
-      client.onNotification(async (notification) => {
+    const handlers = this.clientHandlers(backend, client);
+    this.unsubscribers.push(client.onNotification(handlers.onNotification));
+    if (client.onRequest) this.unsubscribers.push(client.onRequest(handlers.onRequest));
+  }
+
+  private clientHandlers(backend: AppServerBackendKind, client: BackendClient) {
+    return {
+      onRequest: (request: AppServerPendingRequestNotification) => this.handleServerRequest(backend, request),
+      onNotification: async (notification: AppServerNotification) => {
         if (backend === "codex" && notification.method === "thread/goal/updated") {
           const { threadId, goal } = (notification as Extract<AppServerNotification, { method: "thread/goal/updated" }>).params;
           this.threadGoals.observe(threadId, goal);
@@ -22903,6 +23002,12 @@ export class DesktopBackendRegistry {
         if (codexTerminal) {
           const { threadId } = codexTerminal.params;
           const turnId = turnIdFromTerminalNotification(codexTerminal);
+          // A terminal turn/start response can race or precede its own wire
+          // notification. Claim the failure before the first observer awaits.
+          if (codexTerminal.method === "turn/failed" && turnId) {
+            if (this.getTurnError("codex", threadId, turnId)) return;
+            this.rememberTurnError("codex", threadId, codexTerminal);
+          }
           observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
           if (turnId) {
             this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
@@ -23046,23 +23151,17 @@ export class DesktopBackendRegistry {
               this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
             }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            if (codexTerminal) {
-              await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-                codexTerminal, observedCodexTerminal,
-              );
-            }
           }
         } finally {
           if (codexStartDelivery) this.context.turnState.endStartDelivery(codexStartDelivery);
+          if (codexTerminal) {
+            await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
+              codexTerminal, observedCodexTerminal,
+            );
+          }
         }
-      }),
-    );
-
-    if (client.onRequest) {
-      this.unsubscribers.push(
-        client.onRequest(async (request) => await this.handleServerRequest(backend, request)),
-      );
-    }
+      },
+    };
   }
 
   private async recordObservedCodexSettings(
@@ -27414,6 +27513,7 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     beforeDelivery?: () => Promise<void>,
     callerOrigin: ProviderInvocationCallerOrigin = "agent",
+    steerFiles?: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     // Before the paused-project gate, which leaves a peer's thread to its peer.
     const request = this.ownerRelativeRequest(named);
@@ -27455,6 +27555,7 @@ export class DesktopBackendRegistry {
     return await this.deliverMessageToThread(request, {
       ...(beforeDelivery ? { beforeDelivery } : {}),
       callerOrigin,
+      steerFiles,
     });
   }
 
@@ -27483,6 +27584,7 @@ export class DesktopBackendRegistry {
       operatorApproved?: boolean;
       beforeDelivery?: () => Promise<void>;
       callerOrigin?: ProviderInvocationCallerOrigin;
+      steerFiles?: SteerFileDelivery;
     },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
@@ -27548,7 +27650,8 @@ export class DesktopBackendRegistry {
       };
       // Follow-up messages carry only the requested prompt. Copying the source
       // turn's attachments here makes images bounce back with every reply.
-      const input = [{ type: "text" as const, text: prompt }];
+      const message = { type: "text" as const, text: prompt };
+      const input: AppServerTurnInputItem[] = [message];
       const messageOrigin = await this.buildAgentMessageOrigin({
         backend: request.context.backend,
         threadId: request.context.threadId,
@@ -27604,6 +27707,7 @@ export class DesktopBackendRegistry {
         backend: AppServerBackendKind;
         threadId: string;
         turnId: string;
+        turnError?: ThreadTurnError;
         queueStatus?: "queued";
         queueEntryId?: string;
         position?: number;
@@ -27649,6 +27753,11 @@ export class DesktopBackendRegistry {
           localResolutionError = error;
         }
       }
+      if (!localThread && includeRemote && request.args.attachments) {
+        const files = options?.steerFiles?.remoteFiles
+          ?? await this.prepareRemoteAgentFiles(request.context, request.args.attachments);
+        remoteRequest.input = [...input, ...files];
+      }
       if (localThread && !options?.operatorApproved) {
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
         const policy = evaluateDesktopProviderAutomationPolicy({
@@ -27659,7 +27768,7 @@ export class DesktopBackendRegistry {
           const reason =
             policy.reason
             ?? formatProviderAutomationRestrictionReason({ provider: backend });
-          if (effectiveCallerOrigin !== "agent") {
+          if (effectiveCallerOrigin !== "agent" || request.args.attachments) {
             backendRegistryLog.warn("blocked automated cross-thread message targeting restricted provider", {
               backend,
               callerOrigin: effectiveCallerOrigin,
@@ -27688,6 +27797,11 @@ export class DesktopBackendRegistry {
             callId: request.context.callId,
           });
         }
+      }
+      if (localThread && request.args.attachments) {
+        const batch = options?.steerFiles?.localBatch
+          ?? await this.stageAgentFiles(request.context, request.args.attachments);
+        message.text += batch.manifest;
       }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
@@ -27800,6 +27914,8 @@ export class DesktopBackendRegistry {
         queueEntryId: turn.queueEntryId,
         ...(turn.queueStatus === "queued" ? {} : { turnId: turn.turnId }),
       }, true);
+      const turnError = targetInstanceId ? turn.turnError
+        : turn.queueStatus === "queued" ? undefined : this.getTurnError(backend, turn.threadId, turn.turnId);
       const messageId = turn.queueStatus === "queued"
         ? undefined
         : buildTurnUserMessageOriginId(turn.turnId);
@@ -27813,6 +27929,7 @@ export class DesktopBackendRegistry {
           threadId: turn.threadId,
           ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
           turnId: turn.turnId,
+          ...(turnError ? { turnError } : {}),
           ...(turn.queueStatus === "queued"
             ? {
                 queueStatus: turn.queueStatus,
@@ -27845,6 +27962,7 @@ export class DesktopBackendRegistry {
       if (
         error instanceof PwrAgentFederatedThreadMessageError
         && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+        && !request.args.attachments
         && !options?.operatorApproved
       ) {
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
@@ -27967,7 +28085,8 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
-    const controlled = await this.performThreadTurnControl(request);
+    const steerFiles: SteerFileDelivery = {};
+    const controlled = await this.performThreadTurnControl(request, steerFiles);
     if (
       request.operation !== "steer_thread"
       || controlled.ok
@@ -27991,9 +28110,10 @@ export class DesktopBackendRegistry {
         ...(typeof request.args.includeRemote === "boolean"
           ? { includeRemote: request.args.includeRemote }
           : {}),
+        ...(request.args.attachments ? { attachments: request.args.attachments } : {}),
         prompt: request.args.prompt,
       },
-    });
+    }, undefined, "agent", steerFiles);
     if (!delivered.ok) {
       return delivered;
     }
@@ -28052,6 +28172,7 @@ export class DesktopBackendRegistry {
 
   private async performThreadTurnControl(
     request: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
+    steerFiles: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceTurnId = request.context.turnId?.trim();
     if (
@@ -28106,7 +28227,7 @@ export class DesktopBackendRegistry {
         ? {
             input: [
               { type: "text" as const, text: request.args.prompt },
-            ],
+            ] as AppServerTurnInputItem[],
           }
         : {}),
       messageOrigin,
@@ -28133,6 +28254,12 @@ export class DesktopBackendRegistry {
         if (archived) {
           return threadOrchestrationFailure("forbidden", archivedThreadMessageRefusal(archived), { backend, threadId, archived: true });
         }
+      }
+      if (!localThread && includeRemote && request.operation === "steer_thread" && request.args.attachments) {
+        steerFiles.remoteFiles = prepareSteerFallback(
+          await this.prepareRemoteAgentFiles(request.context, request.args.attachments),
+        );
+        remoteRequest.input = [{ type: "text", text: request.args.prompt }, ...steerFiles.remoteFiles];
       }
       const rememberedRemote =
         !localThread && includeRemote && this.federatedThreadControlHandler
@@ -28167,6 +28294,7 @@ export class DesktopBackendRegistry {
               const reason =
                 policy.reason
                 ?? formatProviderAutomationRestrictionReason({ provider: backend });
+              if (request.args.attachments) return threadOrchestrationFailure(PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE, reason);
               return await this.redirectThreadMessageToTodo({
                 operation: "steer_thread",
                 source: {
@@ -28205,7 +28333,21 @@ export class DesktopBackendRegistry {
               { backend, threadId },
             );
           }
+          if (request.operation === "steer_thread" && request.args.attachments && remoteRequest.input) {
+            steerFiles.localBatch = await this.stageAgentFiles(request.context, request.args.attachments);
+            remoteRequest.input = [verifiedThreadFilePrompt(
+              { type: "text", text: request.args.prompt }, steerFiles.localBatch.files,
+            )];
+          }
           const controlled = await this.controlActiveTurn(remoteRequest);
+          // The original request owns its files. A replay or rejected control
+          // never consumes the new copy, except when falling back to a send.
+          if (steerFiles.localBatch && (controlled.ok ? controlled.idempotentReplay
+            : controlled.error.code !== "no_active_turn" && controlled.error.code !== "stale_target")) {
+            await steerFiles.localBatch.discard().catch((error) => {
+              backendRegistryLog.warn("unused steer file cleanup failed", { error: String(error) });
+            });
+          }
           if (!controlled.ok) {
             return threadOrchestrationFailure(
               controlled.error.code,
@@ -28292,6 +28434,7 @@ export class DesktopBackendRegistry {
       const message = error instanceof Error ? error.message : String(error);
       if (
         request.operation === "steer_thread"
+        && !request.args.attachments
         && error instanceof PwrAgentFederatedThreadMessageError
         && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
       ) {
@@ -29398,6 +29541,9 @@ export class DesktopBackendRegistry {
 
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
+    if (notification.method === "turn/failed" && event.federationTarget?.scope !== "remote") {
+      this.rememberTurnError(event.backend, notification.params.threadId, notification);
+    }
     if (
       codexStatusSequence === undefined
       && event.backend === "codex"
@@ -30227,29 +30373,20 @@ export class DesktopBackendRegistry {
       // session normalizer already persists a `turn-failed:` transcript
       // entry that readThread returns, so recording here would just be
       // redundant overlay state (the renderer would de-dupe it anyway).
-      // Params are cast explicitly here, matching the surrounding terminal-
-      // notification handlers — the `AppServerNotification` union is too
-      // wide for reliable narrowing.
-      const failureParams = event.notification.params as {
-        threadId: string;
-        turnId: string;
-        turn?: { error?: { message?: unknown } };
-      };
-      const rawMessage = failureParams.turn?.error?.message;
-      const errorMessage =
-        typeof rawMessage === "string" && rawMessage.trim()
-          ? rawMessage
-          : "Turn failed.";
+      const { threadId } = event.notification.params;
+      const failure = terminalTurnError(event.notification, Date.now())!;
+      const { turnId } = failure;
       await this.appendTurnFailure({
         backend: event.backend,
-        threadId: failureParams.threadId,
+        threadId,
         failure: {
           id: randomUUID(),
-          turnId: failureParams.turnId,
-          error: errorMessage,
-          occurredAt:
-            completedAtFromTerminalNotification(event.notification) ??
-            Date.now(),
+          turnId,
+          error: failure.message,
+          ...(failure.errorCode !== undefined ? { errorCode: failure.errorCode } : {}),
+          ...(failure.codexErrorInfo ? { codexErrorInfo: failure.codexErrorInfo } : {}),
+          ...(failure.httpStatusCode !== undefined ? { httpStatusCode: failure.httpStatusCode } : {}),
+          occurredAt: completedAtFromTerminalNotification(event.notification) ?? failure.occurredAt ?? Date.now(),
         },
       });
     }

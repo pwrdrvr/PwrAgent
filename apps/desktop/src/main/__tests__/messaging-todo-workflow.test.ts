@@ -455,6 +455,17 @@ async function createTodoHarness(options: {
 }
 
 describe("messaging todo navigator workflow", () => {
+  it("never posts or edits the navigator for a contained agent draft", async () => {
+    const card = makeTodo({ id: "proposal", title: "Review", action: { type: "start_thread", prompt: "Review" } });
+    const harness = await createTodoHarness({ initialTodos: [card] });
+    const event = { backend: "codex" as const, threadId: "thread-1", at: 6000, viewerOnly: true as const };
+    await harness.controller.handleThreadTodosChanged(event);
+    harness.setTodos([{ ...card, title: "Updated" }]);
+    await harness.controller.handleThreadTodosChanged({ ...event, at: 6100 });
+    expect(harness.delivered).toEqual([]);
+    expect(harness.runActionCalls).toEqual([]);
+  });
+
   it("pins navigator on ThreadTodosChangedEvent, edits in place without duplicate posts or extra binding writes, and unpins when empty", async () => {
     const todo1 = makeTodo({
       id: "t-1",

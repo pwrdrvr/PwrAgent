@@ -1,4 +1,5 @@
 export const PWF3_MAGIC = 0x50574633;
+export const PWF3_THREADS_CORE = 0x0002;
 export const PWF3_VERSION = 3;
 export const PWF3_HEADER_BYTES = 16;
 export const PWF3_PRE_AUTH_BYTES = 4096;
@@ -32,6 +33,7 @@ export const Pwf3FrameType = {
     PEER_DIR_DELTA: 0x08,
     CLOSE: 0x09,
     GRANT_RENEW: 0x0A,
+    SESSION_ROLE: 0x0B,
   },
   InteractiveRpc: {
     RPC_REQ: 0x01,
@@ -73,8 +75,18 @@ export const Pwf3CoreFeature = {
   CORE_RPC_CANCEL: 32n,
   CORE_BULK_RESUME: 64n,
   CORE_STREAM_RELAY: 128n,
+  CORE_NATIVE: 256n,
 } as const;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
+
+export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
+export type Pwf3PeerRole = typeof Pwf3PeerRole[keyof typeof Pwf3PeerRole];
+export const Pwf3ProfileId = {
+  NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
+  WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
+  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12,
+} as const;
+export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
 
 export const Pwf3GrantScope = {
   SCOPE_NAV_READ: 1n,
@@ -191,6 +203,7 @@ export interface CollectionRead {
   known_rev?: Uint8Array;
   known_baseline?: { baseline_token: Uint8Array; range_rev: Uint8Array };
   resume_seq?: bigint;
+  resume_epoch?: bigint;
 }
 
 export function unsupportedInventoryScope({ collection_id: id, scope_params }: CollectionRead) {
@@ -216,6 +229,8 @@ interface PageMetadata extends WindowMetadata {
 export type CollectionResponse<T = DetCbor> = {
   collection_rev: Uint8Array;
   resume_seq: bigint;
+  metadata?: DetCbor;
+  resume_epoch?: bigint;
 } & (
   | { kind: "Unchanged" }
   | ({ kind: "RangeUnchanged" } & WindowMetadata)

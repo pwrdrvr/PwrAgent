@@ -116,7 +116,7 @@ async function run() {
       return { heap: process.memoryUsage().heapUsed, listeners: runtime.peerStatusListeners.size,
         abort: require("node:events").getEventListeners(runtime.pwf3Session.signal, "abort").length };
     },
-    denyWorkspace: () => runtime.pwf3Session.narrow(runtime.pwf3Session.scopes & ~16n),
+    denyWorkspace: () => runtime.pwf3Session.narrow(runtime.pwf3Session.receiveScopes & ~16n, true),
     invite: () => runtime.generateInvite({}),
     pair: invite => runtime.importInvite(invite),
     upgrade: async () => {

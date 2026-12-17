@@ -449,6 +449,19 @@ Providers expose metadata and transport:
 - a download method that resolves opaque state into bounded bytes
 - capability hints for inbound download and outbound file/image upload limits
 
+The desktop attachment processor runs one download at a time per message
+and up to four across all connections in the process. Each admitted download
+has a 60-second deadline including metadata lookup and body consumption.
+Providers pass the request signal to the transport. The processor aborts the
+request and releases its slot at the deadline even if cleanup stalls.
+Up to 32 more downloads
+can wait in arrival order. When the queue fills, the processor rejects further
+attachments with a request to resend them later. Providers must enforce
+the request's `maxBytes` while reading. Use `readAttachmentResponse` for fetch
+responses. It rejects excessive `Content-Length` before reading the body and
+cancels on the first chunk that would exceed the decoded byte limit, even
+when the header is absent or inaccurate.
+
 Desktop messaging core owns ingestion policy. It enforces attachment count and
 byte caps, sniffs content instead of trusting MIME alone, converts supported
 text-like files into bounded text input, passes PDFs through as native file

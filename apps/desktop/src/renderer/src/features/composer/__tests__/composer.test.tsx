@@ -7923,6 +7923,7 @@ describe("Composer", () => {
       {
         query: "Remote",
         limit: 8,
+        mentions: {},
       },
       expect.any(Function),
     );
@@ -7999,6 +8000,7 @@ describe("Composer", () => {
         {
           query: "Remote",
           limit: 8,
+          mentions: {},
         },
         expect.any(Function),
       );

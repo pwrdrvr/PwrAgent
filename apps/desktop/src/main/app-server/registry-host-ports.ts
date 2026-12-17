@@ -314,7 +314,7 @@ export interface RegistryHostPorts {
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
-  }, turnInputSource?: TurnInputSource): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }>;
+  }, turnInputSource?: TurnInputSource): Promise<import("@pwragent/shared/contracts/agent").StartTurnResponse>;
   submitTurn(params: {
     queueEntryId?: string;
     backend: AppServerBackendKind;

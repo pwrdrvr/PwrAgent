@@ -1,3 +1,4 @@
+import { readThreadFiles, threadFilesSchema } from "./thread-file-arguments";
 import { isModelOptionSelections } from "@pwragent/shared/model-option-selections";
 import { modelOptionsSchema } from "./model-options-schema";
 import type {
@@ -88,6 +89,7 @@ export type PwrAgentFederatedThreadMessageRequest = {
 };
 
 export type PwrAgentFederatedThreadMessageResult = {
+  turnError?: import("@pwragent/shared/turn-error").ThreadTurnError;
   backend: SendMessageToThreadToolArgs["backend"];
   threadId: SendMessageToThreadToolArgs["threadId"];
   turnId: string;
@@ -226,7 +228,7 @@ function descriptionForOperation(
     case "register_thread_worktree":
       return "Register a known current-profile thread's existing linked checkout for snapshot and cleanup, including outside PwrAgent roots. Use only when the operator explicitly requests ownership registration. Pass the target backend, threadId and exact canonical worktreePath. Find them with search_threads/get_thread_status. Register and unregister always show an operator approval card, including in Full Access. Registration changes no files and grants no immediate removal: idle, activity, shared-owner and snapshot protections still apply. Tracked edits and non-ignored untracked files are saved before removal. Ignored files are deleted without recovery. Main checkouts, aliases and unrelated paths are refused. Use action=inspect to read the receipt and validity without writes, or action=unregister to revoke authorization. Provider cwd, PR links, directory trust and to-project moves never authorize registration.";
     case "handoff_task":
-      return "Delegate to a PwrAgent child thread. Prefer this to backend spawning unless requested or required. Agent settings inherit from the current turn. Same-project handoffs create grouped subthreads in new worktrees by default. Children must edit, build and run Git only in their assigned worktree, even if another holds the branch. For any named or linked local project or directory, pass its path as cwd. For an isolated worktree in that project, set workspaceMode=new_worktree. Set branchName only to an existing base ref. Omit cwd only to inherit the current project. Cross-project handoffs are not grouped. Use fork or same_workspace only when the user requests them. Use project_local for the project checkout. workspaceMode=none creates an unscoped scratch workspace. Do not use none as a fallback for work in a named project. Provider overrides need a registered backend and exact model ID. Set environment to an environment id or name from the project's .codex/environments, or environment=none for no environment. Omit it to give a same-project child this thread's environment. Report a failed setup from the result's environment field. For PR investigations, follow the waiting-on-work guide. With continueAfter the child waits on the parent by default. To wake the parent, call manage_thread_dependencies after handoff with the child backend and threadId in conditions. Do not retry while startup is pending. Inspect pendingHandoffs and return threadLink verbatim.";
+      return "Delegate to a PwrAgent child thread. Check turnStartFailure and turnError before proceeding. Reuse the returned child ID after a failure. Prefer this to backend spawning unless requested or required. Agent settings inherit from the current turn. Same-project handoffs create grouped subthreads in new worktrees by default. Children must edit, build and run Git only in their assigned worktree, even if another holds the branch. For any named or linked local project or directory, pass its path as cwd. For an isolated worktree in that project, set workspaceMode=new_worktree. Set branchName only to an existing base ref. Omit cwd only to inherit the current project. Cross-project handoffs are not grouped. Use fork or same_workspace only when the user requests them. Use project_local for the project checkout. workspaceMode=none creates an unscoped scratch workspace. Do not use none as a fallback for work in a named project. Provider overrides need a registered backend and exact model ID. Set environment to an environment id or name from the project's .codex/environments, or environment=none for no environment. Omit it to give a same-project child this thread's environment. Report a failed setup from the result's environment field. For PR investigations, follow the waiting-on-work guide. With continueAfter the child waits on the parent by default. To wake the parent, call manage_thread_dependencies after handoff with the child backend and threadId in conditions. Do not retry while startup is pending. Inspect pendingHandoffs and return threadLink verbatim.";
     case "attach_thread_directory":
       return "Attach another Git directory to the current PwrAgent thread. Use this for user-requested cross-project work. Omit backend for the current thread. Use workspaceMode=local for the repository or new_worktree for a managed worktree. Default Access requires confirmation for an untrusted path. This tool does not change the primary cwd. To continue this thread in an existing worktree, use move_thread_workspace with direction=to-project and targetPath. Use detach_thread_directory to remove a temporary link.";
     case "detach_thread_directory":
@@ -234,9 +236,9 @@ function descriptionForOperation(
     case "move_thread_workspace":
       return "Move the current thread workspace after this turn ends. Use direction=to-project with targetPath to adopt an existing Git checkout or worktree, including one managed by another agent. Files and branches stay in place, and adopted worktrees are preserved on thread archive. Default Access requires confirmation for an untrusted destination. Omit direction to create an isolated new worktree from the current checkout or worktree. Dirty non-ignored changes move with the thread. A previous worktree this thread owns is archived with a checkpoint. Pass baseRef, such as origin/main, to start fresh instead. A fresh move takes no changes and leaves the old workspace untouched. Archiving a Codex thread later removes an old worktree it owns. Pass sourcePath if that source is unclear. Do not create a child thread. After success, stop work and end the turn. PwrAgent updates cwd, reconnects ACP when necessary, and starts a continuation. Check pendingWorkspaceMoves only after the turn.";
     case "send_message_to_thread":
-      return "Message another unarchived PwrAgent thread. Prefer steer_thread for cross-thread communication. By default the message joins the target's running turn, or starts one turn if it is idle. Messages from agents, monitors and PwrAgent that wait together are delivered together. Each keeps its sender and time context and its own queue entry. Set delivery=new_turn only when a distinct new turn is required. To replace your pending contribution, pass its queueEntryId as replaceQueueEntryId. Supply your complete consolidated prompt. Other messages and queue position are preserved. A replacement fails if already dispatched. Use stop_thread for urgent interruption. Find unknown targets with search_threads or read_thread. Pass instanceId for remote targets when known. Set includeRemote=false for local resolution. Reply normally to the current thread. Return threadLink verbatim.";
+      return "Prefer steer_thread. A turnError means the accepted turn already failed. Pending messages are delivered together with separate sender, time and queue entries. Use delivery=new_turn for a distinct turn. Replace your own pending entry with replaceQueueEntryId and a complete prompt. Dispatch prevents replacement. Find targets with search_threads. Return threadLink verbatim.";
     case "steer_thread":
-      return "Message another unarchived thread. Prefer this tool. Guidance steers a matching active turn at the next tool boundary, or starts one turn if idle. Guidance that waits with other agent messages is delivered together, each with its sender and time context. The result disposition is steered, started, or queued. Use send_message_to_thread with delivery=new_turn for a distinct new turn and stop_thread for urgent interruption. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same steer. This thread cannot steer itself.";
+      return "Message another unarchived thread at the next tool boundary, or starts one turn if idle. Pending messages are delivered together with sender and time. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
@@ -327,6 +329,7 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["task"],
         properties: {
+          attachments: threadFilesSchema,
           task: {
             type: "string",
             description:
@@ -472,6 +475,7 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["backend", "threadId", "prompt"],
         properties: {
+          attachments: threadFilesSchema,
           backend: {
             type: "string",
             description:
@@ -760,6 +764,8 @@ function normalizeDetachThreadDirectoryArgs(
 function normalizeHandoffTaskArgs(
   args: Record<string, unknown>,
 ): HandoffTaskToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const task = readTrimmedString(args.task);
   const worktreeBranchMode = readChoice(args.worktreeBranchMode, ATTACH_THREAD_DIRECTORY_WORKTREE_BRANCH_MODES);
   if (!task || (args.worktreeBranchMode !== undefined && !worktreeBranchMode)) {
@@ -775,6 +781,7 @@ function normalizeHandoffTaskArgs(
   return {
     ...(args.modelOptions !== undefined ? { modelOptions: args.modelOptions } : {}),
     task,
+    ...(attachments ? { attachments } : {}),
     ...(readTrimmedString(args.title)
       ? { title: readTrimmedString(args.title) }
       : {}),
@@ -857,6 +864,8 @@ function normalizeHandoffTaskArgs(
 function normalizeSendMessageToThreadArgs(
   args: Record<string, unknown>,
 ): SendMessageToThreadToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const backend = readTrimmedString(args.backend);
   const threadId = readTrimmedString(args.threadId);
   const instanceId = readTrimmedString(args.instanceId);
@@ -892,6 +901,7 @@ function normalizeSendMessageToThreadArgs(
       ? { includeRemote: args.includeRemote }
       : {}),
     prompt,
+    ...(attachments ? { attachments } : {}),
     ...(args.delivery === "new_turn" ? { delivery: "new_turn" as const } : {}),
     ...(replaceQueueEntryId ? { replaceQueueEntryId } : {}),
     ...(readTrimmedString(args.model)
@@ -962,6 +972,7 @@ function threadTurnControlInputSchema(
       },
       ...(options.prompt
         ? {
+            attachments: threadFilesSchema,
             prompt: {
               type: "string",
               description:
@@ -997,6 +1008,8 @@ function normalizeThreadTurnControlArgs(
   args: Record<string, unknown>,
   promptRequired: boolean,
 ): StopThreadToolArgs | SteerThreadToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const backend = readTrimmedString(args.backend);
   const threadId = readTrimmedString(args.threadId);
   const instanceId = readTrimmedString(args.instanceId);
@@ -1026,7 +1039,7 @@ function normalizeThreadTurnControlArgs(
     ...(expectedTurnId ? { expectedTurnId } : {}),
   };
   return promptRequired
-    ? { ...target, prompt: prompt as string }
+    ? { ...target, prompt: prompt as string, ...(attachments ? { attachments } : {}) }
     : target;
 }
 

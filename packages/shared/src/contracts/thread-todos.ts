@@ -506,6 +506,8 @@ export type ThreadTodo = {
   mergeMethod?: ThreadTodoMergeMethod;
   /** Read-time projection from the owner, delivered with the card. */
   dispatchDefaults?: {
+    /** The owner cannot call another instance. The operator's viewer must do the start. */
+    startThroughViewer?: true;
     thread: ThreadTodoModelSettings;
     lastDispatch?: ThreadTodoModelSettings;
     /** The raising thread's speed, which a same-provider start inherits. */
@@ -888,6 +890,12 @@ export function isThreadTodoResolution(value: unknown): value is ThreadTodoResol
 }
 
 export type RunThreadTodoActionRequest = {
+  /** Exact proposal reviewed in a remote window or mounted thread. */
+  seenPrompt?: string;
+  /** Source mode shown when a viewer starts a proposal with inherited access. */
+  seenSourceExecutionMode?: ThreadExecutionMode;
+  /** A remote card's owner requires the viewer to execute cross-instance starts. */
+  startThroughViewer?: true;
   federationTarget?: FederationRemoteTarget;
   id: string;
   /** Start a new thread from a handoff proposed for an existing thread. */
@@ -1128,7 +1136,12 @@ export type ThreadTodoFeedDelta = {
 };
 
 /** An identity-less notification refreshes the whole list after owner discovery. */
-export type ThreadTodosChangedEvent = { at: number; federationTarget?: FederationRemoteTarget } & ({
+export type ThreadTodosChangedEvent = {
+  at: number;
+  federationTarget?: FederationRemoteTarget;
+  /** Refresh desktop viewers without posting a navigator to a messaging binding. */
+  viewerOnly?: true;
+} & ({
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
 } | { backend?: undefined; threadId?: undefined });

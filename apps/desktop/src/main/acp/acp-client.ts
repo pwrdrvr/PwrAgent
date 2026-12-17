@@ -1,3 +1,4 @@
+import { acpTurnError } from "./acp-turn-error.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash, randomUUID } from "node:crypto";
@@ -7033,7 +7034,7 @@ export class AcpAgentClient {
     turnId: string,
     error: unknown,
   ): AppServerThreadReplay {
-    const message = errorMessage(error);
+    const { message, ...codes } = acpTurnError(error);
     const receivedAt = this.now();
     const metadata = this.options.store.getSession(this.options.backendId, sessionId);
     if (metadata) {
@@ -7046,10 +7047,12 @@ export class AcpAgentClient {
     }
     this.appendHistoryUpdate(sessionId, receivedAt, {
       kind: "pwragent_turn_failed",
+      ...codes,
       turnId,
       error: message,
     });
     return this.normalizerFor(sessionId).recordTurnFailed({
+      ...codes,
       sessionId,
       turnId,
       error: message,
@@ -7457,14 +7460,6 @@ function readStringArray(value: unknown): string[] {
         .filter(Boolean),
     ),
   ];
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) {
-    return error.message;
-  }
-  const message = String(error).trim();
-  return message || "Turn failed.";
 }
 
 function acpSessionThreadStatus(

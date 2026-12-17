@@ -3920,7 +3920,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("recovers an ended monitor turn once before synthesizing fallback completion", async () => {
+  it.each(["failed", "completed"] as const)("recovers a %s monitor turn once before synthesizing fallback completion", async (status) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },
       models: TEST_TASK_MONITOR_MODELS,
@@ -3978,7 +3978,13 @@ describe("DesktopBackendRegistry", () => {
 
     await registry.publishLocalEvent({
       backend: "codex",
-      notification: {
+      notification: status === "failed" ? {
+        method: "turn/failed",
+        params: {
+          threadId: "monitor-thread", turnId: "turn-1",
+          turn: { id: "turn-1", status, error: { message: "Request refused", codexErrorInfo: "cyber_policy" } },
+        },
+      } : {
         method: "turn/completed",
         params: {
           threadId: "monitor-thread",
@@ -4037,6 +4043,11 @@ describe("DesktopBackendRegistry", () => {
         },
       ],
     });
+    if (status === "failed") {
+      for (const call of codexClient.startTurnCalls.slice(1)) {
+        expect(call.input[0]).toMatchObject({ text: expect.stringContaining("[refusal cyber_policy] Request refused") });
+      }
+    }
     const completionStateEvent = events.find((event) => {
       if (event.notification.method !== "item/completed") {
         return false;

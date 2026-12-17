@@ -37,8 +37,8 @@ export type { StoredProjectHeldWakeup } from "../state/project-held-wakeup-store
 export type { StoredRestartContinuation } from "../state/restart-continuation-store";
 export type { MessagingStoreLike } from "../messaging/core/messaging-storage";
 export type ArchiveCleanupCheckpointStorage = Pick<ArchiveCleanupCheckpointStore, "save" | "recover">;
-export type ProjectHeldWakeupStorage = Pick<ProjectHeldWakeupStore, "save" | "update" | "remove" | "claimOrphaned">;
-export type RestartContinuationStorage = Pick<RestartContinuationStore, "saveAll" | "remove" | "claimOrphaned">;
+export type ProjectHeldWakeupStorage = Pick<ProjectHeldWakeupStore, "save" | "update" | "remove" | "claimOrphaned" | "inboxInputs">;
+export type RestartContinuationStorage = Pick<RestartContinuationStore, "saveAll" | "remove" | "claimOrphaned" | "inboxInputs">;
 export type ThreadDependencyStorage = Pick<ThreadDependencyStore, keyof ThreadDependencyStore>;
 export { ThreadDependencyRegistrationRefusedError } from "@pwragent/sqlite-storage/thread-dependency-store";
 export type TaskMonitorWakeStorage = Pick<TaskMonitorWakeStore, keyof TaskMonitorWakeStore>;

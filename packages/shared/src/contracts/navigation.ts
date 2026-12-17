@@ -3953,6 +3953,8 @@ export type RemoveRemoteThreadPinResponse = {
 
 /** ⌘K federated jump search: query connected peers' navigation summaries. */
 export type FederationJumpSearchRequest = {
+  /** Desktop-only. Search all eligible peers except the primary mentions page owner. */
+  mentions?: { primaryInstanceId?: FederationInstanceId };
   query: string;
   /** Max remote rows returned. Clamped to 1..50; default 8. */
   limit?: number;
@@ -4991,7 +4993,8 @@ export type ThreadCodexInvalidIdRecovery = {
  * `readThread` reconciliation and app restart — Codex does not persist a
  * failure marker in its own transcript, so we keep our own.
  */
-export type ThreadTurnFailure = {
+export type ThreadTurnFailure = Pick<import("../turn-error").ThreadTurnError,
+  "errorCode" | "codexErrorInfo" | "httpStatusCode"> & {
   /** Stable id, used as a React key + dedupe handle. */
   id: string;
   /**

@@ -1,4 +1,4 @@
-import { readCollection } from "./pwf3-collection";
+import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
   FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
@@ -267,7 +267,7 @@ import type {
 import type { PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity";
 import { subscribeBundledGitLfsAdvisory } from "./bundled-git-lfs-advisory";
 import { subscribeGithubPrAuthenticationFailure } from "./github-pr-authentication-notice";
-import { navigationBridgeReads, unwrapNavigationRead } from "../shared/navigation-ipc-result";
+import { unwrapNavigationRead } from "../shared/navigation-ipc-result";
 import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
@@ -1569,7 +1569,6 @@ import {
   NAVIGATION_ACKNOWLEDGE_THREAD_ENVIRONMENT_FAILURE_CHANNEL,
   NAVIGATION_SET_ELIGIBLE_THREADS_PR_AUTO_DISPATCH_CHANNEL,
   NAVIGATION_RESET_DIRECTORY_LAUNCHPAD_CHANNEL,
-  OWNER_REQUEST_CHANNEL,
   NAVIGATION_QUERY_RELEASE_CHANNEL,
   NAVIGATION_PROJECT_PROOF_CHANNEL,
   NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL,
@@ -3869,7 +3868,8 @@ const desktopApi = Object.freeze({
       request,
     ),
   readCollection,
-  ...navigationBridgeReads((request, consumerId) => ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, request, consumerId)),
+  describePwf3Thread,
+  ...desktopNavigationReads(),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),
   getNavigationProjectProof: async (view: string, token: string): Promise<readonly string[] | undefined> =>

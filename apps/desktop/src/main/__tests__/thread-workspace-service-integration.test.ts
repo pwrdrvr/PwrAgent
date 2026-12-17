@@ -477,6 +477,57 @@ describe("DesktopBackendRegistry", () => {
       args: { task: "Explore event ordering", title: "Events", workspaceMode: "none" as const, messagingAttachment: "none" as const },
     });
 
+    it("preserves refusal codes on an MCP send that fails before dispatch returns", async () => {
+      const threadId = "child";
+      const turnId = "child-turn";
+      const codexClient = new MockBackendClient({
+        initializeResult: { methods: ["thread/list", "turn/start"] },
+        threads: [{ id: threadId, title: "Child", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 }],
+      });
+      const registry = createDesktopBackendRegistry({
+        codexClient, overlayStore: createOverlayStoreMock({ overlays: { "codex:agent-thread": createAgentOverlay() } }),
+        threadTitleGenerationService: null,
+      });
+      onTestFinished(() => registry.close());
+      vi.spyOn(codexClient, "startTurn").mockImplementation(async () => {
+        await registry.publishLocalEvent({ backend: "codex", notification: {
+          method: "turn/failed", params: { threadId, turnId, turn: {
+            id: turnId, status: "failed", error: { message: "Request refused", codexErrorInfo: "cyberPolicy" },
+          } },
+        } });
+        return { threadId, turnId };
+      });
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "agent-thread", turnId: "caller", turn: { id: "caller" } },
+      } });
+      const response = await callRegistryMcpTool({
+        registry, backend: "codex", threadId: "agent-thread", turnId: "caller", tool: "send_message_to_thread",
+        args: { backend: "codex", threadId, prompt: "Check status" },
+      });
+      expect(response.structuredContent).toMatchObject({ threadId, turnId, turnError: {
+        turnId, category: "refusal", errorCode: "cyberPolicy", message: "Request refused",
+      } });
+    });
+
+    it("preserves refusal codes and accepted child identity on a terminal start response", async () => {
+      const { registry, codexClient } = await readyResearchRegistry();
+      const turnId = "fast-refusal";
+      vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+        const { threadId } = params;
+        const { onTerminalResult } = params as Parameters<import("../app-server/backend-registry-types").BackendClient["startTurn"]>[0];
+        onTerminalResult?.({ threadId, turn: {
+          id: turnId, status: "failed", error: { message: "Request refused", codexErrorInfo: "cyberPolicy" },
+        } });
+        return { threadId, turnId };
+      });
+      const result = await registry.handoffResearchWorker(researchHandoff(), () => {});
+      expect(result).toMatchObject({ ok: true, data: {
+        threadId: "research-worker", turnId,
+        turnError: { turnId, message: "Request refused", errorCode: "cyberPolicy", category: "refusal" },
+      } });
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId: "research-worker" })).toBeUndefined();
+    });
+
     it("binds a research handoff before the provider admits its first model turn", async () => {
       const { registry, codexClient } = await readyResearchRegistry();
       const startTurn = vi.spyOn(codexClient, "startTurn");
