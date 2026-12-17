@@ -26,6 +26,7 @@ import type {
   Notification,
   Progress,
   Root,
+  Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClientStreamableHttp, mcpTypes } from "./mcp-sdk";
 import { McpInitializationTransport } from "./mcp-initialization-transport";
@@ -90,6 +91,7 @@ import {
   verbatimElicitRequestSchema,
 } from "./mcp-upstream-elicitation";
 import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
+import { findMcpAccessReportTool, mayReadMcpAccessUnasked, parseMcpAccessReport } from "./mcp-connection-access";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
@@ -221,7 +223,7 @@ import { readGithubDotComAuthToken } from "../pr-status/github-graphql-client";
 import { PwrSnapMediaLinks, readPwrSnapImageContents, type PwrSnapMediaRead } from "./pwrsnap-media-links";
 import { RelaySessionPool } from "./mcp-relay-session-pool";
 import { createMcpIpcTransport, normalizeMcpIpcBearerToken } from "./mcp-ipc-http";
-import { probeMcpConnectionUrl } from "./mcp-connection-probe";
+import { mcpServerInfoDisplayName, probeMcpConnectionUrl } from "./mcp-connection-probe";
 import {
   resolveAgentMcpCopyRequest,
   resolveAgentMcpCopyRequests,
@@ -855,6 +857,10 @@ export class McpConnectionGatewayService {
   // Inventory eviction must discard stale Settings reads without changing
   // the schema/consent revisions of unrelated live thread sessions.
   private readonly toolInventoryCacheGenerations = new Map<string, number>();
+  // Settings' compare-for-change signal (`discovery.revision`). Moved only by
+  // a real change to what a connection reaches, never by a plain refresh, so
+  // a "Test connection" cannot make every window re-read in turn.
+  private readonly catalogRevisions = new Map<string, number>();
   private readonly sessionIdentities = new WeakMap<Client, string>();
   private readonly initializations = new WeakMap<Client, InitializeResult>();
   private readonly disconnectedStdioGrants = new Set<string>();
@@ -2975,13 +2981,14 @@ export class McpConnectionGatewayService {
     }
     if (!this.gatewayEnabled()) throw new Error(GATEWAY_OFF_ERROR);
     const connection = this.requireConnection(request.connectionId);
-    if (request.refresh) this.invalidateConnectionTools(connection.id);
+    const readAccess = request.readAccess === true;
+    if (request.refresh || readAccess) this.invalidateConnectionTools(connection.id, { revise: false });
     const cached = this.toolInventories.get(connection.id);
     if (cached) return cached;
     const pending = this.toolInventoryReads.get(connection.id);
     if (pending) return await pending;
     const generation = this.toolInventoryCacheGenerations.get(connection.id) ?? 0;
-    const read = this.readConnectionTools(connection, generation).finally(() => {
+    const read = this.readConnectionTools(connection, generation, readAccess).finally(() => {
       if (this.toolInventoryReads.get(connection.id) === read) {
         this.toolInventoryReads.delete(connection.id);
       }
@@ -2990,12 +2997,15 @@ export class McpConnectionGatewayService {
     return await read;
   }
 
-  private invalidateConnectionTools(connectionId: string): void {
+  private invalidateConnectionTools(connectionId: string, options: { revise?: boolean } = {}): void {
     this.evictConnectionToolInventory(connectionId);
     this.toolInventoryGenerations.set(
       connectionId,
       (this.toolInventoryGenerations.get(connectionId) ?? 0) + 1,
     );
+    if (options.revise !== false) {
+      this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
+    }
   }
 
   private evictConnectionToolInventory(connectionId: string): void {
@@ -3016,6 +3026,7 @@ export class McpConnectionGatewayService {
   private async readConnectionTools(
     connection: McpConnectionRecord,
     generation: number,
+    readAccess = false,
   ): Promise<ListMcpConnectionToolsResponse> {
     const discovery = new McpDiscovery(connection.id, Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS);
     let session: UpstreamSession | undefined;
@@ -3025,6 +3036,7 @@ export class McpConnectionGatewayService {
         discovery,
       }));
       const tools: string[] = [];
+      const definitions: Tool[] = [];
       const cursors = new Set<string>();
       let cursor: string | undefined;
       const listsTools = serverListsTools(session.client.getServerCapabilities?.());
@@ -3034,6 +3046,7 @@ export class McpConnectionGatewayService {
           { timeout: discovery.remaining(), signal: discovery.signal },
         ), page + 1);
         tools.push(...result.tools.map((tool) => tool.name));
+        definitions.push(...result.tools);
         cursor = result.nextCursor;
         if (!cursor) break;
         if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
@@ -3042,11 +3055,15 @@ export class McpConnectionGatewayService {
         cursors.add(cursor);
       }
       const skillCount = await this.countMcpSkills(session.client, discovery);
+      const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
+      const access = await this.readConnectionAccess(connection, session.client, definitions, discovery, readAccess);
       const inventory: ListMcpConnectionToolsResponse = {
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
         fetchedAt: Date.now(),
+        ...(serverName ? { serverName } : {}),
+        ...(access ? { access } : {}),
       };
       if ((this.toolInventoryCacheGenerations.get(connection.id) ?? 0) === generation) {
         this.toolInventories.set(connection.id, inventory);
@@ -3061,6 +3078,43 @@ export class McpConnectionGatewayService {
       if (session) await session.client.close().catch(async () => {
         await session!.transport.close().catch(() => undefined);
       });
+    }
+  }
+
+  /**
+   * What the signed-in account can reach, from the server's own read-only
+   * report, read in the same short-lived Settings session as its tools. A
+   * server without one has no `access`. A report that would ask first under
+   * any of this connection's Tool approval settings waits for the operator's
+   * "Check access" (`readAccess`); a failed read is reported, never replaced
+   * with an older answer.
+   */
+  private async readConnectionAccess(
+    connection: McpConnectionRecord,
+    client: Client,
+    tools: readonly Tool[],
+    discovery: McpDiscovery,
+    readAccess: boolean,
+  ): Promise<ListMcpConnectionToolsResponse["access"]> {
+    const tool = findMcpAccessReportTool(tools);
+    if (!tool) return undefined;
+    if (!readAccess && !mayReadMcpAccessUnasked(connection, tool)) {
+      return { state: "needs_confirmation", source: tool.name };
+    }
+    try {
+      const result = await client.callTool(
+        { name: tool.name, arguments: {} },
+        undefined,
+        { timeout: discovery.remaining(), signal: discovery.signal },
+      );
+      return parseMcpAccessReport(tool.name, result);
+    } catch (error) {
+      connectionLog.warn("MCP access report failed", { connectionId: connection.id, error });
+      return {
+        state: "failed",
+        source: tool.name,
+        message: "The server did not answer the access check.",
+      };
     }
   }
 
@@ -4024,6 +4078,11 @@ export class McpConnectionGatewayService {
     });
   }
 
+  private discoveryStatus(connectionId: string): NonNullable<McpConnectionStatus["discovery"]> {
+    const health = this.discoveryHealth.get(connectionId) ?? { state: "untested" as const };
+    return { ...health, revision: this.catalogRevisions.get(connectionId) ?? 0 };
+  }
+
   private async connectionStatus(
     connection: McpConnectionRecord,
     cachedLocalStatus = false,
@@ -4033,7 +4092,7 @@ export class McpConnectionGatewayService {
       return {
         ...connection, configured: true, state: "ready",
         ...(iconDataUrl ? { iconDataUrl } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     if (connection.kind === "boat") {
@@ -4052,7 +4111,7 @@ export class McpConnectionGatewayService {
         ...status,
         ...(boatCliAvailable === undefined ? {} : { boatCliAvailable }),
         ...(boatSignIn ? { boatSignIn } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     if (connection.kind === "stdio") return await this.stdioConnectionStatus(connection);
@@ -4068,7 +4127,7 @@ export class McpConnectionGatewayService {
         state: "ready",
         ...(relay ? {} : { detail: pwrSuiteUpdateDetail(connection.kind) }),
         ...(running > 0 ? { localProcesses: running } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     const iconDataUrl = connection.kind === "remote"
@@ -4098,7 +4157,7 @@ export class McpConnectionGatewayService {
         state: "ready",
         ...(detail ? { detail } : {}),
         ...(iconDataUrl ? { iconDataUrl } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     const coordinator = await this.ensureCoordinatorFor(connection);
@@ -4114,7 +4173,7 @@ export class McpConnectionGatewayService {
     return {
       ...connection,
       configured,
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
       state: configured ? coordinator.state : "disconnected",
       ...(coordinator.detail ? { detail: coordinator.detail } : {}),
       ...(iconDataUrl ? { iconDataUrl } : {}),
@@ -4188,7 +4247,7 @@ export class McpConnectionGatewayService {
       ...(githubSetupProblem ? { githubSetupProblem } : {}),
       ...(detail ? { detail } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
     };
   }
 
@@ -4242,7 +4301,7 @@ export class McpConnectionGatewayService {
       ...(detail ? { detail } : {}),
       ...(iconDataUrl ? { iconDataUrl } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
     };
   }
 
@@ -5849,6 +5908,7 @@ export class McpConnectionGatewayService {
       return await this.listConnectionTools({
         connectionId: values.connectionId,
         ...(values.refresh === true ? { refresh: true } : {}),
+        ...(values.readAccess === true ? { readAccess: true } : {}),
       });
     }
     if (operation === "broker/set-enabled") {

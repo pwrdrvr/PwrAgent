@@ -13,6 +13,9 @@ import type {
   AgentMcpImportCandidate,
   AuthorizeMcpConnectionResponse,
   BoatSignInProgress,
+  ListMcpConnectionToolsResponse,
+  McpConnectionAccess,
+  McpConnectionAccessWorkspace,
   McpConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
@@ -1766,6 +1769,205 @@ describe("PluginsSettings", () => {
       expect(row.getByRole("switch", { name: "Enable Datadog" })).not.toBeChecked();
       expect(row.getByText("Disabled")).toBeInTheDocument();
       expect(row.getByText(/until you enable it again/)).toBeInTheDocument();
+    });
+
+    describe("after a sign-in somewhere else", () => {
+      const reported = (workspaces: McpConnectionAccessWorkspace[]): McpConnectionAccess => ({
+        state: "reported",
+        source: "list_workspaces",
+        workspaces,
+      });
+      const allPermissions = ["apps:read", "apps:write", "versions:reserve", "versions:preview", "versions:promote", "versions:rollback"];
+      const threeWorkspaces: McpConnectionAccessWorkspace[] = [
+        { id: "personal", name: "Personal", role: "owner", permissions: allPermissions },
+        { id: "demos", name: "PwrApps demos", role: "owner", permissions: allPermissions },
+        { id: "pwrdrvr", name: "PwrDrvr", role: "owner", permissions: allPermissions },
+      ];
+      const platform: McpConnectionAccessWorkspace = {
+        id: "platform",
+        name: "PwrApps platform",
+        role: "operator",
+        platform: true,
+        permissions: allPermissions,
+      };
+
+      function announcingApi(
+        connection: McpConnectionStatus,
+        answers: Partial<ListMcpConnectionToolsResponse>[],
+      ) {
+        const api = managedApi([connection]);
+        let announce: ((event: { connectionIds: string[] }) => void) | undefined;
+        api.onMcpConnectionsChanged = vi.fn((listener) => {
+          announce = listener;
+          return () => undefined;
+        });
+        api.listMcpConnectionTools = vi.fn(async (request) => ({
+          connectionId: request.connectionId,
+          tools: ["list_apps", "list_workspaces"],
+          fetchedAt: 1,
+          ...(answers.length > 1 ? answers.shift() : answers[0]),
+        }));
+        return {
+          api,
+          announce: async (next: McpConnectionStatus) => {
+            vi.mocked(api.listMcpConnections!).mockResolvedValue({ connections: [next] });
+            await act(async () => {
+              announce?.({ connectionIds: [next.id] });
+            });
+          },
+        };
+      }
+
+      /**
+       * PwrAgent 1.6.27: reauthorizing in another window, or through an
+       * agent, added a workspace, but the row still showed the old account
+       * because the tool list and `configured` were unchanged.
+       */
+      it("re-reads a row whose catalog revision changed, though its tools did not", async () => {
+        const before = managed({ discovery: { state: "ready", revision: 1 } });
+        const { api, announce } = announcingApi(before, [
+          { access: reported(threeWorkspaces) },
+          { access: reported([...threeWorkspaces, platform]) },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const article = await findRow("Datadog");
+        const row = within(openDrawer(article));
+        expect(await row.findByText("3 workspaces")).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 2 } }));
+
+        expect(await row.findByText("4 workspaces")).toBeInTheDocument();
+        expect(row.getByText("2 tools")).toBeInTheDocument();
+        const entry = row.getByText("PwrApps platform").closest("li")!;
+        expect(within(entry).getByText("Platform")).toBeInTheDocument();
+        expect(within(entry).getByText("operator")).toBeInTheDocument();
+        expect(within(entry).getByText(allPermissions.join(", "))).toBeInTheDocument();
+        expect(within(entry).queryByText("Production")).toBeNull();
+        // Server-granted rights are not PwrAgent's approval setting.
+        expect(row.getByText(/Granted by the server to the signed-in account/)).toBeInTheDocument();
+        expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(2);
+      });
+
+      it("does not re-read for an announcement that changed nothing it shows", async () => {
+        const connection = managed({ discovery: { state: "ready", revision: 4 } });
+        const { api, announce } = announcingApi(connection, [{ access: reported(threeWorkspaces) }]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText("3 workspaces")).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 4 } }));
+        expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(1);
+      });
+
+      it("drops an answer from before the revision changed", async () => {
+        const { api, announce } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), []);
+        let answerOld!: (value: ListMcpConnectionToolsResponse) => void;
+        vi.mocked(api.listMcpConnectionTools!)
+          .mockImplementationOnce(async () => await new Promise((resolve) => {
+            answerOld = resolve;
+          }))
+          .mockImplementationOnce(async (request) => ({
+            connectionId: request.connectionId,
+            tools: ["list_workspaces"],
+            fetchedAt: 2,
+            access: reported([...threeWorkspaces, platform]),
+          }));
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        await waitFor(() => expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(1));
+
+        await announce(managed({ discovery: { state: "ready", revision: 2 } }));
+        expect(await row.findByText("4 workspaces")).toBeInTheDocument();
+        await act(async () => {
+          answerOld({
+            connectionId: "datadog",
+            tools: ["list_workspaces"],
+            fetchedAt: 1,
+            access: reported(threeWorkspaces.slice(0, 1)),
+          });
+        });
+        expect(row.getByText("4 workspaces")).toBeInTheDocument();
+        expect(row.queryByText("1 workspace")).toBeNull();
+      });
+
+      it("checks access only when asked, wherever approval would ask first", async () => {
+        const { api } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), [
+          { access: { state: "needs_confirmation", source: "list_workspaces" } },
+          { access: reported([{ id: "personal", name: "Personal", permissions: [] }]) },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText(/PwrAgent reads it when you check/)).toBeInTheDocument();
+
+        fireEvent.click(row.getByRole("button", { name: "Check access" }));
+        await waitFor(() => {
+          expect(api.listMcpConnectionTools).toHaveBeenLastCalledWith({
+            connectionId: "datadog",
+            refresh: true,
+            readAccess: true,
+          });
+        });
+        expect(await row.findByText("1 workspace")).toBeInTheDocument();
+        expect(row.getByText("No permissions")).toBeInTheDocument();
+        expect(row.getByRole("button", { name: "Check again" })).toBeInTheDocument();
+      });
+
+      it("marks production only where the server says so, and says when a check failed", async () => {
+        const { api, announce } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), [
+          { access: reported([{ id: "live", name: "Live", production: true, permissions: ["apps:read"] }]) },
+          { access: { state: "failed", source: "list_workspaces", message: "The server did not answer the access check." } },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        const entry = (await row.findByText("Live")).closest("li")!;
+        expect(within(entry).getByText("Production")).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 2 } }));
+        expect(await row.findByText("The server did not answer the access check.")).toBeInTheDocument();
+        expect(row.queryByText("Live")).toBeNull();
+      });
+
+      it("shows no Access line for a server that does not report it", async () => {
+        const api = managedApi([managed({ discovery: { state: "ready", revision: 1 } })], ["search"]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText("1 tool")).toBeInTheDocument();
+        expect(row.queryByText("Access")).toBeNull();
+        expect(row.queryByRole("button", { name: /Check access/ })).toBeNull();
+      });
+
+      it("offers the server's own name for an address label, and renames without reconnecting", async () => {
+        const saved = managed({ displayName: "Example", discovery: { state: "ready", revision: 1 } });
+        const { api } = announcingApi(saved, [{ serverName: "Example Cloud" }]);
+        api.updateMcpConnection = vi.fn(async () => ({
+          connectionId: "datadog",
+          connection: { ...saved, displayName: "Example Cloud" },
+        }));
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const article = await screen.findByText("https://mcp.example.com/mcp").then((node) => node.closest("article")!);
+        const row = within(openDrawer(article));
+        expect(await row.findByText(/This server calls itself Example Cloud/)).toBeInTheDocument();
+
+        vi.mocked(api.listMcpConnections!).mockResolvedValue({
+          connections: [{ ...saved, displayName: "Example Cloud" }],
+        });
+        fireEvent.click(row.getByRole("button", { name: "Rename to Example Cloud" }));
+        await waitFor(() => {
+          expect(api.updateMcpConnection).toHaveBeenCalledWith({
+            connectionId: "datadog",
+            displayName: "Example Cloud",
+          });
+        });
+        expect(await screen.findByText("Example is now Example Cloud.")).toBeInTheDocument();
+      });
+
+      it("leaves a name the operator chose alone", async () => {
+        const { api } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), [{ serverName: "Example Cloud" }]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText("2 tools")).toBeInTheDocument();
+        expect(row.queryByText(/This server calls itself/)).toBeNull();
+      });
     });
   });
 });

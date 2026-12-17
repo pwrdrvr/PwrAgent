@@ -1319,6 +1319,228 @@ describe("McpConnectionGatewayService", () => {
         broker.dispatchBrokerOperation("broker/list-tools", {}),
       ).rejects.toThrow("Invalid MCP connection tool list request.");
     });
+
+    describe("after a sign-in changes what the account can reach", () => {
+      const accessReport = {
+        name: "list_workspaces",
+        annotations: { readOnlyHint: true, destructiveHint: false },
+        inputSchema: { type: "object", properties: {} },
+      };
+      const tools = [{ name: "list_apps" }, { name: "create_app" }, accessReport];
+
+      function workspaceEntry(workspace: string, permissions: string[], extra: object = {}) {
+        return { workspace, name: workspace.toUpperCase(), role: "owner", permissions, ...extra };
+      }
+
+      function reportingUpstream(answers: unknown[], serverInfo: object = { name: "pwrapps", title: "PwrApps", version: "1.0.0" }) {
+        const close = vi.fn(async () => undefined);
+        const callTool = vi.fn(async () => answers.shift() ?? answers.at(-1));
+        const listTools = vi.fn(async () => ({ tools }));
+        const connect = vi.fn(async () => ({
+          client: { listTools, callTool, close, getServerVersion: () => serverInfo },
+          transport: { close: vi.fn(async () => undefined) },
+        }));
+        return { callTool, close, connect };
+      }
+
+      const revision = async (service: McpConnectionGatewayService, connectionId: string) =>
+        (await service.listConnections()).find((candidate) => candidate.id === connectionId)?.discovery?.revision;
+
+      it("gives the row a new revision when its credentials change, and not when Settings re-reads", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, service } = serviceWith({ upstream });
+        const before = await revision(service, connection.id);
+        expect(before).toEqual(expect.any(Number));
+
+        // Settings' own refresh and access check must not tell every other
+        // window that the catalog changed, or each would re-read it in turn.
+        await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        await service.listConnectionTools({ connectionId: connection.id, readAccess: true });
+        expect(await revision(service, connection.id)).toBe(before);
+
+        // Disconnecting or signing in again goes through the same
+        // invalidation; the tools it lists may be the same either way.
+        // The revision is compared for change only.
+        await service.disconnectConnection(connection.id);
+        const after = await revision(service, connection.id);
+        expect(after).not.toBe(before);
+        // A rename keeps the connection, its sign-in and its catalog.
+        await service.updateConnection({ connectionId: connection.id, displayName: "PwrApps" });
+        expect(await revision(service, connection.id)).toBe(after);
+      });
+
+      it("reports the new access when the tool list is unchanged", async () => {
+        const threeWorkspaces = ["personal", "demos", "pwrdrvr"].map((id) =>
+          workspaceEntry(id, ["apps:read", "apps:write"]));
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: threeWorkspaces } },
+          {
+            structuredContent: {
+              workspaces: [
+                ...threeWorkspaces,
+                workspaceEntry("platform", ["apps:read", "apps:write"], { role: "operator", platform: true }),
+              ],
+            },
+          },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        const first = await service.listConnectionTools({ connectionId: connection.id });
+        await service.disconnectConnection(connection.id);
+        const second = await service.listConnectionTools({ connectionId: connection.id });
+
+        expect(second.tools).toEqual(first.tools);
+        expect(second.serverName).toBe("PwrApps");
+        expect(first.access).toMatchObject({ state: "reported", workspaces: { length: 3 } });
+        expect(second.access).toEqual({
+          state: "reported",
+          source: "list_workspaces",
+          workspaces: [
+            ...threeWorkspaces.map((entry) => ({
+              id: entry.workspace,
+              name: entry.name,
+              role: "owner",
+              permissions: entry.permissions,
+            })),
+            {
+              id: "platform",
+              name: "PLATFORM",
+              role: "operator",
+              platform: true,
+              permissions: ["apps:read", "apps:write"],
+            },
+          ],
+        });
+        expect(upstream.callTool).toHaveBeenCalledWith(
+          { name: "list_workspaces", arguments: {} },
+          undefined,
+          expect.objectContaining({ timeout: expect.any(Number) }),
+        );
+      });
+
+      it("shows a reduced grant as reduced, never merged with the earlier answer", async () => {
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read", "write"]), workspaceEntry("b", ["read"])] } },
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } },
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"]), { name: "no id", permissions: [] }] } },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        await service.listConnectionTools({ connectionId: connection.id });
+        const reduced = await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(reduced.access).toMatchObject({
+          state: "reported",
+          workspaces: [{ id: "a", permissions: ["read"] }],
+        });
+        const partial = await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(partial.access).toMatchObject({ state: "failed", source: "list_workspaces" });
+      });
+
+      it("waits for the operator wherever Tool approval would ask first", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } }]);
+        const { connection, registry, service } = serviceWith({ upstream });
+
+        registry.setToolApproval(connection.id, "prompt");
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "needs_confirmation", source: "list_workspaces" } });
+        registry.setToolApproval(connection.id, "auto");
+        registry.setProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", "prompt");
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        expect(upstream.callTool).not.toHaveBeenCalled();
+
+        // "Check access" is the operator asking, and reads the report only.
+        await expect(service.listConnectionTools({ connectionId: connection.id, readAccess: true }))
+          .resolves.toMatchObject({ access: { state: "reported", workspaces: [{ id: "a" }] } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(1);
+        expect(upstream.callTool).toHaveBeenCalledWith(
+          { name: "list_workspaces", arguments: {} },
+          undefined,
+          expect.anything(),
+        );
+      });
+
+      it("forwards an explicit access check through the owner broker", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, registry, service } = serviceWith({ upstream });
+        registry.setToolApproval(connection.id, "prompt");
+        const broker = service as unknown as {
+          dispatchBrokerOperation: (op: unknown, params: unknown) => Promise<unknown>;
+        };
+
+        await expect(broker.dispatchBrokerOperation("broker/list-tools", {
+          connectionId: connection.id,
+          readAccess: true,
+        })).resolves.toMatchObject({ access: { state: "reported", workspaces: [] } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(1);
+      });
+
+      it("reports a failed check rather than an older answer", async () => {
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } },
+          { isError: true, content: [{ type: "text", text: "nope" }] },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        await service.listConnectionTools({ connectionId: connection.id });
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "failed", message: "The server could not report this account's access." } });
+        upstream.callTool.mockRejectedValueOnce(new Error("timed out"));
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "failed", message: "The server did not answer the access check." } });
+      });
+
+      it("calls nothing on a server whose tools only share the report's name", async () => {
+        const lookalikes = [
+          { name: "list_workspaces" },
+          { name: "list_workspaces", annotations: { readOnlyHint: true, destructiveHint: true } },
+          {
+            name: "list_workspaces",
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: "object", properties: { org: { type: "string" } } },
+          },
+        ];
+        for (const lookalike of lookalikes) {
+          const callTool = vi.fn();
+          const connect = vi.fn(async () => ({
+            client: {
+              listTools: vi.fn(async () => ({ tools: [{ name: "search" }, lookalike] })),
+              callTool,
+              close: vi.fn(async () => undefined),
+            },
+            transport: { close: vi.fn(async () => undefined) },
+          }));
+          const { connection, service } = serviceWith({ upstream: { close: vi.fn(), connect } });
+          const inventory = await service.listConnectionTools({ connectionId: connection.id, readAccess: true });
+          expect(inventory.access).toBeUndefined();
+          expect(inventory.serverName).toBeUndefined();
+          expect(callTool).not.toHaveBeenCalled();
+        }
+      });
+
+      it("keeps a report from before a disconnect out of the cache", async () => {
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const upstream = reportingUpstream([]);
+        upstream.callTool.mockImplementationOnce(async () => {
+          await held;
+          return { structuredContent: { workspaces: [workspaceEntry("old-account", ["admin"])] } };
+        });
+        upstream.callTool.mockImplementation(async () => ({ structuredContent: { workspaces: [workspaceEntry("new-account", ["read"])] } }));
+        const { connection, service } = serviceWith({ upstream });
+
+        const stale = service.listConnectionTools({ connectionId: connection.id });
+        await vi.waitFor(() => expect(upstream.callTool).toHaveBeenCalledTimes(1));
+        await service.disconnectConnection(connection.id);
+        release();
+        await stale;
+
+        await expect(service.listConnectionTools({ connectionId: connection.id }))
+          .resolves.toMatchObject({ access: { workspaces: [{ id: "new-account" }] } });
+      });
+    });
   });
 
   it("marks a connection for new threads without touching live sessions", async () => {

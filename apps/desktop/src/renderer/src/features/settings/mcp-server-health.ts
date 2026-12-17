@@ -1,5 +1,6 @@
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type {
+  McpConnectionAccess,
   McpConnectionStatus,
   McpConnectionSetupSummary,
 } from "@pwragent/shared/contracts/mcp-connections";
@@ -103,7 +104,16 @@ const READY_NO_TOOLS = "ready — no tools published";
  */
 export type ManagedMcpToolInventory =
   | { status: "loading" }
-  | { status: "loaded"; tools: string[]; skillCount?: number; fetchedAt: number }
+  | {
+    status: "loaded";
+    tools: string[];
+    skillCount?: number;
+    fetchedAt: number;
+    /** The server's own name for itself, when it gave a usable one. */
+    serverName?: string;
+    /** The server's access report; absent when it offers none. */
+    access?: McpConnectionAccess;
+  }
   | { status: "failed"; error: string }
   /** This build cannot ask. Saying "reading tools" would never end. */
   | { status: "unavailable" };
