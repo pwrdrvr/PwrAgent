@@ -401,6 +401,39 @@ it.each([2, 3])("replaces blocked items and terminal type %i while preserving a 
   expect(p.close).not.toHaveBeenCalled();
 });
 
+it("retires every reply on a shared route before flushing the first denial", async () => {
+  const route = new AbortController();
+  const received: [number, number][] = [];
+  let start!: () => void;
+  const gate = new Promise<void>(resolve => { start = resolve; });
+  const p = pair(async ({ frameType, streamId }, _, session) => {
+    if (frameType !== 1) {
+      received.push([streamId, frameType]);
+      return;
+    }
+    await gate;
+    const frame = { lane: 2 as const, streamId, flags: 0 };
+    if (streamId === 1) {
+      session.send({ ...frame, frameType: 2, payload: fields(true) });
+      return;
+    }
+    route.signal.addEventListener("abort", () => session.abortReply(streamId, E.ERR_SCOPE_DENIED));
+    await session.sendStream({ ...frame, frameType: 5, payload: fields(0, true) });
+  });
+  await p.drain();
+  for (const id of [1, 2, 3]) p.client.request(id, "navigation.read", 1000, null, p.client.signal);
+  await p.drain();
+  // The unrelated reply releases the writer with both route hits ready to send.
+  p.server.observeFrames({
+    selected() {}, received() {},
+    sent(lane, type) { if (lane === 2 && type === 2) route.abort(); },
+  });
+  start();
+  await p.drain();
+  expect(received).toEqual([[1, 2], [2, 3], [3, 3]]);
+  expect(p.close).not.toHaveBeenCalled();
+});
+
 it("delivers a terminal RPC reply only after earlier stream items settle", async () => {
   const completed: number[] = [];
   let release!: () => void;

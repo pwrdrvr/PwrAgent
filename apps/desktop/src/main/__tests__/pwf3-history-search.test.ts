@@ -391,7 +391,7 @@ it.each(["gateway", "owner"])("aborts an idle owner iterator when the %s route e
   expect(closed).toHaveBeenCalledOnce();
 });
 
-it("cannot flush a credit-blocked hit after reverse-route revocation", async () => {
+it.each([false, true])("cannot flush a revoked hit after credit returns (downstream narrowed=%s)", async narrowed => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const { rpc, route, links, revoke } = await network(true, matches);
@@ -401,6 +401,12 @@ it("cannot flush a credit-blocked hit after reverse-route revocation", async () 
   const sent = link.bytes.length;
   expect(sent).toBeGreaterThan(0);
   expect(link.queued.mock.calls.length).toBe(sent + 1);
+  if (narrowed) {
+    // A downstream denial ends the relay handler while its upstream send still waits for credit.
+    links[1]!.narrow();
+    await tick();
+    expect(link.bytes).toHaveLength(sent);
+  }
   revoke();
   release();
   await tick();

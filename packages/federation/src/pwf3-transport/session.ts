@@ -715,19 +715,23 @@ export class Session {
     }
   }
 
-  /** Fail one active incoming RPC without cancelling a crossed call on the same ID. */
+  /** Fail one running or queued reply without cancelling a crossed call on the same ID. */
   abortReply(streamId: number, code: E) {
-    const rpc = this.running.get(streamId);
-    if (!rpc || rpc.task.signal.aborted) return;
-    this.cancelReply(streamId);
-    this.dispatchError(streamId, code, true);
+    this.cancelReply(streamId, code);
   }
 
-  private cancelReply(streamId: number) {
+  private cancelReply(streamId: number, code?: E) {
+    const task = this.running.get(streamId)?.task;
+    if (code !== undefined && task?.signal.aborted) return;
+    // A relay handler can settle while its last send still waits for credit.
     // Unlink queued data before synchronous abort listeners can trigger a flush.
-    this.mux.cancelReply(streamId);
-    this.running.get(streamId)?.task.abort();
-    this.scheduleFlush();
+    const discarded = this.mux.cancelReply(streamId);
+    if (!task && !discarded) return;
+    task?.abort();
+    if (code === undefined) return this.scheduleFlush();
+    // Sending an error flushes the mux. Let all listeners on a shared route
+    // unlink their replies before any of those writes can start.
+    queueMicrotask(() => this.dispatchError(streamId, code, true));
   }
 
   private async dispatch(frame: Pwf3Frame) {

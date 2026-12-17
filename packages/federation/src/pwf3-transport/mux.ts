@@ -282,12 +282,16 @@ export class Mux {
 
   cancelReply(streamId: number) {
     const stream = this.lanes[2]!.streams.get(streamId);
-    if (!stream) return;
+    if (!stream) return false;
+    let discarded = false;
     for (let link = stream.items.first; link; link = link.next) {
       // A crossed request and its cancellation belong to the opposite caller.
       const type = link.value.frame.frameType;
-      if (type === 2 || type === 3 || type === 5) this.remove(stream, link).complete?.(false);
+      if (type !== 2 && type !== 3 && type !== 5) continue;
+      this.remove(stream, link).complete?.(false);
+      discarded = true;
     }
+    return discarded;
   }
 
   discardRevoked(lost: bigint, local?: boolean, transfer = true) {
