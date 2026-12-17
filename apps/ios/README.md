@@ -6,12 +6,18 @@ Access application. Access authenticates the phone before the WebSocket
 upgrade enters the tunnel. PWF3 then authenticates the approved device and
 encrypts its session with the computer. Ad hoc Federation stays independent.
 
-## Build with your own Apple identity
+## Build for iOS
 
 Run `pnpm install` at the repository root. The iOS Simulator builds from a
 clean checkout with a separate example bundle ID and no Apple team.
-For an iPhone, sign in to Xcode with your Apple account, then run this once
-per checkout from the repository root.
+
+For an iPhone, sign in to Xcode with your Apple account. Debug and Release
+default to the PwrDrvr team (`T44CNHC4UH`) and bundle ID
+`com.pwrdrvr.pwragent.mobile`. If you have signing access to that team,
+you can build directly. Xcode manages provisioning automatically.
+
+To build with another Apple team, run this once per checkout from the
+repository root.
 
 ```sh
 cp -n apps/ios/Signing.local.xcconfig.example apps/ios/Signing.local.xcconfig
@@ -19,9 +25,8 @@ cp -n apps/ios/Signing.local.xcconfig.example apps/ios/Signing.local.xcconfig
 
 Edit the ignored `Signing.local.xcconfig` file. Set `DEVELOPMENT_TEAM` to
 your Apple team ID and `PRODUCT_BUNDLE_IDENTIFIER` to a unique reverse-DNS
-identifier under your control. Both Debug and Release use this file for
-device builds. Xcode manages provisioning automatically. Keep signing changes
-out of the shared project and keep certificates and private keys in Keychain.
+identifier under your control. These overrides apply to both Debug and
+Release device builds. Keep certificates and private keys in Keychain.
 
 Keep the same team and bundle ID for updates. A different ID installs a
 separate app that needs its own pairing. If another build handles the same

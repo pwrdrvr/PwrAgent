@@ -1,4 +1,7 @@
-// Physical devices require the builder's own team and bundle ID.
+// PwrDrvr device builds. Other teams can override both IDs locally.
+DEVELOPMENT_TEAM = T44CNHC4UH
+PRODUCT_BUNDLE_IDENTIFIER = com.pwrdrvr.pwragent.mobile
+
 #include? "Signing.local.xcconfig"
 
 // Simulator tests also work in a fresh checkout without Apple credentials.

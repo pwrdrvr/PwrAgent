@@ -9,11 +9,15 @@ vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
 
 const source = file => readFileSync(new URL("../apps/ios/" + file, import.meta.url), "utf8");
 
-it("keeps personal signing outside both checked-in Xcode target configurations", () => {
+it("loads the PwrDrvr device defaults before optional local overrides in Debug and Release", () => {
   const project = source("PwrAgent.xcodeproj/project.pbxproj");
   expect(project).not.toMatch(/\b(?:DEVELOPMENT_TEAM|PRODUCT_BUNDLE_IDENTIFIER|DevelopmentTeam)\s*=/);
   expect(project.match(/baseConfigurationReference = .*Signing\.xcconfig/g)).toHaveLength(2);
-  expect(source("Signing.xcconfig")).toContain('#include? "Signing.local.xcconfig"');
+  const [defaults, simulator] = source("Signing.xcconfig").split('#include? "Signing.local.xcconfig"');
+  expect(defaults).toContain("DEVELOPMENT_TEAM = T44CNHC4UH");
+  expect(defaults).toContain("PRODUCT_BUNDLE_IDENTIFIER = com.pwrdrvr.pwragent.mobile");
+  expect(simulator).toContain("PRODUCT_BUNDLE_IDENTIFIER[sdk=iphonesimulator*] = org.example.PwrAgent.Simulator");
+  expect(simulator).toMatch(/^DEVELOPMENT_TEAM\[sdk=iphonesimulator\*\] =\s*$/m);
   expect(source(".gitignore").split(/\r?\n/)).toContain("Signing.local.xcconfig");
 });
 
