@@ -1,5 +1,6 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -8,6 +9,9 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
+import { readDelta } from "@pwragent/federation/pwf3-navigation/directory";
+import { tcpOpen } from "@pwragent/federation/pwf3-streams/realtime-io";
+import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { body, requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
@@ -74,7 +78,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function endpoint(local: string) {
+async function endpoint(local: string, socket?: PassThrough) {
   const originRoot = mkdtempSync(join(tmpdir(), "pwf3-desktop-"));
   const policy = new ProductionPolicy();
   const keys = generateKeyPairSync("ed25519");
@@ -88,6 +92,9 @@ async function endpoint(local: string) {
   const grants = ["thread_navigation", "thread_detail"];
   const revoked = new Set<string>();
   const app = bindApplication(policy, carrier, {
+    permissions: () => ({ remoteShells: true, portForwarding: !!socket }),
+    services: () => ({ openRaw: async () => ({ socket, check() {}, close: () => socket?.destroy() }) }),
+    pty: () => ({ open: async () => ({ sessionId: "pty", cwd: "/", shell: "sh" }), detachRawOutput() {} }),
     originRoot, full: () => true, capabilities: () => [...grants], directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
@@ -100,7 +107,7 @@ async function endpoint(local: string) {
     app.dispose();
     rmSync(originRoot, { recursive: true, force: true });
   });
-  return { app, carrier, identity: await carrier.keys.loadOrCreate(), grants, revoked };
+  return { app, policy, carrier, identity: await carrier.keys.loadOrCreate(), grants, revoked };
 }
 
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
@@ -678,4 +685,64 @@ it("requires Git access at both hops for workspace actions and attachment pages"
   await expect(client.selected({ ...selectedRequest, collection: { name: "prs" } })).rejects.toMatchObject(denied);
   expect(hydrate).not.toHaveBeenCalled();
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
+});
+
+it.each([true, false])("isolates late reverse PTY data only for a previously bound stream (bound=%s)", async bound => {
+  const viewer = await endpoint("viewer");
+  const owner = await endpoint("owner");
+  const { client, server } = await connect(owner, viewer, 65n);
+  if (bound) await owner.app.openRaw("viewer", { backend: "codex", threadId: "t", cols: 80, rows: 24, pwf3StreamId: 2 });
+  // Queue bytes before the client observes grant loss, deliver them afterwards.
+  server.send({ lane: 4, frameType: 1, flags: 0, streamId: 2, payload: Buffer.of(1) });
+  owner.policy.changeGrant("viewer", 1n);
+  client.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  if (!bound) expect(client.closeCode).toBe(E.ERR_SCOPE_DENIED);
+  else {
+    expect(client.closeCode).toBeUndefined();
+    expect(client.streamSignal(64n, 1).aborted).toBe(false);
+    expect(client.streamSignal(64n, 2).aborted).toBe(true);
+  }
+});
+
+it("resumes a direct native directory read at the publisher epoch", async () => {
+  const viewer = await endpoint("viewer");
+  const owner = await endpoint("owner");
+  const { client, server } = await connect(viewer, owner);
+  const read = (resume_epoch?: bigint) => viewer.app.navigation("owner")!.read({
+    collection_id: Id.PEER_DIRECTORY, scope_params: tuple("visible"), page_limit: 10,
+    resume_epoch, resume_seq: resume_epoch === undefined ? undefined : 0n,
+  }, 5000, client.signal);
+  const first = await read();
+  expect(first).toMatchObject({ ok: true, value: { kind: "Page", resume_seq: 0n, resume_epoch: expect.any(BigInt) } });
+  if (!first.ok || first.value.kind !== "Page") throw new Error("Missing snapshot");
+  const epoch = first.value.resume_epoch!;
+  expect(await read(epoch)).toMatchObject({ ok: true, value: { resume_epoch: epoch } });
+  expect(await read(epoch + 1n)).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  const delta = vi.spyOn(server, "sendPeerDirDelta");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    owner.app.update("viewer", [{ id: "peer", label: "Peer", status: "connected" } as FederationPeerSummary]);
+    vi.advanceTimersByTime(100);
+    expect(readDelta(delta.mock.calls[0][0])).toMatchObject({ epoch, baseSeq: 0n, newSeq: 1n });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([3, 4, 5])("drops late TCP bytes and close but rejects a fresh open (frame %i)", async frameType => {
+  const socket = new PassThrough();
+  const owner = await endpoint("owner", socket);
+  const viewer = await endpoint("viewer");
+  const { client, server } = await connect(owner, viewer, 129n);
+  const open = tcpOpen(2, "lease", 80);
+  server.send(open);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(socket.destroyed).toBe(false);
+  server.send(frameType === 3 ? open : { ...open, frameType, payload: frameType === 4 ? Buffer.of(1) : Buffer.alloc(0) });
+  owner.policy.changeGrant("viewer", 1n);
+  client.refresh();
+  expect(socket.destroyed).toBe(true);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(client.closeCode).toBe(frameType === 3 ? E.ERR_SCOPE_DENIED : undefined);
 });

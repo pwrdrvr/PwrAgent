@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { FederationPtyService } from "../federation/federation-pty-service";
 import { bindApplication } from "../federation/pwf3-application";
 import type { CarrierConfig } from "../federation/pwf3-carrier-host";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
 const request = { backend: "codex" as const, threadId: "t", cols: 80, rows: 24 };
-function fixture(local: bigint, remote: bigint) {
+function fixture(local: bigint, remote: bigint, service?: FederationPtyService) {
   // The responder owns even IDs. The connection initiator's grant is local.
   const originRoot = mkdtempSync(join(tmpdir(), "direction-"));
   const carrier = {} as CarrierConfig;
@@ -27,12 +28,12 @@ function fixture(local: bigint, remote: bigint) {
     originRoot, full: () => true, capabilities: () => [], directory: () => [], resourceCheckoutProtocol: () => undefined,
     connected: vi.fn(), disconnected: vi.fn(), callbacks: () => ({ onEnvelope: vi.fn() }),
     permissions: () => ({ remoteShells: true, portForwarding: true }),
-    pty: () => ({ open, detachRawOutput: detach }),
+    pty: () => service ?? ({ open, detachRawOutput: detach }),
   } as unknown as Parameters<typeof bindApplication>[2]);
   let id = 0;
   carrier.ready!({
     peer: "peer", signal: lifetime.signal, sessionBindingId: Buffer.alloc(32), close: () => lifetime.abort(),
-    scopes: local, receiveScopes: local, peerReceiveScopes: remote, streamSignal, sendStream,
+    scopes: local, receiveScopes: local, retireDirectStream: vi.fn(), peerReceiveScopes: remote, streamSignal, sendStream,
     profiles: new Map([[10, 1], [11, 1]]), allocateRpcId: () => ++id,
   } as unknown as Session);
   onTestFinished(() => { app.dispose(); rmSync(originRoot, { recursive: true, force: true }); });
@@ -71,7 +72,7 @@ it.each(["renew", "disconnect", "close"])("retires the TCP receiver once on %s",
   expect(closed).toHaveBeenCalledTimes(cause === "close" ? 0 : 1);
 });
 
-it("detaches owner output and drops a queued write when renewal revokes the grant", async () => {
+it("mutes owner output and drops a queued write when renewal revokes the grant", async () => {
   const { app, open, detach, incoming, outgoing, sendStream } = fixture(64n, 0n);
   await app.openRaw("peer", { ...request, pwf3StreamId: 1 });
   outgoing.abort();
@@ -82,7 +83,7 @@ it("detaches owner output and drops a queued write when renewal revokes the gran
   output("shell", 2, Buffer.of(2));
   incoming.abort();
   await new Promise(resolve => setImmediate(resolve));
-  expect(detach).toHaveBeenCalledOnce();
+  expect(detach).not.toHaveBeenCalled();
   expect(sendStream).toHaveBeenCalledTimes(1);
 });
 
@@ -103,4 +104,39 @@ it("rejects a PTY open that crosses revocation instead of retaining its viewer b
   outgoing.abort();
   release.resolve();
   await expect(pending).rejects.toThrow();
+});
+
+it("keeps a revoked shell silent on both raw and envelope transports until an authorized snapshot", async () => {
+  let emit!: (data: string) => void;
+  let exit!: (event: { exitCode: number }) => void;
+  const sendNotification = vi.fn(() => true);
+  const service = new FederationPtyService({
+    resolveThreadCwd: async () => "/",
+    sendNotification,
+    spawnPty: async () => ({
+      cwd: "/", shell: { file: "sh", args: [] },
+      pty: {
+        write() {}, resize() {}, pause() {}, resume() {}, kill() { exit({ exitCode: 0 }); },
+        onData(listener) { emit = listener; return { dispose() {} }; },
+        onExit(listener) { exit = listener; return { dispose() {} }; },
+      },
+    }),
+  });
+  onTestFinished(() => service.disposeAll());
+  const first = fixture(64n, 0n, service);
+  const { sessionId } = await first.app.openRaw("peer", { ...request, pwf3StreamId: 1 });
+  emit("before");
+  await new Promise(resolve => setImmediate(resolve));
+  expect(first.sendStream).toHaveBeenCalledOnce();
+  first.incoming.abort();
+  sendNotification.mockClear();
+  emit("revoked");
+  await new Promise(resolve => setImmediate(resolve));
+  expect(first.sendStream).toHaveBeenCalledOnce();
+  expect(sendNotification).not.toHaveBeenCalled();
+  const next = fixture(64n, 0n, service);
+  await next.app.openRaw("peer", { sessionId, pwf3StreamId: 3 });
+  emit("resumed");
+  await new Promise(resolve => setImmediate(resolve));
+  expect(next.sendStream).toHaveBeenCalledOnce();
 });

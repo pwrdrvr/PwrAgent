@@ -125,10 +125,12 @@ export class ResourceRpc {
     this.pending.set(session, calls);
     const reply = Promise.withResolvers<Pwf3Frame>();
     const cancel = () => reply.reject(Object.assign(new Error("Resource cancelled"), { code: E.ERR_CANCELLED }));
-    const closed = () => reply.reject(new Error("Resource disconnected"));
+    const closed = () => reply.reject(Object.assign(new Error("Resource disconnected"), {
+      code: session.closeCode ?? E.ERR_PEER_DISCONNECTED,
+    }));
     calls.set(id, reply.resolve);
-    signal.addEventListener("abort", cancel, { once: true });
     session.signal.addEventListener("abort", closed, { once: true });
+    if (signal !== session.signal) signal.addEventListener("abort", cancel, { once: true });
     try {
       session.request(id, call.method, budget, call.params, signal, outgoingRoute(session, route));
       const frame = await reply.promise;

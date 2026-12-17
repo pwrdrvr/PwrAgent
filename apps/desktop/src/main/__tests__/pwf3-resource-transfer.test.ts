@@ -282,3 +282,13 @@ it("reports expiry without allowing publication or re-open", async () => {
     vi.useRealTimers();
   }
 });
+
+it("reports a downstream disconnect while a relay awaits the commit receipt", async () => {
+  const { resources, links } = await topology(2);
+  const { ref } = await resources.prepare("owner", metadata());
+  await resources.upload(ref, data);
+  const { client, server } = links[1];
+  vi.spyOn(server, "send").mockImplementationOnce(() => client.close());
+  await expect(resources.commit(ref)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
+  expect(links[0].client.signal.aborted).toBe(false);
+});

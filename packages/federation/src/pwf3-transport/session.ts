@@ -224,6 +224,15 @@ export class Session {
     return { signal, release: () => this.bulk.delete(streamId) };
   }
 
+  // Grants can only narrow. Retain only bindings live at revocation, keyed
+  // by both ID and protocol so a stale PTY cannot authorize a TCP frame.
+  private readonly retiredDirect = new Map<number, bigint>();
+
+  retireDirectStream(scope: bigint, streamId: number) {
+    if (this.closed || !this.options.directionalStreams || streamId <= 0 || streamId >= 0x40000000) return;
+    this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
+  }
+
   streamSignal(scope: bigint, streamId = 0) {
     const reverse = reverseRelay(streamId)
       || (!!this.options.directionalStreams && streamId !== 0 && streamId % 2 === 0);
@@ -764,8 +773,12 @@ export class Session {
       } else if (lane === 4) {
         const signal = this.streamSignal(scope, streamId);
         if (!this.realtimeAllowed(scope)) return this.close(E.ERR_PROFILE_UNSUPPORTED);
-        // A relay can still have bytes in flight when a renewal retires its binding.
-        if (signal.aborted) return streamId >= 0x40000000 ? undefined : this.close(E.ERR_SCOPE_DENIED);
+        if (signal.aborted) {
+          // Delayed data and close frames can cross a grant renewal. TCP_OPEN
+          // always requests a new binding, even if it reuses a retired ID.
+          if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
+          return this.close(E.ERR_SCOPE_DENIED);
+        }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
       return this.options.handle(frame, this.dataSignal(scope), this);

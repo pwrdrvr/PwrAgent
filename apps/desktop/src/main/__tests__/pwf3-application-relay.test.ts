@@ -28,7 +28,8 @@ function relay() {
     routing: { local: "owner", revoked: () => false, source: () => grants },
     dependencies: async () => [{
       id: "dep", mode: "all", onFailure: "wait", conditions: [
-        { threadId: "a", backend: "codex" }, { threadId: "", subject: "operator" }, { threadId: "a", backend: "claude" },
+        { threadId: "a", backend: "codex" }, { threadId: "", subject: "operator" },
+        { threadId: "remote", backend: "codex", target: { scope: "remote", instanceId: "other" } }, { threadId: "a", backend: "claude" },
       ],
     }],
     todos: async () => {
@@ -126,7 +127,7 @@ it("evicts the least recently read routed viewer without rebuilding a hot list",
   expect(work.rows).toBe(18);
 });
 
-it("pages each thread prerequisite as a distinct native edge of the same dependency", async () => {
+it("pages each owner-local prerequisite as a distinct native edge of the same dependency", async () => {
   const { publish, read, grant } = relay();
   publish(1);
   grant(["thread_navigation", "turn_control"]);

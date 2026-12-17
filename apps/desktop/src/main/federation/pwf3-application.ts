@@ -55,6 +55,14 @@ function entry(peer: FederationPeerSummary) {
     coreFeatures: 0n, statusFlags: peer.status === "connected" ? 1 : 0 };
 }
 
+// Clearing rawOutput makes the PTY service fall back to envelope delivery.
+// Leave an inert sink until snapshot replaces it, releasing the old transport.
+type RawWriter = NonNullable<Parameters<FederationPtyService["open"]>[2]>;
+function rawSink(write: RawWriter | undefined) {
+  const send: RawWriter = (...args) => write?.(...args);
+  return { send, mute: () => { write = undefined; } };
+}
+
 // Each routed viewer can pin a list projection while its immutable index is live.
 // Detail snapshots additionally share the process-wide retained byte budget.
 const maxRelayViewers = 16;
@@ -74,7 +82,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     receivers: Map<number, { receive(bytes: Buffer): void | Promise<void>; close(): void }>;
     revisions: CollectionRevisions;
     viewers: Map<string, { mask: bigint; grants: Set<FederationCapability>; owner: LiveCollections }>;
-    terminals: Map<number, { id: string; detach?: () => void }>;
+    terminals: Map<number, { id: string; detach?: (exited?: boolean) => void }>;
     outputs: Map<number, Output>;
     viewerStreams: Map<string, number>;
     ownerStreams: Map<string, number>;
@@ -249,6 +257,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (signal.aborted) return tunnel.close();
       tunnels.set(streamId, tunnel);
       const close = () => {
+        if (signal.aborted) session.retireDirectStream(128n, streamId);
         tunnels.delete(streamId);
         tunnel.close();
       };
@@ -367,7 +376,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("turn_control");
         const dependencies = await host.dependencies(peer, thread);
         return dependencies.flatMap(({ id, mode, onFailure, conditions }) =>
-          conditions.flatMap(({ threadId, backend }) => threadId
+          // The native prerequisite key is owner-local and cannot name a remote target.
+          conditions.flatMap(({ threadId, backend, target }) => threadId && !target
             ? [{ id: JSON.stringify([id, threadId, backend]), mode, onFailure }] : []));
       },
     }, revisions, peer + "/edges");
@@ -413,7 +423,23 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
       () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5));
-    const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
+    const pool = getDesktopNavigationQueryPool();
+    const navigation = new Pwf3NavigationBridge(session, {
+      readPwf3: (...args) => pool.readPwf3(...args),
+      readCollection(request, sources, ...args) {
+        // The bridge caches one projection for both legacy and native reads.
+        // Only native snapshots use the epoch of this session's Control publisher.
+        const id = Pwf3CollectionId.PEER_DIRECTORY;
+        if (request.collection_id === id && registeredProjection(request)) {
+          const project = sources[id];
+          sources = { ...sources, [id]: scope => {
+            const snapshot = project(scope);
+            return snapshot.epoch === undefined ? { ...snapshot, epoch: directory.epoch } : snapshot;
+          } };
+        }
+        return pool.readCollection(request, sources, ...args);
+      },
+    }, owner,
       () => session.allocateRpcId(), directory);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
@@ -457,7 +483,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       grant.removeEventListener("abort", close);
       return receivers.delete(streamId);
     };
-    const close = () => { if (remove()) closed?.(); };
+    const close = () => {
+      if (grant.aborted) session.retireDirectStream(128n, streamId);
+      if (remove()) closed?.();
+    };
     receivers.set(streamId, { receive, close });
     grant.addEventListener("abort", close, { once: true });
     try {
@@ -549,14 +578,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const stream = index.get(key);
       if (stream === undefined) return;
       index.delete(key);
-      realtime.stop(session, stream);
       if (side === "owner") {
-        state.terminals.get(stream)?.detach?.();
+        state.terminals.get(stream)?.detach?.(true);
         state.terminals.delete(stream);
       } else {
         state.outputs.get(stream)?.dispose();
         state.outputs.delete(stream);
       }
+      realtime.stop(session, stream);
     },
     async openRaw(peer: string, request: FederationPtyOpenRequest | FederationPtyCloseRequest, via = peer) {
       const session = byPeer.get(via);
@@ -571,7 +600,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       terminals.set(streamId, { id: "" });
       let writing = Promise.resolve();
       try {
-        const send: NonNullable<Parameters<typeof service.open>[2]> = (_id, seq, bytes) => {
+        const { send, mute } = rawSink((_id, seq, bytes) => {
           writing = writing.then(async () => {
             if (grant.aborted || !terminals.has(streamId) || !realtime.owns(session, streamId, peer)
               || !(session.receiveScopes & 64n) || !host.full(peer) || !host.permissions().remoteShells) return;
@@ -581,7 +610,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             payload.set(bytes, 8);
             await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload });
           }).catch(() => { if (!grant.aborted) session.close(); });
-        };
+        });
         const result = "sessionId" in request ? await service.snapshot(peer, request, send) : await service.open(peer, request, send);
         const key = terminalKey(peer, result.sessionId);
         const revoke = () => {
@@ -589,9 +618,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           terminals.delete(streamId);
           detach();
         };
-        const detach = () => {
+        const detach = (exited = false) => {
           grant.removeEventListener("abort", revoke);
-          service.detachRawOutput(peer, result.sessionId, send);
+          if (grant.aborted) session.retireDirectStream(64n, streamId);
+          mute();
+          if (exited) service.detachRawOutput(peer, result.sessionId, send);
         };
         if (grant.aborted || !terminals.has(streamId)) detach();
         grant.throwIfAborted();
@@ -639,6 +670,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         const grant = session.streamSignal(64n, streamId);
         grant.throwIfAborted();
         const revoke = () => {
+          session.retireDirectStream(64n, streamId);
           if (output.id && lookup(output.id) === streamId) viewerStreams.delete(terminalKey(peer, output.id));
           outputs.delete(streamId);
         };
