@@ -73,6 +73,7 @@ vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
     onEvent: () => () => {},
     submitTurn: mocks.submit,
+    getTurnError: () => undefined,
     materializeDirectoryLaunchpad: async (_request: unknown, options: { resolveInput: () => Promise<unknown[]> }) => {
       const input = await options.resolveInput();
       expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Start/) }]);
