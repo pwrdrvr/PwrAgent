@@ -28,6 +28,7 @@ export interface SubscriptionView<S, T> extends SubscriptionTarget {
 export class NativeSubscriptionClient<S, T> {
   private applied?: Snapshot<S>;
   private task?: AbortController;
+  private session?: Session;
   private invalid = false;
   private readonly target: SubscriptionTarget;
 
@@ -39,7 +40,10 @@ export class NativeSubscriptionClient<S, T> {
   get current() { return structuredClone(this.applied); }
   get cursor(): ReplayCursor | undefined { return this.applied && { ...this.applied.cursor }; }
 
+  watching(session: Session) { return this.session === session && !session.signal.aborted; }
+
   suspend() {
+    this.session = undefined;
     this.task?.abort();
     this.task = undefined;
   }
@@ -48,6 +52,7 @@ export class NativeSubscriptionClient<S, T> {
   // Never wait on Lane 2 from the ordered Lane 3 delivery queue.
   async resume(session: Session) {
     this.suspend();
+    this.session = session;
     const task = this.task = new AbortController();
     const { signal } = task;
     const { owner, topic, scope } = this.target;
@@ -129,9 +134,8 @@ export class MobileTranscripts<S, T> {
       view = this.create(owner, thread);
       this.views.set(id, view);
     }
-    const warm = this.policy.liveTranscriptsLru.some(entry => key(entry) === id);
     this.policy = selection.policy;
-    if (!warm) await view.resume(session);
+    if (!view.watching(session)) await view.resume(session);
     return view;
   }
 

@@ -314,3 +314,24 @@ it("filters events.subscribe by topic and refuses a different lifecycle owner", 
   await tick();
   expect(decodeValue(reset, eventFields(hop.received.at(-1)!)).reasonCode).toBe(E.ERR_SCOPE_DENIED);
 });
+
+it("moves a warm transcript to a replacement session using its applied cursor", async () => {
+  const owner = router("A");
+  const source = log();
+  owner.register("phone:C", target, source);
+  const old = link("C", "A", owner);
+  const replacement = link("C", "A", owner);
+  const { view, read } = transcript(source);
+  const mobile = new MobileTranscripts(2, () => view);
+  await tick();
+  await mobile.select(old.client, "A", thread);
+  source.append(turn("first"));
+  await tick();
+  old.client.close();
+  old.server.close();
+  source.append(turn("missed"));
+  await mobile.select(replacement.client, "A", thread);
+  await tick();
+  expect(view.current).toEqual(source.snapshot());
+  expect(read).toHaveBeenCalledTimes(1);
+});
