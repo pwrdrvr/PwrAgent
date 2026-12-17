@@ -679,7 +679,7 @@ describe("queued-steer and compaction dispatch races", () => {
     expect(steeredPrompts).toEqual([]);
   });
 
-  it.each(["automation", "composer", "provider rejection", "queued rejection", "RPC admission"] as const)("queues a Codex steer through compact completion (%s)", async (source) => {
+  async function codexSteerFixture() {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/resume", "turn/start", "turn/steer", "thread/compact/start"] },
       threads: [{
@@ -698,6 +698,47 @@ describe("queued-steer and compaction dispatch races", () => {
     registries.push(registry);
     await discoverCodexBackendForTest(registry);
 
+    return { registry, codexClient };
+  }
+
+  it.each(["initial admission", "RPC admission", "late rejection"] as const)(
+    "refuses a stale Codex steer when a replacement turn compacts at %s",
+    async (phase) => {
+      const { registry, codexClient } = await codexSteerFixture();
+      const target = { backend: "codex" as const, threadId: SESSION_ID };
+      const start = async (id: string) => {
+        await codexClient.emit({
+          method: "turn/started",
+          params: { threadId: SESSION_ID, turn: { id, status: "inProgress", output: [] } },
+        });
+      };
+      const replace = async () => {
+        await completeTurn(registry, "codex", SESSION_ID, "old");
+        await start("replacement");
+        registry.setThreadAutoCompactionReader(() => ({
+          threadId: SESSION_ID, phase: "compacting", turnId: "replacement", via: "start",
+        }));
+      };
+      await start("old");
+      if (phase === "initial admission") await replace();
+      const rpc = vi.fn(async () => ({ threadId: SESSION_ID, turnId: "old" }));
+      vi.spyOn(codexClient, "steerTurn").mockImplementationOnce(async (params) => {
+        await replace();
+        if (phase === "late rejection") throw new Error("cannot steer a compact turn");
+        const { admitSteer } = params as { admitSteer?: (submit: typeof rpc) => ReturnType<typeof rpc> };
+        return admitSteer ? admitSteer(rpc) : rpc();
+      });
+      await expect(registry.steerTurn({
+        ...target, expectedTurnId: "old", requestId: "old-request",
+        input: [{ type: "text", text: "Only for the original turn" }],
+      })).rejects.toThrow(/expected active turn id .*old.*found .*replacement/);
+      expect(rpc).not.toHaveBeenCalled();
+      expect(registryTurnQueue(registry).getQueuedEntries(target)).toEqual([]);
+    },
+  );
+
+  it.each(["automation", "composer", "provider rejection", "queued rejection", "RPC admission"] as const)("queues a Codex steer through compact completion (%s)", async (source) => {
+    const { registry, codexClient } = await codexSteerFixture();
     const startedFollowUps: string[] = [];
     vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
       startedFollowUps.push(
@@ -738,6 +779,14 @@ describe("queued-steer and compaction dispatch races", () => {
       expect(registry.isActiveTurnCompacting(target)).toBe(true);
     }
 
+    const settings = {
+      executionMode: "default" as const,
+      collaborationMode: { mode: "plan" as const },
+      model: "gpt-5",
+      serviceTier: "priority",
+      reasoningEffort: "high",
+      fastMode: true,
+    };
     const input = [{ type: "text" as const, text: "After Codex compact" }];
     if (source === "automation" || source === "queued rejection") {
       const submitted = await registry.submitTurnIfIdle({
@@ -749,10 +798,14 @@ describe("queued-steer and compaction dispatch races", () => {
       });
       expect(submitted.status).toBe("queued");
     } else {
-      const request = { ...target, input, expectedTurnId: turnId, requestId: "composer" };
+      const request = {
+        ...target, input, expectedTurnId: turnId, requestId: "composer",
+        fallback: { displayText: input[0].text, turn: { ...settings, input } },
+      };
       const receipt = await registry.steerTurn(request);
       expect(receipt).toMatchObject({ disposition: "queued", queueEntryId: expect.any(String) });
       expect(await registry.steerTurn(request)).toEqual(receipt);
+      expect(registryTurnQueue(registry).getQueuedEntries(target)).toMatchObject([{ ...settings, input }]);
     }
 
     await drainQueueTicks();

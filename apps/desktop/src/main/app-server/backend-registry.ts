@@ -17081,8 +17081,8 @@ export class DesktopBackendRegistry {
     return params;
   }
 
-  private assertExpectedAcpSteerTurn(params: {
-    backend: AcpBackendId;
+  private assertExpectedSteerTurn(params: {
+    backend: AppServerBackendKind;
     threadId: string;
     expectedTurnId: string;
   }): void {
@@ -18166,6 +18166,13 @@ export class DesktopBackendRegistry {
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
 
+  private isCodexSteerTargetCompacting(request: SteerTurnRequest): boolean {
+    if (!this.isActiveTurnCompacting(request)) return false;
+    // A different turn's compact must take the stale-target fallback.
+    this.assertExpectedSteerTurn(request);
+    return true;
+  }
+
   private readonly threadSteerSubmission = new ThreadSteerSubmissionLifecycle({
     assertUnlocked: async (request) => {
       if (this.compactionRecoveryAdmissions.has(request.requestId)) {
@@ -18175,12 +18182,11 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
-    isCodexCompacting: (request) => this.isActiveTurnCompacting(request),
+    isCodexCompacting: (request) => this.isCodexSteerTargetCompacting(request),
     isQueueDispatch: (request) => this.threadTurnQueue.isAdmittedEntry(request.requestId),
     recordCompactTurn: (request) => {
-      if (this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId) {
-        this.rejectedCodexCompactTurns.set(request.threadId, request.expectedTurnId);
-      }
+      this.assertExpectedSteerTurn(request);
+      this.rejectedCodexCompactTurns.set(request.threadId, request.expectedTurnId);
     },
     canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
     isQuotaHeld: (request) => isAcpBackendId(request.backend)
@@ -18190,8 +18196,8 @@ export class DesktopBackendRegistry {
     queue: async (params, messageOrigin, origin) => {
       // Recovery belongs only to the compacted assignment, never a later turn.
       if (messageOrigin?.systemReason === "compaction-recovery") throw new CompactionRecoveryRevoked();
-      // A compact can end while the RPC is in flight. Always admit the
-      // deferred Codex steer to the FIFO before attempting a fresh start.
+      // Only take composer settings. The steer owns its input and origin.
+      const settings = params.backend === "codex" ? params.fallback?.turn : undefined;
       const queued = await this.admitThreadAttachments(
         { backend: params.backend, threadId: params.threadId, input: params.input },
         (input, onAdmission) => this.threadTurnQueue.submitSteer({
@@ -18200,6 +18206,14 @@ export class DesktopBackendRegistry {
           input,
           messageOrigin,
           origin,
+          ...(settings ? {
+            executionMode: settings.executionMode,
+            collaborationMode: settings.collaborationMode,
+            model: settings.model,
+            reasoningEffort: settings.reasoningEffort,
+            serviceTier: settings.serviceTier,
+            fastMode: settings.fastMode,
+          } : {}),
         }, { onAdmission, deferStart: params.backend === "codex" }),
       );
       return queued.entry;
@@ -18259,7 +18273,7 @@ export class DesktopBackendRegistry {
       submit: () => this.acpSessionPromptLocks.run(
         executionModeQueueKey(acpBackend, params.threadId),
         async () => {
-          this.assertExpectedAcpSteerTurn({
+          this.assertExpectedSteerTurn({
             backend: acpBackend,
             threadId: params.threadId,
             expectedTurnId: params.expectedTurnId,
@@ -18320,7 +18334,7 @@ export class DesktopBackendRegistry {
           throw new Error("Selected backend does not support turn/steer");
         }
         const checkCompaction = () => {
-          if (this.isActiveTurnCompacting(params)) throw new CompactTurnSteerDeferred();
+          if (this.isCodexSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
         };
         if (messageOrigin?.systemReason !== "compaction-recovery") checkCompaction();
         return await client.steerTurn({
