@@ -1,4 +1,5 @@
 import { dial, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
 import { CloudflareAccessRefusedError } from "../federation/cloudflare-access-oauth";
 import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
@@ -196,11 +197,23 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
         expect(store.getPeer("client_one")?.pinnedPublicKeyPem).toBe(peer.publicKeyPem);
       }
       if (scenario === "auto") {
-        const resolve = vi.fn();
-        const verify = vi.fn(async () => true);
-        Object.assign(runtime, { cloudflareVerificationTargetCache: { resolve }, cloudflareJwtVerifier: { verify } });
-        for (const [proxied, ready] of [[true, false], [true, true], [false, false]] as const) {
-          resolve.mockResolvedValue(ready ? { applicationAud: "app", teamDomain: "team.cloudflareaccess.com" } : undefined);
+        for (const [proxied, ready, rotate] of [
+          [true, false, false], [true, true, false], [false, false, false], [true, true, true],
+        ] as const) {
+          let version = 0;
+          const cache = new CloudflareAccessVerificationTargetCache({
+            getVersion: () => version,
+            loadSetup: async () => ready ? {
+              version: 1, accountId: "account", zoneId: "zone", zoneName: "example.com", hostname: "edge.example.com",
+              listenPort: 47830, name: "gateway", verifier: { id: "v", label: "v", expiresAt: "", revoked: false },
+              clients: [], dnsId: "dns", applicationId: "app", applicationAud: "app", teamDomain: "team.cloudflareaccess.com",
+            } : undefined,
+          });
+          const verify = vi.fn(async () => {
+            if (rotate) version++;
+            return true;
+          });
+          Object.assign(runtime, { cloudflareVerificationTargetCache: cache, cloudflareJwtVerifier: { verify } });
           const link = await connectFederationClient({
             url: runtime.listenUrl, mode: "reconnect", gatewayInstanceId: "gateway_one", gatewayPublicKeyPem: keys.publicKeyPem,
             peerInstanceId: "client_one", ...peer, capabilities: ["remote_window", "pwf3_ready_v1"],
@@ -208,7 +221,8 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
             headers: proxied ? { "cf-ray": "edge", "cf-access-jwt-assertion": "fixture" } : undefined,
           });
           link.close();
-          expect(link.capabilities.includes("pwf3_ready_v1"), JSON.stringify({ proxied, ready })).toBe(!proxied || ready);
+          expect(link.capabilities.includes("pwf3_ready_v1"), JSON.stringify({ proxied, ready, rotate }))
+            .toBe(!proxied || (ready && !rotate));
         }
       }
     } finally {

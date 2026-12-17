@@ -654,3 +654,30 @@ describe("Cloudflare API failure reporting", () => {
       .rejects.toThrow("Cloudflare API returned HTTP 502. Check token permissions and account access.");
   });
 });
+
+it.each(["save", "clear", "invalidate"] as const)("isolates concurrent verification reads across %s", async change => {
+  let version = 0;
+  const old = Promise.withResolvers<CloudflareSetupState>();
+  const target = (applicationAud: string): CloudflareSetupState => ({
+    version: 1, accountId: "account", zoneId: "zone", zoneName: "example.com", hostname: "edge.example.com",
+    listenPort: 47830, name: "gateway", verifier: { id: "v", label: "v", expiresAt: "", revoked: false },
+    clients: [], dnsId: "dns", applicationId: "app", teamDomain: "team.cloudflareaccess.com", applicationAud,
+  });
+  const next = change === "clear" ? undefined : target("new");
+  const loadSetup = vi.fn(async () => next).mockImplementationOnce(() => old.promise);
+  const cache = new CloudflareAccessVerificationTargetCache({ loadSetup, getVersion: () => version });
+  const first = cache.resolve();
+  if (change === "invalidate") cache.invalidate();
+  else version++;
+  const burst = Promise.all([cache.resolve(), cache.resolve()]);
+  // Finish the superseded disk read last. Neither the original caller nor
+  // a new caller may use the old target or revive it for the next request.
+  expect(loadSetup).toHaveBeenCalledTimes(2);
+  const [a, b] = await burst;
+  old.resolve(target("old"));
+  const latest = next?.applicationAud;
+  expect({
+    superseded: (await first)?.applicationAud, burst: [a?.applicationAud, b?.applicationAud],
+    cached: (await cache.resolve())?.applicationAud, reads: loadSetup.mock.calls.length,
+  }).toEqual({ superseded: undefined, burst: [latest, latest], cached: latest, reads: 2 });
+});

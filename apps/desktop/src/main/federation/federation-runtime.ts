@@ -6464,11 +6464,14 @@ export class DesktopFederationRuntime {
           if (cfg.cloudflareGatewayEnabled === false) return false;
           const target = await this.cloudflareVerificationTargetCache.resolve();
           if (!target) return undefined;
-          return await this.cloudflareJwtVerifier.verify({
+          const verified = await this.cloudflareJwtVerifier.verify({
             token,
             expectedAud: target.applicationAud,
             teamDomain: target.teamDomain,
           });
+          // JWKS resolution can overlap a setup change. A stale verdict
+          // cannot authorize ingress or invalidate the client's OAuth grant.
+          return this.cloudflareVerificationTargetCache.isCurrent(target) ? verified : undefined;
         },
         store: this.store(),
         noiseStatic,
