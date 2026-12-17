@@ -116,7 +116,6 @@ export type FederatedThreadTodoPeer = {
 export class FederatedThreadTodoService {
   constructor(private readonly options: {
     local: Operations;
-    containedOutpost?: (owner: string) => boolean;
     startReviewedProposal?: (todo: ThreadTodo, request: RunThreadTodoActionRequest) => Promise<ThreadTodoStartedThread>;
     remote: ThreadTodoRemoteRequest;
     peerLabel?: (instanceId: string) => string;
@@ -151,7 +150,7 @@ export class FederatedThreadTodoService {
         request.status = "dismissed";
       }
       if (operation === "runAction" && request.startOnInstanceId && !request.messageTarget
-        && this.options.containedOutpost?.(target.instanceId)) {
+        && request.startThroughViewer === true) {
         const start = this.options.startReviewedProposal;
         if (!start) throw new Error("This viewer cannot start a thread.");
         const run = request as RunThreadTodoActionRequest;

@@ -95,7 +95,7 @@ describe.skipIf(process.platform === "win32")("the E2E Outpost's real Codex prot
       expect(mounted.todos.find((todo) => todo.title === "Checklist")).toMatchObject({
         ...ref, federationTarget: target, items: [{ text: "Read" }, { text: "Verify" }],
       });
-      expect(mounted.todos.find((todo) => todo.title === "Proposal")).toMatchObject({ ...ref, federationTarget: target, action });
+      expect(mounted.todos.find((todo) => todo.title === "Proposal")).toMatchObject({ ...ref, federationTarget: target, action, dispatchDefaults: { startThroughViewer: true } });
       const panel = await viewer.snapshot(target);
       expect(panel.todos.map((todo) => todo.id)).toEqual(mounted.todos.map((todo) => todo.id));
       const denied = await outpost.enrollViewer(["thread_navigation"]);

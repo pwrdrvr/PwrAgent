@@ -276,11 +276,11 @@ describe("To-do federation protocol", () => {
       : { todo: { ...proposal, startedThread: request.started, status: "done" } });
     const viewer = new FederatedThreadTodoService({
       local, remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
-      containedOutpost: (owner) => owner === target.instanceId, startReviewedProposal: launch,
+      startReviewedProposal: launch,
     });
     const modelSettings = { backend: "codex" as const, model: "fixture-model", reasoningEffort: "high" };
     const id = "remote-todo:peer:same-card";
-    const request = { startOnInstanceId: "viewer", modelSettings, seenPrompt: "Inspect" };
+    const request = { startThroughViewer: true as const, startOnInstanceId: "viewer", modelSettings, seenPrompt: "Inspect" };
     const result = await viewer.request("runAction", { ...request, id });
     expect(launch).toHaveBeenCalledExactlyOnceWith({ ...proposal, id, federationTarget: target }, { ...request, id: card.id });
     expect(remote).toHaveBeenLastCalledWith(target, "viewerStart", {

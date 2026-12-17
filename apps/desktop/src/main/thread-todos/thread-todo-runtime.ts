@@ -1,3 +1,5 @@
+import { getOptionalOwnerHostServices } from "../owner-host";
+import { localMemberRole } from "../member-containment";
 import { randomUUID } from "node:crypto";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { assertMergeNotHeld } from "../app-server/thread-dependency-merge-hold";
@@ -479,6 +481,8 @@ export function installThreadTodoRuntime(params: {
     };
     return {
       thread: { backend: thread.backend, model: settings.model, reasoningEffort: settings.reasoningEffort },
+      ...(getOptionalOwnerHostServices()?.runtimePolicy && localMemberRole() === "contained"
+        ? { startThroughViewer: true as const } : {}),
       ...(Object.keys(threadSpeed).length > 0 ? { threadSpeed } : {}),
       ...(settings.parentThread ? { threadParent: settings.parentThread } : {}),
       threadExecutionMode: settings.executionMode,

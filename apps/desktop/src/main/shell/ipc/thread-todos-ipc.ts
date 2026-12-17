@@ -126,7 +126,6 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
 
   const service = new FederatedThreadTodoService({
     local: localThreadTodoOperations,
-    containedOutpost: (id) => runtime.listFactoryPlacementPeers().some((peer) => peer.instanceId === id && peer.isContainedOutpost),
     startReviewedProposal: (todo, request) => getThreadTodoService().startReviewedProposal(todo, request),
     remote: (target, operation, request) => runtime.requestThreadTodoOperation(target, operation, request),
     peerLabel: (id) => runtime.peerErrorLabel(id),
