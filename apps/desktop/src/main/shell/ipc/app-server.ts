@@ -14,7 +14,7 @@ import { AGENT_MEMORY_CHANNEL, AGENT_PRESETS_CHANNEL } from "../../../shared/ipc
 import type { ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import { manageDesktopAgentPresets } from "../../storage/desktop-agent-presets";
 import type { OwnerNavigationRequest } from "../../../shared/owner-request";
-import { LocalOwnerNavigationTransport } from "../../federation/local-owner-navigation-transport";
+import { ownerNavigationTransport } from "./navigation-reads";
 
 
 
@@ -405,12 +405,6 @@ function isProjectProofCoordinate(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 128;
 }
 
-const ownerNavigationTransport = new LocalOwnerNavigationTransport({
-  getNavigationQueryPage: (request, options) => appServerService.getNavigationQueryWirePage(request, options?.localConsumerId),
-  getNavigationSelectedDetail: (request, options) => appServerService.getNavigationSelectedDetail(request, options?.localConsumerId),
-  getNavigationQueueProjection: (request, options) => appServerService.getNavigationQueueProjection(request, options?.localConsumerId),
-  getNavigationLaunchpadConfig: (request, options) => appServerService.getNavigationLaunchpadConfig(request, options?.localConsumerId),
-});
 const navigationAttentionViewLeases = new NavigationAttentionViewLeases((request) => appServerService.releaseNavigationAttentionView(request));
 
 /** Sender ids that already have a destroyed-listener reaping their PR focus. */

@@ -71,6 +71,18 @@ export function scopeDesktopApiToFederationTarget(
 
   return {
     ...desktopApi,
+    getNavigationQueryPage: desktopApi.getNavigationQueryPage
+      ? (request, consumer) => desktopApi.getNavigationQueryPage!(
+          { ...request, federationTarget: request.federationTarget ?? federationTarget }, consumer)
+      : undefined,
+    getNavigationSelectedDetail: desktopApi.getNavigationSelectedDetail
+      ? (request, consumer) => desktopApi.getNavigationSelectedDetail!(
+          { ...request, federationTarget: request.federationTarget ?? federationTarget }, consumer)
+      : undefined,
+    getNavigationQueueProjection: desktopApi.getNavigationQueueProjection
+      ? (request, consumer) => desktopApi.getNavigationQueueProjection!(
+          { ...request, federationTarget: request.federationTarget ?? federationTarget }, consumer)
+      : undefined,
     setThreadAgent: setThreadAgent
       ? async (request) => await setThreadAgent({ ...request, federationTarget })
       : undefined,
