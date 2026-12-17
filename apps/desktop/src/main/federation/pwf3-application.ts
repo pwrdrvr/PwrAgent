@@ -7,6 +7,7 @@ import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { FederationBlobChunkEnvelope, FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
@@ -35,7 +36,7 @@ interface Host {
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   todos: AuthorizedInventory["todos"];
-  dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => ReturnType<AuthorizedInventory["dependencies"]>;
+  dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => Promise<readonly ThreadDependency[]>;
   commit(peer: string, envelope: FederationBlobChunkEnvelope,
     forwardBlob: (hop: string, envelope: FederationBlobChunkEnvelope) => Promise<void>): Promise<void>;
   connected(connection: FederationGatewayConnection): void;
@@ -369,8 +370,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("turn_control");
         const dependencies = await host.dependencies(peer, thread);
         for (const dependency of dependencies) {
-          const { conditions } = dependency as import("@pwragent/shared/contracts/thread-dependencies").ThreadDependency;
-          const target = conditions?.find(condition => condition.threadId);
+          const target = dependency.conditions.find(condition => condition.threadId);
           if (!target) continue;
           prerequisites.set(dependency.id, tuple(target.threadId, target.backend));
           if (prerequisites.size > 4096) prerequisites.delete(prerequisites.keys().next().value!);
@@ -683,6 +683,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         ack: request => legacy().ack(request),
         async input(request) {
           const streamId = lookup(request.sessionId);
+          if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().input(request);
           const bytes = Buffer.from(request.dataBase64, "base64");
           await writeRealtime(streamId, 1, (async function* () { yield bytes; })(),
@@ -690,6 +691,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         },
         async resize(request) {
           const streamId = lookup(request.sessionId);
+          if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().resize(request);
           await session.sendStream(resize(streamId, request.cols, request.rows));
         },

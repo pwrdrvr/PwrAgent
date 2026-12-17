@@ -207,6 +207,14 @@ export class Session {
   // directions, including downloads on a read-only link.
   private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal }>();
 
+  allocateBulkId() {
+    // Keep native bindings clear of the compatibility stream allocator
+    // and of simultaneous opens in the other direction.
+    const id = this.allocateRpcId() * 2 + Number(!!this.client);
+    if (id >= 0x40000000) throw flow;
+    return 0x40000000 + id;
+  }
+
   bindBulk(streamId: number, scope: bigint, incoming: boolean) {
     if (this.closed || this.bulk.has(streamId) || this.bulk.size >= 8
       || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");

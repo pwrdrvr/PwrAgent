@@ -77,12 +77,6 @@ function value<T>(result: Pwf3IpcResult<T>) {
   return result.ok ? result.value : fail(result.error.code);
 }
 
-function streamId(session: Session) {
-  const id = session.allocateRpcId();
-  if (id >= 0x40000000) fail(E.ERR_OVERLOADED_BUSY);
-  return 0x40000000 + id;
-}
-
 async function readSource({ selector, target, purpose }: Download): Promise<Source> {
   if (target.kind !== "thread" || !("path" in selector) || purpose === "transcriptMedia"
     || !isAppServerBackendKind(target.thread.backend) || !path.isAbsolute(selector.path)) fail();
@@ -123,6 +117,9 @@ export class ResourceRpc {
   private async call(session: Session, call: NativeCall, signal: AbortSignal, route?: CollectionRoute, budget = 30000) {
     signal.throwIfAborted();
     if (!budget) fail(E.ERR_DEADLINE_EXCEEDED);
+    const request = call.request as Prepare | { ref: ResourceRef };
+    const purpose = "ref" in request ? request.ref.purpose : request.purpose;
+    if (!this.host.capabilities(session)?.includes(capability[purpose])) fail();
     const id = session.allocateRpcId();
     const calls = this.pending.get(session) ?? new Map<number, (frame: Pwf3Frame) => void>();
     this.pending.set(session, calls);
@@ -187,12 +184,13 @@ export class ResourceRpc {
 
   private async transfer(ref: ResourceRef, direction: Open["direction"], bytes: Uint8Array, start: number, signal?: AbortSignal) {
     const session = this.next(ref.owner);
-    const id = streamId(session);
+    const id = session.allocateBulkId();
     const open: Open = { ref, direction, streamId: id, verifiedOffset: BigInt(start),
       ...(start && { prefixDigest: hash(bytes.subarray(0, start)) }) };
     const call = value(encodeNativeRequest(session, "resource.open", open));
     const check = () => {
-      if (this.next(ref.owner) !== session || ref.lifetime <= BigInt(Date.now())) fail();
+      if (this.next(ref.owner) !== session || ref.lifetime <= BigInt(Date.now())
+        || !this.host.capabilities(session)?.includes(capability[ref.purpose])) fail();
     };
     const binding = this.blobs.bind(session, id, call.operation.requiredGrantScopes, false, {
       check, start: open.verifiedOffset, length: ref.length,
@@ -291,12 +289,13 @@ export class ResourceRpc {
       return result;
     }
     const request = call.request as Open;
-    const open = { ...request, streamId: streamId(next) };
+    const open = { ...request, streamId: next.allocateBulkId() };
     const outgoing = value(encodeNativeRequest(next, call.method, open));
     const scope = outgoing.operation.requiredGrantScopes;
-    const common = { start: open.verifiedOffset, length: open.ref.length, check() {
+    const common = { start: open.verifiedOffset, length: open.ref.length, check: () => {
       check();
-      if (open.ref.lifetime <= BigInt(Date.now())) fail();
+      if (open.ref.lifetime <= BigInt(Date.now())
+        || !this.host.capabilities(next)?.includes(capability[open.ref.purpose])) fail();
     } };
     const upload = open.direction === "upload";
     const sender = this.blobs.bind(upload ? next : session, upload ? open.streamId : request.streamId, scope, !upload, common);
@@ -367,7 +366,9 @@ export class ResourceRpc {
         }, 30000).unref(),
         timer: setTimeout(() => {
           this.discard(entry, "expired");
-          this.receipts.delete(ref.transferId);
+          // Retain only the bounded identity briefly for resource.status.
+          entry.file = undefined;
+          entry.timer = setTimeout(() => this.receipts.delete(ref.transferId), 30000).unref();
         }, duration).unref(),
       };
       this.reserved -= size - bytes.length;
@@ -397,7 +398,7 @@ export class ResourceRpc {
       authorize();
       if (ref.lifetime <= BigInt(Date.now()) || status.state === "expired") fail(E.ERR_RESOURCE_NOT_FOUND);
     };
-    if (ref.lifetime <= BigInt(Date.now())) {
+    if (status.state === "expired" || ref.lifetime <= BigInt(Date.now())) {
       if (call.method === "resource.status") return { state: "expired", verifiedOffset: 0n };
       fail(E.ERR_RESOURCE_NOT_FOUND);
     }

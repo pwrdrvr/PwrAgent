@@ -259,3 +259,26 @@ it("limits incomplete transfers per authenticated source and releases the slot o
   await resources.abort(refs[0].ref);
   expect((await resources.prepare("owner", metadata())).status.state).toBe("prepared");
 });
+
+it("rejects a new stream when the owner loses the origin capability", async () => {
+  const { resources, links, owner } = await topology(3);
+  const { ref } = await resources.prepare("owner", metadata());
+  owner.grants.splice(owner.grants.indexOf("turn_input_blobs"), 1);
+  await expect(resources.upload(ref, data)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(links.every(link => link.sent.mock.calls.length === 0)).toBe(true);
+});
+
+it("reports expiry without allowing publication or re-open", async () => {
+  const { resources } = await topology(1);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const { ref } = await resources.prepare("owner", { ...metadata(), requestedLifetime: 50n });
+    await resources.upload(ref, data);
+    vi.advanceTimersByTime(51);
+    expect((await resources.status(ref)).state).toBe("expired");
+    await expect(resources.commit(ref)).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    await expect(resources.upload(ref, data)).rejects.toBeDefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});

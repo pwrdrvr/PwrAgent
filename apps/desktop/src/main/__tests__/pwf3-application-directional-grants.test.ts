@@ -85,3 +85,22 @@ it("detaches owner output and drops a queued write when renewal revokes the gran
   expect(detach).toHaveBeenCalledOnce();
   expect(sendStream).toHaveBeenCalledTimes(1);
 });
+
+it("rejects a PTY open that crosses revocation instead of retaining its viewer binding", async () => {
+  const { app, outgoing } = fixture(0n, 64n);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const pty = app.remotePty("peer", () => ({
+    async open() {
+      started.resolve();
+      await release.promise;
+      return { sessionId: "s", cwd: "/", shell: "sh" };
+    },
+    close: vi.fn(), input: vi.fn(), ack: vi.fn(), resize: vi.fn(),
+  }));
+  const pending = pty.open(request);
+  await started.promise;
+  outgoing.abort();
+  release.resolve();
+  await expect(pending).rejects.toThrow();
+});
