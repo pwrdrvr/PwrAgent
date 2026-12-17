@@ -106,6 +106,7 @@ export class Session {
   private deliveries = new Map<string, Promise<void>>();
   private inbound = new Credit();
   private writing = false;
+  private flushScheduled = false;
   private pending = 0;
   private paused = false;
   private closed?: E;
@@ -342,7 +343,11 @@ export class Session {
   }
 
   private scheduleFlush() {
+    // A burst of cancellations and the writer completion share one mux check.
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
     queueMicrotask(() => {
+      this.flushScheduled = false;
       try {
         this.flush();
       } catch (error) {
@@ -462,6 +467,8 @@ export class Session {
       case 10:
         if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
         this.narrow(BigInt(first));
+        // Dropping a blocked request can expose a reply on the same stream ID.
+        this.scheduleFlush();
         break;
       case 9:
         this.close();
