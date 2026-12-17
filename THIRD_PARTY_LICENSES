@@ -1353,7 +1353,7 @@ MIT
 - @upsetjs/venn.js@2.0.0 | https://github.com/upsetjs/venn.js
 - @vladfrangu/async_event_emitter@2.4.7 | https://github.com/vladfrangu/async_event_emitter
 - @xterm/addon-fit@0.12.0-beta.333 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
-- @xterm/addon-search@0.17.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
+- @xterm/addon-search@0.17.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
 - @xterm/addon-serialize@0.15.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
 - @xterm/addon-unicode11@0.10.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-unicode11
 - @xterm/addon-web-links@0.13.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links
@@ -5830,14 +5830,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-@xterm/addon-search@0.17.0-beta.331 (MIT)
+@xterm/addon-search@0.17.0-beta.334 (MIT)
 -----------------------------------------
 
 Applies to:
-- @xterm/addon-search@0.17.0-beta.331 (MIT)
+- @xterm/addon-search@0.17.0-beta.334 (MIT)
 - @xterm/addon-web-links@0.13.0-beta.331 (MIT)
 
-Representative file: @xterm/addon-search@0.17.0-beta.331/LICENSE
+Representative file: @xterm/addon-search@0.17.0-beta.334/LICENSE
 
 Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
