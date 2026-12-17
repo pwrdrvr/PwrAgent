@@ -300,6 +300,17 @@ export function RouteDecisionView(props: { decision: TurnRouteDecision }) {
             <dd>{decision.matchedRules.map(ruleName).join(", ") || "None"}</dd>
           </>
         )}
+        {decision.fallback?.skipped.length ? (
+          <>
+            <dt>Models skipped</dt>
+            <dd>
+              {decision.fallback.skipped.map(({ model, reason }, index) => (
+                <div key={index}>{model} · {reason}</div>
+              ))}
+              {decision.fallback.omitted > 0 ? <div>{decision.fallback.omitted} more skipped</div> : null}
+            </dd>
+          </>
+        ) : null}
       </dl>
       {decision.auditReason === "fallback" ? (
         <p className="settings-row__description">No model was specified. The first compatible lightweight model in the catalog runs.</p>

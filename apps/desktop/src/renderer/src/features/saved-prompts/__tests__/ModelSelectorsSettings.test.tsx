@@ -243,6 +243,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     const { requests } = renderSelectors([], {
       original: { backend: "codex" }, effective: { backend: "codex", model: "gpt-5.5-mini" },
       matchedRuleIds: [], matchedRules: [], diagnostics: [], changed: true, auditReason: "fallback",
+      fallback: { chosen: "gpt-5.5-mini", skipped: [{ model: "gpt-5.5", reason: "Not a lightweight model." }], omitted: 0 },
       selection: {
         selector: "merged-plan", modelSource: "catalog", chosen: [],
         skipped: [{ id: "other", version: 3, fields: ["role"], reason: "mismatch" }],
@@ -259,6 +260,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
       },
     });
     expect(screen.getByText("Lightweight catalog fallback")).toBeInTheDocument();
+    expect(screen.getByText(/gpt-5.5 .*Not a lightweight model/)).toBeInTheDocument();
     expect(screen.getByText(/other .*role/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Dry run role"), { target: { value: "classifier" } });
     expect(screen.queryByText("Lightweight catalog fallback")).not.toBeInTheDocument();

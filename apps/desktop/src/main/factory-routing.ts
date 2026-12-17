@@ -24,6 +24,7 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
     return rule;
   };
   let decision;
+  let snapshot;
   switch (input.action) {
     case "list": break;
     case "delete": {
@@ -40,10 +41,11 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
       break;
     }
     case "preview":
+      snapshot = store.list();
       decision = await service.preview(parseTurnRouteContext(input.context),
-        input.rule === undefined ? undefined : { ...candidate(), version: 0 });
+        input.rule === undefined ? undefined : { ...candidate(), version: 0 }, snapshot);
       break;
     default: throw new Error("Invalid selector action.");
   }
-  return { rules: store.list().filter(rule => rule.match.selector && !rule.set.apiKeyId && !rule.set.authProfileId), decision };
+  return { rules: (snapshot ?? store.list()).filter(rule => rule.match.selector && !rule.set.apiKeyId && !rule.set.authProfileId), decision };
 }

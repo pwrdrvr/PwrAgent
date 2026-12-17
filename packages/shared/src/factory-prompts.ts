@@ -36,3 +36,34 @@ export function factoryPrompt(name: string) {
   const key = name.replace(/^workflow\//, "workflow-");
   return factoryPrompts.find(prompt => prompt.name === key);
 }
+
+/** Who asks for a model by selector: a Forge workflow step or a script's helper call. */
+export type SelectorCaller = "workflow" | "script";
+
+export type StockSelector = {
+  selector: string;
+  role: string;
+  template: string;
+  stepKind: string;
+  description: string;
+  callerKind: SelectorCaller;
+  provenance: string;
+};
+
+/** The selectors the stock Forge workflows ask for. */
+export const stockSelectors: readonly StockSelector[] = [
+  { selector: "merge-low", role: "low-risk-resolver", stepKind: "low-risk-resolver", template: "merge-resolve",
+    description: "Resolves low-risk, mechanical conflicts.", callerKind: "workflow", provenance: "forge" },
+  { selector: "merge-high", role: "high-risk-resolver", stepKind: "high-risk-resolver", template: "merge-resolve",
+    description: "Resolves high-risk or semantic conflicts.", callerKind: "workflow", provenance: "forge" },
+  { selector: "merge-judge", role: "judge", stepKind: "judge", template: "merge-judge",
+    description: "Checks the result for dropped changes.", callerKind: "workflow", provenance: "forge" },
+  { selector: "merge-verify", role: "verify", stepKind: "verify", template: "merge-verify",
+    description: "Runs targeted checks and repairs fallout.", callerKind: "workflow", provenance: "forge" },
+  { selector: "ci-classifier", stepKind: "prompt", template: "ci-compare",
+    role: "classifier", description: "Compares failed CI with recent base builds.", callerKind: "script", provenance: "workflow" },
+  { selector: "review-safety", stepKind: "prompt", template: "review-screen",
+    role: "classifier", description: "Screens review feedback before sharing a category.", callerKind: "script", provenance: "workflow" },
+  { selector: "merged-plan", stepKind: "prompt", template: "merged-continuation",
+    role: "continuation", description: "Drafts a next step after a confirmed merge.", callerKind: "script", provenance: "workflow" },
+];

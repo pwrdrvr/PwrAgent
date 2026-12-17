@@ -1,5 +1,6 @@
 import { checkRouteScope } from "@pwragent/owner-core/turn-routing-engine";
 import { API_KEY_ID_PATTERN, validateApiKeyName } from "@pwragent/shared/api-keys";
+import { stockSelectors } from "@pwragent/shared/factory-prompts";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -27,7 +28,7 @@ const rule = object({
 const byId = object({ id: string }, ["id"]);
 const expectedVersion = { type: "integer", minimum: 0, description: "Version from get/list, or 0 to require a new rule." };
 const operations = {
-  routing_rule_list: [true, "List profile turn routing rules and versions.", object({})],
+  routing_rule_list: [true, "List profile rules and versions plus stock selectors, prompt names and caller context for routing_rule_test. Use prompt_template_get to inspect a template.", object({})],
   routing_rule_get: [true, "Read one routing rule by id.", byId],
   routing_rule_upsert: [false, "Replace a profile rule. Use match.selector to group a named model plan and match.provenance for desktop, messaging, federation, automation or forge. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule, expectedVersion }, ["rule"])],
   routing_rule_delete: [false, "Delete a profile routing rule by id.", object({ id: string, expectedVersion }, ["id"])],
@@ -66,7 +67,7 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
           const { service } = tools;
           const { storage } = service;
           switch (name) {
-            case "routing_rule_list": return agentToolSuccess({ rules: storage.list() });
+            case "routing_rule_list": return agentToolSuccess({ rules: storage.list(), stockSelectors });
             case "routing_rule_get": return agentToolSuccess({ rule: storage.get(routeId(args.id)) ?? null });
             case "routing_rule_delete": {
               const id = routeId(args.id);

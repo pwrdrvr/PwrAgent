@@ -168,7 +168,8 @@ export function SavePromptDialog(props: {
     && prompt.name === slug
     && sameSavedPromptProject(prompt.projectPath, targetProject));
   // Editing into another prompt's name deletes that one after saving.
-  const blocked = Boolean(editing && replacing && !props.desktopApi.deleteSavedPrompt);
+  const staleStock = Boolean(stockOverride && !editing && replacing);
+  const blocked = staleStock || Boolean(editing && replacing && !props.desktopApi.deleteSavedPrompt);
 
   const save = async () => {
     if (!slug || !body.trim() || blocked || !existing || checked.error) return;
@@ -291,6 +292,9 @@ export function SavePromptDialog(props: {
             onChange={setDrafts}
           />
           {checked.error ? null : <PromptPreview body={body} variables={checked.variables} />}
+          {staleStock ? (
+            <p className="settings-row__error" role="alert">This prompt is already customized. Reopen Saved Prompts to edit the latest version.</p>
+          ) : null}
           {error ? <p className="settings-row__error" role="alert">{error}</p> : null}
           <div className="settings-confirm-dialog__actions">
             <button className="button button--secondary" disabled={busy} type="button" onClick={props.onClose}>Cancel</button>

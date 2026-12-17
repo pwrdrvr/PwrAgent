@@ -208,6 +208,17 @@ describe("Settings › Saved Prompts", () => {
     expect(document.activeElement).toBe(within(stock).getByRole("button", { name: "Edit your /merge-resolve" }));
   });
 
+  it("does not overwrite an override created between opening settings and customizing stock", async () => {
+    const { listSavedPrompts, saveSavedPrompt } = renderSettings([]);
+    const customize = await screen.findByRole("button", { name: "Customize /merge-judge" });
+    listSavedPrompts.mockResolvedValueOnce({ prompts: [prompt("merge-judge", { version: "a".repeat(64) })] });
+    await act(async () => { fireEvent.click(customize); });
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("alert")).toHaveTextContent("already customized");
+    expect(dialog.getByRole("button", { name: "Save override" })).toBeDisabled();
+    expect(saveSavedPrompt).not.toHaveBeenCalled();
+  });
+
   it("restores the stock prompt by deleting your version", async () => {
     const { deleteSavedPrompt } = renderSettings([prompt("merge-judge")]);
     const restore = await screen.findByRole("button", { name: "Restore stock /merge-judge" });

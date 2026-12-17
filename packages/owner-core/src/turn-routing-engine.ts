@@ -172,10 +172,25 @@ export function resolveTurnRoute(
   // Only an omitted model can fall back. Never silently route around a
   // rejected explicit target or retry a failed provider call.
   if (prompt && context.selector && !target.model) {
-    const model = caps.models?.find(({ id }) => isLightweightHelperModel(id)
-      && !invalidTarget(original, { ...target, model: id }, caps));
-    if (!model) return reject("No eligible lightweight model for this script prompt. Choose a model or change the rule.");
-    return { ...result, effective: { ...target, model: model.id }, changed: true, auditReason: "fallback" };
+    const fallback: NonNullable<TurnRouteDecision["fallback"]> = { skipped: [], omitted: 0 };
+    for (const model of caps.models ?? []) {
+      // The original has no model. A one-entry catalog gives the same
+      // validation without searching the entire catalog per candidate.
+      const candidate = { ...target, model: model.id };
+      const reason = isLightweightHelperModel(model.id)
+        ? invalidTarget(original, candidate, { ...caps, models: [model] })
+        : "Not a lightweight model.";
+      if (!reason) {
+        fallback.chosen = model.id;
+        return { ...result, effective: candidate, changed: true, auditReason: "fallback", fallback };
+      }
+      if (fallback.skipped.length < 8) fallback.skipped.push({ model: model.id, reason });
+      else fallback.omitted++;
+    }
+    return {
+      ...reject("No eligible lightweight model for this script prompt. Choose a model or change the rule."),
+      fallback,
+    };
   }
   const reason = invalidTarget(original, target, caps);
   if (reason) return reject(reason);

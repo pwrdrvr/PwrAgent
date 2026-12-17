@@ -242,7 +242,7 @@ async function claimNewPromptFile(directory: string, name: string): Promise<stri
 // Publish complete files exclusively, including across owner processes. A
 // concurrent creator wins the name, then our upsert replaces that same file.
 // A filename already used by another scope still needs a distinct suffix.
-async function publishNewTemplate(directory: string, name: string, temporary: string): Promise<string> {
+async function publishNewTemplate(directory: string, name: string, temporary: string, createOnly: boolean): Promise<string> {
   for (let suffix = 1; suffix <= MAX_NAME_SUFFIX; suffix += 1) {
     const filePath = path.join(directory, (suffix === 1 ? name : name + "-" + suffix) + SAVED_PROMPT_FILE_EXTENSION);
     try {
@@ -256,6 +256,7 @@ async function publishNewTemplate(directory: string, name: string, temporary: st
     if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
     const existing = parseSavedPromptFile({ filePath, source: "personal", text: await readFile(filePath, "utf8") });
     if (existing.name === name && !existing.projectPath && existing.body.trim()) {
+      if (createOnly) throw new Error(promptConflict);
       await rename(temporary, filePath);
       return filePath;
     }
@@ -341,8 +342,8 @@ async function saveFile(params: Parameters<typeof saveSavedPrompt>[0]): Promise<
   let filePath: string;
   try {
     await writeFile(temporary, text, { encoding: "utf8", flag: "wx" });
-    if (params.upsertByName && !replacing && !request.projectPath) {
-      filePath = await publishNewTemplate(directory, name, temporary);
+    if ((params.upsertByName || request.expectedVersion === "new") && !replacing && !request.projectPath) {
+      filePath = await publishNewTemplate(directory, name, temporary, request.expectedVersion === "new");
     } else {
       filePath = replacing && !moving ? replacing : await claimNewPromptFile(directory, name);
       try {

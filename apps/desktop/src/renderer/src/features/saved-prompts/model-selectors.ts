@@ -1,3 +1,4 @@
+import { stockSelectors, type SelectorCaller, type StockSelector } from "@pwragent/shared/factory-prompts";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -7,27 +8,7 @@ import {
   type TurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
 
-/** Who asks for a model by selector: a Forge workflow step or a script's helper call. */
-export type SelectorCaller = "workflow" | "script";
-
-export type StockSelector = {
-  selector: string;
-  role: string;
-  description: string;
-  callerKind: SelectorCaller;
-  provenance: string;
-};
-
-/** The selectors the stock Forge workflows ask for. */
-export const stockSelectors: readonly StockSelector[] = [
-  { selector: "merge-low", role: "low-risk-resolver", description: "Resolves low-risk, mechanical conflicts.", callerKind: "workflow", provenance: "forge" },
-  { selector: "merge-high", role: "high-risk-resolver", description: "Resolves high-risk or semantic conflicts.", callerKind: "workflow", provenance: "forge" },
-  { selector: "merge-judge", role: "judge", description: "Checks the result for dropped changes.", callerKind: "workflow", provenance: "forge" },
-  { selector: "merge-verify", role: "verify", description: "Runs targeted checks and repairs fallout.", callerKind: "workflow", provenance: "forge" },
-  { selector: "ci-classifier", role: "classifier", description: "Compares failed CI with recent base builds.", callerKind: "script", provenance: "workflow" },
-  { selector: "review-safety", role: "classifier", description: "Screens review feedback before sharing a category.", callerKind: "script", provenance: "workflow" },
-  { selector: "merged-plan", role: "continuation", description: "Drafts a next step after a confirmed merge.", callerKind: "script", provenance: "workflow" },
-];
+export { stockSelectors, type SelectorCaller, type StockSelector };
 
 export type SelectorGroup = {
   selector: string;

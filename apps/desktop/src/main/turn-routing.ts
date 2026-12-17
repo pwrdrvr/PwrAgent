@@ -205,8 +205,8 @@ export class TurnRoutingService {
     };
   }
 
-  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule) {
-    const rules = this.storage.list().filter(({ id }) => id !== candidate?.id);
+  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule, snapshot = this.storage.list()) {
+    const rules = snapshot.filter(({ id }) => id !== candidate?.id);
     if (candidate) rules.push(candidate);
     return this.test(context, rules, context.callerKind === "handoff" || context.callerKind === "script"
       || (context.callerKind === "workflow" && Boolean(context.selector)));

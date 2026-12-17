@@ -43,6 +43,8 @@ export type TurnRouteSelection = Omit<TurnRouteTags, "projectKey"> & {
 export type TurnRouteDecision = {
   /** Snapshot explanation for dry runs and script inference. */
   selection?: TurnRouteSelection;
+  /** First compatible model in catalog order, with a bounded rejection trace. */
+  fallback?: { chosen?: string; skipped: { model: string; reason: string }[]; omitted: number };
   original: TurnRouteTarget;
   effective: TurnRouteTarget;
   matchedRuleIds: string[];

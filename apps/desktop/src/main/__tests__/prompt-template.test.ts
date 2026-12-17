@@ -190,3 +190,11 @@ it("keeps only the first of two competing edits to one prompt revision", async (
   expect((await call("delete", { name, expectedVersion: saved?.version })).isError).toBeFalsy();
   expect((await call("get", { name })).structuredContent).toEqual(original);
 });
+
+it("rejects an out-of-date Agent edit even after a same-size hand change on disk", async () => {
+  const saved = await service.upsert({ name: "copied", body: "one" });
+  const old = await readFile(saved.filePath, "utf8");
+  await writeFile(saved.filePath, old.replace("one", "two"));
+  expect((await call("upsert", { name: "copied", body: "three", expectedVersion: saved.version })).isError).toBe(true);
+  expect(await service.render("copied")).toBe("two");
+});
