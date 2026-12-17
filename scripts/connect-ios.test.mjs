@@ -41,7 +41,7 @@ async function phone({ page, write, reply, updated, width = 3, multiple = false,
   const calls = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", id: "office" }] : [host];
   const reads = [];
-  let changed, active;
+  let changed, active, downgrade;
   let opens = 0;
   window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
     if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
@@ -56,10 +56,14 @@ async function phone({ page, write, reply, updated, width = 3, multiple = false,
     }
     return "";
   } } } };
-  openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline) => {
+  openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     failures.set(_host.id, offline);
     changed = invalidate;
+    downgrade = (scopes = 3) => {
+      active.scopes = scopes;
+      grantReduced(scopes, offline);
+    };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
       calls.push([_host.id, method, args.get(1), args.get(2)]);
@@ -88,7 +92,7 @@ async function phone({ page, write, reply, updated, width = 3, multiple = false,
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, downgrade: () => { active.scopes = 3; changed(); }, disconnect: id => failures.get(id)(), invalidate: () => changed(), opens: () => opens };
+  return { main, tick, reads, calls, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: () => changed(), opens: () => opens };
 }
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -187,6 +191,13 @@ it("reconciles one disconnected owner without refreshing its live sibling", asyn
   expect(calls.map(([id]) => id)).toEqual(["owner", "office", "office"]);
   await tick(60000);
   expect(calls).toHaveLength(3);
+});
+
+it("clears the owner's dashboard rows immediately on loss of read access", async () => {
+  const { main, downgrade } = await phone();
+  expect(main.querySelector(".thread")).toBeTruthy();
+  downgrade(1);
+  expect(main.querySelector(".thread")).toBeNull();
 });
 
 it("immediately disables reply on a directional grant downgrade even with an older permissive page", async () => {

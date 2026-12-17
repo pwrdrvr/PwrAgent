@@ -192,7 +192,7 @@ function browserSocket(hostname: string) {
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
-  changed: () => void, disconnected: () => void) {
+  changed: () => void, disconnected: () => void, grantReduced?: (scopes: number, close: () => void) => void) {
   check(host.protocol === 3 && host.provisioned && hostId.test(host.id) && connectKey.test(host.key)
     && ("sign" in pair || host.hostname.startsWith("pwa-" + host.id + "."))
     && /^[a-z0-9.-]+$/.test(host.hostname));
@@ -307,9 +307,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(typeof next === "number" && Number.isInteger(next) && next >= 0
           && next <= keys.scopes && (next & ~keys.scopes) === 0);
         if (next !== keys.scopes) {
+          // Enforce monotonic grants here. The active view decides which
+          // reductions require disconnecting, independently of feed events.
           keys.scopes = next;
-          if ((next & 3) !== 3) return close();
-          changed();
+          grantReduced?.(next, close);
         }
       }
       if (type === 3) send(1, 4, 0, body);

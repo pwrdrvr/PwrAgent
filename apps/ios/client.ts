@@ -7,6 +7,13 @@ type Pending = { id: string; created: number; text: string; thread: Thread; devi
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Cursor = string | Uint8Array;
 
+function phoneGrantReduced(changed: () => void) {
+  return (scopes: number, close: () => void) => {
+    if ((scopes & 3) !== 3) return close();
+    changed();
+  };
+}
+
 declare global {
   interface Window {
     webkit: { messageHandlers: { phone: { postMessage(body: Record<string, string>): Promise<string> } } };
@@ -535,7 +542,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       if (!await socket.open(false)) return offline("Sign in");
       const viewer = await openViewer(host, {
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
-      }, signal, changed, () => offline());
+      }, signal, changed, () => offline(), phoneGrantReduced(changed));
       if (signal.aborted || stopped) return;
       const pending = JSON.parse(await vault("read", host.id) || "null") as Pending | null;
       if (signal.aborted || stopped) return;
@@ -987,7 +994,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
       if (signal.aborted) return;
-      viewer = await openViewer(host, identity, signal, changed, offline);
+      viewer = await openViewer(host, identity, signal, changed, offline, phoneGrantReduced(changed));
       if (signal.aborted) return;
       if (pairing) {
         await remember([...computers.filter(item => item.id !== host.id), host]);
