@@ -58,6 +58,7 @@ const methods = new Map<string, readonly [bigint, number, number]>([
   ["collection.read", [1n, 1, 1]],
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
+  ["thread.describe", [1n, 2, 1]],
   ["navigation.read", [1n, 1, 1]],
   ["thread.readPage", [2n, 2, 1]],
   ["thread.reply", [7n, 2, 1]],
@@ -268,12 +269,17 @@ export class Session {
   }
 
   // Local request IDs increase for the entire session, even after cancellation.
-  request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal) {
+  request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal,
+    route?: { destination: string; path: string[]; effectiveScopeMask: bigint }) {
     signal.throwIfAborted();
     if (this.closed || !this.tx || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
     this.observer?.selected(methods.has(method) ? method : "other");
-    const payload = fields(method, remaining, params);
+    const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
+    if (route) envelope.set(5, new Map<number, DetCbor>([
+      [1, route.destination], [2, route.path], [3, route.effectiveScopeMask],
+    ]));
+    const payload = encodeCbor(envelope);
     this.lastRequestId = streamId;
     const cancel = () => {
       this.pendingRpc.get(streamId)?.remove();

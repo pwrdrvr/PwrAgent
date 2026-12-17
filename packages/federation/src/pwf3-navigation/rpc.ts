@@ -1,11 +1,13 @@
 import {
-  Pwf3CoreFeature, unsupportedInventoryScope, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  Pwf3CollectionId as Id, type DetCbor, Pwf3CoreFeature, unsupportedInventoryScope, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
-import { denied } from "./policy";
+import { route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { collectionRule, denied } from "./policy";
 import { body, readRequest, record, requestMap, responseMap, uint } from "./wire";
 
 function negotiated(session: Session, request: CollectionRead): CollectionRead {
@@ -19,6 +21,24 @@ export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: 
 export interface CollectionRoute {
   target: string;
   path: string[];
+  effectiveScopeMask?: bigint;
+}
+
+export function outgoingRoute(session: Session, route?: CollectionRoute) {
+  if (route) return {
+    destination: route.target, path: route.path,
+    effectiveScopeMask: (route.effectiveScopeMask ?? session.scopes) & session.scopes,
+  };
+}
+
+export function incomingRoute(session: Session, value: DetCbor | undefined, required: bigint) {
+  if (value === undefined) return;
+  const route = decodeValue(routeSchema, value);
+  const effectiveScopeMask = route.effectiveScopeMask & session.scopes;
+  if (route.delegatedCaller !== undefined || (effectiveScopeMask & required) !== required) {
+    throw Object.assign(new Error("Denied route"), { code: E.ERR_SCOPE_DENIED });
+  }
+  return { target: route.destination, path: route.path, effectiveScopeMask };
 }
 
 export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
@@ -52,11 +72,7 @@ export class CollectionRpc {
       signal.addEventListener("abort", cancel, { once: true });
       try {
         const params = requestMap(negotiated(session, request));
-        if (route) {
-          params.set(9, route.target);
-          params.set(10, route.path);
-        }
-        session.request(id, route ? "relay.collection.read" : "collection.read", budget, params, signal);
+        session.request(id, "collection.read", budget, params, signal, outgoingRoute(session, route));
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -87,8 +103,7 @@ export class CollectionRpc {
       return true;
     }
     const envelope = body(payload);
-    const routed = envelope.get(1) === "relay.collection.read";
-    if (!routed && envelope.get(1) !== "collection.read") return false;
+    if (envelope.get(1) !== "collection.read") return false;
     let result: Result;
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;
@@ -96,19 +111,17 @@ export class CollectionRpc {
       request = negotiated(session, readRequest(envelope.get(3)));
       const code = denied(session, request.collection_id);
       const capture = (bytes: Uint8Array) => { page = bytes; };
+      const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
       if (code) result = failure(code);
-      else if (unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
-      else if (routed) {
-        const params = record(envelope.get(3));
-        const target = params.get(9);
-        const path = params.get(10);
-        if (!relay || typeof target !== "string" || !target || !Array.isArray(path)
-          || !path.length || path.length > 8 || !path.every(id => typeof id === "string" && id)) {
-          result = failure(E.ERR_INVALID_REQUEST);
-        } else {
-          result = await relay({ target, path }, uint(envelope.get(2)), request, signal, capture);
-        }
-      } else result = await read(request, signal, capture);
+      else if ([...record(envelope.get(3)).keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
+      else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
+      else {
+        if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
+        const route = incomingRoute(session, envelope.get(5), collectionRule(request.collection_id)![0]);
+        result = !route ? await read(request, signal, capture)
+          : relay ? await relay(route, uint(envelope.get(2)), request, signal, capture)
+          : failure(E.ERR_SCOPE_DENIED);
+      }
       if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
         && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
       const revoked = denied(session, request.collection_id);
@@ -116,7 +129,7 @@ export class CollectionRpc {
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"
         && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
-      result = failure(code ?? (request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
+      result = failure(code ?? (error instanceof SchemaError ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
     if (!signal.aborted) {
       session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,

@@ -1,10 +1,10 @@
-import { body, record, uint } from "@pwragent/federation/pwf3-navigation/wire";
-import type { CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
+import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
+import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { CORE_NATIVE, describe, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
+import { describe, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 
@@ -15,12 +15,6 @@ export type RelayDescribe = (route: CollectionRoute, budget: number, request: De
 function denied(session: Session) {
   if (!(session.scopes & 1n)) return E.ERR_SCOPE_DENIED;
   if (!session.profiles?.get(ProfileId.THREADS_CORE)) return E.ERR_PROFILE_UNSUPPORTED;
-}
-
-// The pre-freeze Session admits navigation.read on Lane 2. Its only
-// desktop payload here is the closed describe schema. Never retry a denial.
-function method(session: Session) {
-  return session.features & CORE_NATIVE ? "thread.describe" : "navigation.read";
 }
 
 export class DescribeRpc {
@@ -49,12 +43,8 @@ export class DescribeRpc {
       this.pending.set(id, { request, finish });
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        const params = new Map(record(encodeValue(describe, request)));
-        if (route) {
-          params.set(9, route.target);
-          params.set(10, route.path);
-        }
-        this.session.request(id, method(this.session), budget, params, signal);
+        this.session.request(id, "thread.describe", budget, encodeValue(describe, request), signal,
+          outgoingRoute(this.session, route));
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -88,22 +78,16 @@ export class DescribeRpc {
     if (frame.lane !== 2) return false;
     if (frame.frameType !== 1) return this.reply(frame);
     const envelope = body(frame.payload);
-    if (envelope.get(1) !== method(this.session)) return false;
+    if (envelope.get(1) !== "thread.describe") return false;
     let result: Result;
     try {
-      const params = new Map(record(envelope.get(3)));
-      const target = params.get(9);
-      const path = params.get(10);
-      params.delete(9);
-      params.delete(10);
-      const request = decodeValue(describe, params);
+      const request = decodeValue(describe, envelope.get(3));
+      const route = incomingRoute(this.session, envelope.get(5), 1n);
       const code = denied(this.session);
       if (code) result = failure(code);
-      else if (target === undefined && path === undefined) result = await serve(request);
-      else if (relay && typeof target === "string" && target && Array.isArray(path)
-        && path.length > 0 && path.length <= 8 && path.every(p => typeof p === "string" && p.length > 0)) {
-        result = await relay({ target, path }, uint(envelope.get(2)), request, signal);
-      } else result = failure(E.ERR_INVALID_REQUEST);
+      else if (!route) result = await serve(request);
+      else if (relay) result = await relay(route, uint(envelope.get(2)), request, signal);
+      else result = failure(E.ERR_SCOPE_DENIED);
       const revoked = denied(this.session);
       if (revoked) result = failure(revoked);
     } catch (error) {

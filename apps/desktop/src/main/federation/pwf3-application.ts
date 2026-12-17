@@ -81,7 +81,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!state || session.signal.aborted) throw new Error("Inactive federation session");
     return state;
   };
-  async function forward<T>(session: Session, started: number, { target, path }: CollectionRoute, budget: number,
+  async function forward<T>(session: Session, started: number, { target, path, effectiveScopeMask }: CollectionRoute, budget: number,
     requiresDetail: boolean, serve: (navigation: Pwf3NavigationBridge, source: string, owner: LiveCollections) => Promise<Pwf3IpcResult<T>>,
     send: (next: Session, remaining: number, route: CollectionRoute) => Promise<Pwf3IpcResult<T>>) {
     const routing = host.routing;
@@ -134,7 +134,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!next) return failure(WireErrorCode.ERR_UPGRADE_REQUIRED);
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
-    const result = await send(next, remaining, { target, path: [...path, routing.local] });
+    const result = await send(next, remaining, { target, path: [...path, routing.local], effectiveScopeMask });
     return stillAuthorized() && byPeer.get(hop) === next && routing.next(target) === hop
       && host.full(hop) && host.full(target) && !routing.revoked(hop) ? result : reject();
   }

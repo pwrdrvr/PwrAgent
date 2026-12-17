@@ -98,7 +98,7 @@ const resourceTarget = tagged("kind", 1, [
   ...searchTargets, ["owner", row({ kind: lit("owner"), owner: peer })],
 ]);
 const workScope = union(threadScope, project, row({ kind: lit("feed"), feedId: id }));
-const route = refine(row({
+export const route = refine(row({
   destination: peer, path: array(peer, 8, 1), effectiveScopeMask: scopes, delegatedCaller: opt(id),
 }), "simple route", r => new Set(r.path).size === r.path.length && !r.path.includes(r.destination));
 
