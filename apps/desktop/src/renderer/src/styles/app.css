@@ -73278,10 +73278,12 @@ select.composer__review-input {
 .federation-sky__body:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .federation-sky__body--more { color: var(--text-secondary); font-weight: var(--font-weight-medium); }
 .federation-sky__body--more .federation-sky__planet { border-style: dashed; border-color: var(--border-strong); }
-/* Only the host gives way: the profile is the one thing that tells two
-   profiles on a machine apart. */
+/* The host gives way first, but the profile is capped so a long one cannot
+   squeeze the host to nothing or push the name out of the sky (or, on the
+   left flank, back over its planet and the sun). The full name is in the
+   body's tooltip and accessible name. */
 .federation-sky__host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.federation-sky__profile { flex: none; color: var(--text-primary); font-weight: 650; }
+.federation-sky__profile { flex: none; max-width: 6em; overflow: hidden; color: var(--text-primary); font-weight: 650; text-overflow: ellipsis; }
 .federation-sky__profile::before { content: "/"; margin-right: 2px; color: var(--text-muted); font-weight: 450; }
 /* The panel colour lets the orbit's ring pass behind the message. */
 .federation-sky__alone { position: absolute; left: 50%; top: 92px; padding: 0 6px; border-radius: 4px; background: var(--bg-panel); color: var(--text-muted); font-size: 11px; white-space: nowrap; transform: translateX(-50%); }
