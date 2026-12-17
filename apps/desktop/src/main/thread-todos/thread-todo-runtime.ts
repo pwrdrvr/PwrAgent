@@ -808,6 +808,7 @@ export function installThreadTodoRuntime(params: {
         targetProject = matchProject(input.project, await listProjectsForTodo());
       }
       return todos.update({
+        draftsOnly: context.draftsOnly,
         id: current.id,
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.detail !== undefined ? { detail: input.detail } : {}),

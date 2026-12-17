@@ -436,7 +436,7 @@ export class ThreadTodoService {
       });
       return { todo, created: true };
     });
-    this.emit(result.todo);
+    this.emit(result.todo, params.draftsOnly);
     return result;
   }
 
@@ -859,6 +859,7 @@ export class ThreadTodoService {
 
   /** Operator resolve or reopen (Undo), from the card or the panel. */
   resolve(params: {
+    draftsOnly?: boolean;
     id: string;
     status: ThreadTodoStatus;
     resolution?: ThreadTodoResolution;
@@ -898,7 +899,7 @@ export class ThreadTodoService {
         ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[params.resolution] } }
         : {}),
     });
-    this.emit(todo);
+    this.emit(todo, params.draftsOnly);
     return todo;
   }
 
@@ -1003,6 +1004,7 @@ export class ThreadTodoService {
 
   /** The thread resolves one of its own cards, by id or key. */
   resolveFromThread(params: {
+    draftsOnly?: boolean;
     backend: AppServerBackendKind;
     threadId: string;
     id?: string;
@@ -1014,6 +1016,7 @@ export class ThreadTodoService {
   }): ThreadTodo {
     const target = this.findForThread(params);
     return this.resolve({
+      draftsOnly: params.draftsOnly,
       id: target.id,
       status: params.status,
       ...(params.resolution ? { resolution: params.resolution } : {}),
@@ -1077,6 +1080,7 @@ export class ThreadTodoService {
    * clears a failed run's error, since the card now says something else.
    */
   update(params: {
+    draftsOnly?: boolean;
     id: string;
     title?: string;
     detail?: string | null;
@@ -1101,6 +1105,7 @@ export class ThreadTodoService {
     // allowed while a merge or a handoff runs.
     if (!contentChanges) {
       return this.setItemsChecked({
+        draftsOnly: params.draftsOnly,
         id: params.id,
         check: params.check ?? [],
         uncheck: params.uncheck ?? [],
@@ -1113,7 +1118,7 @@ export class ThreadTodoService {
       }
       return this.replaceOpenContent(current, params);
     });
-    this.emit(todo);
+    this.emit(todo, params.draftsOnly);
     return todo;
   }
 
@@ -1169,6 +1174,7 @@ export class ThreadTodoService {
    * not resolve the card: Done stays the operator's click.
    */
   setItemsChecked(params: {
+    draftsOnly?: boolean;
     id: string;
     check: readonly string[];
     uncheck: readonly string[];
@@ -1194,7 +1200,7 @@ export class ThreadTodoService {
         now: this.now(),
       });
     });
-    this.emit(todo);
+    this.emit(todo, params.draftsOnly);
     return todo;
   }
 
@@ -1589,8 +1595,9 @@ export class ThreadTodoService {
     return todo;
   }
 
-  private emit(todo: ThreadTodo): void {
+  private emit(todo: ThreadTodo, viewerOnly = false): void {
     this.onChanged?.({
+      ...(viewerOnly ? { viewerOnly: true } : {}),
       at: this.now(),
       backend: todo.backend,
       threadId: todo.threadId,

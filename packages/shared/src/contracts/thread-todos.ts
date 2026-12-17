@@ -1134,7 +1134,12 @@ export type ThreadTodoFeedDelta = {
 };
 
 /** An identity-less notification refreshes the whole list after owner discovery. */
-export type ThreadTodosChangedEvent = { at: number; federationTarget?: FederationRemoteTarget } & ({
+export type ThreadTodosChangedEvent = {
+  at: number;
+  federationTarget?: FederationRemoteTarget;
+  /** Refresh desktop viewers without posting a navigator to a messaging binding. */
+  viewerOnly?: true;
+} & ({
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
 } | { backend?: undefined; threadId?: undefined });

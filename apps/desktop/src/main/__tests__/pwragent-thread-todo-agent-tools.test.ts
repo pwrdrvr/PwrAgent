@@ -116,14 +116,15 @@ async function reviewTodoRuntime(
   }));
   setThreadTodoMergeOfferGate(mergeOfferGate);
   const loadOwners = vi.fn<() => Promise<ThreadTodoFeedOwner[]>>(async () => []);
+  const broadcast = vi.fn();
   installThreadTodoRuntime({
     registry: registry as unknown as DesktopBackendRegistry,
     ...(director ? { federation } : {}),
-    broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
+    broadcast, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
     feed: { loadOwners, managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
-    overlay, loadOwners,
+    overlay, loadOwners, broadcast,
     // Public placement writes always record a backend and reject cycles.
     // Seed legacy and cyclic rows in the same storage the tools actually read.
     seedLink(threadId: string, parentThreadId: string, backend: "claude" | "codex" = "claude", handoff = false) {
@@ -939,7 +940,7 @@ it("lets internal bypassMergeOfferGate raise a Merge card while keeping agent ad
 
 describe("contained Outpost card authority", () => {
   it.each(["codex", "acp:opencode"] as const)("binds every operation to the authenticated %s thread", async (backend) => {
-    const { handler, openCards, federation } = await reviewTodoRuntime("/work");
+    const { handler, openCards, federation, broadcast } = await reviewTodoRuntime("/work");
     const context = { ...CONTEXT, backend };
     const stale = tool("add_todo", handler());
     vi.spyOn(containment, "localMemberRole").mockReturnValue("contained");
@@ -972,6 +973,12 @@ describe("contained Outpost card authority", () => {
     expect(await list.dispatch({}, foreign)).toMatchObject({ ok: true, data: { todos: [] } });
     expect(await tool("update_todo", handler()).dispatch({ id, prompt: "Reviewed draft" }, context)).toMatchObject({ ok: true });
     expect(openCards()).toHaveLength(2);
+    const steps = openCards().find((card) => card.title === "Steps")!;
+    expect(await tool("update_todo", handler()).dispatch({ id: steps.id, check: [steps.items![0]!.id] }, context))
+      .toMatchObject({ ok: true });
+    expect(await tool("resolve_todo", handler()).dispatch({ id, status: "dismissed" }, context)).toMatchObject({ ok: true });
+    expect(broadcast).toHaveBeenCalledTimes(5);
+    for (const [event] of broadcast.mock.calls) expect(event).toMatchObject({ viewerOnly: true, backend, threadId: context.threadId });
     expect(federation).not.toHaveBeenCalled();
   });
 });
