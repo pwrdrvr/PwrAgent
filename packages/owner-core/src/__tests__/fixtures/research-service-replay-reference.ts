@@ -116,7 +116,7 @@ export class ReplayResearchService {
   private readonly pendingQueueEvents = new Map<string, Map<string, { status: string; turnId?: string }>>();
   private readonly pendingResumeEvents = new Map<string, Map<string, { status: string; turnId?: string; outcome: { failed?: boolean; cancelled?: boolean; note?: string } }>>();
   private readonly stops = new Map<string, Promise<ResearchRun>>();
-  private readonly queuedResumes = new Map<string, { entryId: string; withdrawal?: { note?: string }; turnId?: string }>();
+  private readonly queuedResumes = new Map<string, { entryId: string; withdrawal?: { note?: string; promise: Promise<void> }; turnId?: string }>();
   private readonly queuedReviewNotices = new Map<string, Map<string, string>>();
   private readonly workerStops = new Map<string, { promise: Promise<void>; note?: string }>();
   private readonly intents = new Map<string, { id: string; request: PrepareResearchRequest; preparedAt: number; expiresAt: number }>();
@@ -1009,18 +1009,21 @@ export class ReplayResearchService {
       }
       return;
     }
-    if (resume.withdrawal) return;
-    resume.withdrawal = { note };
-    let receipt: { turnId?: string };
-    try { receipt = await this.ports.cancelQueued(resume.entryId); }
-    catch (error) {
-      const run = this.requireRun(id);
-      if (this.queuedResumes.get(key) === resume && !resume.turnId && this.requireApproach(run, approachId).state === "starting") {
-        this.append(run, `resume-unknown:${approachId}:${resume.entryId}`, actor, { type: "worker", approachId, state: "unknown", note: message(error) });
+    // Publish the withdrawal before the queue can report admission. Overlapping stops join it.
+    resume.withdrawal ??= { note, promise: Promise.resolve().then(async () => {
+      if (this.queuedResumes.get(key) !== resume || resume.turnId) return;
+      let receipt: { turnId?: string };
+      try { receipt = await this.ports.cancelQueued(resume.entryId); }
+      catch (error) {
+        const run = this.requireRun(id);
+        if (this.queuedResumes.get(key) === resume && !resume.turnId && this.requireApproach(run, approachId).state === "starting") {
+          this.append(run, `resume-unknown:${approachId}:${resume.entryId}`, actor, { type: "worker", approachId, state: "unknown", note: message(error) });
+        }
+        return;
       }
-      return;
-    }
-    if (this.queuedResumes.get(key) === resume) await this.applyWithdrawalEvidence(id, approachId, actor, receipt.turnId ? "started" : "cancelled", receipt.turnId);
+      if (this.queuedResumes.get(key) === resume) await this.applyWithdrawalEvidence(id, approachId, actor, receipt.turnId ? "started" : "cancelled", receipt.turnId);
+    }) };
+    await resume.withdrawal.promise;
   }
 
   private async applyWithdrawalEvidence(id: string, approachId: string, actor: ResearchActor, status: string, turnId?: string, outcome: { failed?: boolean; cancelled?: boolean; note?: string } = {}): Promise<void> {
