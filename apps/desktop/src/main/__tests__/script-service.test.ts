@@ -1,3 +1,6 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -145,5 +148,30 @@ it("mocks only an exact declared connector and never invokes a grant as a tool",
     expect(tool).not.toHaveBeenCalled();
   } finally {
     db.close();
+  }
+});
+
+it("isolates an oversized dry-run result from the published revision", async () => {
+  const home = mkdtempSync(path.join(tmpdir(), "script-dry-run-"));
+  vi.stubEnv("PWRAGENT_HOME", home);
+  const { db, scripts, tool } = fixture();
+  try {
+    const slug = "fixture-test";
+    await scripts.handle("script_upsert", {
+      slug, capabilities: { tools: ["get_forge_status"] },
+      source: "export default function(ctx) { return ctx.tools.get_forge_status({}); }",
+    }, author);
+    const before = readdirSync(home, { recursive: true });
+    const mockTools = { get_forge_status: { value: "x".repeat(65536) } };
+    expect(await scripts.handle("script_test", { slug, mockTools }, author))
+      .toMatchObject({ status: "failed", error: expect.stringContaining("INVALID_FRAME") });
+    expect(tool).not.toHaveBeenCalled();
+    expect(readdirSync(home, { recursive: true })).toEqual(before);
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ status: "succeeded" });
+    expect(tool).toHaveBeenCalledOnce();
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
   }
 });

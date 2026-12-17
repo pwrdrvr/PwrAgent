@@ -160,3 +160,52 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
     vi.unstubAllEnvs();
   }
 });
+
+it("quarantines a missing catalog operation across automation timeout overrides and direct runs", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-quarantine-");
+  vi.stubEnv("PWRAGENT_HOME", tempDir);
+  const db = StateDb.open(dbPath);
+  const actor = { backend: "codex" as const, threadId: "author", turnId: "turn", transport: "mcp" as const };
+  const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+  const forge = vi.fn();
+  const authorize = vi.fn(() => null);
+  const catalogs = resolveAgentToolCatalogs({ forgeReadHandler: forge });
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => catalogs, resolveCallContext: () => actor, authorizeToolCall: authorize,
+  });
+  const callScriptTool = vi.fn(server.callFromScript.bind(server));
+  const host = {
+    resolveThreadFileAccessRoots: async () => [tempDir],
+    resolveAgentCallerExecutionMode: async () => "default",
+    getThreadAgentMetadata: async () => ({}),
+    callScriptTool,
+  } as unknown as DesktopBackendRegistry;
+  try {
+    const scripts = new ScriptService(host, registry);
+    const slug = "unknown-message";
+    await scripts.handle("script_upsert", {
+      slug, capabilities: { tools: ["invented_message", "get_forge_status"] },
+      source: `export default async function(ctx) {
+        try { await ctx.tools.invented_message({}); } catch {}
+        return ctx.tools.get_forge_status({});
+      }`,
+    }, actor);
+    const binding = await scripts.bind(actor, { executionMode: "script", scriptSlug: slug });
+    const record = new AutomationStore(db).createAutomation({
+      ...binding, backend: actor.backend, threadId: actor.threadId, name: "Check", taskPrompt: "",
+      schedule: { kind: "interval", every: 5, unit: "minutes" },
+    });
+    expect(await scripts.automate({ ...record, runTimeoutMs: 5000 }, new AbortController().signal))
+      .toMatchObject({ status: "failed", error: expect.stringContaining("UNKNOWN_OPERATION") });
+    expect(await new ScriptService(host, registry).handle("script_run", { slug }, actor))
+      .toMatchObject({ status: "failed", error: expect.stringContaining("quarantined") });
+    expect(callScriptTool).toHaveBeenCalledOnce();
+    expect(authorize).not.toHaveBeenCalled();
+    expect(forge).not.toHaveBeenCalled();
+  } finally {
+    await server.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
+  }
+});

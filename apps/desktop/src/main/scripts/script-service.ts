@@ -21,7 +21,7 @@ import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
-import { runScript } from "./script-runner";
+import { runScript, runScriptFixture } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
   | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
@@ -97,7 +97,7 @@ export class ScriptService {
         const script = typeof args.source === "string"
           ? defineScript({ ...args, slug: args.slug ?? "fixture" }, args.source)
           : this.registry.get(args.slug, root, args, access, true);
-        return runScript(script, scriptObject(args.input ?? {}), fixtureCaller(args, script), undefined, context.signal);
+        return runScriptFixture(script, scriptObject(args.input ?? {}), fixtureCaller(args, script), context.signal);
       }
       case "script_run":
         return this.execute(this.registry.get(args.slug, root, args, access, true), project, context,
@@ -135,14 +135,14 @@ export class ScriptService {
     const { root, project, access } = await this.location(record);
     const script = this.registry.get(record.scriptSlug, root, { scope: record.scriptScope }, access);
     if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
-    const timeoutMs = Math.min(script.manifest.timeoutMs, record.runTimeoutMs ?? Infinity);
-    return this.execute({ ...script, manifest: { ...script.manifest, timeoutMs } },
-      project, record, scriptObject(record.scriptInput ?? {}), signal, record.executionProfile);
+    // Keep the published manifest intact for revision quarantine.
+    return this.execute(script, project, record, scriptObject(record.scriptInput ?? {}),
+      signal, record.executionProfile, false, record.runTimeoutMs);
   }
 
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
-    signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false,
+    signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false, runTimeoutMs?: number,
   ) {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     const tool = (name: string, args: ScriptData, abort: AbortSignal) =>
@@ -156,7 +156,7 @@ export class ScriptService {
       tool,
       decision: (args, abort) => tool("decisions_invoke", args, abort),
       prompt: (spec, abort, remainingMs) => this.prompt(spec, project, abort, remainingMs),
-    }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal)
+    }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 

@@ -1,33 +1,92 @@
-import { decisionSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { scriptObject, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
 import {
-  decisionArgs, permitsScriptTool, ScriptCursor, scriptPrompt, scriptScope, type ScriptCaller,
+  ScriptCursor, scriptScope, type ScriptCaller,
 } from "@pwragent/owner-core/script-runtime";
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
+import { isSecretFieldName } from "@pwragent/shared/secret-field-names";
 import type { ScriptData, ScriptDefinition, ScriptRunRecord } from "@pwragent/shared/scripts";
-import { redactSecretStringValue, redactToolArgumentsForDisplay } from "../util/redact-mcp-tool-args";
-import { compileScript, GUEST, WORKER } from "./script-worker";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
+import { resolveMainEntryPath } from "../runtime-resources";
+import { ScriptBridge, validScriptData, type ScriptError, type ScriptOperation, type ScriptViolation } from "./script-bridge";
+import { callError, reservedTool, scriptDispatch } from "./script-dispatch";
+import { scriptQuarantine } from "./script-quarantine";
+import { compileScript } from "./script-worker";
 
 function redact(value: string): string {
   return redactSecretStringValue(value).replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8,}/g, "[redacted]");
 }
 
-function clean(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(redactToolArgumentsForDisplay(value) ?? null,
-    (_key, part) => typeof part === "string" ? redact(part) : part));
+function redactField(key: string, part: unknown): unknown {
+  if (isSecretFieldName(key)) return "[redacted]";
+  return typeof part === "string" ? redact(part) : part;
 }
 
-export async function runScript(
+function clean(value: unknown): unknown {
+  // Preserve JSON structure, including repeated references. Display truncation
+  // would change script inputs and values read back from the cursor.
+  return JSON.parse(JSON.stringify(value ?? null, redactField));
+}
+
+let running = 0;
+
+function startWorker(script: ScriptDefinition, input: ScriptData, remainingMs: number) {
+  const source = compileScript(script);
+  const payload = JSON.stringify(scriptObject(input));
+  if (Buffer.byteLength(payload) > 65_536) throw new Error("Script input too large");
+  if (!validScriptData(input)) throw new Error("Unsupported script input");
+  const { inputSchema, capabilities } = script.manifest;
+  if (Object.keys(inputSchema).length) {
+    const check = validateOpenAIDecisionInput(inputSchema, input);
+    if (!check.ok) throw new Error(check.message);
+  }
+  const tools = (capabilities.tools ?? []).filter(name => !reservedTool(name));
+  // Source tests use Node's built-in type stripping. Both shipping builds
+  // require the emitted sibling entry, with no fallback on load failure.
+  const entry = resolveMainEntryPath(
+    import.meta.url.endsWith(".ts") ? "script-executor.ts" : "script-executor.js", __dirname,
+  );
+  try {
+    return new Worker(entry, {
+      env: {}, execArgv: [],
+      workerData: JSON.stringify([1, source, clean(input), tools, Math.ceil(remainingMs)]),
+      resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8, stackSizeMb: 2 },
+    });
+  } catch {
+    throw new Error("Script executor unavailable");
+  }
+}
+
+type RunStore = Pick<ScriptStorePort, "read" | "finish">;
+
+export function runScript(
   script: ScriptDefinition,
   input: ScriptData,
   caller: ScriptCaller,
-  store?: Pick<ScriptStorePort, "read" | "finish">,
+  store?: RunStore,
   cancel?: AbortSignal,
+  runTimeoutMs?: number,
+): Promise<ScriptRunRecord> {
+  return executeScript(script, input, caller, { store, cancel, runTimeoutMs });
+}
+
+export function runScriptFixture(
+  script: ScriptDefinition, input: ScriptData, caller: ScriptCaller, cancel?: AbortSignal,
+): Promise<ScriptRunRecord> {
+  return executeScript(script, input, caller, { fixture: true, cancel });
+}
+
+async function executeScript(
+  script: ScriptDefinition, input: ScriptData, caller: ScriptCaller,
+  { store, cancel, runTimeoutMs, fixture }: {
+    store?: RunStore; cancel?: AbortSignal; runTimeoutMs?: number; fixture?: boolean;
+  },
 ): Promise<ScriptRunRecord> {
   const start = performance.now();
-  const { slug, version, timeoutMs, capabilities, inputSchema } = script.manifest;
+  const { slug, version, capabilities } = script.manifest;
+  const timeoutMs = Math.min(script.manifest.timeoutMs, runTimeoutMs ?? Infinity, 120_000);
+  const deadline = start + timeoutMs;
   const scope = scriptScope(caller.project, slug);
   const cursor = new ScriptCursor(scope, store);
   const record: ScriptRunRecord = {
@@ -35,59 +94,24 @@ export async function runScript(
     logs: [], toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0,
   };
   const controller = new AbortController();
-  const signal = controller.signal;
+  const { signal } = controller;
+  const bridge = new ScriptBridge();
+  const dispatch = scriptDispatch(capabilities, caller, cursor, record, signal, deadline);
   let worker: Worker | undefined;
   let logBytes = 0;
-  let calls = 0;
-
-  async function dispatch(kind: unknown, name: unknown, args: ScriptData) {
-    signal.throwIfAborted();
-    if (++calls > 64 || typeof name !== "string") throw new Error("Script call limit");
-    if (kind === "kv" && capabilities.kv === true) return cursor.call(name, args);
-    if (kind === "tool" && permitsScriptTool(name, capabilities.tools, caller.toolAllowlist)) {
-      record.toolCallCount++;
-      return caller.tool(name, args, signal);
-    }
-    if (kind === "decision" && capabilities.decisions === true) {
-      if (++record.decisionCallCount > 8) throw new Error("Decision limit");
-      const request = decisionArgs(name, args);
-      const answer = await caller.decision(request, signal);
-      const spend = decisionSpend(answer, 1000 * (Array.isArray(request.inputs) ? request.inputs.length : 1));
-      const total = record.decisionSpend ??= { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
-      total.measuredMicros += spend.measuredMicros;
-      total.estimatedMicros += spend.estimatedMicros;
-      total.tokens += spend.tokens;
-      return answer;
-    }
-    if (kind === "agent" && name === "prompt" && capabilities.agentPrompt === true) {
-      if (record.agentPromptCount >= 1) throw new Error("Agent prompt limit");
-      const spec = scriptPrompt(args);
-      record.agentPromptCount++;
-      const remainingMs = Math.floor(timeoutMs - (performance.now() - start));
-      if (remainingMs <= 0) throw new Error("Script deadline exceeded");
-      return caller.prompt(spec, signal, remainingMs);
-    }
-    throw new Error("Script capability denied");
-  }
-
+  let invalid = 0;
   try {
-    const code = compileScript(script);
-    const payload = JSON.stringify(scriptObject(input));
-    if (Buffer.byteLength(payload) > 65_536) throw new Error("Script input too large");
-    if (Object.keys(inputSchema).length) {
-      const check = validateOpenAIDecisionInput(inputSchema, input);
-      if (!check.ok) throw new Error(check.message);
-    }
-    cancel?.throwIfAborted();
-    worker = new Worker(WORKER, {
-      eval: true, env: {}, execArgv: [],
-      workerData: { code, guest: GUEST, payload },
-      resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8, stackSizeMb: 2 },
-    });
-    const isolate = worker;
+    if (cancel?.aborted) throw new Error("Script cancelled");
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error("Invalid script timeout");
+    if (running >= 8) throw new Error("Script concurrency limit");
+    const quarantine = fixture ? undefined : scriptQuarantine(script.manifest, record.runId);
+    if (quarantine?.blocked()) throw new Error("Script revision quarantined");
+    const isolate = worker = startWorker(script, input, timeoutMs);
+    running++;
     await new Promise<void>((resolve) => {
       function end(status: ScriptRunRecord["status"], error?: string) {
         if (signal.aborted) return;
+        bridge.close();
         record.status = status;
         if (error) record.error = redact(error).slice(0, 1024);
         clearTimeout(timer);
@@ -95,45 +119,84 @@ export async function runScript(
         controller.abort();
         resolve();
       }
+      function violation(reason: ScriptViolation) {
+        if (signal.aborted) return;
+        // Fence the port and block re-entry before notifying abort listeners.
+        bridge.close();
+        if (!quarantine) return end("failed", reason + ": script fixture disconnected");
+        try {
+          quarantine.block(reason);
+          end("failed", reason + ": script revision quarantined");
+        } catch {
+          end("failed", reason + ": cannot persist script quarantine");
+        }
+      }
       const timeout = () => end("timed_out", "Script deadline exceeded");
       const abort = () => end("failed", "Script cancelled");
-      const timer = setTimeout(timeout, Math.max(0, timeoutMs - (performance.now() - start)));
+      const timer = setTimeout(timeout, Math.max(0, deadline - performance.now()));
+      quarantine?.watch(signal, () => end("failed", "Script revision quarantined"));
       cancel?.addEventListener("abort", abort, { once: true });
-      isolate.once("error", () => end("failed", "Script worker failed"));
-      isolate.once("exit", () => end("failed", "Script worker exited"));
-      isolate.on("message", (wire: string) => {
+      isolate.once("error", () => {
+        if (performance.now() >= deadline) timeout();
+        else end("failed", "Script executor unavailable");
+      });
+      isolate.once("exit", () => end("failed", "Script executor exited"));
+      isolate.once("messageerror", () => violation("INVALID_FRAME"));
+
+      function reply(id: number, outcome: "ok" | ScriptError, data: unknown) {
         if (signal.aborted) return;
-        if (performance.now() - start >= timeoutMs) return timeout();
+        if (performance.now() >= deadline) return timeout();
         try {
-          if (typeof wire !== "string" || Buffer.byteLength(wire) > 65_536) throw new Error();
-          const { kind, id, name, args, value } = scriptObject(JSON.parse(wire));
-          if (kind === "failure") return end("failed", String(value));
-          if (kind === "result") {
-            record.result = clean(value);
-            return end(value && typeof value === "object" && "status" in value && value.status === "no_op"
-              ? "no_op" : "succeeded");
-          }
-          if (kind === "log") {
-            if (record.logs.length < 64 && logBytes < 8192) {
-              const line = redact(String(name)) + " " + JSON.stringify(clean(args));
+          // Another owner can write a marker while the host call is pending.
+          if (quarantine?.blocked()) return end("failed", "Script revision quarantined");
+          const wire = bridge.reply(id, outcome, data, redactField);
+          if (performance.now() >= deadline) return timeout();
+          if (wire && !signal.aborted) isolate.postMessage(wire);
+        } catch {
+          end("failed", "Script response failed");
+        }
+      }
+      async function respond(id: number, op: ScriptOperation, args: unknown) {
+        try {
+          const answer = await dispatch(op, args);
+          reply(id, "ok", answer);
+        } catch (error) {
+          if (signal.aborted) return;
+          const code = callError(error);
+          if (code === "UNKNOWN_OPERATION") return violation(code);
+          if (code === "VALIDATION_ERROR" && ++invalid >= 8) return violation("VALIDATION_LIMIT");
+          const message = error instanceof Error && error.message.startsWith("Missing script fixture:")
+            ? "Missing script fixture" : code;
+          reply(id, code, message);
+        }
+      }
+      isolate.on("message", (wire: unknown) => {
+        if (signal.aborted) return;
+        if (performance.now() >= deadline) return timeout();
+        const frame = bridge.receive(wire);
+        if ("closed" in frame) return;
+        if ("violation" in frame) return violation(frame.violation);
+        try {
+          if (quarantine?.blocked()) return end("failed", "Script revision quarantined");
+          switch (frame.op) {
+            case "failure": return end("failed", frame.args);
+            case "result": {
+              const value = frame.args;
+              record.result = clean(value);
+              return end(value && typeof value === "object" && "status" in value && value.status === "no_op"
+                ? "no_op" : "succeeded");
+            }
+            case "log": {
+              const [level, args] = frame.args;
+              const line = level + " " + JSON.stringify(clean(args));
               logBytes += Buffer.byteLength(line);
               if (logBytes <= 8192) record.logs.push(line);
+              return;
             }
-            return;
+            default: void respond(frame.id, frame.op, frame.args);
           }
-          if (!Number.isSafeInteger(id)) throw new Error();
-          void dispatch(kind, name, scriptObject(args)).then((answer) => {
-            if (signal.aborted) return;
-            const reply = JSON.stringify({ id, value: kind === "tool" ? clean(answer) : answer });
-            if (Buffer.byteLength(reply) > 262_144) throw new Error("Tool response too large");
-            isolate.postMessage(reply);
-          }).catch((error: unknown) => {
-            if (!signal.aborted) isolate.postMessage(JSON.stringify({
-              id, error: error instanceof Error ? redact(error.message).slice(0, 512) : "Script call failed",
-            }));
-          });
         } catch {
-          end("failed", "Invalid script message");
+          end("failed", "Script host unavailable");
         }
       });
     });
@@ -141,7 +204,13 @@ export async function runScript(
     record.error = error instanceof Error ? redact(error.message).slice(0, 1024) : "Invalid script";
   } finally {
     controller.abort();
-    await worker?.terminate();
+    if (worker) {
+      try {
+        await worker.terminate();
+      } finally {
+        running--;
+      }
+    }
   }
   record.durationMs = Math.round(performance.now() - start);
   if (!record.agentPromptCount) record.frontierCostMicros = 0;

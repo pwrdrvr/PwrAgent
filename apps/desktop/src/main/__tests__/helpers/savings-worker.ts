@@ -18,5 +18,8 @@ export async function savingsWorker(tempDir: string) {
       },
     }],
   });
-  return vi.spyOn(resources, "resolveMainEntryPath").mockReturnValue(outfile);
+  // Dreaming also starts the script executor. Only redirect the savings worker.
+  const resolveEntry = resources.resolveMainEntryPath;
+  return vi.spyOn(resources, "resolveMainEntryPath").mockImplementation((name, directory) =>
+    name === "automation-savings-worker.js" ? outfile : resolveEntry(name, directory));
 }

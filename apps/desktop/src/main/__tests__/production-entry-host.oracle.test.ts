@@ -16,6 +16,7 @@ const desktop = path.resolve(import.meta.dirname, "../../..");
 const main = path.join(desktop, "src/main");
 const chromiumTraceUtility = "src/main/shell/diagnostics/chromium-trace-utility.ts";
 const sharedMainWorkerEntries = [
+  "src/main/scripts/script-executor.ts",
   "src/main/file-outline/file-outline-worker.ts",
   "src/main/storage/automation-savings-worker.ts",
   "src/main/state/storage-maintenance-worker.ts",
