@@ -16,7 +16,7 @@ import { federationEnvelopeCodec, type FederationGatewayConnection } from "./fed
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
-import { observePwf3Session, recordPwf3Frame, selectPwf3Method } from "./pwf3-telemetry";
+import { observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import { ThreadOrigins } from "./pwf3-thread-origins";
@@ -52,11 +52,6 @@ function entry(peer: FederationPeerSummary) {
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
   let disposed = false;
-  const handle = carrier.handle?.bind(carrier);
-  carrier.handle = async (frame, signal, session) => {
-    recordPwf3Frame(frame, "received");
-    return handle(frame, signal, session);
-  };
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
   const origins = new ThreadOrigins(host.originRoot);
   const byPeer = new Map<string, Session>();
@@ -561,7 +556,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (disposed) return;
       disposed = true;
       for (const session of sessions.keys()) session.close();
-      carrier.handle = handle;
       streams.dispose();
       removeEvents();
       removeRpc();
