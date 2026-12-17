@@ -147,6 +147,11 @@ type FederationAgentThreadStore = RemoteThreadTargetStore & {
   }) => Promise<boolean>;
 };
 
+type AgentFilePreparation<T> = (
+  context: PwrAgentFederationContext,
+  files: NonNullable<CreateInstanceThreadToolArgs["attachments"]>,
+) => Promise<T>;
+
 /**
  * Dispatches the `federation` agent-tool catalog. Lives in federation-land
  * (not `BackendRegistry`) because the runtime already imports the registry —
@@ -178,6 +183,8 @@ export function createFederationAgentToolsHandler(
       threadId: string;
       launchId: string;
     }) => Promise<void> | void;
+    prepareRemoteAgentFiles?: AgentFilePreparation<AppServerTurnInputItem[]>;
+    stageAgentFiles?: AgentFilePreparation<string>;
     resolveSourceTurnAttachments?: (
       context: PwrAgentFederationContext,
     ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>;
@@ -285,6 +292,8 @@ export function createFederationAgentToolsHandler(
           options.onRemoteChildMounted,
           options.onLaunchedThreadRecorded,
           options.resolveSourceTurnAttachments,
+          options.stageAgentFiles,
+          options.prepareRemoteAgentFiles,
           messageOrigin,
           options.operatorApproved === true,
           publications,
@@ -712,6 +721,8 @@ async function createInstanceThread(
   resolveSourceTurnAttachments: ((
     context: PwrAgentFederationContext,
   ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>) | undefined,
+  stageAgentFiles: AgentFilePreparation<string> | undefined,
+  prepareRemoteAgentFiles: AgentFilePreparation<AppServerTurnInputItem[]> | undefined,
   messageOrigin: AppServerThreadMessageOrigin,
   operatorApproved: boolean,
   publications: Map<string, LaunchPublication>,
@@ -722,6 +733,13 @@ async function createInstanceThread(
     return resolved.response;
   }
   const instance = resolved.instance;
+  if (args.attachments && !instance.isLocal) {
+    try {
+      runtime.requireThreadFileRoute(instance.instanceId);
+    } catch (error) {
+      return failure("forbidden", error instanceof Error ? error.message : String(error));
+    }
+  }
   const groupingMode = args.groupingMode ?? "none";
   const backend = backendFor(runtime, instance);
   const directory = await readExactInstanceProject(runtime, instance, args.projectKey);
@@ -849,12 +867,22 @@ async function createInstanceThread(
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)
     : [];
-  const input = [
-    ...(args.input ? [{ type: "text" as const, text: args.input }] : []),
-    ...attachmentInput,
-  ];
   const denied = await validatePlacement({ ...args, executionMode: draft.executionMode }, messageOrigin);
   if (denied) return denied;
+  const input: AppServerTurnInputItem[] = [];
+  if (args.attachments) {
+    if (!args.input) return failure("invalid_arguments", "Attachments require an initial prompt.");
+    if (instance.isLocal) {
+      if (!stageAgentFiles) return failure("forbidden", "Local file staging is unavailable.");
+      input.push({ type: "text", text: args.input + await stageAgentFiles(context, args.attachments) });
+    } else {
+      if (!prepareRemoteAgentFiles) return failure("forbidden", "Remote file transfer is unavailable.");
+      input.push({ type: "text", text: args.input }, ...await prepareRemoteAgentFiles(context, args.attachments));
+    }
+  } else if (args.input) {
+    input.push({ type: "text", text: args.input });
+  }
+  input.push(...attachmentInput);
   // The owner can return the same creation if the provider redelivers the
   // tool call or the connection drops after the owner accepted it.
   const operationId = context.turnId && context.callId

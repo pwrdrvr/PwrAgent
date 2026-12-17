@@ -1,3 +1,4 @@
+import type { ThreadFileSource } from "./thread-orchestration-tools";
 import type { AdvertiseServiceArgs, ThreadService } from "./federation-services";
 import type { FederationAssignedRoleMismatch, FederationMemberContainment, FederationPeerRole, FederationReceiverPermissions } from "./federation";
 import type {
@@ -234,6 +235,7 @@ export type ListInstanceProjectsResult = {
 };
 
 export type CreateInstanceThreadToolArgs = {
+  attachments?: ThreadFileSource[];
   modelOptions?: import("./backend").ModelOptionSelections;
   serviceTier?: string;
   instanceId: FederationInstanceId;

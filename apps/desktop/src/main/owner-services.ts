@@ -1836,6 +1836,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       getDesktopBackendRegistry().buildAgentFederationMessageOrigin(context),
     placementDenial: (context: PwrAgentFederationContext, args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) =>
       getDesktopBackendRegistry().agentFederationPlacementDenial(context, args, origin),
+    prepareRemoteAgentFiles: (context: PwrAgentFederationContext, files: NonNullable<CreateInstanceThreadToolArgs["attachments"]>) =>
+      getDesktopBackendRegistry().prepareRemoteAgentFiles(context, files),
+    stageAgentFiles: async (context: PwrAgentFederationContext, files: NonNullable<CreateInstanceThreadToolArgs["attachments"]>) =>
+      (await getDesktopBackendRegistry().stageAgentFiles(context, files)).manifest,
     resolveSourceTurnAttachments: (context: PwrAgentFederationContext) => {
       const turnId = context.turnId?.trim();
       return turnId

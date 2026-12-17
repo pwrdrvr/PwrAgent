@@ -1,4 +1,5 @@
 export const PWF3_MAGIC = 0x50574633;
+export const PWF3_THREADS_CORE = 0x0002;
 export const PWF3_VERSION = 3;
 export const PWF3_HEADER_BYTES = 16;
 export const PWF3_PRE_AUTH_BYTES = 4096;

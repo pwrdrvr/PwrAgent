@@ -161,6 +161,17 @@ export class RestartContinuationStore {
     }).immediate();
   }
 
+  // Read all profile owners without claiming or modifying their queue.
+  *inboxInputs(): Iterable<{ input: AppServerTurnInputItem[] }> {
+    const rows = this.db.prepare(
+      "SELECT entry_id, owner_instance_id, owner_pid, payload FROM restart_continuations WHERE instr(payload, 'thread-inbox') > 0",
+    );
+    for (const row of rows.iterate()) {
+      const entry = parseContinuation(row as Row);
+      if (entry) yield entry;
+    }
+  }
+
   remove(entryId: string): void {
     this.db.prepare("DELETE FROM restart_continuations WHERE entry_id = ?").run(entryId);
   }

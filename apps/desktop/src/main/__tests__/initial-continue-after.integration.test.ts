@@ -46,7 +46,10 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
         },
       },
     });
+    const discard = vi.fn(async () => {});
     const host = {
+      discard,
+      stageAgentFiles: vi.fn(async () => ({ manifest: "manifest", files: [], discard })),
       isLiveDynamicToolCall: () => true,
       readCausalMessagingContext: async () => ({}),
       resolveModelSettings: async (_backend: AppServerBackendKind, settings: Record<string, unknown>) => settings,
@@ -78,6 +81,25 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
     );
     return { service, host, events, startThread, startTurn };
   }
+
+  it.each(["workspace", "child", "turn", "success"])("owns staged files until handoff delivery (%s)", async (phase) => {
+    const { service, host } = buildHandoffWorkspaceService({
+      ...(phase === "child" ? { startThread: vi.fn().mockRejectedValue(new Error("child failed")) } : {}),
+      ...(phase === "turn" ? { startTurn: vi.fn().mockRejectedValue(new Error("turn failed")) } : {}),
+    });
+    const result = await service.handoffTaskToThread({
+      operation: "handoff_task",
+      context: { backend: "acp:antigravity", threadId: "parent-thread-1", turnId: "local-turn" },
+      args: { task: "Review", workspaceMode: phase === "workspace" ? "same_workspace" : "none",
+        attachments: [{ sourcePath: "/workspace/a" }] },
+    });
+    if (phase === "workspace") expect(result).toMatchObject({ ok: false, error: { code: "unsupported_workspace" } });
+    expect(host.stageAgentFiles).toHaveBeenCalledTimes(phase === "workspace" ? 0 : 1);
+    expect(host.discard).toHaveBeenCalledTimes(phase === "child" || phase === "turn" ? 1 : 0);
+    if (phase === "success") expect(host.startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: expect.stringContaining("manifest") }],
+    }));
+  });
 
   it("keeps a peer turn pinned to its owner when the child starts", async () => {
     const threadDependencyToolHandler = vi.fn(async () => ({

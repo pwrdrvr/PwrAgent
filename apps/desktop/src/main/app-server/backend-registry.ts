@@ -1,3 +1,5 @@
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
+import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
@@ -1267,6 +1269,11 @@ function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): numb
   return 0;
 }
 
+type SteerFileDelivery = {
+  localBatch?: StagedThreadFiles;
+  remoteFiles?: AppServerTurnInputItem[];
+};
+
 export class DesktopBackendRegistry {
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
@@ -1596,6 +1603,7 @@ export class DesktopBackendRegistry {
   private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
+  private readonly inboxSweepTimer: NodeJS.Timeout;
   private readonly taskMonitorWatchdogTimer?: NodeJS.Timeout;
   private readonly runtimeInstanceId: string;
   private readonly registrySessionId: string;
@@ -2585,6 +2593,7 @@ export class DesktopBackendRegistry {
     // Providers call back into the registry; bind only after every dependency is assigned.
     connect(this.constructionPorts());
 
+    this.inboxSweepTimer = this.startInboxSweepTimer();
     this.taskMonitorWatchdogTimer = setInterval(() => {
       void this.subAgentMonitorService.checkStaleTaskMonitors().catch((error) => {
         backendRegistryLog.warn("task monitor stale watchdog failed", {
@@ -2648,6 +2657,19 @@ export class DesktopBackendRegistry {
         message: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  private startInboxSweepTimer(): NodeJS.Timeout {
+    const timer = setInterval(() => {
+      void sweepThreadInbox(
+        () => this.threadTurnQueue.getAllQueuedEntries(), undefined, Date.now(),
+        [this.restartContinuationStore, this.projectHeldWakeupStore],
+      ).catch((error) => {
+        backendRegistryLog.warn("thread inbox cleanup failed", { error: String(error) });
+      });
+    }, 60 * 60 * 1000);
+    timer.unref?.();
+    return timer;
   }
 
   /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
@@ -2761,6 +2783,7 @@ export class DesktopBackendRegistry {
       getPendingThreadWorkspaceMovesForInspection: (...args: Parameters<ThreadWorkspaceService["getPendingThreadWorkspaceMovesForInspection"]>) => this.threadWorkspaceService.getPendingThreadWorkspaceMovesForInspection(...args),
       getPendingTurnForThread: (...args: Parameters<typeof this.getPendingTurnForThread>) => this.getPendingTurnForThread(...args),
       getQueuedExecutionModesSnapshot: (...args: Parameters<typeof this.getQueuedExecutionModesSnapshot>) => this.getQueuedExecutionModesSnapshot(...args),
+      stageAgentFiles: (source: ThreadAssetOwner, files: ThreadFileSource[]) => this.stageAgentFiles(source, files),
       getTurnInputAttachments: (...args: Parameters<typeof this.getTurnInputAttachments>) => this.getTurnInputAttachments(...args),
       get gitDirectoryService() { return current().gitDirectoryService; },
       get gitWorkingStateService() { return current().gitWorkingStateService; },
@@ -3988,6 +4011,21 @@ export class DesktopBackendRegistry {
   ): Promise<string | undefined> {
     const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
     return await this.resolveThreadEnvironmentCwd(backend, threadId, overlay);
+  }
+
+  async stageAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<StagedThreadFiles> {
+    return await stageThreadFiles(files, await this.threadFileAccess(source));
+  }
+
+  async prepareRemoteAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<AppServerTurnInputItem[]> {
+    return await prepareThreadFiles(files, await this.threadFileAccess(source));
+  }
+
+  private async threadFileAccess(source: ThreadAssetOwner) {
+    return {
+      allowedRoots: await this.resolveThreadFileAccessRoots(source.backend, source.threadId),
+      privateStorageRoots: [...this.localFilePrivateStorageRoots, resolvePwragentRoot()],
+    };
   }
 
   /**
@@ -16786,7 +16824,7 @@ export class DesktopBackendRegistry {
     const signature = createHash("sha256")
       .update(JSON.stringify({
         expectedTurnId: request.expectedTurnId ?? null,
-        input: request.input ?? [],
+        input: request.input?.map(turnControlInputIdentity) ?? [],
         messageOrigin: withoutTurnAttribution(request.messageOrigin) ?? null,
         operation: request.operation,
       }))
@@ -21237,6 +21275,7 @@ export class DesktopBackendRegistry {
     await Promise.allSettled(this.orphanClaudeArchives.values());
     await Promise.all(this.transcriptRepairs.values());
     this.threadDirectoryService.flushCodexEnvironmentActionLiveOutputsForShutdown();
+    clearInterval(this.inboxSweepTimer);
     this.threadTurnQueue.close();
     this.queuedMessageTitler.close();
     for (const key of [...this.threadArchiveCoordinator.archiveCleanupOverflowRecords.keys()]) this.threadArchiveCoordinator.cancelArchiveCleanupOverflow(key);
@@ -27427,6 +27466,7 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     beforeDelivery?: () => Promise<void>,
     callerOrigin: ProviderInvocationCallerOrigin = "agent",
+    steerFiles?: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     // Before the paused-project gate, which leaves a peer's thread to its peer.
     const request = this.ownerRelativeRequest(named);
@@ -27468,6 +27508,7 @@ export class DesktopBackendRegistry {
     return await this.deliverMessageToThread(request, {
       ...(beforeDelivery ? { beforeDelivery } : {}),
       callerOrigin,
+      steerFiles,
     });
   }
 
@@ -27496,6 +27537,7 @@ export class DesktopBackendRegistry {
       operatorApproved?: boolean;
       beforeDelivery?: () => Promise<void>;
       callerOrigin?: ProviderInvocationCallerOrigin;
+      steerFiles?: SteerFileDelivery;
     },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
@@ -27561,7 +27603,8 @@ export class DesktopBackendRegistry {
       };
       // Follow-up messages carry only the requested prompt. Copying the source
       // turn's attachments here makes images bounce back with every reply.
-      const input = [{ type: "text" as const, text: prompt }];
+      const message = { type: "text" as const, text: prompt };
+      const input: AppServerTurnInputItem[] = [message];
       const messageOrigin = await this.buildAgentMessageOrigin({
         backend: request.context.backend,
         threadId: request.context.threadId,
@@ -27663,6 +27706,11 @@ export class DesktopBackendRegistry {
           localResolutionError = error;
         }
       }
+      if (!localThread && includeRemote && request.args.attachments) {
+        const files = options?.steerFiles?.remoteFiles
+          ?? await this.prepareRemoteAgentFiles(request.context, request.args.attachments);
+        remoteRequest.input = [...input, ...files];
+      }
       if (localThread && !options?.operatorApproved) {
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
         const policy = evaluateDesktopProviderAutomationPolicy({
@@ -27673,7 +27721,7 @@ export class DesktopBackendRegistry {
           const reason =
             policy.reason
             ?? formatProviderAutomationRestrictionReason({ provider: backend });
-          if (effectiveCallerOrigin !== "agent") {
+          if (effectiveCallerOrigin !== "agent" || request.args.attachments) {
             backendRegistryLog.warn("blocked automated cross-thread message targeting restricted provider", {
               backend,
               callerOrigin: effectiveCallerOrigin,
@@ -27702,6 +27750,11 @@ export class DesktopBackendRegistry {
             callId: request.context.callId,
           });
         }
+      }
+      if (localThread && request.args.attachments) {
+        const batch = options?.steerFiles?.localBatch
+          ?? await this.stageAgentFiles(request.context, request.args.attachments);
+        message.text += batch.manifest;
       }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
@@ -27862,6 +27915,7 @@ export class DesktopBackendRegistry {
       if (
         error instanceof PwrAgentFederatedThreadMessageError
         && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+        && !request.args.attachments
         && !options?.operatorApproved
       ) {
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
@@ -27984,7 +28038,8 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
-    const controlled = await this.performThreadTurnControl(request);
+    const steerFiles: SteerFileDelivery = {};
+    const controlled = await this.performThreadTurnControl(request, steerFiles);
     if (
       request.operation !== "steer_thread"
       || controlled.ok
@@ -28008,9 +28063,10 @@ export class DesktopBackendRegistry {
         ...(typeof request.args.includeRemote === "boolean"
           ? { includeRemote: request.args.includeRemote }
           : {}),
+        ...(request.args.attachments ? { attachments: request.args.attachments } : {}),
         prompt: request.args.prompt,
       },
-    });
+    }, undefined, "agent", steerFiles);
     if (!delivered.ok) {
       return delivered;
     }
@@ -28069,6 +28125,7 @@ export class DesktopBackendRegistry {
 
   private async performThreadTurnControl(
     request: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
+    steerFiles: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceTurnId = request.context.turnId?.trim();
     if (
@@ -28123,7 +28180,7 @@ export class DesktopBackendRegistry {
         ? {
             input: [
               { type: "text" as const, text: request.args.prompt },
-            ],
+            ] as AppServerTurnInputItem[],
           }
         : {}),
       messageOrigin,
@@ -28150,6 +28207,12 @@ export class DesktopBackendRegistry {
         if (archived) {
           return threadOrchestrationFailure("forbidden", archivedThreadMessageRefusal(archived), { backend, threadId, archived: true });
         }
+      }
+      if (!localThread && includeRemote && request.operation === "steer_thread" && request.args.attachments) {
+        steerFiles.remoteFiles = prepareSteerFallback(
+          await this.prepareRemoteAgentFiles(request.context, request.args.attachments),
+        );
+        remoteRequest.input = [{ type: "text", text: request.args.prompt }, ...steerFiles.remoteFiles];
       }
       const rememberedRemote =
         !localThread && includeRemote && this.federatedThreadControlHandler
@@ -28184,6 +28247,7 @@ export class DesktopBackendRegistry {
               const reason =
                 policy.reason
                 ?? formatProviderAutomationRestrictionReason({ provider: backend });
+              if (request.args.attachments) return threadOrchestrationFailure(PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE, reason);
               return await this.redirectThreadMessageToTodo({
                 operation: "steer_thread",
                 source: {
@@ -28222,7 +28286,21 @@ export class DesktopBackendRegistry {
               { backend, threadId },
             );
           }
+          if (request.operation === "steer_thread" && request.args.attachments && remoteRequest.input) {
+            steerFiles.localBatch = await this.stageAgentFiles(request.context, request.args.attachments);
+            remoteRequest.input = [verifiedThreadFilePrompt(
+              { type: "text", text: request.args.prompt }, steerFiles.localBatch.files,
+            )];
+          }
           const controlled = await this.controlActiveTurn(remoteRequest);
+          // The original request owns its files. A replay or rejected control
+          // never consumes the new copy, except when falling back to a send.
+          if (steerFiles.localBatch && (controlled.ok ? controlled.idempotentReplay
+            : controlled.error.code !== "no_active_turn" && controlled.error.code !== "stale_target")) {
+            await steerFiles.localBatch.discard().catch((error) => {
+              backendRegistryLog.warn("unused steer file cleanup failed", { error: String(error) });
+            });
+          }
           if (!controlled.ok) {
             return threadOrchestrationFailure(
               controlled.error.code,
@@ -28309,6 +28387,7 @@ export class DesktopBackendRegistry {
       const message = error instanceof Error ? error.message : String(error);
       if (
         request.operation === "steer_thread"
+        && !request.args.attachments
         && error instanceof PwrAgentFederatedThreadMessageError
         && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
       ) {

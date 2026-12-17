@@ -106,7 +106,10 @@ export const HANDOFF_TASK_MESSAGING_ATTACHMENT_MODES = [
   "new_child",
 ] as const;
 
+export type ThreadFileSource = { sourcePath: string };
+
 export type HandoffTaskToolArgs = {
+  attachments?: ThreadFileSource[];
   modelOptions?: import("./backend").ModelOptionSelections;
   task: string;
   title?: string;
@@ -164,6 +167,7 @@ export type SendMessageToThreadToolArgs = {
   replaceQueueEntryId?: string;
   /** Default delivery prefers steering and shares a delivery with other waiting agent messages. */
   delivery?: "new_turn";
+  attachments?: ThreadFileSource[];
   prompt: string;
   model?: string;
   reasoningEffort?: string;
@@ -199,6 +203,7 @@ export type ThreadTurnControlToolTargetArgs = {
 export type StopThreadToolArgs = ThreadTurnControlToolTargetArgs;
 
 export type SteerThreadToolArgs = ThreadTurnControlToolTargetArgs & {
+  attachments?: ThreadFileSource[];
   prompt: string;
 };
 
