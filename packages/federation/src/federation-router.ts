@@ -11,12 +11,24 @@ import type {
   FederationResponseEnvelope,
   FederationServiceDataEnvelope,
 } from "@pwragent/shared/contracts/federation";
-import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_PROTOCOL_VERSION, THREAD_FILE_TRANSFER_PREFIX } from "@pwragent/shared/contracts/federation";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { DurableTurnRequestError } from "./errors";
 import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
 
+function carriesThreadFiles(envelope: FederationProtocolEnvelope): boolean {
+  if (envelope.kind === "blob_chunk") return typeof envelope.transferId === "string" && envelope.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX);
+  if (envelope.kind !== "request") return false;
+  const input = (envelope.params as { input?: unknown } | null)?.input;
+  return Array.isArray(input) && input.some((item) => item?.type === "federationBlob"
+    && typeof item.transferId === "string" && item.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX));
+}
+
+const threadFilesDenied = "Thread files require PWF3 THREADS_CORE v2 and blob write on every hop.";
+
 export type FederationRouterConnection = {
+  /** Set by the authenticated session, never by advertised peer metadata. */
+  pwf3ThreadFiles?: boolean;
   streamBarrier?: boolean;
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
@@ -133,6 +145,7 @@ export class FederationRouter {
   ): boolean {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
+    if (!connection.pwf3ThreadFiles && carriesThreadFiles(envelope)) throw new Error(threadFilesDenied);
     if (callbacks) connection.sendEnvelope(envelope, callbacks);
     else connection.sendEnvelope(envelope);
     return true;
@@ -152,6 +165,7 @@ export class FederationRouter {
   ): Promise<boolean> {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
+    if (!connection.pwf3ThreadFiles && carriesThreadFiles(envelope)) throw new Error(threadFilesDenied);
     if (connection.sendEnvelopeWithBackpressure) {
       await connection.sendEnvelopeWithBackpressure(envelope);
     } else {
@@ -255,6 +269,10 @@ export class FederationRouter {
         code: failure.error.code,
         message: failure.error.message,
       };
+    }
+    if (params.sourcePeerId && carriesThreadFiles(params.envelope)) {
+      const source = this.connections.get(params.sourcePeerId);
+      if (!source?.pwf3ThreadFiles || !source.capabilities.includes("turn_input_blobs")) return this.refuseThreadFiles(params);
     }
     const deadlineFailure = this.checkDeadline(params.envelope);
     if (deadlineFailure) {
@@ -516,6 +534,7 @@ export class FederationRouter {
       };
     }
 
+    if (!target.pwf3ThreadFiles && carriesThreadFiles(params.envelope)) return this.refuseThreadFiles(params);
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
     if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
       await params.forwardBlob(target.peerId, relayed);
@@ -545,6 +564,12 @@ export class FederationRouter {
       target.sendEnvelope(relayed);
     }
     return { status: "relayed", targetInstanceId };
+  }
+
+  private refuseThreadFiles(params: FederationRouteParams): FederationRouteResult {
+    const failure = this.errorEnvelope(params.envelope, { code: "capability_denied", message: threadFilesDenied });
+    this.replyToSource(params, failure);
+    return { status: "rejected", code: failure.error.code, message: threadFilesDenied };
   }
 
   private checkCapability(

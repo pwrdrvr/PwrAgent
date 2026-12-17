@@ -1,3 +1,4 @@
+import { prepareThreadFiles } from "../app-server/thread-file-delivery";
 import { probe } from "../../test-setup/phase-probes";
 import { createHash } from "node:crypto";
 import {
@@ -480,3 +481,40 @@ function blobEnvelope(
 function sha256(data: Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
+
+it("delivers verified PWF3 files by reference, checking input type and peer identity", async () => {
+  const root = await createTestRoot();
+  const script = Buffer.from("if True:\n    print('indentation')\n");
+  const binary = Buffer.alloc(FEDERATION_BLOB_CHUNK_BYTES + 1, 0x80);
+  const files = [{ sourcePath: path.join(root, "big.py") }, { sourcePath: path.join(root, "bytes.bin") }];
+  await writeFile(files[0]!.sourcePath, script);
+  await writeFile(files[1]!.sourcePath, binary);
+  const sources = await prepareThreadFiles(files, { allowedRoots: [root], privateStorageRoots: [] });
+  const chunks: FederationBlobChunkEnvelope[] = [];
+  const wire = await prepareOutgoingFederationTurnInput({
+    input: [{ type: "text", text: "Review" }, ...sources],
+    localInstanceId: "sender", targetInstanceId: "owner", sendEnvelope: collectBlobChunks(chunks),
+  });
+  expect(chunks).toHaveLength(3);
+  expect(JSON.stringify(wire)).not.toContain(root);
+  expect(chunks.every((chunk) => chunk.transferId.startsWith("thread-file:"))).toBe(true);
+  const receiver = new FederationTurnInputAttachmentReceiver();
+  await expect(receiver.receive({ ...chunks[0]!, inputType: "localImage" }, "sender")).rejects.toThrow(/localFile/);
+  await expect(receiver.receive({ ...chunks[0]!, sha256: "0".repeat(64) }, "sender")).rejects.toThrow(/SHA-256/);
+  for (const chunk of chunks) await receiver.receive(chunk, "sender");
+  await expect(receiver.resolveInput(wire, "other")).rejects.toThrow(/unavailable/);
+  const input = await receiver.resolveInput(wire, "sender");
+  expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Review/) }]);
+  const prompt = input[0];
+  if (prompt?.type !== "text") throw new Error("Expected manifest");
+  expect(prompt.text).not.toContain("indentation");
+  const manifest = prompt.text.split("\n").slice(-2);
+  for (const [i, bytes] of [script, binary].entries()) {
+    const file = JSON.parse(manifest[i]!) as { bytes: number; sha256: string; path: string };
+    expect(file.bytes).toBe(bytes.length);
+    expect(file.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    expect(path.basename(path.dirname(file.path))).toMatch(/^in-[a-zA-Z0-9]{6}$/);
+    expect((await readFile(file.path)).equals(bytes)).toBe(true);
+  }
+  expect(await receiver.resolveInput(wire, "sender")).toEqual(input);
+});

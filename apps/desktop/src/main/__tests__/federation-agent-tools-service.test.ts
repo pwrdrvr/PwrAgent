@@ -891,6 +891,32 @@ describe("federation agent tools service", () => {
     });
   });
 
+  it("refuses file-bearing launches before staging or opening a legacy peer thread", async () => {
+    const stageAgentFiles = vi.fn(async () => "manifest");
+    const handler = createFederationAgentToolsHandler({
+      stageAgentFiles,
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        requireThreadFileRoute: () => { throw new Error("PWF3 required"); },
+        health: async () => buildHealth({
+          peers: [{
+            id: "pwr_rack", label: "Rack Mini", role: "client", status: "connected",
+            capabilities: ["turn_input_blobs", "file_push"],
+          }],
+        }),
+      }),
+    });
+    const response = await handler({
+      operation: "create_instance_thread", context,
+      args: {
+        instanceId: "pwr_rack", projectKey: "dir:/repo", input: "Review",
+        attachments: [{ sourcePath: "/workspace/big.py" }],
+      },
+    });
+    expect(response).toMatchObject({ ok: false, error: { code: "forbidden", message: expect.stringContaining("PWF3") } });
+    expect(stageAgentFiles).not.toHaveBeenCalled();
+  });
+
   it("returns peer_unavailable for a disconnected instance", async () => {
     const handler = createFederationAgentToolsHandler({
       // Never let unit tests mint a machine-id in the real PwrAgent root.

@@ -20,6 +20,9 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 // "Federation instance pwr_… is not enrolled".
 
 type Internals = {
+  deliverMessageToThread(
+    request: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
+  ): Promise<PwrAgentThreadOrchestrationResponse>;
   threadTodoHandler: PwrAgentThreadTodoHandler;
   performThreadTurnControlWithFallback(
     request: PwrAgentThreadOrchestrationRequest<"steer_thread">,
@@ -154,6 +157,40 @@ function messageTarget(named: string | undefined): ThreadTodoMessageTarget {
     ...(named ? { instanceId: named, instanceLabel: "M2" } : {}),
   };
 }
+
+it("resolves the owner before choosing local staging or remote attachment preparation", async () => {
+  await withOwner({ localInstanceId, peers }, async ({ registry, remoteSends, submit }) => {
+    await registry.publishLocalEvent({ backend: "codex", notification: { method: "turn/started", params: {
+      threadId: "sender", turnId: "turn", turn: { id: "turn" },
+    } } });
+    const sender = registry as unknown as Internals;
+    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValue("\nmanifest");
+    const context = { backend: "codex" as const, threadId: "sender", turnId: "turn" };
+    const args = {
+      backend: "codex" as const, threadId: "target", prompt: "Review",
+      attachments: [{ sourcePath: "/workspace/big.py" }],
+    };
+    const prepare = vi.spyOn(registry, "prepareRemoteAgentFiles").mockRejectedValue(new Error("Inaccessible file"));
+    const remote = { ...args, instanceId: peers[0] };
+    expect(await sender.deliverMessageToThread({
+      operation: "send_message_to_thread", context, args: remote,
+    })).toMatchObject({ ok: false, error: { message: expect.stringContaining("Inaccessible file") } });
+    expect(await sender.performThreadTurnControlWithFallback({
+      operation: "steer_thread", context, args: { ...remote, requestId: "steer" },
+    })).toMatchObject({ ok: false, error: { message: expect.stringContaining("Inaccessible file") } });
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(remoteSends).toEqual([]);
+    expect(stage).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(await sender.deliverMessageToThread({
+      operation: "send_message_to_thread", context, args: { ...args, instanceId: localInstanceId },
+    })).toMatchObject({ ok: true });
+    expect(stage).toHaveBeenCalledWith(context, args.attachments);
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: "Review\nmanifest" }],
+    }));
+  });
+});
 
 describe("owner-local to-do message targets", () => {
   // Rule: a target naming the owner's own instance is the owner's local

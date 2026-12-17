@@ -1,3 +1,4 @@
+import { readThreadFiles, threadFilesSchema } from "./thread-file-arguments";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
@@ -232,9 +233,9 @@ function descriptionForOperation(
     case "move_thread_workspace":
       return "Move the current thread workspace after this turn ends. Use direction=to-project with targetPath to adopt an existing Git checkout or worktree, including one managed by another agent. Files and branches stay in place, and adopted worktrees are preserved on thread archive. Default Access requires confirmation for an untrusted destination. Omit direction to create an isolated new worktree from the current checkout or worktree. Dirty non-ignored changes move with the thread. A previous worktree this thread owns is archived with a checkpoint. Pass baseRef, such as origin/main, to start fresh instead. A fresh move takes no changes and leaves the old workspace untouched. Archiving a Codex thread later removes an old worktree it owns. Pass sourcePath if that source is unclear. Do not create a child thread. After success, stop work and end the turn. PwrAgent updates cwd, reconnects ACP when necessary, and starts a continuation. Check pendingWorkspaceMoves only after the turn.";
     case "send_message_to_thread":
-      return "Message another unarchived PwrAgent thread. Prefer steer_thread for cross-thread communication. By default the message joins the target's running turn, or starts one turn if it is idle. Messages from agents, monitors and PwrAgent that wait together are delivered together. Each keeps its sender and time context and its own queue entry. Set delivery=new_turn only when a distinct new turn is required. To replace your pending contribution, pass its queueEntryId as replaceQueueEntryId. Supply your complete consolidated prompt. Other messages and queue position are preserved. A replacement fails if already dispatched. Use stop_thread for urgent interruption. Find unknown targets with search_threads or read_thread. Pass instanceId for remote targets when known. Set includeRemote=false for local resolution. Reply normally to the current thread. Return threadLink verbatim.";
+      return "Prefer steer_thread. Pending messages are delivered together with separate sender, time and queue entries. Use delivery=new_turn for a distinct turn. Replace your own pending entry with replaceQueueEntryId and a complete prompt. Dispatch prevents replacement. Find targets with search_threads. Return threadLink verbatim.";
     case "steer_thread":
-      return "Message another unarchived thread. Prefer this tool. Guidance steers a matching active turn at the next tool boundary, or starts one turn if idle. Guidance that waits with other agent messages is delivered together, each with its sender and time context. The result disposition is steered, started, or queued. Use send_message_to_thread with delivery=new_turn for a distinct new turn and stop_thread for urgent interruption. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same steer. This thread cannot steer itself.";
+      return "Message another unarchived thread at the next tool boundary, or starts one turn if idle. Pending messages are delivered together with sender and time. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
@@ -325,6 +326,7 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["task"],
         properties: {
+          attachments: threadFilesSchema,
           task: {
             type: "string",
             description:
@@ -469,6 +471,7 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["backend", "threadId", "prompt"],
         properties: {
+          attachments: threadFilesSchema,
           backend: {
             type: "string",
             description:
@@ -757,6 +760,8 @@ function normalizeDetachThreadDirectoryArgs(
 function normalizeHandoffTaskArgs(
   args: Record<string, unknown>,
 ): HandoffTaskToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const task = readTrimmedString(args.task);
   const worktreeBranchMode = readChoice(args.worktreeBranchMode, ATTACH_THREAD_DIRECTORY_WORKTREE_BRANCH_MODES);
   if (!task || (args.worktreeBranchMode !== undefined && !worktreeBranchMode)) {
@@ -770,6 +775,7 @@ function normalizeHandoffTaskArgs(
   }
   return {
     task,
+    ...(attachments ? { attachments } : {}),
     ...(readTrimmedString(args.title)
       ? { title: readTrimmedString(args.title) }
       : {}),
@@ -852,6 +858,8 @@ function normalizeHandoffTaskArgs(
 function normalizeSendMessageToThreadArgs(
   args: Record<string, unknown>,
 ): SendMessageToThreadToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const backend = readTrimmedString(args.backend);
   const threadId = readTrimmedString(args.threadId);
   const instanceId = readTrimmedString(args.instanceId);
@@ -887,6 +895,7 @@ function normalizeSendMessageToThreadArgs(
       ? { includeRemote: args.includeRemote }
       : {}),
     prompt,
+    ...(attachments ? { attachments } : {}),
     ...(args.delivery === "new_turn" ? { delivery: "new_turn" as const } : {}),
     ...(replaceQueueEntryId ? { replaceQueueEntryId } : {}),
     ...(readTrimmedString(args.model)
@@ -957,6 +966,7 @@ function threadTurnControlInputSchema(
       },
       ...(options.prompt
         ? {
+            attachments: threadFilesSchema,
             prompt: {
               type: "string",
               description:
@@ -992,6 +1002,8 @@ function normalizeThreadTurnControlArgs(
   args: Record<string, unknown>,
   promptRequired: boolean,
 ): StopThreadToolArgs | SteerThreadToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const backend = readTrimmedString(args.backend);
   const threadId = readTrimmedString(args.threadId);
   const instanceId = readTrimmedString(args.instanceId);
@@ -1021,7 +1033,7 @@ function normalizeThreadTurnControlArgs(
     ...(expectedTurnId ? { expectedTurnId } : {}),
   };
   return promptRequired
-    ? { ...target, prompt: prompt as string }
+    ? { ...target, prompt: prompt as string, ...(attachments ? { attachments } : {}) }
     : target;
 }
 

@@ -538,7 +538,9 @@ Reserve `pair-` and `device-` for Lite enrollment and approved devices. The QR p
    | `12` | `SCOPE_PEER_ADMIN` | Pair/revoke peers, relay administration, update host |
    | `13..63` | Reserved | MUST be `0` |
 
-**1.6.x production offer.** The tables define the registry. The desktop host offers `0xa8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL` and `CORE_STREAM_RELAY`) and version 1 of profiles 1 through 6. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**THREADS_CORE v2.** Agent file attachments use the existing Lane 5 turn input blobs and a reserved `thread-file:` transfer ID prefix. Each link must negotiate profile 2 version 2 and blob write permission for the bytes and corresponding turn references. The owner requires turn_input_blobs. Inbox delivery is independent of Allow file push because the owner chooses a fresh private directory under state/thread-inbox and sweeps unclaimed files after seven days. Verify the digest before publishing a temporary path in the recipient’s prompt. Refuse delivery on downgrade, including at relays. Ordinary composer attachments retain their v1 behavior.
+
+**1.6.x production offer.** The tables define the registry. The desktop host offers `0xa8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL` and `CORE_STREAM_RELAY`) and version 1 of profiles 1 through 6 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 ### 6.2 Strict Intersection, Anti-Escalation & Static Per-RPC Enforcement
 - **Server Intersection:**

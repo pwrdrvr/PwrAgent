@@ -73,6 +73,7 @@ import {
   type PwrAgentThreadOrchestrationResponse,
   type HandoffTaskContinueAfterResult,
   type HandoffTaskResult,
+  type ThreadFileSource,
   type HandoffTaskSeedMode,
   type HandoffTaskGroupingMode,
   type HandoffTaskWorkspaceMode,
@@ -272,6 +273,7 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse>;
+  stageAgentFiles(source: { backend: AppServerBackendKind; threadId: string }, files: ThreadFileSource[]): Promise<string>;
   getTurnInputAttachments(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -3035,7 +3037,7 @@ export class ThreadWorkspaceService {
       const reason =
         automationPolicy.reason
         ?? formatProviderAutomationRestrictionReason({ provider: backend });
-      if (callerOrigin !== "agent") {
+      if (callerOrigin !== "agent" || request.args.attachments) {
         backendRegistryLog.warn("blocked automated handoff targeting restricted provider", {
           backend,
           callerOrigin,
@@ -3059,6 +3061,14 @@ export class ThreadWorkspaceService {
         continueAfter: parsedContinueAfter,
         reason,
       });
+    }
+    let fileManifest = "";
+    if (request.args.attachments) {
+      try {
+        fileManifest = await this.host().stageAgentFiles(request.context, request.args.attachments);
+      } catch (error) {
+        return threadOrchestrationFailure("invalid_arguments", error instanceof Error ? error.message : String(error));
+      }
     }
     const handoffStartedAt = request.context.now ?? Date.now();
     const handoffId = [
@@ -3589,7 +3599,7 @@ export class ThreadWorkspaceService {
         backend,
         threadId,
         input: [
-          { type: "text", text: prompt },
+          { type: "text", text: prompt + fileManifest },
           ...this.host().getTurnInputAttachments({
             backend: sourceBackend,
             threadId: sourceThreadId,

@@ -1,10 +1,11 @@
+import { prepareThreadFiles } from "../app-server/thread-file-delivery";
 import { dial } from "@pwragent/federation/pwf3-transport/client-dialer";
 import { CloudflareAccessRefusedError } from "../federation/cloudflare-access-oauth";
 import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConnection, createServer } from "node:net";
@@ -32,6 +33,9 @@ const mocks = vi.hoisted(() => ({
   warn: vi.fn(),
   profile: "",
   shellInput: vi.fn(),
+  submit: vi.fn(async (entry: { input: { type: string; text?: string }[] }) => ({
+    status: "started", entry: { ...entry, id: "file-entry" }, turnId: "file-turn",
+  })),
   emit: (_text: string) => {},
   transcript: "text".repeat(200000),
 }));
@@ -66,6 +70,14 @@ vi.mock("../state/app-state", () => ({ isAppStateInitialized: () => false, getAp
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
     onEvent: () => () => {},
+    submitTurn: mocks.submit,
+    materializeDirectoryLaunchpad: async (_request: unknown, options: { resolveInput: () => Promise<unknown[]> }) => {
+      const input = await options.resolveInput();
+      expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Start/) }]);
+      return { backend: "codex", threadId: "file-child", workMode: "worktree" };
+    },
+    assertProjectAcceptsThreadMessage: () => {},
+    getLocalFilePrivateStorageRoots: () => [],
     listThreads: async () => [{ id: "thread_one", linkedDirectories: [], projectKey: "/tmp" }],
     isThreadActiveForService: async () => true,
     readThread: async () => ({ replay: { entries: [], messages: [], pagination: { supportsPagination: true } }, text: mocks.transcript }),
@@ -240,6 +252,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       application: ReturnType<typeof bindApplication>;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
+      remoteBackend: DesktopFederationRuntime["remoteBackend"];
       remotePty: DesktopFederationRuntime["remotePty"];
       onRemotePtyEvent: DesktopFederationRuntime["onRemotePtyEvent"];
       stop(): Promise<void>;
@@ -289,6 +302,15 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     await client.startAfterLeaseAcquired("client", configure(false, first === "client first" || first === "OAuth" ? "auto" : "legacy", [endpoint()], edge));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
+    if (first === "gateway first") {
+      const sourcePath = join(mocks.profile, "legacy.py");
+      writeFileSync(sourcePath, "pass");
+      const files = await prepareThreadFiles([{ sourcePath }], { allowedRoots: [mocks.profile], privateStorageRoots: [] });
+      const peer = client.remoteBackend({ scope: "remote", instanceId: "gateway_one" });
+      await expect(peer.startTurn({
+        backend: "codex", threadId: "thread_one", input: [{ type: "text", text: "Review" }, ...files],
+      })).rejects.toThrow(/PWF3/);
+    }
     const checkout = () => [
       client.router.getConnection("gateway_one")?.resourceCheckoutProtocol,
       gateway.router.getConnection("client_one")?.resourceCheckoutProtocol,
@@ -313,6 +335,32 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     }
     expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
+    if (first === "gateway first") {
+      const sourcePath = join(mocks.profile, "big.py");
+      const bytes = Buffer.from("if True:\n    print('keep whitespace')\n");
+      writeFileSync(sourcePath, bytes);
+      const files = await prepareThreadFiles([{ sourcePath }], { allowedRoots: [mocks.profile], privateStorageRoots: [] });
+      const peer = client.remoteBackend({ scope: "remote", instanceId: "gateway_one" });
+      const config = mocks.settings().readFederationConfig();
+      config.allowFilePush = false;
+      const child = await peer.materializeDirectoryLaunchpad({
+        directoryKey: "test", input: [{ type: "text", text: "Start" }, ...files],
+      });
+      const sent = await peer.startTurn({
+        backend: child.backend, threadId: child.threadId, input: [{ type: "text", text: "Review" }, ...files],
+        messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "sender" } },
+      });
+      expect(sent.turnId).toBe("file-turn");
+      const input = mocks.submit.mock.calls.at(-1)![0].input;
+      expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Review/) }]);
+      const prompt = input[0]!.text!;
+      expect(prompt).not.toContain("keep whitespace");
+      const file = JSON.parse(prompt.split("\n").at(-1)!) as { path: string; sha256: string };
+      expect(file.path).not.toBe(sourcePath);
+      expect(file.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+      expect(readFileSync(file.path).equals(bytes)).toBe(true);
+      config.allowFilePush = true;
+    }
     if (edge || first === "SSH fallback") {
       const fallback = endpoint();
       const timers = vi.spyOn(globalThis, "setTimeout");

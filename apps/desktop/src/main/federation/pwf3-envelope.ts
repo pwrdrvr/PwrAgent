@@ -1,3 +1,4 @@
+import { Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
 import type { FederationCapability, FederationProtocolEnvelope as Envelope } from "@pwragent/shared/contracts/federation";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body, record, tuple, uint } from "@pwragent/federation/pwf3-navigation/wire";
@@ -78,6 +79,7 @@ export class EnvelopeLink {
       return work;
     };
     this.client = {
+      pwf3ThreadFiles: (session.profiles?.get(2) ?? 0) >= 2 && Boolean(session.scopes & Pwf3GrantScope.SCOPE_BLOB_WRITE),
       streamBarrier: true, capabilities, resourceCheckoutProtocol, navigationQueryProtocol: 2, peerDirectoryPaging: true,
       sessionId: "federation-session:" + Buffer.from(session.sessionBindingId!).toString("hex"),
       close: () => session.close(), sendEnvelope: send, sendEnvelopeWithBackpressure: envelope => enqueue(envelope),

@@ -1,3 +1,4 @@
+import { createInboxDirectory, THREAD_FILE_MIME, threadFileManifest } from "../app-server/thread-file-delivery";
 import { normalizeFederationImageFile } from "./federation-image-normalization";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -24,7 +25,7 @@ import type {
   FederationInstanceId,
   FederationProtocolEnvelope,
 } from "@pwragent/shared/contracts/federation";
-import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_PROTOCOL_VERSION, THREAD_FILE_TRANSFER_PREFIX } from "@pwragent/shared/contracts/federation";
 import {
   MAX_TURN_INPUT_ATTACHMENT_BYTES,
   sanitizeTurnAttachmentName,
@@ -82,6 +83,7 @@ export async function prepareOutgoingFederationTurnInput(params: {
   privateStorageRoots?: readonly string[];
 }): Promise<FederationWireTurnInputItem[]> {
   const prepared: FederationWireTurnInputItem[] = [];
+  let remaining = MAX_TURN_INPUT_ATTACHMENT_BYTES;
 
   for (const item of params.input) {
     const staged = await stageTransferableInput(item, {
@@ -96,9 +98,14 @@ export async function prepareOutgoingFederationTurnInput(params: {
       prepared.push(item);
       continue;
     }
+    const threadFile = staged.type === "localFile" && staged.mimeType === THREAD_FILE_MIME;
+    if (threadFile) {
+      remaining -= staged.sizeBytes ?? (await stat(staged.path)).size;
+      if (remaining < 0) throw new Error("Thread files exceed 128 MiB.");
+    }
     prepared.push(
       await sendStagedAttachment({
-        attachment: await normalizeFederationImageFile(staged, true),
+        attachment: threadFile ? staged : await normalizeFederationImageFile(staged, true),
         localInstanceId: params.localInstanceId,
         targetInstanceId: params.targetInstanceId,
         sendEnvelope: params.sendEnvelope,
@@ -209,7 +216,9 @@ async function sendStagedAttachment(params: {
       `Turn attachment exceeds the ${MAX_TURN_INPUT_ATTACHMENT_BYTES}-byte limit.`,
     );
   }
-  const transferId = randomUUID();
+  const transferId = params.attachment.type === "localFile" && params.attachment.mimeType === THREAD_FILE_MIME
+    ? THREAD_FILE_TRANSFER_PREFIX + randomUUID()
+    : randomUUID();
   const chunkCount = Math.max(
     1,
     Math.ceil(fileInfo.size / FEDERATION_BLOB_CHUNK_BYTES),
@@ -287,6 +296,10 @@ export class FederationTurnInputAttachmentReceiver {
     sourceInstanceId: FederationInstanceId,
   ): Promise<void> {
     validateBlobChunk(envelope);
+    if (envelope.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)
+      && envelope.inputType !== "localFile") {
+      throw new Error("Thread attachments require localFile input.");
+    }
     const key = transferKey(sourceInstanceId, envelope.transferId);
     const transfer = this.getOrCreateTransfer(key, sourceInstanceId);
     const metadata = metadataFromEnvelope(envelope);
@@ -294,6 +307,9 @@ export class FederationTurnInputAttachmentReceiver {
       this.failTransfer(key, transfer, new Error("Federation blob metadata changed between chunks."));
       throw new Error("Federation blob metadata changed between chunks.");
     }
+    // A completed inbox file may already have been claimed. A repeated
+    // chunk must never recreate the file or replace the original receipt.
+    if (transfer.settled && envelope.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)) return;
     transfer.metadata ??= metadata;
 
     const previous = transfer.chunks.get(envelope.chunkIndex);
@@ -356,19 +372,40 @@ export class FederationTurnInputAttachmentReceiver {
     input: readonly FederationWireTurnInputItem[],
     sourceInstanceId: FederationInstanceId,
   ): Promise<AppServerTurnInputItem[]> {
-    return await Promise.all(
+    const files: { path: string; bytes: number; sha256: string }[] = [];
+    const resolved = await Promise.all(
       input.map(async (item) => {
         if (!isFederationTurnInputBlobReference(item)) {
           assertSafeFederationInlineInput(item);
           return item;
         }
-        const transfer = this.getOrCreateTransfer(
-          transferKey(sourceInstanceId, item.transferId),
-          sourceInstanceId,
-        );
+        const key = transferKey(sourceInstanceId, item.transferId);
+        if (item.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)) {
+          // The PWF3 bulk commit barrier runs before the turn RPC. Never
+          // create a waiter for a missing, expired or foreign inbox file.
+          const transfer = this.transfers.get(key);
+          if (!transfer?.settled || !transfer.metadata) {
+            throw new Error("Thread file unavailable.");
+          }
+          const { totalSize, sha256 } = transfer.metadata;
+          const attachment = await transfer.completion;
+          files.push({ path: attachment.path, bytes: totalSize, sha256 });
+          return undefined;
+        }
+        const transfer = this.getOrCreateTransfer(key, sourceInstanceId);
         return await normalizeFederationImageFile(await transfer.completion, false);
       }),
     );
+    const output = resolved.filter((item) => item !== undefined);
+    if (files.length) {
+      if (files.length > 8 || files.reduce((sum, file) => sum + file.bytes, 0) > MAX_TURN_INPUT_ATTACHMENT_BYTES) {
+        throw new Error("Too many thread files or bytes.");
+      }
+      const prompt = output.find((item) => item.type === "text");
+      if (!prompt) throw new Error("Thread files require a prompt.");
+      return output.map((item) => item === prompt ? { ...prompt, text: prompt.text + threadFileManifest(files) } : item);
+    }
+    return output;
   }
 
   private getOrCreateTransfer(
@@ -478,6 +515,18 @@ export class FederationTurnInputAttachmentReceiver {
       throw new Error("Federation blob failed its SHA-256 integrity check.");
     }
 
+    if (metadata.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)) {
+      const directory = await createInboxDirectory();
+      const name = sanitizeTurnAttachmentName(metadata.name);
+      const filePath = path.join(directory, name);
+      try {
+        await writeFile(filePath, data, { flag: "wx", mode: 0o600 });
+        return { type: "localFile", path: filePath, name, sizeBytes: data.length };
+      } catch (error) {
+        await rm(directory, { recursive: true, force: true });
+        throw error;
+      }
+    }
     const root = this.options.resolveRoot?.()
       ?? resolveActiveProfilePath(path.join("state", "federation-turn-inputs"));
     const filePath = path.join(
@@ -589,7 +638,8 @@ export function isFederationTurnInputBlobReference(
 
 function validateBlobChunk(envelope: FederationBlobChunkEnvelope): void {
   if (
-    !envelope.transferId
+    typeof envelope.transferId !== "string"
+    || !envelope.transferId
     || envelope.transferId.length > 120
     || !Number.isSafeInteger(envelope.chunkIndex)
     || envelope.chunkIndex < 0

@@ -17,6 +17,8 @@ Pass the chosen items and scanId to apply_thread_maintenance. Never loop mutate_
 Its hibernate list frees idle checkouts without archiving: each thread stays, and its checkout comes back on its next message.
 Use list_federation_instances to find a machine.
 Keep the returned instanceId for remote calls.
+Use attachments on steer_thread, send_message_to_thread, handoff_task or create_instance_thread for authorized workspace files. Pass an array of {sourcePath} with absolute paths, distinct names, up to eight files and 128 MiB total. Include input when creating a thread. Remote attachments require PWF3 thread file support on every hop. The owner stages them in a temporary inbox even when Allow file push is off. If unavailable, report the limitation. Never paste file payloads or Base64 into messages as a fallback.
+Received files are temporary. Verify the SHA-256 and review them before use. Move the files you want to keep into your workspace without overwriting existing files. Unclaimed files expire after seven days.
 Use handoff_task for local child work.
 Pass continueAfter on handoff_task or add_todo (action.type=start_thread) when the child thread must resume after a prerequisite (such as this thread's PR merging to main before rebasing and opening a PR) so the wait is registered durably from the start instead of relying on prose; omit backend and threadId in a condition to wait on this thread.
 For an existing branch checkout, use handoff_task with worktreeBranchMode=attached and branchName. If occupied, use a detached HEAD or wait for the operator to free the branch.

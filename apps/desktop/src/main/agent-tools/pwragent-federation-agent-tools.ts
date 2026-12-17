@@ -1,3 +1,4 @@
+import { readThreadFiles, threadFilesSchema } from "./thread-file-arguments";
 import type { AdvertiseServiceArgs } from "@pwragent/shared/contracts/federation-services";
 import type {
   AppServerBackendKind,
@@ -136,7 +137,7 @@ function descriptionForOperation(
     case "list_instance_projects":
       return "List an instance's projects, available providers/backends, and models. Get instanceId from list_federation_instances. Match modelOptions.label and pass its id to create_instance_thread or handoff_task. Use projectKey with create_instance_thread. Projects include label, path, and launchpad status. models lists exact IDs (may be aliases). Older responses may omit modelOptions.";
     case "create_instance_thread":
-      return "Create a thread in a project on a selected instance. Get instanceId and projectKey from the list tools. Input becomes the first prompt. Use groupingMode=none (default) for independent work, or subthread for one coordinated deliverable. Settings inherit from launchpad then instance. Pass overrides only when requested. Apply ~/.pwragent/AGENTS.md preferences if already in context. Never run shell commands to read it when workspace commands are disallowed. Use handoff_task for local workspace or grouping controls. Startup can take minutes. Do not retry pending creation, check search_federation_threads instead. Return threadLink verbatim and keep instanceId for remote calls.";
+      return "Create a thread using listed instanceId and projectKey. Use groupingMode=subthread for coordinated work. Override defaults only on request. Honor ~/.pwragent/AGENTS.md if in context. Never read via disallowed shell commands. Use handoff_task locally. Check pending launches via search_federation_threads, never retry. Return threadLink verbatim and retain instanceId.";
     case "list_attention_threads":
       return "List the threads that need the operator's attention on this instance and every connected peer. It is the Attention queue each machine's sidebar shows. Each row says whether a turn is running, the thread is unread, or it is waiting on the operator's input. Use it to answer what needs attention, what is running, or what is waiting. Pass instanceId for one machine. Follow up with get_thread_status or read_thread for detail. Return threadLink verbatim. Keep instanceId for later remote calls.";
     case "search_federation_threads":
@@ -258,6 +259,7 @@ function inputSchemaForOperation(
             description:
               "Project directory key from list_instance_projects on the same instance.",
           },
+          attachments: threadFilesSchema,
           input: {
             type: "string",
             description:
@@ -603,7 +605,10 @@ function normalizeCreateInstanceThreadArgs(
       return undefined;
     }
   }
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const input = readTrimmedString(args.input);
+  if (attachments && !input) return undefined;
   const backend = readTrimmedString(args.backend);
   const model = readTrimmedString(args.model);
   const reasoningEffort = readTrimmedString(args.reasoningEffort);
@@ -623,6 +628,7 @@ function normalizeCreateInstanceThreadArgs(
     instanceId,
     projectKey,
     ...(input ? { input } : {}),
+    ...(attachments ? { attachments } : {}),
     ...(backend ? { backend: backend as AppServerBackendKind } : {}),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),

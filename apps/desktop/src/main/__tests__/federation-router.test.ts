@@ -444,3 +444,35 @@ describe("FederationRouter", () => {
     ]);
   });
 });
+
+it.each([
+  [true, true, "relayed"],
+  [false, true, "rejected"],
+  [true, false, "rejected"],
+  [false, false, "rejected"],
+] as const)("thread files require negotiated support on both hops (%s, %s)", async (incoming, outgoing, status) => {
+  const router = new FederationRouter({ localInstanceId: "gateway" });
+  const sent: FederationProtocolEnvelope[] = [];
+  for (const [peerId, pwf3ThreadFiles] of [["sender", incoming], ["owner", outgoing]] as const) {
+    router.registerConnection({
+      peerId, pwf3ThreadFiles, streamBarrier: true,
+      capabilities: ["gateway_relay", "turn_input_blobs"],
+      sendEnvelope: (item) => { if (peerId === "owner") sent.push(item); },
+    });
+  }
+  const base = { id: "id", sourceInstanceId: "sender", targetInstanceId: "owner", protocolVersion: 1 as const, createdAt: 1000 };
+  const transferId = "thread-file:example";
+  const blob = {
+    ...base, kind: "blob_chunk" as const, transferId, chunkIndex: 0, chunkCount: 1, totalSize: 1,
+    name: "a.py", sha256: "a".repeat(64), data: Buffer.of(1), inputType: "localFile" as const,
+  };
+  const turn = { ...base, kind: "request" as const, method: "backend.startTurn",
+    params: { input: [{ type: "federationBlob", transferId }] } };
+  for (const envelope of [blob, turn]) {
+    expect(await router.routeEnvelope({ sourcePeerId: "sender", envelope })).toMatchObject({ status });
+  }
+  expect(sent).toHaveLength(status === "relayed" ? 2 : 0);
+  router.registerConnection({ peerId: "owner", capabilities: ["turn_input_blobs"], sendEnvelope: () => {} });
+  await expect(router.sendToPeerWithBackpressure("owner", blob)).rejects.toThrow(/PWF3/);
+  expect(() => router.sendToPeer("owner", turn)).toThrow(/PWF3/);
+});

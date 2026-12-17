@@ -1563,6 +1563,9 @@ export type FederationNotificationEnvelope<
   params: Params;
 };
 
+/** THREADS_CORE v2. Reserved for verified agent inbox files, including their turn references. */
+export const THREAD_FILE_TRANSFER_PREFIX = "thread-file:";
+
 /**
  * One binary chunk of a content-addressed turn attachment. The transport
  * encodes `data` after a small JSON metadata header in a binary WebSocket

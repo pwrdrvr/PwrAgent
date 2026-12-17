@@ -1,3 +1,4 @@
+import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { dial as dialPwf3 } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
@@ -4255,6 +4256,12 @@ export class DesktopFederationRuntime {
     return await this.remoteBackend(target).remoteProject(request);
   }
 
+  requireThreadFileRoute(instanceId: string): void {
+    const hop = this.router?.getConnection(instanceId) ? instanceId : this.nextHopPeerId(instanceId);
+    const next = hop ? this.router?.getConnection(hop) : undefined;
+    if (!next?.pwf3ThreadFiles) throw new Error("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
+  }
+
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {
     return new FederationRemoteBackendClient(
       this.rpcFor(target),
@@ -4279,6 +4286,9 @@ export class DesktopFederationRuntime {
           throw new Error(
             `${this.peerErrorLabel(target.instanceId)} does not support binary turn attachments.`,
           );
+        }
+        if (input.some((item) => item.type === "localFile" && item.mimeType === THREAD_FILE_MIME)) {
+          this.requireThreadFileRoute(target.instanceId);
         }
         return await prepareOutgoingFederationTurnInput({
           input,
@@ -6990,6 +7000,7 @@ export class DesktopFederationRuntime {
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
       streamBarrier: client.streamBarrier,
+      pwf3ThreadFiles: client.pwf3ThreadFiles,
       peerDirectoryPaging: client.peerDirectoryPaging,
       resourceCheckoutProtocol: client.resourceCheckoutProtocol,
       navigationQueryProtocol: client.navigationQueryProtocol,
@@ -7409,6 +7420,7 @@ export class DesktopFederationRuntime {
       capabilities: connection.capabilities,
       relaySupported: connection.relaySupported ?? connection.capabilities.includes("gateway_relay"),
       streamBarrier: connection.streamBarrier,
+      pwf3ThreadFiles: connection.pwf3ThreadFiles,
       peerDirectoryPaging: connection.peerDirectoryPaging,
       resourceCheckoutProtocol: connection.resourceCheckoutProtocol,
       navigationQueryProtocol: connection.navigationQueryProtocol,

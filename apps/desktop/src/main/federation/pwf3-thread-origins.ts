@@ -32,7 +32,8 @@ export class ThreadOrigins {
     const patch = request.params as Record<string, unknown>;
     if ("link_origin" in patch || "linkOriginId" in patch) throw new Error("Origin is owner assigned");
     const backend = typeof patch.backend === "string" ? patch.backend : "codex";
-    if (request.method === "backend.startThread" || request.method === "backend.forkThread") {
+    if (request.method === "backend.startThread" || request.method === "backend.forkThread"
+      || request.method === "backend.materializeDirectoryLaunchpad") {
       return (result: unknown) => {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {
           throw new Error("Missing created thread identity");
@@ -40,6 +41,8 @@ export class ThreadOrigins {
         const owner = bridge.spawn({}).link_origin;
         if (!owner) return;
         const key = this.key("backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
+        // A retried launchpad operation can return the same child.
+        if (this.peers.get(key) === owner) return;
         writeFileSync(join(this.root, key), owner, { flag: "wx", mode: 0o600 });
         this.peers.set(key, owner);
       };
