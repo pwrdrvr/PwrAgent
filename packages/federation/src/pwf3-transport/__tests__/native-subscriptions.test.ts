@@ -28,23 +28,29 @@ function identity(id: string) {
   return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
 }
 
-function link(from: string, to: string, destination: NativeSubscriptionServer, source?: NativeSubscriptionServer) {
+function link(from: string, to: string, destination: NativeSubscriptionServer, source?: NativeSubscriptionServer, scopes = 8191n) {
   const left = identity(from);
   const right = identity(to);
   const received: Pwf3Frame[] = [];
   const sent: Pwf3Frame[] = [];
   let bytes = 0;
-  const port = (other: () => Session) => ({
+  let blocked = false;
+  const completions: (() => void)[] = [];
+  const port = (other: () => Session, publisher = false) => ({
     pause() {}, resume() {}, close() {},
     write(data: Buffer, done: () => void) {
       bytes += data.length;
-      queueMicrotask(() => { other().receive(data); done(); });
+      queueMicrotask(() => {
+        other().receive(data);
+        if (blocked && publisher) completions.push(done);
+        else done();
+      });
     },
   });
   const options = {
-    now: () => 0, profiles: new Map([[1, 1], [2, 1]]), features: 0x1a8n, scopes: 8191n,
+    now: () => 0, profiles: new Map([[1, 1], [2, 1], [10, 1]]), features: 0x1a8n, scopes,
   };
-  const server: Session = new Session(port(() => client), {
+  const server: Session = new Session(port(() => client, true), {
     ...options, identity: right, pins: () => [left], ready: destination.ready,
     role: to.startsWith("G") ? PeerRole.gateway : PeerRole.owner,
     async handle(frame, signal, session) {
@@ -64,6 +70,11 @@ function link(from: string, to: string, destination: NativeSubscriptionServer, s
   sessions.push(server, client);
   return {
     client, server, sent, received, bytes: () => bytes,
+    block() { blocked = true; },
+    release() {
+      blocked = false;
+      for (const done of completions.splice(0)) done();
+    },
     narrow(scopes: bigint) { left.scopes = scopes; server.refresh(); },
   };
 }
@@ -404,4 +415,138 @@ it("leaves inventory closes with the existing numeric EventStream handler", asyn
   await tick();
   const close = eventFrame(SUB_CLOSE, new Map([[1, 123]]));
   expect(await owner.handle(close, server.streamSignal(1n), server)).toBe(false);
+});
+
+function largeTurn(items = 1) {
+  return {
+    turnId: "t",
+    items: Array.from({ length: items }, (_, i) => ({
+      itemId: String(i), role: "assistant", content: "x".repeat(20480), origin: "owner", offset: 0,
+    })),
+  };
+}
+
+it.each([20, 256])("bounds replay of %i large events without disconnecting", async count => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const source = new ReplayLog<ReturnType<typeof largeTurn>, number>(0, n => n + 1);
+  owner.register("phone:C", target, source);
+  const view = new NativeSubscriptionClient<number, unknown>({
+    ...target, caller: "C", read: async () => source.snapshot(),
+    apply: (n, batch) => n + batch.events.length, failed: vi.fn(),
+  });
+  await tick();
+  const opening = view.resume(hop.client);
+  for (let i = 0; i < count; i++) source.append(largeTurn());
+  await opening;
+  await tick();
+  expect(hop.server.closeCode).toBeUndefined();
+  expect(hop.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(count === 20 ? count : 0);
+  if (count === 256) expect(hop.received.map(f => f.frameType)).toEqual([SUB_RESET, SUB_ACK]);
+  expect(view.current).toEqual(source.snapshot());
+});
+
+it("accepts a crossed close after reset on a terminal-only session", async () => {
+  const owner = router("A");
+  const hop = link("C", "A", owner, undefined, 64n);
+  const terminal = { owner: "A", topic: "terminal", scope: { sessionId: "s", lease: "lease" } };
+  const source = log();
+  const unregister = owner.register("phone:C", terminal, source);
+  const view = new NativeSubscriptionClient<string[], unknown>({
+    ...terminal, caller: "C", read: async () => source.snapshot(), apply: s => s, failed: vi.fn(),
+  });
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  expect(hop.received[0].frameType).toBe(SUB_ACK);
+  unregister();
+  view.suspend();
+  await tick();
+  expect(hop.server.closeCode).toBeUndefined();
+});
+
+it("stops a rejected open instead of retrying a permanently invalid request", async () => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const { view, read, failed } = transcript(log());
+  let attempts = 0;
+  vi.spyOn(owner, "handle").mockImplementation(async (frame, _, session) => {
+    if (frame.frameType === SUB_OPEN && ++attempts <= 3) {
+      session.send(subscriptionReset(eventFields(frame).get(1) as number, E.ERR_INVALID_REQUEST));
+    }
+    return true;
+  });
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  expect(failed).toHaveBeenCalledWith(E.ERR_INVALID_REQUEST);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(attempts).toBe(2);
+});
+
+it("reads past an oversized replay event on the next explicit selection", async () => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const source = new ReplayLog<ReturnType<typeof largeTurn>, number>(0, n => n + 1);
+  owner.register("phone:C", target, source);
+  const failed = vi.fn();
+  const view = new NativeSubscriptionClient<number, unknown>({
+    ...target, caller: "C", read: async () => source.snapshot(), apply: n => n + 1, failed,
+  });
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  source.append(largeTurn(4));
+  await tick();
+  expect(failed).toHaveBeenCalledWith(E.ERR_ITEM_TOO_LARGE);
+  await view.resume(hop.client);
+  await tick();
+  expect(view.current).toEqual(source.snapshot());
+  expect(failed).toHaveBeenCalledTimes(1);
+});
+
+it("preserves denial when a gateway receives grant renewal before the queued reset", async () => {
+  const owner = router("A");
+  const source = log();
+  owner.register("phone:C", target, source);
+  const last = link("G", "A", owner, router("G"));
+  const first = link("C", "G", router("G", last.client));
+  const { view, failed } = transcript(source);
+  await tick();
+  last.block();
+  await view.resume(first.client);
+  await tick();
+  last.narrow(1n);
+  last.release();
+  await tick();
+  expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+});
+
+it("discards the oldest cold projection and keeps recently evicted cursors", async () => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const sources = new Map<string, ReturnType<typeof log>>();
+  const create = vi.fn((id: string, scope: ThreadKey) => transcript(sources.get(scope.threadId)!, scope, id).view);
+  const mobile = new MobileTranscripts(2, create);
+  const keys = Array.from({ length: 5 }, (_, i) => ({ ...thread, threadId: String(i) }));
+  for (const scope of keys) {
+    const source = log();
+    sources.set(scope.threadId, source);
+    owner.register("phone:C", { ...target, scope }, source);
+  }
+  const select = (i: number) => mobile.select(hop.client, "A", keys[i]);
+  await tick();
+  const oldest = await select(0);
+  await select(1);
+  const recent = await select(2);
+  await select(3);
+  await select(4);
+  expect(await select(2)).toBe(recent);
+  sources.get("0")!.append(turn("new"));
+  const restored = await select(0);
+  expect(restored).not.toBe(oldest);
+  expect(restored.current?.state).toEqual(["new"]);
+  mobile.background();
+  await tick();
+  expect(create).toHaveBeenCalledTimes(6);
 });

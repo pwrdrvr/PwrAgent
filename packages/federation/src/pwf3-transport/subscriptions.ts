@@ -23,6 +23,9 @@ export function subscriptionReset(subId: number, reasonCode: E, current = { epoc
 export class NativeSubscriptions {
   private readonly published = new Map<number, Feed>();
   private readonly watched = new Map<number, Feed>();
+  // A peer may already have detached when our reset crosses its close.
+  // Bound this history by the maximum number of simultaneous feeds.
+  private readonly resetIds = new Set<number>();
 
   revoke(local: boolean, lost: bigint) {
     const feeds = local ? this.published : this.watched;
@@ -51,7 +54,13 @@ export class NativeSubscriptions {
     const feeds = local ? this.published : this.watched;
     const topic = map.get(2);
     let feed = feeds.get(id);
+    if (local && type === SUB_RESET && topic instanceof Map) {
+      this.resetIds.add(id);
+      if (this.resetIds.size > 4096) this.resetIds.delete(this.resetIds.values().next().value!);
+    }
     if (type === SUB_OPEN) {
+      // Including reuse by a numeric inventory subscription.
+      if (local) this.resetIds.delete(id);
       if (typeof topic !== "string") return;
       const method = topic === "thread" ? "thread.subscribe" : "events.subscribe";
       const denied = subscriptionError(session, sending, method, map);
@@ -63,6 +72,7 @@ export class NativeSubscriptions {
       feed = { operation, session, request: map, task: new AbortController() };
       feeds.set(id, feed);
     } else if (!feed) {
+      if (local && type === SUB_CLOSE && this.resetIds.has(id)) return null;
       if (type === EVENT_BATCH && map.has(6)) return null;
       if (topic instanceof Map && (type === SUB_ACK || type === SUB_RESET)) {
         if (!sending || type !== SUB_RESET) return null;

@@ -106,6 +106,9 @@ async function simulate(steps: readonly Action[]) {
 it("checks epoch before deduplicating an already applied sequence", () =>
   simulate(["write", "deliver", "oldEpoch"]));
 
+it("recovers independently from two stale epochs without a valid delivery between them", () =>
+  simulate(["oldEpoch", "write", "write", "write", "write", "write", "write", "oldEpoch"]));
+
 it("commits contiguous replay exactly once after faults and reconnects", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...actions), {
     minLength: 8, maxLength: 36, size: "max",

@@ -50,7 +50,11 @@ export class NativeSubscriptionClient<S, T> {
 
   // The snapshot provider reads the exact projection named by this view.
   // Never wait on Lane 2 from the ordered Lane 3 delivery queue.
-  async resume(session: Session) {
+  resume(session: Session) {
+    return this.open(session, false);
+  }
+
+  private async open(session: Session, recoveringInvalid: boolean) {
     this.suspend();
     this.session = session;
     const task = this.task = new AbortController();
@@ -72,13 +76,10 @@ export class NativeSubscriptionClient<S, T> {
         topic, scope, resume: this.applied.cursor, ...(route && { route }),
       }, signal, (type, fields, params) => {
         if (signal.aborted || type === SUB_ACK) return;
+        let reason: number = E.ERR_CURSOR_EXPIRED;
         if (type === SUB_RESET) {
           const { reasonCode } = decodeValue(reset, fields);
-          if (reasonCode !== E.ERR_CURSOR_EXPIRED && reasonCode !== E.ERR_INVALID_REQUEST) {
-            this.suspend();
-            this.view.failed(reasonCode);
-            return;
-          }
+          reason = reasonCode;
         } else {
           try {
             const batch = validatePwf3StreamItem(subscriptionMethod(topic), params, fields, session.features) as Batch<T>;
@@ -89,7 +90,10 @@ export class NativeSubscriptionClient<S, T> {
               const cursor = { epoch: batch.epoch, seq: batch.newSeq };
               // A throwing reducer cannot leak a partially applied prefix.
               const state = this.view.apply(structuredClone(prior.state), batch);
-              if (!signal.aborted) this.applied = { state, cursor };
+              if (!signal.aborted) {
+                this.applied = { state, cursor };
+                recoveringInvalid = false;
+              }
               return;
             }
           } catch {
@@ -97,8 +101,15 @@ export class NativeSubscriptionClient<S, T> {
           }
         }
         if (signal.aborted) return;
-        this.invalid = true;
-        void this.resume(session);
+        // Only transport failures preserve continuity. Retry an invalid
+        // request once, replenishing that allowance only on real progress.
+        this.invalid = reason !== E.ERR_PEER_DISCONNECTED && reason !== E.ERR_PEER_OFFLINE;
+        if (reason === E.ERR_CURSOR_EXPIRED || (reason === E.ERR_INVALID_REQUEST && !recoveringInvalid)) {
+          void this.open(session, recoveringInvalid || reason === E.ERR_INVALID_REQUEST);
+        } else {
+          this.suspend();
+          this.view.failed(reason);
+        }
       });
     } catch (error) {
       if (!signal.aborted) {
@@ -129,12 +140,11 @@ export class MobileTranscripts<S, T> {
     const selection = selectTranscript(this.policy, owner, thread);
     for (const entry of selection.evicted) this.views.get(key(entry))?.suspend();
     const id = key({ owner, thread });
-    let view = this.views.get(id);
-    if (!view) {
-      view = this.create(owner, thread);
-      this.views.set(id, view);
-    }
+    const view = this.views.get(id) ?? this.create(owner, thread);
+    this.views.delete(id);
+    this.views.set(id, view);
     this.policy = selection.policy;
+    this.trimCold();
     if (!view.watching(session)) await view.resume(session);
     return view;
   }
@@ -142,5 +152,13 @@ export class MobileTranscripts<S, T> {
   background() {
     for (const entry of this.policy.liveTranscriptsLru) this.views.get(key(entry))?.suspend();
     this.policy = { ...this.policy, liveTranscriptsLru: [] };
+    this.trimCold();
+  }
+
+  // Selection keeps the live entries at the end in LRU order. Retain
+  // one more live set's worth of matching projections and cursors.
+  private trimCold() {
+    const limit = this.policy.liveTranscriptsLru.length + this.policy.maxLiveTranscripts;
+    while (this.views.size > limit) this.views.delete(this.views.keys().next().value!);
   }
 }
