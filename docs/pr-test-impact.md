@@ -34,6 +34,21 @@ Windows E2E. Outside `ci:full`, `schedule`, `releases/**`, and fallbacks:
 
 Documentation-only pull requests still skip the test jobs.
 
+## iPhone changes
+
+The classifier checks both sides of a rename. For changes confined to
+`apps/ios/`, `scripts/connect-ios.test.mjs` and `scripts/connect-iphone.test.ts`,
+the required `Test` check runs only the iPhone job. Documentation and agent
+skills can accompany these edits. On `main`, the classifier verifies the
+Git diff before skipping the workspace jobs.
+
+The iPhone job runs the client and signing tests, bundles the simulator
+fixture and builds an unsigned Release app on `macos-26`. Running the
+[simulator test](../apps/ios/README.md) remains a local check.
+Mixed changes run both the iPhone and workspace checks, as do changes to
+the shared Icon Composer package, CI workflow or Xcode selection action.
+Workspace dependency manifests always retain workspace coverage.
+
 ## Jobs
 
 - `Install Dependencies`, `Setup Windows Dependencies`, and `Setup macOS
