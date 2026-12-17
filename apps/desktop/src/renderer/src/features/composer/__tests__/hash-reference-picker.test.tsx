@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { resetHashReferencePreferencesForTests } from "../../../lib/hash-reference-preferences";
@@ -70,6 +70,55 @@ describe("Composer numeric # reference order toggle", () => {
       </EnvironmentSelectionStoreContext.Provider>,
     );
   }
+
+  it("lets a remote viewer send a viewer-owned thread by PR number without searching other peers", async () => {
+    const target = { scope: "remote", instanceId: "mini" } as const;
+    Object.assign(window, { __pwragentFederationTarget: target });
+    try {
+      const local = makeThread("local-transfer", "Federation file transfer", { prs: [makePr(5570)] });
+      const current = makeThread("active", "Remote active", {
+        federation: {
+          ref: { backend: "codex", threadId: "active", target },
+          instanceLabel: "Mini",
+        },
+      });
+      const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [] }));
+      const startTurn = vi.fn(async () => { throw new Error("Stop after recording the request"); });
+      renderComposer({
+        desktopApi: {
+          onAgentEvent: () => () => undefined,
+          readFederationHealth: async () => ({ health: {
+            enabled: true, role: "gateway", status: "connected", instanceId: "studio", localLabel: "Studio", peers: [],
+          } }),
+          getNavigationQueryPage: async (request) => navigationQueryFixture(request, {
+            threads: request.federationTarget?.scope === "local" ? [local] : [current],
+          }),
+          jumpSearchRemoteThreads,
+          startTurn,
+        },
+        skills: [],
+        thread: current,
+        threads: [current],
+      });
+      await flushReactUpdates();
+      const textbox = screen.getByRole("textbox", { name: "Reply" });
+      fireEvent.change(textbox, { target: { value: "See #5570" } });
+      const option = await screen.findByRole("option", { name: /Federation file transfer/ });
+      fireEvent.click(option);
+      await flushReactUpdates();
+      fireEvent.keyDown(textbox, { key: "Enter", code: "Enter" });
+      await flushReactUpdates();
+      expect(jumpSearchRemoteThreads).not.toHaveBeenCalled();
+      expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+        federationTarget: target,
+        input: expect.arrayContaining([expect.objectContaining({
+          text: expect.stringContaining("pwragent://thread/local-transfer?backend=codex&instanceId=studio"),
+        })]),
+      }));
+    } finally {
+      Reflect.deleteProperty(window, "__pwragentFederationTarget");
+    }
+  });
 
   it("hides the numeric order toggle when no PRs/MRs have ever been seen", async () => {
     const current = makeThread("current", "Current");

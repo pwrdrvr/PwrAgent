@@ -353,10 +353,7 @@ import {
   useThreadLinks,
 } from "../../lib/thread-links";
 import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
-import {
-  FEDERATED_THREAD_SEARCH_LIMIT,
-  useFederatedThreadSearch,
-} from "../../lib/useFederatedThreadSearch";
+import { useComposerThreadSearch } from "./useComposerThreadSearch";
 import { useExecutionModeSelection } from "../../lib/useExecutionModeSelection";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { isComposerTierFolded, type ComposerFoldTier } from "./composer-control-fold";
@@ -6367,14 +6364,18 @@ function useComposerController(props: ComposerProps) {
     && !hashReferenceDismissal.dismissed
       ? rawHashReferenceTrigger
       : undefined;
+  const mentionNavigation = useComposerMentionSources({
+    desktopApi: props.desktopApi,
+    federationTarget: filesystemFederationTarget,
+  });
   const {
     available: federatedHashSearchAvailable,
     loading: federatedHashSearchLoading,
     results: federatedHashSearchResults,
     settledQuery: federatedHashSearchSettledQuery,
-  } = useFederatedThreadSearch({
+  } = useComposerThreadSearch({
     query: hashReferenceTrigger?.query ?? "",
-    limit: FEDERATED_THREAD_SEARCH_LIMIT,
+    viewerSearch: mentionNavigation.viewerSearch,
     search: props.desktopApi?.jumpSearchRemoteThreads,
   });
   // Have the peers answered about *this* query? `loading` is set inside
@@ -6386,10 +6387,6 @@ function useComposerController(props: ComposerProps) {
     !federatedHashSearchAvailable
     || (!federatedHashSearchLoading
       && federatedHashSearchSettledQuery === (rawHashReferenceQuery ?? "").trim());
-  const mentionNavigation = useComposerMentionSources({
-    desktopApi: props.desktopApi,
-    federationTarget: filesystemFederationTarget,
-  });
   const mentionNavigationQuery = directoryRefTrigger?.query ?? hashReferenceTrigger?.query;
   const ensureMentionNavigation = mentionNavigation.ensureLoaded;
   const releaseMentionNavigation = mentionNavigation.release;
