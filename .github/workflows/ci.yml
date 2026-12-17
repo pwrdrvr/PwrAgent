@@ -138,6 +138,8 @@ jobs:
               "packages/federation/relay/viewer.ts",
               "packages/federation/src/connect.ts",
               "packages/federation/src/pwf3/cbor-values.ts",
+              "packages/shared/src/contracts/pwf3-registry.ts",
+              "packages/shared/src/contracts/pwf3-schema.ts",
               "packages/shared/src/contracts/pwf3.ts",
             ]);
             const isIosInput = (path) => !isNonProductPath(path) && (
