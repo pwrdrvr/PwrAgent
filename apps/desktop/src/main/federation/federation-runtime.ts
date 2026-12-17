@@ -755,6 +755,13 @@ import { federationLocalNetworkFailureHint, federationLocalNetworkNotice } from 
 
 const log = getMainLogger("pwragent:federation-runtime");
 
+// Unlike an expired grant, a rejected access token can refresh on the next dial.
+class CloudflareAccessTokenRejectedError extends Error {
+  constructor(readonly statusCode: 401 | 403, cause: unknown) {
+    super(`Cloudflare rejected the sign-in access token (HTTP ${statusCode})`, { cause });
+  }
+}
+
 export class FederationNavigationUpgradeRequiredError extends Error {
   readonly code = "navigation_upgrade_required";
 
@@ -2010,6 +2017,10 @@ export class DesktopFederationRuntime {
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
       ...carrier, endpoint: options.url, pin, identity, ready: undefined,
+      headers: options.headers,
+      clientCertificate: options.clientCertificate,
+      clientPrivateKey: options.clientPrivateKey,
+      createSocket: options.createSocket,
       securePairing: this.configuredEndpoints.some(url => /^(https|wss):/i.test(url)),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
@@ -6616,6 +6627,7 @@ export class DesktopFederationRuntime {
         if (
           error instanceof CloudflareSignInRequiredError
           || error instanceof CloudflareAccessRefusedError
+          || error instanceof CloudflareAccessTokenRejectedError
         ) {
           cloudflareRefusal = error;
           continue;
@@ -6914,8 +6926,7 @@ export class DesktopFederationRuntime {
         void this.receiveEnvelope(envelope, gatewayInstanceId);
       },
     };
-    const eligible = !pendingInviteToken && !sshEndpoint && !cloudflareMtlsEnabled
-      && !cloudflareAccessEnabled && !cloudflareSignInEnabled;
+    const eligible = !pendingInviteToken;
     const production = this.productionCarrier;
     const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
     const protocolMode = this.protocolMode();
@@ -6927,8 +6938,22 @@ export class DesktopFederationRuntime {
     if (canMigrate) options.capabilities = [...options.capabilities, "pwf3_ready_v1"];
     this.gatewayCapabilities = migrated?.capabilities;
     this.gatewayCheckoutV2 = migrated?.checkoutV2 ?? false;
+    const handleDialFailure = async (error: unknown): Promise<never> => {
+      // PWF3 exposes the HTTP status. Legacy ws reports it in the message.
+      const status = error instanceof Error && "statusCode" in error ? error.statusCode
+        : error instanceof Error ? Number(/^Unexpected server response: (40[13])$/.exec(error.message)?.[1]) : undefined;
+      const tokenRejected = cloudflareSignIn && (status === 401 || status === 403);
+      if (tokenRejected) {
+        await cloudflareSignIn.invalidateAccessToken(gatewayUrl).catch(() => undefined);
+      }
+      if ((cloudflareAccessEnabled || cloudflareMtlsEnabled) && status === 403) {
+        throw new CloudflareAccessRefusedError(new URL(gatewayUrl).host);
+      }
+      if (tokenRejected) throw new CloudflareAccessTokenRejectedError(status, error);
+      throw sshFailure.error ?? (error instanceof Error ? error : new Error(String(error)));
+    };
     const preferred = eligible && (!production || migrated)
-      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration)
+      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration).catch(handleDialFailure)
       : undefined;
     if (this.stopping || this.walkEpoch !== noticeEpoch || connectionGeneration !== this.connectionGeneration) {
       preferred?.session.close();
@@ -6947,32 +6972,7 @@ export class DesktopFederationRuntime {
       // walker can still try another configured route under the same pin.
       throw new Error("PWF3 carrier unavailable on this endpoint");
     }
-    const client = preferred?.client ?? await connectFederationClient(options).catch(async (error: unknown) => {
-      // Access refused a token that looked fresh here — revoked, or cut short
-      // by a policy change. Drop it so the next attempt refreshes, and let the
-      // refresh decide whether this person still gets in.
-      if (
-        cloudflareSignIn
-        && error instanceof Error
-        && /Unexpected server response: 40[13]/.test(error.message)
-      ) {
-        await cloudflareSignIn.invalidateAccessToken(gatewayUrl).catch(() => undefined);
-      }
-      // The edge answered and refused the service token or certificate this
-      // client presented. "Unreachable" would send the operator after the
-      // network; the credential is what a new setup file has to replace.
-      if (
-        (cloudflareAccessEnabled || cloudflareMtlsEnabled)
-        && error instanceof Error
-        && /Unexpected server response: 403/.test(error.message)
-      ) {
-        throw new CloudflareAccessRefusedError(new URL(gatewayUrl).host);
-      }
-      throw (
-        sshFailure.error
-        ?? (error instanceof Error ? error : new Error(String(error)))
-      );
-    });
+    const client = preferred?.client ?? await connectFederationClient(options).catch(handleDialFailure);
     clientSession.id = client.sessionId;
     if (
       this.stopping ||
@@ -7163,7 +7163,9 @@ export class DesktopFederationRuntime {
           this.accessRefreshTimer = undefined;
           if (!current()) return;
           void signIn.accessToken(gatewayUrl).then(
-            () => this.scheduleAccessRefresh(signIn, gatewayUrl, client, connectionGeneration),
+            () => {
+              if (current()) this.scheduleAccessRefresh(signIn, gatewayUrl, client, connectionGeneration);
+            },
             (error: unknown) => {
               if (!current()) return;
               if (error instanceof CloudflareSignInRequiredError) {
