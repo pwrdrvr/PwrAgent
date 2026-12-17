@@ -11,11 +11,12 @@ import { WorkflowBrowser } from "../WorkflowBrowser";
 
 afterEach(cleanup);
 
+const defaultPaths = ["**/migrations/**", "**/auth/**", ".github/workflows/**", "**/*lock*"].join("\n");
 const stock: WorkflowGraph = {
   slug: "pr-merge-conflict-resolution", id: "stock", version: 1,
   setup: {
     attempts: { type: "integer", default: 3, label: "Maximum repair attempts", min: 0 },
-    highRiskPathPatterns: { type: "string", default: "infra/**\napps/**", label: "High-risk paths", description: "One per line" },
+    highRiskPathPatterns: { type: "string", default: defaultPaths, label: "High-risk paths", description: "Enter one glob per line." },
     resolveTemplate: { type: "string", default: "resolve", label: "Resolver template" },
     verifySelector: { type: "string", default: "merge-verify", label: "Verification model selector" },
     continuation: { type: "string", default: "", label: "Continuation" },
@@ -27,10 +28,17 @@ const stock: WorkflowGraph = {
 };
 const button = (name: string) => screen.getByRole("button", { name });
 
-function fixture(options: { prior?: boolean; runs?: boolean; refuseEntry?: boolean; project?: string } = {}) {
+function fixture(options: {
+  prior?: boolean;
+  runs?: boolean;
+  refuseEntry?: boolean;
+  project?: string;
+  onOpenPrompts?: (section: string) => void;
+} = {}) {
   const graphs = [stock];
   const schema = stock.setup!;
-  let setup: WorkflowPreview = {
+  const bySlug = new Map<string, WorkflowPreview>();
+  const initial: WorkflowPreview = {
     version: 1, revision: 0, schema, values: {}, ...effectiveSetup(schema, {}), valid: true,
     ...(options.prior ? {
       priorBinding: true, activeVersion: 1,
@@ -69,19 +77,23 @@ function fixture(options: { prior?: boolean; runs?: boolean; refuseEntry?: boole
         if (options.refuseEntry) throw new Error("Unsafe effect may already have committed.");
         return { id: "run-2" };
       case "workflow_setup": {
+        const slug = String(args.slug);
+        const setup = bySlug.get(slug) ?? initial;
         if (args.action === "read") return { ...setup, version: args.version };
         const values = { ...setup.priorForgeValues, ...setup.values, ...args.values as object };
         for (const [key, value] of Object.entries(values)) if (value === null) delete values[key];
         const next = { ...setup, version: Number(args.version), values, ...effectiveSetup(schema, values), binding: args.binding as WorkflowPreview["binding"] };
         if (args.action === "preview") return next;
-        setup = { ...next, revision: setup.revision + 1 };
-        return setup;
+        const saved = { ...next, revision: setup.revision + 1 };
+        bySlug.set(slug, saved);
+        return saved;
       }
       default: throw new Error(operation);
     }
   });
   const threads = [{ source: "codex", id: "agent-1", agent: { name: "Reviewer" } }] as NavigationThreadSummary[];
   render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} project={options.project}
+    onOpenPrompts={options.onOpenPrompts}
     directories={[{ kind: "directory", label: "Example", path: "/src/Example" },
       { kind: "unlinked", label: "Unlinked" },
       { kind: "directory", label: "Unmounted", path: "/remote", localAvailability: "unconfigured" }]} />);
@@ -132,9 +144,51 @@ it("preserves multiline and empty defaults on the actual controls", async () => 
   fixture();
   fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
   const paths = await screen.findByLabelText("High-risk paths") as HTMLTextAreaElement;
-  expect(paths.value).toBe("infra/**\napps/**");
-  expect((screen.getByLabelText("Continuation") as HTMLInputElement).value).toBe("");
+  expect(paths.value).toBe(defaultPaths);
+  expect((screen.getByLabelText("Continuation") as HTMLTextAreaElement).value).toBe("");
   expect((screen.getByLabelText("Verification model selector") as HTMLInputElement).value).toBe("merge-verify");
+});
+
+it("links to the relevant prompt and selector settings only from a clean draft", async () => {
+  const onOpenPrompts = vi.fn();
+  fixture({ onOpenPrompts });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const prompts = await screen.findByRole("button", { name: "Open saved prompts" });
+  const selectors = button("Open model selectors");
+  fireEvent.click(prompts);
+  fireEvent.click(selectors);
+  expect(onOpenPrompts.mock.calls).toEqual([["saved-prompts-stock"], ["model-selectors"]]);
+  fireEvent.change(screen.getByLabelText("Verification model selector"), { target: { value: "team-verify" } });
+  expect(prompts.matches(":disabled")).toBe(true);
+  expect(selectors.matches(":disabled")).toBe(true);
+});
+
+it("keeps each glob on its own line through copy, edit, preview, enable and reopen", async () => {
+  const request = fixture();
+  fireEvent.click(await screen.findByRole("button", { name: "Copy template" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Create copy" }));
+  await screen.findByRole("button", { name: "Edit graph" });
+  fireEvent.click(button("Setup"));
+  const paths = await screen.findByLabelText("High-risk paths") as HTMLTextAreaElement;
+  expect(paths.value).toBe(defaultPaths);
+  const edited = "**/auth/**\ninfra/**/*.tf\n.github/workflows/**";
+  fireEvent.change(paths, { target: { value: edited } });
+  expect(paths.value).toBe(edited);
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  await screen.findByText("Applicability preview");
+  fireEvent.click(button("Enable workflow"));
+  await screen.findByText("Agent setup · revision 1");
+  const slug = stock.slug + "-copy";
+  const proposals = request.mock.calls.flatMap(([req]) => req.operation === "workflow_setup"
+    && req.args.action !== "read" ? [req.args] : []);
+  expect(proposals).toMatchObject(["preview", "bind"].map(action => ({ action, slug, values: { highRiskPathPatterns: edited } })));
+  fireEvent.click(button("All templates"));
+  fireEvent.click(within(screen.getByRole("article", { name: slug })).getByRole("button", { name: "Set up" }));
+  expect((await screen.findByLabelText("High-risk paths") as HTMLTextAreaElement).value).toBe(edited);
+  fireEvent.click(button("All templates"));
+  fireEvent.click(button("Use template"));
+  expect((await screen.findByLabelText("High-risk paths") as HTMLTextAreaElement).value).toBe(defaultPaths);
 });
 
 it("keeps stock read-only and publishes the copy’s node and route together in a new version", async () => {
