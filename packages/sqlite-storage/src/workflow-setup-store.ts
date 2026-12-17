@@ -1,5 +1,5 @@
-import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
-import type { WorkflowSetup } from "@pwragent/shared/workflow-setup";
+import type { WorkflowActor, WorkflowRun } from "@pwragent/owner-core/workflow-graph-engine";
+import type { WorkflowBinding, WorkflowSetup } from "@pwragent/shared/workflow-setup";
 import type { StateDb } from "./state-db";
 
 export type WorkflowDelivery = {
@@ -87,24 +87,41 @@ export class WorkflowSetupStore {
     }
   }
 
-  next() {
-    const row = this.state.raw.prepare("SELECT MIN(next_at) AS due FROM workflow_bindings WHERE next_at IS NOT NULL")
-      .get() as { due: number | null };
-    return row.due ?? undefined;
+  // Backoff belongs to this owner and this specific overdue revision. Never
+  // rewrite the durable cadence or delay an edited or unrelated binding.
+  private readonly retries = new Map<string, number>();
+
+  private retryKey(row: WorkflowDelivery) {
+    return JSON.stringify([row.scope, row.slug, row.revision, row.next_at]);
   }
 
-  // Advance past denied Agents too. Otherwise a page of overdue, revoked
-  // bindings can starve every authorized schedule on the same profile.
-  private cursor?: WorkflowDelivery;
+  retryAfter(row: WorkflowDelivery, at: number) {
+    this.retries.set(this.retryKey(row), at);
+  }
+
+  next() {
+    const rows = this.state.raw.prepare(`SELECT * FROM workflow_bindings
+      WHERE next_at IS NOT NULL ORDER BY next_at`).iterate() as Iterable<WorkflowDelivery>;
+    let earliest = Infinity;
+    for (const row of rows) {
+      if (row.next_at! >= earliest) break;
+      const retry = this.retries.get(this.retryKey(row));
+      if (retry === undefined) return row.next_at!;
+      earliest = Math.min(earliest, retry);
+    }
+    return Number.isFinite(earliest) ? earliest : undefined;
+  }
 
   due(now: number) {
-    const after = this.cursor;
+    for (const [key, until] of this.retries) if (until <= now) this.retries.delete(key);
     const rows = this.state.raw.prepare(`SELECT * FROM workflow_bindings
-      WHERE next_at <= ? AND (next_at, scope, slug) > (?, ?, ?)
-      ORDER BY next_at, scope, slug LIMIT 32`)
-      .all(now, after?.next_at ?? -1, after?.scope ?? "", after?.slug ?? "") as WorkflowDelivery[];
-    this.cursor = rows.length === 32 ? rows.at(-1) : undefined;
-    return rows;
+      WHERE next_at <= ? ORDER BY next_at`).iterate(now) as Iterable<WorkflowDelivery>;
+    const batch: WorkflowDelivery[] = [];
+    for (const row of rows) {
+      if (!this.retries.has(this.retryKey(row))) batch.push(row);
+      if (batch.length === 32) break;
+    }
+    return batch;
   }
 
   event(actor: WorkflowActor, turnId: string) {
@@ -112,9 +129,30 @@ export class WorkflowSetupStore {
       .all(workflowScope(actor), turnId) as WorkflowDelivery[];
   }
 
-  // Called inside the initial checkpoint transaction. Two observers cannot
-  // admit the same window or one-shot event, even across profile instances.
-  advance(row: WorkflowDelivery, nextAt?: number) {
+  // Re-read and claim under the same writer lock as the initial checkpoint.
+  // A parameter patch keeps an armed completion. Even a replacement targeting
+  // the same turn starts a new binding, so an earlier event cannot consume it.
+  admitDelivery(
+    actor: WorkflowActor, row: WorkflowDelivery,
+    nextAt: (binding: Extract<WorkflowBinding, { kind: "schedule" }>) => number,
+    create: (setup: WorkflowSetup, binding: WorkflowBinding) => WorkflowRun,
+  ) {
+    return this.state.raw.transaction(() => {
+      const saved = this.snapshot(actor, row.slug, this.activeVersion(actor, row.slug));
+      const { binding } = saved;
+      if (!binding?.enabled || saved.delivered) return;
+      if (binding.kind === "turn_completed") {
+        if (row.turn_id !== binding.turnId) return;
+        if (saved.revision !== row.revision && this.state.raw.prepare(`SELECT 1 FROM workflow_setup_history
+          WHERE scope = ? AND slug = ? AND revision > ? AND action <> 'patch' LIMIT 1`)
+          .get(row.scope, row.slug, row.revision)) return;
+      } else if (saved.revision !== row.revision || saved.nextAt !== row.next_at) return;
+      this.advance({ ...row, revision: saved.revision }, binding.kind === "schedule" ? nextAt(binding) : undefined);
+      return create(saved, binding);
+    }).immediate();
+  }
+
+  private advance(row: WorkflowDelivery, nextAt?: number) {
     const changed = this.state.raw.prepare(`UPDATE workflow_bindings SET next_at = ?, turn_id = NULL, delivered = ?
       WHERE scope = ? AND slug = ? AND revision = ? AND next_at IS ? AND turn_id IS ?`)
       .run(nextAt ?? null, Number(row.turn_id !== null), row.scope, row.slug, row.revision, row.next_at, row.turn_id);

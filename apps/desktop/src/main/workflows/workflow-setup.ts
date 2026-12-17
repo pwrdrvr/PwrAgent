@@ -4,11 +4,23 @@ import { effectiveSetup, type WorkflowBinding, type WorkflowPreview } from "@pwr
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
-import { redactToolArgumentsForDisplay } from "../util/redact-mcp-tool-args";
+import { isSecretFieldName } from "@pwragent/shared/secret-field-names";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
+
+// The tool display formatter truncates at depth eight. Definitions are
+// editable JSON, so preserve every supported level while masking secrets.
+export function redactWorkflowData(value: unknown, depth = 0): unknown {
+  workflowCheck(depth <= 24, "nesting");
+  if (typeof value === "string") return redactSecretStringValue(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(item => redactWorkflowData(item, depth + 1));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+    [key, isSecretFieldName(key) ? "[redacted]" : redactWorkflowData(item, depth + 1)]));
+}
 
 export function checkWorkflowData(value: unknown) {
   const json = JSON.stringify(value);
-  workflowCheck(json.length <= 131072 && json === JSON.stringify(redactToolArgumentsForDisplay(value))
+  workflowCheck(json.length <= 131072 && json === JSON.stringify(redactWorkflowData(value))
     && !/(?:sk-[A-Za-z0-9_-]{18,}|github_pat_|gh[pousr]_[a-zA-Z0-9]{16,}|AKIA[A-Z0-9]{16})/.test(json),
   "data contains a credential, excessive depth or unsupported values");
 }

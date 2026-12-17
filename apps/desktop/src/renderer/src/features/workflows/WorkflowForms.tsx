@@ -10,13 +10,13 @@ type FormProps = {
   busy: boolean;
 };
 
-function Field({ field, value, change }: { field: WorkflowField; value: unknown; change: (value: unknown) => void }) {
+function Field({ field, value, change, disabled }: { disabled?: boolean; field: WorkflowField; value: unknown; change: (value: unknown) => void }) {
   const options = field.type === "boolean" ? ["true", "false"] : field.choices;
   const numeric = field.type === "integer" || field.type === "number";
-  if (options) return <Select aria-label={field.label} value={String(value ?? "")}
+  if (options) return <Select disabled={disabled} aria-label={field.label} value={String(value ?? "")}
     options={[{ label: "Use default", value: "" }, ...options.map(v => ({ label: v, value: v }))]}
     onChange={v => change(!v ? null : field.type === "boolean" ? v === "true" : v)} />;
-  return <input aria-label={field.label} type={numeric ? "number" : "text"}
+  return <input disabled={disabled} aria-label={field.label} type={numeric ? "number" : "text"}
     min={numeric ? field.min : undefined} max={numeric ? field.max : undefined}
     step={field.type === "integer" ? 1 : "any"} maxLength={numeric ? undefined : field.max ?? 4096}
     value={String(value ?? "")} onChange={event => {
@@ -60,14 +60,14 @@ export function SetupForm({ setup, save, busy }: FormProps) {
           {field.description && <p>{field.description}</p>}
         </div>
         <div>
-          <Field field={field} value={value} change={next => change(key, next)} />
+          <Field disabled={busy} field={field} value={value} change={next => change(key, next)} />
           <small>Default {String(field.default ?? "—")} · Effective {String(setup.effective[key] ?? "—")}</small>
         </div>
         <button type="button" disabled={busy} onClick={() => change(key, null)}>Clear</button>
       </div>;
     })}
     {stale && <p role="alert">The saved revision changed. Review the effective values before applying your edits.
-      <button type="button" onClick={() => setBase(current)}>Keep edits on revision {setup.revision}</button></p>}
+      <button type="button" disabled={busy} onClick={() => setBase(current)}>Keep edits on revision {setup.revision}</button></p>}
     {preview && <div role="status"><strong>Effective preview</strong>
       <pre>{JSON.stringify(preview.effective, null, 2)}</pre>
       {preview.missing.length > 0 && <p>Required · {preview.missing.join(", ")}</p>}</div>}

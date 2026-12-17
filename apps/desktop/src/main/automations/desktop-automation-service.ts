@@ -193,7 +193,14 @@ export class DesktopAutomationService {
   private readonly scheduler: AutomationScheduler;
   private workflows?: WorkflowSchedules;
 
+  // Completion events belong to their local owner, independent of the
+  // background scheduling lease. Runtime disable and shutdown still apply.
+  workflowEventsEnabled(): boolean {
+    return !this.shuttingDown && !this.options.runtime?.disabled;
+  }
+
   setWorkflowSchedules(workflows?: WorkflowSchedules) {
+    if (this.shuttingDown) return;
     this.workflows = workflows;
     if (workflows) this.startSchedulerIfEnabled();
   }
@@ -2037,7 +2044,7 @@ export class DesktopAutomationService {
   }
 
   private startSchedulerIfEnabled(): void {
-    if (this.options.runtime?.disabled) return;
+    if (this.shuttingDown || this.options.runtime?.disabled) return;
     // Another instance holds scheduling; its timer reads the same rows.
     if (!this.schedulingLeaseHeld && this.schedulingLeaseManager()) return;
     this.scheduler.start();

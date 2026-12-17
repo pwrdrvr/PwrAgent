@@ -4426,6 +4426,7 @@ class DesktopAppServerService {
     const schedules = this.workflows.schedules;
     this.workflows.start({
       available: () => automations.getSchedulingStatus().state === "active",
+      eventsEnabled: () => automations.workflowEventsEnabled(),
       changed: () => automations.setWorkflowSchedules(schedules),
     });
     automations.setWorkflowSchedules(schedules);

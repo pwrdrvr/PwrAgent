@@ -40,3 +40,18 @@ it("rejects secret fields, invalid defaults and missing aliases at publication",
     expect(() => graph(schema, bad)).toThrow();
   }
 });
+
+it("requires uncoerced script pin fields, including each supplied optional hash", () => {
+  const revision = "e".repeat(64);
+  const validate = (pin: unknown) => validateWorkflowGraph({
+    ...graph(schema), nodes: [{ id: "run", type: "script", slug: "pick", pin, timeoutMs: 1000 }],
+  });
+  for (const extra of [{}, { scope: "agent", sourceHash: "f".repeat(64) }]) {
+    const pin = { revision, ...extra };
+    expect(validate(pin).nodes[0]).toMatchObject({ pin });
+  }
+  for (const extra of [{ scope: ["agent"] }, { scope: null }, { sourceHash: null }, { sourceHash: [revision] },
+    { sourceHash: revision, revision: "bad" }]) {
+    expect(() => validate({ revision, ...extra })).toThrow();
+  }
+});

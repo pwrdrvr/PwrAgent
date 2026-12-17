@@ -1,3 +1,5 @@
+import { WorkflowEngine } from "@pwragent/owner-core/workflow-graph-engine";
+import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { AutomationScheduler } from "../automations/automation-scheduler";
 import type { AutomationSchedulerOptions } from "../automations/automation-scheduler";
@@ -144,8 +146,9 @@ it("admits at most one delivery per due time or pinned completion after restart 
     owner = openOwner();
     owner.start(scheduling);
     const timer = vi.fn(() => ({ unref() {} }));
+    let now = due;
     const scheduler = new AutomationScheduler({
-      workflows: () => owner.schedules, now: () => due, setTimer: timer, clearTimer: () => {},
+      workflows: () => owner.schedules, now: () => now, setTimer: timer, clearTimer: () => {},
       store: { listAutomations: () => [], listEnabledDueAutomations: () => [], listDailyLimitPausedAutomations: () => [] },
     } as unknown as AutomationSchedulerOptions);
     scheduler.start();
@@ -155,6 +158,7 @@ it("admits at most one delivery per due time or pinned completion after restart 
     await scheduler.evaluateDueAutomations();
     expect(store.runs(local).runs).toEqual([]);
     designation = "Renamed";
+    now += 60000;
     expect(await setup({ action: "read" }, { ...actor, threadId: "different" })).toMatchObject({ revision: 0, values: {} });
     const scheduled = await measureSqliteWrites(async () => {
       await Promise.all([scheduler.evaluateDueAutomations(), scheduler.evaluateDueAutomations()]);
@@ -164,7 +168,7 @@ it("admits at most one delivery per due time or pinned completion after restart 
     });
     expectSqliteWriteBudget({ scenario: "workflow-scheduled-match", note: "Claim one window with initial run checkpoint", writes: scheduled.writes });
     scheduler.stop();
-    expect(owner.schedules.next()).toBe(due + 60000);
+    expect(owner.schedules.next()).toBe(due + 120000);
     await setup({ action: "bind", revision: 2, binding: { kind: "turn_completed", enabled: true, input: { dry: true }, turnId: "pinned" } });
     expect(owner.schedules.next()).toBeUndefined();
     emit("other");
@@ -210,10 +214,11 @@ it("reaches authorized work behind a page of overdue schedules whose Agents lost
         binding: { kind: "schedule", enabled: true, input: { dry: true }, schedule: { kind: "interval", every: 1, unit: "minutes" } },
       }, "bind", 0);
     }
-    await expect(owner.schedules.evaluate(40, () => true)).rejects.toThrow("not admitted");
+    await owner.schedules.evaluate(40, () => true);
+    expect(owner.schedules.next()).toBe(33);
     await owner.schedules.evaluate(40, () => true);
     await vi.waitFor(() => expect(store.runs(local).runs).toMatchObject([{ exit: "skipped" }]));
-    expect(owner.schedules.next()).toBe(1);
+    expect(owner.schedules.next()).toBe(60033);
   } finally {
     owner.stop();
     db.close();
@@ -256,4 +261,156 @@ it("never falls back to an unpinned script on an older owner", async () => {
     db.close();
     removeTempStateDbDir(tempDir);
   }
+});
+
+function deliveryFixture() {
+  const { dbPath, tempDir } = createTempStateDb("workflow-observe-");
+  const db = StateDb.open(dbPath);
+  const other = StateDb.open(dbPath);
+  const open = (connection: StateDb) => new WorkflowGraphStore(connection, path.join(tempDir, "graphs"), builtinWorkflows);
+  const store = open(db);
+  const peer = open(other);
+  const local = { ...actor, turnId: "local" };
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const access = vi.fn(async (_actor: typeof actor) => "full-access");
+  const host = {
+    resolveAgentCallerExecutionMode: access,
+    getThreadAgentMetadata: async () => ({ name: "Apples" }),
+    onEvent(listener: (e: AgentEvent) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as DesktopBackendRegistry;
+  const owner = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String,
+    store, {} as import("../scripts/script-service").ScriptService);
+  const emit = () => {
+    for (const listener of listeners) listener({ backend: actor.backend, notification: { method: "turn/completed",
+      params: { threadId: actor.threadId, turnId: "fruit", turn: { id: "fruit", status: "completed" } } } } as AgentEvent);
+  };
+  const setup = (args: Record<string, unknown>) => owner.handle("workflow_setup", { ...ref, ...args }, { ...actor, transport: "mcp" });
+  const binding = { kind: "turn_completed" as const, enabled: true, turnId: "fruit", input: { dry: true } };
+  store.publish(validateWorkflowGraph({ ...graph, nodes: graph.nodes.slice(1), edges: graph.edges.slice(1) }));
+  return { store, peer, owner, access, local, emit, setup, binding, close: () => {
+    owner.stop();
+    other.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  } };
+}
+
+it("an inspection-only instance cannot arm or consume a shared turn binding", async () => {
+  const { owner, store, local, emit, setup, binding, close } = deliveryFixture();
+  try {
+    owner.start({ available: () => false, eventsEnabled: () => false, changed: () => {} });
+    store.setup.commit(local, ref.slug, { version: 1, revision: 0, values: { enabled: true }, binding }, "bind", 0);
+    emit();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(store.runs(local).runs).toEqual([]);
+    expect(await setup({ action: "read" })).toMatchObject({ delivered: false, availability: { turn_completed: false } });
+    await expect(setup({ action: "bind", revision: 1, binding })).rejects.toThrow("unavailable");
+  } finally { close(); }
+});
+
+it.each(["patch", "pause", "replace"])("revalidates an observed completion across a concurrent WAL %s", async action => {
+  const { owner, store, peer, local, emit, setup, binding, access, close } = deliveryFixture();
+  try {
+    owner.start({ available: () => false, eventsEnabled: () => true, changed: () => {} });
+    await setup({ action: "patch", revision: 0, values: { enabled: false } });
+    await setup({ action: "bind", revision: 1, binding });
+    const pending = Promise.withResolvers<string>();
+    access.mockImplementationOnce(() => pending.promise);
+    emit();
+    const prior = peer.setup.read(local, ref.slug, 1);
+    peer.setup.commit(local, ref.slug, { ...prior, values: { enabled: true },
+      binding: { ...binding, enabled: action !== "pause" } }, action === "replace" ? "bind" : action, 1);
+    pending.resolve("full-access");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(store.runs(local).runs).toMatchObject(action === "patch" ? [{ exit: "picked", setupRevision: 3 }] : []);
+    expect(await setup({ action: "read" })).toMatchObject({ delivered: action === "patch" });
+  } finally { close(); }
+});
+
+it("coalesces late windows on the original interval grid", async () => {
+  const { owner, store, local, setup, close } = deliveryFixture();
+  try {
+    owner.start({ available: () => true, changed: () => {} });
+    await setup({ action: "patch", revision: 0, values: { enabled: false } });
+    await setup({ action: "bind", revision: 1, binding: { kind: "schedule", enabled: true, input: { dry: true },
+      schedule: { kind: "interval", every: 15, unit: "minutes" } } });
+    const due = owner.schedules.next()!;
+    await owner.schedules.evaluate(due + 22 * 60000, () => true);
+    await vi.waitFor(() => expect(store.runs(local).runs[0]?.exit).toBe("skipped"));
+    expect(owner.schedules.next()).toBe(due + 30 * 60000);
+  } finally { close(); }
+});
+
+it("keeps a failed binding's retry separate from healthy workflow and automation deadlines", async () => {
+  const { owner, store, local, access, close } = deliveryFixture();
+  const timer = vi.fn(() => ({ unref() {} }));
+  const scheduler = new AutomationScheduler({
+    workflows: () => owner.schedules, now: () => 1000, setTimer: timer, clearTimer: () => {},
+    store: { listAutomations: () => [{ status: "enabled", nextRunAt: 6000 }],
+      listEnabledDueAutomations: () => [], listDailyLimitPausedAutomations: () => [] },
+  } as unknown as AutomationSchedulerOptions);
+  try {
+    access.mockImplementation(async who => who.threadId === actor.threadId ? "read-only" : "full-access");
+    for (const [threadId, nextAt] of [[actor.threadId, 1000], ["healthy", 8000]] as const) {
+      store.setup.commit({ ...local, threadId }, ref.slug, { version: 1, revision: 0, values: { enabled: false }, nextAt,
+        binding: { kind: "schedule", enabled: true, input: { dry: true },
+          schedule: { kind: "interval", every: 1, unit: "minutes" } } }, "bind", 0);
+    }
+    scheduler.start();
+    await scheduler.evaluateDueAutomations();
+    expect(timer).toHaveBeenLastCalledWith(expect.any(Function), 5000);
+    expect(owner.schedules.next()).toBe(8000);
+  } finally { scheduler.stop(); close(); }
+});
+
+it("reads and republishes deep definitions losslessly while redacting nested secrets", async () => {
+  const { owner, store, close } = deliveryFixture();
+  const caller = { ...actor, transport: "mcp" as const };
+  const nested = (leaf: unknown) => Array.from({ length: 7 }).reduce<unknown>(value => ({ values: [value] }), leaf);
+  const definition = (leaf: unknown, version: number) => validateWorkflowGraph({
+    ...graph, version, nodes: [{ ...graph.nodes[0], args: { payload: nested(leaf) } }, graph.nodes[1]],
+  });
+  try {
+    const deep = definition({ fruit: "pear" }, 2);
+    store.publish(deep);
+    const get = () => owner.handle("workflow_get", { slug: ref.slug }, caller);
+    expect(await get()).toEqual(deep);
+    await owner.handle("workflow_upsert", { graph: { ...deep, version: 3 } }, caller);
+    store.publish(definition({ password: "private" }, 4));
+    expect(await get()).toEqual(definition({ password: "[redacted]" }, 4));
+    await expect(owner.handle("workflow_upsert", { graph: definition({ password: "private" }, 5) }, caller))
+      .rejects.toThrow("credential");
+  } finally { close(); }
+});
+
+it.each(["failed", "cancelled"])("retains admitted child cost on a %s step", async status => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { store, local, close } = deliveryFixture();
+  try {
+    const definition = store.publish(validateWorkflowGraph({
+      ...ref, version: 2, id: ref.slug, inputs: {}, limits: graph.limits,
+      nodes: [{ id: "review", type: "agent_turn", template: "review", role: "review", backend: "codex",
+        model: "test", reasoningEffort: "low", vars: {}, costUsd: 1, timeoutMs: 5000 }],
+      edges: [{ from: "review", port: "ok", exit: "done" }],
+    }));
+    const turn = { ...local, threadId: "worker", turnId: "child" };
+    const engine = new WorkflowEngine(store, {
+      now: Date.now, sleep: async () => {}, gate: async () => "ok",
+      action: async (_node, _args, _signal, accepted) => {
+        accepted(turn);
+        if (status === "cancelled") engine.cancel();
+        throw new Error("child interrupted");
+      },
+    });
+    const run = engine.create(definition, {}, local);
+    const { writes } = await measureSqliteWrites(async () => { await engine.drive(run); });
+    expectSqliteWriteBudget({ scenario: "workflow-child-" + status,
+      note: "Dispatch, admit child and close step with accounting", writes });
+    const receipt = store.runs(local, run.id);
+    expect(receipt.spend?.estimated).toBe(1000000);
+    expect(receipt.steps).toMatchObject([{ status, accounting: [{ turn, estimatedMicros: receipt.spend?.estimated }] }]);
+  } finally { vi.unstubAllEnvs(); close(); }
 });

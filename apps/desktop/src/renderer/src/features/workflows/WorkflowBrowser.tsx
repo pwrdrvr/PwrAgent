@@ -53,11 +53,11 @@ export function WorkflowBrowser({ desktopApi, request, threads }: {
     <div className="wf-tools">
       <Select aria-label="Workflow definition" value={entry?.slug ?? ""} onChange={setSlug}
         options={catalog.map(item => ({ value: item.slug, label: item.slug + " · v" + item.version }))} />
-      {(filter || (page?.entries.length ?? 0) >= 100) && <input type="search" aria-label="Find local Agent"
+      {(filter || page?.nextCursor) && <input type="search" aria-label="Find local Agent"
         value={filter} onChange={e => setFilter(e.target.value)} placeholder="Find Agent" />}
       <Select aria-label="Run as Agent" value={agent?.value ?? ""} placeholder="Choose a local Agent"
         options={agents} onChange={setActorKey} />
-      <button type="button" onClick={() => refresh(generation + 1)}>Refresh</button>
+      <button type="button" onClick={() => { void inventory.refresh(); refresh(v => v + 1); }}>Refresh</button>
     </div>
     {inventory.state?.error && <p role="alert">{inventory.state.error}</p>}
     {error && <p role="alert">{error}</p>}

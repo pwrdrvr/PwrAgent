@@ -88,8 +88,9 @@ function ports(raw: unknown, actionOnly = false): string[] {
       if (n.pin !== undefined) {
         const pin = workflowObject(n.pin, ["revision", "sourceHash", "version", "scope"]);
         if (pin.version !== undefined) workflowNumber(pin.version);
-        workflowCheck(pin.scope === undefined || ["agent", "profile", "builtin", "repository"].includes(String(pin.scope)), "script scope");
-        for (const hash of [pin.revision, pin.sourceHash ?? pin.revision]) {
+        workflowCheck(pin.scope === undefined || (typeof pin.scope === "string"
+          && ["agent", "profile", "builtin", "repository"].includes(pin.scope)), "script scope");
+        for (const hash of pin.sourceHash === undefined ? [pin.revision] : [pin.revision, pin.sourceHash]) {
           workflowCheck(typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash), "script revision");
         }
       }

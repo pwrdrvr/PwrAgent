@@ -1,6 +1,6 @@
 import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import type { SavingsRequest } from "@pwragent/shared/automation-savings";
-import { WorkflowSetupStore, workflowScope as scope, type WorkflowDelivery } from "./workflow-setup-store";
+import { WorkflowSetupStore, workflowScope as scope } from "./workflow-setup-store";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -61,13 +61,6 @@ export class WorkflowGraphStore implements WorkflowStore {
     this.setup = new WorkflowSetupStore(state, {
       write: value => this.write(value), read: key => this.read(key), remove: key => this.remove(key),
     });
-  }
-
-  admitDelivery(row: WorkflowDelivery, nextAt: number | undefined, create: () => WorkflowRun) {
-    return this.state.raw.transaction(() => {
-      this.setup.advance(row, nextAt);
-      return create();
-    }).immediate();
   }
 
   versions(slug: string) {
@@ -174,9 +167,13 @@ export class WorkflowGraphStore implements WorkflowStore {
         for (const step of completed) {
           for (const index of step.accounting?.keys() ?? []) this.recordReceipt(run, step, index);
         }
-        if (steps.length) {
+        // Failed and cancelled frames still own their in-flight steps. Their
+        // original dispatch checkpoints predate admission of any child turns.
+        if (completed.length) {
           const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);
-          for (const step of steps) saveStep.run(run.id, step.seq, step.status, JSON.stringify(step));
+          for (const step of completed) {
+            saveStep.run(run.id, step.seq, steps.length ? step.status : run.status, JSON.stringify(step));
+          }
         } else if (!active) {
           db.prepare(`UPDATE workflow_graph_steps SET status = ? WHERE run = ? AND status IN ('running', 'approval', 'waiting')`)
             .run(run.status, run.id);
