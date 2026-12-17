@@ -29,7 +29,11 @@ export interface ConflictWorktree {
   telemetry: ConflictTelemetry | null;
   inspect: (needsEvidence?: boolean) => Promise<string>;
   continueRebase: () => Promise<ConflictTelemetry | null>;
-  push: (guard: { canAdmit: () => Promise<boolean>; signal: AbortSignal }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean }>;
+  push: (guard: {
+    canAdmit: () => Promise<boolean>;
+    signal: AbortSignal;
+    onPublishing?: () => void;
+  }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean }>;
 }
 
 const gitEnv = () => ({
@@ -211,15 +215,23 @@ export async function withConflictWorktree<T>(
           inspected = head;
           return range + "\n" + diff;
         },
-        push: async ({ canAdmit, signal }) => {
+        push: async ({ canAdmit, signal, onPublishing }) => {
           const newHeadSha = await verifyHead(worktreePath, baseSha);
           if (newHeadSha !== inspected) throw new Error("The resolution has not been inspected at this commit.");
           await requireRemote(worktreePath, input, headSha);
           const ref = "refs/heads/" + branch;
           // Pin the exact inspected object even if HEAD moves during the remote probe.
           signal.throwIfAborted();
-          if (!await canAdmit()) throw new Error("Workflow lost push admission.");
+          const cancelled = Promise.withResolvers<never>();
+          const abort = () => cancelled.reject(signal.reason);
+          signal.addEventListener("abort", abort, { once: true });
+          try {
+            if (!await Promise.race([canAdmit(), cancelled.promise])) throw new Error("Workflow lost push admission.");
+          } finally {
+            signal.removeEventListener("abort", abort);
+          }
           signal.throwIfAborted();
+          onPublishing?.();
           await run("push", "--no-follow-tags", "--force-with-lease=" + ref + ":" + headSha, "origin", newHeadSha + ":" + ref);
           await requireRemote(worktreePath, input, newHeadSha, false);
           const localWorktreeSynced = await syncOwner(input, newHeadSha).catch(() => false);

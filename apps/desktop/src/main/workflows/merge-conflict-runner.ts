@@ -64,10 +64,12 @@ export async function resolveConflict(
 ) {
   const graph = store.get(settings.workflowSlug, match?.version);
   workflowCheck(graph.slug === settings.workflowSlug && (!match || graph.version === match.version), "incident version");
+  let hasEvidenceScripts = false;
   for (const node of graph.nodes) {
     if (node.type === "match") continue;
     if (node.type === "script") {
       workflowCheck(node.pin && !node.inference && (match || node.slug === conflictPolicy.manifest.slug), "pinned deterministic script");
+      if (node.slug !== conflictPolicy.manifest.slug) hasEvidenceScripts = true;
       continue;
     }
     workflowCheck(node.type === "tool" && node.name.startsWith("merge_conflict_"), "conflict graph");
@@ -75,8 +77,11 @@ export async function resolveConflict(
       workflowCheck(graph.edges.some(edge => edge.from === node.id && edge.exit), "terminal push");
     }
   }
-  const { modelPlan, thresholds, verificationPolicy: policy }: Pick<Settings, "modelPlan" | "thresholds" | "verificationPolicy"> =
-    match ? conflictControls(graph, match.values) : settings;
+  const controls = match ? conflictControls(graph, match.values) : settings;
+  const { thresholds, verificationPolicy: policy } = controls;
+  // The host supplies initial tier targets. Matched controls choose classifier
+  // and judge behavior, then the selector may reroute each requested target.
+  const modelPlan = { ...settings.modelPlan, ...controls.modelPlan };
   // The graph selects a route. Only owner-observed outcomes advance this
   // separate state machine, including when a copy renames or loops a node.
   let next: Stage = "preflight";
@@ -99,6 +104,7 @@ export async function resolveConflict(
   let verdict = "pending";
   let receipt = "";
   let publishing: ReturnType<ConflictWorktree["push"]> | undefined;
+  let pushIssued = false;
   let pushSignal: AbortSignal | undefined;
   const publicationDeadline = new AbortController();
   let failure = "";
@@ -164,7 +170,7 @@ export async function resolveConflict(
         workflowCheck(match && next === "judge" && !Object.hasOwn(scripts, step.node), "evidence after inspection");
         const value = await match.runScript(slug, args, signal, pin);
         signal.throwIfAborted();
-        workflowCheck(value !== undefined, "missing script evidence");
+        workflowCheck(value !== undefined && value !== null, "missing script evidence");
         scripts[step.node] = value;
         workflowCheck(Buffer.byteLength(JSON.stringify(scripts)) <= 4096, "script evidence exceeds judge limit");
         return value;
@@ -227,7 +233,7 @@ export async function resolveConflict(
         return { risk: tier, more: Boolean(t) };
       }
       case "inspect":
-        inspected = await tree.inspect(Boolean(highestRisk || attempts));
+        inspected = await tree.inspect(Boolean(highestRisk || attempts || hasEvidenceScripts));
         scripts = {};
         next = "judge";
         return { clean: true, files: [...conflicts], checked };
@@ -268,6 +274,7 @@ export async function resolveConflict(
         next = "done";
         publishing = tree.push({
           canAdmit: input.canAdmit, signal: AbortSignal.any([signal, publicationDeadline.signal]),
+          onPublishing: () => { pushIssued = true; },
         });
         const { newHeadSha, localWorktreeSynced } = await publishing;
         receipt = "PR #" + input.prNumber + " rebased " + headSha.slice(0, 10) + " → " + newHeadSha.slice(0, 10)
@@ -304,7 +311,7 @@ export async function resolveConflict(
         // its verified receipt while the remote result is still in flight.
         if (signal === pushSignal && publishing) {
           publicationDeadline.abort();
-          await publishing.catch(() => {});
+          if (pushIssued) await publishing.catch(() => {});
         }
       }
     },

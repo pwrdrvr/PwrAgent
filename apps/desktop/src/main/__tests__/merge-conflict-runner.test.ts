@@ -14,6 +14,7 @@ import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-stor
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { conflictGraph } from "../workflows/merge-conflict-graph";
+import type { ConflictWorktree } from "../workflows/merge-conflict-git";
 import { resolveConflict, classifyConflict, type ConflictMatch, type ConflictPorts } from "../workflows/merge-conflict-runner";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -36,8 +37,8 @@ function fixture(clean = false) {
   const tree = {
     cwd: "/tmp/isolated", telemetry: clean ? null : conflict,
     continueRebase: vi.fn(async (): Promise<typeof conflict | null> => null),
-    inspect: vi.fn(async () => "range diff"),
-    push: vi.fn(async () => ({ newHeadSha: "c".repeat(40), localWorktreeSynced: false })),
+    inspect: vi.fn(async (needsEvidence = true) => needsEvidence ? "range diff" : ""),
+    push: vi.fn(async (_guard: Parameters<ConflictWorktree["push"]>[0]) => ({ newHeadSha: "c".repeat(40), localWorktreeSynced: false })),
   };
   const calls: string[] = [];
   const verdicts = [{ correct: "yes", verification: "skip_mechanical" }];
@@ -280,30 +281,88 @@ it("rejects an otherwise valid graph starting directly at inspection even on a c
   expect(f.notice).not.toHaveBeenCalled();
 });
 
+it("collects Git evidence on a clean scripted rebase and preserves the stock fast path", async () => {
+  const stock = fixture(true);
+  await stock.run();
+  expect(stock.tree.inspect).toHaveBeenCalledWith(false);
+  expect(stock.calls).toEqual([]);
+  const f = copyFixture();
+  f.tree.telemetry = null;
+  f.ports.ready = async () => true;
+  const invoke = vi.fn(async () => ({ answers: ["yes", "skip_mechanical"].map(choice => ({ choice })) }));
+  f.ports.invoke = invoke;
+  await f.runCopy();
+  expect(f.tree.inspect).toHaveBeenCalledWith(true);
+  expect(invoke).toHaveBeenCalledWith(expect.objectContaining({
+    input: expect.objectContaining({ rangeDiff: "range diff", scripts: { reviewChanges: { summary: "keep both changes" } } }),
+  }), expect.any(AbortSignal));
+  expect(f.tree.push).toHaveBeenCalledOnce();
+});
+
+it("uses the supplied tier models before routing with matched selectors and multiline high-risk paths", async () => {
+  const f = copyFixture();
+  const target = (model: string) => ({ backend: "claude" as const, model, reasoningEffort: "medium" });
+  Object.assign(f.settings.modelPlan, { lowRisk: target("cheap"), highRisk: target("strong"), testRunner: target("checks") });
+  f.tree.continueRebase.mockResolvedValueOnce({ ...conflict, files: ["src/protected/key.ts"] });
+  f.match.values = {
+    highRiskPathPatterns: "**/auth/**\n**/protected/**\n**/lock",
+    lowRiskSelector: "team.review", highRiskSelector: "team/x", verifySelector: "@team/checks",
+    verificationPolicy: "always", judge: "lowRisk",
+  };
+  f.verdicts.push({ correct: "yes", verification: "skip_mechanical" });
+  const turn = vi.fn(f.ports.turn);
+  f.ports.turn = turn;
+  await f.runCopy();
+  expect(turn.mock.calls.map(([model, role, , , , selector]) => [model, role, selector])).toEqual([
+    [target("cheap"), "low-risk-resolver", "team.review"],
+    [target("strong"), "high-risk-resolver", "team/x"],
+    [target("cheap"), "judge", "merge-judge"],
+    [target("checks"), "verify", "@team/checks"],
+    [target("cheap"), "judge", "merge-judge"],
+  ]);
+});
+
+function pinnedFixture(db: StateDb, source: string) {
+  const f = copyFixture();
+  const sources = new Map<string, string>();
+  const registry = new ScriptRegistry(new ScriptStore(db), {
+    read: key => sources.get(key)!, write: (key, value) => { sources.set(key, value); }, repository: () => [],
+  }, [], compileScript);
+  const scripts = new ScriptService({
+    getThreadAgentMetadata: async () => ({}),
+    resolveThreadFileAccessRoots: async () => [input.cwd],
+    resolveAgentCallerExecutionMode: async () => "full-access",
+  } as unknown as DesktopBackendRegistry, registry);
+  f.pin.revision = scriptRevision(registry.upsert({ slug: "compare", source }));
+  registry.upsert({ slug: "compare", source: "export default async function() { throw Error('wrong revision'); }", expectedVersion: 1 });
+  const node = f.graph.nodes.find(n => n.id === "reviewChanges")!;
+  if (node.type !== "script") throw new Error("Expected script");
+  node.args = { checked: "$nodes.inspect.checked" };
+  f.match.runScript = (...args) => scripts.workflow(actor, ...args);
+  return f;
+}
+
+it("rejects a pinned QuickJS script that returns no evidence before judging or publishing", async () => {
+  const { dbPath, tempDir } = createTempStateDb("conflict-no-evidence-");
+  const db = StateDb.open(dbPath);
+  try {
+    const f = pinnedFixture(db, "export default async function() {}");
+    await expect(f.runCopy()).rejects.toThrow(/missing script evidence/);
+    expect(f.calls).toEqual(["lowRisk/low-risk-resolver"]);
+    expect(f.tree.push).not.toHaveBeenCalled();
+    expect(f.notice).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("runs the pinned QuickJS revision and supplies fresh evidence for each Decision judge", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("conflict-evidence-");
   const db = StateDb.open(dbPath);
   try {
-    const f = copyFixture();
-    const sources = new Map<string, string>();
-    const registry = new ScriptRegistry(new ScriptStore(db), {
-      read: key => sources.get(key)!, write: (key, value) => { sources.set(key, value); }, repository: () => [],
-    }, [], compileScript);
-    const scripts = new ScriptService({
-      getThreadAgentMetadata: async () => ({}),
-      resolveThreadFileAccessRoots: async () => [input.cwd],
-      resolveAgentCallerExecutionMode: async () => "full-access",
-    } as unknown as DesktopBackendRegistry, registry);
-    const manifest = registry.upsert({
-      slug: "compare", source: "export default async function(ctx) { return { verified: ctx.input.checked }; }",
-    });
-    f.pin.revision = scriptRevision(manifest);
-    registry.upsert({ slug: "compare", source: "export default async function() { throw Error('wrong revision'); }", expectedVersion: 1 });
-    const node = f.graph.nodes.find(n => n.id === "reviewChanges")!;
-    if (node.type !== "script") throw new Error("Expected script");
-    node.args = { checked: "$nodes.inspect.checked" };
-    f.match.runScript = (...args) => scripts.workflow(actor, ...args);
+    const f = pinnedFixture(db, "export default async function(ctx) { return { verified: ctx.input.checked }; }");
     f.match.values = { classifier: "none", verificationPolicy: "always" };
     f.settings.verificationPolicy = "never";
     f.ports.ready = async () => true;
@@ -352,11 +411,39 @@ it.each(["unpinned", "inference", "oversize", "shadow", "literal", "selector", "
   },
 );
 
+it("cancels while the final admission is blocked before publication", async () => {
+  const f = fixture(true);
+  const waiting = Promise.withResolvers<void>();
+  const approval = Promise.withResolvers<boolean>();
+  let probing = false;
+  f.incident.canAdmit = async () => {
+    if (!probing) return true;
+    waiting.resolve();
+    return approval.promise;
+  };
+  f.tree.push.mockImplementation(async ({ canAdmit, signal }) => {
+    probing = true;
+    await canAdmit();
+    signal.throwIfAborted();
+    return { newHeadSha: "c".repeat(40), localWorktreeSynced: false };
+  });
+  const task = f.run();
+  await waiting.promise;
+  for (const engine of f.active.values()) engine.cancel();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const held = f.active.size;
+  approval.resolve(true);
+  await expect(task).resolves.toBeNull();
+  expect(held).toBe(0);
+  expect(f.notice).not.toHaveBeenCalled();
+});
+
 it("keeps the checkout until a push already accepted by Git reports its outcome", async () => {
   const f = fixture(true);
   const accepted = Promise.withResolvers<void>();
   const published = Promise.withResolvers<void>();
-  f.tree.push.mockImplementation(async () => {
+  f.tree.push.mockImplementation(async ({ onPublishing }) => {
+    onPublishing?.();
     accepted.resolve();
     await published.promise;
     return { newHeadSha: "c".repeat(40), localWorktreeSynced: false };

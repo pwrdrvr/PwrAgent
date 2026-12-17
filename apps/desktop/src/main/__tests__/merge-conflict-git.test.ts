@@ -291,6 +291,33 @@ it("refuses to expand an authorized subdirectory into its enclosing checkout", a
   expect(callback).not.toHaveBeenCalled();
 });
 
+it("aborts a stalled final admission without issuing a Git push", async () => {
+  const { input, remote } = await fixture(false);
+  await withConflictWorktree(input, async run => {
+    await run.inspect();
+    const controller = new AbortController();
+    const approval = Promise.withResolvers<boolean>();
+    const waiting = Promise.withResolvers<void>();
+    const result = run.push({
+      signal: controller.signal,
+      canAdmit: async () => {
+        waiting.resolve();
+        return approval.promise;
+      },
+    });
+    await waiting.promise;
+    controller.abort();
+    const aborted = await Promise.race([
+      result.then(() => false, () => true),
+      new Promise<boolean>(resolve => setImmediate(resolve, false)),
+    ]);
+    approval.resolve(true);
+    await expect(result).rejects.toThrow(/abort/i);
+    expect(aborted).toBe(true);
+  });
+  expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+});
+
 it("cannot overwrite a PR update between the remote probe and the leased push", async () => {
   const { input, cwd, remote } = await fixture(false);
   await withConflictWorktree(input, async run => {
