@@ -655,7 +655,9 @@ describe("Cloudflare API failure reporting", () => {
   });
 });
 
-it.each(["save", "clear", "invalidate"] as const)("isolates concurrent verification reads across %s", async change => {
+it.each([
+  ["save", "old"], ["save", "new"], ["clear", "old"], ["clear", "new"], ["invalidate", "old"], ["invalidate", "new"],
+] as const)("isolates concurrent verification reads across %s when %s finishes first", async (change, order) => {
   let version = 0;
   const old = Promise.withResolvers<CloudflareSetupState>();
   const target = (applicationAud: string): CloudflareSetupState => ({
@@ -664,17 +666,27 @@ it.each(["save", "clear", "invalidate"] as const)("isolates concurrent verificat
     clients: [], dnsId: "dns", applicationId: "app", teamDomain: "team.cloudflareaccess.com", applicationAud,
   });
   const next = change === "clear" ? undefined : target("new");
-  const loadSetup = vi.fn(async () => next).mockImplementationOnce(() => old.promise);
+  const fresh = Promise.withResolvers<CloudflareSetupState | undefined>();
+  const loadSetup = vi.fn(() => fresh.promise).mockImplementationOnce(() => old.promise);
   const cache = new CloudflareAccessVerificationTargetCache({ loadSetup, getVersion: () => version });
   const first = cache.resolve();
   if (change === "invalidate") cache.invalidate();
   else version++;
-  const burst = Promise.all([cache.resolve(), cache.resolve()]);
-  // Finish the superseded disk read last. Neither the original caller nor
-  // a new caller may use the old target or revive it for the next request.
+  const second = cache.resolve();
   expect(loadSetup).toHaveBeenCalledTimes(2);
-  const [a, b] = await burst;
-  old.resolve(target("old"));
+  // Finishing the old load must neither evict the current flight nor
+  // overwrite an already cached result. Later readers share the new load.
+  if (order === "old") {
+    old.resolve(target("old"));
+    await first;
+  } else {
+    fresh.resolve(next);
+    await second;
+  }
+  const third = cache.resolve();
+  if (order === "old") fresh.resolve(next);
+  else old.resolve(target("old"));
+  const [a, b] = await Promise.all([second, third]);
   const latest = next?.applicationAud;
   expect({
     superseded: (await first)?.applicationAud, burst: [a?.applicationAud, b?.applicationAud],
