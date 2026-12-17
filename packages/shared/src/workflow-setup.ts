@@ -16,7 +16,43 @@ export type WorkflowField = {
 export type WorkflowSchema = Record<string, WorkflowField>;
 export type WorkflowValues = Record<string, unknown>;
 export type WorkflowPin = ScriptPin & { revision: string };
+export const workflowForgeEvents = ["merge-conflict", "ci-failure", "pr-review", "pr-merged"] as const;
+export type WorkflowForgeEvent = typeof workflowForgeEvents[number];
+export const workflowForgeStockEvents: Readonly<Partial<Record<string, WorkflowForgeEvent>>> = {
+  "pr-merge-conflict-resolution": "merge-conflict",
+  "pr-ci-failure": "ci-failure",
+  "pr-review-screen": "pr-review",
+  "pr-merged-continuation": "pr-merged",
+};
+
+/** Only keys declared by the graph are injected at delivery. */
+export function workflowForgeInputType(key: string): "string" | "number" | undefined {
+  switch (key) {
+    case "number": case "commentId": return "number";
+    case "prKey": case "url": case "headSha": case "baseRefName": case "baseSha":
+    case "project": case "branch": case "kind": case "continuation": return "string";
+    default: return undefined;
+  }
+}
+
+export type WorkflowForgeBinding = {
+  kind: "forge";
+  enabled: boolean;
+  event: WorkflowForgeEvent;
+  scope: "all" | "only" | "except";
+  projects: string[];
+  input: WorkflowValues;
+};
+export type WorkflowForgeMatch = {
+  actor: { backend: AppServerBackendKind; threadId: string };
+  slug: string;
+  version: number;
+  revision: number;
+  values: WorkflowValues;
+  binding: WorkflowForgeBinding;
+};
 export type WorkflowBinding = { enabled: boolean; input: WorkflowValues } & (
+  | WorkflowForgeBinding
   | { kind: "schedule"; schedule: AutomationScheduleDefinition }
   | { kind: "turn_completed"; turnId: string }
 );
@@ -35,13 +71,16 @@ export type WorkflowPreview = WorkflowSetup & {
   valid: boolean;
   scope: "agent";
   activeVersion?: number;
+  latestVersion?: number;
   priorBinding?: boolean;
-  availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean };
+  priorForge?: WorkflowForgeBinding;
+  availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean; forge?: boolean };
   history: { revision: number; version: number; at: number; action: string }[];
 };
 export type WorkflowDesktopRequest = {
   operation: "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
-    | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions";
+    | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
+    | "workflow_copy" | "workflow_upsert" | "workflow_patch_node";
   actor?: { backend: AppServerBackendKind; threadId: string };
   args: WorkflowValues;
 };

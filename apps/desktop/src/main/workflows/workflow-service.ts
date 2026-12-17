@@ -245,7 +245,8 @@ export class WorkflowService {
   async desktop(request: WorkflowDesktopRequest) {
     const { actor, operation, args } = request;
     workflowCheck(["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
-      "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions"].includes(operation), "desktop operation");
+      "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions",
+      "workflow_copy", "workflow_upsert", "workflow_patch_node"].includes(operation), "desktop operation");
     const publicRead = ["workflow_list", "workflow_get", "workflow_versions", "workflow_validate"].includes(operation);
     workflowCheck(publicRead || (actor && isAppServerBackendKind(actor.backend)
       && typeof actor.threadId === "string" && actor.threadId.trim()), "local Agent");

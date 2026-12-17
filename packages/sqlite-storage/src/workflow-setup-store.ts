@@ -135,12 +135,12 @@ export class WorkflowSetupStore {
   admitDelivery(
     actor: WorkflowActor, row: WorkflowDelivery,
     nextAt: (binding: Extract<WorkflowBinding, { kind: "schedule" }>) => number,
-    create: (setup: WorkflowSetup, binding: WorkflowBinding) => WorkflowRun,
+    create: (setup: WorkflowSetup, binding: Exclude<WorkflowBinding, { kind: "forge" }>) => WorkflowRun,
   ) {
     return this.state.raw.transaction(() => {
       const saved = this.snapshot(actor, row.slug, this.activeVersion(actor, row.slug));
       const { binding } = saved;
-      if (!binding?.enabled || saved.delivered) return;
+      if (!binding?.enabled || binding.kind === "forge" || saved.delivered) return;
       if (binding.kind === "turn_completed") {
         if (row.turn_id !== binding.turnId) return;
         if (saved.revision !== row.revision && this.state.raw.prepare(`SELECT 1 FROM workflow_setup_history
