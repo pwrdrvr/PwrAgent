@@ -22,9 +22,10 @@ import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-ap
 
 describe("DesktopBackendRegistry", () => {
   it.each([
-    ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk."],
-    ["other", "error", "The provider disconnected."],
-  ])("preserves %s terminal errors without an assistant answer in inspection tools", async (code, category, message) => {
+    ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk.", "idle"],
+    ["other", "error", "The provider disconnected.", "idle"],
+    ["cyberPolicy", "refusal", "Request refused.", "systemError"],
+  ] as const)("preserves %s terminal errors without an assistant answer in inspection tools", async (code, category, message, status) => {
     const turnId = "refused";
     const occurredAt = 1797515269000;
     const expected = { turnId, occurredAt, message, category, errorCode: code, codexErrorInfo: code };
@@ -37,7 +38,10 @@ describe("DesktopBackendRegistry", () => {
     const client = new MockBackendClient({
       initializeResult: { methods: ["thread/list"] },
       threads: [{ id: "child", title: "Child", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: occurredAt }],
-      readThreadReplays: [{ ...replay, entries: [] }],
+      // The provider's compact snapshot can lag the failure observed by the owner.
+      readThreadReplays: [{ ...replay, entries: [], threadStatus: status, ...(status === "systemError" ? {
+        lastError: { turnId: "older", message: "Previous error", category: "error" as const, occurredAt: occurredAt - 1000 },
+      } : {}) }],
       replay,
     });
     const registry = createDesktopBackendRegistry({
@@ -60,7 +64,9 @@ describe("DesktopBackendRegistry", () => {
         } } as AppServerPendingRequestNotification);
         return JSON.parse((response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
       };
-      expect.soft((await inspect("get_thread_status")).thread).toMatchObject({ status: "idle", lastError: expected });
+      expect.soft((await inspect("get_thread_status")).thread).toMatchObject({
+        status, lastError: expected,
+      });
       const { read } = await inspect("read_thread");
       expect.soft(read).toMatchObject({ lastError: expected, entries: [
         { type: "activity", status: "failed", turn: { id: turnId, error: expected } },

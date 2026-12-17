@@ -78,6 +78,12 @@ export function recordedTurnError(failure: ThreadTurnFailure): ThreadTurnError {
   return threadTurnError(failure.turnId, { ...failure, message: failure.error }, failure.occurredAt);
 }
 
+/** Persistence order can differ from terminal order. On ties keep the last delivery. */
+export function latestRecordedFailure(failures?: readonly ThreadTurnFailure[]): ThreadTurnFailure | undefined {
+  return failures?.reduce<ThreadTurnFailure | undefined>((latest, failure) =>
+    latest && latest.occurredAt > failure.occurredAt ? latest : failure, undefined);
+}
+
 export function latestReplayError(replay: AppServerThreadReplay): ThreadTurnError | undefined {
   return replay.entries.findLast((entry) => entry.turn?.error)?.turn?.error ?? replay.lastError;
 }
@@ -133,11 +139,19 @@ export function withTurnFailures(
   const boundary = before && FAILURE_PAGE.exec(before);
   const upper = boundary ? Number(boundary[1]) : before
     ? (replay.entries.findLast((entry) => entry.createdAt !== undefined)?.createdAt ?? 0) + 1 : Infinity;
+  // An undated page defers unanchored failures to the next page. Keep
+  // the incoming upper bound encodable even on the first such page.
   const lower = replay.pagination.hasPreviousPage
-    ? replay.entries.find((entry) => entry.createdAt !== undefined)?.createdAt ?? upper
+    ? replay.entries.find((entry) => entry.createdAt !== undefined)?.createdAt ?? Math.min(upper, Number.MAX_SAFE_INTEGER)
     : -Infinity;
   let olderFailure = false;
-  for (const failure of failures) {
+  // The log is bounded, the transcript is not. Visit the failures newest
+  // first. A row too late for this failure is too late for every earlier one,
+  // even when the provider's row timestamps are out of order.
+  const ordered = [...failures].sort((a, b) => a.occurredAt - b.occurredAt);
+  let cursor = replay.entries.length - 1;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const failure = ordered[i]!;
     if (recorded.has(failure.turnId)) continue;
     let index = last.get(failure.turnId);
     if (index === undefined) {
@@ -146,7 +160,8 @@ export function withTurnFailures(
         olderFailure = true;
         continue;
       }
-      index = replay.entries.findLastIndex((entry) => (entry.createdAt ?? 0) <= failure.occurredAt);
+      while (cursor >= 0 && (replay.entries[cursor]!.createdAt ?? 0) > failure.occurredAt) cursor--;
+      index = cursor;
     }
     const rows = insert.get(index) ?? [];
     rows.push(recordedTurnError(failure));
@@ -162,7 +177,8 @@ export function withTurnFailures(
   const entries: AppServerThreadReplay["entries"] = [];
   for (let index = -1; index < replay.entries.length; index++) {
     if (index >= 0) entries.push(replacements.get(index) ?? replay.entries[index]!);
-    for (const error of insert.get(index) ?? []) entries.push(turnFailureEntry(error));
+    const rows = insert.get(index);
+    if (rows) for (const error of rows.reverse()) entries.push(turnFailureEntry(error));
   }
   return { ...replay, entries };
 }

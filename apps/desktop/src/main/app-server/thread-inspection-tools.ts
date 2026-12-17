@@ -1,4 +1,4 @@
-import { latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
+import { latestRecordedFailure, latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
@@ -134,7 +134,13 @@ import { buildPendingRequestKey } from "./thread-turn-keys";
 import { toThreadReadEvaluation } from "./thread-usage-math";
 
 function inspectionError(read: AppServerReadThreadResponse, maxChars = 4096): ThreadTurnError | undefined {
-  const error = latestReplayError(read.replay) ?? read.lastError;
+  const replay = latestReplayError(read.replay);
+  const saved = read.lastError;
+  // Prefer the reconciled record for the same turn. A compact provider
+  // snapshot can still name an older turn after a live failure was saved.
+  const error = saved && replay && saved.turnId !== replay.turnId
+    && saved.occurredAt !== undefined && replay.occurredAt !== undefined && saved.occurredAt > replay.occurredAt
+    ? saved : replay ?? saved;
   if (!error || typeof error.message !== "string" || typeof error.turnId !== "string") return undefined;
   return threadTurnError(error.turnId, {
     ...error, message: error.message.length <= maxChars ? error.message : truncateThreadInspectionText(error.message, maxChars),
@@ -1110,9 +1116,9 @@ export class ThreadInspectionTools {
             threadId,
           }).catch(() => undefined);
           const status = read?.threadStatus ?? read?.replay.threadStatus;
-          const failure = !read ? (await this.context.stores.threads.getThreadOverlayState({
+          const failure = !read ? latestRecordedFailure((await this.context.stores.threads.getThreadOverlayState({
             backend: args.backend, threadId,
-          }))?.turnFailureLog?.at(-1) : undefined;
+          }))?.turnFailureLog) : undefined;
           const lastError = read ? inspectionError(read) : failure ? recordedTurnError(failure) : undefined;
           const queueKey = buildThreadIdentityKey(args.backend, threadId);
           const queued = this.host().getQueuedExecutionModesSnapshot()[queueKey];

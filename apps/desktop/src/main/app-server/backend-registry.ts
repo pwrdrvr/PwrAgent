@@ -1,5 +1,5 @@
 import {
-  latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
+  latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
 import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
@@ -10288,7 +10288,7 @@ export class DesktopBackendRegistry {
         this.readAutomaticTokenMiserState(backend, request.threadId),
       ]);
       const failures = (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog;
-      const last = failures?.at(-1);
+      const last = latestRecordedFailure(failures);
       return { ...target, fetchedAt: Date.now(),
         replay: request.includeTurns === false || request.display ? replay : withTurnFailures(replay, failures, request.before),
         ...(last && !request.before ? { lastError: recordedTurnError(last) } : {}),
@@ -10519,6 +10519,7 @@ export class DesktopBackendRegistry {
       : undefined;
 
     const page = contextWindow ? { ...finalReplay, contextWindow } : finalReplay;
+    const last = !request.before ? latestRecordedFailure(overlay?.turnFailureLog) : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -10534,8 +10535,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      ...(!request.before && overlay?.turnFailureLog?.length
-        ? { lastError: recordedTurnError(overlay.turnFailureLog.at(-1)!) } : {}),
+      ...(last ? { lastError: recordedTurnError(last) } : {}),
       replay: withTurnFailures(page, overlay?.turnFailureLog, request.before,
         request.includeTurns === false || request.display !== undefined),
     };
