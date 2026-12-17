@@ -34,7 +34,7 @@ function fixture(count = 1, policy = new ProductionPolicy()) {
     let id = 0;
     carrier.adaptClient!({
       peer: "target_" + i, sessionBindingId: Buffer.alloc(32), signal: controller.signal,
-      scopes: 64n, profiles: new Map([[10, 1]]), close: () => controller.abort(), allocateRpcId: () => ++id,
+      peerReceiveScopes: 64n, streamSignal: () => controller.signal, profiles: new Map([[10, 1]]), close: () => controller.abort(), allocateRpcId: () => ++id,
       sendStream: async (frame: { streamId: number }) => { sent.push(frame.streamId); },
       sendPeerDirDelta: (payload: Uint8Array) => deltas.push(readDelta(payload)),
     } as unknown as Session, { onEnvelope: vi.fn() });

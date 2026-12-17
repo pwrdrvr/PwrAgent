@@ -85,6 +85,9 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
 }
 
 const blobScope = 512n;
+// The mux recognizes reverse relay IDs. Keep reverse direct bindings in a
+// separate internal mask so dropping the forward grant leaves them intact.
+const reverseMaskShift = 16n;
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
   if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
@@ -200,7 +203,7 @@ export class Session {
   }
 
   streamSignal(scope: bigint, streamId = 0) {
-    const reverse = reverseRelay(streamId);
+    const reverse = streamId !== 0 && streamId % 2 === 0;
     const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
     if (this.closed || (scope & ~grant)) return AbortSignal.abort();
     return this.dataSignal(scope, reverse);
@@ -238,6 +241,7 @@ export class Session {
     else this.remoteGrant = next;
     const transfer = local !== !!this.client;
     this.mux.discardRevoked(lost, local, transfer);
+    if (!transfer) this.mux.discardRevoked(lost << reverseMaskShift);
     this.subscriptions.revoke(local, lost);
     const tasks = transfer ? this.dataTasks : this.reverseTasks;
     for (const [scope, task] of tasks) {
@@ -454,6 +458,9 @@ export class Session {
           }
           required = rpc?.required ?? 0n;
         }
+      }
+      if (frame.lane === 4 && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
+        required <<= reverseMaskShift;
       }
       this.mux.push(frame, this.options.now(), required, complete);
       this.flush();
