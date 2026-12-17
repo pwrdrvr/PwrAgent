@@ -11452,8 +11452,11 @@ function localBackendOperations(
         ...request,
         origin: "manual",
       }, turnInputSource);
+      const turnError = submitted.status === "started"
+        ? getDesktopBackendRegistry().getTurnError(request.backend, request.threadId, submitted.turnId) : undefined;
       return submitted.status === "started"
         ? {
+            ...(turnError ? { turnError } : {}),
             backend: submitted.entry.backend,
             threadId: submitted.entry.threadId,
             turnId: submitted.turnId,

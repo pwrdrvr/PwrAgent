@@ -1,3 +1,4 @@
+import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { LivePricingLines } from "./live-pricing-lines";
 import type { TurnEventDelivery, TurnEventObserver } from "./turn-event-observer";
@@ -6044,6 +6045,9 @@ export class SubAgentMonitorService {
     summary: string;
     triggerParentTurn: boolean;
   }): Promise<MonitorParentDelivery> {
+    if (params.record.terminalFailure) {
+      params = { ...params, details: [params.record.terminalFailure, params.details].filter(Boolean).join("\n") };
+    }
     const finalText = formatTaskMonitorCompletionMessage({
       completionSource: params.completionSource,
       details: params.details,
@@ -6255,6 +6259,8 @@ export class SubAgentMonitorService {
 
     const shuttingDown =
       this.host().stoppingRunningTurnsForShutdown || this.host().shutdownRequested || this.context.lifecycle.closed;
+    const failure = terminalTurnError(notification, Date.now());
+    if (failure) record.terminalFailure = describeTurnError(failure);
     const taskCount = this.claudeMonitorTaskCount(record);
     if (
       !record.recoveryAttempted
@@ -6507,6 +6513,7 @@ export class SubAgentMonitorService {
             text: buildTaskMonitorRecoveryPrompt({
               monitorId: record.monitorId,
               task: record.task,
+              failure: record.terminalFailure,
               terminalStatus: params.terminalStatus,
               memory: await this.claudeTaskMonitorMemory(record),
             }),
@@ -6546,6 +6553,7 @@ export class SubAgentMonitorService {
                 text: buildTaskMonitorRecoveryPrompt({
                   monitorId: record.monitorId,
                   task: record.task,
+                  failure: record.terminalFailure,
                   terminalStatus: params.terminalStatus,
                 }),
               },
@@ -6590,6 +6598,7 @@ export class SubAgentMonitorService {
               text: buildTaskMonitorRecoveryPrompt({
                 monitorId: record.monitorId,
                 task: record.task,
+                failure: record.terminalFailure,
                 terminalStatus: params.terminalStatus,
               }),
             },

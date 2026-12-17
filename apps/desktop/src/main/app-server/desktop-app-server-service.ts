@@ -1,3 +1,4 @@
+import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import { WorkflowService } from "../workflows/workflow-service";
@@ -16588,7 +16589,10 @@ class DesktopAppServerService {
         before = pagination.previousCursor;
       }
       // A turn's latest metadata wins; its first position keeps the order.
-      for (const page of pages.reverse()) for (const turn of page) turns.set(turn.id, turn);
+      for (const page of pages.reverse()) for (const turn of page) {
+        // Usage and other trailing rows can repeat the turn without its error.
+        if (!turns.get(turn.id)?.error || turn.error) turns.set(turn.id, turn);
+      }
     }
     let prs: PrSummary[] = [];
     if (automaticMergeBuild && condition.when === "merge_build" && condition.prUrl) {
@@ -16974,10 +16978,11 @@ class DesktopAppServerService {
         ? observedStatus as AppServerThreadTurnMetadata["status"]
         : notification.method === "turn/failed" ? "failed" : notification.method === "turn/cancelled" ? "cancelled" : undefined;
       const turnId = notification.params.turnId;
-      if (turnId && status) {
+      const error = terminalTurnError(notification, Date.now());
+      const terminal = turnId && status ? { id: turnId, status, ...(error ? { error } : {}) } : undefined;
+      if (terminal) {
         const thread = buildThreadIdentityKey(event.backend, notification.params.threadId);
         const key = JSON.stringify([event.backend, notification.params.threadId, turnId]);
-        const terminal = { id: turnId, status };
         // Repeated notifications must not move an older turn ahead of a newer one.
         if (!this.dependencyTerminals.has(key) || this.latestDependencyTerminal.get(thread)?.id === turnId) {
           this.latestDependencyTerminal.set(thread, terminal);
@@ -16993,11 +16998,11 @@ class DesktopAppServerService {
       const identity = { backend: event.backend, threadId: notification.params.threadId };
       void this.settleFactoryWorkflowRunForThread(
         identity,
-        didFail ? { turnFailed: { message: `Turn ${status}` } } : undefined,
+        didFail ? { turnFailed: { message: error ? describeTurnError(error) : `Turn ${status}` } } : undefined,
       ).then(() => didFail ? undefined : this.advanceFactoryWorkflowAfterTurn(identity)).catch(() => undefined);
       task = this.getThreadDependencyCoordinator().handleThreadEvent(
         { backend: event.backend, threadId: notification.params.threadId },
-        status && turnId ? { id: turnId, status } : undefined,
+        terminal,
         true,
       );
     } else if (notification.method === "thread/pullRequests/updated") {

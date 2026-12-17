@@ -8322,6 +8322,12 @@ describe("DesktopBackendRegistry", () => {
       backend: "codex",
       threadId,
       turnId: "turn-failed-before-response",
+      turnError: {
+        turnId: "turn-failed-before-response",
+        category: "error",
+        message: expect.stringContaining("invalid_id_prefix"),
+        occurredAt: expect.any(Number),
+      },
     });
     await waitForCondition(() => codexClient.startTurnCallCount === 2);
 

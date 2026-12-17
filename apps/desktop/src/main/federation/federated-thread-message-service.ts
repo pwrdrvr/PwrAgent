@@ -1,3 +1,4 @@
+import { threadTurnError } from "@pwragent/shared/turn-error";
 import type {
   AppServerBackendKind,
   AppServerThreadSummary,
@@ -318,6 +319,8 @@ async function sendToRemoteThread(
     backend: turn.backend,
     threadId: turn.threadId,
     turnId: turn.turnId,
+    ...(turn.queueStatus !== "queued" && turn.turnError?.turnId === turn.turnId
+      ? { turnError: threadTurnError(turn.turnId, turn.turnError, turn.turnError.occurredAt) } : {}),
     ...(turn.queueStatus === "queued"
       ? {
           queueStatus: "queued" as const,

@@ -18,8 +18,60 @@ import { ThreadSearchStore } from "../storage/thread-search-store";
 import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-app-server/client";
 
 describe("DesktopBackendRegistry", () => {
+  it.each([
+    ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk."],
+    ["other", "error", "The provider disconnected."],
+  ])("preserves %s terminal errors without an assistant answer in inspection tools", async (code, category, message) => {
+    const turnId = "refused";
+    const occurredAt = 1797515269000;
+    const expected = { turnId, occurredAt, message, category, errorCode: code, codexErrorInfo: code };
+    const replay = extractThreadReplayFromReadResult({ thread: { id: "child", status: "idle", turns: [{
+      id: turnId, status: category === "refusal" ? "completed" : "failed", items: [{ type: "event_msg", payload: {
+        type: "task_complete", turn_id: turnId, last_agent_message: null, completed_at: occurredAt / 1000,
+        error: { message, codex_error_info: code },
+      } }],
+    }] } });
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["thread/list"] },
+      threads: [{ id: "child", title: "Child", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: occurredAt }],
+      readThreadReplays: [{ ...replay, entries: [] }],
+      replay,
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock({ overlays: { "codex:agent-thread": createAgentOverlay() } }),
+    });
+    try {
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "agent-thread", turnId: "caller", turn: { id: "caller" } },
+      } });
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/failed", params: { threadId: "child", turnId, turn: {
+          id: turnId, status: "failed", completedAt: occurredAt, error: { message, codexErrorInfo: code },
+        } },
+      } });
+      const inspect = async (tool: string) => {
+        const response = await client.emitRequest({ method: "item/tool/call", params: {
+          threadId: "agent-thread", turnId: "caller", callId: tool, requestId: tool, namespace: "pwragent",
+          tool, arguments: { backend: "codex", threadId: "child" },
+        } } as AppServerPendingRequestNotification);
+        return JSON.parse((response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
+      };
+      expect.soft((await inspect("get_thread_status")).thread).toMatchObject({ status: "idle", lastError: expected });
+      const { read } = await inspect("read_thread");
+      expect.soft(read).toMatchObject({ lastError: expected, entries: [
+        { type: "activity", status: "failed", turn: { id: turnId, error: expected } },
+      ] });
+      expect(read.lastAssistantMessage).toBeUndefined();
+      expect(replay.entries).toMatchObject([{ turn: { error: expected } }]);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("handles thread inspection dynamic tool calls from active turns", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/list"] },
@@ -994,6 +1046,7 @@ describe("DesktopBackendRegistry", () => {
         backend: "codex" as const,
         fetchedAt: 2_000,
         threadId: "remote-thread",
+        lastError: { turnId: "remote-failure", message: "Request refused", errorCode: "refusal", category: "refusal" as const },
         replay: {
           entries: [],
           messages: [],
@@ -1046,6 +1099,7 @@ describe("DesktopBackendRegistry", () => {
       instanceLabel: "Remote Mac",
       title: "Remote collector",
       status: "idle",
+      lastError: { turnId: "remote-failure", message: "Request refused", errorCode: "refusal", category: "refusal" },
       threadLink: expect.stringContaining("instanceId=pwr_remote"),
       agent: { name: "Collector" },
       handoffOrigin: {

@@ -1,3 +1,4 @@
+import { latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
@@ -47,7 +48,6 @@ import {
   type AppServerBackendKind,
   type AppServerPendingRequestNotification,
   type AppServerReadThreadResponse,
-  type AppServerThreadStatus,
   type AppServerThreadSummary,
   type AppServerToolRequestUserInputResponse,
   type ArchiveThreadRequest,
@@ -132,6 +132,14 @@ import {
 } from "./thread-inspection-summaries";
 import { buildPendingRequestKey } from "./thread-turn-keys";
 import { toThreadReadEvaluation } from "./thread-usage-math";
+
+function inspectionError(read: AppServerReadThreadResponse, maxChars = 4096): ThreadTurnError | undefined {
+  const error = latestReplayError(read.replay) ?? read.lastError;
+  if (!error || typeof error.message !== "string" || typeof error.turnId !== "string") return undefined;
+  return threadTurnError(error.turnId, {
+    ...error, message: error.message.length <= maxChars ? error.message : truncateThreadInspectionText(error.message, maxChars),
+  }, error.occurredAt);
+}
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -1095,17 +1103,17 @@ export class ThreadInspectionTools {
         const [summary] =
           await this.enrichThreadInspectionSummaries(candidateThreads);
         if (summary) {
-          const status = await this.host().readThread({
+          const read = await this.host().readThread({
             backend: args.backend,
             includeTurns: false,
             limit: 0,
             threadId,
-          })
-            .then(
-              (response) =>
-                response.threadStatus ?? response.replay.threadStatus,
-            )
-            .catch((): AppServerThreadStatus | undefined => undefined);
+          }).catch(() => undefined);
+          const status = read?.threadStatus ?? read?.replay.threadStatus;
+          const failure = !read ? (await this.context.stores.threads.getThreadOverlayState({
+            backend: args.backend, threadId,
+          }))?.turnFailureLog?.at(-1) : undefined;
+          const lastError = read ? inspectionError(read) : failure ? recordedTurnError(failure) : undefined;
           const queueKey = buildThreadIdentityKey(args.backend, threadId);
           const queued = this.host().getQueuedExecutionModesSnapshot()[queueKey];
           const pendingHandoffs = this.host().getPendingThreadHandoffsForInspection({
@@ -1137,6 +1145,7 @@ export class ThreadInspectionTools {
                 ...summary,
                 archived,
                 status,
+                ...(lastError ? { lastError } : {}),
                 queuedExecutionMode: queued?.mode,
                 queuedExecutionModeAt: queued?.queuedAt,
                 ...(prAutomation ? { prAutomation } : {}),
@@ -1167,6 +1176,7 @@ export class ThreadInspectionTools {
           includeTurns: false,
         });
         if (remote) {
+          const lastError = inspectionError(remote.read);
           const summary = remote.summary
             ? toThreadInspectionSummaryFromNavigation(remote.summary)
             : toThreadInspectionSummary(remote.thread, undefined, undefined);
@@ -1184,6 +1194,7 @@ export class ThreadInspectionTools {
                   instanceId: remote.instanceId,
                   title: summary.title,
                 }),
+                ...(lastError ? { lastError } : {}),
                 status:
                   remote.read.threadStatus
                   ?? remote.read.replay.threadStatus,
@@ -3305,6 +3316,7 @@ export class ThreadInspectionTools {
     try {
       const replay = response.replay;
       const status = response.threadStatus ?? replay.threadStatus;
+      const lastError = inspectionError(response, maxCharsPerEntry);
       const title = remote?.summary?.title ?? remote?.thread.title;
       const threadLinkRef = {
         backend: args.backend,
@@ -3335,6 +3347,7 @@ export class ThreadInspectionTools {
             limit,
             ...(before ? { before } : {}),
             maxCharsPerEntry,
+            ...(lastError ? { lastError } : {}),
             ...(args.includeEntries === false
               ? {}
               : {

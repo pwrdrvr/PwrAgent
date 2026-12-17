@@ -1,3 +1,4 @@
+import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
 import type { AcpSessionNormalizer } from "@pwrdrvr/agent-acp";
@@ -1082,6 +1083,8 @@ export class AcpSessionReplayNormalizer {
     sessionId: string;
     turnId: string;
     error: string;
+    errorCode?: string | number;
+    httpStatusCode?: number;
     receivedAt?: number;
   }): AppServerThreadReplay {
     const createdAt = params.receivedAt ?? Date.now();
@@ -1096,27 +1099,9 @@ export class AcpSessionReplayNormalizer {
     this.endActiveModelResponse(createdAt);
     this.knownToolCallIds.clear();
     this.status = "idle";
-    this.upsertActivity({
-      type: "activity",
-      id: `turn-failed:${params.turnId}`,
-      createdAt,
-      summary: "Turn failed",
-      tone: "warning",
-      status: "failed",
-      turn: {
-        id: params.turnId,
-        status: "failed",
-        completedAt: createdAt,
-      },
-      details: [
-        {
-          id: `turn-failed:${params.turnId}:detail`,
-          kind: "read",
-          label: params.error,
-          status: "failed",
-        },
-      ],
-    });
+    this.upsertActivity(turnFailureEntry(threadTurnError(params.turnId, {
+      message: params.error, errorCode: params.errorCode, httpStatusCode: params.httpStatusCode,
+    }, createdAt)));
     return this.replay();
   }
 
@@ -1445,6 +1430,8 @@ export class AcpSessionReplayNormalizer {
           sessionId: update.sessionId,
           turnId: readString(update.update, "turnId") ?? buildPendingTurnId(update.sessionId),
           error: readString(update.update, "error") ?? "Turn failed.",
+          errorCode: readNumber(update.update, "errorCode") ?? readString(update.update, "errorCode"),
+          httpStatusCode: readNumber(update.update, "httpStatusCode"),
           receivedAt: createdAt,
         });
       } else if (kind === "pwragent_user_prompt") {
