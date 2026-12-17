@@ -1,21 +1,28 @@
 import { scriptToolGrant } from "@pwragent/shared/script-tools";
 import { createHash } from "node:crypto";
-import type { ScriptCapabilities, ScriptData, ScriptDefinition, ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
+import type { ScriptCapabilities, ScriptData, ScriptDefinition, ScriptManifest, ScriptPin, ScriptRunRecord, ScriptScope } from "@pwragent/shared/scripts";
+import {
+  checkHead, privatePrefix, scriptPin, scriptScopeValue, storageKey, versionNumber, writeTarget, type ScriptAccess,
+} from "./script-selection";
 
 export type ScriptStorePort = {
   current(slug: string): ScriptManifest | undefined;
-  list(): ScriptManifest[];
-  publish(slug: string, build: (version: number) => ScriptManifest): ScriptManifest;
-  remove(slug: string, unlink: () => void): void;
+  latest(slug: string): ScriptManifest | undefined;
+  exact(slug: string, pin: ScriptPin): ScriptManifest | undefined;
+  history(slug: string, before: number): { manifest: ScriptManifest; active: boolean }[];
+  list(prefix?: string, after?: string): ScriptManifest[];
+  publish(slug: string, build: (version: number, head?: ScriptManifest) => ScriptManifest): ScriptManifest;
+  remove(slug: string, beforeRemove: (head: ScriptManifest) => void): void;
   read(scope: string, key: string): string | undefined;
   finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>): void;
   runs(scope: string): ScriptRunRecord[];
 };
 
 export type ScriptFiles = {
-  read(slug: string): string;
-  write(slug: string, source: string, replace: boolean): void;
-  remove(slug: string): void;
+  read(hash: string, legacySlug?: string): string;
+  write(hash: string, source: string): void;
+  legacyExists?(slug: string): boolean;
+  reserved?(root: string, slug: string): boolean;
   repository(root: string, slug?: string): { slug: string; source: string }[];
 };
 
@@ -60,7 +67,7 @@ export function defineScript(args: ScriptData, source: string, version = 1): Scr
   if (typeof name !== "string" || !name.trim() || name.length > 128
     || typeof description !== "string" || description.length > 2048
     || typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000
-    || typeof source !== "string" || Buffer.byteLength(source) > 128 * 1024 || !source.trim()) {
+    || typeof source !== "string" || Buffer.byteLength(source) > 128 * 1024 || !source.trim() || Buffer.from(source).toString() !== source) {
     throw new Error("Invalid script metadata, source or timeout");
   }
   const inputSchema = scriptObject(args.inputSchema ?? {});
@@ -71,6 +78,22 @@ export function defineScript(args: ScriptData, source: string, version = 1): Scr
   } };
 }
 
+export type SelectedScript = ScriptDefinition & { scope: ScriptScope; revision: string };
+
+function summary(manifest: ScriptManifest, scope: ScriptScope) {
+  return { ...manifest, scope, revision: scriptRevision(manifest) };
+}
+
+function verify(script: ScriptDefinition, scope: ScriptScope, pin: ScriptPin): SelectedScript {
+  const { manifest, source } = script;
+  if (hash(source) !== manifest.sourceHash) throw new Error("Script source changed outside the registry");
+  const revision = scriptRevision(manifest);
+  if ((pin.version !== undefined && pin.version !== manifest.version)
+    || (pin.sourceHash !== undefined && pin.sourceHash !== manifest.sourceHash)
+    || (pin.revision !== undefined && pin.revision !== revision)) throw new Error("Script pin mismatch");
+  return { ...script, scope, revision };
+}
+
 export class ScriptRegistry {
   constructor(
     readonly store: ScriptStorePort,
@@ -79,15 +102,20 @@ export class ScriptRegistry {
     private readonly validate: (script: ScriptDefinition) => void,
   ) {}
 
-  private readOnly(root?: string, slug?: string): ScriptDefinition[] {
-    const scripts = this.builtins.filter((entry) => !slug || entry.manifest.slug === slug);
-    if (root) {
+  private readOnly(root?: string, slug?: string, scope?: ScriptScope) {
+    const scripts: (ScriptDefinition & { scope: ScriptScope })[] = [];
+    if (!scope || scope === "builtin") {
+      for (const script of this.builtins) {
+        if (!slug || script.manifest.slug === slug) scripts.push({ ...script, scope: "builtin" });
+      }
+    }
+    if (root && (!scope || scope === "repository")) {
       for (const file of this.files.repository(root, slug)) {
-        // No module evaluation during discovery. A malformed file cannot hide the catalog.
+        // Discovery parses data only. A malformed header cannot mask another definition.
         try {
           const header = /^\/\/ @pwragent (.+)$/m.exec(file.source)?.[1];
           const metadata = header ? scriptObject(JSON.parse(header)) : {};
-          scripts.push(defineScript({ ...metadata, slug: file.slug }, file.source));
+          scripts.push({ ...defineScript({ ...metadata, slug: file.slug }, file.source), scope: "repository" });
         } catch {
           continue;
         }
@@ -96,66 +124,148 @@ export class ScriptRegistry {
     return scripts;
   }
 
-  list(root?: string): ScriptManifest[] {
-    const entries = new Map<string, ScriptManifest>();
-    for (const manifest of this.store.list()) entries.set(manifest.slug, manifest);
-    for (const { manifest } of this.readOnly(root)) {
-      if (!entries.has(manifest.slug)) entries.set(manifest.slug, manifest);
+  list(root?: string, args: ScriptData = {}, access?: ScriptAccess) {
+    const scope = scriptScopeValue(args.scope);
+    const after = args.after === undefined ? "" : scriptSlug(args.after);
+    const entries = this.readOnly(root, undefined, scope)
+      .filter(({ manifest }) => manifest.slug > after)
+      .map((entry) => summary(entry.manifest, entry.scope));
+    if (!scope || scope === "profile") {
+      for (const m of this.store.list("", after)) entries.push(summary(m, "profile"));
     }
-    return [...entries.values()];
+    if (access && (!scope || scope === "agent")) {
+      for (const m of this.store.list(privatePrefix(access.author), after)) entries.push(summary(m, "agent"));
+    }
+    entries.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+    // Never split a collision across pages.
+    const last = entries[99]?.slug;
+    return last ? entries.filter((entry) => entry.slug <= last) : entries;
   }
 
-  get(value: unknown, root?: string): ScriptDefinition {
-    const slug = scriptSlug(value);
-    const manifest = this.store.current(slug);
-    if (manifest) {
-      const source = this.files.read(slug);
-      if (hash(source) !== manifest.sourceHash) throw new Error("Script source changed outside the registry");
-      return { manifest, source };
-    }
-    const script = this.readOnly(root, slug)[0];
-    if (!script) throw new Error("Unknown script: " + slug);
-    return script;
+  private source(manifest: ScriptManifest, active: boolean) {
+    const legacy = active && !manifest.publication ? manifest.slug : undefined;
+    return this.files.read(manifest.sourceHash, legacy);
   }
 
-  upsert(args: ScriptData, root?: string): ScriptManifest {
+  // Resolve identity before applying a version filter. An absent version in
+  // one namespace must never redirect the caller into a different namespace.
+  private resolve(
+    slug: string, root: string | undefined, scope: ScriptScope | undefined,
+    access: ScriptAccess | undefined, includeRetired: boolean,
+  ) {
+    const candidates: Array<{ scope: ScriptScope; manifest: ScriptManifest; source?: string }> =
+      this.readOnly(root, slug, scope);
+    for (const kind of ["profile", "agent"] as const) {
+      if ((kind === "agent" && !access) || (scope && scope !== kind)) continue;
+      const key = storageKey(slug, kind, access);
+      const manifest = includeRetired ? this.store.latest(key) : this.store.current(key);
+      if (manifest) candidates.push({ manifest, scope: kind });
+    }
+    if (candidates.length > 1) throw new Error("Ambiguous script slug. Specify scope");
+    const selected = candidates[0];
+    if (!selected) throw new Error("Unknown script: " + slug);
+    return selected;
+  }
+
+  runIdentity(args: ScriptData, root?: string, access?: ScriptAccess) {
     const slug = scriptSlug(args.slug);
-    if (this.readOnly(root, slug).length) throw new Error("Read-only script");
-    if (typeof args.source !== "string") throw new Error("Expected script source");
-    const script = defineScript(args, args.source);
-    this.validate(script);
-    // Keep the verified preimage until SQLite commits. A failed exclusive
-    // install must never cause us to remove another profile's file.
-    let undo: (() => void) | undefined;
-    try {
-      return this.store.publish(slug, (version) => {
-        const previous = this.store.current(slug) && this.get(slug);
-        this.files.write(slug, script.source, Boolean(previous));
-        undo = () => {
-          if (this.files.read(slug) !== script.source) return;
-          if (previous) this.files.write(slug, previous.source, true);
-          else this.files.remove(slug);
-        };
-        return { ...script.manifest, version };
-      });
-    } catch (error) {
-      undo?.();
-      throw error;
-    }
+    return this.resolve(slug, root, scriptScopeValue(args.scope), access, true);
   }
 
-  delete(value: unknown): void {
+  get(value: unknown, root?: string, selection: ScriptData = {}, access?: ScriptAccess, requireActive = false): SelectedScript {
     const slug = scriptSlug(value);
-    let removed: ScriptDefinition | undefined;
-    try {
-      this.store.remove(slug, () => {
-        const previous = this.get(slug);
-        this.files.remove(slug);
-        removed = previous;
-      });
-    } catch (error) {
-      if (removed) this.files.write(slug, removed.source, false);
-      throw error;
+    const pin = scriptPin(selection);
+    const exact = pin.version !== undefined || pin.revision !== undefined;
+    const selected = this.resolve(slug, root, pin.scope, access, exact || pin.sourceHash !== undefined);
+    const { scope, source } = selected;
+    if (source !== undefined) return verify({ manifest: selected.manifest, source }, scope, pin);
+    const key = storageKey(slug, scope, access);
+    let manifest = selected.manifest;
+    if (exact || pin.sourceHash !== undefined) {
+      if ((requireActive || !exact) && !this.store.current(key)) throw new Error("Script is retired");
     }
+    if ((pin.version !== undefined && pin.version !== manifest.version)
+      || (pin.revision !== undefined && pin.revision !== scriptRevision(manifest))) {
+      const historical = this.store.exact(key, pin);
+      if (!historical) throw new Error("Unknown script revision");
+      manifest = historical;
+    }
+    const legacy = !manifest.publication && this.store.current(key)?.version === manifest.version;
+    return verify({ manifest, source: this.source(manifest, legacy) }, scope, pin);
+  }
+
+  history(args: ScriptData, access?: ScriptAccess) {
+    const slug = scriptSlug(args.slug);
+    const { scope } = this.resolve(slug, undefined, scriptScopeValue(args.scope), access, true);
+    const key = storageKey(slug, scope, access);
+    const before = args.beforeVersion === undefined ? Number.MAX_SAFE_INTEGER : versionNumber(args.beforeVersion);
+    return this.store.history(key, before).map(({ manifest, active }) => ({ ...summary(manifest, scope), active }));
+  }
+
+  private preserve(head: ScriptManifest) {
+    const source = this.source(head, true);
+    if (hash(source) !== head.sourceHash) throw new Error("Script source changed outside the registry");
+    if (!head.publication) this.files.write(head.sourceHash, source);
+  }
+
+  upsert(args: ScriptData, root?: string, access?: ScriptAccess) {
+    if (typeof args.source !== "string") throw new Error("Expected script source");
+    return this.publish(defineScript(args, args.source), args, root, access);
+  }
+
+  private publish(
+    script: ScriptDefinition, args: ScriptData, root?: string, access?: ScriptAccess,
+    origin?: { operation: "copy" | "restore"; revision: string },
+  ) {
+    const { slug } = script.manifest;
+    const { scope, key } = writeTarget(slug, args.scope, access);
+    this.validate(script);
+    return this.store.publish(key, (version, head) => {
+      checkHead(head, args.expectedVersion);
+      if ((root && this.files.reserved?.(root, slug)) || this.readOnly(root, slug).length) {
+        throw new Error("Read-only script");
+      }
+      if ((!head || args.scope === undefined) && scope === "agent" && this.store.current(slug)) throw new Error("Profile script already exists");
+      if (!head && scope === "profile" && access && this.store.current(privatePrefix(access.author) + slug)) {
+        throw new Error("Private script already exists");
+      }
+      if (scope === "profile" && !head && version === 1 && this.files.legacyExists?.(slug)) {
+        throw new Error("Unmanaged script file");
+      }
+      if (origin?.operation === "copy" && version !== 1) throw new Error("Copy requires a new slug");
+      // An explicit restore can recover from a damaged managed head. Never
+      // overwrite it. The verified historical blob supplies the new version.
+      if (head && (!head.publication || origin?.operation !== "restore")) this.preserve(head);
+      this.files.write(script.manifest.sourceHash, script.source);
+      const publication = { scope, author: access?.author ?? "profile", createdAt: Date.now(), fromRevision: origin?.revision };
+      return { ...script.manifest, version, publication };
+    });
+  }
+
+  copy(args: ScriptData, root?: string, access?: ScriptAccess) {
+    const original = this.get(args.slug, root, args, access, true);
+    const target = defineScript({ ...original.manifest, slug: args.targetSlug }, original.source);
+    return this.publish(target, { scope: args.targetScope, expectedVersion: 0 }, root, access, {
+      operation: "copy", revision: original.revision,
+    });
+  }
+
+  restore(args: ScriptData, root?: string, access?: ScriptAccess) {
+    const { scope } = writeTarget(scriptSlug(args.slug), args.scope, access);
+    versionNumber(args.version);
+    const original = this.get(args.slug, root, { ...args, scope }, access);
+    return this.publish(defineScript(original.manifest, original.source), args, root, access, {
+      operation: "restore", revision: original.revision,
+    });
+  }
+
+  delete(value: unknown, args: ScriptData = {}, access?: ScriptAccess, root?: string): void {
+    const slug = scriptSlug(value);
+    const { key } = writeTarget(slug, args.scope, access);
+    this.store.remove(key, (head) => {
+      if (args.scope === undefined) this.resolve(slug, root, undefined, access, false);
+      checkHead(head, args.expectedVersion);
+      this.preserve(head);
+    });
   }
 }

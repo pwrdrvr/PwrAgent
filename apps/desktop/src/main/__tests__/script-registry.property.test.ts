@@ -9,7 +9,7 @@ it("keeps versions monotone after deletions and isolates durable cursors by proj
   const db = openInMemoryStateDb();
   const store = new ScriptStore(db);
   const registry = new ScriptRegistry(store, {
-    read: () => "source", repository: () => [], write: () => {}, remove: () => {},
+    read: () => "source", repository: () => [], write: () => {},
   }, [], () => {});
   const command = fc.record({
     slug: fc.constantFrom("one", "two"),
@@ -53,4 +53,46 @@ it("keeps versions monotone after deletions and isolates durable cursors by proj
 
 it.each(["../file", "nul", "A", "a/b", "a.b", "a\\b"])("rejects invalid slug %s", (slug) => {
   expect(() => defineScript({ slug }, "source")).toThrow();
+});
+
+it("models committed bytes across repeated publish, retire and restore operations", () => {
+  const db = openInMemoryStateDb();
+  const blobs = new Map<string, string>();
+  const registry = new ScriptRegistry(new ScriptStore(db), {
+    read: (key) => blobs.get(key)!,
+    write: (key, source) => { blobs.set(key, source); },
+    repository: () => [],
+  }, [], () => {});
+  const versions: string[] = [];
+  let active = false;
+  const slug = "model";
+  function replay(steps: number[]) {
+    for (const step of steps) {
+      const index = step % Math.max(1, versions.length);
+      if (step % 4 === 0 && active) {
+        registry.delete(slug);
+        active = false;
+      } else if (step % 4 === 1 && versions.length) {
+        registry.restore({ slug, version: index + 1 });
+        versions.push(versions[index]!);
+        active = true;
+      } else {
+        const body = "source-" + step;
+        registry.upsert({ slug, source: body });
+        versions.push(body);
+        active = true;
+      }
+      if (active) expect(registry.get(slug)).toMatchObject({ source: versions.at(-1), manifest: { version: versions.length } });
+      else expect(() => registry.get(slug)).toThrow();
+      const version = step % versions.length + 1;
+      expect(registry.get(slug, undefined, { version }).source).toBe(versions[version - 1]);
+    }
+  }
+  try {
+    // Minimal publish, retire, republish sequence. Repeated bytes still get distinct versions.
+    replay([0, 0, 0]);
+    fc.assert(fc.property(fc.array(fc.nat(99), { minLength: 3, maxLength: 10, size: "max" }), replay), { numRuns: 5 });
+  } finally {
+    db.close();
+  }
 });
