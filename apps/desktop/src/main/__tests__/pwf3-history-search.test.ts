@@ -363,10 +363,10 @@ it("matches messaging's same-turn tool preview selection across the native relay
     : { type: "image", url: content.transferId })).toEqual(local?.parts);
 });
 
-it("fails closed when route retirement interrupts an in-flight write", async () => {
+it("reports scope denial when route retirement interrupts an in-flight write", async () => {
   const { rpc, route, revoke } = await network(true, matches);
   const consume = vi.fn(() => revoke());
-  expect(await rpc.callStream(query, 5000, signal, consume, route)).toMatchObject(denied(E.ERR_PEER_DISCONNECTED));
+  expect(await rpc.callStream(query, 5000, signal, consume, route)).toMatchObject(denied(E.ERR_SCOPE_DENIED));
   expect(consume).toHaveBeenCalledOnce();
 });
 
@@ -405,7 +405,42 @@ it("cannot flush a credit-blocked hit after reverse-route revocation", async () 
   release();
   await tick();
   expect(link.bytes).toHaveLength(sent);
-  expect((await result).ok).toBe(false);
+  expect(await result).toMatchObject(denied(E.ERR_SCOPE_DENIED));
+});
+
+it("revokes only the routed search when two searches are blocked on the same link", async () => {
+  const owner = { history: fixture().history, search: searchProjection(matches) };
+  const route = { target: "owner", path: ["viewer"] };
+  const binding = new AbortController();
+  const { outgoing, bytes, queued } = link("viewer", "owner", owner, {
+    local: "owner",
+    resolve: () => ({ ok: true, value: {
+      owner, invalidated: binding.signal, authorized: () => !binding.signal.aborted,
+    } }),
+  });
+  await tick();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const revoked = vi.fn(() => gate);
+  const direct = vi.fn(() => gate);
+  const routedResult = outgoing.callStream(query, 5000, signal, revoked, route);
+  const directResult = outgoing.callStream(query, 5000, signal, direct);
+  await tick();
+  // Identical hits fill both windows. Each producer has one unsent hit.
+  const sent = bytes.length / 2;
+  expect(sent).toBeGreaterThan(0);
+  expect(sent).toBeLessThan(query.limit);
+  for (const id of [1, 2]) {
+    expect(queued.mock.calls.filter(([frame]) => frame.streamId === id)).toHaveLength(sent + 1);
+  }
+  binding.abort();
+  release();
+  expect(await routedResult).toMatchObject(denied(E.ERR_SCOPE_DENIED));
+  expect(value(await directResult)).toEqual({ count: query.limit });
+  expect(revoked).toHaveBeenCalledTimes(sent);
+  expect(direct).toHaveBeenCalledTimes(query.limit);
+  expect(bytes).toHaveLength(sent + query.limit);
+  expect(value(await outgoing.read({ thread, limit: 1 }, 5000, signal)).turns).toHaveLength(1);
 });
 
 it("returns all consumed credit on abort without waiting for the blocked consumer", async () => {

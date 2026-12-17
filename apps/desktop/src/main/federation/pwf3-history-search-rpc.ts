@@ -287,10 +287,8 @@ export class HistorySearchRpc {
         if (count >= request.limit || !matchesScope(request, hit)) reject(E.ERR_INVALID_REQUEST);
         const encoded = encodeNativeResponse(call, hit, true);
         if (!encoded.ok) reject(encoded.error.code);
-        // Session exposes no per-reply dequeue to application handlers.
-        // If credit is blocking this hit, fail closed before a WINDOW_UPDATE
-        // can flush it. Outside a pending send only this RPC is interrupted.
-        const retire = () => this.session.close(E.ERR_SCOPE_DENIED);
+        // Discard a credit-blocked hit before a WINDOW_UPDATE can release it.
+        const retire = () => this.session.abortReply(streamId, E.ERR_SCOPE_DENIED);
         invalidated?.addEventListener("abort", retire, { once: true });
         try {
           await this.session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(count++, encoded.value) });
