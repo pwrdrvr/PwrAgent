@@ -99,21 +99,23 @@ export function useAccessReset(
   program: CyberAccessProgram | undefined,
   reset?: () => void,
 ) {
-  const lastReset = useRef<string | undefined>(undefined);
-  const blocked = program !== undefined && !modelCyberPrograms(model).includes(program);
+  const lastReset = useRef<{ scope: string; modelId: string; program: CyberAccessProgram } | undefined>(undefined);
+  const allowed = modelCyberPrograms(model);
+  const blocked = program !== undefined && !allowed.includes(program);
   const availability = model?.availableAccessPrograms?.daybreakAvailability;
   const confirmed = availability === "enrollmentRequired" || availability === "unavailableForModel"
     || (availability === "available" && Array.isArray(model?.availableAccessPrograms?.cyber));
-  const key = blocked && confirmed ? JSON.stringify([scope, model?.id, program]) : undefined;
+  const modelId = model?.id;
   useEffect(() => {
-    // A missing program can be an optimistic clear. A rollback must not
-    // initiate a second write. Rearm when the catalog allows it again.
-    if (program !== undefined && !blocked && confirmed) {
-      lastReset.current = undefined;
-    } else if (key && reset && key !== lastReset.current) {
-      lastReset.current = key;
-      reset();
-    }
-  }, [blocked, confirmed, key, program, reset]);
+    if (!confirmed || !modelId) return;
+    // Optimistic clears and rollbacks do not change the catalog. Rearm
+    // when this owner confirms the previously rejected choice is usable.
+    const attempted = lastReset.current;
+    const sameModel = attempted?.scope === scope && attempted.modelId === modelId;
+    if (sameModel && allowed.includes(attempted.program)) lastReset.current = undefined;
+    if (!blocked || !program || !reset || (sameModel && attempted.program === program)) return;
+    lastReset.current = { scope, modelId, program };
+    reset();
+  }, [allowed, blocked, confirmed, modelId, program, reset, scope]);
   return blocked;
 }

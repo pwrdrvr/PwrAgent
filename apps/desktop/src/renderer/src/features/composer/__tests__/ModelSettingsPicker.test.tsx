@@ -42,6 +42,27 @@ describe("Speed bolts", () => {
 });
 
 describe("Cyber access", () => {
+  it("bounds sidebar catalog reads across rows and refreshes", () => {
+    let reads = 0;
+    const size = 32;
+    const count = 16;
+    const rows = (daybreakAvailability: "available" | "enrollmentRequired") => {
+      const models = Array.from({ length: size }, (_, index) => ({
+        get id() { reads++; return String(index); },
+        availableAccessPrograms: { cyber: ["daybreakBlue" as const], daybreakAvailability },
+      }));
+      return <>{Array.from({ length: count }, (_, index) => (
+        <DaybreakIndicator key={index} compact model={String(size - 1)} program="daybreakBlue" models={models} />
+      ))}</>;
+    };
+    const view = render(rows("available"));
+    expect(view.container.childElementCount).toBe(count);
+    view.rerender(rows("enrollmentRequired"));
+    expect(view.container).toBeEmptyDOMElement();
+    // Each snapshot gets one index pass plus constant work per row.
+    expect(reads).toBeLessThanOrEqual(2 * (size + 3 * count));
+  });
+
   it.each([true, false])("withdraws the saved indicator until the owner confirms access (compact %s)", (compact) => {
     const indicator = (daybreakAvailability?: "available" | "enrollmentRequired") => (
       <DaybreakIndicator compact={compact} model="a" program="daybreakBlue" models={[{

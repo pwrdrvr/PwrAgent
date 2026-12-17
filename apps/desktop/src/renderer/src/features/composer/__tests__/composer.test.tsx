@@ -22313,6 +22313,21 @@ describe("Composer", () => {
     expect(startTurn).not.toHaveBeenCalled();
   });
 
+  it("rearms a revoked setting after access returns while the selection is clear", () => {
+    const reset = vi.fn();
+    const { rerender } = renderHook(({ available, saved }: { available: boolean; saved: boolean }) =>
+      useAccessReset("thread", {
+        id: "sol", availableAccessPrograms: {
+          cyber: ["standard", "daybreakBlue"], daybreakAvailability: available ? "available" : "enrollmentRequired",
+        },
+      }, saved ? "daybreakBlue" : undefined, reset), { initialProps: { available: false, saved: true } });
+    rerender({ available: false, saved: false });
+    rerender({ available: true, saved: false });
+    // A remote selection and another revocation arrive together.
+    rerender({ available: false, saved: true });
+    expect(reset).toHaveBeenCalledTimes(2);
+  });
+
   it("limits automatic resets across optimistic clears and rollbacks", () => {
     const reset = vi.fn();
     const { rerender } = renderHook((saved: boolean) => useAccessReset("thread", {

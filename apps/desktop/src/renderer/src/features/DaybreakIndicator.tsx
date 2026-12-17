@@ -24,13 +24,31 @@ export function SidebarAccessMark({ thread }: { thread: NavigationThreadSummary 
   return <DaybreakIndicator compact model={thread.model} program={thread.cyberAccessProgram} models={models} />;
 }
 
+// Owner catalog snapshots are immutable and shared across rows. Index IDs
+// once per snapshot, preserving the first match and checking eligibility live.
+const catalogIndexes = new WeakMap<readonly BackendModelOption[], Map<string, BackendModelOption>>();
+
+function indicatorModel(models?: readonly BackendModelOption[], id?: string) {
+  if (!models || !id) return undefined;
+  let index = catalogIndexes.get(models);
+  if (!index) {
+    index = new Map<string, BackendModelOption>();
+    for (const option of models) {
+      const key = option.id;
+      if (!index.has(key)) index.set(key, option);
+    }
+    catalogIndexes.set(models, index);
+  }
+  return index.get(id);
+}
+
 export function DaybreakIndicator({ program, compact, model, models }: {
   program?: CyberAccessProgram;
   compact?: boolean;
   model?: string;
   models?: readonly BackendModelOption[];
 }) {
-  if (!isDaybreak(program) || !modelCyberPrograms(models?.find((option) => option.id === model)).includes(program)) {
+  if (!isDaybreak(program) || !modelCyberPrograms(indicatorModel(models, model)).includes(program)) {
     return null;
   }
   const label = cyberLabel(program);
