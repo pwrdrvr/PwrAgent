@@ -35,7 +35,7 @@ and uses native key storage and owner approval.
    selected computer. Route hops are refused.
 4. The session grants at most navigation and transcript reads. It uses
    profiles 1 and 2 at version 1 and RPC cancellation. The viewer uses
-   `collection.read` for THREAD_LIST, and subscribes to an invalidation feed.
+   `navigation.read` for THREAD_LIST, and subscribes to an invalidation feed.
    List field 17 carries the backend identifier. The opt-in `thread.readPage`
    extension accepts fields 1 thread ID, 2 backend and optional 3 prior cursor.
    Result field 1 contains message tuples of ID, role, text and optional origin

@@ -161,7 +161,7 @@ it("shares the gateway port and requires v3 subprotocol and encrypted binary tra
     await once(socket, "open");
     bindSocket(socket, {
       ...common, identity: viewer, pins: () => [host], handle: vi.fn(),
-      ready(session) { session.request(1, "collection.read", 5000, null, new AbortController().signal); },
+      ready(session) { session.request(1, "navigation.read", 5000, null, new AbortController().signal); },
     }, host);
     expect(await received).toBe(viewer.id);
   } finally {

@@ -162,6 +162,7 @@ export class ProductionPolicy {
       },
       features: 168n | Pwf3CoreFeature.CORE_NATIVE,
       profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [profile, 1])),
+      supportsNative: method => method === "relay.pty" || method === "relay.tcp",
       role: Pwf3PeerRole.dual, receiveScopes: ceiling, scopes: ceiling,
       now: () => performance.now(),
       pins,

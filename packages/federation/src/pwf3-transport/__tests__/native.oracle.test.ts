@@ -1,8 +1,10 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { PeerRole } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { PeerRole, reset } from "@pwragent/shared/contracts/pwf3-registry";
 import * as crypto from "../../pwf3-crypto/index";
+import { encodeCbor } from "../../pwf3/cbor";
 import { decodeWireError, Pwf3Codec, type Pwf3Frame } from "../../pwf3/codec";
 import { body, tuple } from "../../pwf3-navigation/wire";
 import { decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse } from "../native-rpc";
@@ -61,7 +63,7 @@ it.each(["offer", "selection"])("rejects a pre-freeze %s with unsupported versio
 function link(extra?: Partial<Options>) {
   const endpointState = endpoint(extra);
   const { session, writes } = endpointState;
-  const client = crypto.initiate(viewer, offer, host);
+  const client = crypto.initiate(viewer, { ...offer, ...extra }, host);
   session.receive(crypto.encodeClientInit(client.init));
   const result = client.accept(crypto.decodeServerAccept(writes.shift()!));
   const tx = new crypto.RecordCipher(result.session.c2s, "send", () => 0);
@@ -148,7 +150,7 @@ it("validates native request, result and stream item independently of handler co
   ]) expect(invalid).toMatchObject({ error: { code: E.ERR_INVALID_REQUEST } });
   const thread = { threadId: "t", backend: "b" };
   expect(encodeNativeRequest(p.session, "thread.history", { thread, limit: 1 }))
-    .toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+    .toMatchObject({ error: { code: E.ERR_PROFILE_UNSUPPORTED } });
   p.send({ ...rpc, payload: fields("search.content", 50, null) });
   const error = p.read().find(f => f.lane === 2)!;
   expect(unwrap(decodeWireError(error.payload)).code).toBe(E.ERR_INVALID_REQUEST);
@@ -228,5 +230,171 @@ it.each(["finish", "cancel"])("balances Vector 15 headers and payloads on %s", a
     release();
     client.close();
     server.close();
+  }
+});
+
+const threadKey = tuple("t", "codex");
+const queueEntry = tuple(Id.THREAD_QUEUE, tuple(threadKey, "entry", "id"));
+const queueSummary = tuple(Id.THREAD_QUEUE, tuple(threadKey, "summary"));
+const queueProfiles = new Map([[1, 1], [2, 1]]);
+
+it("admits a queue summary with the read-only grant", () => {
+  const p = link({ profiles: queueProfiles, scopes: 1n });
+  try {
+    p.send(role());
+    p.send({ ...rpc, payload: fields("collection.read", 500, queueSummary) });
+    expect(p.handle).toHaveBeenCalledOnce();
+  } finally {
+    p.session.close();
+  }
+});
+
+it.each([
+  [queueEntry, undefined, E.ERR_SCOPE_DENIED],
+  [tuple(Id.THREAD_QUEUE, tuple(threadKey, "invalid")), undefined, E.ERR_INVALID_REQUEST],
+  [queueSummary, tuple("owner", ["viewer"], 1), E.ERR_PROFILE_UNSUPPORTED],
+] as const)("never dispatches an unauthorized, malformed or routed native collection %o", (params, route, code) => {
+  const p = link({ profiles: queueProfiles, scopes: 1n });
+  try {
+    p.send(role());
+    p.send({ ...rpc, payload: encodeCbor(tuple("collection.read", 500, params, undefined, route)) });
+    const reply = p.read().find(f => f.lane === 2);
+    expect(p.handle).not.toHaveBeenCalled();
+    expect(unwrap(decodeWireError(reply!.payload)).code).toBe(code);
+  } finally {
+    p.session.close();
+  }
+});
+
+it.each([
+  [2, fields(true)],
+  [3, fields(E.ERR_SCOPE_DENIED, true)],
+  [3, fields(65535, false)],
+  [3, fields(E.ERR_SCOPE_DENIED, false, 20)],
+] as const)("keeps malformed native replies out of the handler (%i, %o)", (frameType, payload) => {
+  const replies: Pwf3Frame[] = [];
+  const p = link({ profiles: queueProfiles, handle: async frame => { replies.push(frame); } });
+  try {
+    p.send(role(4, 1));
+    p.session.request(1, "collection.read", 500, queueSummary, p.session.signal);
+    expect(p.read().some(f => f.lane === 2 && f.frameType === 1)).toBe(true);
+    p.send({ ...rpc, frameType, payload });
+    expect(replies).toHaveLength(1);
+    expect(unwrap(decodeWireError(replies[0].payload)).code).toBe(E.ERR_INVALID_REQUEST);
+    expect(p.session.closeCode).toBeUndefined();
+  } finally {
+    p.session.close();
+  }
+});
+
+const realtime = new Map([[10, 1]]);
+const terminal = { ...sub(Id.THREAD_LIST), payload: fields(9, "terminal", tuple("s", "lease"), tuple(4, 5)) };
+
+it("reports a missing PTY profile separately from grant refusal (Vector 11)", () => {
+  const p = link();
+  try {
+    p.send(role(4, 64));
+    expect(encodeNativeRequest(p.session, "relay.pty", { linkStreamId: 0x40000002 }))
+      .toMatchObject({ error: { code: E.ERR_PROFILE_UNSUPPORTED } });
+  } finally {
+    p.session.close();
+  }
+});
+
+it("uses the registered cursor and reason when denying a native topic", () => {
+  const p = link({ profiles: realtime });
+  try {
+    p.send(role());
+    p.send(terminal);
+    const reply = p.read().find(f => f.lane === 3)!;
+    expect(reply.frameType).toBe(5);
+    expect(decodeValue(reset, body(reply.payload))).toEqual({
+      subId: 9, current: { epoch: 0n, seq: 0n }, reasonCode: E.ERR_SCOPE_DENIED,
+    });
+  } finally {
+    p.session.close();
+  }
+});
+
+it("preserves a terminal-only subscription through ACK and delivery until that direction is revoked", async () => {
+  const signals: AbortSignal[] = [];
+  const p = link({ profiles: realtime, handle: async (_, signal) => { signals.push(signal); } });
+  try {
+    p.send(role(4, 64));
+    p.session.send(terminal);
+    expect(p.read()).toContainEqual(terminal);
+    p.send({ ...terminal, frameType: 3, payload: fields(9, tuple(4, 5)) });
+    p.send({ ...terminal, frameType: 1, payload: encodeCbor(tuple(9, 5, 6, [tuple("s", "exit")], undefined, 4)) });
+    await tick();
+    expect(signals).toHaveLength(2);
+    expect(signals[0].aborted).toBe(false);
+    p.send({ ...role(), frameType: 10, payload: fields(0) });
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    expect(p.session.closeCode).toBeUndefined();
+  } finally {
+    p.session.close();
+  }
+});
+
+it("keeps opposite subscriptions with the same ID independent across renewal and close", async () => {
+  const signals: AbortSignal[] = [];
+  const ack = { ...terminal, frameType: 3, payload: fields(9, tuple(4, 5)) };
+  const p = link({ profiles: realtime, scopes: 64n, handle: async (frame, signal, session) => {
+    signals.push(signal);
+    if (frame.frameType === 2) session.send(ack);
+  } });
+  try {
+    p.send(role(4, 64));
+    p.session.send(terminal);
+    p.send(terminal);
+    p.send(ack);
+    await tick();
+    expect(p.read()).toContainEqual(ack);
+    p.send({ ...role(), frameType: 10, payload: fields(0) });
+    expect(signals.map(signal => signal.aborted)).toEqual([false, true]);
+    p.send({ ...terminal, frameType: 4, payload: fields(9) });
+    await tick();
+    expect(signals[0].aborted).toBe(true);
+    expect(p.session.closeCode).toBeUndefined();
+  } finally {
+    p.session.close();
+  }
+});
+
+it("drops queued writes only on the revoked relay leg", async () => {
+  const p = link({ profiles: realtime, scopes: 64n });
+  try {
+    p.send(role(4, 64));
+    p.block();
+    p.session.send({ ...role(), frameType: 3, payload: fields(1) });
+    const writes = [0x40000001, 0x40000002].map(streamId => p.session.sendStream({
+      lane: 4, frameType: 1, flags: 0, streamId, payload: Buffer.of(1),
+    }));
+    const results = Promise.allSettled(writes);
+    p.send({ ...role(), frameType: 10, payload: fields(0) });
+    p.unblock();
+    expect((await results).map(r => r.status)).toEqual(["fulfilled", "rejected"]);
+    expect(p.read().filter(f => f.lane === 4).map(f => f.streamId)).toEqual([0x40000001]);
+    expect(p.session.closeCode).toBeUndefined();
+  } finally {
+    p.session.close();
+  }
+});
+
+it("authorizes a reverse relay independently of forward PTY scope and retires it on renewal", () => {
+  const p = link({ profiles: realtime });
+  try {
+    p.send(role(4, 64));
+    const streamId = 0x40000002;
+    const signal = p.session.streamSignal(64n, streamId);
+    expect(signal.aborted).toBe(false);
+    const data = { lane: 4 as const, frameType: 1, flags: 0, streamId, payload: Buffer.of(1) };
+    p.send(data);
+    expect(p.handle).toHaveBeenCalledWith(data, signal, p.session);
+    p.send({ ...role(), frameType: 10, payload: fields(0) });
+    expect(signal.aborted).toBe(true);
+    expect(p.session.closeCode).toBeUndefined();
+  } finally {
+    p.session.close();
   }
 });

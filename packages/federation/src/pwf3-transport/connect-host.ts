@@ -138,6 +138,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       sockets.handleUpgrade(request, socket, head, ws => {
         const session = bindSocket(ws, {
           identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: options.local ? 7n : 3n,
+          supportsNative: () => false,
           pins, transcriptPages: true, liteReplies: !!options.local,
           observePairing: options.local?.observe,
           now: () => performance.now(),

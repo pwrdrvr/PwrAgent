@@ -66,7 +66,7 @@ export class StreamRelay {
 
   private bind(leg: Leg, peer: string, kind: Kind, allowed: () => boolean, setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
-    const signals = legs.map(({ session }) => session.streamSignal(scope(kind)));
+    const signals = legs.map(({ session, id }) => session.streamSignal(scope(kind), id));
     const abort = () => stop();
     let stopped = false;
     const stop = (skip?: Session) => {
@@ -76,10 +76,10 @@ export class StreamRelay {
       // associated RPC before releasing either stream ID.
       setup.abort();
       for (const signal of signals) signal.removeEventListener("abort", abort);
-      for (const { session, id } of legs) {
+      for (const [index, { session, id }] of legs.entries()) {
         if (!this.routes.get(session)?.delete(id)) continue;
         this.host.clear(session, id, peer);
-        if (session !== skip && !session.signal.aborted && (session.scopes & scope(kind))) {
+        if (session !== skip && !session.signal.aborted && !signals[index].aborted) {
           session.send({ lane: 4, frameType: kind === "relay.pty" ? 6 : 5, streamId: id, flags: 0, payload: Buffer.alloc(0) });
         }
       }
@@ -127,7 +127,7 @@ export class StreamRelay {
   }
 
   async open(session: Session, id: number, peer: string, kind: Kind) {
-    if (!session.profiles?.get(profile(kind))) throw error(E.ERR_SCOPE_DENIED);
+    if (!session.profiles?.get(profile(kind))) throw error(E.ERR_PROFILE_UNSUPPORTED);
     if (session.peer === peer) return id;
     const routing = this.host.routing!;
     const setup = new AbortController();
@@ -201,17 +201,19 @@ export class StreamRelay {
       const target = route.get(1);
       const path = route.get(2);
       const mask = uint(route.get(3), 8191);
-      if (!session.profiles?.get(profile(kind)) || !(BigInt(mask) & scope(kind))) throw error(E.ERR_SCOPE_DENIED);
+      if (!session.profiles?.get(profile(kind)) || !supported(session)) throw error(E.ERR_PROFILE_UNSUPPORTED);
+      if (!(BigInt(mask) & scope(kind))) throw error(E.ERR_SCOPE_DENIED);
       const id = uint(params.get(1), 0x7fffffff);
       const from = session.peer!;
-      if (!routing || this.host.direct(from) !== session || !supported(session) || !Array.isArray(path) || !path.every(v => typeof v === "string" && v)
+      if (!routing || this.host.direct(from) !== session || !Array.isArray(path) || !path.every(v => typeof v === "string" && v)
         || typeof target !== "string" || !validPath(path, routing.local, from, target)
         || id < base || id % 2 === Number(this.host.upstream(session))) throw error(E.ERR_SCOPE_DENIED);
       const source = path[0];
       if (routing.revoked(source) || routing.revoked(target)) throw error(E.ERR_PEER_REVOKED);
       const hop = target === routing.local ? undefined : routing.next(target);
       const next = hop && this.host.direct(hop);
-      if (target !== routing.local && (!next || !supported(next) || !next.profiles?.get(profile(kind)))) throw error(E.ERR_UPGRADE_REQUIRED);
+      if (target !== routing.local && !next) throw error(E.ERR_UPGRADE_REQUIRED);
+      if (next && (!supported(next) || !next.profiles?.get(profile(kind)))) throw error(E.ERR_PROFILE_UNSUPPORTED);
       if (hop && (path.includes(hop) || path.length >= 8)) throw error(E.ERR_SCOPE_DENIED);
       const capability = kind === "relay.pty" ? "remote_pty" : "service_forward_v2";
       const allowed = () => this.host.direct(from) === session && this.host.full(from) && this.host.full(source)

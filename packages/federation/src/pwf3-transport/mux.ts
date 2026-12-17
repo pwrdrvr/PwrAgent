@@ -12,6 +12,12 @@ export function unwrap<T>(result: Pwf3IpcResult<T>): T {
 const streamLimit = 512 * 1024;
 const connectionLimit = 8 * streamLimit;
 
+// RFC §11.3 reserves the upper ID range for relay bindings. Even IDs
+// belong to calls opened by the responder, including data in both directions.
+export function reverseRelay(streamId: number) {
+  return streamId >= 0x40000000 && streamId % 2 === 0;
+}
+
 export class Credit {
   private total = 0;
   private lanes = new Map<number, number>();
@@ -234,9 +240,13 @@ export class Mux {
     for (const lane of order) {
       for (const stream of this.lanes[lane]!.streams.values()) {
         for (let link = stream.items.first; link; link = link.next) {
-          const { frameType } = link.value.frame;
-          const applies = lane === 2 ? frameType !== 1 : lane === 3 ? frameType !== 2 : undefined;
-          if (local !== undefined && (applies === undefined ? !transfer : applies !== local)) continue;
+          const { frameType, streamId } = link.value.frame;
+          const forward = !(lane === 4 && reverseRelay(streamId));
+          if (local !== undefined) {
+            if (lane === 2 && local !== (frameType !== 1)) continue;
+            if (lane === 3 && local !== (frameType === 1 || frameType === 3)) continue;
+            if (lane >= 4 && transfer !== forward) continue;
+          }
           if (link.value.required & lost) this.remove(stream, link).complete?.(false);
         }
       }

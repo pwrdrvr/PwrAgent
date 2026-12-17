@@ -23,6 +23,8 @@ export interface CollectionRoute {
 
 export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
 
+// The inventory adapter uses scalar resume sequences and its own item projections.
+// Keep it separate from registry collection.read, which requires typed scopes and ReplayCursor.
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {
   private readonly pending = new Map<number, (result: Result) => void>();
@@ -56,7 +58,7 @@ export class CollectionRpc {
           params.set(9, route.target);
           params.set(10, route.path);
         }
-        session.request(id, route ? "relay.collection.read" : "collection.read", budget, params, signal);
+        session.request(id, route ? "relay.collection.read" : "navigation.read", budget, params, signal);
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -88,7 +90,7 @@ export class CollectionRpc {
     }
     const envelope = body(payload);
     const routed = envelope.get(1) === "relay.collection.read";
-    if (!routed && envelope.get(1) !== "collection.read") return false;
+    if (!routed && envelope.get(1) !== "navigation.read") return false;
     let result: Result;
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;

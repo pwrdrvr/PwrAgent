@@ -47,9 +47,8 @@ export function authorizeNative(session: Session, direction: Direction, method: 
   const incoming = direction === "incoming";
   const { profiles, features, peerRole, role } = session;
   if (!peerRole || !profiles) return E.ERR_SCOPE_DENIED;
-  const code = authorizePwf3Operation(incoming ? peerRole : role, { profiles, coreFeatureBits: features },
+  return authorizePwf3Operation(incoming ? peerRole : role, { profiles, coreFeatureBits: features },
     incoming ? session.receiveScopes : session.peerReceiveScopes, method, params, incoming ? role : peerRole);
-  return code === E.ERR_PROFILE_UNSUPPORTED ? E.ERR_SCOPE_DENIED : code;
 }
 
 // Values here are the inner RPC_REQ.params, RPC_OK.result and RPC_STREAM_ITEM.item.

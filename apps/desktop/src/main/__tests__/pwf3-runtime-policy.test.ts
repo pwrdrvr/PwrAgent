@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { decodeWireError } from "@pwragent/federation/pwf3/codec";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
@@ -42,8 +44,14 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
       } };
     }
     const server: Session = new Session(port(() => client), { ...config, identity });
+    const replies: number[] = [];
     const client: Session = new Session(port(() => server), {
-      ...config, identity: viewer, pins: () => [{ ...identity, scopes: 65n }],
+      ...config,
+      async handle(frame) {
+        const error = decodeWireError(frame.payload);
+        if (error.ok) replies.push(error.value.code);
+      },
+      identity: viewer, pins: () => [{ ...identity, scopes: 65n }],
     }, { ...identity, scopes: 65n });
     const off = config.subscribePins(() => server.refresh());
     try {
@@ -55,6 +63,13 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
       expect(client.peerRole).toBe(4);
       expect(client.profiles).toEqual(new Map(Array.from({ length: 12 }, (_, i) => [i + 1, 1])));
       expect(server.peer).toBe("viewer");
+      client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);
+      do {
+        while (queue.length) queue.shift()!();
+        await new Promise(resolve => setImmediate(resolve));
+      } while (queue.length);
+      expect(replies).toEqual([WireErrorCode.ERR_PROFILE_UNSUPPORTED]);
+      expect(close).not.toHaveBeenCalled();
       policy.changeGrant("viewer", 1n);
       do {
         while (queue.length) queue.shift()!();

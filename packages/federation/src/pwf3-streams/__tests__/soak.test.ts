@@ -62,7 +62,7 @@ it("keeps RPCs and keepalives moving through an opaque relay during 10 MiB and P
       for (let i = 0; i < 4; i++) {
         client.send({ lane: 4, frameType: 1, streamId: 1, flags: 0, payload: pty });
         starts.set(++id, performance.now());
-        client.request(id, "collection.read", 10000, null, new AbortController().signal);
+        client.request(id, "navigation.read", 10000, null, new AbortController().signal);
       }
       const start = performance.now();
       vi.advanceTimersByTime(20000);

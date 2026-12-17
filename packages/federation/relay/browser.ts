@@ -138,7 +138,7 @@ function displayHost(host: Machine) {
     try {
       const page = thread
         ? await viewer.read("thread.readPage", tuple(thread.id, thread.backend, next))
-        : await viewer.read("collection.read", tuple(1, null, next, 50));
+        : await viewer.read("navigation.read", tuple(1, null, next, 50));
       if (generation !== display) return;
       const rows = page.get(thread ? 1 : 6);
       check(Array.isArray(rows));

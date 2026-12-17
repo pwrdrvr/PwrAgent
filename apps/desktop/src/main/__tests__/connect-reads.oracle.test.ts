@@ -83,13 +83,13 @@ it("grants only local ownership and read scopes even to a native viewer requesti
   const f = await fixture(read);
   try {
     expect(f.peer.session.scopes).toBe(3n);
-    const rows = record(body((await f.call("collection.read", tuple(Id.THREAD_LIST, null))).payload).get(1)).get(6);
+    const rows = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1)).get(6);
     expect(rows).toHaveLength(1);
     for (const id of Object.values(Id)) {
-      if (id !== Id.THREAD_LIST) expect(code(await f.call("collection.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
+      if (id !== Id.THREAD_LIST) expect(code(await f.call("navigation.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
     }
     for (const method of [
-      "thread.interrupt", "thread.send", "thread.reply", "thread.receipt", "pty.open", "workspace.transfer", "navigation.read",
+      "thread.interrupt", "thread.send", "thread.reply", "thread.receipt", "pty.open", "workspace.transfer", "navigation.unknown",
       "federation.envelope", "backend.readThread",
     ]) {
       expect(code(await f.call(method, tuple("a", "codex")))).toBe(E.ERR_SCOPE_DENIED);
@@ -121,7 +121,7 @@ it("refreshes only the open backend and thread, then resumes all list updates on
     f.invalidate([JSON.stringify(["claude", "a"]), JSON.stringify(["codex", "b"])]);
     f.invalidate([JSON.stringify(["codex", "a"])]);
     expect(Number(body((await update).payload).get(3))).toBe(4);
-    await f.call("collection.read", tuple(Id.THREAD_LIST, null));
+    await f.call("navigation.read", tuple(Id.THREAD_LIST, null));
     const list = f.nextEvent();
     f.invalidate([]);
     expect(Number(body((await list).payload).get(3))).toBe(5);
