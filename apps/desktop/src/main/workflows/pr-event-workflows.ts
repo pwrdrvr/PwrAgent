@@ -132,6 +132,13 @@ export function eventReceipt(run: WorkflowRun, store: WorkflowStore): string | u
   }
   if (run.exit === "proposed" && read(frame.outputs.check).ready === true && read(frame.outputs.plan).drafted === true
     && /^[a-f0-9-]{36}$/.test(run.id)) {
+    const { backend, threadId } = run.actor;
+    const owner = run.forge?.owner;
+    if (owner && (owner.backend !== backend || owner.threadId !== threadId)) {
+      const agent = "pwragent://thread/" + encodeURIComponent(threadId) + "?backend=" + encodeURIComponent(backend);
+      return prefix + " merged. Open the executing Agent (" + agent
+        + ") and request its continuation proposal with workflow_runs for run " + run.id + ".";
+    }
     return prefix + " merged. A continuation proposal is available in workflow_runs (" + run.id + ").";
   }
 }

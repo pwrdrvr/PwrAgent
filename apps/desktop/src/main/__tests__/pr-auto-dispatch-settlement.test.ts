@@ -74,7 +74,27 @@ it.each(["before refresh", "while refresh waits for the forge"])(
     const attachment = vi.spyOn(probes, "isPrimaryPrAttached").mockResolvedValue(true);
     const coordinator = service["getPrAutoDispatchCoordinator"]();
     onTestFinished(() => coordinator.close());
-    await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+    const warnings = vi.spyOn(service["prActivity"], "record");
+    const getProject = vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject")
+      .mockReturnValue("/repo");
+    const matchForge = vi.fn((kind: string) => {
+      if (kind === "pr-review") throw new Error("missing setup file");
+      return undefined;
+    });
+    const original = service["workflows"];
+    service["workflows"] = { matchForge } as unknown as typeof original;
+    try {
+      const other = { ...pr, number: 43, url: pr.url.replace("42", "43") };
+      await service["handlePrAutoDispatchSnapshots"]([pr, other], Date.now());
+      expect(matchForge).toHaveBeenCalledWith("pr-review", "/repo");
+      expect(warnings).toHaveBeenCalledWith(expect.objectContaining({
+        prKeys: [prKey], tone: "warning", message: expect.stringMatching(/workflow.*setup/i),
+      }));
+      expect(warnings).toHaveBeenCalledWith(expect.objectContaining({ prKeys: [buildPullRequestStatusKey(other)] }));
+    } finally {
+      service["workflows"] = original;
+      getProject.mockRestore();
+    }
     const pending = await store.getThreadPrAutoDispatchPending(identity);
     expect(pending).toBeDefined();
     coordinator.pause();

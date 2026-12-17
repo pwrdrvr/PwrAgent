@@ -34,9 +34,17 @@ function bindingOf(raw: unknown, graph: WorkflowGraph): WorkflowBinding {
   workflowCheck(typeof b.enabled === "boolean", "binding status");
   checkWorkflowData(raw);
   const input = workflowObject(b.input, Object.keys(graph.inputs));
+  if (b.enabled && graph.nodes.some(node => {
+    const action = node.type === "foreach" ? node.action : node;
+    return action.type === "tool" && action.name.startsWith("merge_conflict_");
+  })) {
+    workflowCheck(b.kind === "forge" && b.event === "merge-conflict", "live merge-conflict event required for owner-only stages");
+  }
   for (const [key, type] of Object.entries(graph.inputs)) {
     const injected = b.kind === "forge" && workflowForgeInputType(key);
     if (injected) {
+      if (b.enabled && key === "commentId") workflowCheck(b.event === "pr-review", "only PR review supplies commentId");
+      if (b.enabled && key === "continuation") workflowCheck(b.event === "pr-merged", "only PR merged supplies continuation");
       workflowCheck(type === injected && !Object.hasOwn(input, key), "Forge supplies " + key + " as " + injected);
       continue;
     }
@@ -51,9 +59,6 @@ function bindingOf(raw: unknown, graph: WorkflowGraph): WorkflowBinding {
     workflowCheck(event, "Forge event");
     if (b.enabled && Object.hasOwn(workflowForgeStockEvents, graph.slug)) {
       workflowCheck(event === workflowForgeStockEvents[graph.slug], "event for this stock workflow");
-    }
-    if (b.enabled && graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_"))) {
-      workflowCheck(event === "merge-conflict", "event for owner-only merge stages");
     }
     const { scope, projects } = b;
     workflowCheck(scope === "only" || scope === "all" || scope === "except", "Forge scope");

@@ -100,6 +100,8 @@ type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
 type WorkflowOrigin = { runId: string; slug: string; nodeId: string };
 export type WorkflowPorts = {
   completion?: (run: WorkflowRun) => string | undefined;
+  // Only the publishing host can attest that a terminal write is in flight.
+  publicationStarted?: (node: WorkflowNode) => boolean;
   // A host-managed sequence may substitute one owner turn across many internal steps.
   accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; estimatedMicros: number; tokens: number };
   action: (
@@ -592,12 +594,20 @@ export class WorkflowEngine {
         const local = new AbortController();
         const combined = AbortSignal.any([signal, local.signal]);
         try {
+          const execution = this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index));
           const result = await Promise.race([
-            this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index)),
+            execution,
             this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
-          ]);
-          signal.throwIfAborted();
-          if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          ]).catch((error: unknown) => {
+            // After Git has accepted the push, wait for remote verification.
+            // A failed push still rejects. No second execution or checkpoint.
+            if (this.ports.publicationStarted?.(node)) return execution;
+            throw error;
+          });
+          if (!this.ports.publicationStarted?.(node)) {
+            signal.throwIfAborted();
+            if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          }
           run.status = "running";
           this.finish(run, result);
         } catch (error) {

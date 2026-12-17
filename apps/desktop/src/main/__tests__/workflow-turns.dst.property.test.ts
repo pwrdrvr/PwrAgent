@@ -1,3 +1,4 @@
+import { ProviderConcurrencyScheduler, type ProviderConcurrencyWaitEntry } from "@pwragent/owner-core/provider-concurrency-scheduler";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { WorkflowRun, WorkflowStore } from "@pwragent/owner-core/workflow-graph-engine";
@@ -18,12 +19,13 @@ const clean: Job = { outcome: "completed", noise: 0 };
 
 // The owner can publish the terminal before start returns. Only this launch's
 // first local terminal counts, regardless of concurrent completions or replay.
-async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler) {
+async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler, forge = false) {
+  const provider = forge ? "claude" : "codex";
   const graph = validateWorkflowGraph({
     id: "batch", slug: "batch", version: 1, inputs: { jobs: "array" },
     limits: { maxIterations: 1, maxStepsPerRun: 257 },
     nodes: [{ id: "run", type: "foreach", items: "input.jobs", failure: "collect", concurrency, timeoutMs: 60000,
-      action: { type: "agent_turn", template: "job", backend: "codex", model: "test", role: "build",
+      action: { type: "agent_turn", template: "job", backend: "codex", model: "test", role: "build", ...(forge ? { selector: "fast-coder" } : {}),
         reasoningEffort: "low", costUsd: 1, vars: { index: "$item" } } }],
     edges: [{ from: "run", port: "ok", exit: "done" }, { from: "run", port: "partial", exit: "partial" }],
   });
@@ -42,7 +44,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     admitTurn(_run, step, index) {
       const receipt = step.accounting![index]!;
       expect(receipt.units).toBe(0);
-      expect(receipt.requested).toMatchObject({ model: "test", effective: { backend: "codex", model: "routed" } });
+      expect(receipt.requested).toMatchObject({ model: "test", effective: { backend: provider, model: "routed" } });
       admissions.push(receipt.turn!.turnId);
     },
     get: () => graph,
@@ -61,7 +63,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     for (const listener of listeners) {
       visits++;
       listener({
-        backend: "codex", ...(remote ? { federationTarget: { scope: "remote", instanceId: "peer" } } : {}),
+        backend: provider, ...(remote ? { federationTarget: { scope: "remote", instanceId: "peer" } } : {}),
         notification: { method: "thread/turnQueue/updated", params: {
           threadId: "owner", status: "terminal", automationRunId, terminalStatus: "turn/" + outcome,
         } },
@@ -71,7 +73,20 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
   const step = <T>(value: T, label: string) => scheduler
     ? scheduler.schedule(Promise.resolve(value), label) : Promise.resolve(value);
   const starts: number[] = [];
+  const subscribers = new Set<(entries: readonly ProviderConcurrencyWaitEntry[]) => void>();
+  const slots = new ProviderConcurrencyScheduler({ onAdmitted: entries => {
+    for (const notify of subscribers) notify(entries);
+  } });
+  slots.setCap(provider, 1);
+  const occupied: number[] = [];
   const host = {
+    turnRouting: { handoff: async () => ({ backend: provider, model: "routed" }) },
+    getProviderConcurrencyScheduler: () => slots,
+    onProviderConcurrencyAdmitted: (notify: (entries: readonly ProviderConcurrencyWaitEntry[]) => void) => {
+      subscribers.add(notify);
+      return () => subscribers.delete(notify);
+    },
+    resolveThreadFileAccessRoots: async () => ["/repo"],
     resolveAgentCallerExecutionMode: () => step("full-access", "mode"),
     getThreadAgentMetadata: () => step({}, "metadata"),
     promptTemplateOwner: () => step({ service: {
@@ -86,6 +101,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     async startAutomationHeadlessTurn({ automationRunId, input }: { automationRunId: string; input: { text: string }[] }) {
       const index = Number(input[0]!.text);
       starts.push(index);
+      if (forge) occupied.push(slots.getState().inFlightByProvider.get(provider)?.size ?? 0);
       const { outcome, noise } = jobs[index]!;
       if (outcome === "refused") {
         await step(null, "refusal");
@@ -98,14 +114,22 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
         if (scheduler) emit(automationRunId, outcome);
       });
       return step({ headlessThreadId: "worker-" + index, turnId: String(index),
-        effectiveModel: { backend: "codex", model: "routed" } }, "start response");
+        effectiveModel: { backend: provider, model: "routed" } }, "start response");
     },
   } as unknown as DesktopBackendRegistry;
   const service = new WorkflowService(host, async () => ({ state: "waiting" }), () => false,
     (url) => url, store as WorkflowGraphStore, {} as ScriptService);
   try {
     const indexes = jobs.map((_, index) => index);
-    const trigger = service.handle("workflow_trigger", { slug: graph.slug, input: { jobs: indexes } }, caller);
+    const trigger = forge ? (async () => {
+      const context = { owner: caller, event: "ci-failure", project: "/repo", prKey: "github.com/test/repo#1",
+        repository: { provider: "github", host: "github.com", owner: "test", repo: "repo" } } as const;
+      const engine = service["engine"](caller, context);
+      await engine.drive(engine.create(graph, { jobs: indexes }, caller, {}, { source: "forge", forge: context }));
+      expect(occupied).toEqual(jobs.map(() => 1));
+      expect(subscribers.size).toBe(0);
+      expect(slots.getState().inFlightByProvider.get(provider)?.size ?? 0).toBe(0);
+    })() : service.handle("workflow_trigger", { slug: graph.slug, input: { jobs: indexes } }, caller);
     if (scheduler) await drainSchedulerUntil(scheduler, () => exits.length > 0 && scheduler.count() === 0);
     await trigger;
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -119,6 +143,10 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     clock.restore();
   }
 }
+
+it("charges each Forge child against a cap of one through failures and cancellations", async () => {
+  await replay([clean, { ...clean, outcome: "refused" }, { ...clean, outcome: "cancelled" }, clean], 4, undefined, true);
+});
 
 it("retains an early completion across 64 unrelated queue updates before the start receipt", async () => {
   await replay([{ ...clean, noise: 64 }], 1);

@@ -253,3 +253,31 @@ it("reserves the single call before the workflow deadline and replaces the estim
   expect(priced.status).toBe("succeeded");
   expect(reportSpend.mock.calls).toEqual([[estimate], [{ estimatedMicros: 0, measuredMicros: 50, tokens: 7 }]]);
 });
+
+it("queues workflow scripts above the worker cap and withdraws cancelled waiters", async () => {
+  const script = defineScript({ slug: "burst", timeoutMs: 10000, capabilities: { tools: ["wait"] } },
+    'export default async function(ctx) { return await ctx.tools.wait({}); }');
+  const busy = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const visits: number[] = [];
+  const runOne = (index: number, signal?: AbortSignal) => runScript(script, {}, {
+    ...caller, workflow: true, tool: async () => {
+      visits.push(index);
+      if (visits.length === 8) busy.resolve();
+      await release.promise;
+      return index;
+    },
+  }, undefined, signal);
+  const workers = Array.from({ length: 8 }, (_, i) => runOne(i));
+  await Promise.race([busy.promise, Promise.all(workers)]);
+  const stop = new AbortController();
+  const cancelled = runOne(8, stop.signal);
+  const next = runOne(9);
+  stop.abort();
+  release.resolve();
+  const results = await Promise.all([...workers, next]);
+  expect(results.map(r => r.result)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 9]);
+  expect((await cancelled).error).toMatch(/cancel/i);
+  expect(visits).not.toContain(8);
+  expect(visits.at(-1)).toBe(9);
+});

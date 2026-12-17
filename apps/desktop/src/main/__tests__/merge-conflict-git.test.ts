@@ -1,5 +1,6 @@
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 import { ProviderConcurrencyScheduler } from "@pwragent/owner-core/provider-concurrency-scheduler";
+import * as managed from "../app-server/managed-worktree";
 import * as executable from "../app-server/git-executable";
 import { DEFAULT_MERGE_CONFLICT_WORKFLOW } from "@pwragent/shared/contracts/settings";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -332,4 +333,20 @@ it("cannot overwrite a PR update between the remote probe and the leased push", 
   });
   expect(await git(remote, "rev-parse", "topic")).toBe(input.baseSha);
   expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+});
+
+it("retains verified publication when worktree cleanup reports an error", async () => {
+  const { remote, input } = await fixture(false);
+  const remove = managed.removeManagedWorktree;
+  const cleanup = vi.spyOn(managed, "removeManagedWorktree").mockImplementationOnce(async options => {
+    await remove(options);
+    throw new Error("cleanup failed");
+  });
+  onTestFinished(() => { cleanup.mockRestore(); });
+  const result = await withConflictWorktree(input, async tree => {
+    await tree.inspect();
+    return tree.push(allowed);
+  });
+  expect(cleanup).toHaveBeenCalledOnce();
+  expect(await git(remote, "rev-parse", "topic")).toBe(result.newHeadSha);
 });

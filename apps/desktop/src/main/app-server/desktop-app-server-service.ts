@@ -15592,7 +15592,23 @@ class DesktopAppServerService {
   private mergeConflictWorkflowEnabled(thread: ForgeDelivery["context"]["owner"]): boolean {
     if (getDesktopConfigStore().read("git")?.mergeConflictWorkflow?.enabled === true) return true;
     const project = this.workflows && this.workflowProject(thread);
-    return Boolean(project && this.workflows?.matchForge("merge-conflict", project));
+    return Boolean(project && this.lookupWorkflowBinding(thread, "merge-conflict", project));
+  }
+
+  private lookupWorkflowBinding(
+    thread: ForgeDelivery["context"]["owner"], event: WorkflowForgeEvent, project: string, prKey?: string,
+  ) {
+    try {
+      return this.workflows?.matchForge(event, project);
+    } catch {
+      // A damaged setup file belongs to this binding, not the polling batch.
+      this.prActivity.record({
+        category: "repair", source: "Auto-fix", prKeys: prKey ? [prKey] : [],
+        threadKeys: [buildThreadIdentityKey(thread.backend, thread.threadId)], tone: "warning",
+        message: "Cannot read the " + event + " workflow setup. Check the Agent’s saved binding.",
+      });
+      return undefined;
+    }
   }
 
   private forgeDelivery(
@@ -15601,11 +15617,11 @@ class DesktopAppServerService {
     const owner = { backend: thread.backend, threadId: thread.threadId };
     const project = this.workflows && this.workflowProject(owner);
     if (!project) return;
-    const match = this.workflows?.matchForge(event, project);
+    const prKey = getPrStatusKey(pr);
+    const match = this.lookupWorkflowBinding(owner, event, project, prKey);
     if (!match) return;
     const repository = repositoryFromPr(pr.url);
     if (!repository) return;
-    const prKey = getPrStatusKey(pr);
     return {
       pr, match, context: { event, owner, project, repository, prKey },
       canAdmit: async () => await canAdmit() && this.workflowProject(owner) === project,

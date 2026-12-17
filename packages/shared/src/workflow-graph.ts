@@ -123,8 +123,11 @@ function ports(raw: unknown, actionOnly = false): string[] {
         workflowKey(workflowObject(n.target, ["agent"]).agent);
       } else {
         fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd", "selector", "serviceTier");
-        parseTurnRouteContext({ backend: n.backend, role: n.role,
-          ...(n.selector === undefined ? {} : { selector: n.selector }) });
+        // Immutable pre-selector graphs use a display label for the role.
+        // Keep those labels readable even when they aren't routing tokens.
+        if (n.selector !== undefined) {
+          parseTurnRouteContext({ backend: n.backend, role: n.role, selector: n.selector });
+        }
         if (n.serviceTier !== undefined) label(n.serviceTier);
         workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
         for (const field of [n.model, n.reasoningEffort, n.role]) label(field);

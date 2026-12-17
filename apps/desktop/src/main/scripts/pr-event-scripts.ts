@@ -28,6 +28,23 @@ const classify = `
     }));
   };`;
 
+// Both adapters must inspect the same bounded set of check and status pages.
+// Keep only the fields used by the fingerprint and the four sample signatures.
+const commitChecks = `
+  const readChecks = async (repository, headSha, branch) => {
+    const failedChecks = [];
+    for (let page = 1; page <= 10; page++) {
+      const result = await ctx.tools.get_commit_checks({ repository, headSha, branch, page, perPage: 20 });
+      for (const { id, status, conclusion, name, output, description } of result.failedChecks) {
+        const sample = failedChecks.length < 4 ? { name, output, description } : {};
+        failedChecks.push({ id, status, conclusion, ...sample });
+      }
+      if (result.nextPage == null) return { failedChecks };
+      if (result.nextPage !== page + 1) throw Error("Invalid CI check continuation");
+    }
+    throw Error("Incomplete CI check coverage after ten pages");
+  };`;
+
 const feedback = `
   const read = async (number, kind, target, repository) => {
     let page = 1, after;
@@ -89,7 +106,8 @@ export const prEventScripts = [
     } else if (pr.merged || pr.state === "closed") return idle;
     else if (event === "ci") {
       if (pr.mergeable === false) return idle;
-      const result = await ctx.tools.get_commit_checks({ repository, headSha: pr.head.sha, branch: pr.head.ref });
+      ${commitChecks}
+      const result = await readChecks(repository, pr.head.sha, pr.head.ref);
       if (!result.failedChecks.length) {
         if (previous) await ctx.kv.delete(key);
         return idle;
@@ -129,7 +147,8 @@ export const prEventScripts = [
     if (pr.merged || pr.state === "closed" || pr.head.sha !== headSha || pr.mergeable === false) return empty;
     const branch = pr.defaultBranch || pr.base.ref;
     if (!branch || !repository) throw Error("Missing base branch or repository");
-    const checks = await ctx.tools.get_commit_checks({ repository, headSha, branch: pr.head.ref });
+    ${commitChecks}
+    const checks = await readChecks(repository, headSha, pr.head.ref);
     if (!checks.failedChecks.length) return empty;
     async function failures(filter) {
       const { runs } = await ctx.tools.list_ci_runs({ repository, ...filter, perPage: 12 });

@@ -47,6 +47,18 @@ it("accepts named route selectors with saved prompts exactly as the routing cont
   expect(() => graph("team", "../private")).toThrow();
 });
 
+it("keeps immutable workflow versions readable with pre-selector role labels", () => {
+  for (const role of ["code reviewer", "Café / QA", "x".repeat(512)]) {
+    const graph = validateWorkflowGraph({
+      slug: "legacy", id: "legacy", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+      nodes: [{ id: "check", type: "agent_turn", role, template: "review", backend: "codex",
+        model: "example", reasoningEffort: "low", costUsd: 1, timeoutMs: 5000 }],
+      edges: [{ from: "check", port: "ok", exit: "done" }],
+    });
+    expect(graph.nodes[0]).toMatchObject({ role });
+  }
+});
+
 it("keeps comment edits distinct from duplicates, regardless of selected workflow or head", () => {
   const event = sample(selection(1), "a");
   event.context.event = "pr-review";

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { getMainLogger } from "../log";
 import { computeWorktreePath } from "../app-server/git-directory-service";
 import { runGitCommand } from "../app-server/git-executable";
 import { addManagedWorktree, removeManagedWorktree } from "../app-server/managed-worktree";
@@ -179,6 +180,13 @@ export async function withConflictWorktree<T>(
   }
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-conflict-"));
   const ownerGit = (args: string[]) => git(cwd, ...args);
+  let verified = false;
+  function cleanupFailure(stage: string, error: unknown) {
+    if (!verified) throw error;
+    getMainLogger("pwragent:workflows").warn("Verified rebase needs checkout cleanup", {
+      stage, root, prKey: input.prKey,
+    });
+  }
   try {
     const worktreePath = await computeWorktreePath({ repoRoot: cwd, storage: "user-home", homeDir: root });
     await addManagedWorktree({ repoRoot: cwd, worktreePath, addArgs: ["--detach", worktreePath, headSha], git: ownerGit });
@@ -234,14 +242,16 @@ export async function withConflictWorktree<T>(
           onPublishing?.();
           await run("push", "--no-follow-tags", "--force-with-lease=" + ref + ":" + headSha, "origin", newHeadSha + ":" + ref);
           await requireRemote(worktreePath, input, newHeadSha, false);
+          verified = true;
           const localWorktreeSynced = await syncOwner(input, newHeadSha).catch(() => false);
           return { newHeadSha, localWorktreeSynced };
         },
       });
     } finally {
-      await removeManagedWorktree({ worktreePath, git: ownerGit, force: true });
+      await removeManagedWorktree({ worktreePath, git: ownerGit, force: true })
+        .catch(error => cleanupFailure("worktree", error));
     }
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true }).catch(error => cleanupFailure("directory", error));
   }
 }

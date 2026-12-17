@@ -380,3 +380,25 @@ it("coalesces observers and fences late completions after stop under scheduled p
     clock.set(since);
   }), { numRuns: dstRunCount(20) });
 });
+
+it.each(["github", "gitlab"] as const)("finishes %s paginated scans at cold rotation cadence", async provider => {
+  const seen = new Set<number>();
+  for (let pass = 0; pass < 14; pass++) {
+    for (let number = 1; number <= 256; number++) {
+      await observer.observe({
+        ...target, key: String(number), number, repository: { ...repository, provider },
+        call: async (name, args) => {
+          if (name === threads && !args.after) return { threads: [], next: { after: "two" } };
+          if (name !== comments) return empty;
+          // More than one delivery batch. Re-reading the first page
+          // must not starve the oldest comment after eviction.
+          return args.page === 1 ? { comments: [row(number), row(number + 256)], nextPage: 2 }
+            : { comments: [row(number + 512)] };
+        },
+        deliver: async item => { seen.add(item.commentId); },
+      });
+    }
+    clock.advance(5 * minute);
+  }
+  expect(seen.size).toBe(256 * 3);
+});

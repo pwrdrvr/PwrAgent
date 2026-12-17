@@ -45,7 +45,7 @@ function fixture() {
   const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
   const settings = {
     decisions: true, merged: false, text: "Sensitive fixture: add a regression test", safety: "safe",
-    topic: "tests", baseline: "main", provider: "github", sha: headSha, failing: true, headJob: 2,
+    topic: "tests", baseline: "main", provider: "github", sha: headSha, failing: true, headJob: 2, checkPages: 1,
   };
   const notice = vi.fn();
   const generate = vi.fn(async () => ({ status: "ok", object: { text: "Check the release notes." } }));
@@ -67,7 +67,11 @@ function fixture() {
         pullRequest: { merged: settings.merged, number: args.number, defaultBranch: settings.baseline,
           head: { sha: settings.sha, ref: "pr" }, base: { ref: "stack" } },
       };
-      case "get_commit_checks": return { failedChecks: settings.failing ? [{ id: 20 }] : [] };
+      case "get_commit_checks": {
+        const page = Number(args.page ?? 1);
+        return page < settings.checkPages ? { failedChecks: [], nextPage: page + 1 }
+          : { failedChecks: settings.failing ? [{ id: 20 }] : [], nextPage: null };
+      }
       case "list_ci_runs":
         if (args.branch) history(args.branch);
         return { runs: [{ id: args.branch ? 1 : 2, status: "failed" }] };
@@ -393,4 +397,32 @@ it("uses a saved next step when the watch sends blank input and honors a manual 
   expect(f.generate).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: expect.stringContaining("saved next step") }));
   expect((await f.run(slug, { number: 5, continuation: "manual step" })).exit).toBe("proposed");
   expect(f.generate).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: expect.stringContaining("manual step") }));
+});
+
+it("follows the same CI continuation for the watcher and evidence reader", async () => {
+  const f = fixture();
+  f.settings.checkPages = 2;
+  const watch = () => f.scripts.handle("script_run", { slug: "pr-event-watch", input: { number: 7, event: "ci" } }, actor);
+  expect(await watch()).toMatchObject({ status: "succeeded" });
+  expect((await f.run("pr-ci-failure", { number: 7, headSha })).exit).toBe("also_on_base");
+  expect(f.calls.mock.calls.filter(([tool]) => tool === "get_commit_checks").map(([, args]) => args.page)).toEqual([1, 2, 1, 2]);
+  f.settings.checkPages = 1000;
+  expect((await f.run("pr-ci-failure", { number: 7, headSha })).status).toBe("failed");
+  expect(await watch()).toMatchObject({ status: "failed" });
+  f.settings.checkPages = 2;
+  expect(await watch()).toMatchObject({ status: "no_op" });
+  expect(f.triggers).toHaveBeenCalledOnce();
+});
+
+it("points a different PR owner to the executing Agent's scoped proposal history", async () => {
+  const f = fixture();
+  f.settings.merged = true;
+  const run = await f.run("pr-merged-continuation", { number: 7, continuation: "review" });
+  run.forge = { event: "pr-merged", project: "/repo", prKey: "github.com/test/repo#7",
+    repository: { provider: "github", host: "github.com", owner: "test", repo: "repo" },
+    owner: { backend: "codex", threadId: "different" } };
+  const receipt = eventReceipt(run, f.store);
+  expect(receipt).toContain("pwragent://thread/author?backend=codex");
+  expect(receipt).toContain(run.id);
+  expect(receipt).not.toContain("release notes");
 });

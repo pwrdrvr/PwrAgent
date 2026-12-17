@@ -9,6 +9,8 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { ScriptService } from "../scripts/script-service";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { configureWorkflow } from "../workflows/workflow-setup";
+import { conflictGraph } from "../workflows/merge-conflict-graph";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -176,5 +178,42 @@ it("keeps a copied graph pinned until an explicit, compatible upgrade and protec
     peer.close();
     db.close();
     removeTempStateDbDir(tempDir);
+  }
+});
+
+function previewBinding(graph: typeof stock, binding: Record<string, unknown>, action: string) {
+  const store = {
+    get: () => graph, versions: () => [1],
+    setup: {
+      read: () => ({ values: {}, revision: 0, version: 1 }), checkForge: vi.fn(), commit: vi.fn(),
+    },
+  } as unknown as WorkflowGraphStore;
+  return configureWorkflow(store, { ...actor, turnId: "configure" },
+    { slug: graph.slug, version: 1, action, revision: 0, binding },
+    { schedule: true, turn_completed: true, scriptPins: true, forge: true }, vi.fn());
+}
+
+it("requires a live merge incident for any enabled binding with owner-only stages", () => {
+  const input = { headSha: "a", baseSha: "b", baseRefName: "main", prKey: "repository#2" };
+  const copy = { ...conflictGraph, id: "copy", slug: "copy" };
+  for (const graph of [conflictGraph, copy]) {
+    for (const trigger of [{ kind: "turn_completed", turnId: "once" },
+      { kind: "schedule", schedule: { kind: "interval", every: 5, unit: "minutes" } }]) {
+      for (const action of ["preview", "validate", "bind"]) {
+        expect(() => previewBinding(graph, { ...trigger, enabled: true, input }, action)).toThrow(/merge/i);
+      }
+      expect(() => previewBinding(graph, { ...trigger, enabled: false, input }, "bind")).not.toThrow();
+    }
+  }
+});
+
+it("admits a copied comment reader only for an event that supplies its feedback ID", () => {
+  const graph = { ...stock, slug: "screen-copy", inputs: { number: "number", commentId: "number" } } as typeof stock;
+  for (const event of ["pr-review", "merge-conflict", "pr-merged", "ci-failure"]) {
+    for (const action of ["preview", "validate", "bind"]) {
+      const preview = () => previewBinding(graph, { ...only, event, input: {} }, action);
+      if (event === "pr-review") expect(preview).not.toThrow();
+      else expect(preview).toThrow(/commentId/);
+    }
   }
 });

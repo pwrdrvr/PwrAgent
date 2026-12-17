@@ -41,6 +41,7 @@ class Source {
   private nextRead = 0;
   private nextDelivery = 0;
   private retrying = false;
+  private deliveryFailed = false;
   private readonly candidates = new Map<number, { at: number; revision: string }>();
   private readonly accepted = new Set<string>();
   readonly threadIds = new Set<number>();
@@ -49,6 +50,12 @@ class Source {
   completed = 0;
 
   constructor(readonly kind: Kind, private readonly now: () => number) {}
+
+  get unfinished() {
+    // Keep a successful batch's remaining candidates until they drain.
+    // A permanently failing delivery must still yield to other watches.
+    return this.page > 1 || (this.ready && this.candidates.size > 0 && !this.deliveryFailed);
+  }
 
   get idle() {
     return !this.reading && !this.delivering && this.now() >= Math.max(this.nextRead, this.nextDelivery);
@@ -155,10 +162,12 @@ class Source {
         try {
           await input.deliver({ kind: this.kind, commentId, revision });
         } catch {
+          this.deliveryFailed = true;
           if (!signal.aborted) log.warn("Forge feedback delivery deferred", { kind: this.kind });
           this.nextDelivery = this.now() + POLL_MS;
           return;
         }
+        this.deliveryFailed = false;
         this.accepted.add(revision);
         if (this.accepted.size > PAGES * 10 * THREAD_COMMENTS) {
           this.accepted.delete(this.accepted.values().next().value!);
@@ -177,21 +186,30 @@ class Watch {
   private readonly inline: Source;
   private readonly reviews: Source;
 
-  constructor(now: () => number) {
+  private lastPoll = 0;
+  private awaitingCoverage = false;
+
+  constructor(private readonly now: () => number) {
     this.comments = new Source("comment", now);
     this.inline = new Source("inline", now);
     this.reviews = new Source("review", now);
   }
 
   get idle() {
-    return this.comments.idle && this.reviews.idle && this.inline.idle;
+    // A continuation is progress, even after its one-minute cooldown.
+    // Release abandoned scans when their attachments stop polling.
+    const unfinished = this.awaitingCoverage || this.comments.unfinished || this.reviews.unfinished || this.inline.unfinished;
+    return (!unfinished || this.now() - this.lastPoll >= 2 * POLL_MS)
+      && this.comments.idle && this.reviews.idle && this.inline.idle;
   }
 
-  async poll(input: Observation, signal: AbortSignal) {
+  async poll(input: Observation, signal: AbortSignal, rotating: boolean) {
+    this.lastPoll = this.now();
     const round = ++this.round;
     if (input.repository.provider === "github") {
       await Promise.all([this.comments, this.reviews, this.inline].map(async source => {
-        await source.read(input, signal, round);
+        // Let all sources reach a page boundary before another full scan.
+        if (!rotating || !source.ready) await source.read(input, signal, round);
         await source.drain(input, signal);
       }));
       return;
@@ -200,10 +218,22 @@ class Watch {
     // appear in list_issue_comments, including those in resolved threads.
     // Hold a completed notes scan until discussions cover its last page.
     const covered = () => this.inline.ready && this.inline.started >= this.comments.completed;
+    if (rotating && this.comments.ready && covered()) {
+      // Drain the matched pair before replacing its discussion IDs.
+      await Promise.all([
+        this.comments.drain(input, signal, new Set(this.inline.threadIds)),
+        this.inline.drain(input, signal),
+      ]);
+      return;
+    }
     const notes = !this.comments.ready || covered() ? this.comments.read(input, signal, round) : undefined;
     const discussions = this.inline.read(input, signal, round);
     await Promise.all([
       Promise.all([notes, discussions]).then(() => {
+        // A notes page is not finished until the discussions scan that
+        // started after it has caught up. A repeated read failure must
+        // still let other watches rotate in after the normal cooldown.
+        this.awaitingCoverage = this.comments.ready && this.inline.ready && !covered();
         if (covered()) return this.comments.drain(input, signal, new Set(this.inline.threadIds));
       }),
       discussions.then(() => this.inline.drain(input, signal)),
@@ -241,7 +271,10 @@ export class ForgeFeedback {
           ? [...this.watches].find(([, value]) => value.idle)
           : undefined;
         if (!idle) {
-          if (!reserved && this.waiting.size < MAX_WATCHES) this.waiting.set(input.key, now + 2 * POLL_MS);
+          if (reserved || this.waiting.size < MAX_WATCHES) {
+            this.waiting.delete(input.key);
+            this.waiting.set(input.key, now + 2 * POLL_MS);
+          }
           return Promise.resolve();
         }
         this.watches.delete(idle[0]);
@@ -251,7 +284,7 @@ export class ForgeFeedback {
     }
     this.watches.delete(input.key);
     this.watches.set(input.key, watch);
-    return watch.poll(input, signal);
+    return watch.poll(input, signal, this.waiting.size > 0);
   }
 
   stop() {

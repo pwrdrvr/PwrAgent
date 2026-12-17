@@ -1,3 +1,4 @@
+import { isTurnRouteSelector } from "@pwragent/shared/turn-routing";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
 import { deliverForge, forgeFingerprint, forgeInput, sameSelection, type ForgeDelivery } from "./forge-delivery";
@@ -594,20 +595,17 @@ export class WorkflowService {
                 { origin, accepted });
             }
             const cwd = forge?.project ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
-            if (forge) {
-              const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
-              workflowCheck(roots.includes(forge.project), "Forge project outside worker scope");
-            }
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
             const automationRunId = randomUUID();
-            const routing = { callerKind: "workflow", role: node.role, stepKind: node.role, selector: node.selector,
+            const role = isTurnRouteSelector(node.role) ? node.role : undefined;
+            const routing = { callerKind: "workflow", role, stepKind: role ?? "agent_turn", selector: node.selector,
               provenance: forge ? "forge" : this.host.currentTurnInputSource?.(actor) ?? "unknown", projectKey: "directory:" + cwd };
             const selected = node.selector && await this.host.turnRouting?.handoff(routing, node.backend, node);
             const model = selected || node;
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
-            const result = this.terminal(automationRunId, signal, async () => {
+            const execute = () => this.terminal(automationRunId, signal, async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
                 backend: model.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
@@ -634,7 +632,16 @@ export class WorkflowService {
               return { text: p.finalText ?? "", turnId: p.turnId };
             });
             try {
-              const output = await result;
+              const output = forge
+                ? await withConflictWorkerSlot(this.host, model.backend, automationRunId, signal, async () => {
+                  // A wait can outlive the Agent's permissions or project link.
+                  await this.authorize(actor, args);
+                  const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
+                  workflowCheck(roots.includes(forge.project), "Forge project outside worker scope");
+                  signal.throwIfAborted();
+                  return execute();
+                })
+                : await execute();
               if (child) assigned?.store.finish(child, "completed");
               return output;
             } catch (error) {
