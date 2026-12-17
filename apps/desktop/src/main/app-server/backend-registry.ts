@@ -2574,12 +2574,7 @@ export class DesktopBackendRegistry {
     // Providers call back into the registry; bind only after every dependency is assigned.
     connect(this.constructionPorts());
 
-    this.inboxSweepTimer = setInterval(() => {
-      void sweepThreadInbox(() => this.threadTurnQueue.getAllQueuedEntries()).catch((error) => {
-        backendRegistryLog.warn("thread inbox cleanup failed", { error: String(error) });
-      });
-    }, 60 * 60 * 1000);
-    this.inboxSweepTimer.unref?.();
+    this.inboxSweepTimer = this.startInboxSweepTimer();
     this.taskMonitorWatchdogTimer = setInterval(() => {
       void this.subAgentMonitorService.checkStaleTaskMonitors().catch((error) => {
         backendRegistryLog.warn("task monitor stale watchdog failed", {
@@ -2643,6 +2638,16 @@ export class DesktopBackendRegistry {
         message: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  private startInboxSweepTimer(): NodeJS.Timeout {
+    const timer = setInterval(() => {
+      void sweepThreadInbox(() => this.threadTurnQueue.getAllQueuedEntries()).catch((error) => {
+        backendRegistryLog.warn("thread inbox cleanup failed", { error: String(error) });
+      });
+    }, 60 * 60 * 1000);
+    timer.unref?.();
+    return timer;
   }
 
   /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
