@@ -1,5 +1,6 @@
 import { prepareThreadFiles } from "../app-server/thread-file-delivery";
-import { dial } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { dial, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
 import { CloudflareAccessRefusedError } from "../federation/cloudflare-access-oauth";
 import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
@@ -207,6 +208,35 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
         expect(client.navigationQueryProtocol).toBe(2);
         expect(store.getPeer("client_one")?.pinnedPublicKeyPem).toBe(peer.publicKeyPem);
       }
+      if (scenario === "auto") {
+        for (const [proxied, ready, rotate] of [
+          [true, false, false], [true, true, false], [false, false, false], [true, true, true],
+        ] as const) {
+          let version = 0;
+          const cache = new CloudflareAccessVerificationTargetCache({
+            getVersion: () => version,
+            loadSetup: async () => ready ? {
+              version: 1, accountId: "account", zoneId: "zone", zoneName: "example.com", hostname: "edge.example.com",
+              listenPort: 47830, name: "gateway", verifier: { id: "v", label: "v", expiresAt: "", revoked: false },
+              clients: [], dnsId: "dns", applicationId: "app", applicationAud: "app", teamDomain: "team.cloudflareaccess.com",
+            } : undefined,
+          });
+          const verify = vi.fn(async () => {
+            if (rotate) version++;
+            return true;
+          });
+          Object.assign(runtime, { cloudflareVerificationTargetCache: cache, cloudflareJwtVerifier: { verify } });
+          const link = await connectFederationClient({
+            url: runtime.listenUrl, mode: "reconnect", gatewayInstanceId: "gateway_one", gatewayPublicKeyPem: keys.publicKeyPem,
+            peerInstanceId: "client_one", ...peer, capabilities: ["remote_window", "pwf3_ready_v1"],
+            noiseStatic: clientNoise, gatewayNoisePublicKey: Buffer.from(noise.publicKeyBase64, "base64"),
+            headers: proxied ? { "cf-ray": "edge", "cf-access-jwt-assertion": "fixture" } : undefined,
+          });
+          link.close();
+          expect(link.capabilities.includes("pwf3_ready_v1"), JSON.stringify({ proxied, ready, rotate }))
+            .toBe(!proxied || (ready && !rotate));
+        }
+      }
     } finally {
       await runtime.stop();
       db.close();
@@ -215,7 +245,8 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
 );
 
 const upgradeCases = ["gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
-  "new shell permission", "disconnect during a read"] as const;
+  "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
+  "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
@@ -244,6 +275,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       lastConnectionError?: string;
       rpcFor(target: object): { request(input: object): Promise<unknown> };
       connectClient(endpoint: string): Promise<void>;
+      connectToGateway(): Promise<void>;
+      scheduleReconnect(migration?: boolean): number | undefined;
       migrationFailed: boolean;
       client: FederationClientWebSocketClient;
       router: { getConnection(peer: string): { resourceCheckoutProtocol?: 2 } | undefined };
@@ -281,7 +314,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     });
     return resolveFederationRuntimeConfig(config);
   };
-  const edge = first === "Cloudflare fallback" || first === "OAuth" || first === "mTLS"
+  const certificateFailure = first === "certificate has expired" || first === "bad certificate";
+  const edge = certificateFailure || first === "Cloudflare fallback" || first === "OAuth" || first === "mTLS"
     ? "wss://fixture-access.example" : undefined;
   const endpoint = () => first === "SSH fallback"
     ? `ssh://fixture?forward=127.0.0.1:${new URL(gateway.listenUrl).port}`
@@ -322,6 +356,60 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     gateway = runtime("gateway_one", store);
     client = runtime("client_one", new FederationStore(viewer));
     await gateway.startAfterLeaseAcquired("gateway", configure(true));
+    if (first === "secure invite") {
+      const publicUrl = "wss://public.example";
+      // An imported invite supplies the original scalar and a list of
+      // advertised candidates. The plain hint is not a second pairing.
+      const config = configure(false, "auto", [publicUrl, gateway.listenUrl]);
+      const service = mocks.settings();
+      const settings = service.readFederationConfig();
+      service.readFederationConfig = () => ({ ...settings, gatewayUrl: publicUrl });
+      vi.mocked(connectFederationClient).mockClear().mockRejectedValueOnce(new Error("connect ECONNREFUSED"));
+      await client.startAfterLeaseAcquired("client", config);
+      expect(vi.mocked(connectFederationClient).mock.calls.map(([options]) => options.url)).toEqual([publicUrl]);
+      expect(client.client).toBeUndefined();
+      return;
+    }
+    if (first === "missing primary" || first === "unreachable primary" || certificateFailure) {
+      // Drive exactly one replacement walk. A failed primary must not make
+      // the offering gateway repeat its legacy migration indefinitely.
+      const reconnect = vi.spyOn(client, "scheduleReconnect").mockReturnValue(undefined);
+      const primary = "ws://unreachable.example";
+      const legacy = await vi.importActual<typeof import("../federation/federation-transport")>("../federation/federation-transport");
+      if (!certificateFailure) {
+        vi.mocked(connectFederationClient).mockImplementation(options => options.url === primary
+          ? Promise.reject(new Error("connect ECONNREFUSED"))
+          : legacy.connectFederationClient(options));
+      }
+      const routes = certificateFailure ? [endpoint()] : [primary, endpoint()];
+      await client.startAfterLeaseAcquired("client", configure(false, "auto", routes, edge));
+      await vi.waitFor(() => expect(reconnect).toHaveBeenCalledWith(true));
+      vi.mocked(connectFederationClient).mockClear();
+      vi.mocked(dial).mockClear();
+      if (certificateFailure) {
+        vi.mocked(dial).mockRejectedValueOnce(new Error(first));
+        await expect(client.connectToGateway()).rejects.toThrow(first);
+        expect(connectFederationClient).not.toHaveBeenCalled();
+        expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeFalsy();
+        return;
+      }
+      if (first === "missing primary") vi.mocked(dial).mockResolvedValueOnce(undefined);
+      else vi.mocked(dial).mockRejectedValueOnce(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
+      await client.connectToGateway();
+      expect(vi.mocked(dial).mock.calls.map(([options]) => options.endpoint)).toEqual(routes);
+      expect(client.pwf3Session?.peer).toBe("gateway_one");
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeTruthy();
+      expect(reconnect).toHaveBeenCalledOnce();
+      return;
+    }
+    const trial = first === "missing route" || first === "handshake closed";
+    if (trial) {
+      vi.mocked(connectFederationClient).mockClear();
+      vi.mocked(dial).mockClear();
+      mocks.warn.mockClear();
+      if (first === "missing route") vi.mocked(dial).mockResolvedValueOnce(undefined);
+      else vi.mocked(dial).mockRejectedValueOnce(new Pwf3CarrierUnavailableError("PWF3 transport closed during handshake"));
+    }
     // The live legacy listener retains its original key. A different identity
     // signing the migration response must not be accepted on that channel.
     if (first === "changed signing identity") gatewayKeys = generateFederationIdentityKeyPair();
@@ -333,8 +421,39 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       expect(client.pwf3Session).toBeUndefined();
       return;
     }
-    expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
+    if (trial) {
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeFalsy();
+      await vi.waitFor(() => {
+        expect(connectFederationClient).toHaveBeenCalledTimes(2);
+        expect(client.router.getConnection("gateway_one")?.resourceCheckoutProtocol).toBe(2);
+      });
+      expect(dial).toHaveBeenCalledOnce();
+      expect(client.pwf3Session).toBeUndefined();
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeFalsy();
+      expect(mocks.warn.mock.calls.some(([message]) => /PWF3.*legacy/.test(message))).toBe(true);
+      await client.stop();
+      client = runtime("client_one", new FederationStore(viewer));
+      await client.startAfterLeaseAcquired("client", configure(false));
+    }
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
+    expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
+    if (first === "mixed routes") {
+      await client.stop();
+      client = runtime("client_one", new FederationStore(viewer));
+      const cloudflare = "wss://fixture-access.example";
+      vi.mocked(dial).mockClear();
+      vi.mocked(connectFederationClient).mockClear();
+      // Never send traffic to the synthetic secondary route.
+      const actual = await vi.importActual<typeof import("@pwragent/federation/pwf3-transport/client-dialer")>(
+        "@pwragent/federation/pwf3-transport/client-dialer");
+      vi.mocked(dial).mockImplementation((options, signal) =>
+        options.endpoint === cloudflare ? Promise.resolve(undefined) : actual.dial(options, signal));
+      await client.startAfterLeaseAcquired("client", configure(false, "auto", [gateway.listenUrl, cloudflare], cloudflare));
+      expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one");
+      expect(dial).toHaveBeenCalledOnce();
+      expect(connectFederationClient).not.toHaveBeenCalled();
+      return;
+    }
     if (first === "gateway first") {
       const sourcePath = join(mocks.profile, "big.py");
       const bytes = Buffer.from("if True:\n    print('keep whitespace')\n");
@@ -388,6 +507,9 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
           expect(visited).toEqual(["/v3/fed/ws"]);
           expect(dialFederationSshEndpoint).toHaveBeenCalledOnce();
         } else {
+          // Reordering a plain advertised route ahead of the secure pairing
+          // must never put even the WebSocket upgrade on the plain socket.
+          expect(visited).toEqual([]);
           const credentials = first === "OAuth" ? { headers: { Authorization: "Bearer fixture-bearer" } }
             : first === "mTLS" ? { clientCertificate: "fixture-cert", clientPrivateKey: "fixture-key" }
             : { headers: { "CF-Access-Client-Id": "fixture-id", "CF-Access-Client-Secret": "fixture-token" } };
@@ -407,6 +529,20 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
             expect(client.pwf3Session).toBe(session);
             // Re-enter through the endpoint walker with the migration already pinned.
             const ssh = `ssh://fixture?forward=127.0.0.1:${new URL(gateway.listenUrl).port}`;
+            // Replay a Cloudflare-forwarded upgrade against an origin with no verification target.
+            await client.stop();
+            client = runtime("client_one", new FederationStore(viewer));
+            mocks.invalidateAccessToken.mockClear();
+            const actual = await vi.importActual<typeof import("@pwragent/federation/pwf3-transport/client-dialer")>(
+              "@pwragent/federation/pwf3-transport/client-dialer");
+            fallbackDial.mockImplementationOnce((options, signal) => actual.dial({
+              ...options, endpoint: gateway.listenUrl, securePairing: false,
+              headers: { "cf-ray": "edge", "cf-access-jwt-assertion": "fixture" },
+            }, signal));
+            await client.startAfterLeaseAcquired("client", configure(false, "auto", [edge], edge));
+            expect(mocks.invalidateAccessToken).not.toHaveBeenCalled();
+            expect(client.lastConnectionError).toMatch(/gateway.*Cloudflare.*verification/i);
+            expect(client.pwf3Session).toBeUndefined();
             for (const statusCode of [401, 403, undefined]) {
               await client.stop();
               client = runtime("client_one", new FederationStore(viewer));
@@ -605,6 +741,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect(client.client).toBeUndefined();
     expect(client.pwf3Session).toBeUndefined();
   } finally {
+    vi.mocked(dial).mockReset();
+    vi.mocked(connectFederationClient).mockReset();
     await client.stop();
     await gateway.stop();
     db.close();

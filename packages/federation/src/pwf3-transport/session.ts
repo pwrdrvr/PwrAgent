@@ -1,7 +1,7 @@
 import { PWF3_REKEY_RECORDS, Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
-import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { collectionRule } from "../pwf3-navigation/policy";
 import { Credit, flow, Mux, protocol, unwrap } from "./mux";
 
@@ -11,6 +11,13 @@ export interface Port {
   pause(): void;
   resume(): void;
   close(code: E): void;
+}
+
+// Only transport metadata crosses this boundary. No payload or endpoint identifiers.
+export interface FrameObserver {
+  selected(method: string): void;
+  sent(lane: number, frameType: number, bytes: number, method?: string): void;
+  received(lane: number, frameType: number, bytes: number, error?: E): void;
 }
 
 export interface Options extends crypto.Negotiation {
@@ -78,7 +85,7 @@ function budget(frame: Pwf3Frame, elapsed: number) {
   const map = body(frame);
   const left = uint(map.get(2)) - Math.ceil(elapsed);
   map.set(2, Math.max(left, 0));
-  return { left, frame: { ...frame, payload: encodeCbor(map) } };
+  return { left, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
 }
 
 export class Session {
@@ -96,6 +103,11 @@ export class Session {
   private mux = new Mux(this.codec);
   private lastRequestId = 0;
   private allocatedId = 0;
+  private observer?: FrameObserver;
+
+  observeFrames(observer: FrameObserver) {
+    this.observer = observer;
+  }
 
   allocateRpcId() {
     const next = Math.max(this.lastRequestId, this.allocatedId) + 1;
@@ -260,6 +272,7 @@ export class Session {
     signal.throwIfAborted();
     if (this.closed || !this.tx || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
+    this.observer?.selected(methods.has(method) ? method : "other");
     const payload = fields(method, remaining, params);
     this.lastRequestId = streamId;
     const cancel = () => {
@@ -362,6 +375,7 @@ export class Session {
     if (!item) return;
     const { frame } = item;
     let bytes = item.bytes;
+    let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
       const updated = budget(frame, this.options.now() - item.queued);
       if (updated.left <= 0) {
@@ -371,6 +385,7 @@ export class Session {
         return;
       }
       bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
+      method = typeof updated.method === "string" && methods.has(updated.method) ? updated.method : "other";
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
     this.writing = true;
@@ -383,12 +398,14 @@ export class Session {
       if (sealed.length === 2) this.txEpoch = next;
       records.push(...sealed);
     }
+    const size = bytes.length;
     const write = () => {
       if (this.closed) return;
       const record = records.shift();
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
+        this.observer?.sent(frame.lane, frame.frameType, size, method);
         item.complete?.(true);
         this.scheduleFlush();
       }
@@ -433,7 +450,14 @@ export class Session {
       }
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (frame.lane === 1) this.onControl(frame);
-      else this.deliver(frame, data.length);
+      else {
+        if (this.observer) {
+          const error = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
+          this.observer.received(frame.lane, frame.frameType, data.length,
+            error && (error.ok ? error.value.code : E.ERR_PROTOCOL_VIOLATION));
+        }
+        this.deliver(frame, data.length);
+      }
     } catch (error) {
       this.close(error === flow ? flow : protocol);
     }

@@ -6,6 +6,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { streamRpcItems } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import { federationEnvelopeCodec as codec, type FederationClientWebSocketClient } from "./federation-transport";
 import { carriesThreadFiles } from "./federation-router";
+import { recordEnvelopeMethod, selectPwf3Method } from "./pwf3-telemetry";
 import type { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 
@@ -53,7 +54,7 @@ export class EnvelopeLink {
   readonly client: FederationClientWebSocketClient;
 
   constructor(private readonly session: Session, capabilities: FederationCapability[], private readonly callbacks: Callbacks,
-    private readonly blobs?: BlobBridge, resourceCheckoutProtocol?: 2) {
+    private readonly blobs?: BlobBridge, resourceCheckoutProtocol?: 2, private readonly localInstanceId?: string) {
     const signal = session.signal;
     signal.addEventListener("abort", () => {
       for (const item of this.pending.values()) item.reject(new Error("Federation session closed"));
@@ -106,6 +107,7 @@ export class EnvelopeLink {
   async commitBlob(envelope: Envelope, size: number, commit: () => Promise<void>) {
     if (!this.receiving || this.session.signal.aborted) throw new Error("Federation link unavailable");
     await commit();
+    recordEnvelopeMethod(this.session, envelope, "received", this.localInstanceId);
     this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
   }
 
@@ -117,6 +119,7 @@ export class EnvelopeLink {
       return;
     }
     this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
+    recordEnvelopeMethod(this.session, envelope, "received", this.localInstanceId);
     this.callbacks.onEnvelope?.(envelope);
   }
 
@@ -125,7 +128,10 @@ export class EnvelopeLink {
     if (bytes.length > limit) throw new Error("Federation envelope too large");
     const respond = (envelope.kind === "response" || envelope.kind === "error") && envelope.requestId
       ? this.reads.get(envelope.requestId) : undefined;
+    const route = envelope.hopCount || (envelope.targetInstanceId && envelope.targetInstanceId !== this.session.peer)
+      ? "routed" : "direct";
     if (envelope.kind === "blob_chunk" && this.blobs) {
+      selectPwf3Method("blob_chunk", route, "pwf3_ws");
       await this.blobs.push(this.session, this.session.allocateRpcId(), bytes, this.session.signal);
     } else if (respond) await respond(bytes);
     else {
@@ -136,7 +142,9 @@ export class EnvelopeLink {
         const streaming = read && last;
         const ack = new Promise<void>((resolve, reject) => {
           this.pending.set(id, { resolve, reject, result: streaming ? new Parts() : undefined });
-          this.session.request(id, streaming ? "backend.readThread" : "federation.envelope", 60000,
+          const method = streaming ? "backend.readThread" : "federation.envelope";
+          selectPwf3Method(method, route, "pwf3_ws");
+          this.session.request(id, method, 60000,
             tuple(offset / chunk, bytes.subarray(offset, offset + chunk), last), this.session.signal);
         });
         // A read may itself issue requests in the opposite direction.
@@ -148,6 +156,7 @@ export class EnvelopeLink {
   }
 
   sent(envelope: Envelope, size: number) {
+    recordEnvelopeMethod(this.session, envelope, "sent");
     this.callbacks.onEnvelopeTransfer?.({ direction: "sent", envelope, byteCount: size, dataByteCount: size });
   }
 

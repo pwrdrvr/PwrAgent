@@ -13,6 +13,10 @@ export const responseTags = {
   Unchanged: 1, RangeUnchanged: 2, Page: 3, Delta: 4,
 } as const satisfies Record<CollectionResponse["kind"], number>;
 
+export function validTotalHint(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
 // Keys 1..9: tag, revision, sequence, range, token, rows, cursor, total, IDs.
 // Metadata is finalized after admission so the cursor covers only emitted rows.
 export function encodeCollectionPage(
@@ -57,7 +61,7 @@ export function encodeCollectionPage(
       suffix.push(encodeCbor(7), encodeCbor(meta.next_cursor));
     }
     if (meta.total_hint !== undefined) {
-      check(meta.total_hint >= 0);
+      check(validTotalHint(meta.total_hint));
       suffix.push(encodeCbor(8), encodeCbor(meta.total_hint));
     }
     // The map header and the string-table key each take one byte.
@@ -96,13 +100,13 @@ export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<Colle
     const table = fields.get(9);
     check(table === undefined || (Array.isArray(table) && table.every((id) => typeof id === "string")
       && new Set(table).size === table.length));
-    const page = { ...range, baseline_token: binary(fields.get(5), 16), string_table: table };
+    const total = fields.get(8);
+    check(total === undefined || validTotalHint(total));
+    const page = { ...range, ...(total === undefined ? {} : { total_hint: total }), baseline_token: binary(fields.get(5), 16), string_table: table };
     const rows = fields.get(6);
     check(Array.isArray(rows) && rows.length <= 200);
     if (tag === responseTags.Page) {
-      const total = fields.get(8);
-      check(total === undefined || (Number.isSafeInteger(total) && total >= 0));
-      return { ok: true, value: { ...page, kind: "Page", items: rows, total_hint: total } };
+      return { ok: true, value: { ...page, kind: "Page", items: rows } };
     }
     check(tag === responseTags.Delta);
     const ops = rows.map((row) => {

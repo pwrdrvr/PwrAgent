@@ -65,18 +65,24 @@ export class CloudflareAccessVerificationTargetCache {
     fetchedAt: number;
     target: CloudflareAccessVerificationTarget | undefined;
   };
-  private inFlight?: Promise<CloudflareAccessVerificationTarget | undefined>;
+  private inFlight?: {
+    version: number;
+    promise: Promise<CloudflareAccessVerificationTarget | undefined>;
+  };
   private readonly loadSetup: () => Promise<CloudflareSetupState | undefined>;
   private readonly getVersion: () => number;
   private readonly now: () => number;
   private readonly ttlMs: number;
+  private readonly warn?: (message: string) => void;
 
   constructor(options?: {
     loadSetup?: () => Promise<CloudflareSetupState | undefined>;
     getVersion?: () => number;
     now?: () => number;
     ttlMs?: number;
+    warn?: (message: string) => void;
   }) {
+    this.warn = options?.warn;
     this.loadSetup = options?.loadSetup ?? loadCloudflareSetup;
     this.getVersion = options?.getVersion ?? getCloudflareSetupStorageVersion;
     this.now = options?.now ?? (() => Date.now());
@@ -86,6 +92,10 @@ export class CloudflareAccessVerificationTargetCache {
   invalidate(): void {
     this.cached = undefined;
     this.inFlight = undefined;
+  }
+
+  isCurrent(target: CloudflareAccessVerificationTarget): boolean {
+    return this.cached?.target === target && this.cached.version === this.getVersion();
   }
 
   async resolve(): Promise<CloudflareAccessVerificationTarget | undefined> {
@@ -99,12 +109,11 @@ export class CloudflareAccessVerificationTargetCache {
     ) {
       return this.cached.target;
     }
-    if (this.inFlight) {
-      return await this.inFlight;
-    }
-    const startVersion = version;
-    const pending = (async (): Promise<CloudflareAccessVerificationTarget | undefined> => {
-      const setup = await this.loadSetup().catch(() => undefined);
+    if (this.inFlight?.version === version) return await this.inFlight.promise;
+    const pending = this.loadSetup().catch(() => undefined).then(setup => {
+      // A save or clear advances the version. Explicit invalidation can
+      // replace a pending read even when the version is unchanged.
+      if (this.inFlight?.promise !== pending || this.getVersion() !== version) return undefined;
       const target: CloudflareAccessVerificationTarget | undefined =
         setup?.dnsId && setup.applicationId && setup.applicationAud && setup.teamDomain
           ? {
@@ -112,20 +121,19 @@ export class CloudflareAccessVerificationTargetCache {
               teamDomain: setup.teamDomain,
             }
           : undefined;
-      if (this.getVersion() === startVersion) {
-        this.cached = {
-          version: startVersion,
-          fetchedAt: this.now(),
-          target,
-        };
+      // The management API token only lives in the setup service's memory.
+      // Its authenticated audit can repair pre-Access-verification records.
+      if (!target && setup?.dnsId) {
+        this.warn?.("Cloudflare Access JWT verification is unavailable. Connect a Cloudflare API token and run Audit Cloudflare settings on this gateway.");
       }
+      this.cached = { version, fetchedAt: this.now(), target };
       return target;
-    })().finally(() => {
-      if (this.inFlight === pending) {
+    }).finally(() => {
+      if (this.inFlight?.promise === pending) {
         this.inFlight = undefined;
       }
     });
-    this.inFlight = pending;
+    this.inFlight = { version, promise: pending };
     return await pending;
   }
 }

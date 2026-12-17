@@ -28,6 +28,10 @@ export function carrierUrl(endpoint: string, securePairing: boolean, createSocke
   return new URL("/v3/fed/ws", url);
 }
 
+// Only explicitly identified outages can interrupt a first migration trial.
+// Ordinary dial errors (including TLS failures) never acquire this type.
+export class Pwf3CarrierUnavailableError extends Error {}
+
 // Only an explicit route rejection before authentication can select v1.
 export async function dial(options: DialOptions, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -47,6 +51,7 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
       ...(createSocket ? { agent: outerSocketAgent(createSocket) } : { cert: clientCertificate, key: clientPrivateKey }),
       perMessageDeflate: false, maxPayload: 65559, followRedirects: false, handshakeTimeout: 10000,
     });
+    let opened = false;
     let unsubscribe: (() => void) | undefined;
     const abort = () => socket.terminate();
     const timer = setTimeout(abort, 15000);
@@ -55,10 +60,15 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
       unsubscribe?.();
-      // bindSocket maps protocol and policy rejection to 1003 and 1008.
-      reject(new Error(code === 1003 || code === 1008
-        ? "Unexpected federation auth response (PWF3 handshake rejected)"
-        : "PWF3 transport closed during handshake"));
+      // Only an interrupted, already upgraded socket can select trial fallback.
+      // TLS errors precede open. Protocol and policy closes remain rejections.
+      if (opened && code === 1006 && !signal.aborted) {
+        reject(new Pwf3CarrierUnavailableError("PWF3 transport closed during handshake"));
+      } else {
+        reject(new Error(code === 1003 || code === 1008
+          ? "Unexpected federation auth response (PWF3 handshake rejected)"
+          : "PWF3 transport closed during handshake"));
+      }
       finish();
     }));
     let missingProtocol = false;
@@ -73,6 +83,10 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
         reject(Object.assign(new Error("Unexpected federation auth response (PWF3 upgrade refused)"), {
           statusCode: response.statusCode,
         }));
+      } else if (response.statusCode === 503 && response.headers["x-pwragent-error"] === "cloudflare-verifier-unavailable") {
+        reject(Object.assign(new Pwf3CarrierUnavailableError(
+          "PWF3 gateway Cloudflare Access verification unavailable (HTTP 503). Run Audit Cloudflare settings on the gateway.",
+        ), { statusCode: 503 }));
       } else reject(new Error("PWF3 upgrade failed (HTTP " + response.statusCode + ")"));
       response.destroy();
       abort();
@@ -83,6 +97,7 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
       }
     });
     socket.once("open", () => {
+      opened = true;
       try {
         const session = bindSocket(socket, {
           ...sessionOptions, scopes,
