@@ -101,6 +101,33 @@ the desktop composer under **OC <Provider>** (`<provider>/<model>`, e.g.
 The image runs as `501:20`. On a host whose volume files belong to another
 UID, change `USER` in your copy.
 
+Use the Dockerfile's Debian-based `node:24-bookworm` as the base. For
+repository inspection, check that `bash`, `git`, `rg` (ripgrep), `awk`,
+`sed`, `grep`, `find`, `xargs`, `sort`, `diff`, `curl`, and `tar` are
+available on the service user's `PATH`. Add `jq` when the workload needs to
+process JSON inside the container. Codex's private copy of `rg` does not
+satisfy the shell's `PATH` check.
+
+Verify the built image with no network or workspace mounts before starting
+the stack:
+
+```sh
+docker run --rm --network none --entrypoint sh pwragent-outpost:research -ec '
+  missing=0
+  for tool in bash git rg awk sed grep find xargs sort diff curl tar; do
+    if ! command -v "$tool" >/dev/null; then
+      printf "Missing from PATH: %s\n" "$tool" >&2
+      missing=1
+    fi
+  done
+  test "$missing" -eq 0
+  printf "outpost-tool-check\n" | rg -q "^outpost-tool-check$"
+'
+```
+
+Include any missing packages in your Dockerfile at build time so the tools
+survive container replacement and are available on the internal network.
+
 Codex runs bubblewrap, which needs namespace syscalls that Docker's default
 seccomp profile denies. Without them every command in a turn fails while the
 turn still reports `completed`. Save Docker's default seccomp profile for your
