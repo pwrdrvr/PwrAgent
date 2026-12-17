@@ -12421,13 +12421,18 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetryId,
     composerErrorEntries,
   } = useComposerPresentation();
-  useAccessReset(
-    props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
-    selectedModelOption,
-    (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
-      ? currentSettings?.cyberAccessProgram : undefined,
-    props.launchpad || props.onSetThreadModelSettings ? resetCyberAccess : undefined,
-  );
+  useComposerAccessReset();
+
+  function useComposerAccessReset() {
+    useAccessReset(
+      props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
+      selectedModelOption,
+      (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
+        ? currentSettings?.cyberAccessProgram : undefined,
+      props.launchpad || props.onSetThreadModelSettings ? resetCyberAccess : undefined,
+    );
+  }
+
   // Choosing an environment keeps the command chosen for it before, as
   // Details › Thread › Environment does.
   const selectThreadEnvironment = (value: string): Promise<void> => {
@@ -12442,23 +12447,28 @@ function useComposerController(props: ComposerProps) {
     );
   };
 
-  const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
-    || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
-    || reviewSubmissionUnavailable;
-  const reviewStartLabel = reviewPullRequestsTogether
-    ? "Start combined review"
-    : reviewPullRequestBatch
-      ? `Start ${selectedReviewPullRequests.length} reviews`
-      : "Start review";
-  const reviewStartButtonRef = useReviewCardStart({
-    todoId: reviewSetupTodoId,
-    label: reviewStartLabel,
-    unavailable: reviewStartDisabled || Boolean(futureScheduledDraftSendAt),
-    start: () => {
-      void submitConfiguredReviewComposer();
-    },
-    onReviewSetupChange: props.onReviewSetupChange,
-  });
+  const { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef } = useComposerReviewStart();
+
+  function useComposerReviewStart() {
+    const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
+      || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
+      || reviewSubmissionUnavailable;
+    const reviewStartLabel = reviewPullRequestsTogether
+      ? "Start combined review"
+      : reviewPullRequestBatch
+        ? `Start ${selectedReviewPullRequests.length} reviews`
+        : "Start review";
+    const reviewStartButtonRef = useReviewCardStart({
+      todoId: reviewSetupTodoId,
+      label: reviewStartLabel,
+      unavailable: reviewStartDisabled || Boolean(futureScheduledDraftSendAt),
+      start: () => {
+        void submitConfiguredReviewComposer();
+      },
+      onReviewSetupChange: props.onReviewSetupChange,
+    });
+    return { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef };
+  }
 
   function useComposerPresentation() {
     // Remote controls use the owner's feature gate/default, never the viewer's.
