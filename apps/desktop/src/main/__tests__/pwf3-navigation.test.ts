@@ -43,7 +43,7 @@ async function pair(publisher?: PeerDirectoryPublisher, scopes = 8191n, owner = 
   const ready = Promise.withResolvers<void>();
   let id = 0;
   const options: Options = {
-    identity: host, pins: () => [viewer], scopes, features, now: () => performance.now(),
+    identity: host, pins: () => [viewer], scopes, features: features | 256n, now: () => performance.now(),
     profiles: new Map([1, 2, 3, 4, 5, 6].map(key => [key, 1])),
     async handle(frame, signal, session) {
       await (session === client ? clientBridge : serverBridge).handle(frame, signal);
@@ -205,7 +205,7 @@ it("denies Git reads without Git scope and preserves numeric deadline and cancel
     expect(await p.clientBridge.read(request, 0, new AbortController().signal))
       .toMatchObject({ error: { code: E.ERR_DEADLINE_EXCEEDED } });
     const caller = new AbortController();
-    const result = p.clientBridge.read(request, 1000, caller.signal);
+    const result = p.clientBridge.read({ collection_id: Id.THREAD_LIST, scope_params: null }, 1000, caller.signal);
     caller.abort();
     expect(await result).toMatchObject({ error: { code: E.ERR_CANCELLED } });
   } finally {

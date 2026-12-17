@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { type Session } from "@pwragent/federation/pwf3-transport/session";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
@@ -22,7 +23,7 @@ it("admits exactly a simple path of at most eight links ending at the authentica
 function fixture() {
   const signal = new AbortController();
   const send = vi.fn<(frame: Pwf3Frame) => void>();
-  const session = { peer: "C", features: 128n, scopes: 64n, signal: signal.signal,
+  const session = { peer: "C", features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 64n, signal: signal.signal,
     streamSignal: () => signal.signal, send } as unknown as Session;
   let authorized = true;
   const clear = vi.fn();
@@ -33,7 +34,7 @@ function fixture() {
   });
   const id = 0x40000002;
   const open = (target: string) => relay.handle(session, {
-    lane: 2, flags: 0, streamId: 1, frameType: 1, payload: fields("relay.pty", 5000, tuple(target, ["B", "A", "C"], id)),
+    lane: 2, flags: 0, streamId: 1, frameType: 1, payload: encodeCbor(tuple("relay.pty", 5000, tuple(id), undefined, tuple(target, ["B", "A", "C"], 64))),
   }, signal.signal);
   const data = (frameType: number) => relay.forward(session, {
     lane: 4, flags: 0, streamId: id, frameType, payload: Buffer.alloc(0),
@@ -70,7 +71,7 @@ it.each([25, 100])("charges %i ms of gateway work and settles setup on downstrea
   const send = vi.fn<(frame: Pwf3Frame) => void>();
   const request = vi.fn();
   const leg = (peer: string, signal: AbortSignal) => ({
-    peer, signal, features: 128n, scopes: 64n, streamSignal: () => signal,
+    peer, signal, features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 64n, streamSignal: () => signal,
     send, request, allocateRpcId: () => 1,
   }) as unknown as Session;
   const from = leg("A", inbound.signal);
@@ -82,7 +83,7 @@ it.each([25, 100])("charges %i ms of gateway work and settles setup on downstrea
   });
   try {
     const pending = relay.handle(from, { lane: 2, flags: 0, frameType: 1, streamId: 2,
-      payload: fields("relay.pty", 100, tuple("D", ["B", "A"], 0x40000002)) }, inbound.signal);
+      payload: encodeCbor(tuple("relay.pty", 100, tuple(0x40000002), undefined, tuple("D", ["B", "A"], 64))) }, inbound.signal);
     downstream.abort();
     await Promise.resolve();
     const reply = send.mock.calls.find(([frame]) => frame.lane === 2)?.[0];

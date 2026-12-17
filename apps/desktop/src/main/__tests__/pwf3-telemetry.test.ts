@@ -27,7 +27,7 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
   let observer: FrameObserver;
   const session = {
     peer: "secret-target", sessionBindingId: Buffer.alloc(32), signal: controller.signal,
-    profiles: new Map([[1, 1], [4, 1]]), allocateRpcId: () => ++id,
+    profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), allocateRpcId: () => ++id,
     close: () => controller.abort(),
     observeFrames(value: FrameObserver) { observer = value; },
     request(streamId: number, method: string, budget: number, params: DetCbor) {
@@ -48,7 +48,7 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
   await link.client.sendEnvelopeWithBackpressure!(envelope);
   await link.client.sendEnvelopeWithBackpressure!({ ...envelope, method: "backend.readThread" });
   expect(snapshotPwf3Telemetry()).toMatchObject({
-    profiles: { "1/1": 1, "4/1": 1 },
+    profiles: { "1/1": 1, "4/1": 1, "10/1": 1, "11/1": 1, "12/1": 1 },
     selections: { "pwf3_ws/direct/federation.envelope": 1, "pwf3_ws/direct/backend.readThread": 1 },
     innerMethods: { "sent/direct/backend.startThread": 1, "sent/direct/backend.readThread": 1 },
     emissions: { "federation.envelope": 1, "backend.readThread": 1 },
@@ -139,7 +139,7 @@ async function pair() {
       });
     } };
   }
-  const options = { scopes: 8191n, features: 0n, profiles: new Map([[1, 1], [4, 1]]), now: () => now };
+  const options = { scopes: 8191n, features: 256n, profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), now: () => now };
   const server: Session = new Session(port(() => client, false), {
     ...options, identity: host, pins: () => [viewer], ready: () => ready.resolve(), handle: async () => {},
   });
@@ -162,7 +162,7 @@ async function pair() {
 it("counts a segmented request only after its final write and never counts a cancelled queued request", async () => {
   const { client, complete } = await pair();
   const params = new Map([[1, Buffer.alloc(70000)]]);
-  client.request(1, "collection.read", 5000, params, client.signal);
+  client.request(1, "navigation.read", 5000, params, client.signal);
   const cancel = new AbortController();
   client.request(2, "relay.collection.read", 5000, new Map(), cancel.signal);
   cancel.abort();
@@ -172,14 +172,14 @@ it("counts a segmented request only after its final write and never counts a can
   complete();
   await Promise.resolve();
   const snapshot = snapshotPwf3Telemetry();
-  expect(snapshot.selections).toEqual({ "pwf3_ws/direct/collection.read": 1, "pwf3_ws/routed/relay.collection.read": 1 });
-  expect(snapshot.emissions).toEqual({ "collection.read": 1 });
-  expect(snapshot.sentBytes).toEqual({ "collection.read": 16 + fields("collection.read", 5000, params).length });
+  expect(snapshot.selections).toEqual({ "pwf3_ws/direct/navigation.read": 1, "pwf3_ws/routed/relay.collection.read": 1 });
+  expect(snapshot.emissions).toEqual({ "navigation.read": 1 });
+  expect(snapshot.sentBytes).toEqual({ "navigation.read": 16 + fields("navigation.read", 5000, params).length });
 });
 
 it("excludes expired writes and synthetic deadline and disconnect errors from wire counts", async () => {
   const { client, advance, complete, delivered } = await pair();
-  client.request(1, "collection.read", 5000, new Map(), new AbortController().signal);
+  client.request(1, "navigation.read", 5000, new Map(), new AbortController().signal);
   client.request(2, "relay.collection.read", 1000, new Map(), client.signal);
   advance(1100);
   complete();
@@ -189,12 +189,12 @@ it("excludes expired writes and synthetic deadline and disconnect errors from wi
   const snapshot = snapshotPwf3Telemetry();
   expect(snapshot.receivedBytes).toEqual({});
   expect(snapshot.outcomes).toEqual({});
-  expect(snapshot.emissions).toEqual({ "collection.read": 1 });
+  expect(snapshot.emissions).toEqual({ "navigation.read": 1 });
 });
 
 it("counts a decoded peer RPC error once", async () => {
   const { client, server, delivered, complete } = await pair();
-  client.request(1, "collection.read", 5000, new Map(), new AbortController().signal);
+  client.request(1, "navigation.read", 5000, new Map(), new AbortController().signal);
   complete();
   const payload = encodeWireError({ code: WireErrorCode.ERR_SCOPE_DENIED, retryable: false });
   server.send({ lane: 2, frameType: 3, streamId: 1, flags: 0, payload });
@@ -206,7 +206,7 @@ it("counts a decoded peer RPC error once", async () => {
 
 it("measures the final encoded budget when queue time shrinks the CBOR integer", async () => {
   const { client, advance, complete } = await pair();
-  client.request(1, "collection.read", 5000, new Map(), client.signal);
+  client.request(1, "navigation.read", 5000, new Map(), client.signal);
   client.request(2, "relay.collection.read", 1000, new Map(), client.signal);
   advance(800);
   complete();

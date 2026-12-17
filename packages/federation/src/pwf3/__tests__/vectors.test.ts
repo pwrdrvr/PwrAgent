@@ -11,7 +11,7 @@ import {
 
 // Adding a frame type requires explicit coverage even before the fixture runs.
 const frameCases = {
-  Control: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  Control: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   InteractiveRpc: [1, 2, 3, 4, 5],
   EventStream: [1, 2, 3, 4, 5],
   RealtimeIo: [1, 2, 3, 4, 5, 6],

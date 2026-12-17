@@ -34,10 +34,10 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
       void Promise.resolve().then(done);
     } };
   }
-  const shared = { features, scopes: 8191n, profiles: new Map([[1, 2]]), now: () => time, handle };
+  const shared = { features: features | 256n, receiveScopes: 8191n, scopes: 8191n, profiles: new Map([[1, 2], [10, 1], [11, 1]]), now: () => time, handle };
   const server: Session = new Session(port(() => client), { ...shared, identity: host, pins: () => [pin] });
   const client: Session = new Session(port(() => server), {
-    ...shared, features: 5n, profiles: new Map([[1, 1]]), identity: viewer, pins: () => [host],
+    ...shared, features: 261n, profiles: new Map([[1, 1], [10, 1], [11, 1]]), identity: viewer, pins: () => [host],
   }, host);
   async function drain() {
     for (let i = 0; i < 100; i++) {
@@ -76,7 +76,7 @@ it("renews the narrowed grant first, rekeys, then wipes binding on revocation", 
   expect(decodeClientInit(p.flights[0]).pq).toHaveLength(1184);
   expect(decodeServerAccept(p.flights[1]).pq).toHaveLength(1088);
   expect(p.client.scopes).toBe(1n);
-  expect(p.server.features).toBe(1n);
+  expect(p.server.features).toBe(257n);
   expect(p.server.profiles?.get(1)).toBe(1);
   expect(p.client.sessionBindingId).toEqual(p.server.sessionBindingId);
   p.advance(3600000);
@@ -131,7 +131,7 @@ it("propagates cancellation during handler work", async () => {
   });
   await p.drain();
   const caller = new AbortController();
-  p.client.request(1, "collection.read", 1000, null, caller.signal);
+  p.client.request(1, "navigation.read", 1000, null, caller.signal);
   await p.drain();
   caller.abort();
   await p.drain();
@@ -166,7 +166,7 @@ it("never dispatches an aborted request still queued behind an active writer", a
   await p.drain();
   const caller = new AbortController();
   p.client.send(bulk(7));
-  p.client.request(1, "collection.read", 500, null, caller.signal);
+  p.client.request(1, "navigation.read", 500, null, caller.signal);
   caller.abort();
   await p.drain();
   expect(handle).toHaveBeenCalledTimes(1);
@@ -199,7 +199,7 @@ async function renew(keep: bigint) {
   });
   try {
     await p.drain();
-    p.client.request(1, "collection.read", 500, null, new AbortController().signal);
+    p.client.request(1, "navigation.read", 500, null, new AbortController().signal);
     p.client.send({ lane: 4, streamId: 3, frameType: 1, flags: 0, payload: Buffer.of(1) });
     await p.drain();
     p.pin.scopes = keep;
@@ -234,9 +234,9 @@ it("keeps queued navigation calls across renewal and drops only revoked PTY writ
   try {
     await p.drain();
     // The first call owns the writer until its completion microtask runs.
-    p.server.request(1, "collection.read", 500, null, new AbortController().signal);
+    p.server.request(1, "navigation.read", 500, null, new AbortController().signal);
     p.server.send({ lane: 4, streamId: 3, frameType: 1, flags: 0, payload: Buffer.of(1) });
-    p.server.request(5, "collection.read", 500, null, new AbortController().signal);
+    p.server.request(5, "navigation.read", 500, null, new AbortController().signal);
     p.pin.scopes = 1n;
     p.server.refresh();
     await p.drain();
@@ -258,7 +258,7 @@ it.each([0n, 1n])("allows compressed frames exactly when negotiated (%s)", async
   }, 8191n, features);
   await p.drain();
   p.client.send({
-    lane: 2, frameType: 1, streamId: 1, flags: 2, payload: fields("collection.read", 500, null),
+    lane: 2, frameType: 1, streamId: 1, flags: 2, payload: fields("navigation.read", 500, null),
   });
   await p.drain();
   if (features) {
@@ -267,7 +267,7 @@ it.each([0n, 1n])("allows compressed frames exactly when negotiated (%s)", async
     p.server.send({ lane: 4, frameType: 1, streamId: 3, flags: 2, payload: Buffer.alloc(2048) });
     await p.drain();
     expect(received).toEqual([1, 1]);
-    p.client.request(5, "collection.read", 500, null, new AbortController().signal);
+    p.client.request(5, "navigation.read", 500, null, new AbortController().signal);
     await p.drain();
     expect(received).toEqual([1, 1, 1, 2]);
   } else {
@@ -283,12 +283,12 @@ it.each(["abort", "timeout"])("refuses stream reuse after %s with a reply in fli
   const p = pair(async frame => { if (frame.frameType === 2) replies.push(frame.streamId); });
   await p.drain();
   const caller = new AbortController();
-  p.client.request(1, "collection.read", 500, null, caller.signal);
+  p.client.request(1, "navigation.read", 500, null, caller.signal);
   await p.drain();
   p.server.send({ lane: 2, streamId: 1, flags: 0, frameType: 2, payload: fields("late") });
   if (reason === "abort") caller.abort();
   else await vi.advanceTimersByTimeAsync(500);
-  expect(() => p.client.request(1, "collection.read", 500, null, new AbortController().signal)).toThrow();
+  expect(() => p.client.request(1, "navigation.read", 500, null, new AbortController().signal)).toThrow();
   await p.drain();
   expect(replies).toEqual([]);
 });
@@ -299,7 +299,7 @@ it("finishes each outstanding call exactly once on disconnect", async () => {
     if (frame.frameType === 3) errors.push([frame.streamId, unwrap(decodeWireError(frame.payload)).code]);
   });
   await p.drain();
-  for (const id of [1, 3]) p.client.request(id, "collection.read", 100, null, new AbortController().signal);
+  for (const id of [1, 3]) p.client.request(id, "navigation.read", 100, null, new AbortController().signal);
   p.client.close();
   p.client.close();
   await vi.advanceTimersByTimeAsync(200);
@@ -361,7 +361,7 @@ it("delivers a terminal RPC reply only after earlier stream items settle", async
     completed.push(frame.frameType);
   });
   await p.drain();
-  p.client.request(1, "collection.read", 500, null, new AbortController().signal);
+  p.client.request(1, "navigation.read", 500, null, new AbortController().signal);
   await p.drain();
   for (const frameType of [5, 2]) {
     p.server.send({ lane: 2, streamId: 1, flags: 0, frameType, payload: fields(true) });
@@ -399,7 +399,7 @@ it("allocates increasing RPC IDs even across explicit callers", async () => {
   await p.drain();
   try {
     expect(p.client.allocateRpcId()).toBe(1);
-    p.client.request(8, "collection.read", 1000, new Map(), new AbortController().signal);
+    p.client.request(8, "navigation.read", 1000, new Map(), new AbortController().signal);
     expect(p.client.allocateRpcId()).toBe(9);
   } finally {
     p.client.close();
@@ -413,7 +413,7 @@ it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a 
     if (session.peer === viewer.id) received.push(frameType);
   });
   await p.drain();
-  p.server.request(1, "collection.read", 1000, null, p.server.signal);
+  p.server.request(1, "navigation.read", 1000, null, p.server.signal);
   await p.drain();
   // Hold delivery to the server. Two stream items leave room for the
   // terminal reply, but not a new request in the opposite direction.
@@ -423,7 +423,7 @@ it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a 
   }
   const caller = new AbortController();
   await Promise.resolve();
-  p.client.request(1, "relay.pty", 1000, Buffer.alloc(512), caller.signal);
+  p.client.request(1, "backend.readThread", 1000, Buffer.alloc(512), caller.signal);
   p.client.send({ ...frame, frameType: 2, payload: fields(true) });
   const before = p.queue.length;
   if (mode === "renewal") {
@@ -490,7 +490,7 @@ async function cancelBurst(cancelled: boolean[]) {
   p.client.send({ ...bulk(7), payload: Buffer.alloc(16) });
   const callers = cancelled.map((_, i) => {
     const caller = new AbortController();
-    p.client.request(i + 1, "collection.read", 500, null, caller.signal);
+    p.client.request(i + 1, "navigation.read", 500, null, caller.signal);
     return caller;
   });
   const take = vi.spyOn(Mux.prototype, "take");

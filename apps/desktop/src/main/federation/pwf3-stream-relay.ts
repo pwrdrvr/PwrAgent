@@ -1,7 +1,7 @@
 import { body, record, tuple, uint } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3ProfileId, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 
 export interface Routing {
@@ -34,6 +34,10 @@ const scope = (kind: Kind) => kind === "relay.pty" ? 64n : 128n;
 const error = (code: E) => Object.assign(new Error("PWF3 relay unavailable"), { code });
 const supported = (session: Session) => Boolean(session.features & Pwf3CoreFeature.CORE_STREAM_RELAY);
 
+function profile(kind: Kind) {
+  return kind === "relay.pty" ? Pwf3ProfileId.REALTIME_PTY : Pwf3ProfileId.REALTIME_TCP;
+}
+
 export class StreamRelay {
   private readonly routes = new WeakMap<Session, Map<number, Binding>>();
   private readonly pending = new WeakMap<Session, Map<number, (frame?: Pwf3Frame) => void>>();
@@ -62,7 +66,7 @@ export class StreamRelay {
 
   private bind(leg: Leg, peer: string, kind: Kind, allowed: () => boolean, setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
-    const signals = legs.map(({ session }) => session.streamSignal(scope(kind)));
+    const signals = legs.map(({ session, id }) => session.streamSignal(scope(kind), id));
     const abort = () => stop();
     let stopped = false;
     const stop = (skip?: Session) => {
@@ -72,10 +76,10 @@ export class StreamRelay {
       // associated RPC before releasing either stream ID.
       setup.abort();
       for (const signal of signals) signal.removeEventListener("abort", abort);
-      for (const { session, id } of legs) {
+      for (const [index, { session, id }] of legs.entries()) {
         if (!this.routes.get(session)?.delete(id)) continue;
         this.host.clear(session, id, peer);
-        if (session !== skip && !session.signal.aborted && (session.scopes & scope(kind))) {
+        if (session !== skip && !session.signal.aborted && !signals[index].aborted) {
           session.send({ lane: 4, frameType: kind === "relay.pty" ? 6 : 5, streamId: id, flags: 0, payload: Buffer.alloc(0) });
         }
       }
@@ -123,6 +127,7 @@ export class StreamRelay {
   }
 
   async open(session: Session, id: number, peer: string, kind: Kind) {
+    if (!session.profiles?.get(profile(kind))) throw error(E.ERR_PROFILE_UNSUPPORTED);
     if (session.peer === peer) return id;
     const routing = this.host.routing!;
     const setup = new AbortController();
@@ -155,7 +160,7 @@ export class StreamRelay {
             const result = decodeWireError(frame.payload);
             throw error(result.ok ? result.value.code : E.ERR_PROTOCOL_VIOLATION);
           }
-          const remote = uint(body(frame.payload).get(1), 0x7fffffff);
+          const remote = uint(record(body(frame.payload).get(1)).get(1), 0x7fffffff);
           if (remote < base) throw error(E.ERR_PROTOCOL_VIOLATION);
           resolve(remote);
         } catch (cause) {
@@ -167,7 +172,9 @@ export class StreamRelay {
       signal.addEventListener("abort", cancel, { once: true });
       session.signal.addEventListener("abort", disconnected, { once: true });
       try {
-        session.request(rpc, kind, budget, tuple(target, path, id), signal);
+        session.request(rpc, kind, budget, tuple(id), signal, {
+          destination: target, path, effectiveScopeMask: scope(kind),
+        });
       } catch {
         cancel();
       }
@@ -190,18 +197,23 @@ export class StreamRelay {
     try {
       const routing = this.host.routing;
       const params = record(rpc.get(3));
-      const target = params.get(1);
-      const path = params.get(2);
-      const id = uint(params.get(3), 0x7fffffff);
+      const route = record(rpc.get(5));
+      const target = route.get(1);
+      const path = route.get(2);
+      const mask = uint(route.get(3), 8191);
+      if (!session.profiles?.get(profile(kind)) || !supported(session)) throw error(E.ERR_PROFILE_UNSUPPORTED);
+      if (!(BigInt(mask) & scope(kind))) throw error(E.ERR_SCOPE_DENIED);
+      const id = uint(params.get(1), 0x7fffffff);
       const from = session.peer!;
-      if (!routing || this.host.direct(from) !== session || !supported(session) || !Array.isArray(path) || !path.every(v => typeof v === "string" && v)
+      if (!routing || this.host.direct(from) !== session || !Array.isArray(path) || !path.every(v => typeof v === "string" && v)
         || typeof target !== "string" || !validPath(path, routing.local, from, target)
         || id < base || id % 2 === Number(this.host.upstream(session))) throw error(E.ERR_SCOPE_DENIED);
       const source = path[0];
       if (routing.revoked(source) || routing.revoked(target)) throw error(E.ERR_PEER_REVOKED);
       const hop = target === routing.local ? undefined : routing.next(target);
       const next = hop && this.host.direct(hop);
-      if (target !== routing.local && (!next || !supported(next))) throw error(E.ERR_UPGRADE_REQUIRED);
+      if (target !== routing.local && !next) throw error(E.ERR_UPGRADE_REQUIRED);
+      if (next && (!supported(next) || !next.profiles?.get(profile(kind)))) throw error(E.ERR_PROFILE_UNSUPPORTED);
       if (hop && (path.includes(hop) || path.length >= 8)) throw error(E.ERR_SCOPE_DENIED);
       const capability = kind === "relay.pty" ? "remote_pty" : "service_forward_v2";
       const allowed = () => this.host.direct(from) === session && this.host.full(from) && this.host.full(source)
@@ -216,7 +228,7 @@ export class StreamRelay {
         AbortSignal.any([signal, setup.signal])) : id;
       signal.throwIfAborted();
       if (!allowed() || this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
-      session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(remote) });
+      session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(tuple(remote)) });
     } catch (cause) {
       // The incoming leg gets the typed RPC error. Sending a reset first
       // would turn that failure into cancellation at the previous gateway.

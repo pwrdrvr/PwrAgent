@@ -360,7 +360,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       const page = thread
         ? await viewer.read("thread.readPage", tuple(thread.id, thread.backend, cursor))
-        : await viewer.read("collection.read", tuple(1, null, cursor, 50));
+        : await viewer.read("navigation.read", tuple(1, null, cursor, 50));
       if (signal.aborted || revision !== version) return;
       const rows = page.get(thread ? 1 : 6);
       check(Array.isArray(rows));
