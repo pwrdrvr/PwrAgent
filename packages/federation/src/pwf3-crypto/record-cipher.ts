@@ -1,3 +1,4 @@
+import { PWF3_REKEY_RECORDS } from "@pwragent/shared/contracts/pwf3";
 import { createCipheriv, createDecipheriv, createHmac } from "node:crypto";
 import { type Bytes, check, fixed, join, lp, u64 } from "./errors";
 
@@ -27,7 +28,7 @@ const mask = (1n << 128n) - 1n;
 
 export function updateDue(count: number, elapsedMs: number) {
   check(Number.isSafeInteger(count) && count >= 0 && count < ceiling, "record ceiling");
-  return count >= 2 ** 24 || elapsedMs >= 3600000;
+  return count >= PWF3_REKEY_RECORDS || elapsedMs >= 3600000;
 }
 
 // One instance owns one directional key. Sender supplies the encoded Lane 1

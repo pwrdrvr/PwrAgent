@@ -1,4 +1,4 @@
-import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_REKEY_RECORDS, Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
@@ -399,7 +399,7 @@ export class Session {
       const part = this.rx.receive(bytes);
       this.expected++;
       // The count-based rotation can land between consecutive fragments.
-      if (this.partial.length && this.expected === (1n << 24n) + 1n) {
+      if (this.partial.length && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
         const update = unwrap(Pwf3Codec.decode(part, this.codec));
         if (update.lane !== 1 || update.frameType !== 7) throw protocol;
         return this.onControl(update);
