@@ -10,6 +10,7 @@ import { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
+const applicationLanes = [2, 3, 4, 5];
 const ceiling = 1n | 2n | 16n | 64n | 128n | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
@@ -43,7 +44,11 @@ export class ProductionPolicy {
   approval?: Pick<PairingPolicy, "approve" | "consumeCode">;
 
   get gatewayReady() {
-    return !!this.approval && [2, 3, 4, 5].every(lane => this.handlers.has(lane));
+    return !!this.approval && applicationLanes.every(lane => this.handlers.has(lane));
+  }
+
+  assertApplicationLanesAvailable() {
+    if (applicationLanes.some(lane => this.handlers.has(lane))) throw new Error("Lane already registered");
   }
 
   attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0],

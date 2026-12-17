@@ -15,17 +15,15 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(count = 1) {
+function fixture(count = 1, policy = new ProductionPolicy()) {
   vi.useFakeTimers();
   const originRoot = mkdtempSync(join(tmpdir(), "pwf3-application-"));
   const carrier = {} as CarrierConfig;
-  const app = bindApplication(new ProductionPolicy(), carrier, {
+  cleanup.push(() => rmSync(originRoot, { recursive: true, force: true }));
+  const app = bindApplication(policy, carrier, {
     originRoot, capabilities: () => [], resourceCheckoutProtocol: () => undefined, directory: () => [],
   } as unknown as Parameters<typeof bindApplication>[2]);
-  cleanup.push(() => {
-    app.dispose();
-    rmSync(originRoot, { recursive: true, force: true });
-  });
+  cleanup.unshift(() => app.dispose());
   const sent: number[] = [];
   const deltas: ReturnType<typeof readDelta>[] = [];
   for (let i = 0; i < count; i++) {
@@ -46,7 +44,7 @@ function fixture(count = 1) {
     },
     input: vi.fn(), close: vi.fn(), ack: vi.fn(), resize: vi.fn(),
   }));
-  return { app, sent, opened, pty, deltas };
+  return { app, sent, opened, pty, deltas, carrier };
 }
 
 const request = { backend: "codex" as const, threadId: "thread", cols: 80, rows: 24 };
@@ -101,4 +99,42 @@ it("publishes changed profile grants even when name and status are unchanged", (
   publisher.change({ ...initial, domainProfiles: new Map([[1, 2]]) });
   publisher.flush();
   expect(publisher.snapshot().peers.get("a")?.domainProfiles.get(1)).toBe(2);
+});
+
+it.each([1, 2, 4])("cancels pending directory flushes for %i sessions on teardown", count => {
+  const { app, deltas } = fixture(count);
+  const baseline = vi.getTimerCount();
+  for (let i = 0; i < count; i++) app.update("target_" + i, [row("a")]);
+  expect(vi.getTimerCount() - baseline).toBe(count);
+  app.dispose();
+  expect(vi.getTimerCount()).toBe(0);
+  vi.advanceTimersByTime(100);
+  expect(deltas).toEqual([]);
+});
+
+it.each([2, 3, 4, 5])("allows a clean restart after a collision on lane %i", lane => {
+  const policy = new ProductionPolicy();
+  const release = policy.registerPwf3LaneHandler(lane, async () => {});
+  expect(() => fixture(0, policy)).toThrow();
+  expect(() => policy.registerPwf3LaneHandler(lane, async () => {})).toThrow();
+  release();
+  expect(() => fixture(0, policy)).not.toThrow();
+});
+
+it("ignores late gateway readiness after disposal and preserves replacement handlers", () => {
+  const policy = new ProductionPolicy();
+  const { app, carrier } = fixture(0, policy);
+  const ready = carrier.ready!;
+  app.dispose();
+  const replacement = fixture(0, policy);
+  const approval = { consumeCode: () => "code", approve: async () => false };
+  policy.approval = approval;
+  const close = vi.fn();
+  const session = { close, sessionBindingId: Buffer.alloc(32), peer: "late", signal: new AbortController().signal } as unknown as Session;
+  expect(() => carrier.adaptClient!(session, { onEnvelope: vi.fn() })).toThrow("Application disposed");
+  ready(session);
+  expect(close).toHaveBeenCalledOnce();
+  app.dispose();
+  expect(policy.gatewayReady).toBe(true);
+  replacement.app.dispose();
 });
