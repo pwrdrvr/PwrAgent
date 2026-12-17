@@ -1,5 +1,8 @@
+import { collections, detail, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
-import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { projectNavigationQuery, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
 import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
@@ -34,6 +37,7 @@ export interface AuthorizedInventory {
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
     signal: AbortSignal): Promise<NavigationSelectedDetailResponse["collectionPage"]>;
+  authorizeDetail?(): void;
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
@@ -72,11 +76,12 @@ type Projection = Pwf3CollectionProjection;
 // several viewers share an immutable owner index.
 type Observation = {
   list?: Projection;
+  lenses?: Map<string, Projection>;
   pendingList?: { controller: AbortController; result: Promise<Projection>; readers: number };
   threads?: Map<string, NavigationThreadSummary>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
-  externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
+  externalKeys: WeakMap<NavigationThreadSummary, Map<Id | "summary", symbol>>;
 };
 const observations = new WeakMap<AuthorizedInventory, WeakMap<NavigationQueryIndex, Observation>>();
 
@@ -151,21 +156,128 @@ function readThreadList(observation: Observation, signal: AbortSignal, build: (s
   });
 }
 
+function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryIndex, { backend, threadId: key }: ThreadKey) {
+  if (!isAppServerBackendKind(backend)) return unavailable();
+  const { threads } = index;
+  const observation = observationFor(owner, index);
+  const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
+  const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
+  if (thread.source !== backend || thread.id !== key) return unavailable();
+  return thread;
+}
+
+export async function describeThread(owner: AuthorizedInventory, request: DescribeRequest,
+  snapshot: DescribeResult["snapshot"], signal: AbortSignal): Promise<DescribeResult> {
+  signal.throwIfAborted();
+  owner.authorizeDetail?.();
+  const index = await owner.index(signal);
+  signal.throwIfAborted();
+  const thread = authorizedThread(owner, index, request.thread);
+  // A header is a view-only read even on selection. Never resume a provider
+  // or expose workspace paths without an independently authorized Git read.
+  const header: DescribeResult["header"] = {
+    threadId: thread.id,
+    ...(thread.model && { model: thread.model }),
+    ...(thread.executionMode && { executionMode: thread.executionMode }),
+    ...(thread.threadStatus && { providerState: thread.threadStatus }),
+    workspaceCount: thread.linkedDirectories.length,
+    inline: [],
+    manifest: new Map(),
+  };
+  if (owner.queue) {
+    const queue = queueProjection(owner, thread, snapshot.seq, signal);
+    header.manifest.set(Id.THREAD_QUEUE, { count: queue.length, rev: queue.revision });
+  }
+  const result = { thread: request.thread, header, snapshot };
+  encodeValue(detail, result);
+  return result;
+}
+
+function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSummary, seq: bigint, signal: AbortSignal) {
+  const rows = new BoundedRows();
+  const anchors = new Map<string, number>();
+  for (const entry of owner.queue?.(thread) ?? thread.queuedTurns ?? []) {
+    signal.throwIfAborted();
+    const { queueEntryId, origin, displayText, createdAt, position, paused } = entry;
+    const fields = { queueEntryId, origin, displayText, createdAtMs: BigInt(createdAt), position, paused: !!paused };
+    const digest = revision(encodeCbor(tuple(queueEntryId, origin, displayText, createdAt, position, !!paused)));
+    anchors.set(queueEntryId, rows.values.length);
+    rows.add(encodeValue(collections[Id.THREAD_QUEUE].item, { ...fields, revision: digest.subarray(0, 16) }));
+  }
+  return projectCollection(rows.values, seq, anchors);
+}
+
+function queueThread(scope: DetCbor) {
+  try {
+    const value = decodeValue(collections[Id.THREAD_QUEUE].scope, scope);
+    if (value.kind === "summary") return value.thread;
+  } catch (error) {
+    if (!(error instanceof SchemaError)) throw error;
+  }
+  throw Object.assign(new Error("Expected queue summary"), { code: WireErrorCode.ERR_INVALID_REQUEST });
+}
+
+export function listSelector(scope: DetCbor) {
+  try {
+    const value = decodeValue(collections[Id.THREAD_LIST].scope, scope);
+    if (value.projection === "full" && value.kind === "exact") return value;
+    if (value.projection === "full" && value.kind === "lens") {
+      const { lensId, filter, attentionLease } = value.selector;
+      if ((lensId === "inbox" || lensId === "recents" || lensId === "attention")
+        && (filter === undefined || filter === "pinned" || filter === "unpinned")
+        && attentionLease === undefined) {
+        return { kind: "lens" as const, lens: lensId, roots: filter } as const;
+      }
+    }
+  } catch (error) {
+    if (error instanceof SchemaError) return unavailable();
+    throw error;
+  }
+  throw Object.assign(new Error("Unsupported thread list selector"), { code: WireErrorCode.ERR_INVALID_REQUEST });
+}
+
+function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, list: Projection,
+  selector: ReturnType<typeof listSelector>, seq: bigint) {
+  const observation = observationFor(owner, index);
+  const cache = observation.lenses ??= new Map();
+  const key = selector.kind === "lens" ? selector.lens + "/" + selector.roots : undefined;
+  const prior = key && cache.get(key);
+  if (prior) return { ...prior, seq };
+  const threads = selector.kind === "exact" ? [authorizedThread(owner, index, selector.selector)]
+    : projectNavigationQuery({ index, request: { protocol: 2, consumer: "main-sidebar", query: selector } })
+      .entries.map(({ row }) => row);
+  const anchors = new Map<string, number>();
+  const rows = threads.map(thread => {
+    const id = threadListAnchor(thread.source, thread.id);
+    const position = list.anchor?.(id) ?? unavailable();
+    return { id, item: list.row(position).item ?? unavailable() };
+  });
+  if (selector.kind === "lens" && selector.lens === "attention") {
+    const rank = (item: DetCbor) => item instanceof Map ? Number(item.get(7)) : 0;
+    rows.sort((a, b) => rank(b.item) - rank(a.item));
+  }
+  const result = projectCollection(rows.map(({ id, item }, i) => {
+    anchors.set(id, i);
+    return item;
+  }), seq, anchors);
+  if (key) cache.set(key, result);
+  return result;
+}
+
 export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
   const { collection_id: id, scope_params: scope } = request;
   signal.throwIfAborted();
-  if (unsupportedInventoryScope(request)) return unavailable();
+  const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
+  if (!selector && unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
   const index = await owner.index(signal);
   signal.throwIfAborted();
   const { threads, directories } = index;
   if (id === Id.THREAD_LIST) {
     const observation = observationFor(owner, index);
-    const prior = observation.list;
-    if (prior) return { ...prior, seq };
-    const projection = await readThreadList(observation, signal, buildList);
+    const projection = observation.list ?? await readThreadList(observation, signal, buildList);
     signal.throwIfAborted();
-    return { ...projection, seq };
+    return selector ? selectList(owner, index, projection, selector, seq) : { ...projection, seq };
   }
 
   async function buildList(sharedSignal: AbortSignal) {
@@ -217,22 +329,23 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   }
   // Thread scopes use {1: thread_id, 2: backend}, Git scopes {1: dir_id}.
   if (!(scope instanceof Map)) return unavailable();
-  const key = scope.get(1);
+  // Retain the pre-freeze flat ThreadKey for existing collection clients.
+  const summary = id === Id.THREAD_QUEUE && typeof scope.get(1) !== "string" ? queueThread(scope) : undefined;
+  const key = summary?.threadId ?? scope.get(1);
   if (id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS) {
     if (scope.size !== 1) return unavailable();
     return gitProjection(index, key, id, seq);
   }
   if (scope.size !== 2) return unavailable();
-  const backend = scope.get(2);
+  const backend = summary?.backend ?? scope.get(2);
   if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof key !== "string") return unavailable();
   const observation = observationFor(owner, index);
-  const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
-  const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
-  if (thread.source !== backend || thread.id !== key) return unavailable();
+  const thread = authorizedThread(owner, index, { backend, threadId: key });
   // Todos and dependencies can advance independently of the index. Start a
   // fresh observation on every initial read. Continuations use its snapshot;
   // the service authenticates the cursor against its revision before paging.
   const retained = detailCollections[id as keyof typeof detailCollections];
+  if (id === Id.THREAD_QUEUE) owner.authorizeDetail?.();
   const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.THREAD_QUEUE || id === Id.SCHEDULED_ACTIONS
     || retained !== undefined && owner.detailPage !== undefined;
   if (external) {
@@ -241,14 +354,15 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       keys = new Map();
       observation.externalKeys.set(thread, keys);
     }
-    const cacheKey = keys.get(id) ?? Symbol();
-    keys.set(id, cacheKey);
+    const variant = summary ? "summary" : id;
+    const cacheKey = keys.get(variant) ?? Symbol();
+    keys.set(variant, cacheKey);
     if (request.cursor) {
       const snapshot = readRetainedProjection(cacheKey);
       if (!snapshot) throw Object.assign(new Error("Collection snapshot expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
       return { ...snapshot, seq };
     }
-    const snapshot = retained && owner.detailPage
+    const snapshot = summary ? queueProjection(owner, thread, seq, signal) : retained && owner.detailPage
       ? await projectRetainedDetail(owner.detailPage, thread, retained, seq, signal)
       : await projectScoped(owner, thread, id, seq, observation, index, signal);
     signal.throwIfAborted();

@@ -1,12 +1,20 @@
+import { DescribeRpc, type RelayDescribe } from "./pwf3-describe-rpc";
+import type { DescribeRequest } from "../../shared/pwf3-navigation";
+import { describe } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { listSelector } from "../app-server/pwf3-owner-projections";
+import { body, readRequest, record, responseMap, uint } from "@pwragent/federation/pwf3-navigation/wire";
+import { denied } from "@pwragent/federation/pwf3-navigation/policy";
+import { failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
 import { CollectionRpc, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
 import { guardMutation, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
-import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
+import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { applyPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
-import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationQueryError } from "../app-server/navigation-query-store";
@@ -26,6 +34,7 @@ function directoryProjection(publisher: PeerDirectoryPublisher) {
 
 export class Pwf3NavigationBridge {
   readonly events: EventStream;
+  private readonly descriptions: DescribeRpc;
   private readonly rpc: CollectionRpc;
   private recovering?: Promise<void>;
   private unsubscribe?: () => void;
@@ -33,6 +42,7 @@ export class Pwf3NavigationBridge {
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
     private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher) {
+    this.descriptions = new DescribeRpc(session, nextId);
     this.rpc = new CollectionRpc(nextId);
     this.events = new EventStream(session, async (request, signal) => {
       if (!session.peer) throw new Error("Unauthenticated navigation");
@@ -42,10 +52,7 @@ export class Pwf3NavigationBridge {
       });
     });
     if (publisher) {
-      this.unsubscribe = publisher.subscribe(payload => {
-        session.sendPeerDirDelta(payload);
-        this.events.publishCollection(Id.PEER_DIRECTORY, publisher.currentSeq, [payload]);
-      });
+      this.unsubscribe = publisher.subscribe(payload => session.sendPeerDirDelta(payload));
     }
   }
 
@@ -58,6 +65,7 @@ export class Pwf3NavigationBridge {
   }
 
   dispose() {
+    this.descriptions.close();
     this.rpc.close(this.session.closeCode);
     this.unsubscribe?.();
   }
@@ -74,7 +82,24 @@ export class Pwf3NavigationBridge {
     return this.rpc.read(this.session, request, budget, signal, route);
   }
 
-  async handle(frame: Pwf3Frame, signal: AbortSignal, relay?: RelayRead) {
+  describe(request: DescribeRequest, budget: number, signal: AbortSignal, route?: CollectionRoute) {
+    return this.descriptions.read(request, budget, signal, route);
+  }
+
+  async serveDescription(peer: string | undefined, request: DescribeRequest, signal: AbortSignal, owner = this.owner) {
+    if (!peer) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+    try {
+      const value = await this.pool.readPwf3(peer,
+        { collection_id: Id.THREAD_LIST, scope_params: encodeValue(describe, request) }, signal,
+        ({ signal: admitted }) => owner.describe(request, admitted));
+      return { ok: true as const, value };
+    } catch (error) {
+      if (error instanceof NavigationQueryError && error.code === "navigation_busy") return failure(WireErrorCode.ERR_OVERLOADED_BUSY);
+      throw error;
+    }
+  }
+
+  async handle(frame: Pwf3Frame, signal: AbortSignal, relay?: RelayRead, relayDescribe?: RelayDescribe) {
     if (frame.lane === 3) {
       await this.events.handle(frame, signal);
       return true;
@@ -97,7 +122,51 @@ export class Pwf3NavigationBridge {
       }
       return true;
     }
+    if (await this.descriptions.handle(frame, signal,
+      request => this.serveDescription(this.session.peer, request, signal), relayDescribe)) return true;
+    if (frame.lane === 2 && frame.frameType === 1 && await this.scopedList(frame, signal, relay)) return true;
     return this.rpc.handle(this.session, frame, signal, this.serve(this.session.peer), relay);
+  }
+
+  // The original CollectionRpc accepts only null inventory scopes. Admit
+  // registered list selectors here, before the unscoped dispatch.
+  private async scopedList(frame: Pwf3Frame, signal: AbortSignal, relay?: RelayRead) {
+    const envelope = body(frame.payload);
+    const routed = envelope.get(1) === "relay.collection.read";
+    if (!routed && envelope.get(1) !== "collection.read") return false;
+    const params = envelope.get(3);
+    if (!(params instanceof Map) || params.get(1) !== Id.THREAD_LIST || params.get(2) === null) return false;
+    let result: Pwf3IpcResult<CollectionResponse>;
+    let page: Uint8Array | undefined;
+    try {
+      const request = readRequest(params);
+      listSelector(request.scope_params);
+      const code = denied(this.session, Id.THREAD_LIST);
+      const capture = (bytes: Uint8Array) => { page = bytes; };
+      const target = params.get(9);
+      const path = params.get(10);
+      if (code) result = failure(code);
+      else if (request.known_baseline || [...record(params).keys()].some(k => k > (routed ? 10 : 8))) {
+        result = failure(WireErrorCode.ERR_INVALID_REQUEST);
+      } else if (!routed) result = await this.serve(this.session.peer)(request, signal, capture);
+      else if (relay && typeof target === "string" && target && Array.isArray(path)
+        && path.length > 0 && path.length <= 8 && path.every(p => typeof p === "string" && p.length > 0)) {
+        result = await relay({ target, path }, uint(envelope.get(2)), request, signal, capture);
+      } else result = failure(WireErrorCode.ERR_INVALID_REQUEST);
+      const revoked = denied(this.session, Id.THREAD_LIST);
+      if (revoked) result = failure(revoked);
+    } catch (error) {
+      const code = error instanceof Error && "code" in error && typeof error.code === "number"
+        && Object.hasOwn(wireRetryable, error.code) ? error.code as WireErrorCode : undefined;
+      result = failure(code ?? (error instanceof RangeError ? WireErrorCode.ERR_INVALID_REQUEST : WireErrorCode.ERR_INTERNAL));
+    }
+    if (!signal.aborted) {
+      this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
+        payload: !result.ok ? encodeWireError(result.error)
+          : page && result.value.kind === "Page" ? Buffer.concat([Buffer.from([0xa1, 1]), page])
+          : fields(responseMap(result.value)) });
+    }
+    return true;
   }
 
   serve(peer: string | undefined, owner?: LiveCollections): Read {

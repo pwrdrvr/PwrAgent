@@ -1,6 +1,7 @@
 import { remainingBudget, StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
-import type { RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
+import type { RelayDescribe } from "./pwf3-describe-rpc";
+import type { CollectionRoute, RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
@@ -11,7 +12,7 @@ import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-co
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { readPwf3DetailPage, readPwf3Queue, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
-import { Pwf3CoreFeature, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
@@ -80,7 +81,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!state || session.signal.aborted) throw new Error("Inactive federation session");
     return state;
   };
-  const relay = (session: Session, started: number): RelayRead => async ({ target, path }, budget, request, signal, page) => {
+  async function forward<T>(session: Session, started: number, { target, path }: CollectionRoute, budget: number,
+    requiresDetail: boolean, serve: (navigation: Pwf3NavigationBridge, source: string, owner: LiveCollections) => Promise<Pwf3IpcResult<T>>,
+    send: (next: Session, remaining: number, route: CollectionRoute) => Promise<Pwf3IpcResult<T>>) {
     const routing = host.routing;
     const from = session.peer!;
     const source = path[0];
@@ -93,7 +96,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     }
     const authorize = () => host.full(from) && host.full(source) && routing.source(source, from);
     const authorized = authorize();
-    if (!authorized || !authorized.includes("thread_navigation")) {
+    if (!authorized || !authorized.includes("thread_navigation") || requiresDetail && !authorized.includes("thread_detail")) {
       viewers.delete(source);
       return reject();
     }
@@ -101,10 +104,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const capabilities = [...grants];
     const stillAuthorized = () => {
       const current = authorize();
-      if (!current) return false;
+      if (!current || routing.revoked(source) || routing.revoked(from) || routing.revoked(target)
+        || byPeer.get(from) !== session) return false;
       const granted = new Set(current);
       return capabilities.every(cap => granted.has(cap));
     };
+    if (!remainingBudget(started, budget)) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
     if (target === routing.local) {
       // LiveCollections owns the observation identity used by list and detail cursors.
       // Reauthorize every read and never reuse snapshots across grant changes.
@@ -117,23 +122,35 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       viewers.delete(source);
       viewers.set(source, viewer);
       if (viewers.size > maxRelayViewers) viewers.delete(viewers.keys().next().value!);
-      const result = await navigation.serve(source, viewer.owner)(request, signal, page);
+      const result = await serve(navigation, source, viewer.owner);
       if (stillAuthorized()) return result;
       if (viewers.get(source) === viewer) viewers.delete(source);
       return reject();
     }
     if (path.length >= 8) return reject();
     const hop = routing.next(target);
-    if (!hop || path.includes(hop) || !host.full(hop) || !host.full(target)) return reject();
+    if (!hop || routing.revoked(hop) || path.includes(hop) || !host.full(hop) || !host.full(target)) return reject();
     const next = byPeer.get(hop);
     if (!next) return failure(WireErrorCode.ERR_UPGRADE_REQUIRED);
-    const code = denied(next, request.collection_id);
-    if (code) return failure(code);
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
-    const result = await get(next).navigation.read(request, remaining, signal, { target, path: [...path, routing.local] });
-    return stillAuthorized() && byPeer.get(hop) === next ? result : reject();
-  };
+    const result = await send(next, remaining, { target, path: [...path, routing.local] });
+    return stillAuthorized() && byPeer.get(hop) === next && routing.next(target) === hop
+      && host.full(hop) && host.full(target) && !routing.revoked(hop) ? result : reject();
+  }
+
+  const relay = (session: Session, started: number): RelayRead => (route, budget, request, signal, page) =>
+    forward(session, started, route, budget, request.collection_id === Pwf3CollectionId.THREAD_QUEUE,
+      async (navigation, source, owner) => navigation.serve(source, owner)(request, signal, page),
+      async (next, remaining, onward) => {
+        const code = denied(next, request.collection_id);
+        return code ? failure(code) : get(next).navigation.read(request, remaining, signal, onward);
+      });
+
+  const relayDescribe = (session: Session, started: number): RelayDescribe => (route, budget, request, signal) =>
+    forward(session, started, route, budget, true,
+      (navigation, source, owner) => navigation.serveDescription(source, request, signal, owner),
+      (next, remaining, onward) => get(next).navigation.describe(request, remaining, signal, onward));
 
   const realtime = new StreamRelay({
     routing: host.routing,
@@ -161,7 +178,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const started = performance.now();
     const { link, navigation, legacy } = get(session);
     if (await realtime.handle(session, frame, signal)) return;
-    if (!await navigation.handle(frame, signal, relay(session, started)) && (!legacy || !await link.handle(frame, signal))) {
+    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (!legacy || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
   });
@@ -277,9 +294,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }, (session, frame) => realtime.forward(session, frame));
 
   function collections(peer: string, capabilities: FederationCapability[] | undefined,
-    inventory: () => ReturnType<typeof entry>[], revisions?: CollectionRevisions) {
+    inventory: () => ReturnType<typeof entry>[], revisions?: CollectionRevisions, upstream?: boolean) {
     const requireCapability = (capability: FederationCapability) => {
-      if (!host.full(peer) || !capabilities?.includes(capability)) {
+      if (host.routing?.revoked(peer)) {
+        throw Object.assign(new Error("Peer revoked"), { code: WireErrorCode.ERR_PEER_REVOKED });
+      }
+      if (!host.full(peer) || !capabilities?.includes(capability)
+        || upstream !== undefined && !host.capabilities(peer, upstream)?.includes(capability)) {
         throw Object.assign(new Error("Collection access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
       }
     };
@@ -288,7 +309,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       index: async signal => {
         signal.throwIfAborted();
         requireCapability("thread_navigation");
-        return loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true });
+        const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
+        requireCapability("thread_navigation");
+        return index;
       },
       origin: (backend, id) => origins.get(backend, id),
       peers: inventory,
@@ -304,6 +327,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("thread_detail");
         return readPwf3DetailPage(thread, name, cursor, signal);
       },
+      authorizeDetail: () => requireCapability("thread_detail"),
       queue: thread => {
         requireCapability("thread_detail");
         return readPwf3Queue(thread);
@@ -326,7 +350,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
-    const owner = collections(peer, capabilities, inventory);
+    const owner = collections(peer, capabilities, inventory, undefined, !!callbacks);
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,
@@ -419,10 +443,20 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const session = hop && byPeer.get(hop);
       if (!routing || !session) return;
       const { navigation } = get(session);
-      return { read: (request: Parameters<typeof navigation.read>[0], budget: number, signal: AbortSignal) =>
-        host.full(hop) && host.full(peer)
-          ? navigation.read(request, budget, signal, { target: peer, path: [routing.local] })
-          : Promise.resolve(failure(WireErrorCode.ERR_SCOPE_DENIED)) };
+      const route = { target: peer, path: [routing.local] };
+      const allowed = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer)
+        && routing.next(peer) === hop && byPeer.get(hop) === session;
+      async function guarded<T>(read: () => Promise<Pwf3IpcResult<T>>) {
+        if (!allowed()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+        const result = await read();
+        return allowed() ? result : failure(WireErrorCode.ERR_SCOPE_DENIED);
+      }
+      return {
+        describe: (request: Parameters<typeof navigation.describe>[0], budget: number, signal: AbortSignal) =>
+          guarded(() => navigation.describe(request, budget, signal, route)),
+        read: (request: Parameters<typeof navigation.read>[0], budget: number, signal: AbortSignal) =>
+          guarded(() => navigation.read(request, budget, signal, route)),
+      };
     },
     navigation(peer: string) {
       const session = byPeer.get(peer);
