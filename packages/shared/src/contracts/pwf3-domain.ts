@@ -1,4 +1,10 @@
 import type { AppServerBackendKind } from "./normalized-app-server";
+import { buildThreadIdentityKey } from "./navigation";
+
+// Thread-list anchor_id uses the same composite identity as navigation lookups.
+export function threadListAnchor(backend: AppServerBackendKind, threadId: string) {
+  return buildThreadIdentityKey(backend, threadId);
+}
 
 // Domain values before integer-key CBOR encoding. Revisions are binary, u64s bigint.
 export type ThreadIndexRow = {

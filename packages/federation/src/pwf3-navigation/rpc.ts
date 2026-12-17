@@ -1,7 +1,7 @@
 import {
-  Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  Pwf3CoreFeature, unsupportedInventoryScope, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
-import { decodeCollectionResponse } from "../pwf3/budget-encoder";
+import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
@@ -82,18 +82,6 @@ export class CollectionRpc {
           finish(failure());
           return true;
         }
-        // The shared decoder predates optional total_hint on Delta (§8.2).
-        if (result.ok && result.value.kind === "Delta") {
-          const total = body(bytes).get(8);
-          if (total !== undefined) {
-            try {
-              Object.assign(result.value, { total_hint: uint(total) });
-            } catch {
-              finish(failure());
-              return true;
-            }
-          }
-        }
         finish(result);
       }
       return true;
@@ -109,6 +97,7 @@ export class CollectionRpc {
       const code = denied(session, request.collection_id);
       const capture = (bytes: Uint8Array) => { page = bytes; };
       if (code) result = failure(code);
+      else if (unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else if (routed) {
         const params = record(envelope.get(3));
         const target = params.get(9);
@@ -120,6 +109,8 @@ export class CollectionRpc {
           result = await relay({ target, path }, uint(envelope.get(2)), request, signal, capture);
         }
       } else result = await read(request, signal, capture);
+      if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
+        && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
       const revoked = denied(session, request.collection_id);
       if (revoked) result = failure(revoked);
     } catch (error) {
