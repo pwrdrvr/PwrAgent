@@ -360,7 +360,11 @@ export class WorkflowService {
         workflowCheck(await event.canAdmit() && sameSelection(this.selected(event), match), "review binding");
         return this.host.callScriptTool(actor, name, args, signal);
       },
-      deliver: async feedback => { await this.dispatchForge({ ...event, feedback }); },
+      deliver: async feedback => {
+        // Only acknowledge a durable run (including a duplicate). If the
+        // owner or PR moved during admission, let the next scan try again.
+        workflowCheck(await this.dispatchForge({ ...event, feedback }), "review admission");
+      },
     });
   }
 

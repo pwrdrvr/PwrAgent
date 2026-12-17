@@ -108,3 +108,43 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
     vi.unstubAllEnvs();
   }
 });
+
+it("retains a feedback revision when the PR changes while admitting the run", async () => {
+  let now = 1000;
+  const time = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const match = {
+    actor, slug: "screen", version: 1, revision: 1, since: 1, values: {},
+    binding: { ...binding, event: "pr-review" as const },
+  };
+  const host = {
+    resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({ name: "Agent" }),
+    callScriptTool: async (_actor: unknown, name: string) => name === "list_issue_comments" ? { comments: [
+      { id: 14, createdAt: new Date(100).toISOString(), body: { text: "sample feedback" } },
+    ] } : { reviews: [], threads: [] },
+  } as unknown as DesktopBackendRegistry;
+  const store = { setup: { matchForge: () => match } } as unknown as WorkflowGraphStore;
+  const owner = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, store, {} as ScriptService);
+  const event: ForgeDelivery = {
+    canAdmit: async () => true, match,
+    context: { event: "pr-review", owner: actor, project: "/b/repo", prKey: "github.com/org/repo#8",
+      repository: { host: "github.com", provider: "github", owner: "org", repo: "repo" } },
+    pr: { provider: "github.com", number: 8, org: "org", repo: "repo", state: "failing",
+      url: "https://github.com/org/repo/pull/8", headSha: "a".repeat(40), lifecycleState: "open" },
+  };
+  const dispatch = vi.spyOn(owner, "dispatchForge").mockResolvedValueOnce(undefined)
+    .mockResolvedValue({ id: "admitted-by-another-owner", duplicate: true });
+  try {
+    await owner.observeFeedback(event);
+    expect(dispatch).toHaveBeenCalledOnce();
+    now += 300001;
+    await owner.observeFeedback({ ...event, pr: { ...event.pr, headSha: "b".repeat(40) } });
+    now += 300001;
+    await owner.observeFeedback(event);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls[1]![0].feedback).toEqual(dispatch.mock.calls[0]![0].feedback);
+  } finally {
+    owner.stop();
+    time.mockRestore();
+  }
+});
