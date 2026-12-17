@@ -1,8 +1,8 @@
 import type { AppServerLocalFileInputItem, AppServerTextInputItem, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, rm, rmdir, utimes } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rm, rmdir, utimes } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { resolveActiveProfilePath } from "../profile";
@@ -78,10 +78,34 @@ export async function prepareThreadFiles(
   return result;
 }
 
-export async function createInboxDirectory(root = threadInboxRoot()): Promise<string> {
+const inboxName = /^in-(?:[A-Za-z0-9]{6}|[a-f0-9]{16}-(\d{1,10}))$/u;
+const maxInboxBytes = 1024 ** 3;
+const maxInboxDirectories = 1024;
+
+// Publish the reservation before counting so concurrent profile owners see
+// each other's pending writes. A crash leaves an ordinary sweepable directory.
+export async function createInboxDirectory(bytes: number, root = threadInboxRoot()): Promise<string> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   if (!(await lstat(root)).isDirectory()) throw new Error("Invalid thread inbox.");
-  return await mkdtemp(path.join(root, "in-"));
+  const directory = path.join(root, `in-${randomBytes(8).toString("hex")}-${bytes}`);
+  await mkdir(directory, { mode: 0o700 });
+  try {
+    let count = 0;
+    let reserved = 0;
+    for (const name of await readdir(root)) {
+      const match = inboxName.exec(name);
+      if (!match) continue;
+      // Older inbox names have no size. Charge one maximum batch.
+      reserved += match[1] === undefined ? MAX_TURN_INPUT_ATTACHMENT_BYTES : Number(match[1]);
+      if (++count > maxInboxDirectories || reserved > maxInboxBytes) {
+        throw new Error("Thread inbox storage budget exhausted. Move claimed files or wait for cleanup.");
+      }
+    }
+    return directory;
+  } catch (error) {
+    await rmdir(directory);
+    throw error;
+  }
 }
 
 export async function stageThreadFiles(
@@ -90,9 +114,9 @@ export async function stageThreadFiles(
   root = threadInboxRoot(),
 ): Promise<string> {
   const sources = await prepareThreadFiles(files, access);
-  const directory = await createInboxDirectory(root);
+  let remaining = sources.reduce((sum, source) => sum + source.sizeBytes!, 0);
+  const directory = await createInboxDirectory(remaining, root);
   const manifest = [];
-  let remaining = MAX_TURN_INPUT_ATTACHMENT_BYTES;
   try {
     for (const source of sources) {
       const destination = path.join(directory, source.name!);
@@ -147,11 +171,11 @@ export async function sweepThreadInbox(
   for (const entry of queued()) {
     for (const item of entry.input) {
       if (item.type !== "text" || !item.text?.includes("thread-inbox")) continue;
-      for (const match of item.text.matchAll(/in-[A-Za-z0-9]{6}(?=[/\\])/gu)) pending.add(match[0]);
+      for (const match of item.text.matchAll(/in-(?:[A-Za-z0-9]{6}|[a-f0-9]{16}-\d{1,10})(?=[/\\])/gu)) pending.add(match[0]);
     }
   }
   for (const entry of entries) {
-    if (!entry.isDirectory() || !/^in-[A-Za-z0-9]{6}$/u.test(entry.name)) continue;
+    if (!entry.isDirectory() || !inboxName.test(entry.name)) continue;
     const directory = path.join(root, entry.name);
     const info = await lstat(directory).catch(() => undefined);
     if (!info?.isDirectory() || info.mtimeMs > now - 60 * 60 * 1000) continue;

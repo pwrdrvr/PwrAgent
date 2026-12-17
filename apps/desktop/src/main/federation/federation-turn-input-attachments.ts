@@ -63,6 +63,8 @@ type IncomingTransferMetadata = {
 
 type IncomingTransfer = {
   chunks: Map<number, Buffer>;
+  expiresAt?: number;
+  chunkDigests?: Map<number, string>;
   completion: Promise<StagedTurnInputAttachment>;
   metadata?: IncomingTransferMetadata;
   receivedBytes: number;
@@ -327,7 +329,13 @@ export class FederationTurnInputAttachmentReceiver {
     }
     // A completed inbox file may already have been claimed. A repeated
     // chunk must never recreate the file or replace the original receipt.
-    if (transfer.settled) return;
+    if (transfer.settled) {
+      if (transfer.chunkDigests && transfer.chunkDigests.get(envelope.chunkIndex)
+        !== createHash("sha256").update(envelope.data).digest("hex")) {
+        throw new Error("Federation blob chunk was replayed with different bytes.");
+      }
+      return;
+    }
     transfer.metadata ??= metadata;
 
     const previous = transfer.chunks.get(envelope.chunkIndex);
@@ -371,6 +379,13 @@ export class FederationTurnInputAttachmentReceiver {
         metadata,
         transfer.chunks,
       );
+      if (metadata.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)) {
+        transfer.expiresAt = (this.options.now ?? Date.now)() + FEDERATION_BLOB_COMPLETED_RETENTION_MS;
+        transfer.chunkDigests = new Map();
+        for (const [index, bytes] of transfer.chunks) {
+          transfer.chunkDigests.set(index, createHash("sha256").update(bytes).digest("hex"));
+        }
+      }
       this.settleTransfer(transfer);
       transfer.resolve(attachment);
       const cleanup = setTimeout(() => {
@@ -402,8 +417,9 @@ export class FederationTurnInputAttachmentReceiver {
           // The PWF3 bulk commit barrier runs before the turn RPC. Never
           // create a waiter for a missing, expired or foreign inbox file.
           const transfer = this.transfers.get(key);
-          if (!transfer?.settled || !transfer.metadata) {
-            throw new Error("Thread file unavailable.");
+          if (!transfer?.settled || !transfer.metadata || transfer.expiresAt === undefined
+            || transfer.expiresAt <= (this.options.now ?? Date.now)()) {
+            throw new Error("Thread file unavailable. Retransmit the files with fresh transfer IDs.");
           }
           const { totalSize, sha256 } = transfer.metadata;
           const attachment = await transfer.completion;
@@ -535,7 +551,7 @@ export class FederationTurnInputAttachmentReceiver {
     }
 
     if (metadata.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX)) {
-      const directory = await createInboxDirectory();
+      const directory = await createInboxDirectory(data.length);
       const name = sanitizeTurnAttachmentName(metadata.name);
       const filePath = path.join(directory, name);
       try {

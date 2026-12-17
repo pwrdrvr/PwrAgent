@@ -513,7 +513,7 @@ it("delivers verified PWF3 files by reference, checking input type and peer iden
     const file = JSON.parse(manifest[i]!) as { bytes: number; sha256: string; path: string };
     expect(file.bytes).toBe(bytes.length);
     expect(file.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
-    expect(path.basename(path.dirname(file.path))).toMatch(/^in-[a-zA-Z0-9]{6}$/);
+    expect(path.basename(path.dirname(file.path))).toMatch(/^in-[a-f0-9]{16}-\d+$/);
     expect((await readFile(file.path)).equals(bytes)).toBe(true);
   }
   expect(await receiver.resolveInput(wire, "sender")).toEqual(input);
@@ -562,8 +562,25 @@ it("thread inbox rejects conflicting replays without losing the original publica
   } finally {
     await writing;
   }
+  await receiver.receive(chunk, "sender");
+  await expect(receiver.receive({ ...chunk, data: Uint8Array.of(2) }, "sender")).rejects.toThrow(/different bytes/);
   await expect(receiver.resolveInput([
     { type: "text", text: "Review" },
     { type: "federationBlob", transferId: chunk.transferId },
   ], "sender")).resolves.toMatchObject([{ type: "text", text: expect.stringContaining(chunk.sha256) }]);
+});
+
+it("expires a receipt independently of timer scheduling and accepts a fresh transfer", async () => {
+  await createTestRoot();
+  let now = 0;
+  const receiver = new FederationTurnInputAttachmentReceiver({ now: () => now });
+  const resolve = (transferId: string) => receiver.resolveInput([
+    { type: "text", text: "Review" },
+    { type: "federationBlob", transferId },
+  ], "sender");
+  await receiver.receive(inboxChunk(1), "sender");
+  now = 600_000;
+  await expect(resolve(inboxChunk(1).transferId)).rejects.toThrow(/unavailable/);
+  await receiver.receive(inboxChunk(2), "sender");
+  await expect(resolve(inboxChunk(2).transferId)).resolves.toHaveLength(1);
 });

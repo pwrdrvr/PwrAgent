@@ -35,7 +35,7 @@ it("preserves bytes, protects queued files, and expires only the unclaimed copy"
   expect(text).not.toContain("keep indentation");
   expect(text).not.toContain(binary.subarray(0, 32).toString("base64"));
   const [batch] = await readdir(inbox);
-  expect(batch).toMatch(/^in-[a-zA-Z0-9]{6}$/u);
+  expect(batch).toMatch(/^in-[a-f0-9]{16}-\d+$/u);
   const directory = path.join(inbox, batch!);
   for (const [name, bytes] of [["big.py", script], ["data.bin", binary]] as const) {
     const file = path.join(directory, name);
@@ -59,4 +59,16 @@ it("rolls back partial batches on duplicate names or an out-of-workspace file", 
   await symlink(root, path.join(workspace, "link"), "junction");
   await expect(send(["big.py", "link/outside"])).rejects.toThrow(/workspace/u);
   expect(await readdir(inbox)).toEqual([]);
+});
+
+it("admits at most the remaining profile budget across concurrent deliveries", async () => {
+  await mkdir(inbox);
+  const remaining = script.length;
+  await mkdir(path.join(inbox, `in-abcdefab12345678-${1024 ** 3 - remaining}`));
+  const results = await Promise.allSettled([send(["big.py"]), send(["big.py"])]);
+  const accepted = results.filter((result) => result.status === "fulfilled").length;
+  expect(accepted).toBeLessThanOrEqual(1);
+  expect(await readdir(inbox)).toHaveLength(1 + accepted);
+  if (!accepted) await send(["big.py"]);
+  await expect(send(["big.py"])).rejects.toThrow(/budget/);
 });
