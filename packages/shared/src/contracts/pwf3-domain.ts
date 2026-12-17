@@ -1,3 +1,5 @@
+import type { AppServerBackendKind } from "./normalized-app-server";
+
 // Domain values before integer-key CBOR encoding. Revisions are binary, u64s bigint.
 export type ThreadIndexRow = {
   threadId: string;
@@ -16,6 +18,7 @@ export type ThreadIndexRow = {
   queueDepth: number;
   linkOriginId?: string;
   rowRev: Uint8Array;
+  backendId: AppServerBackendKind;
 };
 
 export const collectionNames = [
