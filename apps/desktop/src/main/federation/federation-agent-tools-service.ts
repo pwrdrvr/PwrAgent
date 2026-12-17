@@ -8,6 +8,7 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
 import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
@@ -559,6 +560,20 @@ function ownerModelOption(summary: BackendSummary, model: BackendModelOption): B
     : model;
 }
 
+// A provider can report raw program names even after enrollment expires.
+// Never publish those as available when owner admission would reject them.
+function discoveryModelOption(summary: BackendSummary, model: BackendModelOption): BackendModelOption {
+  const option = ownerModelOption(summary, model);
+  if (!option.availableAccessPrograms) return option;
+  const cyber = summary.kind === "codex" ? modelCyberPrograms(option) : [];
+  if (cyber.length) {
+    return { ...option, availableAccessPrograms: { ...option.availableAccessPrograms, cyber } };
+  }
+  const filtered = { ...option };
+  delete filtered.availableAccessPrograms;
+  return filtered;
+}
+
 /**
  * The providers an instance can start threads on, with exact model IDs. A
  * spoken "Grok 4.7" otherwise has nothing to be matched against, and the model
@@ -582,7 +597,7 @@ async function listInstanceBackends(
             models: models.map((model) => model.id),
             // Labels can carry a version that the launch alias does not. Keep
             // the UI's mapping rather than making callers guess a model ID.
-            modelOptions: models.map((model) => describe(ownerModelOption(summary, model))),
+            modelOptions: models.map((model) => describe(discoveryModelOption(summary, model))),
             ...(defaultModel ? { defaultModel } : {}),
             ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };

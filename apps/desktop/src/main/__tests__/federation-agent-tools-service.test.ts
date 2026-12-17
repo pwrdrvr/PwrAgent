@@ -177,6 +177,34 @@ it("reads shared backend menus once per capability group during discovery", asyn
   expect(await list()).toEqual([["standard", "priority"], ["standard"], ["standard", "priority"], ["standard"]]);
 });
 
+it("withdraws unavailable access programs from discovery when the account loses permission", async () => {
+  const access = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        models: [
+          { id: "sample", availableAccessPrograms: access },
+          { id: "@other/sample", providerId: "other", availableAccessPrograms: access },
+        ],
+      } }] }),
+    })) as never }),
+  });
+  const list = async () => {
+    const result = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    if (!result.ok) throw new Error(result.error.message);
+    return (result.data as ListInstanceProjectsResult).backends?.[0]?.modelOptions
+      ?.map((model) => model.availableAccessPrograms?.cyber ?? []);
+  };
+  expect.soft(await list()).toEqual([["standard", "daybreakBlue"], []]);
+  access.daybreakAvailability = "enrollmentRequired";
+  expect.soft(await list()).toEqual([["standard"], []]);
+  access.daybreakAvailability = "unavailableForModel";
+  expect(await list()).toEqual([["standard"], []]);
+  expect(access.cyber).toEqual(["standard", "daybreakBlue"]);
+});
+
 it("honors owner Fast policy in discovery and before materialization", async () => {
   const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
     threadKeys: [], needsAttentionCount: 0 };
