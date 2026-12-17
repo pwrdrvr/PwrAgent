@@ -1266,7 +1266,7 @@ MIT
 - @slack/logger@5.0.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/socket-mode@3.2.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/types@3.3.1 | https://github.com/slackapi/node-slack-sdk
-- @slack/web-api@8.6.0 | https://github.com/slackapi/node-slack-sdk
+- @slack/web-api@8.7.0 | https://github.com/slackapi/node-slack-sdk
 - @stablelib/base64@1.0.1 | https://github.com/StableLib/stablelib
 - @tiptap/core@3.35.2 | https://github.com/ueberdosis/tiptap
 - @tiptap/extension-blockquote@3.35.2 | https://github.com/ueberdosis/tiptap
@@ -5456,7 +5456,7 @@ Applies to:
 - @slack/logger@5.0.0 (MIT)
 - @slack/socket-mode@3.2.0 (MIT)
 - @slack/types@3.3.1 (MIT)
-- @slack/web-api@8.6.0 (MIT)
+- @slack/web-api@8.7.0 (MIT)
 
 Representative file: @slack/logger@5.0.0/LICENSE
 
