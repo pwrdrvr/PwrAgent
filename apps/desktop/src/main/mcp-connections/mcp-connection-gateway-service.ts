@@ -2828,6 +2828,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setEnabled(connectionId, enabled);
+    this.forgetAccessReport(connectionId);
     if (!enabled) {
       this.cancelAutomaticSignIn(connectionId);
       await this.closeConnectionSessions(connectionId);
@@ -2926,6 +2927,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setToolApproval(connectionId, toolApproval);
+    this.forgetAccessReport(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
 
@@ -2949,6 +2951,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setProjectToolApproval(connectionId, repository, toolApproval);
+    this.forgetAccessReport(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
 
@@ -3006,6 +3009,22 @@ export class McpConnectionGatewayService {
     if (options.revise !== false) {
       this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
     }
+  }
+
+  /**
+   * Whether Settings may read the access report unasked depends on the
+   * switch and on Tool approval, so a change to either drops a report read
+   * under the old settings. The tools and health stay: nothing about the
+   * server changed.
+   */
+  private forgetAccessReport(connectionId: string): void {
+    if (!this.toolInventories.get(connectionId)?.access && !this.toolInventoryReads.has(connectionId)) return;
+    this.toolInventories.delete(connectionId);
+    this.toolInventoryReads.delete(connectionId);
+    this.toolInventoryCacheGenerations.set(
+      connectionId,
+      (this.toolInventoryCacheGenerations.get(connectionId) ?? 0) + 1,
+    );
   }
 
   private evictConnectionToolInventory(connectionId: string): void {

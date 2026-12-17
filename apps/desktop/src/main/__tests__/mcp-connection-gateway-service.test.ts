@@ -1460,6 +1460,28 @@ describe("McpConnectionGatewayService", () => {
         );
       });
 
+      it("follows a change to Tool approval or the switch without a refresh", async () => {
+        const upstream = reportingUpstream([1, 2, 3].map(() => ({ structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } })));
+        const { connection, service } = serviceWith({ upstream });
+        const list = async () => await service.listConnectionTools({ connectionId: connection.id });
+
+        await service.setConnectionToolApproval(connection.id, "prompt");
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionToolApproval(connection.id, "auto");
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported", workspaces: [{ id: "a" }] } });
+
+        await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", "prompt");
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", null);
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported" } });
+
+        await service.setConnectionEnabled(connection.id, false);
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionEnabled(connection.id, true);
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported" } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(3);
+      });
+
       it("forwards an explicit access check through the owner broker", async () => {
         const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
         const { connection, registry, service } = serviceWith({ upstream });

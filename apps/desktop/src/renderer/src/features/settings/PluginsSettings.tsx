@@ -3623,6 +3623,13 @@ function ManagedMcpConnectionRow(props: {
   // local apps and older owners still rely on it.
   const catalogRevision = connection.discovery?.revision;
   const followsRevision = connection.kind === "remote" && catalogRevision !== undefined;
+  // Whether the owner reads the access report unasked follows the switch and
+  // Tool approval; it drops an old report when they change, so read again.
+  const accessSettings = [
+    connection.enabled,
+    connection.toolApproval ?? "auto",
+    ...(connection.projectToolApprovals ?? []).map((entry) => `${entry.repository}=${entry.toolApproval}`),
+  ].join("\n");
   const {
     inventory: fetchedInventory,
     test: testConnection,
@@ -3633,7 +3640,7 @@ function ManagedMcpConnectionRow(props: {
     desktopApi: props.desktopApi,
     // IPC token edits keep the URL and configured state, but update the
     // connection revision. Retire old tests and in-flight reads on save.
-    identity: `${connection.serverUrl}\n${connection.configured}${ipc ? `\n${connection.updatedAt}` : ""}${catalogRevision === undefined ? "" : `\n${catalogRevision}`}`,
+    identity: `${connection.serverUrl}\n${connection.configured}${ipc ? `\n${connection.updatedAt}` : ""}${catalogRevision === undefined ? "" : `\n${catalogRevision}`}\n${accessSettings}`,
     listable,
     // Opening a session can consume a ticket approved in the native app.
     // Only an explicit test or a selected thread may do that for IPC.

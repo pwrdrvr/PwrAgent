@@ -1859,6 +1859,22 @@ describe("PluginsSettings", () => {
         expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(1);
       });
 
+      it("re-reads when Tool approval changes, which decides whether access is read unasked", async () => {
+        const connection = managed({ discovery: { state: "ready", revision: 3 }, toolApproval: "prompt" });
+        const { api, announce } = announcingApi(connection, [
+          { access: { state: "needs_confirmation", source: "list_workspaces" } },
+          { access: reported(threeWorkspaces) },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText(/PwrAgent reads it when you check/)).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 3 }, toolApproval: "auto" }));
+        expect(await row.findByText("3 workspaces")).toBeInTheDocument();
+        expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(2);
+        expect(api.listMcpConnectionTools).toHaveBeenLastCalledWith({ connectionId: "datadog" });
+      });
+
       it("drops an answer from before the revision changed", async () => {
         const { api, announce } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), []);
         let answerOld!: (value: ListMcpConnectionToolsResponse) => void;
