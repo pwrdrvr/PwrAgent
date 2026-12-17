@@ -1,4 +1,6 @@
 import { buildPullRequestStatusKey, buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
+import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,64 +18,113 @@ import { disposeAppState, initializeAppState } from "../state/app-state";
 import { codexThread } from "./fixtures/thread-read-harness";
 import { createDeferred, MockBackendClient } from "./helpers/backend-registry-fixture";
 
+async function autoFixFixture() {
+  const identity = { backend: "codex", threadId: "repair" } as const;
+  const headSha = "a".repeat(40);
+  const pr: PrSummary = {
+    provider: "github.com", org: "fixture", repo: "project", number: 42,
+    url: "https://github.com/fixture/project/pull/42",
+    lifecycleState: "open", state: "failing", checkState: "failing",
+    headSha,
+  };
+  const prKey = buildPullRequestStatusKey(pr);
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-autofix-settle-"));
+  vi.stubEnv("PWRAGENT_HOME", root);
+  vi.stubEnv("PWRAGENT_PROFILE", "fixture");
+  onTestFinished(async () => {
+    disposeDesktopAppServerService();
+    await disposeDesktopBackendRegistry();
+    disposeAppState();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  });
+  const { overlayStore: store } = initializeAppState();
+  const rows = [codexThread({ id: identity.threadId })];
+  const client = new MockBackendClient({ threads: rows });
+  const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+    codexClient: client, overlayStore: store, threadTitleGenerationService: null,
+    mcpConnectionService: null, discoverLocalAcpAgents: async () => [],
+  }));
+  vi.spyOn(registry, "listThreads").mockResolvedValue(rows);
+  await store.setThreadPrAutoDispatchEnabled({ ...identity, enabled: true });
+  await store.syncThreadPrAutoDispatchCandidates({ ...identity, prKeys: [prKey], now: Date.now() });
+  const watchNow = Date.now();
+  await store.registerThreadPrStatusWatch({
+    watch: {
+      ...identity, prKey, prNumber: pr.number, prUrl: pr.url, headSha,
+      watchId: "merge-watch", kind: "terminal", notifyOn: ["merged"],
+      createdAt: watchNow, failureHandledByAutoFix: false,
+    },
+    now: watchNow,
+  });
+
+  const service = initializeDesktopAppServerService();
+  service["backgroundPrPollingEnabled"] = true;
+  service["prAutoDispatchAllowed"] = true;
+  service["setThreadPrAttachment"](buildThreadIdentityKey(identity.backend, identity.threadId), {
+    backend: identity.backend, workspace: rows[0]!, primaryRepoKey: "github.com/fixture/project", prs: [pr],
+  });
+  const probes = service as unknown as {
+    prStackHold: typeof service["prStackHold"];
+    isPrimaryPrAttached: typeof service["isPrimaryPrAttached"];
+    fetchForgePullRequests: typeof service["fetchForgePullRequests"];
+  };
+  const stack = vi.spyOn(probes, "prStackHold").mockResolvedValue(undefined);
+  const attachment = vi.spyOn(probes, "isPrimaryPrAttached").mockResolvedValue(true);
+  const coordinator = service["getPrAutoDispatchCoordinator"]();
+  onTestFinished(() => coordinator.close());
+  return { service, registry, client, coordinator, store, identity, pr, prKey, probes, stack, attachment };
+}
+
+it("dispatches failing CI through the registered nested project without waking the owner", async () => {
+  const { service, registry, coordinator, store, identity, pr } = await autoFixFixture();
+  const project = "/home/me/.codex/worktrees/tree/outer/.local/inner";
+  const key = `directory:${project}`;
+  const threads = ["/home/me/src/outer", project].map((path, i) => ({
+    ...codexThread({ id: i ? identity.threadId : "outer" }),
+    source: "codex" as const,
+    linkedDirectories: [{ id: path, kind: "local" as const, path, label: i ? "inner" : "outer" }],
+    inbox: { inInbox: false },
+  }));
+  const directories = buildDirectorySummaries({ threads, launchpadsByKey: {
+    [key]: {
+      directoryKey: key, directoryKind: "directory", directoryLabel: "inner", directoryPath: project,
+      backend: "codex", workMode: "local", executionMode: "full-access",
+      prompt: "", registeredAt: 1, createdAt: 1, updatedAt: 1,
+    },
+  } });
+  registry.rememberNavigationVisibilityIndex({ threads, directories });
+  const wake = vi.spyOn(registry, "submitTurnIfIdle").mockResolvedValue({ status: "busy" });
+  const dispatchForge = vi.fn(async (delivery: ForgeDelivery) => {
+    if (await delivery.canAdmit()) return { id: "silent-run" };
+    return undefined;
+  });
+  const original = service["workflows"];
+  service["workflows"] = {
+    matchForge: (event: string, path: string) => event === "ci-failure" && path === project ? { slug: "ci-copy" } : undefined,
+    dispatchForge,
+  } as unknown as typeof original;
+  coordinator["options"].getCurrentPr = () => pr;
+  try {
+    await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+    const pending = await store.getThreadPrAutoDispatchPending(identity);
+    expect(pending).toBeDefined();
+    await coordinator.sendPendingNow({ ...identity, fingerprint: pending!.pending.fingerprint });
+    expect(wake).not.toHaveBeenCalled();
+    expect(dispatchForge).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      context: expect.objectContaining({ project, owner: identity, event: "ci-failure" }),
+    }));
+    expect(await dispatchForge.mock.results[0]!.value).toEqual({ id: "silent-run" });
+  } finally {
+    service["workflows"] = original;
+  }
+});
+
 it.each(["before refresh", "while refresh waits for the forge"])(
   "keeps persisted Auto-fix dormant when the owner commits Settle %s",
   async (timing) => {
-    const identity = { backend: "codex", threadId: "repair" } as const;
-    const headSha = "a".repeat(40);
-    const pr: PrSummary = {
-      provider: "github.com", org: "fixture", repo: "project", number: 42,
-      url: "https://github.com/fixture/project/pull/42",
-      lifecycleState: "open", state: "failing", checkState: "failing",
-      headSha,
-    };
-    const prKey = buildPullRequestStatusKey(pr);
-    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-autofix-settle-"));
-    vi.stubEnv("PWRAGENT_HOME", root);
-    vi.stubEnv("PWRAGENT_PROFILE", "fixture");
-    onTestFinished(async () => {
-      disposeDesktopAppServerService();
-      await disposeDesktopBackendRegistry();
-      disposeAppState();
-      vi.restoreAllMocks();
-      vi.unstubAllEnvs();
-      await rm(root, { recursive: true, force: true });
-    });
-    const { overlayStore: store } = initializeAppState();
-    const rows = [codexThread({ id: identity.threadId })];
-    const client = new MockBackendClient({ threads: rows });
-    const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
-      codexClient: client, overlayStore: store, threadTitleGenerationService: null,
-      mcpConnectionService: null, discoverLocalAcpAgents: async () => [],
-    }));
-    vi.spyOn(registry, "listThreads").mockResolvedValue(rows);
-    await store.setThreadPrAutoDispatchEnabled({ ...identity, enabled: true });
-    await store.syncThreadPrAutoDispatchCandidates({ ...identity, prKeys: [prKey], now: Date.now() });
-    const watchNow = Date.now();
-    await store.registerThreadPrStatusWatch({
-      watch: {
-        ...identity, prKey, prNumber: pr.number, prUrl: pr.url, headSha,
-        watchId: "merge-watch", kind: "terminal", notifyOn: ["merged"],
-        createdAt: watchNow, failureHandledByAutoFix: false,
-      },
-      now: watchNow,
-    });
-
-    const service = initializeDesktopAppServerService();
-    service["backgroundPrPollingEnabled"] = true;
-    service["prAutoDispatchAllowed"] = true;
-    service["setThreadPrAttachment"](buildThreadIdentityKey(identity.backend, identity.threadId), {
-      backend: identity.backend, workspace: rows[0]!, primaryRepoKey: "github.com/fixture/project", prs: [pr],
-    });
-    const probes = service as unknown as {
-      prStackHold: typeof service["prStackHold"];
-      isPrimaryPrAttached: typeof service["isPrimaryPrAttached"];
-      fetchForgePullRequests: typeof service["fetchForgePullRequests"];
-    };
-    const stack = vi.spyOn(probes, "prStackHold").mockResolvedValue(undefined);
-    const attachment = vi.spyOn(probes, "isPrimaryPrAttached").mockResolvedValue(true);
-    const coordinator = service["getPrAutoDispatchCoordinator"]();
-    onTestFinished(() => coordinator.close());
+    const { service, registry, client, coordinator, store, identity, pr, prKey, probes, stack, attachment } = await autoFixFixture();
     const warnings = vi.spyOn(service["prActivity"], "record");
     const getProject = vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject")
       .mockReturnValue("/repo");
