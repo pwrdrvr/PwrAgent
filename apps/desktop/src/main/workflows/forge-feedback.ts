@@ -42,8 +42,14 @@ class Source {
   private readonly accepted = new Set<string>();
   readonly threadIds = new Set<number>();
   ready = false;
+  started = 0;
+  completed = 0;
 
   constructor(readonly kind: Kind) {}
+
+  get idle() {
+    return Date.now() >= this.nextRead;
+  }
 
   private collect(row: Record<string, unknown>, since: number, resolved: boolean) {
     const id = this.kind === "inline" ? row.commentId : row.id;
@@ -86,8 +92,9 @@ class Source {
     this.after = !this.ready && typeof after === "string" ? after : undefined;
   }
 
-  async read(input: Observation, signal: AbortSignal) {
-    if (Date.now() < this.nextRead || signal.aborted) return;
+  async read(input: Observation, signal: AbortSignal, round: number) {
+    if (!this.idle || signal.aborted) return;
+    if (this.page === 1) this.started = round;
     const perPage = this.kind === "inline" ? 10 : 20;
     try {
       const result = await input.call(tools[this.kind], {
@@ -97,6 +104,7 @@ class Source {
       }, signal);
       if (signal.aborted) return;
       this.parse(record(result), input.since, perPage);
+      if (this.ready) this.completed = round;
       this.retrying = false;
       this.nextRead = Date.now() + (this.ready ? POLL_MS : CATCH_UP_MS);
     } catch {
@@ -140,19 +148,27 @@ class Source {
 }
 
 class Watch {
+  private round = 0;
   readonly comments = new Source("comment");
   readonly inline = new Source("inline");
   readonly reviews = new Source("review");
   running?: Promise<void>;
 
+  get idle() {
+    return !this.running && this.comments.idle && this.reviews.idle && this.inline.idle;
+  }
+
   async poll(input: Observation, signal: AbortSignal) {
+    const round = ++this.round;
     const gitlab = input.repository.provider === "gitlab";
     // GitLab approvals have no review ID or timestamp. Discussion notes can also
     // appear in list_issue_comments, including those in resolved threads.
-    await this.comments.read(input, signal);
-    if (!gitlab) await this.reviews.read(input, signal);
-    await this.inline.read(input, signal);
-    if (!gitlab || this.inline.ready) {
+    // Hold a completed notes scan until discussions cover its last page.
+    const covered = () => this.inline.ready && this.inline.started >= this.comments.completed;
+    if (!gitlab || !this.comments.ready || covered()) await this.comments.read(input, signal, round);
+    if (!gitlab) await this.reviews.read(input, signal, round);
+    await this.inline.read(input, signal, round);
+    if (!gitlab || covered()) {
       await this.comments.drain(input, signal, gitlab ? this.inline.threadIds : undefined);
     }
     if (!gitlab) await this.reviews.drain(input, signal);
@@ -172,7 +188,8 @@ export class ForgeFeedback {
     if (watch?.running) return watch.running;
     if (!watch) {
       if (this.watches.size >= MAX_WATCHES) {
-        const idle = [...this.watches].find(([, value]) => !value.running);
+        // Evicting a fresh watch would let a large rotation bypass the cadence.
+        const idle = [...this.watches].find(([, value]) => value.idle);
         if (!idle) return Promise.resolve();
         this.watches.delete(idle[0]);
       }

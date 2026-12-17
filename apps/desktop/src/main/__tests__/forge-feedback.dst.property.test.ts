@@ -96,6 +96,45 @@ it("waits for later GitLab discussion pages to classify overlapping MR notes, ev
   expect(delivered.map(item => [item.kind, item.commentId])).toEqual([["comment", 1], ["inline", 2]]);
 });
 
+it("never classifies a new note using a discussion snapshot older than its page", async () => {
+  const poll = () => observer.observe({
+    ...target, repository: { ...repository, provider: "gitlab" }, deliver,
+    call: async (name, args) => {
+      if (name === threads) return { threads: clock.now() === since ? [] : [{ comments: [inline(21)] }] };
+      return args.page === 1 ? { comments: [], nextPage: 2 } : { comments: [row(21), row(22)] };
+    },
+  });
+  await poll();
+  clock.advance(minute);
+  await poll();
+  clock.advance(5 * minute);
+  await poll();
+  expect(delivered.map(item => [item.kind, item.commentId])).toEqual([["comment", 22], ["inline", 21]]);
+});
+
+it("does not churn hot watches when a rotation exceeds cache capacity", async () => {
+  const call = vi.fn(async () => empty);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < 129; i++) {
+      await observer.observe({ ...target, key: String(i), number: i + 1, call, deliver });
+    }
+  }
+  expect(call).toHaveBeenCalledTimes(128 * 3);
+  clock.advance(5 * minute);
+  await observer.observe({ ...target, key: "128", number: 129, call, deliver });
+  expect(call).toHaveBeenCalledTimes(129 * 3);
+});
+
+it("keeps binding cutoffs separate on the same pull request", async () => {
+  const call = vi.fn(async () => ({ ...empty, comments: [row(9)] }));
+  await observer.observe({ ...target, since: NaN, call, deliver });
+  expect(call).not.toHaveBeenCalled();
+  await observer.observe({ ...target, call, deliver });
+  await observer.observe({ ...target, key: "org/repo#7:other", since: since + 1, call, deliver });
+  expect(call).toHaveBeenCalledTimes(6);
+  expect(delivered.map(item => item.commentId)).toEqual([9]);
+});
+
 it("resumes later pages within the script's ten-page window and drains newest first without more reads", async () => {
   const call = vi.fn(async (name: string, args: Record<string, unknown>) => {
     if (name !== comments) return empty;
@@ -144,6 +183,34 @@ it("isolates read failures and rejected deliveries, retries the failed cursor an
   expect(JSON.stringify(warn.mock.calls)).not.toContain("private text");
 });
 
+it("matches a ledger of accepted revisions under stale reads, edits, retries and duplicate observations", async () => {
+  const change = fc.record({ text: fc.constantFrom("a", "b", "c"), failed: fc.boolean(), reject: fc.boolean() });
+  await fc.assert(fc.asyncProperty(fc.array(change, { minLength: 3, maxLength: 12 }), async steps => {
+    const feedback = new ForgeFeedback();
+    const ledger = new Set<string>();
+    const actual: string[] = [];
+    for (const { text, failed, reject } of steps) {
+      clock.advance(5 * minute);
+      if (!failed && !reject) ledger.add(text);
+      const input: Input = {
+        ...target,
+        call: async name => {
+          if (name === comments && failed) throw new Error("unavailable");
+          return { ...empty, comments: [row(5, text)] };
+        },
+        deliver: async () => {
+          if (reject) throw new Error("unavailable");
+          actual.push(text);
+        },
+      };
+      await feedback.observe(input);
+      await feedback.observe(input);
+      expect(actual).toEqual([...ledger]);
+    }
+    feedback.stop();
+  }), { numRuns: dstRunCount(10) });
+});
+
 it("coalesces observers and fences late completions after stop under scheduled provider and delivery races", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.integer({ min: 1, max: 5 }), async (scheduler, stop, size) => {
     const feedback = new ForgeFeedback();
@@ -168,7 +235,10 @@ it("coalesces observers and fences late completions after stop under scheduled p
       },
     };
     const first = feedback.observe(input);
-    const other = scheduler.schedule(Promise.resolve(), "reobserve").then(() => feedback.observe(input));
+    const other = scheduler.schedule(Promise.resolve(), "reobserve").then(() => {
+      clock.jump(-minute);
+      return feedback.observe(input);
+    });
     const shutdown = scheduler.schedule(Promise.resolve(), "stop").then(() => {
       if (stop) {
         stopped = true;
@@ -186,5 +256,6 @@ it("coalesces observers and fences late completions after stop under scheduled p
     const expected = ids.reverse().slice(0, 2);
     expect(starts).toEqual(stop ? expected.slice(0, starts.length) : expected);
     feedback.stop();
+    clock.set(since);
   }), { numRuns: dstRunCount(20) });
 });
