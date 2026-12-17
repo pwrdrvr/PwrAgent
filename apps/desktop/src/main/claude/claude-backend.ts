@@ -375,6 +375,12 @@ class ClaudeRewindSessionGoneError extends Error {
   }
 }
 
+class ClaudeStartupSessionGoneError extends Error {
+  constructor(readonly sdkSessionId: string, cause: unknown) {
+    super(CLAUDE_SESSION_GONE_MESSAGE, { cause });
+  }
+}
+
 /**
  * Whether the SDK's session reads (`getSessionInfo`, `getSessionMessages`)
  * see the sessions of a Claude launched with `env`. They read this process's
@@ -402,10 +408,10 @@ async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionRead
  * error naming the session. Only that session's error matches: another
  * resume failure keeps Claude's own message.
  */
-function claudeResumedSessionGone(message: SDKResultMessage, resumed: LiveSession["resumed"]): string | undefined {
-  if (!resumed || message.subtype !== "error_during_execution") return undefined;
+function claudeResumedSessionGone(errors: string[], resumed: LiveSession["resumed"]): string | undefined {
+  if (!resumed) return undefined;
   const expected = `No conversation found with session ID: ${resumed.sdkSessionId}`;
-  if (!message.errors.some((error) => error.trim() === expected)) return undefined;
+  if (!errors.some((error) => error.trim() === expected)) return undefined;
   return resumed.fork ? CLAUDE_FORK_SOURCE_GONE_MESSAGE : CLAUDE_SESSION_GONE_MESSAGE;
 }
 
@@ -1944,6 +1950,12 @@ export class ClaudeBackend {
     this.turnStarts.add(starting);
     try {
       return await starting;
+    } catch (error) {
+      // Archive only after startTurnInSession has released its admission guard.
+      if (error instanceof ClaudeStartupSessionGoneError) {
+        await this.notifyOwnSessionGone({ threadId: params.threadId, sdkSessionId: error.sdkSessionId, source: "resume" });
+      }
+      throw error;
     } finally {
       this.turnStarts.delete(starting);
       // A live session uses the thread's MCP grants, so it keeps them too.
@@ -2270,7 +2282,12 @@ export class ClaudeBackend {
       return { backend: "claude", threadId, turnId: turn.turnId };
     } catch (error) {
       const cancelled = controller.signal.aborted;
-      const failure = cancelled ? "Claude turn cancelled before sending the prompt." : claudeExceptionMessage(error, live?.stderr ?? "", live?.redactSecrets);
+      // With MCP initialization the SDK can reject before consume sees a result.
+      const detail = claudeExceptionMessage(error, live?.stderr ?? "", live?.redactSecrets);
+      const gone = !cancelled && error instanceof Error
+        ? claudeResumedSessionGone([error.message.replace(/^Claude Code returned an error result: /, "")], live?.resumed)
+        : undefined;
+      const failure = cancelled ? "Claude turn cancelled before sending the prompt." : gone ?? detail;
       if (!cancelled) claudeBackendLog.warn("Claude turn failed during startup", {
         threadId, turnId: turn.turnId, error: failure, stderr: live?.stderr.slice(-320),
       });
@@ -2286,6 +2303,13 @@ export class ClaudeBackend {
         this.runSessionClosed(live);
       }
       if (turn.started) await this.finishUnsentTurn(threadId, turn, failure, live?.usesProviderAuth, cancelled);
+      if (gone === CLAUDE_SESSION_GONE_MESSAGE && live?.resumed && shouldAutoArchiveGoneClaudeSession({
+        source: "resume", sdkSessionId: live.resumed.sdkSessionId, fork: live.resumed.fork,
+        ephemeral: live.session.ephemeral, alreadyArchived: live.session.thread.archivedAt !== undefined,
+        cancelled: turn.interrupted === true,
+      })) {
+        throw new ClaudeStartupSessionGoneError(live.resumed.sdkSessionId, error);
+      }
       throw new Error(failure, { cause: error });
     } finally {
       if (this.starting.get(threadId) === controller) this.starting.delete(threadId);
@@ -2547,10 +2571,13 @@ export class ClaudeBackend {
         } });
         return;
       }
+      const recovery = loginRejected ? "claudeSignIn"
+        : failure === CLAUDE_SESSION_GONE_MESSAGE || failure === CLAUDE_FORK_SOURCE_GONE_MESSAGE
+          ? "claudeSessionGone" : undefined;
       await this.emit({ method: "turn/failed", params: {
         threadId, turnId: turn.turnId,
         turn: { id: turn.turnId, status: "failed", startedAt: turn.startedAt, error: {
-          message: failure, ...(loginRejected ? { recovery: "claudeSignIn" } : {}),
+          message: failure, ...(recovery ? { recovery } : {}),
         } },
       } });
     } finally {
@@ -2930,7 +2957,8 @@ export class ClaudeBackend {
             await this.settleInputWrites(live);
             for (const id of message.user_message_uuids ?? []) turn.pendingSteers.delete(id);
             if (message.user_message_uuid) turn.pendingSteers.delete(message.user_message_uuid);
-            const sessionGone = claudeResumedSessionGone(message, live.resumed);
+            const sessionGone = message.subtype === "error_during_execution"
+              ? claudeResumedSessionGone(message.errors, live.resumed) : undefined;
             if (sessionGone && !turn.resultFailure) {
               claudeBackendLog.warn("Claude no longer has the session this thread resumes", {
                 threadId, sdkSessionId: live.resumed?.sdkSessionId, fork: live.resumed?.fork,
@@ -4964,6 +4992,19 @@ export class ClaudeBackend {
     } finally {
       reader.close();
     }
+  }
+
+  /** Read-only selection check. A live query needs no resume, and a check
+   * that raced a restart or recovery cannot speak for the new session. */
+  async isResumeSessionMissing(threadId: string): Promise<boolean> {
+    const busy = () => this.sessions.has(threadId) || this.hasActiveOperation(threadId);
+    if (busy()) return false;
+    const session = await this.store.read(threadId);
+    const target = session.sdkSessionId ?? session.forkFromSdkSessionId;
+    if (session.ephemeral || !target || busy()) return false;
+    if (!await this.withSessionReader((reader) => claudeSessionGone(target, reader))) return false;
+    const current = await this.store.read(threadId);
+    return !busy() && (current.sdkSessionId ?? current.forkFromSdkSessionId) === target;
   }
 
   /**

@@ -68,6 +68,7 @@ function makeQuery(generator: AsyncGenerator<SDKMessage>): Query {
 
 type UpstreamFault =
   | "none"
+  | "startupMissing"
   | "transient"
   | "otherSessionMissing"
   | "readerError"
@@ -138,6 +139,10 @@ async function createHarness(options?: {
       prompt: string | AsyncIterable<SDKUserMessage>;
       options?: Options;
     }) => {
+      if (harnessState.nextFault === "startupMissing" && queryOptions?.resume) {
+        harnessState.nextFault = "none";
+        throw new Error(`Claude Code returned an error result: No conversation found with session ID: ${queryOptions.resume}`);
+      }
       const gen = (async function* (): AsyncGenerator<SDKMessage> {
         if (typeof prompt !== "string") {
           await prompt[Symbol.asyncIterator]().next();
@@ -301,6 +306,28 @@ describe("automatic archiving of orphaned Claude threads", () => {
           }
         }
       }
+    }
+  });
+
+  it("leaves selection read-only and archives a missing session rejected during startup", async () => {
+    const h = await createHarness();
+    try {
+      const { threadId } = await h.registry.startThread({ backend: "claude", cwd: h.root });
+      const session = await h.claudeStore.read(threadId);
+      session.sdkSessionId = threadId;
+      await h.claudeStore.save(session);
+      expect(await h.registry.isClaudeResumeSessionMissing({ threadId })).toBe(true);
+      expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeUndefined();
+      h.nextFault = "startupMissing";
+      await expect(h.registry.startTurn({
+        backend: "claude", threadId, input: [{ type: "text", text: "Hello" }],
+      })).rejects.toThrow(CLAUDE_SESSION_GONE_MESSAGE);
+      expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeDefined();
+      await h.registry.continueClaudeThreadInNewSession({ threadId });
+      expect(await h.registry.isClaudeResumeSessionMissing({ threadId })).toBe(false);
+      expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeUndefined();
+    } finally {
+      await h.close();
     }
   });
 

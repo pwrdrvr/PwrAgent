@@ -2774,6 +2774,49 @@ describe("Claude SDK backend", () => {
         errors: [`No conversation found with session ID: ${sessionId}`] } as unknown as SDKMessage;
     }
 
+    it("checks the actual resume target before composing without launching or changing the thread", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      const read = f.backendOptions.getSessionInfo;
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read).not.toHaveBeenCalled();
+      session.forkFromSdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      expect(read).toHaveBeenCalledWith(SDK_SESSION);
+      delete session.forkFromSdkSessionId;
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      read.mockRejectedValueOnce(new Error("unreadable")).mockResolvedValueOnce({ sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
+      expect(f.run).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("recovers only the resumed session when startup rejects before init (matches: %s)", async (matches) => {
+      const id = matches ? SDK_SESSION : "00000000-0000-4000-8000-000000000001";
+      const failure = `Claude Code returned an error result: No conversation found with session ID: ${id}`;
+      const f = await fixture(undefined, { initializationResult: vi.fn().mockRejectedValue(new Error(failure)) });
+      const onOwnSessionGone = vi.fn();
+      const backend = f.openBackend({ ...f.backendOptions, onOwnSessionGone });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      const message = matches ? CLAUDE_SESSION_GONE_MESSAGE : failure;
+      await expect(backend.startTurn({
+        threadId, input: [{ type: "text", text: "Hello again" }],
+        mcpServers: { pwragent: { type: "http", url: "http://127.0.0.1:9/mcp" } },
+      })).rejects.toThrow(message);
+      expect(f.events.at(-1)?.notification).toMatchObject({
+        method: "turn/failed", params: { turn: { error: { message, ...(matches ? { recovery: "claudeSessionGone" } : {}) } } },
+      });
+      expect(onOwnSessionGone.mock.calls).toEqual(matches ? [[{ threadId, sdkSessionId: SDK_SESSION, source: "resume" }]] : []);
+    });
+
     it("says Claude no longer has the conversation, on every send, and keeps the thread's own copy", async () => {
       const f = await fixture(async function* (options, prompt) {
         await prompt[Symbol.asyncIterator]().next();

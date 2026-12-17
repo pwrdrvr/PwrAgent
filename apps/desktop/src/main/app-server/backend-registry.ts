@@ -18066,6 +18066,10 @@ export class DesktopBackendRegistry {
     }
   }
 
+  async isClaudeResumeSessionMissing(request: { threadId: string }): Promise<boolean> {
+    return await this.claudeBackend.isResumeSessionMissing(request.threadId);
+  }
+
   /** A Claude thread whose session Claude Code deleted continues in a new
    * one, primed with the thread's own record of the conversation. */
   async continueClaudeThreadInNewSession(request: { threadId: string }): Promise<{ threadId: string }> {

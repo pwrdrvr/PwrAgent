@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -71,6 +71,51 @@ function topPaddingZeroed(element: Element | null): boolean {
     && /padding-top:\s*0\b/.test(rule.body)
     && rule.selectors.some((selector) => element.matches(selector)));
 }
+
+describe("ThreadView with a Claude session", () => {
+  const claude = thread({ source: "claude", workspaceMissing: undefined });
+
+  it("ignores late checks after switching threads and never checks a peer against local sessions", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const second = Promise.withResolvers<boolean>();
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise),
+      continueClaudeThreadInNewSession: vi.fn(),
+    };
+    const props = { ...baseProps, desktopApi, selectedThread: claude };
+    const view = render(<ThreadView {...props} />);
+    view.rerender(<ThreadView {...props} selectedThread={{ ...claude, id: "other" }} />);
+    await act(async () => first.resolve(false));
+    expect(view.container.querySelector(".composer")).toBeNull();
+    await act(async () => second.resolve(false));
+    expect(view.container.querySelector(".composer")).not.toBeNull();
+    view.rerender(<ThreadView {...props} activeFederationTarget={{ scope: "remote", instanceId: "peer" }} />);
+    expect(view.container.querySelector(".composer")).not.toBeNull();
+    expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledTimes(2);
+  });
+
+  it("withholds the editor until the selected session is checked and explicit recovery succeeds", async () => {
+    const check = Promise.withResolvers<boolean>();
+    const recovery = Promise.withResolvers<{ threadId: string }>();
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn(() => check.promise),
+      continueClaudeThreadInNewSession: vi.fn(() => recovery.promise),
+    };
+    const { container } = render(<ThreadView {...baseProps} desktopApi={desktopApi} selectedThread={claude} />);
+    expect(container.querySelector(".composer")).toBeNull();
+    expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledWith({ threadId: claude.id });
+    check.resolve(true);
+    const button = await screen.findByRole("button", { name: "Continue in a new session" });
+    expect(container.querySelector(".composer")).toBeNull();
+    expect(inComposerColumn(button.closest(".missing-worktree-card"))).toBe(true);
+    expect(desktopApi.continueClaudeThreadInNewSession).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(desktopApi.continueClaudeThreadInNewSession).toHaveBeenCalledWith({ threadId: claude.id });
+    expect(container.querySelector(".composer")).toBeNull();
+    recovery.resolve({ threadId: claude.id });
+    await waitFor(() => expect(container.querySelector(".composer")).not.toBeNull());
+  });
+});
 
 describe("ThreadView with a missing worktree", () => {
   it("replaces the composer with the recovery card", () => {

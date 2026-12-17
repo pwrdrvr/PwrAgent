@@ -280,6 +280,7 @@ import {
   type WorkspaceRecoveryOutcome,
 } from "../workspace-recovery/MissingWorktreeCard";
 import { ArchivedThreadCard } from "../workspace-recovery/ArchivedThreadCard";
+import { useClaudeSessionRecovery } from "../workspace-recovery/useClaudeSessionRecovery";
 import { HibernatedCheckoutCard } from "../workspace-recovery/HibernatedCheckoutCard";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 
@@ -4581,7 +4582,13 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
     ? selectedThread?.workspaceHibernated
     : undefined;
   const missingWorkspaceTurnActive = Boolean(props.activeTurnId);
-  const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace) && !missingWorkspaceTurnActive;
+  const owner = selectedThread?.federation?.ref.target ?? props.activeFederationTarget ?? readRendererFederationTarget();
+  const claudeRecovery = useClaudeSessionRecovery(
+    threadView && selectedThread?.source === "claude" && owner?.scope !== "remote"
+      && !archivedThread && !missingWorkspace && !selectedThread.lock ? selectedThread.id : undefined,
+    props.desktopApi,
+  );
+  const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace ?? claudeRecovery) && !missingWorkspaceTurnActive;
   const workspaceRecoverySlot = archivedThread && selectedThreadKey ? (
     <ArchivedThreadCard
       key={selectedThreadKey}
@@ -4617,7 +4624,7 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
         : undefined}
       onRecovered={(outcome) => setWorkspaceRecovery({ threadKey: selectedThreadKey, outcome })}
     />
-  ) : hibernatedWorkspace && selectedThreadKey ? (
+  ) : claudeRecovery && !missingWorkspaceTurnActive ? claudeRecovery : hibernatedWorkspace && selectedThreadKey ? (
     <HibernatedCheckoutCard
       key={`${selectedThreadKey}:${hibernatedWorkspace.worktreePath}`}
       workspace={hibernatedWorkspace}
