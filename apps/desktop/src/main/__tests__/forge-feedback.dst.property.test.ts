@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ForgeFeedback } from "../workflows/forge-feedback";
@@ -28,7 +29,7 @@ const deliver = async (item: Item) => { delivered.push(item); };
 
 beforeEach(() => {
   clock = createSimulatedClock(since);
-  observer = new ForgeFeedback();
+  observer = new ForgeFeedback(clock.now);
   delivered = [];
   warn.mockClear();
 });
@@ -93,7 +94,7 @@ it("waits for later GitLab discussion pages to classify overlapping MR notes, ev
   expect(call.mock.calls.map(([name, args]) => [name, args.after])).toEqual([
     [comments, undefined], [threads, undefined], [threads, "2"],
   ]);
-  expect(delivered.map(item => [item.kind, item.commentId])).toEqual([["comment", 1], ["inline", 2]]);
+  expect(delivered.map(item => [item.kind, item.commentId]).sort()).toEqual([["comment", 1], ["inline", 2]]);
 });
 
 it("never classifies a new note using a discussion snapshot older than its page", async () => {
@@ -109,7 +110,7 @@ it("never classifies a new note using a discussion snapshot older than its page"
   await poll();
   clock.advance(5 * minute);
   await poll();
-  expect(delivered.map(item => [item.kind, item.commentId])).toEqual([["comment", 22], ["inline", 21]]);
+  expect(delivered.map(item => [item.kind, item.commentId]).sort()).toEqual([["comment", 22], ["inline", 21]]);
 });
 
 it("does not churn hot watches when a rotation exceeds cache capacity", async () => {
@@ -123,6 +124,123 @@ it("does not churn hot watches when a rotation exceeds cache capacity", async ()
   clock.advance(5 * minute);
   await observer.observe({ ...target, key: "128", number: 129, call, deliver });
   expect(call).toHaveBeenCalledTimes(129 * 3);
+});
+
+it.each([129, 257])("eventually admits all %i bindings in a fixed-order rotation without early reads", async size => {
+  const polled = new Map<number, number>();
+  const early: number[] = [];
+  const call: Input["call"] = async (name, args) => {
+    const number = Number(args.number);
+    if (name === comments) {
+      if (clock.now() - (polled.get(number) ?? 0) < 5 * minute) early.push(number);
+      polled.set(number, clock.now());
+    }
+    return empty;
+  };
+  for (let pass = 0; pass < 4; pass++) {
+    for (let number = 1; number <= size; number++) {
+      await observer.observe({ ...target, key: String(number), number, call, deliver });
+    }
+    clock.advance(5 * minute);
+  }
+  expect(early).toEqual([]);
+  expect(polled.size).toBe(size);
+});
+
+it("protects a rejected delivery cooldown even when the read deadline permits eviction", async () => {
+  const attempts: number[] = [];
+  const poll = (number: number) => observer.observe({
+    ...target, key: String(number), number,
+    call: async () => ({ ...empty, comments: number === 1 ? [row(1), row(2), row(3)] : [] }),
+    deliver: async ({ commentId }) => {
+      attempts.push(commentId);
+      if (commentId === 1) throw new Error("busy");
+    },
+  });
+  for (let n = 1; n <= 128; n++) await poll(n);
+  clock.advance(4 * minute);
+  for (let n = 1; n <= 128; n++) await poll(n);
+  clock.advance(minute);
+  await poll(129);
+  await poll(1);
+  expect(attempts).toEqual([3, 2, 1]);
+  clock.advance(4 * minute);
+  await poll(1);
+  expect(attempts).toEqual([3, 2, 1, 1]);
+});
+
+it("tracks cooldowns by elapsed time even across a backward wall clock correction", async () => {
+  let elapsed = 0;
+  const feedback = new ForgeFeedback(() => elapsed);
+  const call = vi.fn(async () => empty);
+  await feedback.observe({ ...target, call, deliver });
+  clock.jump(-60 * minute);
+  elapsed = 5 * minute;
+  await feedback.observe({ ...target, call, deliver });
+  expect(call).toHaveBeenCalledTimes(6);
+  feedback.stop();
+});
+
+it("retracts earlier candidates when repeated IDs are no longer eligible", async () => {
+  const poll = () => observer.observe({
+    ...target, deliver,
+    call: async (name, args) => {
+      if (name === threads) return args.after
+        ? { threads: [{ isResolved: true, comments: [inline(9)] }] }
+        : { threads: [{ comments: [inline(9)] }], next: { after: "2" } };
+      return args.page === 1
+        ? { ...empty, comments: [row(1), row(2), row(3)], nextPage: 2 }
+        : { ...empty, comments: [row(1, " "), row(2, "x".repeat(4001)), { ...row(3), body: { text: "x", truncated: true } }] };
+    },
+  });
+  await poll();
+  clock.advance(minute);
+  await poll();
+  expect(delivered).toEqual([]);
+});
+
+it.each(["2", "x".repeat(501), ""])("requires a valid discussion continuation before classifying notes %#", async invalid => {
+  let retry = false;
+  const poll = () => observer.observe({
+    ...target, repository: { ...repository, provider: "gitlab" }, deliver,
+    call: async (name, args) => {
+      if (name === comments) return { comments: [row(1), row(2)] };
+      if (!args.after) return { threads: [], next: { after: "2" } };
+      return retry ? { threads: [{ isResolved: true, comments: [inline(1)] }] } : { threads: [], next: { after: invalid } };
+    },
+  });
+  await poll();
+  clock.advance(minute);
+  await poll();
+  expect(delivered).toEqual([]);
+  retry = true;
+  clock.advance(5 * minute);
+  await poll();
+  expect(delivered.map(item => item.commentId)).toEqual([2]);
+});
+
+it("keeps independent reads and deliveries progressing while another source is busy", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const poll = () => observer.observe({
+    ...target,
+    call: async () => {
+      const n = clock.now() === since ? 1 : 2;
+      return { comments: [row(n)], reviews: [{ ...row(n), submittedAt: row(n).createdAt }], threads: [{ comments: [inline(n)] }] };
+    },
+    deliver: async item => {
+      delivered.push(item);
+      if (item.kind === "comment") await blocked;
+    },
+  });
+  const first = poll();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  clock.advance(5 * minute);
+  const second = poll();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  release();
+  await Promise.all([first, second]);
+  expect(delivered.map(item => item.kind + item.commentId).sort()).toEqual(["comment1", "inline1", "inline2", "review1", "review2"]);
 });
 
 it("keeps binding cutoffs separate on the same pull request", async () => {
@@ -178,7 +296,7 @@ it("isolates read failures and rejected deliveries, retries the failed cursor an
   clock.advance(5 * minute);
   await poll();
   expect(offsets).toEqual([undefined, "opaque", "opaque"]);
-  expect(delivered.map(item => item.commentId)).toEqual([3, 2, 1, 4]);
+  expect(delivered.map(item => item.commentId).sort()).toEqual([1, 2, 3, 4]);
   expect(warn).toHaveBeenCalledTimes(2);
   expect(JSON.stringify(warn.mock.calls)).not.toContain("private text");
 });
@@ -186,26 +304,29 @@ it("isolates read failures and rejected deliveries, retries the failed cursor an
 it("matches a ledger of accepted revisions under stale reads, edits, retries and duplicate observations", async () => {
   const change = fc.record({ text: fc.constantFrom("a", "b", "c"), failed: fc.boolean(), reject: fc.boolean() });
   await fc.assert(fc.asyncProperty(fc.array(change, { minLength: 3, maxLength: 12 }), async steps => {
-    const feedback = new ForgeFeedback();
-    const ledger = new Set<string>();
-    const actual: string[] = [];
+    const feedback = new ForgeFeedback(clock.now);
+    const ledger = new Map<string, Item>();
+    const actual: Item[] = [];
     for (const { text, failed, reject } of steps) {
       clock.advance(5 * minute);
-      if (!failed && !reject) ledger.add(text);
+      if (!failed && !reject) {
+        const revision = hash("sha256", `["comment",5,"2023-11-14T22:13:20.000Z",null,null,"${text}"]`);
+        ledger.set(text, { kind: "comment", commentId: 5, revision });
+      }
       const input: Input = {
         ...target,
         call: async name => {
           if (name === comments && failed) throw new Error("unavailable");
           return { ...empty, comments: [row(5, text)] };
         },
-        deliver: async () => {
+        deliver: async item => {
           if (reject) throw new Error("unavailable");
-          actual.push(text);
+          actual.push(item);
         },
       };
       await feedback.observe(input);
       await feedback.observe(input);
-      expect(actual).toEqual([...ledger]);
+      expect(actual).toEqual([...ledger.values()]);
     }
     feedback.stop();
   }), { numRuns: dstRunCount(10) });

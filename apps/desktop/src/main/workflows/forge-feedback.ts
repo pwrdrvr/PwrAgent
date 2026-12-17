@@ -35,6 +35,9 @@ function record(value: unknown): Record<string, unknown> {
 class Source {
   private page = 1;
   private after?: string;
+  private readonly cursors = new Set<string>();
+  private reading?: Promise<void>;
+  private delivering?: Promise<void>;
   private nextRead = 0;
   private nextDelivery = 0;
   private retrying = false;
@@ -45,15 +48,17 @@ class Source {
   started = 0;
   completed = 0;
 
-  constructor(readonly kind: Kind) {}
+  constructor(readonly kind: Kind, private readonly now: () => number) {}
 
   get idle() {
-    return Date.now() >= this.nextRead;
+    return !this.reading && !this.delivering && this.now() >= Math.max(this.nextRead, this.nextDelivery);
   }
 
   private collect(row: Record<string, unknown>, since: number, resolved: boolean) {
     const id = this.kind === "inline" ? row.commentId : row.id;
     if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return;
+    // Edits or a resolution can move an ID across pages during a scan.
+    this.candidates.delete(id);
     if (this.kind === "inline") this.threadIds.add(id);
     const date = this.kind === "review" ? row.submittedAt : row.createdAt;
     const at = typeof date === "string" ? Date.parse(date) : NaN;
@@ -70,8 +75,18 @@ class Source {
     const rows = this.kind === "inline" ? result.threads : this.kind === "review" ? result.reviews : result.comments;
     if (!Array.isArray(rows)) throw new Error("Missing feedback page");
     if (this.page === 1) {
+      this.cursors.clear();
       this.candidates.clear();
       this.threadIds.clear();
+    }
+    let after: string | undefined;
+    if (this.kind === "inline" && result.next != null) {
+      const cursor = record(result.next).after;
+      if (typeof cursor !== "string" || !cursor.trim() || cursor.length > 500 || this.cursors.has(cursor)) {
+        throw new Error("Invalid discussion continuation");
+      }
+      after = cursor;
+      this.cursors.add(cursor);
     }
     for (const value of rows.slice(0, perPage)) {
       const row = record(value);
@@ -83,17 +98,21 @@ class Source {
         }
       }
     }
-    const after = record(result.next).after;
-    const more = this.kind === "inline"
-      ? typeof after === "string" && after.length > 0 && after.length <= 500 && after !== this.after
-      : result.nextPage === this.page + 1;
+    const more = this.kind === "inline" ? after !== undefined : result.nextPage === this.page + 1;
     this.ready = !more || this.page === PAGES;
     this.page = this.ready ? 1 : this.page + 1;
-    this.after = !this.ready && typeof after === "string" ? after : undefined;
+    this.after = this.ready ? undefined : after;
   }
 
-  async read(input: Observation, signal: AbortSignal, round: number) {
-    if (!this.idle || signal.aborted) return;
+  read(input: Observation, signal: AbortSignal, round: number) {
+    if (this.reading) return this.reading;
+    if (this.delivering || this.now() < this.nextRead || signal.aborted) return Promise.resolve();
+    this.reading = this.readPage(input, signal, round).finally(() => { this.reading = undefined; });
+    return this.reading;
+  }
+
+  private async readPage(input: Observation, signal: AbortSignal, round: number) {
+    this.ready = false;
     if (this.page === 1) this.started = round;
     const perPage = this.kind === "inline" ? 10 : 20;
     try {
@@ -106,7 +125,7 @@ class Source {
       this.parse(record(result), input.since, perPage);
       if (this.ready) this.completed = round;
       this.retrying = false;
-      this.nextRead = Date.now() + (this.ready ? POLL_MS : CATCH_UP_MS);
+      this.nextRead = this.now() + (this.ready ? POLL_MS : CATCH_UP_MS);
     } catch {
       if (signal.aborted) return;
       // Retry a failed page in place, but don't get stuck on an expired cursor.
@@ -115,14 +134,19 @@ class Source {
         this.after = undefined;
       }
       this.retrying = true;
-      this.ready = false;
-      this.nextRead = Date.now() + POLL_MS;
+      this.nextRead = this.now() + POLL_MS;
       log.warn("Forge feedback read deferred", { kind: this.kind });
     }
   }
 
-  async drain(input: Observation, signal: AbortSignal, exclude?: Set<number>) {
-    if (!this.ready || !this.candidates.size || Date.now() < this.nextDelivery) return;
+  drain(input: Observation, signal: AbortSignal, exclude?: Set<number>) {
+    if (this.delivering) return this.delivering;
+    if (this.reading || !this.ready || !this.candidates.size || this.now() < this.nextDelivery) return;
+    this.delivering = this.deliverBatch(input, signal, exclude).finally(() => { this.delivering = undefined; });
+    return this.delivering;
+  }
+
+  private async deliverBatch(input: Observation, signal: AbortSignal, exclude?: Set<number>) {
     const newest = [...this.candidates].sort(([a, x], [b, y]) => y.at - x.at || b - a);
     let count = 0;
     for (const [commentId, { revision }] of newest) {
@@ -132,7 +156,7 @@ class Source {
           await input.deliver({ kind: this.kind, commentId, revision });
         } catch {
           if (!signal.aborted) log.warn("Forge feedback delivery deferred", { kind: this.kind });
-          this.nextDelivery = Date.now() + POLL_MS;
+          this.nextDelivery = this.now() + POLL_MS;
           return;
         }
         this.accepted.add(revision);
@@ -140,7 +164,7 @@ class Source {
           this.accepted.delete(this.accepted.values().next().value!);
         }
         count++;
-        this.nextDelivery = Date.now() + CATCH_UP_MS;
+        this.nextDelivery = this.now() + CATCH_UP_MS;
       }
       this.candidates.delete(commentId);
     }
@@ -149,60 +173,90 @@ class Source {
 
 class Watch {
   private round = 0;
-  readonly comments = new Source("comment");
-  readonly inline = new Source("inline");
-  readonly reviews = new Source("review");
-  running?: Promise<void>;
+  private readonly comments: Source;
+  private readonly inline: Source;
+  private readonly reviews: Source;
+
+  constructor(now: () => number) {
+    this.comments = new Source("comment", now);
+    this.inline = new Source("inline", now);
+    this.reviews = new Source("review", now);
+  }
 
   get idle() {
-    return !this.running && this.comments.idle && this.reviews.idle && this.inline.idle;
+    return this.comments.idle && this.reviews.idle && this.inline.idle;
   }
 
   async poll(input: Observation, signal: AbortSignal) {
     const round = ++this.round;
-    const gitlab = input.repository.provider === "gitlab";
+    if (input.repository.provider === "github") {
+      await Promise.all([this.comments, this.reviews, this.inline].map(async source => {
+        await source.read(input, signal, round);
+        await source.drain(input, signal);
+      }));
+      return;
+    }
     // GitLab approvals have no review ID or timestamp. Discussion notes can also
     // appear in list_issue_comments, including those in resolved threads.
     // Hold a completed notes scan until discussions cover its last page.
     const covered = () => this.inline.ready && this.inline.started >= this.comments.completed;
-    if (!gitlab || !this.comments.ready || covered()) await this.comments.read(input, signal, round);
-    if (!gitlab) await this.reviews.read(input, signal, round);
-    await this.inline.read(input, signal, round);
-    if (!gitlab || covered()) {
-      await this.comments.drain(input, signal, gitlab ? this.inline.threadIds : undefined);
-    }
-    if (!gitlab) await this.reviews.drain(input, signal);
-    await this.inline.drain(input, signal);
+    const notes = !this.comments.ready || covered() ? this.comments.read(input, signal, round) : undefined;
+    const discussions = this.inline.read(input, signal, round);
+    await Promise.all([
+      Promise.all([notes, discussions]).then(() => {
+        if (covered()) return this.comments.drain(input, signal, new Set(this.inline.threadIds));
+      }),
+      discussions.then(() => this.inline.drain(input, signal)),
+    ]);
   }
 }
 
 /** The owner supplies only active, matching bindings and durably deduplicates deliveries. */
 export class ForgeFeedback {
   private readonly watches = new Map<string, Watch>();
+  private readonly waiting = new Map<string, number>();
   private readonly controller = new AbortController();
+
+  constructor(private readonly now: () => number = () => performance.now()) {}
 
   observe(input: Observation): Promise<void> {
     const { signal } = this.controller;
     if (signal.aborted || !Number.isFinite(input.since)) return Promise.resolve();
+    const now = this.now();
+    for (const [key, deadline] of this.waiting) {
+      if (now < deadline) break;
+      this.waiting.delete(key);
+    }
     let watch = this.watches.get(input.key);
-    if (watch?.running) return watch.running;
+    // Reserve vacancies before renewing expired watches in a fixed-order rotation.
+    if (watch?.idle && this.watches.size + this.waiting.size > MAX_WATCHES) {
+      this.watches.delete(input.key);
+      return Promise.resolve();
+    }
     if (!watch) {
-      if (this.watches.size >= MAX_WATCHES) {
+      const reserved = this.waiting.has(input.key);
+      if (this.watches.size + (reserved ? 0 : this.waiting.size) >= MAX_WATCHES) {
         // Evicting a fresh watch would let a large rotation bypass the cadence.
-        const idle = [...this.watches].find(([, value]) => value.idle);
-        if (!idle) return Promise.resolve();
+        const idle = reserved || !this.waiting.size
+          ? [...this.watches].find(([, value]) => value.idle)
+          : undefined;
+        if (!idle) {
+          if (!reserved && this.waiting.size < MAX_WATCHES) this.waiting.set(input.key, now + 2 * POLL_MS);
+          return Promise.resolve();
+        }
         this.watches.delete(idle[0]);
       }
-      watch = new Watch();
+      this.waiting.delete(input.key);
+      watch = new Watch(this.now);
     }
     this.watches.delete(input.key);
     this.watches.set(input.key, watch);
-    watch.running = watch.poll(input, signal).finally(() => { watch.running = undefined; });
-    return watch.running;
+    return watch.poll(input, signal);
   }
 
   stop() {
     this.controller.abort();
     this.watches.clear();
+    this.waiting.clear();
   }
 }
