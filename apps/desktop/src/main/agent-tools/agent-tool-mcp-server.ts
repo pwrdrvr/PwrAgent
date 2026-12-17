@@ -982,21 +982,25 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const schema = policy && name === "decisions_invoke" ? scriptDecisionSchema(tool.inputSchema) : tool.inputSchema;
     await validateScriptArguments(name, schema, args);
     await authorize();
-    const response = await catalog.router.handleMcpToolCall({
-      ...context, callId: randomUUID(), tool: name, args, signal,
-      ...(gateway ? { recheckScriptAccess: authorize } : {}),
-    });
-    if (response.isError) {
-      const code = response.structuredContent?.code;
-      if (code === "invalid_arguments" || code === "invalid_input" || code === "invalid_definition" || code === "invalid_image") {
-        throw new ScriptToolError("VALIDATION_ERROR");
+    const load = async () => {
+      const response = await catalog.router.handleMcpToolCall({
+        ...context, callId: randomUUID(), tool: name, args, signal,
+        ...(gateway ? { recheckScriptAccess: authorize } : {}),
+      });
+      if (response.isError) {
+        const code = response.structuredContent?.code;
+        if (code === "invalid_arguments" || code === "invalid_input" || code === "invalid_definition" || code === "invalid_image") {
+          throw new ScriptToolError("VALIDATION_ERROR");
+        }
+        if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        throw new Error("Script tool failed: " + name);
       }
-      if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
-        throw new ScriptToolError("CAPABILITY_DENIED");
-      }
-      throw new Error("Script tool failed: " + name);
-    }
-    return response.structuredContent ?? response.content;
+      return response.structuredContent ?? response.content;
+    };
+    // Share only the result. Every read still validates its arguments and current grants.
+    return policy?.readThrough ? policy.readThrough(load) : load();
   }
 
   private async toolPermissionDenial(

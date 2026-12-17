@@ -60,7 +60,7 @@ export function matchingTurnRules(context: TurnRouteContext, rules: readonly Sto
 // across buckets with the same matcher used by one-off previews.
 export function indexTurnRules(rules: readonly StoredTurnRoutingRule[]) {
   const all: StoredTurnRoutingRule[] = [];
-  const fields = ["projectKey", "role", "stepKind", "model", "callerKind", "backend", "reasoningEffort", "serviceTier"] as const;
+  const fields = ["selector", "projectKey", "role", "provenance", "stepKind", "model", "callerKind", "backend", "reasoningEffort", "serviceTier"] as const;
   const buckets = new Map<typeof fields[number], Map<string, StoredTurnRoutingRule[]>>();
   for (const rule of rules) {
     if (!rule.enabled) continue;

@@ -273,6 +273,7 @@ import {
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
   SAVED_PROMPTS_DELETE_CHANNEL,
+  FACTORY_ROUTING_CHANNEL,
   SAVED_PROMPTS_LIST_CHANNEL,
   SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
@@ -2810,6 +2811,10 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  factoryRouting: async (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
+    await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
   ): Promise<SavedPromptsListResult> =>

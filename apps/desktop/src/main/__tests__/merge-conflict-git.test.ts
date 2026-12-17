@@ -1,0 +1,283 @@
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { ProviderConcurrencyScheduler } from "@pwragent/owner-core/provider-concurrency-scheduler";
+import * as executable from "../app-server/git-executable";
+import { DEFAULT_MERGE_CONFLICT_WORKFLOW } from "@pwragent/shared/contracts/settings";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import type { ScriptService } from "../scripts/script-service";
+import { StateDb } from "../state/state-db";
+import { conflictGraph } from "../workflows/merge-conflict-graph";
+import { withConflictWorkerSlot, WorkflowService } from "../workflows/workflow-service";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { withConflictWorktree } from "../workflows/merge-conflict-git";
+import { isolateProcessGitEnvironment, runIsolatedGit } from "./helpers/isolated-git";
+
+async function git(cwd: string, ...args: string[]) {
+  return (await runIsolatedGit(cwd, args, { GIT_EDITOR: "true" })).stdout.trim();
+}
+
+const allowed = { canAdmit: async () => true, signal: new AbortController().signal };
+
+async function fixture(conflict: boolean, second = false) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "conflict-oracle-"));
+  const restore = isolateProcessGitEnvironment(root);
+  onTestFinished(async () => {
+    restore();
+    await rm(root, { recursive: true, force: true });
+  });
+  const cwd = path.join(root, "owner");
+  const remote = path.join(root, "remote.git");
+  await mkdir(cwd);
+  await git(root, "init", "--bare", remote);
+  await git(cwd, "init", "-b", "main");
+  await git(cwd, "config", "user.name", "Fixture");
+  await git(cwd, "config", "user.email", "fixture@example.invalid");
+  await git(cwd, "config", "rebase.updateRefs", "true");
+  await git(cwd, "remote", "add", "origin", remote);
+  const commit = async (name: string, text: string) => {
+    await writeFile(path.join(cwd, name), text + "\n");
+    await git(cwd, "add", name);
+    await git(cwd, "commit", "-m", text);
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  await commit("shared", "initial");
+  if (second) {
+    await mkdir(path.join(cwd, "src/auth"), { recursive: true });
+    await commit("src/auth/key.ts", "original");
+  }
+  await git(cwd, "branch", "topic");
+  await commit("shared", "upstream");
+  if (second) await commit("src/auth/key.ts", "main key");
+  const baseSha = await git(cwd, "rev-parse", "HEAD");
+  await git(cwd, "checkout", "topic");
+  await commit(conflict ? "shared" : "local", "topic");
+  if (second) await commit("src/auth/key.ts", "topic key");
+  const headSha = await git(cwd, "rev-parse", "HEAD");
+  await git(cwd, "push", "origin", "main", "topic");
+  const input = { cwd, prKey: normalizeGitOriginUrl(remote) + "#1", branch: "topic", headSha, baseRefName: "main", baseSha, isIdle: () => true };
+  return { cwd, remote, input, worktrees: await git(cwd, "worktree", "list", "--porcelain") };
+}
+
+it("publishes a clean rebase and syncs only after verification, even with rebase.updateRefs enabled", async () => {
+  const { cwd, remote, input } = await fixture(false);
+  const result = await withConflictWorktree(input, async (run) => {
+    expect(run.telemetry).toBeNull();
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+    await run.inspect();
+    await git(remote, "update-ref", "refs/heads/topic", input.baseSha, input.headSha);
+    await expect(run.push(allowed)).rejects.toThrow("Remote PR head changed");
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.baseSha);
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+    await git(remote, "update-ref", "refs/heads/topic", input.headSha, input.baseSha);
+    return run.push(allowed);
+  });
+  expect(result.localWorktreeSynced).toBe(true);
+  expect(await git(remote, "rev-parse", "topic")).toBe(result.newHeadSha);
+  expect(await git(cwd, "rev-parse", "HEAD")).toBe(result.newHeadSha);
+  expect(await git(cwd, "rev-parse", "HEAD^")).toBe(input.baseSha);
+  expect(await git(cwd, "status", "--porcelain")).toBe("");
+});
+
+it("cleans up unfinished conflicts on escalation and preserves owner edits and branch", async () => {
+  const { cwd, input, worktrees } = await fixture(true);
+  await writeFile(path.join(cwd, "shared"), "unsaved edits");
+  await expect(withConflictWorktree(input, async (run) => {
+    expect(run.telemetry).toMatchObject({ files: ["shared"], lines: 2, hunks: 1 });
+    expect(run.telemetry?.excerpt).toContain("upstream");
+    await expect(run.inspect()).rejects.toThrow(/rebase/i);
+    throw new Error("escalation");
+  })).rejects.toThrow("escalation");
+  expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
+  expect(await readFile(path.join(cwd, "shared"), "utf8")).toBe("unsaved edits");
+});
+
+it("rejects committed conflict markers and leaves a dirty owner alone on verified push", async () => {
+  const { cwd, input, remote } = await fixture(true);
+  await writeFile(path.join(cwd, "shared"), "unsaved edits");
+  const result = await withConflictWorktree(input, async (run) => {
+    await git(run.cwd, "add", "shared");
+    await git(run.cwd, "rebase", "--continue");
+    await expect(run.inspect()).rejects.toThrow(/marker/i);
+    await writeFile(path.join(run.cwd, "shared"), "upstream\ntopic\n");
+    await git(run.cwd, "commit", "-am", "resolve");
+    await run.inspect();
+    return run.push(allowed);
+  });
+  expect(result.localWorktreeSynced).toBe(false);
+  expect(await git(remote, "rev-parse", "topic")).toBe(result.newHeadSha);
+  expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+  expect(await readFile(path.join(cwd, "shared"), "utf8")).toBe("unsaved edits");
+});
+
+it("routes an ordinary PR thread through isolated workers without requiring an Agent or waking the owner", async () => {
+  const { input, cwd, remote } = await fixture(true);
+  const { dbPath, tempDir } = createTempStateDb("pr-conflict-integration-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const owner = { backend: "claude" as const, threadId: "owner" };
+  const recordWorkflowCompletion = vi.fn();
+  const roles: string[] = [];
+  let emit: (event: AgentEvent) => void;
+  let admitted: Parameters<DesktopBackendRegistry["onProviderConcurrencyAdmitted"]>[0] | undefined;
+  const queued = Promise.withResolvers<void>();
+  const scheduler = new ProviderConcurrencyScheduler({
+    onAdmitted: entries => admitted?.(entries),
+    onStateChanged: () => {
+      if (scheduler.getState().waitQueueByProvider.get("codex")?.length) queued.resolve();
+    },
+  });
+  scheduler.setCap("codex", 1);
+  scheduler.markInFlight("codex", "existing");
+  const host = {
+    getProviderConcurrencyScheduler: () => scheduler,
+    onProviderConcurrencyAdmitted: (listen: typeof admitted) => {
+      admitted = listen;
+      return () => { admitted = undefined; };
+    },
+    promptTemplateOwner: async () => ({ service: new PromptTemplateService(cwd) }),
+    recordWorkflowCompletion,
+    getThreadAgentMetadata: async () => undefined,
+    isResearchDecisionsReady: async () => false,
+    readBackendModelOptions: async (backend: string) => backend !== "codex" ? undefined : ({ models: [{ id: "compare-pro" }, { id: "catalog-mini" }] }),
+    onEvent: (receive: typeof emit) => {
+      emit = receive;
+      return () => {};
+    },
+    startAutomationHeadlessTurn: async (args: Parameters<DesktopBackendRegistry["startAutomationHeadlessTurn"]>[0]) => {
+      const role = args.routing!.role!;
+      roles.push(role);
+      expect(args).toMatchObject({
+        model: "catalog-mini", suppressBindingBroadcast: true, routing: { callerKind: "workflow", role, stepKind: role, provenance: "forge", selector: role === "judge" ? "merge-judge" : "merge-low" },
+      });
+      expect(args.cwd).not.toBe(cwd);
+      if (role === "low-risk-resolver") {
+        await writeFile(path.join(args.cwd!, "shared"), "upstream\ntopic\n");
+        await git(args.cwd!, "add", "shared");
+        expect(args.input).toEqual([expect.objectContaining({ text: expect.stringContaining("only the current stop") })]);
+      }
+      emit({ backend: args.backend, notification: { method: "thread/turnQueue/updated", params: {
+        automationRunId: args.automationRunId, threadId: owner.threadId, status: "terminal",
+        terminalStatus: "turn/completed", finalText: JSON.stringify({ correct: "yes", verification: "skip_mechanical" }),
+      } } } as AgentEvent);
+      return { backend: args.backend, headlessThreadId: "child", turnId: role };
+    },
+  } as unknown as DesktopBackendRegistry;
+  const service = new WorkflowService(host, vi.fn(), () => false, url => url, store,
+    { workflow: async () => { throw new Error("Expected an Agent thread"); } } as unknown as ScriptService);
+  try {
+    const result = service.runConflict({ ...input, ...owner, prNumber: 1, canAdmit: async () => true },
+      { ...DEFAULT_MERGE_CONFLICT_WORKFLOW, enabled: true });
+    const outcome = result.then(receipt => ({ receipt }), error => ({ error }));
+    await Promise.race([queued.promise, outcome]);
+    expect(scheduler.getState().waitQueueByProvider.get("codex")).toHaveLength(1);
+    expect(roles).toEqual([]);
+    scheduler.releaseSlot("codex", "existing", "completed");
+    expect(await outcome).toHaveProperty("receipt");
+    expect(scheduler.getState().inFlightByProvider.get("codex")?.size ?? 0).toBe(0);
+    expect(roles).toEqual(["low-risk-resolver", "judge"]);
+    expect(recordWorkflowCompletion).toHaveBeenCalledWith(expect.objectContaining(owner), expect.any(String), await result);
+    expect(await git(remote, "show", "topic:shared")).toBe("upstream\ntopic");
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("rejects merge-only edits before plain rebase can discard them", async () => {
+  const { cwd, input, remote } = await fixture(false);
+  await git(cwd, "merge", "--no-commit", "--no-ff", "main");
+  await writeFile(path.join(cwd, "local"), "only in the merge");
+  await git(cwd, "commit", "-am", "manual merge edits");
+  await git(cwd, "push", "origin", "topic");
+  input.headSha = await git(cwd, "rev-parse", "HEAD");
+  const start = vi.fn();
+  await expect(withConflictWorktree(input, start)).rejects.toThrow(/merge commits/i);
+  expect(start).not.toHaveBeenCalled();
+  expect(await git(remote, "show", "topic:local")).toBe("only in the merge");
+});
+
+it("checks cancellation and ownership after the final remote observation", async () => {
+  const { cwd, input, remote } = await fixture(false);
+  await withConflictWorktree(input, async run => {
+    await run.inspect();
+    const controller = new AbortController();
+    let owner = true;
+    let cancel = false;
+    const original = executable.runGitCommand;
+    const spy = vi.spyOn(executable, "runGitCommand").mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (args[1][0] === "ls-remote") {
+        if (cancel) controller.abort();
+        else owner = false;
+      }
+      return result;
+    });
+    try {
+      const gates = { canAdmit: async () => owner, signal: controller.signal };
+      await expect(run.push(gates)).rejects.toThrow(/admission/);
+      owner = true;
+      cancel = true;
+      await expect(run.push(gates)).rejects.toThrow(/abort/i);
+      expect(spy.mock.calls.some(([, commands]) => commands[0] === "push")).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+  expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+});
+
+it("stops at each conflicting commit for fresh telemetry", async () => {
+  const { input } = await fixture(true, true);
+  await withConflictWorktree(input, async run => {
+    expect(run.telemetry?.files).toEqual(["shared"]);
+    await writeFile(path.join(run.cwd, "shared"), "merged");
+    await git(run.cwd, "add", "shared");
+    expect((await run.continueRebase())?.files).toEqual(["src/auth/key.ts"]);
+    await writeFile(path.join(run.cwd, "src/auth/key.ts"), "merged key");
+    await git(run.cwd, "add", "src/auth/key.ts");
+    expect(await run.continueRebase()).toBeNull();
+    expect(await run.inspect()).toContain("merged key");
+  });
+});
+
+it("removes cancelled workers from the queue and releases slots after failed starts", async () => {
+  const scheduler = new ProviderConcurrencyScheduler();
+  scheduler.setCap("claude", 1);
+  scheduler.markInFlight("claude", "busy");
+  const unsubscribe = vi.fn();
+  const host = {
+    getProviderConcurrencyScheduler: () => scheduler,
+    onProviderConcurrencyAdmitted: () => unsubscribe,
+  };
+  const stop = new AbortController();
+  const start = vi.fn(async () => { throw new Error("failed start"); });
+  const waiting = withConflictWorkerSlot(host, "claude", "waiting", stop.signal, start);
+  expect(scheduler.getState().waitQueueByProvider.get("claude")).toHaveLength(1);
+  stop.abort();
+  await expect(waiting).rejects.toThrow(/abort/i);
+  expect(start).not.toHaveBeenCalled();
+  expect(scheduler.getState().waitQueueByProvider.get("claude")?.length ?? 0).toBe(0);
+  scheduler.releaseSlot("claude", "busy", "completed");
+  await expect(withConflictWorkerSlot(host, "claude", "new", new AbortController().signal, start))
+    .rejects.toThrow("failed start");
+  expect(scheduler.getState().inFlightByProvider.get("claude")?.size ?? 0).toBe(0);
+  expect(unsubscribe).toHaveBeenCalledTimes(2);
+});
+
+it("cannot publish a resolution whose evidence exceeds the inspection limit", async () => {
+  const { input } = await fixture(true);
+  await withConflictWorktree(input, async run => {
+    await writeFile(path.join(run.cwd, "shared"), "x".repeat(13000) + "late edit\n");
+    await git(run.cwd, "add", "shared");
+    await run.continueRebase();
+    await expect(run.inspect()).rejects.toThrow(/evidence/);
+    await expect(run.push(allowed)).rejects.toThrow(/not been inspected/);
+  });
+});

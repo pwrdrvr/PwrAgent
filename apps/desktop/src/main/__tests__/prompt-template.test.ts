@@ -49,7 +49,7 @@ it("authors, previews with owner context, updates and deletes through MCP", asyn
   const body = "{{repo.name}} {{pr.number}} {{pr.title}} {{task}}";
   const variables = [{ name: "task", required: true, enum: ["audit", "test"] }];
   expect((await call("upsert", { name, body, variables })).structuredContent).toMatchObject({ name, body, variables });
-  expect((await call("list", {})).structuredContent).toMatchObject({ prompts: [{ name }] });
+  expect((await call("list", {})).structuredContent).toMatchObject({ prompts: expect.arrayContaining([expect.objectContaining({ name })]) });
   expect((await call("get", { name })).structuredContent).toMatchObject({ body, variables });
   expect((await call("preview", { name })).structuredContent).toMatchObject({ missing: ["task"] });
   await expect(service.render(name)).rejects.toThrow("task");
@@ -141,6 +141,22 @@ it("converges on the same suffix when a different project owns the unsuffixed fi
   const original = "---\nproject: /different\n---\nprivate";
   await writeFile(unrelated, original);
   await Promise.all(["one", "two"].map((body) => service.upsert({ name: "same", body })));
-  expect(path.basename((await service.get("same")).filePath)).toBe("same-2.md");
+  const saved = await service.get("same");
+  expect("filePath" in saved && path.basename(saved.filePath)).toBe("same-2.md");
   expect(await readFile(unrelated, "utf8")).toBe(original);
+});
+
+it("uses the same stock, personal override and reset for tool and workflow rendering", async () => {
+  const name = "merge-verify";
+  await writeFile(path.join(repo, ".agents/prompts", name + ".md"), "repository injection");
+  const vars = { verdict: "yes", checks: "lint" };
+  const stock = await service.render(name, { vars });
+  expect(stock).toContain("lint");
+  expect(stock).not.toContain("injection");
+  expect((await call("render", { name })).isError).toBe(true);
+  await call("upsert", { name, body: "Check {{checks}}" });
+  expect((await call("render", { name, vars })).structuredContent).toMatchObject({ text: "Check lint" });
+  expect(await service.render(name, { vars })).toBe("Check lint");
+  await call("delete", { name });
+  expect(await service.render(name, { vars })).toBe(stock);
 });

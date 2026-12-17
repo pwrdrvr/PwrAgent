@@ -28,7 +28,7 @@ const byId = object({ id: string }, ["id"]);
 const operations = {
   routing_rule_list: [true, "List profile turn routing rules and versions.", object({})],
   routing_rule_get: [true, "Read one routing rule by id.", byId],
-  routing_rule_upsert: [false, "Replace a profile rule. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule }, ["rule"])],
+  routing_rule_upsert: [false, "Replace a profile rule. Use match.selector to group a named model plan and match.provenance for desktop, messaging, federation, automation or forge. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule }, ["rule"])],
   routing_rule_delete: [false, "Delete a profile routing rule by id.", byId],
   routing_rule_test: [true, "Simulate a turn with optional replacement rule. No dispatch or audit write.", object({
     context: object(fields([...routeMatchFields, "apiKeyId", "authProfileId"]), ["backend"]), rule,

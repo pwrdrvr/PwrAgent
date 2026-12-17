@@ -1257,6 +1257,7 @@ export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
 // Saved prompts (see @pwragent/shared/saved-prompts). `list` reads the
 // operator's prompts for a project plus the project's `.agents/prompts`;
 // `save` writes one of the operator's own.
+export const FACTORY_ROUTING_CHANNEL = "factory:routing";
 export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
 export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
 export const SAVED_PROMPTS_DELETE_CHANNEL = "saved-prompts:delete";

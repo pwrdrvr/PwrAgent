@@ -161,6 +161,8 @@ export class TurnRoutingService {
     if (callerKind === "decision") throw new Error("Invalid caller for a harness turn.");
     const raw = {
       backend: params.backend, model, reasoningEffort, serviceTier, callerKind, stepKind,
+      selector: params.routing?.selector,
+      provenance: params.routing?.provenance ?? params.turnInputSource ?? origin?.kind ?? params.origin,
       projectKey: params.routing?.projectKey ?? projectKey, role: params.routing?.role,
     };
     // Project identity may only become available after the handoff creates its thread.
@@ -188,6 +190,7 @@ export class TurnRoutingService {
   preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule) {
     const rules = this.storage.list().filter(({ id }) => id !== candidate?.id);
     if (candidate) rules.push(candidate);
-    return this.test(context, rules, context.callerKind === "handoff");
+    return this.test(context, rules, context.callerKind === "handoff" || context.callerKind === "script"
+      || (context.callerKind === "workflow" && Boolean(context.selector)));
   }
 }

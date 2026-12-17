@@ -143,7 +143,7 @@ export class ScriptStore implements ScriptStorePort {
       const successful = status === "succeeded" || status === "no_op";
       const units = successful && !agentPromptCount ? 1 : 0;
       // Workflow steps earn credit in their parent. Paid decisions survive even a rolled-back script.
-      if (decisionSpend || (units && !record.workflow)) {
+      if (!record.workflow && (decisionSpend || units)) {
         new AutomationSavingsStore(this.state).record("script:" + runId, {
           at: Date.now(), kind: "script", slug, runId, units: record.workflow ? 0 : units,
           measuredMicros: 0, estimatedMicros: 0, ...decisionSpend,

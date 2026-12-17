@@ -1,3 +1,4 @@
+import { factoryPrompt, factoryPrompts } from "@pwragent/shared/factory-prompts";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { previewPromptTemplate, renderPromptTemplate, type PromptValues } from "@pwragent/shared/prompt-template";
@@ -35,7 +36,16 @@ export class PromptTemplateService {
     return await listSavedPrompts({ directory: this.directory, request: { projectPath, includeRepository: true } });
   }
 
+  async catalog() {
+    const { prompts, errors } = await this.list();
+    const personal = prompts.filter(p => !factoryPrompt(p.name) || (p.source === "personal" && !p.projectPath));
+    const names = new Set(personal.map(p => p.name));
+    const stock = factoryPrompts.filter(p => !names.has(p.name)).map(p => ({ ...p, source: "builtin" as const }));
+    return { prompts: [...personal, ...stock], errors };
+  }
+
   private async find(name: string, context = this.context, writing = false) {
+    if (factoryPrompt(name)) context = {};
     const { prompts, errors } = await this.list(context);
     const matches = prompts.filter((entry) => entry.name === name);
     const personal = matches.filter((entry) => entry.source === "personal");
@@ -55,7 +65,9 @@ export class PromptTemplateService {
   }
 
   async get(name: string, context = this.context) {
-    const prompt = await this.find(name, context);
+    const stock = factoryPrompt(name);
+    const prompt = await this.find(stock?.name ?? name, context);
+    if (!prompt && stock) return { ...stock, source: "builtin" as const };
     if (!prompt) throw new Error("Unknown prompt: " + name);
     return prompt;
   }

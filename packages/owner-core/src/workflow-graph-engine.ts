@@ -10,12 +10,21 @@ import { effectiveSetup } from "@pwragent/shared/workflow-setup";
 import { decisionSpend } from "./automation-savings-ledger";
 
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
+export type WorkflowRequest = {
+  template?: string;
+  renderedSha256?: string;
+  selector?: string;
+  backend?: string;
+  model?: string;
+  reasoningEffort?: string;
+  scriptRevision?: string;
+};
 export type WorkflowStep = {
   port?: string;
   recovered?: number;
   inputShape?: string;
   outputShape?: string;
-  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor }[];
+  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor; requested?: WorkflowRequest }[];
   seq: number;
   slug: string;
   version: number;
@@ -49,10 +58,11 @@ export type WorkflowRun = {
   status: WorkflowStep["status"];
   count: number;
   micros: number;
+  completion?: string;
   exit?: string;
   error?: string;
 };
-export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error">
+export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
   & { slug: string; version: number; node: string };
 
 export class StaleWorkflowCheckpoint extends Error {}
@@ -71,9 +81,13 @@ type Admission = (step: WorkflowStep, index: number) => void;
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
 type WorkflowOrigin = { runId: string; slug: string; nodeId: string };
 export type WorkflowPorts = {
+  completion?: (run: WorkflowRun) => string | undefined;
+  // A host-managed sequence may substitute one owner turn across many internal steps.
+  accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; estimatedMicros: number; tokens: number };
   action: (
     node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
     accepted: (turn: WorkflowActor) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
+    reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
@@ -132,6 +146,7 @@ function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin
   if (action.type === "tool") checkWorkflowTool(action.name);
   let micros = 0;
   if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
+  if (action.type === "script" && action.inference === "bounded") micros = 100_000;
   if (action.type === "decision") {
     workflowObject(args, ["decisionId", "name", "input", "inputs", "version"]);
     workflowCheck((args.input !== undefined) !== (args.inputs !== undefined), "decision input");
@@ -148,14 +163,32 @@ async function dispatch(
   signal.throwIfAborted();
   const accounting = step.accounting ??= [];
   const receipt: typeof accounting[number] = { units: 0, measuredMicros: 0, estimatedMicros: micros, tokens: 0 };
-  const value = await ports.action(action, args, signal, (turn) => {
-    receipt.turn = turn;
-    const index = accounting.push(receipt) - 1;
-    admitted(step, index);
-  }, step, origin);
+  if (action.type === "script" && action.pin?.revision) receipt.requested = { scriptRevision: action.pin?.revision };
+  if (action.type === "agent_turn" && !action.target) {
+    const { template, selector, backend, model, reasoningEffort } = action;
+    receipt.requested = { template, selector, backend, model, reasoningEffort };
+  }
+  let value: unknown;
+  try {
+    value = await ports.action(action, args, signal, (turn) => {
+      if (ports.accounting) receipt.estimatedMicros = ports.accounting(action).estimatedMicros;
+      receipt.turn = turn;
+      const index = accounting.push(receipt) - 1;
+      admitted(step, index);
+    }, step, origin, usage => Object.assign(receipt, usage));
+  } catch (error) {
+    // A host may reject an already priced response at its post-call budget gate.
+    const usage = !receipt.turn && ports.accounting?.(action);
+    if (usage && (usage.measuredMicros || usage.tokens)) accounting.push({ ...usage, units: 0 });
+    else if (!receipt.turn && (receipt.measuredMicros || receipt.tokens || action.type === "script" && receipt.estimatedMicros)) {
+      accounting.push(receipt);
+    }
+    throw error;
+  }
   if (!receipt.turn) accounting.push(receipt);
   if (action.type !== "decision") {
     receipt.units = 1;
+    if (ports.accounting) Object.assign(receipt, ports.accounting(action));
     return { port: "ok", value };
   }
   Object.assign(receipt, decisionSpend(value, micros));
@@ -202,7 +235,7 @@ async function join(
 export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { id, count, micros, status, exit, error } = run;
   const { slug, version } = run.frames[0]!;
-  return { id, slug, version, count, micros, status, exit, error,
+  return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
     source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, node: run.frames.at(-1)!.node };
 }
 
@@ -350,6 +383,7 @@ export class WorkflowEngine {
         f.node = edge.to;
       } else if (run.frames.length === 1) {
         run.exit = edge.exit;
+        if (this.ports.completion) run.completion = this.ports.completion(run);
         run.status = "succeeded";
       } else {
         run.frames.pop();

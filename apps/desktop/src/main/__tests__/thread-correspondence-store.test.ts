@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -486,4 +486,76 @@ describe("PwrAgent correspondence persistence", () => {
     });
     expect(parsed?.body).toBe(message.input.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n"));
   });
+});
+
+it("retains valid workflow notices around damaged records and after appending to a torn tail", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workflow-journal-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = record().source;
+  const store = () => new ThreadCorrespondenceStore(dir);
+  store().workflowNotice(owner, "one", "first");
+  const log = path.join(dir, readdirSync(dir)[0]!);
+  appendFileSync(log, 'null\n{"id":"one","text":false}\n{"id":"broken"\n{"id":"two","text":"second"}\n{"id":');
+  const recovered = store();
+  expect(recovered.pendingWorkflowNotices(owner).map(n => n.id)).toEqual(["one", "two"]);
+  recovered.workflowNotice(owner, "one");
+  expect(store().pendingWorkflowNotices(owner).map(n => n.id)).toEqual(["two"]);
+});
+
+it("observes another live instance's workflow notices and acknowledgements", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workflow-shared-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = record().source;
+  const a = new ThreadCorrespondenceStore(dir);
+  const b = new ThreadCorrespondenceStore(dir);
+  expect(a.pendingWorkflowNotices(owner)).toEqual([]);
+  b.workflowNotice(owner, "run", "done");
+  expect(a.pendingWorkflowNotices(owner).map(n => n.id)).toEqual(["run"]);
+  a.workflowNotice(owner, "run");
+  expect(b.pendingWorkflowNotices(owner)).toEqual([]);
+});
+
+it("delivers an unsaved completion when journal storage recovers", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workflow-retry-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = record().source;
+  const file = path.join(dir, "blocked");
+  appendFileSync(file, "not a directory");
+  const store = new ThreadCorrespondenceStore(file);
+  expect(() => store.workflowNotice(owner, "run", "done")).toThrow();
+  rmSync(file);
+  expect(store.pendingWorkflowNotices(owner).map(n => n.id)).toEqual(["run"]);
+  store.workflowNotice(owner, "run");
+  expect(store.pendingWorkflowNotices(owner)).toEqual([]);
+});
+
+it("limits accepted workflow context across profile handoffs and refills after five minutes", () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-workflow-budget-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  onTestFinished(() => { now.mockRestore(); });
+  const owner = record().source;
+  const open = () => new ThreadCorrespondenceStore(directory);
+  const writer = open();
+  for (let i = 0; i < 9; i++) writer.workflowNotice(owner, String(i), "π".repeat(2000));
+  let bytes = 0;
+  const delivered = new Set<string>();
+  for (let turn = 0; turn < 6; turn++) {
+    const reader = open();
+    const notices = reader.pendingWorkflowNotices(owner);
+    expect(notices.length).toBeLessThanOrEqual(2);
+    expect(reader.pendingWorkflowNotices(owner)).toEqual(notices);
+    for (const { id, text } of notices) {
+      expect(text.endsWith("</pwragent-workflow-completion>")).toBe(true);
+      bytes += Buffer.byteLength(text);
+      expect(delivered.has(id)).toBe(false);
+      delivered.add(id);
+      reader.workflowNotice(owner, id);
+    }
+  }
+  expect(delivered.size).toBeGreaterThan(0);
+  expect(bytes).toBeLessThanOrEqual(5000);
+  expect(writer.pendingWorkflowNotices(owner)).toEqual([]);
+  now.mockReturnValue(1_300_001);
+  expect(writer.pendingWorkflowNotices(owner)).toHaveLength(2);
 });

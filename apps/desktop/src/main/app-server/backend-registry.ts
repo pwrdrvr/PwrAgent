@@ -1829,7 +1829,7 @@ export class DesktopBackendRegistry {
     return unbound;
   }
 
-  private readonly currentTurnInputSource = (context: {
+  readonly currentTurnInputSource = (context: {
     backend: AppServerBackendKind; threadId: string; turnId?: string;
   }): TurnInputSource => {
     if (!context.turnId) return "unknown";
@@ -3825,7 +3825,7 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private async isResearchDecisionsReady(): Promise<boolean> {
+  async isResearchDecisionsReady(): Promise<boolean> {
     if (!this.researchDecisionsReady) return false;
     try {
       const ready = await this.researchDecisionsReady();
@@ -4483,6 +4483,10 @@ export class DesktopBackendRegistry {
         });
       });
     }
+  }
+
+  recordWorkflowCompletion(thread: { backend: AppServerBackendKind; threadId: string }, id: string, text: string) {
+    this.correspondenceStore.workflowNotice(thread, id, text);
   }
 
   async publishStackNotice(thread: StackThreadRef, notice: StackNotice): Promise<void> {
@@ -15445,18 +15449,28 @@ export class DesktopBackendRegistry {
       // again. Add the notice at its inner, actual admission boundary.
       // Never prepend stack notices to a `/compact` command: ACP and Claude
       // agents only trigger compaction when `/compact` is the leading text.
-      const notices =
+      const admitNotices =
         params.isCompactCommand !== true
         && !acpCompactTurn
         && !this.isFactoryBuilderCall(params.backend, params)
-        && this.tokenMiserServerCapabilitiesForTurn.getStore()
-          ? this.correspondenceStore.pendingStackNotices(params)
-          : [];
-      const request = notices.length ? {
-        ...params, input: [...notices.map(({ text }) => ({ type: "text" as const, text })), ...params.input],
+        && this.tokenMiserServerCapabilitiesForTurn.getStore();
+      const completions = admitNotices ? this.correspondenceStore.pendingWorkflowNotices(params) : [];
+      const notices = admitNotices ? this.correspondenceStore.pendingStackNotices(params) : [];
+      const request = notices.length || completions.length ? {
+        ...params, input: [...[...completions, ...notices].map(({ text }) => ({ type: "text" as const, text })), ...params.input],
       } : params;
       const result = await this.startTurnWithoutHandoff(request);
       this.turnRouting?.accepted(request, result);
+      for (const { id, text } of completions) {
+        try {
+          this.correspondenceStore.workflowNotice(params, id, undefined, Buffer.byteLength(text));
+        } catch (error) {
+          // Admission already succeeded. Prefer replaying a receipt to resending the turn.
+          backendRegistryLog.warn("Could not acknowledge workflow completion", {
+            threadId: params.threadId, id, error: String(error),
+          });
+        }
+      }
       for (const { id } of notices) {
         this.updateCorrespondenceStatus(params, id, { state: "started", stackDelivered: true });
       }

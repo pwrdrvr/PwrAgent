@@ -82,9 +82,17 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
       })).toMatchObject({ version: 1 });
     });
     await measure("script-idle", "List, read and dry-run without any durable write", async () => {
-      expect((await call("script_sdk", {}))?.tools).toContain("get_forge_status");
+      const sdk = await call("script_sdk", {}) as { tools: string[]; methods: Record<string, string> };
+      expect(sdk.tools).toContain("get_forge_status");
+      expect(sdk.tools).not.toContain("script_run");
+      expect(Object.values(sdk.methods)).toContain("decisions_invoke");
+      expect(Object.values(sdk.methods)).not.toContain("handoff_task");
+      expect(await call("script_sdk", { tool: "decisions_invoke" })).toMatchObject({
+        capability: { decisions: true },
+      });
       expect(await call("script_sdk", { tool: "get_forge_status" })).toMatchObject({
-        capability: { tools: ["get_forge_status"] }, inputSchema: { properties: { refresh: { default: false } } },
+        name: "get_forge_status", capability: { tools: ["get_forge_status"] },
+        inputSchema: { type: "object", properties: { refresh: { default: false } } },
       });
       await call("script_list", {});
       await call("script_get", { slug });

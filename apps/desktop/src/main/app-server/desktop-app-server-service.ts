@@ -743,6 +743,7 @@ import {
   getPrAutoDispatchEventKinds,
   isPrAutoDispatchTurnedOn,
   pullRequestMatchesRepositoryKey,
+  type MergeConflictDispatch,
   type ThreadPrAutoDispatchPreferenceChange,
 } from "../pr-status/pr-auto-dispatch";
 import {
@@ -4397,6 +4398,11 @@ class DesktopAppServerService {
   async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
     if (!this.workflows) throw new Error("Workflows require an active profile.");
     return this.workflows.desktop(request);
+  }
+
+  private async runMergeConflictWorkflow(input: MergeConflictDispatch): Promise<string | null> {
+    if (!this.workflows) throw new Error("Workflow service unavailable");
+    return this.workflows.runConflict(input, getDesktopSettingsService().resolveMergeConflictWorkflow());
   }
 
   async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
@@ -12592,7 +12598,8 @@ class DesktopAppServerService {
    */
   private async getPrAutoDispatchWinner(pr: PrSummary, prKey: string) {
     const store = this.getOverlayStore();
-    const eventKinds = getPrAutoDispatchEventKinds(pr);
+    const eventKinds = getPrAutoDispatchEventKinds(pr,
+      pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled());
     const hasProjectRules = getProjectForgeAutomationIndex().hasAny();
     const validate = this.isPrAutoDispatchAvailable() && Boolean(pr.headSha) && eventKinds.length > 0;
     const active = (candidate: { backend: AppServerBackendKind; threadId: string }) =>
@@ -12687,6 +12694,8 @@ class DesktopAppServerService {
           outcomes.flatMap((outcome) =>
             outcome.status === "scheduled"
             || outcome.status === "pending"
+            || (outcome.status === "duplicate" && pr.mergeState === "conflicting"
+              && this.mergeConflictWorkflowEnabled())
               ? [outcome.threadKey]
               : [],
           ),
@@ -15565,6 +15574,10 @@ class DesktopAppServerService {
     return placement !== "settled" && placement !== "unknown";
   }
 
+  private mergeConflictWorkflowEnabled(): boolean {
+    return getDesktopConfigStore().read("git")?.mergeConflictWorkflow?.enabled === true;
+  }
+
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {
     if (!this.prAutoDispatchCoordinator) {
       const registry = getDesktopBackendRegistry();
@@ -15585,6 +15598,12 @@ class DesktopAppServerService {
           return winner?.backend === thread.backend && winner.threadId === thread.threadId;
         },
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
+        mergeConflictWorkflow: {
+          enabled: () => this.mergeConflictWorkflowEnabled(),
+          directory: (thread) => registry.resolveThreadWorkspaceCwd(thread.backend, thread.threadId),
+          isIdle: (thread) => !registry.hasActiveTurn(thread.threadId, thread.backend),
+          run: (input: MergeConflictDispatch) => this.runMergeConflictWorkflow(input),
+        },
         onActivity: (event) => this.prActivity.record(event),
         stackHold: (pr) => this.prStackHold(pr, this.createPrStackScopeReader("auto-fix")),
         getCurrentPr: (prKey) => this.prStatusRegistry.get(prKey)?.pr,

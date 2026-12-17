@@ -1548,7 +1548,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               ],
             })
           : undefined);
-  const storage = settingsService && getTurnRoutingStorage();
+  // Selector rules belong to the profile owner, even when the provider is
+  // a replay client. Injected clients without an owner stay storage-free.
+  const storage = settingsService || ownerAdmission ? getTurnRoutingStorage() : undefined;
   const routing = options?.turnRouting ?? (storage ? new TurnRoutingService(storage, settingsService,
     (backend) => ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
   const routingTools: RegistryDependencies["routingTools"] = routing && {

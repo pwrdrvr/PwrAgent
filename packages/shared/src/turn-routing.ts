@@ -12,6 +12,8 @@ export type TurnRouteTarget = {
 };
 
 export type TurnRouteTags = {
+  selector?: string;
+  provenance?: string;
   callerKind?: string;
   role?: string;
   stepKind?: string;
@@ -41,7 +43,7 @@ export type TurnRouteDecision = {
 };
 
 export const routeMatchFields = [
-  "backend", "model", "reasoningEffort", "serviceTier", "role", "stepKind", "projectKey", "callerKind",
+  "backend", "model", "reasoningEffort", "serviceTier", "role", "stepKind", "projectKey", "callerKind", "selector", "provenance",
 ] as const;
 export const routeActionFields = [
   "backend", "model", "reasoningEffort", "serviceTier", "apiKeyId", "authProfileId",
@@ -106,3 +108,11 @@ export function parseTurnRoutingRule(input: unknown): TurnRoutingRule {
   }
   return { id: routeId(obj.id), priority, enabled, match, set };
 }
+
+export type FactoryRoutingRequest =
+  | { action: "list" }
+  | { action: "upsert"; rule: TurnRoutingRule }
+  | { action: "delete"; id: string }
+  | { action: "preview"; context: TurnRouteContext; rule?: TurnRoutingRule };
+
+export type FactoryRoutingResult = { rules: StoredTurnRoutingRule[]; decision?: TurnRouteDecision };

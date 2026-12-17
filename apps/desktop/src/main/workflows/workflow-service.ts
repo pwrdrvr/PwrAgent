@@ -4,6 +4,10 @@ import type { WorkflowDelivery } from "../storage/desktop-workflow-graph-storage
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
 import { checkWorkflowData, configureWorkflow, redactWorkflowData } from "./workflow-setup";
 import { AUTOMATION_EVALUATION_RETRY_MS } from "../automations/automation-scheduler";
+import type { MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
+import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
+import { withConflictWorktree } from "./merge-conflict-git";
+import { resolveConflict } from "./merge-conflict-runner";
 import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
 import { randomUUID } from "node:crypto";
@@ -30,13 +34,51 @@ import { verifiedDraft, testDraft } from "./dreaming-controls";
 import { dreamingBatch } from "./dreaming-corrections";
 import { correctionCards } from "./dreaming-targets";
 import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
-import { builtinWorkflows, workflowPrompts } from "./builtin-workflows";
+import { builtinWorkflows } from "./builtin-workflows";
+import { eventReceipt } from "./pr-event-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
 const log = getMainLogger("pwragent:workflows");
 type WorkflowScheduling = { available: () => boolean; eventsEnabled?: () => boolean; changed: () => void };
 type TerminalListener = (event: AgentEvent) => void;
 type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation>;
+
+export async function withConflictWorkerSlot<T>(
+  host: Pick<DesktopBackendRegistry, "getProviderConcurrencyScheduler" | "onProviderConcurrencyAdmitted">,
+  provider: WorkflowActor["backend"], automationRunId: string, signal: AbortSignal, start: () => Promise<T>,
+): Promise<T> {
+  const scheduler = host.getProviderConcurrencyScheduler();
+  // This namespace routes admissions to PR listeners instead of the ordinary
+  // turn queue. Each isolated worker owns a distinct slot, even for one PR.
+  const id = "pr-auto-dispatch:conflict-worker:" + automationRunId;
+  let acquired = false;
+  let completed = false;
+  const ready = Promise.withResolvers<void>();
+  const admit = () => {
+    acquired = true;
+    ready.resolve();
+  };
+  const unsubscribe = host.onProviderConcurrencyAdmitted(entries => {
+    if (entries.some(entry => entry.id === id)) admit();
+  });
+  const abort = () => ready.resolve();
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const slot = scheduler.requestSlot({ id, provider, threadKey: id, tier: "background" });
+    if (slot.acquired) admit();
+    await ready.promise;
+    signal.throwIfAborted();
+    const result = await start();
+    completed = true;
+    return result;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    unsubscribe();
+    if (acquired) scheduler.releaseSlot(provider, id, completed ? "completed" : signal.aborted ? "cancelled" : "failed");
+    else scheduler.cancelWait(id);
+  }
+}
 
 export class WorkflowService {
   private stopped = false;
@@ -282,6 +324,64 @@ export class WorkflowService {
     }
   };
 
+  async runConflict(input: MergeConflictDispatch, settings: MergeConflictWorkflowSettings) {
+    const { backend, threadId } = input;
+    const actor = { backend, threadId, turnId: randomUUID() };
+    workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
+    return withConflictWorktree(input, tree => resolveConflict(this.store, actor, input, tree, settings, {
+      render: async (name, vars) => {
+        const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, false);
+        return service.render(name, { vars });
+      },
+      ready: () => this.host.isResearchDecisionsReady(),
+      model: async tier => {
+        for (const candidate of new Set([backend, "codex" as const, "claude" as const])) {
+          const catalog = await this.host.readBackendModelOptions(candidate).catch(() => undefined);
+          const models = catalog?.models ?? [];
+          const cheap = /luna|haiku|mini|flash|nano/i;
+          const strong = tier === "highRisk";
+          const selected = models.find(m => strong ? /opus|astra|pro\b/i.test(m.id) : cheap.test(m.id))
+            ?? models.find(m => cheap.test(m.id) !== strong) ?? models[0];
+          if (!selected) continue;
+          const effort = strong ? "high" : "low";
+          const efforts = selected.reasoningEfforts ?? catalog?.reasoningEfforts;
+          return { backend: candidate, model: selected.id,
+            reasoningEffort: selected.supportsReasoning && efforts?.includes(effort) ? effort : undefined };
+        }
+        throw new Error("No available resolver model");
+      },
+      invoke: (args, signal) => this.host.callScriptTool(actor, "decisions_invoke", args, signal),
+      notice: (id, text) => this.host.recordWorkflowCompletion(actor, id, text),
+      turn: async (model, role, prompt, signal, accepted, selector) => {
+        const routing = { callerKind: "workflow", role, stepKind: role, selector, provenance: "forge",
+          projectKey: "directory:" + input.cwd };
+        const target = await this.host.turnRouting?.handoff(routing, model.backend, model) ?? model;
+        const automationRunId = randomUUID();
+        return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async () => {
+          workflowCheck(await input.canAdmit(), "worker admission");
+          signal.throwIfAborted();
+          const result = await this.terminal(automationRunId, signal, async () => {
+            const turn = await this.host.startAutomationHeadlessTurn({
+              ...target, agentThreadId: threadId, cwd: tree.cwd, input: [{ type: "text", text: prompt }],
+              automationRunId, automationName: "Merge conflict " + role, suppressBindingBroadcast: true,
+              routing,
+            });
+            const child = { backend: turn.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+            accepted(child);
+            return child;
+          }, ({ notification }) => {
+            if (notification.method !== "thread/turnQueue/updated") return;
+            const p = notification.params;
+            if (p.automationRunId !== automationRunId || p.status !== "terminal") return;
+            workflowCheck(p.terminalStatus === "turn/completed" && !p.errorMessage, "turn outcome");
+            return { text: p.finalText ?? "" };
+          });
+          return String(result.text);
+        });
+      },
+    }, this.active));
+  }
+
   private trigger(actor: WorkflowActor, slug: string, version: number | undefined, input: WorkflowData,
     retry?: WorkflowRun, expectedRevision?: unknown) {
     const engine = this.engine(actor);
@@ -296,7 +396,14 @@ export class WorkflowService {
 
   private launch(run: WorkflowRun, engine: WorkflowEngine) {
     this.active.set(run.id, engine);
-    void engine.drive(run).catch((error: unknown) => {
+    void engine.drive(run).then(result => {
+      if (result.status !== "succeeded" || !result.completion) return;
+      try {
+        this.host.recordWorkflowCompletion(run.actor, run.id, result.completion);
+      } catch {
+        log.warn("Workflow receipt available in run history only", { id: run.id });
+      }
+    }).catch((error: unknown) => {
       if (error instanceof StaleWorkflowCheckpoint) return;
       log.warn("Workflow persistence failed", { id: run.id, revision: run.revision });
       this.pending.set(run.id, { revision: run.revision, reason: "persistence_failed" });
@@ -317,6 +424,7 @@ export class WorkflowService {
 
   private engine(actor: WorkflowActor) {
     return new WorkflowEngine(this.store, {
+      completion: run => eventReceipt(run, this.store),
       now: Date.now,
       sleep: (ms, signal) => sleep(ms, undefined, { signal }),
       gate: async (node, signal) => {
@@ -332,7 +440,7 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal, accepted, step, origin) => {
+      action: async (node, args, signal, accepted, step, origin, reportSpend) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
@@ -357,7 +465,8 @@ export class WorkflowService {
               workflowCheck(pr, "selected PR attachment");
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
-            const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin);
+            const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
+              node.inference === "bounded" ? reportSpend : undefined);
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());
             if (step.slug !== "dreaming") return drafts;
@@ -381,9 +490,7 @@ export class WorkflowService {
             const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, true);
             const vars = Object.fromEntries(Object.entries(args).map(([key, value]) =>
               [key, ["string", "boolean", "number"].includes(typeof value) ? value as string | boolean | number : JSON.stringify(value)]));
-            const prompt = Object.hasOwn(workflowPrompts, node.template)
-              ? service.renderBuiltin(workflowPrompts[node.template]!, vars)
-              : await service.render(node.template, { vars });
+            const prompt = await service.render(node.template, { vars });
             const assigned = this.host.assignedAgents;
             if (node.target) {
               workflowCheck(assigned, "assigned agent service");
@@ -394,19 +501,23 @@ export class WorkflowService {
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
             const automationRunId = randomUUID();
+            const routing = { callerKind: "workflow", role: node.role, stepKind: node.role, selector: node.selector,
+              provenance: this.host.currentTurnInputSource?.(actor) ?? "unknown", projectKey: "directory:" + cwd };
+            const selected = node.selector && await this.host.turnRouting?.handoff(routing, node.backend, node);
+            const model = selected || node;
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
             const result = this.terminal(automationRunId, signal, async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
-                backend: node.backend, agentThreadId: actor.threadId, cwd,
-                input: [{ type: "text", text: prompt }], model: node.model, reasoningEffort: node.reasoningEffort,
+                backend: model.backend, agentThreadId: actor.threadId, cwd,
+                input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
                 automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
-                routing: { callerKind: "workflow", role: node.role, stepKind: node.role },
+                routing,
               });
-              const target = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+              const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
               if (assigned) {
                 assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
-                  model: node.model, agentMode: "isolated", navigable: node.backend !== "codex" && node.backend !== "claude",
+                  model: model.model, agentMode: "isolated", navigable: model.backend !== "codex" && model.backend !== "claude",
                   status: "running", startedAt }, () => accepted(target));
               } else {
                 accepted(target);
@@ -414,7 +525,7 @@ export class WorkflowService {
               child = target;
               return target;
             }, ({ backend, notification }) => {
-              if (backend !== node.backend || notification.method !== "thread/turnQueue/updated") return;
+              if (backend !== model.backend || notification.method !== "thread/turnQueue/updated") return;
               const p = notification.params;
               if (p.automationRunId !== automationRunId || p.status !== "terminal") return;
               workflowCheck(p.terminalStatus === "turn/completed" && !p.errorMessage, "turn outcome");

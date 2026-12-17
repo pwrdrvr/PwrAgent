@@ -1,4 +1,7 @@
 import type { ScriptToolDefinitions, ScriptTools } from "./script-tools";
+import type { PromptValues, previewPromptTemplate } from "./prompt-template";
+import type { SavedPromptSaveRequest } from "./saved-prompts";
+import type { TurnRouteTarget } from "./turn-routing";
 
 export type ScriptData = Record<string, unknown>;
 
@@ -57,13 +60,30 @@ export type ScriptRunRecord = {
   workflow?: boolean;
 };
 
-export type ScriptPrompt = {
-  prompt: string;
+export type ScriptModelRequest = {
+  selector?: string;
+  role?: string;
   backend?: string;
   model?: string;
   reasoningEffort?: string;
+  serviceTier?: string;
+};
+
+export type ScriptPrompt = ScriptModelRequest & {
+  prompt: string;
   cwd?: string;
   maxTokens?: number;
+};
+
+export type ScriptTemplate = { template: string; vars?: PromptValues };
+export type ScriptTask = ScriptModelRequest & ({ task: string } | ScriptTemplate) & {
+  title?: string;
+  workspaceMode?: "same_workspace" | "new_worktree" | "none";
+  continueAfter?: ScriptData;
+};
+export type ScriptTaskHandle = { backend: string; threadId: string; turnId?: string };
+export type ScriptMcpRequest = {
+  connectionId: string; toolName: string; schemaRevision: string; arguments: ScriptData;
 };
 
 export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefined> = Readonly<{
@@ -71,11 +91,28 @@ export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefine
   tools: T extends ScriptToolDefinitions ? ScriptTools<T> : { call(name: string, args?: ScriptData): Promise<unknown> }
     & Record<string, (args?: ScriptData) => Promise<unknown>>;
   decisions: {
+    available(): Promise<boolean>;
     invoke(decisionId: string, input: unknown): Promise<unknown>;
     invokeBatch(decisionId: string, items: unknown[]): Promise<unknown>;
     classify(spec: ScriptData): Promise<unknown>;
   };
-  agent: { prompt(spec: ScriptPrompt): Promise<string> };
+  prompts: {
+    list(): Promise<unknown>;
+    get(name: string): Promise<unknown>;
+    upsert(spec: Pick<SavedPromptSaveRequest, "name" | "body" | "description" | "variables">): Promise<unknown>;
+    delete(name: string): Promise<unknown>;
+    preview(name: string, vars?: PromptValues): Promise<ReturnType<typeof previewPromptTemplate>>;
+    render(name: string, vars?: PromptValues): Promise<string>;
+  };
+  agent: {
+    select(spec: ScriptModelRequest & { stepKind?: "prompt" | "handoff" }): Promise<{
+      effective: TurnRouteTarget; matchedRuleIds: string[]; provenance: string;
+    }>;
+    prompt(spec: ScriptPrompt | (Omit<ScriptPrompt, "prompt"> & ScriptTemplate)): Promise<string>;
+    start(spec: ScriptTask): Promise<ScriptTaskHandle>;
+    status(handle: ScriptTaskHandle): Promise<unknown>;
+  };
+  embeddings: { embed(request: ScriptMcpRequest): Promise<unknown> };
   kv: {
     /** SHA-256 hex digest of a JSON value, for bounded cursor keys and values. */
     digest(value: unknown): Promise<string>;
@@ -95,6 +132,9 @@ export const promptSchema = {
     backend: { type: "string", maxLength: 1024, default: "codex" },
     model: { type: "string", maxLength: 1024 },
     reasoningEffort: { type: "string", maxLength: 1024 },
+    selector: { type: "string", maxLength: 1024 },
+    role: { type: "string", maxLength: 1024 },
+    serviceTier: { type: "string", maxLength: 1024 },
     cwd: { type: "string", maxLength: 1024, description: "Current project only" },
     maxTokens: { type: "integer", minimum: 1, maximum: 4096, default: 1024 },
   } satisfies Record<keyof ScriptPrompt, ScriptData>,

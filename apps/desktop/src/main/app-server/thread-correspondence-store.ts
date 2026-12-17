@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type {
   AppServerBackendKind,
@@ -96,8 +96,22 @@ function byReceiptTime(a: ReceiptPosition, b: ReceiptPosition): number {
   return a.time - b.time || a.order - b.order;
 }
 
+function completionBlock(text: string) {
+  // UTF-8 bytes conservatively bound the model tokens without loading a
+  // provider tokenizer in the turn path. Leave space for a second notice.
+  let body = text;
+  if (Buffer.byteLength(body) > 2200) {
+    body = Buffer.from(body).subarray(0, 2150).toString("utf8") + "… (see workflow_runs)";
+  }
+  return "<pwragent-workflow-completion>\n" + body + "\n</pwragent-workflow-completion>";
+}
+
+type Delivery = { time: number; bytes: number };
+
 /** PwrAgent-owned supplemental correspondence, never provider history or SQLite. */
 export class ThreadCorrespondenceStore {
+  private readonly completions = new Map<string, { size: number; entries: Map<string, string>; delivered: Delivery[] }>();
+  private readonly unsavedNotices = new Map<string, Map<string, string>>();
   private readonly records = new Map<string, Map<string, StoredCorrespondence>>();
   private readonly replayIndexes = new Map<string, ReplayIndex>();
   private readonly stackReads = new Map<string, Set<string>>();
@@ -190,6 +204,100 @@ export class ThreadCorrespondenceStore {
       this.pendingStackReads.delete(this.key(record.source));
     }
     return true;
+  }
+
+  // Separate journal so older releases can still replay the correspondence log.
+  private workflowFile(key: string) {
+    return this.directory && path.join(this.directory, key + ".workflow.jsonl");
+  }
+
+  private workflowJournal(key: string) {
+    const file = this.workflowFile(key);
+    const cached = this.completions.get(key);
+    // Append-only across profile instances. Sample size before replay so an
+    // append racing the read always invalidates the snapshot on the next turn.
+    const size = file ? statSync(file, { throwIfNoEntry: false })?.size ?? 0 : 0;
+    if (cached?.size === size) return cached;
+    const entries = new Map<string, string>();
+    const delivered: Delivery[] = [];
+    const cutoff = Date.now() - 300_000;
+    if (file && size) {
+      try {
+        for (const line of readFileSync(file, "utf8").split("\n")) {
+          if (!line) continue;
+          // A torn tail must not block the owning thread or erase valid entries.
+          let entry: unknown;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (!entry || typeof entry !== "object" || !("id" in entry) || typeof entry.id !== "string") continue;
+          if (!("text" in entry)) {
+            entries.delete(entry.id);
+            if ("time" in entry && typeof entry.time === "number" && entry.time > cutoff
+              && "bytes" in entry && typeof entry.bytes === "number" && entry.bytes > 0) {
+              delivered.push({ time: entry.time, bytes: entry.bytes });
+            }
+          } else if (typeof entry.text === "string" && entry.text) entries.set(entry.id, entry.text);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    const journal = { size, entries, delivered };
+    this.completions.set(key, journal);
+    return journal;
+  }
+
+  workflowNotice(source: ThreadRef, id: string, text?: string, admittedBytes?: number) {
+    const key = this.key(source);
+    const file = this.workflowFile(key);
+    const delivery = text === undefined ? {
+      time: Date.now(),
+      bytes: admittedBytes ?? Buffer.byteLength(completionBlock(this.workflowJournal(key).entries.get(id) ?? "")),
+    } : undefined;
+    if (file) {
+      try {
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        // Start on a fresh line even when a previous writer died before its newline.
+        appendFileSync(file, "\n" + JSON.stringify({ id, text, ...delivery }) + "\n", { mode: 0o600, flush: true });
+      } catch (error) {
+        if (text) {
+          const pending = this.unsavedNotices.get(key) ?? new Map<string, string>();
+          pending.set(id, text);
+          this.unsavedNotices.set(key, pending);
+        }
+        throw error;
+      }
+      const pending = this.unsavedNotices.get(key);
+      pending?.delete(id);
+      if (!pending?.size) this.unsavedNotices.delete(key);
+      return;
+    }
+    const { entries, delivered } = this.workflowJournal(key);
+    if (delivery) delivered.push(delivery);
+    if (text) entries.set(id, text);
+    else entries.delete(id);
+  }
+
+  pendingWorkflowNotices(source: ThreadRef) {
+    const key = this.key(source);
+    const journal = this.workflowJournal(key);
+    const cutoff = Date.now() - 300_000;
+    journal.delivered = journal.delivered.filter(entry => entry.time > cutoff);
+    let available = 5000 - journal.delivered.reduce((total, entry) => total + entry.bytes, 0);
+    const entries = new Map(journal.entries);
+    for (const [id, text] of this.unsavedNotices.get(key) ?? []) entries.set(id, text);
+    const notices: { id: string; text: string }[] = [];
+    for (const [id, body] of entries) {
+      const text = completionBlock(body);
+      available -= Buffer.byteLength(text);
+      if (available < 0) break;
+      notices.push({ id, text });
+      if (notices.length === 2) break;
+    }
+    return notices;
   }
 
   pendingStackNotices(source: ThreadRef): Array<{ id: string; text: string }> {

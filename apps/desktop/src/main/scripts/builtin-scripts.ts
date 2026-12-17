@@ -1,6 +1,7 @@
 import { defineScript } from "@pwragent/owner-core/script-registry";
 
 import { dreamingScripts } from "./dreaming-scripts";
+import { prEventScripts } from "./pr-event-scripts";
 
 export const builtinScripts = [
   defineScript({
@@ -69,5 +70,15 @@ export const builtinScripts = [
     if (log.error) throw Error("Job log unavailable");
     return log;
   }`),
+  defineScript({
+    slug: "merge-conflict-policy", name: "Merge conflict verification policy",
+    description: "Apply the PR verification policy to a judge decision and the latest check outcome.",
+    capabilities: {},
+  }, `export default async function(ctx) {
+    const { correct, verification, policy, checked, attempts = 0 } = ctx.input.decision ?? ctx.input;
+    return { approved: (attempts === 0 || checked === true) && correct === "yes" && (checked === true || policy === "never"
+      || (policy === "auto" && verification === "skip_mechanical")) };
+  }`),
   ...dreamingScripts,
+  ...prEventScripts,
 ];
