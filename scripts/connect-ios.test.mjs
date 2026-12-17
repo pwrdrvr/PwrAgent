@@ -32,17 +32,21 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function phone({ width = 3, failVault = false } = {}) {
+async function phone({ width = 3, multiple = false, local = new Map(), failVault = false } = {}) {
   dom = new JSDOM(source("Web/index.html"));
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = { id: "owner", hostname: "test.example.com", label: "Owner", team: "team", device: "AA" };
+  const calls = [], failures = new Map();
+  const hosts = multiple ? [host, { ...host, label: "Office", id: "office" }] : [host];
   const reads = [];
-  let changed;
+  let changed, active;
   let opens = 0;
-  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot }) => {
-    if (action === "read" && slot === "hosts") return JSON.stringify([host]);
+  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
+    if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
+    if (action === "readLocal") return local.get(slot) ?? "";
+    if (action === "writeLocal") local.set(slot, data);
     if (action === "public") return "AA==";
     if (action === "open") return "ready";
     if (action === "read" && failVault) {
@@ -53,30 +57,33 @@ async function phone({ width = 3, failVault = false } = {}) {
   } } } };
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline) => {
     opens++;
+    failures.set(_host.id, offline);
     changed = invalidate;
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return { read: async (method, args) => {
+    return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+      calls.push([_host.id, method, args.get(1), args.get(2)]);
+      if (method === "thread.reply") return tuple("dispatched", undefined, args.get(3));
       const cursor = Number(args.get(3) ?? 0);
       reads.push([method, cursor]);
       const list = method === "navigation.read";
-      const rows = Array.from({ length: width }, (_, i) => {
+      const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
         if (!list) return tuple(id, "assistant", id);
         const row = tuple(id, undefined, undefined, "Thread " + id);
         row.set(17, "codex");
+        row.set(18, "Review");
         return row;
       });
       const next = String(cursor + 1);
-      return list ? new Map([[6, rows], [7, next]]) : tuple(rows, next, true);
+      return list ? new Map([[6, rows], [7, next]]) : tuple(rows, next, _host.id !== "office");
     } };
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
   await import("../apps/ios/client");
   await tick();
   const main = document.getElementById("main");
-  main.querySelector(".row button").click();
   await tick();
-  return { main, tick, reads, invalidate: () => changed(), opens: () => opens };
+  return { main, tick, reads, calls, downgrade: () => { active.scopes = 3; changed(); }, disconnect: id => failures.get(id)(), invalidate: () => changed(), opens: () => opens };
 }
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -96,7 +103,7 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
     (history ? main.firstElementChild : main.lastElementChild).click();
     await tick();
     const expected = Array.from({ length: 3 + 2 * page }, (_, i) => String(history ? i - 2 * page : i));
-    expect(rows().map(node => history ? node.dataset.key : JSON.parse(node.dataset.key)[0])).toEqual(expected);
+    expect(rows().map(node => history ? node.dataset.key : JSON.parse(node.dataset.key)[2])).toEqual(expected);
     expect(added).toBe(expected.length);
   }
   observer.disconnect();
@@ -138,4 +145,81 @@ it("schedules only one reconnect when reading the pending receipt fails and clos
   const { tick, opens } = await phone({ failVault: true });
   await tick(3000);
   expect(opens()).toBe(2);
+});
+
+it("keeps colliding routes distinct and scopes writes and failures to their owner", async () => {
+  const { main, tick, calls, disconnect } = await phone({ multiple: true });
+  const rows = () => [...main.querySelectorAll(".thread")];
+  expect(rows()).toHaveLength(2);
+  expect(rows().map(row => row.textContent)).toEqual([
+    expect.stringContaining("Owner"), expect.stringContaining("Office"),
+  ]);
+  rows()[1].click();
+  await tick();
+  expect(calls.at(-1)).toEqual(["office", "thread.readPage", "0", "codex"]);
+  expect(document.querySelector("footer").hidden).toBe(true);
+  document.getElementById("back").click();
+  await tick();
+  disconnect("office");
+  await tick();
+  expect(document.getElementById("status").textContent).toContain("Offline");
+  rows()[0].click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "One reply";
+  document.getElementById("send").click();
+  document.getElementById("send").click();
+  await tick();
+  expect(calls.filter(call => call[1] === "thread.reply")).toEqual([["owner", "thread.reply", "0", "codex"]]);
+});
+
+it("reconciles one disconnected owner without refreshing its live sibling", async () => {
+  const { main, tick, calls, disconnect } = await phone({ multiple: true });
+  disconnect("office");
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  await tick(2100);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
+  expect(calls.map(([id]) => id)).toEqual(["owner", "office", "office"]);
+  await tick(60000);
+  expect(calls).toHaveLength(3);
+});
+
+it("immediately disables reply on a directional grant downgrade even with an older permissive page", async () => {
+  const { main, calls, tick, downgrade } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Do not dispatch";
+  downgrade();
+  const send = document.getElementById("send");
+  expect(send.disabled).toBe(true);
+  await tick(500);
+  expect(document.querySelector("footer").hidden).toBe(true);
+  send.click();
+  expect(calls.every(([, method]) => method !== "thread.reply")).toBe(true);
+});
+
+it("keeps local watches and drafts on the right owner after reload", async () => {
+  const local = new Map();
+  const first = await phone({ multiple: true, local });
+  first.main.querySelector(".thread").click();
+  await first.tick();
+  document.getElementById("watch").click();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Keep on phone";
+  editor.dispatchEvent(new window.Event("input"));
+  document.getElementById("back").click();
+  await first.tick();
+  expect([...local.keys()]).toEqual(["owner"]);
+  expect(first.calls.every(([, method]) => method !== "thread.reply")).toBe(true);
+  dom.window.close();
+  vi.resetModules();
+  const second = await phone({ multiple: true, local });
+  const watched = [...document.querySelectorAll("#filters button")].find(b => b.textContent === "Watched");
+  watched.click();
+  expect(second.main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(second.main.textContent).toContain("Owner");
+  second.main.querySelector(".thread").click();
+  await second.tick();
+  expect(document.querySelector("footer textarea").value).toBe("Keep on phone");
 });

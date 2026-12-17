@@ -1,0 +1,63 @@
+import { fields, type Machine } from "../../packages/federation/relay/viewer";
+import { check } from "../../packages/federation/src/pwf3/cbor-values";
+
+export type Computer = Machine & { device: string; team: string };
+export type Thread = { id: string; backend: string; title: string };
+export type Review = {
+  provider: string; org: string; repo: string; number: number; title: string;
+  checks: string; lifecycle: string; review: string; base: string; head: string;
+  merge: string; sha: string;
+};
+
+export const groups = ["Needs you", "Running", "To review", "Other"] as const;
+export type Work = Thread & {
+  host: Computer; state: string; group: typeof groups[number]; unread: boolean;
+  project: string; summary: string; updated: number; created: number;
+  pinned: boolean; partial: boolean; model: string; reviews: Review[]; omitted: number;
+};
+
+// Never use an id from a row as a routing authority. The pinned computer
+// that supplied this authenticated local inventory owns the route.
+export function route(host: Computer, thread: Thread) {
+  return JSON.stringify([host.id, thread.backend, thread.id]);
+}
+
+type Value = Parameters<typeof fields>[0];
+
+function review(value: Value): Review {
+  const row = fields(value);
+  const text = (field: number) => String(row.get(field) ?? "");
+  return {
+    provider: text(1), org: text(2), repo: text(3), number: Number(row.get(4)), title: text(5),
+    checks: text(6), lifecycle: text(7), review: text(8), base: text(9), head: text(10),
+    merge: text(11), sha: text(12),
+  };
+}
+
+export function work(host: Computer, value: Value): Work {
+  const row = fields(value);
+  const id = row.get(1), backend = row.get(17);
+  check(typeof id === "string" && !!id && typeof backend === "string" && !!backend);
+  const text = (field: number) => String(row.get(field) ?? "");
+  const state = text(18);
+  const group = !state || state === "Recent" ? "Other"
+    : state === "Review" ? "To review" : state === "Running" ? "Running" : "Needs you";
+  const attached = row.get(21);
+  const reviews = Array.isArray(attached) ? attached.map(review) : [];
+  return {
+    host, id, backend, title: text(4) || "Untitled thread", state, group,
+    updated: Number(row.get(8) ?? 0), created: Number(row.get(27) ?? 0),
+    unread: row.get(19) === true, project: text(20), reviews,
+    omitted: Number(row.get(22) ?? 0) - reviews.length, summary: text(23),
+    partial: row.get(24) === true, pinned: row.get(25) === true, model: text(26),
+  };
+}
+
+export function age(time: number) {
+  if (!time) return "";
+  const minutes = Math.floor((Date.now() - time) / 60000);
+  if (minutes < 1) return "Now";
+  if (minutes < 60) return minutes + "m";
+  if (minutes < 1440) return Math.floor(minutes / 60) + "h";
+  return Math.floor(minutes / 1440) + "d";
+}

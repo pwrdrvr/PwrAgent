@@ -76,8 +76,14 @@ enum Vault {
       return String(decoding: try read(slot) ?? Data(), as: UTF8.self)
     case "write":
       try write(slot, Data(data.utf8))
+    case "readLocal", "writeLocal":
+      guard slot != "hosts" else { throw Failure.invalid }
+      let name = "local." + slot
+      if action == "readLocal" { return String(decoding: try read(name) ?? Data(), as: UTF8.self) }
+      try write(name, Data(data.utf8))
     case "forget":
       guard slot != "hosts" else { throw Failure.invalid }
+      try delete("local." + slot)
       try delete("access." + slot)
       try delete(signingSlot)
       try delete(slot)
@@ -106,7 +112,8 @@ enum Vault {
 // iframes, injected invitation scripts, cloud-synced keys or plaintext logs.
 @MainActor
 private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
-  private let access = Access()
+  // Each paired owner has independent Access refresh and socket state.
+  private var connections: [String: Access] = [:]
   private weak var view: WKWebView?
   private var invitation: String?
   private var ready = false
@@ -143,7 +150,8 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    access.reset()
+    connections.values.forEach { $0.dispose() }
+    connections.removeAll()
     ready = false
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
   }
@@ -160,10 +168,30 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       replyHandler(nil, "Invalid local client")
       return
     }
-    if input["action"] == "forget" { access.reset() }
+    if input["action"] == "forget", let slot = input["slot"] {
+      connections.removeValue(forKey: slot)?.dispose()
+    }
     if input["id"] != nil, let window = view?.window {
+      guard let slot = input["slot"], UUID(uuidString: slot) != nil else {
+        replyHandler(nil, "Invalid computer")
+        return
+      }
+      if input["action"] == "open", connections[slot] == nil, connections.count < 33 {
+        connections[slot] = Access()
+      }
+      guard let access = connections[slot] else {
+        replyHandler(nil, "Disconnected")
+        return
+      }
       Task { @MainActor in
-        do { replyHandler(try await access.handle(input, window: window), nil) }
+        do {
+          let result = try await access.handle(input, window: window)
+          if input["action"] == "close", access.idle, connections[slot] === access {
+            connections.removeValue(forKey: slot)
+            access.dispose()
+          }
+          replyHandler(result, nil)
+        }
         catch { replyHandler(nil, "Cloudflare Access connection failed.") }
       }
       return

@@ -203,6 +203,13 @@ final class Access {
   private var authorizing = false
   private var generation = 0
 
+  var idle: Bool { current == nil }
+
+  func dispose() {
+    reset()
+    transport.invalidateAndCancel()
+  }
+
   func reset() {
     generation += 1
     login?.close()
