@@ -63,7 +63,7 @@
   background: var(--bg-panel);
   border-block: 1px solid var(--border-strong);
 }
-.wf-port span + span { width: 136px; left: 158px; border: 1px solid var(--border-strong); border-radius: 6px; }
+.wf-port span + span { width: 200px; border: 1px solid var(--border-strong); border-radius: 6px; }
 .wf path.is-used { stroke: var(--accent); }
 .wf .is-used, .wf-tools strong { color: var(--accent); }
 .wf-detail { background: var(--bg-panel); border-left: 1px solid var(--border-subtle); padding: 4px 16px 14px; }

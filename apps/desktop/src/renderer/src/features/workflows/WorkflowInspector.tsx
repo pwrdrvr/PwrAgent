@@ -40,7 +40,7 @@ export function layoutWorkflow(graph: WorkflowGraph) {
   const edges = nodes.flatMap(({ ports, top }) => ports.map((edge, i) => {
     const target = edge.to ? positions.get(edge.to) : undefined;
     const y = top + i * 32 + 16;
-    const end = target ? target.top - 10 : y;
+    const end = target ? target.top - (loops.has(edge) ? 24 : 10) : y;
     return { edge, y, end, back: loops.has(edge) };
   })).sort((a, b) => Math.min(a.y, a.end) - Math.min(b.y, b.end)).map(route => {
     if (!route.edge.to) return { ...route, lane: 0 };
@@ -49,7 +49,8 @@ export function layoutWorkflow(graph: WorkflowGraph) {
     lanes[lane] = Math.max(route.y, route.end);
     return { ...route, lane };
   });
-  return { nodes, edges, height, width: Math.max(490, 375 + lanes.length * 14) };
+  const exitLeft = 352 + lanes.length * 14;
+  return { nodes, edges, height, exitLeft, width: exitLeft + 212 };
 }
 
 export function WorkflowInspector({ graph, steps = [] }: {
@@ -60,7 +61,7 @@ export function WorkflowInspector({ graph, steps = [] }: {
   const canvas = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState(0);
   const [zoom, setZoom] = useState(1);
-  const { nodes, edges, width, height } = useMemo(() => layoutWorkflow(graph), [graph]);
+  const { nodes, edges, width, height, exitLeft } = useMemo(() => layoutWorkflow(graph), [graph]);
   const selected = nodes[index] ?? nodes[0]!;
   const trace = steps.filter(s => s.slug === graph.slug && s.version === graph.version);
   const visits = trace.filter(s => s.node === selected.node.id);
@@ -99,7 +100,7 @@ export function WorkflowInspector({ graph, steps = [] }: {
         {!outline && <>
         <div className="wf-canvas" style={{ height, width, zoom }}>
           <svg width={width} height={height} aria-hidden="true">
-            <defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+            <defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto" markerUnits="userSpaceOnUse">
               <path d="M0 0 L6 3 L0 6 Z" fill="var(--text-secondary)" />
             </marker></defs>
             {edges.map(({ edge, y, end, lane, back }) => {
@@ -108,7 +109,8 @@ export function WorkflowInspector({ graph, steps = [] }: {
               return <path key={key} fill="none" className={used.has(key) ? "is-used" : ""}
                 stroke="var(--text-muted)" strokeWidth={used.has(key) ? 2.5 : 1.25}
                 strokeDasharray={back ? "5 4" : undefined} markerEnd={"url(#" + marker + ")"}
-                d={edge.to ? "M318 " + y + " H" + x + " V" + end + " H96 v10" : "M318 " + y + " h18"} />;
+                d={edge.to ? "M318 " + y + " H" + x + " V" + end + (back ? " H52 v24" : " H96 v10")
+                  : "M318 " + y + " H" + (exitLeft - 2)} />;
             })}
           </svg>
           {nodes.map(({ node, top, index: i, ports }) => <div key={node.id}>
@@ -126,7 +128,8 @@ export function WorkflowInspector({ graph, steps = [] }: {
             </button>
             {ports.map((edge, j) => <div key={edge.port} style={{ top: top + j * 32 + 3 }}
               className={"wf-port" + (used.has(node.id + ":" + edge.port) ? " is-used" : "")}>
-              <span>{edge.port}{used.has(node.id + ":" + edge.port) && " ×" + used.get(node.id + ":" + edge.port)}</span>{edge.exit && <span>Exit · {edge.exit}</span>}
+              <span>{edge.port}{used.has(node.id + ":" + edge.port) && " ×" + used.get(node.id + ":" + edge.port)}</span>
+              {edge.exit && <span style={{ left: exitLeft - 180 }} title={edge.exit}>Exit · {edge.exit}</span>}
             </div>)}
           </div>)}
         </div></>}
