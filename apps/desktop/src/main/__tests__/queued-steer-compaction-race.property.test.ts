@@ -679,7 +679,7 @@ describe("queued-steer and compaction dispatch races", () => {
     expect(steeredPrompts).toEqual([]);
   });
 
-  it("detects active Codex compaction through DesktopBackendRegistry.isActiveTurnCompacting without an auto-compaction reader", async () => {
+  it.each(["automation", "composer", "provider rejection", "queued rejection", "RPC admission"] as const)("queues a Codex steer through compact completion (%s)", async (source) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/resume", "turn/start", "turn/steer", "thread/compact/start"] },
       threads: [{
@@ -715,35 +715,73 @@ describe("queued-steer and compaction dispatch races", () => {
       return { threadId, turnId: `compact:${threadId}`, itemId: "compact-item-1" };
     });
 
-    const compacted = await registry.compactThread({ backend: "codex", threadId: SESSION_ID });
-    expect(compacted.turnId).toBe("codex-compact-turn-1");
-    expect(registry.isActiveTurnCompacting({ backend: "codex", threadId: SESSION_ID })).toBe(true);
+    const target = { backend: "codex" as const, threadId: SESSION_ID };
+    const turnId = "codex-compact-turn-1";
+    const rejected = source === "provider rejection" || source === "queued rejection";
+    const rpc = vi.fn(async () => ({ threadId: SESSION_ID, turnId }));
+    if (rejected || source === "RPC admission") {
+      await codexClient.emit({
+        method: "turn/started",
+        params: { threadId: SESSION_ID, turn: { id: turnId, status: "inProgress", output: [] } },
+      });
+      if (rejected) {
+        steerSpy.mockRejectedValueOnce(new Error("json-rpc error (-32600): cannot steer a compact turn"));
+      } else {
+        steerSpy.mockImplementationOnce(async (params) => {
+          registry.setThreadAutoCompactionReader(() => ({ threadId: SESSION_ID, phase: "compacting", turnId, via: "start" }));
+          const { admitSteer } = params as { admitSteer?: (submit: typeof rpc) => ReturnType<typeof rpc> };
+          return admitSteer ? admitSteer(rpc) : rpc();
+        });
+      }
+    } else {
+      expect((await registry.compactThread(target)).turnId).toBe(turnId);
+      expect(registry.isActiveTurnCompacting(target)).toBe(true);
+    }
 
-    const submitted = await registry.submitTurnIfIdle({
-      backend: "codex",
-      threadId: SESSION_ID,
-      input: [{ type: "text", text: "After Codex compact" }],
-      origin: "automation",
-      joinRunningTurn: true,
-      messageOrigin: { kind: "pwragent", dependencyId: "dep-codex-compact" },
-    });
-    expect(submitted.status).toBe("queued");
+    const input = [{ type: "text" as const, text: "After Codex compact" }];
+    if (source === "automation" || source === "queued rejection") {
+      const submitted = await registry.submitTurnIfIdle({
+        ...target,
+        input,
+        origin: "automation",
+        joinRunningTurn: true,
+        messageOrigin: { kind: "pwragent", dependencyId: "dep-codex-compact" },
+      });
+      expect(submitted.status).toBe("queued");
+    } else {
+      const request = { ...target, input, expectedTurnId: turnId, requestId: "composer" };
+      const receipt = await registry.steerTurn(request);
+      expect(receipt).toMatchObject({ disposition: "queued", queueEntryId: expect.any(String) });
+      expect(await registry.steerTurn(request)).toEqual(receipt);
+    }
 
     await drainQueueTicks();
-    expect(steerSpy).not.toHaveBeenCalled();
+    expect(startedFollowUps).toEqual([]);
+    expect(registryTurnQueue(registry).getQueuedEntries(target)).toMatchObject([{ delivery: "queued-steer" }]);
+    expect(rpc).not.toHaveBeenCalled();
+    const attempts = rejected || source === "RPC admission" ? 1 : 0;
+    registryTurnQueue(registry).scheduleThreadDrain(target);
+    await drainQueueTicks();
+    expect(steerSpy).toHaveBeenCalledTimes(attempts);
 
     await codexClient.emit({
       method: "turn/completed",
       params: {
         threadId: SESSION_ID,
-        turnId: compacted.turnId,
-        turn: { id: compacted.turnId, status: "completed", output: [] },
+        turnId,
+        turn: { id: turnId, status: "completed", output: [] },
       },
     });
     await waitForCondition(() => startedFollowUps.length === 1);
     expect(startedFollowUps).toEqual(["After Codex compact"]);
-    expect(steerSpy).not.toHaveBeenCalled();
-    expect(registry.isActiveTurnCompacting({ backend: "codex", threadId: SESSION_ID })).toBe(false);
+    expect(steerSpy).toHaveBeenCalledTimes(attempts);
+    expect(registry.isActiveTurnCompacting(target)).toBe(false);
+    await expect(registry.steerTurn({
+      ...target,
+      expectedTurnId: "codex-followup",
+      requestId: "next-steer",
+      input: [{ type: "text", text: "New guidance" }],
+    })).resolves.toMatchObject({ disposition: "steered", turnId: "codex-followup" });
   });
 
   it("refuses manual retry of a held queued-steer via releaseQueuedTurnWithDisposition while the active turn is compacting", async () => {

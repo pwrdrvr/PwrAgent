@@ -1,4 +1,5 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
 import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
 import {
@@ -243,7 +244,7 @@ const registryModulesByRegistry = new WeakMap<DesktopBackendRegistry, RegistryMo
  * instead of placing the thread in `Held` state.
  */
 export function isRetryableQueuedSteerError(error: unknown): boolean {
-  if (error instanceof GrokTurnTargetChanged) return true;
+  if (error instanceof GrokTurnTargetChanged || error instanceof CompactTurnSteerDeferred) return true;
   const message = error instanceof Error ? error.message : String(error);
   return /no active turn|expected active turn id/i.test(message)
     || /\bturn (?:finished|was cancelled) before steering was accepted\b/i.test(message)
