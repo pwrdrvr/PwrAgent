@@ -18,6 +18,19 @@ describe("model option discovery and admission", () => {
     }
   });
 
+  it("withdraws the last advertised option when a refreshed model loses support", () => {
+    const previous = describeModelOptions("codex", { id: "sample", supportsFast: true });
+    const refreshed = describeModelOptions("codex", { ...previous, supportsFast: false });
+    expect(refreshed.options ?? []).toEqual([]);
+    expect(() => resolveModelOptions("codex", refreshed, { modelOptions: { fastMode: true } })).toThrow("fastMode");
+  });
+
+  it("accepts the legacy fast alias alongside the equivalent priority selection", () => {
+    expect(resolveModelOptions("codex", model, {
+      serviceTier: "fast", modelOptions: { serviceTier: "priority" },
+    }, catalog)).toEqual({ serviceTier: "priority" });
+  });
+
   it.each(["sandbox", "approvalPolicy", "constructor", "__proto__", "unlisted"])("rejects unadvertised %s", (id) => {
     expect(() => resolveModelOptions("codex", model, { modelOptions: { [id]: true } })).toThrow(id);
   });

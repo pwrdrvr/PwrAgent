@@ -9,7 +9,7 @@ import type {
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { describeModelOptions, resolveModelOptions } from "@pwragent/shared/model-option-selections";
-import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import type { BackendLaunchpadOptions, BackendModelOption } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -716,13 +716,24 @@ async function createInstanceThread(
   const projectBackend = args.backend
     ?? config.launchpad?.backend
     ?? config.defaults.backend;
+  let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
   if (args.model) {
     // Match a model named the way a person says it ("Refuseless / GLM-5.3
     // abliterated") to the owner's exact id. Anything unmatched passes
     // through as before, for the owner to accept or refuse.
-    const listed = await listInstanceBackends(backendFor(runtime, instance));
-    const options = listed.backends?.find((entry) => entry.backend === projectBackend)?.modelOptions ?? [];
+    // Only discovery needs menus for every model. Resolve against the raw owner
+    // catalog and build choices just for the selected model during admission.
+    try {
+      const listed = await backend.listBackends({});
+      catalog = listed.backends.find((entry) => entry.available && entry.kind === projectBackend)?.launchpadOptions;
+    } catch (error) {
+      if (args.modelOptions && Object.keys(args.modelOptions).length) {
+        return failure("invalid_arguments", `Cannot verify modelOptions on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // Preserve owner-side admission for legacy calls without a readable catalog.
+    }
+    const options = catalog?.models ?? [];
     const reference = resolveModelOptionReference(options, args.model);
     if (reference.candidates.length > 1) {
       return failure(
@@ -734,10 +745,14 @@ async function createInstanceThread(
       args = { ...args, model: reference.id };
     }
     modelOption = findOfferedModelOption(options, args.model);
+    // Inherited-effort filtering also needs the backend-wide fallback menu.
+    if (modelOption?.supportsReasoning && !modelOption.reasoningEfforts && catalog?.reasoningEfforts) {
+      modelOption = { ...modelOption, reasoningEfforts: catalog.reasoningEfforts };
+    }
   }
   if (args.modelOptions !== undefined) {
     try {
-      args = { ...args, ...resolveModelOptions(projectBackend, modelOption, args) };
+      args = { ...args, ...resolveModelOptions(projectBackend, modelOption, args, catalog) };
     } catch (error) {
       return failure("invalid_arguments", error instanceof Error ? error.message : String(error));
     }

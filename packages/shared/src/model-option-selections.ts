@@ -64,7 +64,12 @@ export function describeModelOptions(
   catalog?: BackendLaunchpadOptions,
 ): BackendModelOption {
   const options = bindings(backend, model, catalog).map(({ descriptor }) => descriptor);
-  if (!options.length) return model;
+  if (!options.length) {
+    if (!model.options) return model;
+    const refreshed = { ...model };
+    delete refreshed.options;
+    return refreshed;
+  }
   return {
     ...model,
     ...(model.supportsReasoning && !model.reasoningEfforts && catalog?.reasoningEfforts
@@ -102,7 +107,9 @@ export function resolveModelOptions(
     const translated = binding.translate(value);
     for (const key of Object.keys(translated) as (keyof Preferences)[]) {
       const previous = patch[key] ?? args[key];
-      if (previous !== undefined && previous !== translated[key]) {
+      // New-thread admission treats the legacy Fast tier as priority.
+      const canonical = (choice: unknown) => key === "serviceTier" && choice === "fast" ? "priority" : choice;
+      if (previous !== undefined && canonical(previous) !== canonical(translated[key])) {
         throw new Error(`modelOptions.${id} conflicts with ${key}.`);
       }
     }

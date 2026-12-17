@@ -147,15 +147,24 @@ it("uses the project catalog and replaces saved speed before creating the thread
   const materializeDirectoryLaunchpad = vi.fn(async () => ({
     backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
   }));
+  let unrelatedReads = 0;
+  const other = {
+    id: "other",
+    get serviceTiers() {
+      unrelatedReads++;
+      return ["priority"];
+    },
+  };
   const handler = createFederationAgentToolsHandler({
     collectHostInfo: async () => localHostInfo,
     resolveCallerExecutionMode: () => "full-access",
     runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
       readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
-        backend: "codex", executionMode: "default", workMode: "worktree", fastMode: true, serviceTier: "priority",
+        backend: "codex", executionMode: "default", workMode: "worktree", fastMode: true, serviceTier: "priority", reasoningEffort: "high",
       } }),
       listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
-        models: [{ id: "sample", label: "Sample model", supportsFast: true, serviceTiers: ["flex"] }],
+        serviceTiers: ["flex"], reasoningEfforts: ["low"],
+        models: [other, { id: "sample", label: "Sample model", supportsFast: true, supportsReasoning: true }],
       } }] }),
       materializeDirectoryLaunchpad,
     })) as never }),
@@ -166,8 +175,9 @@ it("uses the project catalog and replaces saved speed before creating the thread
   expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
   expect(await create("flex")).toMatchObject({ ok: true });
   expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
-    launchpad: expect.objectContaining({ model: "sample", serviceTier: "flex", fastMode: undefined }),
+    launchpad: expect.objectContaining({ model: "sample", serviceTier: "flex", fastMode: undefined, reasoningEffort: undefined }),
   }), expect.anything());
+  expect(unrelatedReads).toBe(0);
 });
 
 it.each(["native mode", "steer", "lowered ceiling"] as const)("refuses placement after checking %s at admission", async (scenario) => {
