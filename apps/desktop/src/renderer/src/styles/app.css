@@ -73267,7 +73267,7 @@ select.composer__review-input {
 .federation-sky__sun { position: absolute; left: 50%; top: 66px; width: 14px; height: 14px; border-radius: 999px; background: var(--text-primary); box-shadow: 0 0 0 4px var(--bg-panel), 0 0 0 5px var(--border-strong); transform: translate(-50%, -50%); }
 /* The planet's centre is the placed point: a right-flank body hangs its name
    to the right of the planet, a left-flank body to the left. */
-.federation-sky__body { position: absolute; display: inline-flex; align-items: center; gap: 5px; max-width: calc(32% + 1px); height: 20px; margin: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-primary); font: 500 10.5px/1.2 var(--font-sans, sans-serif); white-space: nowrap; cursor: pointer; }
+.federation-sky__body { position: absolute; display: inline-flex; align-items: center; gap: 5px; max-width: calc(32% + 1px); height: 20px; margin: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-primary); font: var(--font-weight-medium) 10.5px/1.2 var(--font-sans, sans-serif); white-space: nowrap; cursor: pointer; }
 .federation-sky__body--right { transform: translate(-9px, -50%); }
 .federation-sky__body--left { flex-direction: row-reverse; transform: translate(calc(-100% + 9px), -50%); }
 .federation-sky__planet { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: 1px solid var(--accent-border); border-radius: 999px; background: var(--bg-panel-elevated); color: var(--text-secondary); box-shadow: 0 0 0 3px var(--bg-panel); }
