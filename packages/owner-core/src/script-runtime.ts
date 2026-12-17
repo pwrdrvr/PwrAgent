@@ -6,6 +6,8 @@ import { scriptObject, type ScriptStorePort } from "./script-registry";
 export type ScriptCaller = {
   project: string;
   workflow?: boolean;
+  /** Absolute usage for this step. Reserve on admission and replace with measured spend. */
+  reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; tokens: number }): void;
   decisionsAvailable?(): boolean | Promise<boolean>;
   toolAllowlist?: readonly string[];
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;

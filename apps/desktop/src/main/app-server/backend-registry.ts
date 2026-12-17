@@ -2188,9 +2188,24 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
-  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject }, preview) => {
     const ref = { backend, threadId };
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    if (scriptProject !== undefined) {
+      const roots = await this.resolveThreadFileAccessRoots(backend, threadId);
+      if (!scriptProject || !roots.includes(scriptProject)) throw new Error("Prompt project outside worker scope");
+      // The actor's first checkout, PR and observed branch can all belong
+      // to a different repository. Only bind facts about the chosen root.
+      const live = preview ? await this.gitWorkingStateService.readWorkingState(scriptProject).catch(() => undefined) : undefined;
+      return {
+        mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
+        service: new PromptTemplateService(resolvePwragentRoot(), {
+          projectPath: scriptProject, repo: { path: scriptProject },
+          thread: { id: threadId, title: overlay?.title },
+          git: { base: live?.baseBranch },
+        }),
+      };
+    }
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
     const prs = preview ? overlay?.prs ?? [] : [];
     const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;

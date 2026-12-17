@@ -10,6 +10,7 @@ import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 export type ScriptPolicy = {
   capabilities: ScriptCapabilities;
   profile?: AutomationExecutionProfile;
+  scriptProject?: string;
   readThrough?: (load: () => Promise<unknown>) => Promise<unknown>;
 };
 

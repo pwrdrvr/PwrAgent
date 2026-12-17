@@ -60,6 +60,7 @@ export function scriptDispatch(
     // Reserve before crossing an async boundary, including calls that later reject.
     if (caller.workflow && (record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
     record.decisionCallCount++;
+    caller.reportSpend?.({ estimatedMicros: 1000, measuredMicros: 0, tokens: 0 });
     return caller.decision(request, signal).then((answer) => {
       signal.throwIfAborted();
       const spend = decisionSpend(answer, 1000 * (Array.isArray(request.inputs) ? request.inputs.length : 1));
@@ -67,6 +68,7 @@ export function scriptDispatch(
       total.measuredMicros += spend.measuredMicros;
       total.estimatedMicros += spend.estimatedMicros;
       total.tokens += spend.tokens;
+      if (spend.estimatedMicros !== 1000 || spend.measuredMicros || spend.tokens) caller.reportSpend?.(spend);
       return answer;
     });
   }
@@ -90,6 +92,7 @@ export function scriptDispatch(
       case "kv.digest": return kv("digest", args);
       case "decisions.available":
         if (capabilities.decisions !== true) denied();
+        if (caller.toolAllowlist && !caller.toolAllowlist.includes("decisions_invoke")) return false;
         return Promise.resolve(caller.decisionsAvailable?.()).then(ready => ready === true);
       case "agent.select":
         if (!caller.select || !permitsScriptTool("routing_rule_test", capabilities.tools, caller.toolAllowlist)) denied();
@@ -104,6 +107,7 @@ export function scriptDispatch(
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) throw Error("Script deadline exceeded");
         record.agentPromptCount++;
+        caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
         return caller.prompt(spec, signal, remainingMs);
       }
       default: {

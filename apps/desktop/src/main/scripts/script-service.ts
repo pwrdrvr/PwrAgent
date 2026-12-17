@@ -11,7 +11,7 @@ import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt } from "@pwr
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
-import { scriptDeclared } from "./script-access";
+import { scriptDeclared, scriptRequestAllowed } from "./script-access";
 import type { ScriptHandler, ScriptOperation } from "../agent-tools/pwragent-script-agent-tools";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
@@ -147,11 +147,10 @@ export class ScriptService {
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
     tools?.forEach(checkWorkflowTool);
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
-    const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge });
-    // A failed attempt still consumes the single slot. A cache hit consumes none.
-    reportSpend?.(result.decisionSpend ?? {
-      measuredMicros: 0, tokens: 0, estimatedMicros: result.agentPromptCount * 100_000 + result.decisionCallCount * 1000,
-    });
+    const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge, reportSpend });
+    if (!result.agentPromptCount && !result.decisionCallCount) {
+      reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
+    }
     if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
     return result.result;
   }
@@ -176,7 +175,8 @@ export class ScriptService {
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend }: {
+      reportSpend?: ScriptCaller["reportSpend"];
       profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
     } = {},
   ) {
@@ -209,7 +209,7 @@ export class ScriptService {
       return { backend, model, reasoningEffort, serviceTier };
     };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
-      if (name === "handoff_task") {
+      if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {
         const { selector, role, ...task } = args;
         const selected = await select({ ...task, selector, role }, "handoff");
         args = { ...task, ...Object.fromEntries(Object.entries(selected).filter(([, value]) => value !== undefined)) };
@@ -221,16 +221,21 @@ export class ScriptService {
         ? this.ciHistory.reader(name, args) : undefined;
       return this.host.callScriptTool(context, name, args, abort, {
         capabilities: script.manifest.capabilities, profile, readThrough,
+        scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
       });
     };
     return runScript(script, input, {
-      workflow,
+      workflow, reportSpend,
       project: cursorProject(this.registry, project, actor, script),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.
       toolAllowlist: profile?.toolAllowlist?.length ? [...profile.toolAllowlist, "call_mcp_tool"] : undefined,
       tool,
-      decisionsAvailable: () => this.host.isResearchDecisionsReady(),
+      decisionsAvailable: async () => {
+        const mode = await this.host.resolveAgentCallerExecutionMode(context);
+        return scriptRequestAllowed(mode, "decisions_invoke", {}, profile, undefined, script.manifest.capabilities,
+          this.host.assignedAgents?.store.tools(context)) && await this.host.isResearchDecisionsReady();
+      },
       decision: (args, abort) => tool("decisions_invoke", args, abort),
       select: async (spec, abort) => {
         const step = spec.stepKind ?? "prompt";

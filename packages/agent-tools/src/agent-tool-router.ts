@@ -175,6 +175,7 @@ export class AgentToolRouter {
     responseFlushed?: Promise<void>;
     reportProgress?: (message: string) => void;
     reportMcpProgress?: AgentToolCallContext["reportMcpProgress"];
+    scriptProject?: string;
     recheckScriptAccess?: AgentToolCallContext["recheckScriptAccess"];
   }): Promise<AgentMcpToolCallResponse> {
     const definition = this.findMcpDefinition(params.namespace, params.tool);
@@ -195,6 +196,7 @@ export class AgentToolRouter {
       transport: "mcp",
       signal: params.signal,
       responseFlushed: params.responseFlushed,
+      ...(params.scriptProject !== undefined ? { scriptProject: params.scriptProject } : {}),
       ...(params.recheckScriptAccess ? { recheckScriptAccess: params.recheckScriptAccess } : {}),
       ...(params.reportMcpProgress ? { reportMcpProgress: params.reportMcpProgress } : {}),
       ...(params.reportProgress ? { reportProgress: params.reportProgress } : {}),

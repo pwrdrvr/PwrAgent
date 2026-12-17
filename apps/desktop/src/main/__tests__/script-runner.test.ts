@@ -189,3 +189,67 @@ it("enforces the underlying tool grants for every SDK operation and keeps task h
   expect(tool).toHaveBeenCalledWith("handoff_task", { selector: "test", task: "Rendered PR" }, expect.any(AbortSignal));
   expect(tool).toHaveBeenCalledWith("get_thread_status", { backend: "codex", threadId: "child" }, expect.any(AbortSignal));
 });
+
+it("rejects a multibyte expanded request without quarantining the script", async () => {
+  const script = defineScript({ slug: "large-template", capabilities: {
+    tools: ["prompt_template_render", "handoff_task"],
+  } }, `export default async function(ctx) {
+    return ctx.agent.start({ template: "large" }).catch(e => e.code);
+  }`);
+  const tool = vi.fn().mockResolvedValueOnce({ text: "界".repeat(22000) })
+    .mockResolvedValueOnce({ text: "small" }).mockResolvedValueOnce({ threadId: "new" });
+  const run = () => runScript(script, {}, { ...caller, tool });
+  expect(await run()).toMatchObject({ status: "succeeded", result: "VALIDATION_ERROR" });
+  expect(await run()).toMatchObject({ status: "succeeded", result: { threadId: "new" } });
+  expect(tool).toHaveBeenCalledTimes(3);
+});
+
+it("does not inspect the parent if a handoff was redirected", async () => {
+  const script = defineScript({ slug: "redirect", capabilities: { tools: ["handoff_task", "get_thread_status"] } },
+    `export default async function(ctx) {
+      return ctx.agent.status(await ctx.agent.start({ task: "review" }));
+    }`);
+  const tool = vi.fn(async () => ({ backend: "codex", redirectedToTodo: true }));
+  expect((await runScript(script, {}, { ...caller, tool })).status).toBe("failed");
+  expect(tool).toHaveBeenCalledOnce();
+});
+
+it("uses the permitted prompt when an automation allowlist omits Decisions", async () => {
+  const script = defineScript({ slug: "fallback", capabilities: { decisions: true, agentPrompt: true } },
+    `export default async function(ctx) {
+      if (await ctx.decisions.available()) return ctx.decisions.invoke("blocked", {});
+      return ctx.agent.prompt({ prompt: "classify" });
+    }`);
+  const decision = vi.fn();
+  expect(await runScript(script, {}, {
+    ...caller, decision, toolAllowlist: ["get_pull_request"], decisionsAvailable: () => true,
+  })).toMatchObject({ status: "succeeded", result: "ok", agentPromptCount: 1, decisionCallCount: 0 });
+  expect(decision).not.toHaveBeenCalled();
+});
+
+it("reserves the single call before the workflow deadline and replaces the estimate when priced", async () => {
+  const script = defineScript({ slug: "metered", capabilities: { decisions: true } },
+    'export default function(ctx) { return ctx.decisions.invoke("classify", {}); }');
+  const controller = new AbortController();
+  const reportSpend = vi.fn();
+  const estimate = { estimatedMicros: 1000, measuredMicros: 0, tokens: 0 };
+  let snapshot: unknown;
+  const timedOut = await runScript(script, {}, {
+    ...caller, workflow: true, reportSpend,
+    decision: async () => {
+      snapshot = reportSpend.mock.lastCall?.[0];
+      controller.abort("timeout");
+      return { usage: { estimatedCostUsd: 1 } };
+    },
+  }, undefined, controller.signal);
+  expect(timedOut.status).toBe("failed");
+  expect(snapshot).toEqual(estimate);
+  expect(reportSpend.mock.calls).toEqual([[estimate]]);
+  reportSpend.mockClear();
+  const priced = await runScript(script, {}, {
+    ...caller, workflow: true, reportSpend,
+    decision: async () => ({ usage: { estimatedCostUsd: 0.00005, inputTokens: 5, outputTokens: 2 } }),
+  });
+  expect(priced.status).toBe("succeeded");
+  expect(reportSpend.mock.calls).toEqual([[estimate], [{ estimatedMicros: 0, measuredMicros: 50, tokens: 7 }]]);
+});

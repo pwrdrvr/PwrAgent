@@ -81,7 +81,7 @@ export type ScriptTask = ScriptModelRequest & ({ task: string } | ScriptTemplate
   workspaceMode?: "same_workspace" | "new_worktree" | "none";
   continueAfter?: ScriptData;
 };
-export type ScriptTaskHandle = { backend: string; threadId: string; turnId?: string };
+export type ScriptTaskHandle = { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string };
 export type ScriptMcpRequest = {
   connectionId: string; toolName: string; schemaRevision: string; arguments: ScriptData;
 };
@@ -110,7 +110,8 @@ export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefine
       effective: TurnRouteTarget; matchedRuleIds: string[]; provenance: string;
     }>;
     prompt(spec: ScriptPrompt | (Omit<ScriptPrompt, "prompt"> & ScriptTemplate)): Promise<string>;
-    start(spec: ScriptTask): Promise<ScriptTaskHandle>;
+    start(spec: ScriptTask): Promise<ScriptTaskHandle
+      | { redirectedToTodo: true; disposition: "redirected_to_todo"; backend: string; todo: unknown }>;
     status(handle: ScriptTaskHandle): Promise<unknown>;
   };
   embeddings: { embed(request: ScriptMcpRequest): Promise<unknown> };

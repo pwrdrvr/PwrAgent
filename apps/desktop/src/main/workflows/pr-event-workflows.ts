@@ -67,6 +67,10 @@ const review: WorkflowGraph = {
   ],
 };
 
+const continuation = {
+  number: "$input.number", continuation: "$input.continuation", savedContinuation: "$setup.continuation",
+};
+
 const merged: WorkflowGraph = {
   id: "pr-merged-continuation", slug: "pr-merged-continuation", version: 1, limits,
   inputs: { number: "number", continuation: "string" },
@@ -74,14 +78,14 @@ const merged: WorkflowGraph = {
     ...setup("merged-continuation", "merged-plan"),
     continuation: {
       type: "string", label: "After merge", default: "",
-      description: "Describe the next step to propose on a merge event. Leave blank to skip.",
+      description: "Used when the incoming continuation is blank. A nonblank manual instruction takes precedence.",
     },
   },
   nodes: [
-    script("check", "pr-merged-check", { number: "$input.number", continuation: "$input.continuation" }),
+    script("check", "pr-merged-check", continuation),
     match("ready", "nodes.check.ready"),
     script("plan", "pr-merged-plan", {
-      number: "$input.number", continuation: "$input.continuation", template: "$setup.template", selector: "$setup.selector",
+      ...continuation, template: "$setup.template", selector: "$setup.selector",
     }),
     match("drafted", "nodes.plan.drafted"),
   ],

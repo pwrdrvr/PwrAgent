@@ -5,9 +5,12 @@ import type { TurnRoutingService } from "../turn-routing";
 import { describeScriptSdk } from "../scripts/script-sdk";
 
 it("typechecks author code against live declarations and rejects missing, misspelled and invalid inputs", () => {
-  const names = ["get_ci_job", "get_forge_status", "handoff_task", "decisions_invoke", "prompt_template_render", "routing_rule_test"];
+  const names = [
+    "get_ci_job", "get_forge_status", "handoff_task", "get_thread_status",
+    "decisions_invoke", "prompt_template_render", "routing_rule_test",
+  ];
   const tools = resolveAgentToolCatalogs({
-    forgeReadHandler: vi.fn(), threadOrchestrationHandler: vi.fn(),
+    forgeReadHandler: vi.fn(), threadOrchestrationHandler: vi.fn(), threadInspectionHandler: vi.fn(),
     promptTemplateOwner: vi.fn(), routingTools: { access: vi.fn(), service: {} as TurnRoutingService },
   })
     .flatMap(({ router }) => router.buildMcpTools(new Set(names)));
@@ -21,7 +24,11 @@ it("typechecks author code against live declarations and rejects missing, misspe
     ctx.tools.handoff_task({ task: "Review", seedMode: "clean" });
     ctx.agent.select({ selector: "plan" });
     ctx.agent.prompt({ template: "review", vars: { count: 0 } });
-    ctx.agent.start({ selector: "plan", template: "work" });
+    ctx.agent.start({ selector: "plan", template: "work" }).then(handle => {
+      // @ts-expect-error a redirected task has no thread to inspect
+      ctx.agent.status(handle);
+      if (!handle.redirectedToTodo) ctx.agent.status(handle);
+    });
     ctx.prompts.render("work");
     // @ts-expect-error absent owner tool
     ctx.prompts.delete("work");

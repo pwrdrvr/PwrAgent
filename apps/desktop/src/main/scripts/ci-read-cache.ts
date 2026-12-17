@@ -4,14 +4,15 @@ type Entry = { until: number; result: Promise<unknown> };
 
 // One owner, all its worktrees. The pinned adapter obtains the repository
 // from a fresh PR read and checks the current head before requesting history.
-// Never reuse a PR head listing or a live check result.
+// Reruns keep the same run ID but replace the job list. Cache only
+// immutable job logs and the recent baseline listing.
 export class CiReadCache {
   private readonly entries = new Map<string, Entry>();
 
   constructor(private readonly now = Date.now) {}
 
   reader(name: string, args: ScriptData) {
-    if (!args.repository || (name !== "get_ci_run" && name !== "read_ci_job_log"
+    if (!args.repository || (name !== "read_ci_job_log"
       && !(name === "list_ci_runs" && args.branch && !args.headSha))) return;
     const key = JSON.stringify([name, args]);
     return (load: () => Promise<unknown>) => {

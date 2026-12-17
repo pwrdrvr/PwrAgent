@@ -20,15 +20,18 @@ it("admits only the first single inference before cancellation, even across reje
       agentPromptCount: 0, decisionCallCount: 0, toolCallCount: 0,
     };
     const actual: string[] = [];
+    const estimates: number[] = [];
+    const atAdmission: number[] = [];
     const expected: string[] = [];
     const invoke = async (operation: string) => {
       actual.push(operation);
+      atAdmission.push(...estimates);
       await scheduler.schedule(Promise.resolve(), "reply");
       if (reject) throw Error("offline");
       return "answer";
     };
     const dispatch = scriptDispatch({ agentPrompt: true, decisions: true }, {
-      project: "project", workflow: true,
+      project: "project", workflow: true, reportSpend: usage => estimates.push(usage.estimatedMicros),
       tool: async () => { throw Error("unexpected tool"); },
       decision: () => invoke("decision"), prompt: () => invoke("prompt"),
     }, new ScriptCursor("test"), record, controller.signal, Infinity);
@@ -49,6 +52,7 @@ it("admits only the first single inference before cancellation, even across reje
     await drainSchedulerUntil(scheduler, () => done);
     await all;
     expect(actual).toEqual(expected);
+    expect(atAdmission).toEqual(expected.map(op => op === "prompt" ? 100_000 : 1000));
     expect(record.agentPromptCount + record.decisionCallCount).toBe(expected.length);
   }), { numRuns: dstRunCount(25) });
 });

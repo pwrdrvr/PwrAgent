@@ -266,3 +266,38 @@ it("loads a pinned repository script only from the selected linked project", asy
     db.close();
   }
 });
+
+it("leaves unselected handoff display names for the handoff owner to resolve", async () => {
+  const { db, registry, scripts, tool } = fixture();
+  try {
+    const slug = "display";
+    registry.upsert({
+      slug, capabilities: { tools: ["handoff_task"] },
+      source: 'export default function(ctx) { return ctx.agent.start({ task: "review", model: "Display / Model" }); }',
+    });
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ status: "succeeded" });
+    expect(tool).toHaveBeenCalledWith(expect.anything(), "handoff_task", { task: "review", model: "Display / Model" },
+      expect.any(AbortSignal), expect.anything());
+  } finally {
+    db.close();
+  }
+});
+
+it("does not advertise a globally ready provider outside the assigned role", async () => {
+  const tools = ["script_run"];
+  const { db, registry, scripts } = fixture({
+    assignedAgents: { store: { tools: () => tools } } as unknown as DesktopBackendRegistry["assignedAgents"],
+    isResearchDecisionsReady: async () => true,
+  });
+  try {
+    const slug = "availability";
+    registry.upsert({
+      slug, capabilities: { decisions: true }, source: "export default function(ctx) { return ctx.decisions.available(); }",
+    });
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ result: false });
+    tools.push("decisions_invoke");
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ result: true });
+  } finally {
+    db.close();
+  }
+});

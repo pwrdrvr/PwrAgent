@@ -985,6 +985,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const load = async () => {
       const response = await catalog.router.handleMcpToolCall({
         ...context, callId: randomUUID(), tool: name, args, signal,
+        scriptProject: policy?.scriptProject,
         ...(gateway ? { recheckScriptAccess: authorize } : {}),
       });
       if (response.isError) {

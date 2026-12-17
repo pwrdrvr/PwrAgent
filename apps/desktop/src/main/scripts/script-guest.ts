@@ -5,6 +5,8 @@ export const guestBootstrap = String.raw`
 ((payload, main) => {
   const parse = JSON.parse;
   const stringify = JSON.stringify;
+  const codePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
+  const frameLimit = 65536;
   const [input, names] = parse(payload);
   const freeze = value => {
     if (value && (typeof value === "object" || typeof value === "function")) {
@@ -24,15 +26,29 @@ export const guestBootstrap = String.raw`
   const pending = Object.create(null);
   let next = 0, read = 0, calls = 0, logs = 0, count = 0;
   let incomplete = false;
-  const send = (op, value) => {
+  const send = (op, value, request = false) => {
     const data = stringify(value) ?? "null";
-    const id = ++next;
-    queue[id] = '[1,' + id + ',"' + op + '",' + data + ']';
+    const id = next + 1;
+    const frame = '[1,' + id + ',"' + op + '",' + data + ']';
+    // Large replies (including rendered templates) can exceed the smaller
+    // request limit. Reject locally before consuming a sequence number.
+    if (request && frame.length * 3 > frameLimit) {
+      let bytes = frame.length;
+      for (let i = 0; i < frame.length && bytes <= frameLimit; i++) {
+        const code = codePointAt(frame, i);
+        // One byte per UTF-16 unit is already counted, including surrogate pairs.
+        if (code >= 65536) i++;
+        bytes += code < 128 ? 0 : code < 2048 ? 1 : 2;
+      }
+      if (bytes > frameLimit) throw Object.assign(Error("Script request too large"), { code: "VALIDATION_ERROR" });
+    }
+    next = id;
+    queue[id] = frame;
     return id;
   };
   const call = (op, args) => new Promise((resolve, reject) => {
     if (incomplete || ++calls > 64) throw Error("Script call limit");
-    const id = send(op, args);
+    const id = send(op, args, true);
     pending[id] = { resolve, reject };
     count++;
   });
@@ -82,7 +98,11 @@ export const guestBootstrap = String.raw`
       select: spec => call("agent.select", spec),
       prompt: spec => expand(spec, "prompt", args => call("agent.prompt", args)),
       start: spec => expand(spec, "task", args => invoke("handoff_task", args)),
-      status: ({ backend, threadId }) => invoke("get_thread_status", { backend, threadId }),
+      status: async ({ backend, threadId, redirectedToTodo }) => {
+        if (redirectedToTodo || typeof backend !== "string" || !backend.trim()
+          || typeof threadId !== "string" || !threadId.trim()) throw Error("Expected a started child thread");
+        return invoke("get_thread_status", { backend, threadId });
+      },
     },
     embeddings: { embed: request => invoke("call_mcp_tool", request) },
     log: (...args) => log("log", args),
