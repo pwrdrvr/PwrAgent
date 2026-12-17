@@ -51,6 +51,8 @@ import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
 import { BrandLockup } from "../chrome/BrandLockup";
 
 type AutomationsScreenProps = {
+  workflowTarget?: { project?: string };
+  onOpenPrompts?: () => void;
   desktopApi?: DesktopApi;
   onClose: () => void;
   onOpenMessagingActivity?: (platform?: MessagingChannelKind) => void;
@@ -67,7 +69,7 @@ type EditorMode =
 
 export function AutomationsScreen(props: AutomationsScreenProps) {
   const automations = useAutomations(props.desktopApi);
-  const [workflows, setWorkflows] = useState(false);
+  const [workflows, setWorkflows] = useState(!!props.workflowTarget);
   // The screen is a two-level stack: the list, and one editor pushed over it.
   // The editor used to open as a panel above the table on the same page, with
   // the breadcrumb and heading unchanged, so the only exit on screen was
@@ -227,7 +229,8 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
         </header>
 
         {workflows && props.desktopApi?.workflow
-          ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads} />
+          ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
+            directories={props.directories} project={props.workflowTarget?.project} onOpenPrompts={props.onOpenPrompts} />
           : <div className="automations-content" ref={contentRef}>
           <div className="automations-toolbar">
             <div>

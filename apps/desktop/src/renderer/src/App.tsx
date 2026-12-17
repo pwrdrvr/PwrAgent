@@ -606,7 +606,7 @@ function DesktopAppShell(props: {
   const [projectRevealRequest, setProjectRevealRequest] =
     useState<ProjectRevealRequest>();
   const {
-    mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
+    mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
     settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   } = useMainView();
@@ -4762,6 +4762,7 @@ function DesktopAppShell(props: {
               setMainView("thread");
               await navigation.forkThread(thread, mode);
             }}
+            onOpenWorkflows={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}
             onOpenAutomations={() => {
               setMainView("automations");
             }}
@@ -5119,6 +5120,7 @@ function DesktopAppShell(props: {
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
+                  onOpenWorkflows={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}
                   searchFocusRequest={findFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
@@ -5140,6 +5142,8 @@ function DesktopAppShell(props: {
           {mainView === "automations" ? (
             <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
               <AutomationsScreen
+                workflowTarget={workflowTarget}
+                onOpenPrompts={() => openSettingsSection("saved-prompts")}
                 desktopApi={desktopApi}
                 directories={navigation.directories}
                 threads={navigation.threads}
@@ -6027,6 +6031,7 @@ function useMainView() {
   const [savedView, setMainViewState] = useRecoverableState<MainView | "resources">("app.mainView", "thread");
   const mainView = savedView === "resources" ? "thread" : savedView;
   const mainViewRef = useRef<MainView>(mainView);
+  const [workflowTarget, setWorkflowTarget] = useState<{ project?: string }>();
   // The control that opened Settings or Automations. The layer covers the
   // sidebar and main, which go inert under it, so focus returns here on
   // close rather than dropping to <body>.
@@ -6059,6 +6064,7 @@ function useMainView() {
             target instanceof HTMLElement && target !== document.body ? target : null;
         }
         mainViewRef.current = target;
+        if (target !== "automations") setWorkflowTarget(undefined);
         setMainViewState(target);
         onShown?.();
       };
@@ -6109,7 +6115,10 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
+  const openWorkflows = useCallback((project?: string) => {
+    setMainView("automations", () => setWorkflowTarget({ project }));
+  }, [setMainView]);
+  return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
     settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   };

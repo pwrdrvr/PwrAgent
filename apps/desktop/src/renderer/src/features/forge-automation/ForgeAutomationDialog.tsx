@@ -34,6 +34,7 @@ export type ForgeAutomationDialogProps = {
   /** Read once as the dialog opens on a paused project, for its status line. */
   listHeldWakeups?: () => Promise<ProjectHeldWakeup[]>;
   onCancel: () => void;
+  onOpenWorkflows?: () => void;
   /** Rejects with a message to show in the dialog. */
   onSubmit: (automation: ProjectForgeAutomation) => Promise<void>;
   /** Clock for the status line. Defaults to `Date.now`. */
@@ -187,6 +188,18 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
         <p id={descriptionId} className="forge-automation-dialog__lede">
           What this project's pull requests may do to its threads. Your own messages and messaging apps are never blocked.
         </p>
+        {props.onOpenWorkflows && (
+          <div className="forge-automation-dialog__group">
+            <button className="button button--secondary" type="button"
+              disabled={busy || handsOffPending || !!branchInput || JSON.stringify(stored) !== JSON.stringify(draft)}
+              onClick={props.onOpenWorkflows}>Open workflows</button>
+            <p className="forge-automation-dialog__hint">
+              {handsOffPending || branchInput || JSON.stringify(stored) !== JSON.stringify(draft)
+                ? "Save or undo changes before opening workflows."
+                : "Choose a pull request template and set its scope for this project."}
+            </p>
+          </div>
+        )}
         <div className="forge-automation-dialog__group">
           <p aria-hidden="true" className="forge-automation-dialog__label">Forge activity</p>
           <SegmentedControl<ForgeActivity>
