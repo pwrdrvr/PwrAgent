@@ -32,8 +32,7 @@ export function modelCyberPrograms(model?: {
   const access = model.availableAccessPrograms;
   if (!Array.isArray(access?.cyber)) return [];
   return access.cyber.filter((value) => isCyberAccessProgram(value) && (
-    value === "standard" || access.daybreakAvailability === undefined
-    || access.daybreakAvailability === "available" || access.daybreakAvailability === "default"
+    value === "standard" || access.daybreakAvailability === "available"
   ));
 }
 

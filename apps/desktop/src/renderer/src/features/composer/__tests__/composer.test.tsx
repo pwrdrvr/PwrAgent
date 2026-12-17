@@ -27,6 +27,7 @@ import * as rateLimitSchedule from "../rate-limit-schedule";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
+import { useAccessReset } from "../CyberAccess";
 import { act, cleanup, createEvent, fireEvent, render, renderHook, screen, waitFor, within } from "../../../test/phase-probes";
 import userEvent from "@testing-library/user-event";
 import fc from "fast-check";
@@ -22312,15 +22313,61 @@ describe("Composer", () => {
     expect(startTurn).not.toHaveBeenCalled();
   });
 
-  it.each(["standard", "daybreakBlue"] as const)("offers a reset for stale %s without starting inference", (cyberAccessProgram) => {
+  it("rearms a revoked setting after access returns while the selection is clear", () => {
+    const reset = vi.fn();
+    const { rerender } = renderHook(({ available, saved }: { available: boolean; saved: boolean }) =>
+      useAccessReset("thread", {
+        id: "sol", availableAccessPrograms: {
+          cyber: ["standard", "daybreakBlue"], daybreakAvailability: available ? "available" : "enrollmentRequired",
+        },
+      }, saved ? "daybreakBlue" : undefined, reset), { initialProps: { available: false, saved: true } });
+    rerender({ available: false, saved: false });
+    rerender({ available: true, saved: false });
+    // A remote selection and another revocation arrive together.
+    rerender({ available: false, saved: true });
+    expect(reset).toHaveBeenCalledTimes(2);
+  });
+
+  it("limits automatic resets across optimistic clears and rollbacks", () => {
+    const reset = vi.fn();
+    const { rerender } = renderHook((saved: boolean) => useAccessReset("thread", {
+      id: "sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
+    }, saved ? "daybreakBlue" : undefined, reset), { initialProps: true });
+    for (const saved of [false, true, false, true]) rerender(saved);
+    expect(reset).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["standard", "daybreakBlue"] as const)("holds Send for unconfirmed %s without exposing stale controls", (cyberAccessProgram) => {
     const onSetThreadModelSettings = vi.fn();
-    render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", current: true }] })]}
+    const composer = (backend: BackendSummary) => <Composer skills={[]} backends={[backend]}
       onSetThreadModelSettings={onSetThreadModelSettings}
       thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
-        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />);
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />;
+    const view = render(composer(backendSummary("codex")));
+    expect(screen.getByText("Loading models…")).toBeInTheDocument();
+    expect(screen.queryByText("Use default settings")).toBeNull();
+    view.rerender(composer(backendSummary("codex", { models: [{
+      id: "sol", current: true, availableAccessPrograms: cyberAccessProgram === "standard"
+        ? undefined : { daybreakAvailability: "default", cyber: ["daybreakBlue"] },
+    }] })));
     fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
+    expect(screen.queryByText("Loading models…")).toBeNull();
+    expect(screen.queryByText(/Daybreak|Cyber setting/)).toBeNull();
+    expect(onSetThreadModelSettings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Use default settings" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+  });
+
+  it("clears a revoked selection once without showing an enrollment prompt", () => {
+    const onSetThreadModelSettings = vi.fn();
+    const view = render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{
+      id: "sol", current: true, availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
+    }] })]} onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "revoked", title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(view.container.innerHTML).not.toMatch(/daybreak|cyber|trusted access/i);
     expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
   });
 
@@ -22344,7 +22391,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show goal" }));
     await waitFor(() => expect(readThreadGoal).toHaveBeenCalledWith("thread-alias"));
     expect(startTurn).not.toHaveBeenCalled();
-    expect(screen.getByText(/then turn on Daybreak Blue/)).toBeInTheDocument();
+    expect(screen.getByText("Choose model")).toBeInTheDocument();
   });
 
   it("locks the thread from /lock with the rest of the line as its note", async () => {

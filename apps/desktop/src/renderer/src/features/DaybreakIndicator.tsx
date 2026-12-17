@@ -1,6 +1,7 @@
-import { AlertCircleIcon } from "../icons";
+import { createContext, useContext } from "react";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
-import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 
 export function DaybreakIcon({ size = 13 }: { size?: number }) {
   return (
@@ -14,26 +15,51 @@ export function cyberLabel(program: CyberAccessProgram): string {
   return program === "standard" ? "Standard" : program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red";
 }
 
+// Sidebar rows can belong to different owners in the same window.
+export const SidebarModelCatalog = createContext<((thread: NavigationThreadSummary) =>
+  readonly BackendModelOption[] | undefined) | undefined>(undefined);
+
+export function SidebarAccessMark({ thread }: { thread: NavigationThreadSummary }) {
+  const models = useContext(SidebarModelCatalog)?.(thread);
+  return <DaybreakIndicator compact model={thread.model} program={thread.cyberAccessProgram} models={models} />;
+}
+
+// Owner catalog snapshots are immutable and shared across rows. Index IDs
+// once per snapshot, preserving the first match and checking eligibility live.
+const catalogIndexes = new WeakMap<readonly BackendModelOption[], Map<string, BackendModelOption>>();
+
+function indicatorModel(models?: readonly BackendModelOption[], id?: string) {
+  if (!models || !id) return undefined;
+  let index = catalogIndexes.get(models);
+  if (!index) {
+    index = new Map<string, BackendModelOption>();
+    for (const option of models) {
+      const key = option.id;
+      if (!index.has(key)) index.set(key, option);
+    }
+    catalogIndexes.set(models, index);
+  }
+  return index.get(id);
+}
+
 export function DaybreakIndicator({ program, compact, model, models }: {
   program?: CyberAccessProgram;
   compact?: boolean;
   model?: string;
   models?: readonly BackendModelOption[];
 }) {
-  const alias = isRetiredDaybreakAlias(model);
-  if (!alias && !isDaybreak(program)) return null;
-  const unavailable = models && program && !modelCyberPrograms(models.find((candidate) => candidate.id === model)).includes(program);
-  const warning = alias || unavailable;
-  const label = alias ? "Replace Daybreak alias"
-    : unavailable ? "Daybreak unavailable" : cyberLabel(program!);
+  if (!isDaybreak(program) || !modelCyberPrograms(indicatorModel(models, model)).includes(program)) {
+    return null;
+  }
+  const label = cyberLabel(program);
   return (
     <span
-      aria-label={warning ? label : label + " on"}
+      aria-label={label + " on"}
       role="img"
       className={compact ? "thread-row__access" : "thread-header__access"}
-      data-program={warning ? "warning" : program}
+      data-program={program}
     >
-      {warning ? <AlertCircleIcon size={13} /> : <DaybreakIcon />}
+      <DaybreakIcon />
       {!compact && label}
     </span>
   );

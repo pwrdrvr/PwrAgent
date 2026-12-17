@@ -3440,8 +3440,8 @@ describe("StarMapChatCard settings menu", () => {
           executionModes: [],
           launchpadOptions: {
             models: [
-              { id: "gpt-5-codex", availableAccessPrograms: { cyber: ["standard"] } },
-              { id: "gpt-5-blue", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+              { id: "gpt-5-codex", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+              { id: "gpt-5-blue", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
             ],
           },
         }],
@@ -3451,8 +3451,7 @@ describe("StarMapChatCard settings menu", () => {
     await screen.findByRole("button", { name: /^Model settings/ });
     const panel = openModelSettings();
     const option = await within(panel).findByRole("option", { name: /gpt-5-blue/ });
-    // The Daybreak toggle shows, as in the composer (getByRole throws if not).
-    within(panel).getByRole("button", { name: "Daybreak Blue" });
+    expect(within(panel).queryByRole("button", { name: "Daybreak Blue" })).toBeNull();
     fireEvent.click(option.querySelector('[data-trailing-pick="daybreakBlue"]')!);
     await waitFor(() => {
       expect(desktopApi.setThreadModelSettings).toHaveBeenCalledWith(

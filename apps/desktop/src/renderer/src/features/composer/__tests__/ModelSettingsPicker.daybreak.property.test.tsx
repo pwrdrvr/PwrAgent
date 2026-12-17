@@ -77,7 +77,7 @@ function expected(models: CatalogModel[], state: State, command: Command): State
       && target.cyber.includes("standard");
     return { value: target.id, program: drops ? "standard" : state.program };
   }
-  const offered = models.some((model) => model.cyber.includes(command.program));
+  const offered = selected.cyber.includes(command.program);
   if (!offered) return undefined;
   const next = state.program === command.program ? "standard" : command.program;
   return selected.cyber.includes(next) ? { ...state, program: next } : state;
@@ -93,7 +93,7 @@ function Host({ scenario: { models, start }, onState }: { scenario: Scenario; on
       label,
       kind: "codex",
       models: models.map((model) => ({
-        id: model.id, label: model.label, current: true, availableAccessPrograms: { cyber: model.cyber },
+        id: model.id, label: model.label, current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: model.cyber },
       })),
       onChange: (value) => setState((current) => ({ ...current, value })),
       // As the composer does: a model with a program sets both at once.

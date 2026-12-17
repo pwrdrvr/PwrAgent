@@ -4915,11 +4915,25 @@ describe("agent tool access ceiling", () => {
         { refreshModels: true, includeUnavailable: true },
         issueProviderDiscoveryPermit("settings-user-action"),
       );
-      const picker = refreshed.backends.find((entry) => entry.kind === "codex")!.launchpadOptions!.models;
+      const picker = refreshed.backends.find((entry) => entry.kind === "codex")!.launchpadOptions!.models!;
       expect(picker).toMatchObject([sol, astra]);
+      // Discovery adds the backend's fallback efforts to Sol and exposes
+      // Astra's own effort and speed choices without changing picker order.
+      const effort = {
+        id: "reasoningEffort", label: "Reasoning effort", kind: "select",
+        choices: astra.reasoningEfforts.map((value) => ({ value, label: value })),
+      };
       expect((await list()).payload).toMatchObject({
         backends: expect.arrayContaining([expect.objectContaining({
-          backend: "codex", models: [sol.id, astra.id], modelOptions: picker,
+          backend: "codex", models: [sol.id, astra.id],
+          modelOptions: [
+            { ...picker[0], reasoningEfforts: astra.reasoningEfforts, options: [effort] },
+            { ...picker[1], options: [
+              effort,
+              { id: "serviceTier", label: "Service tier", kind: "select", choices: [{ value: "priority", label: "priority" }] },
+              { id: "fastMode", label: "Fast mode", kind: "boolean" },
+            ] },
+          ],
         })]),
       });
       const settings = { model: astra.id, reasoningEffort: "high", fastMode: true };

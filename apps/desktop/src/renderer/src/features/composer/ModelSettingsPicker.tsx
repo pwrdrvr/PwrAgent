@@ -188,23 +188,20 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const recents = rail ? props.recents : undefined;
   const recentsStartOpen = Boolean(recents?.startOpen);
   const showRecents = Boolean(recents) && view === "recent";
-  const [reason, setReason] = useState<CyberAccessProgram>();
   const [undo, setUndo] = useState<{ from: string; program: CyberAccessProgram }>();
   const clearHint = () => {
     setUndo(undefined);
-    setReason(undefined);
   };
   const rememberAccess = () => {
     const program = props.model.cyber?.program;
-    if (!isDaybreak(program)) return;
+    if (!isDaybreak(program) || !cyberStatus(props.model)) return;
     setUndo({ from: props.model.value, program });
     setView("editor");
   };
   const accessChange = {
     rememberAccess,
-    reason,
-    explain: setReason,
-    undo: undo && props.model.cyber && !isDaybreak(props.model.cyber.program) ? {
+    undo: undo && props.model.cyber && !isDaybreak(props.model.cyber.program)
+      && modelCyberPrograms(props.model.models.find((option) => option.id === undo.from)).includes(undo.program) ? {
       program: undo.program,
       restore: () => {
         setUndo(undefined);
@@ -216,10 +213,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const setOpenState = useCallback((next: boolean) => {
     // Each opening starts where the host says: on Recent for a new thread.
     if (next) setView(recentsStartOpen ? "recent" : "editor");
-    else {
-      setUndo(undefined);
-      setReason(undefined);
-    }
+    else setUndo(undefined);
     setOpen(next);
     onOpenChange?.(next);
   }, [onOpenChange, recentsStartOpen]);
@@ -533,7 +527,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
         aria-label={summary}
         className={`model-settings__pill${open ? "" : " tooltip-target"}`}
         data-effort={props.effort?.value || undefined}
-        data-model={props.model.value || undefined}
+        data-model={isRetiredDaybreakAlias(props.model.value) ? undefined : props.model.value || undefined}
         data-program={access ? activeProgram ?? "warning" : undefined}
         data-provider={props.provider?.choices?.value}
         data-speed={speed}
@@ -608,8 +602,6 @@ function EffortMeter(props: { count: number; index: number }) {
 
 type AccessChange = {
   rememberAccess: () => void;
-  reason?: CyberAccessProgram;
-  explain: (program: CyberAccessProgram) => void;
   undo?: { program: CyberAccessProgram; restore: () => void };
 };
 
@@ -624,8 +616,6 @@ function PanelSections({ props, lastEffortLevel, accessChange }: {
     <CyberAccess
       model={model}
       undo={accessChange.undo}
-      reason={accessChange.reason}
-      explain={accessChange.explain}
       persistent={effort?.stops.includes(PERSISTENT_EFFORT)
         ? <PersistentToggle effort={effort} lastLevel={lastEffortLevel} /> : null}
       speed={speed && (speed.lockedReason || speed.options.some((option) => option !== "standard"))

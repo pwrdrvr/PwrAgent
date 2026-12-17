@@ -17,6 +17,8 @@ import {
   answerAcpSessionCancel,
   createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import type { ListInstanceProjectsResult } from "@pwragent/shared/contracts/federation-tools";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { launchpadStorageKey } from "@pwragent/shared/contracts/navigation";
@@ -62,6 +64,9 @@ import type { Query as ClaudeQuery, SDKMessage as ClaudeMessage } from "@anthrop
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
+import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { createResearchAgentHandler } from "../research/research-runtime";
 import { ResearchService } from "@pwragent/owner-core/research-service";
@@ -923,6 +928,48 @@ describe("DesktopBackendRegistry", () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  it("rejects same-backend rules that override explicit handoff options before creating a child", async () => {
+    const db = openInMemoryStateDb();
+    const store = new TurnRoutingStore(db);
+    const models = ["first", "second"].map((id) => ({
+      id, supportsReasoning: true, reasoningEfforts: ["low", "high"], supportsFast: true, serviceTiers: ["priority", "flex", "fast"],
+    }));
+    const turnRouting = new TurnRoutingService(store, undefined, async () => ({ models }), () => true);
+    const codexClient = new MockBackendClient({ models, threads: [
+      { id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 },
+    ] });
+    const registry = createDesktopBackendRegistry({ codexClient, turnRouting, overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null, createScratchProjectDirectory: async () => "/fixture/child" });
+    try {
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "parent", turnId: "parent-turn", turn: { id: "parent-turn" } },
+      } });
+      for (const set of [{ model: "second" }, { reasoningEffort: "low" }, { serviceTier: "flex" }]) {
+        store.upsert(parseTurnRoutingRule({ id: "override", match: { backend: "codex", callerKind: "handoff" }, set }));
+        const result = await callRegistryMcpTool({
+          registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
+          callId: JSON.stringify(set), args: { task: "Inspect", model: "first", workspaceMode: "none",
+            modelOptions: { reasoningEffort: "high", serviceTier: "priority" } },
+        });
+        expect(result).toMatchObject({ isError: true, structuredContent: {
+          code: "invalid_arguments", message: expect.stringContaining("modelOptions"),
+        } });
+        expect(codexClient.lastStartThreadParams).toBeUndefined();
+      }
+      store.upsert(parseTurnRoutingRule({ id: "override", match: { backend: "codex", callerKind: "handoff" },
+        set: { serviceTier: "priority" } }));
+      const equivalent = await callRegistryMcpTool({
+        registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
+        callId: "fast-alias", args: { task: "Summarize", model: "first", workspaceMode: "none",
+          modelOptions: { serviceTier: "fast", fastMode: true } },
+      });
+      expect(equivalent).toMatchObject({ structuredContent: { inheritedSettings: { serviceTier: "priority", fastMode: true } } });
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
   it.each([false, true])("normalizes inherited handoff settings for a new model with reasoning=%s", async (supportsReasoning) => {
     const codexClient = new MockBackendClient({
       models: [
@@ -941,7 +988,7 @@ describe("DesktopBackendRegistry", () => {
       await registry.publishLocalEvent({ backend: "codex", notification: {
         method: "turn/started", params: { threadId: "parent", turnId: "parent-turn", turn: { id: "parent-turn" } },
       } });
-      const handoff = (settings: { reasoningEffort?: string; fastMode?: boolean; serviceTier?: string }) => callRegistryMcpTool({
+      const handoff = (settings: { modelOptions?: Record<string, string | boolean>; reasoningEffort?: string; fastMode?: boolean; serviceTier?: string }) => callRegistryMcpTool({
         registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
         callId: `model-settings:${JSON.stringify(settings)}`,
         args: { task: "Inspect the fixture", model: "child-model", workspaceMode: "none", ...settings },
@@ -952,7 +999,12 @@ describe("DesktopBackendRegistry", () => {
         } });
         expect(codexClient.lastStartThreadParams).toBeUndefined();
       }
-      const child = await handoff({});
+      const rejected = await handoff({ modelOptions: { reasoningEffort: "high" } });
+      expect(rejected).toMatchObject({ isError: true, structuredContent: {
+        code: "invalid_arguments", message: expect.stringContaining("reasoningEffort"),
+      } });
+      expect(codexClient.lastStartThreadParams).toBeUndefined();
+      const child = await handoff(supportsReasoning ? { modelOptions: { reasoningEffort: "low" } } : {});
       expect(child).toMatchObject({ structuredContent: { inheritedSettings: { model: "child-model" } } });
       expect(codexClient.lastStartThreadParams).toMatchObject({
         model: "child-model", reasoningEffort: supportsReasoning ? "low" : undefined,
@@ -965,6 +1017,63 @@ describe("DesktopBackendRegistry", () => {
     } finally {
       await registry.close();
     }
+  });
+
+  it.each(["model list", "config option"])("starts the first OpenCode prompt on the provider returned by discovery via %s", async (source) => {
+    const backend = "acp:opencode" as AcpBackendId;
+    const models = ["first/summary", "second/summary"].map((id) => ({ id, label: "Summary" }));
+    const installedAgent = {
+      ...createKimiAgentRecord(backend, {
+        schemaVersion: 1, status: "discovered", checkedAt: 1000,
+        models: { currentModelId: models[0]!.id, availableModels: models },
+        ...(source === "config option" ? { configOptions: [{
+          id: "engine", category: "model", label: "Model", type: "select" as const, currentValue: models[0]!.id,
+          values: models.map(({ id, label }) => ({ value: id, label })),
+        }] } : {}),
+      }),
+      registryId: "opencode", name: "OpenCode",
+    };
+    const codexClient = new MockBackendClient({
+      threads: [{ id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 }],
+    });
+    const { registry, acpClient, sessions } = createKimiAcpRegistry({ installedAgent, codexClient, sessionId: "child" });
+    onTestFinished(() => registry.close());
+    const settings = vi.spyOn(await import("../settings/desktop-settings-singleton"), "getDesktopSettingsService")
+      .mockReturnValue({ readFederationConfig: () => ({ instanceLabel: "Local" }) } as never);
+    onTestFinished(() => { settings.mockRestore(); });
+    const discover = createFederationAgentToolsHandler({
+      runtime: () => ({
+        health: async () => ({ instanceId: "pwr_local", peers: [] }),
+        localBackend: () => ({
+          listBackends: registry.listBackends.bind(registry),
+          getNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [] }),
+        }),
+      }) as never,
+      collectHostInfo: async () => { throw new Error("No host info"); },
+    });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
+    } });
+    const context = { backend: "codex" as const, threadId: "parent", turnId: "turn", callId: "list" };
+    const result = await discover({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const catalog = (result.data as ListInstanceProjectsResult).backends?.find((entry) => entry.backend === backend);
+    const selected = catalog?.modelOptions?.find((model) => model.providerId === "second" && model.label === "Summary");
+    expect(selected?.id).toBe(models[1]!.id);
+    const response = await callRegistryMcpTool({
+      registry, ...context, callId: "handoff", tool: "handoff_task",
+      args: { task: "Summarize the changelog.", backend: catalog?.backend, model: selected?.id, workspaceMode: "none" },
+    });
+    expect(response.structuredContent).toMatchObject({ inheritedSettings: { backend, model: models[1]!.id } });
+    const expected = source === "model list"
+      ? { currentModelId: models[1]!.id }
+      : { configValues: { engine: models[1]!.id } };
+    expect(acpClient.startSession).toHaveBeenCalledWith(expect.objectContaining({
+      acpRuntime: expect.objectContaining(expected),
+    }));
+    expect(sessions.find((session) => session.sessionId === "child")?.acpRuntime).toMatchObject(expected);
+    expect(acpClient.startPrompt).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "child" }));
   });
 
   it("rejects a Grok model on an inherited Codex backend and accepts an explicit Grok backend", async () => {

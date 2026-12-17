@@ -9341,8 +9341,8 @@ describe("DesktopBackendRegistry", () => {
     const db = openInMemoryStateDb();
     const overlayStore = new SqliteOverlayStore(db);
     const codexClient = new MockBackendClient({ models: [
-      { id: "astra", current: true, availableAccessPrograms: { cyber: ["standard"] } },
-      { id: "sol", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+      { id: "astra", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+      { id: "sol", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
     ] });
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
     const identity = { backend: "codex" as const, threadId: "delayed-ack" };
@@ -9364,7 +9364,7 @@ describe("DesktopBackendRegistry", () => {
   it.each(["standard", "daybreakBlue", "daybreakRed", undefined] as const)("saves only explicit Cyber metadata on the new fork (%s)", async (cyberAccessProgram) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/fork"] },
-      models: [{ id: "sol", current: true, availableAccessPrograms: { cyber: ["standard", "daybreakBlue", "daybreakRed"] } }],
+      models: [{ id: "sol", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue", "daybreakRed"] } }],
     });
     const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
