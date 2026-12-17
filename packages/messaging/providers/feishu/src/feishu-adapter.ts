@@ -350,6 +350,8 @@ export class FeishuAdapter implements FeishuProviderAdapter {
   private readonly inboundRejectedListeners = new Set<MessagingInboundRejectedListener>();
   private readonly rateLimitListeners = new Set<(info: MessagingRateLimitInfo) => void>();
   private readonly recentlyHandledInboundKeys = new Map<string, number>();
+  private lastInboundExpiry = 0;
+  private unorderedUntil = 0;
   // Group chats an enabled automation or open editor preview watches, pushed
   // by the desktop runtime. There, a sender outside the actor allowlist is
   // forwarded observedOnly instead of rejected; without it a Feishu group
@@ -1121,7 +1123,12 @@ export class FeishuAdapter implements FeishuProviderAdapter {
   ): boolean {
     const now = this.now();
     for (const [key, expiresAt] of this.recentlyHandledInboundKeys) {
-      if (expiresAt > now) continue;
+      // Equal TTLs put deadlines in insertion order unless the clock moved
+      // backwards. Stop at the first live entry once that overlap has expired.
+      if (expiresAt > now) {
+        if (now >= this.unorderedUntil) break;
+        continue;
+      }
       this.recentlyHandledInboundKeys.delete(key);
     }
     if (this.recentlyHandledInboundKeys.has(dedupKey)) {
@@ -1132,10 +1139,12 @@ export class FeishuAdapter implements FeishuProviderAdapter {
       });
       return true;
     }
-    this.recentlyHandledInboundKeys.set(
-      dedupKey,
-      now + FEISHU_INBOUND_DEDUP_TTL_MS,
-    );
+    const expiry = now + FEISHU_INBOUND_DEDUP_TTL_MS;
+    if (expiry < this.lastInboundExpiry) {
+      this.unorderedUntil = Math.max(this.unorderedUntil, this.lastInboundExpiry);
+    }
+    this.lastInboundExpiry = expiry;
+    this.recentlyHandledInboundKeys.set(dedupKey, expiry);
     while (this.recentlyHandledInboundKeys.size > FEISHU_INBOUND_DEDUP_MAX) {
       const oldest = this.recentlyHandledInboundKeys.keys().next().value;
       if (oldest === undefined) break;
