@@ -1,0 +1,195 @@
+import { randomBytes } from "node:crypto";
+import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
+import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import {
+  history, historyWindow, resourceRef, type ReplayCursor, type ThreadKey,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+
+export type HistoryRequest = Infer<typeof history>;
+export type HistoryWindow = Infer<typeof historyWindow>;
+type Turn = HistoryWindow["turns"][number];
+export type HistorySegment = Turn["items"][number];
+export interface ReplyRequest {
+  thread: ThreadKey;
+  turnId: string;
+  itemId?: string;
+  text: string;
+}
+
+declare const indexed: unique symbol;
+type IndexedSegments = readonly HistorySegment[] & { readonly [indexed]: true };
+
+// The authorized owner index and its replay position must be captured together.
+// Index oldest first, by unique turn ID. Only accessed turns need to be resident.
+export interface HistorySnapshot {
+  readonly snapshotId: string;
+  readonly snapshot: ReplayCursor;
+  readonly length: number;
+  indexOf(turnId: string): number;
+  at(index: number): { turnId: string; items: IndexedSegments };
+}
+export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal) => Promise<HistorySnapshot | undefined>;
+
+// Normalize once when indexing a turn. Offsets within text are UTF-8 bytes.
+// Replayed segments retain the first occurrence of each (turn, item, offset).
+export function historySegments(items: readonly HistorySegment[]): IndexedSegments {
+  const seen = new Map<string, Set<number>>();
+  const result: HistorySegment[] = [];
+  function append(segment: HistorySegment) {
+    let offsets = seen.get(segment.itemId);
+    if (!offsets) seen.set(segment.itemId, offsets = new Set());
+    if (offsets.has(segment.offset)) return;
+    offsets.add(segment.offset);
+    result.push(segment);
+  }
+  for (const item of items) {
+    const { content } = item;
+    if (typeof content !== "string" || Buffer.byteLength(content) <= 32768) {
+      append(item);
+      continue;
+    }
+    let offset = item.offset;
+    let start = 0;
+    let size = 0;
+    let end = 0;
+    for (const char of content) {
+      const bytes = Buffer.byteLength(char);
+      if (size + bytes > 32768) {
+        append({ ...item, content: content.slice(start, end), offset });
+        start = end;
+        offset += size;
+        size = 0;
+      }
+      end += char.length;
+      size += bytes;
+    }
+    append({ ...item, content: content.slice(start), offset });
+  }
+  return Object.freeze(result) as IndexedSegments;
+}
+
+interface Gap {
+  thread: ThreadKey;
+  turnId: string;
+  snapshotId: string;
+  snapshot: ReplayCursor;
+  start: number;
+  end: number;
+  expires: number;
+}
+
+// Upper bound for the map, five integer keys, text length prefixes and u32.
+// Reserve a separate 4 KiB for the window, cursors and RPC_OK wrapper.
+function cost(item: HistorySegment) {
+  return 32 + Buffer.byteLength(item.itemId) + Buffer.byteLength(item.role) + Buffer.byteLength(item.origin)
+    + (typeof item.content === "string" ? Buffer.byteLength(item.content) : encodeCbor(encodeValue(resourceRef, item.content)).length);
+}
+
+// Scope one projection to one authenticated viewer and owner grant lifetime.
+// Retain only interval metadata. Retrying a cursor reads the same interval.
+export class HistoryProjection {
+  private readonly gaps = new Map<string, Gap>();
+
+  constructor(private readonly capture: CaptureHistory, private readonly now = () => performance.now(),
+    private readonly segmentLimit = 512) {
+    if (!Number.isInteger(segmentLimit) || segmentLimit < 2 || segmentLimit > 512) throw new RangeError();
+  }
+
+  async read(request: HistoryRequest, signal: AbortSignal): Promise<Pwf3IpcResult<HistoryWindow>> {
+    try {
+      encodeValue(history, request);
+    } catch {
+      return failure(E.ERR_INVALID_REQUEST);
+    }
+    if (signal.aborted) return failure(E.ERR_CANCELLED);
+    const { thread, beforeTurnId, gapCursor, limit } = request;
+    const gap = gapCursor && this.gaps.get(Buffer.from(gapCursor).toString("hex"));
+    if (gapCursor && (!gap || gap.thread.threadId !== thread.threadId || gap.thread.backend !== thread.backend
+      || gap.expires <= this.now())) return failure(E.ERR_CURSOR_EXPIRED);
+    const view = await this.capture(thread, signal);
+    if (signal.aborted) return failure(E.ERR_CANCELLED);
+    if (!view) return failure(gap ? E.ERR_CURSOR_EXPIRED : E.ERR_RESOURCE_NOT_FOUND);
+    const snapshot = { ...view.snapshot };
+    const window: HistoryWindow = { turns: [], snapshot };
+    const anchor = gap?.turnId ?? beforeTurnId;
+    let index = anchor === undefined ? view.length : view.indexOf(anchor);
+    if (gap) {
+      if (index < 0 || gap.snapshotId !== view.snapshotId || gap.snapshot.epoch !== snapshot.epoch
+        || gap.snapshot.seq !== snapshot.seq || gap.expires <= this.now()) return failure(E.ERR_CURSOR_EXPIRED);
+      index++;
+    } else if (index < 0) return failure(E.ERR_ANCHOR_NOT_FOUND);
+
+    let remaining = 252 * 1024;
+    while (index > 0 && window.turns.length < limit) {
+      const { turnId, items } = view.at(index - 1);
+      remaining -= 24 + Buffer.byteLength(turnId);
+      if (remaining < 0) break;
+      const start = gap?.start ?? 0;
+      const end = gap?.end ?? items.length;
+      if (end > items.length) return failure(E.ERR_CURSOR_EXPIRED);
+      let left = start;
+      let right = end;
+      // Alternate ends for the initial view. Fill the interior strictly from
+      // the left so repeated fills splice into one gap in delivery order.
+      while (left < right && left - start + end - right < this.segmentLimit) {
+        const front = gap || left - start <= end - right;
+        const bytes = cost(items[front ? left : right - 1]!);
+        if (bytes > remaining) break;
+        remaining -= bytes;
+        if (front) left++;
+        else right--;
+      }
+      // Only split a turn if it cannot fit even on its own page.
+      if (left < right && window.turns.length) break;
+      const turn: Turn = { turnId, items: items.slice(start, left).concat(items.slice(right, end)) };
+      window.turns.push(turn);
+      index--;
+      if (left < right) {
+        if (left === start || (!gap && right === end)) return failure(E.ERR_ITEM_TOO_LARGE);
+        // Zero-based ordinal of the last segment before the missing interval.
+        turn.gapAfterOffset = left - 1;
+        const token = randomBytes(24);
+        if (this.gaps.size >= 256) this.gaps.delete(this.gaps.keys().next().value!);
+        this.gaps.set(token.toString("hex"), {
+          thread: { ...thread }, turnId, snapshotId: view.snapshotId, snapshot: { ...snapshot },
+          start: left, end: right, expires: this.now() + 300_000,
+        });
+        window.gapCursor = token;
+        break;
+      }
+      if (gap) break;
+    }
+    window.turns.reverse();
+    if (!gap && index > 0) window.earlierTurnId = window.turns[0]!.turnId;
+    return { ok: true, value: window };
+  }
+
+  // The registered history request has no turn selector. Use the same
+  // read-only index for targeted owner lookups, never a synthetic page anchor.
+  async readTurnAssistantReply(request: ReplyRequest,
+    signal: AbortSignal): Promise<Pwf3IpcResult<HistorySegment[] | null>> {
+    if (signal.aborted) return failure(E.ERR_CANCELLED);
+    const view = await this.capture(request.thread, signal);
+    if (signal.aborted) return failure(E.ERR_CANCELLED);
+    if (!view) return failure(E.ERR_RESOURCE_NOT_FOUND);
+    const index = view.indexOf(request.turnId);
+    if (index < 0) return { ok: true, value: null };
+    return { ok: true, value: assistantReply(view.at(index).items, request) };
+  }
+}
+
+export function assistantReply(items: readonly HistorySegment[], request: ReplyRequest) {
+  const replies = new Map<string, HistorySegment[]>();
+  for (const item of items) {
+    if (item.role !== "assistant") continue;
+    const parts = replies.get(item.itemId) ?? [];
+    parts.push(item);
+    replies.set(item.itemId, parts);
+  }
+  const exact = request.itemId && replies.get(request.itemId);
+  if (exact) return exact;
+  const text = request.text.trim();
+  return [...replies.values()].reverse().find(parts =>
+    parts.map(p => typeof p.content === "string" ? p.content : "").join("").trim() === text) ?? null;
+}
