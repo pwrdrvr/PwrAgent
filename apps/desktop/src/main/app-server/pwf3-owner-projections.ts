@@ -72,6 +72,7 @@ type Projection = Pwf3CollectionProjection;
 // several viewers share an immutable owner index.
 type Observation = {
   list?: Projection;
+  pendingList?: { controller: AbortController; result: Promise<Projection>; readers: number };
   threads?: Map<string, NavigationThreadSummary>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
@@ -121,6 +122,35 @@ function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: b
   return { ...projection };
 }
 
+// Share the paged rank walk and encoding only within this viewer and index.
+// A cancelled reader must not abort work still needed by another request.
+function readThreadList(observation: Observation, signal: AbortSignal, build: (signal: AbortSignal) => Promise<Projection>) {
+  if (!observation.pendingList) {
+    const controller = new AbortController();
+    observation.pendingList = { controller, result: build(controller.signal), readers: 0 };
+  }
+  const pending = observation.pendingList;
+  pending.readers++;
+  return new Promise<Projection>((resolve, reject) => {
+    const cancel = () => {
+      if (--pending.readers === 0) {
+        observation.pendingList = undefined;
+        pending.controller.abort();
+      }
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    const finish = () => {
+      signal.removeEventListener("abort", cancel);
+      if (observation.pendingList === pending) observation.pendingList = undefined;
+    };
+    pending.result.then(
+      projection => { finish(); resolve(projection); },
+      error => { finish(); reject(error); },
+    );
+  });
+}
+
 export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
   const { collection_id: id, scope_params: scope } = request;
   signal.throwIfAborted();
@@ -132,8 +162,15 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     const observation = observationFor(owner, index);
     const prior = observation.list;
     if (prior) return { ...prior, seq };
-    const order = await owner.attentionOrder?.(index, signal);
+    const projection = await readThreadList(observation, signal, buildList);
     signal.throwIfAborted();
+    return { ...projection, seq };
+  }
+
+  async function buildList(sharedSignal: AbortSignal) {
+    const observation = observationFor(owner, index);
+    const order = await owner.attentionOrder?.(index, sharedSignal);
+    sharedSignal.throwIfAborted();
     const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
     const roots = new Map<NavigationThreadSummary, string>();
     function root(thread: NavigationThreadSummary) {
@@ -166,8 +203,9 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     });
     const projection = projectCollection(rows, seq, new Map(threads.map((t, i) => [t.id, i])));
     observation.list = projection;
-    return { ...projection };
+    return projection;
   }
+
   if (id === Id.PROJECT_DIRS) {
     const prior = projectLists.get(index);
     if (prior) return { ...prior, seq };
