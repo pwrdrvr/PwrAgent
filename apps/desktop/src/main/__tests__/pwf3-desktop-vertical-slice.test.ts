@@ -68,7 +68,7 @@ async function endpoint(local: string) {
 
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
-async function connect(a: Endpoint, b: Endpoint, scopes = 3n) {
+async function connect(a: Endpoint, b: Endpoint, scopes = 3n, forward = scopes) {
   const pin = ({ identity }: Endpoint) => ({ ...identity, name: identity.id, scopes });
   await a.carrier.pairing.enroll(pin(b));
   await b.carrier.pairing.enroll(pin(a));
@@ -83,7 +83,7 @@ async function connect(a: Endpoint, b: Endpoint, scopes = 3n) {
   const ready = Promise.withResolvers<void>();
   const server: Session = new Session(port(() => client), { ...b.carrier, identity: b.identity });
   const client: Session = new Session(port(() => server), {
-    ...a.carrier, identity: a.identity,
+    ...a.carrier, identity: a.identity, scopes: forward,
     ready(session) {
       a.carrier.adaptClient!(session, { onEnvelope() {} });
       ready.resolve();
@@ -382,4 +382,28 @@ it.each([false, true])("binds unchanged proofs to the composite queue key and le
     expect(await bridge.describe({ thread: ref, viewOnly: true }, 500, client.signal, route)).toMatchObject(denied);
     expect(await bridge.read(summary, 500, client.signal, route)).toMatchObject(denied);
   }
+});
+
+it.each([false, true])("honors a reverse-only owner grant on native reads (gateway %s)", async routed => {
+  const viewer = await endpoint("client");
+  const owner = await endpoint("owner");
+  const gateway = routed ? await endpoint("gateway") : undefined;
+  // The owner dialed out. Only the initiator accepts requests on this link.
+  const { server, client } = await connect(owner, gateway ?? viewer, 3n, 0n);
+  expect(server.receiveScopes).toBe(0n);
+  expect(server.peerReceiveScopes).toBe(3n);
+  if (gateway) await connect(viewer, gateway);
+  index.mockResolvedValue({ directories: [], threads: [{
+    id: "same", source: "codex", title: "Reverse", linkedDirectories: [], inbox: { inInbox: false },
+  }] });
+  queue.mockReturnValue([]);
+  const reader = viewer.app.navigation("owner") ?? viewer.app.reader("owner")!;
+  const request = { thread: ref, viewOnly: true };
+  const deniedDirection = owner.app.navigation(routed ? "gateway" : "client")!;
+  expect(await deniedDirection.describe(request, 500, client.signal)).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(await reader.describe(request, 1000, server.signal)).toMatchObject({ ok: true, value: { thread: ref } });
+  expect(await reader.read(summary, 1000, server.signal)).toMatchObject({ ok: true, value: { kind: "Page", items: [] } });
+  const exact = { ...list, scope_params: tuple("exact", "full", tuple(ref.threadId, ref.backend)) };
+  expect(await reader.read(exact, 1000, server.signal)).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 1 } });
+  expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });

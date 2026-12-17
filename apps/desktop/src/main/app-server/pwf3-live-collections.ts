@@ -1,3 +1,4 @@
+import { registeredProjection } from "@pwragent/federation/pwf3-navigation/rpc";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { randomBytes } from "node:crypto";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
@@ -44,7 +45,7 @@ export class LiveCollections {
     const key = JSON.stringify([this.origin, this.key(request.collection_id, request.scope_params)]);
     const snapshot = await ownerProjection(this.inventory, request, ++this.revisions.sequence, signal);
     signal.throwIfAborted();
-    if (snapshot.metadata !== undefined) snapshot.epoch = this.revisions.epoch;
+    if (registeredProjection(request)) snapshot.epoch = this.revisions.epoch;
     const revisions = this.revisions.entries;
     const old = revisions.get(key);
     if (old && Buffer.from(snapshot.revision).equals(old.revision)) snapshot.seq = old.seq;

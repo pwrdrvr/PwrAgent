@@ -1600,6 +1600,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   manageThreadPendingWakes?: (
     request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse>;
+  workflow?: (request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => Promise<unknown>;
   dreaming?: (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     Promise<import("@pwragent/shared/automation-savings").DreamingResult>;
   readDreamingSchedule?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedule | undefined>;

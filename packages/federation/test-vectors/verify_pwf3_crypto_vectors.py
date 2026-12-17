@@ -397,8 +397,8 @@ def compute_vectors() -> list[tuple[str, bytes]]:
     e_s = x25519(e_s_sk, basepoint)
     n_c = bytes([0x33]) * 32
     n_s = bytes([0x44]) * 32
-    offered_features = 0x1F
-    selected_features = 0x0F
+    offered_features = 0x12F
+    selected_features = 0x12C
     offered_profiles = {1: 1, 2: 3}
     selected_profiles = {1: 1, 2: 2}
     requested_scopes = 0x0F

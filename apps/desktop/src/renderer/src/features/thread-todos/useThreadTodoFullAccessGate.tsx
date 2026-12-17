@@ -40,6 +40,9 @@ export function withSeenExecutionMode(
   if (!action) return options;
   return {
     ...options,
+    ...(todo.federationTarget ? { seenPrompt: action.prompt } : {}),
+    ...(todo.federationTarget && todo.dispatchDefaults?.startThroughViewer && options?.startOnInstanceId
+      ? { startThroughViewer: true, seenSourceExecutionMode: todo.dispatchDefaults.threadExecutionMode ?? "default" } : {}),
     seenExecutionMode: threadTodoSeenExecutionMode(action),
     seenNativeAccessMode: threadTodoSeenNativeAccessMode(action),
   };

@@ -106,7 +106,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const stillAuthorized = () => {
       const current = authorize();
       if (!current || routing.revoked(source) || routing.revoked(from) || routing.revoked(target)
-        || byPeer.get(from) !== session || (session.scopes & mask) !== mask) return false;
+        || byPeer.get(from) !== session || (session.receiveScopes & mask) !== mask) return false;
       const granted = new Set(current);
       return capabilities.every(cap => granted.has(cap));
     };
@@ -119,7 +119,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         ? prior : {
           grants, mask,
           owner: collections(source, capabilities, () => host.directory(source).map(entry), revisions, undefined,
-            () => !!(mask & session.scopes & 16n) && !!session.profiles?.get(5)),
+            () => !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5)),
         };
       viewers.delete(source);
       viewers.set(source, viewer);
@@ -136,9 +136,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!next) return failure(WireErrorCode.ERR_UPGRADE_REQUIRED);
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
-    const forwarded = mask & next.scopes;
+    const forwarded = mask & next.peerReceiveScopes;
     const result = await send(next, remaining, { target, path: [...path, routing.local], effectiveScopeMask: forwarded });
-    return stillAuthorized() && (next.scopes & forwarded) === forwarded && byPeer.get(hop) === next && routing.next(target) === hop
+    return stillAuthorized() && (next.peerReceiveScopes & forwarded) === forwarded && byPeer.get(hop) === next && routing.next(target) === hop
       && host.full(hop) && host.full(target) && !routing.revoked(hop) ? result : reject();
   }
 
@@ -146,7 +146,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     forward(session, started, route, budget, request.collection_id === Pwf3CollectionId.THREAD_QUEUE,
       async (navigation, source, owner) => navigation.serve(source, owner)(request, signal, page),
       async (next, remaining, onward) => {
-        const code = denied(next, request.collection_id);
+        const code = denied(next, request.collection_id, next.peerReceiveScopes);
         return code ? failure(code) : get(next).navigation.read(request, remaining, signal, onward);
       });
 
@@ -354,7 +354,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
-      () => !!(session.scopes & 16n) && !!session.profiles?.get(5));
+      () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5));
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,
@@ -421,6 +421,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     };
   }
 
+  // Advertise the registered methods only while both the owner and relay
+  // handlers are installed. Bare carriers must continue to reject key 5.
+  const supportsNative = carrier.supportsNative;
+  const routedNavigation = carrier.routedNavigation;
+  carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
+    || !!supportsNative?.(method);
+  carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
     if (disposed) throw new Error("Application disposed");
     return attach(session, callbacks);
@@ -622,6 +629,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       streams.dispose();
       removeEvents();
       removeRpc();
+      carrier.supportsNative = supportsNative;
+      carrier.routedNavigation = routedNavigation;
       policy.approval = undefined;
     },
   };

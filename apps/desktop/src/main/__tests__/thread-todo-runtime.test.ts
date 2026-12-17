@@ -1244,6 +1244,7 @@ describe("thread to-do peer start access resolution", () => {
 
   function setupPeerAccess(params: {
     sourceMode: "default" | "auto" | "full-access";
+    remoteSource?: boolean;
     cardMode?: "default" | "auto" | "full-access";
     peerBackend?: "codex" | "claude";
     peerModes?: Array<"default" | "auto" | "full-access">;
@@ -1295,6 +1296,7 @@ describe("thread to-do peer start access resolution", () => {
       instanceId: "peer",
       sourceBackend: "codex",
       sourceThreadId: "source-thread",
+      ...(params.remoteSource ? { remoteSource: true, sourceExecutionMode: params.sourceMode } : {}),
       project: { key: "local-repo", label: "repo", path: "/local/repo" },
       crossProject: false,
       todo: CARD,
@@ -1310,6 +1312,15 @@ describe("thread to-do peer start access resolution", () => {
       .find((request) => request.operation === "create_instance_thread")?.args;
     return { run, createdArgs };
   }
+
+  it.each(["auto", "full-access"] as const)("resolves inherited %s identically through the viewer", async (sourceMode) => {
+    const direct = setupPeerAccess({ sourceMode, peerModes: ["default", sourceMode] });
+    const viewer = setupPeerAccess({ sourceMode, peerModes: ["default", sourceMode], remoteSource: true });
+    await direct.run();
+    await viewer.run();
+    expect(viewer.createdArgs()).toEqual(direct.createdArgs());
+    expect(viewer.createdArgs()).toMatchObject({ executionMode: sourceMode });
+  });
 
   it("lowers an inherited mode that the peer provider lacks to Default Access, matching the card", async () => {
     const { run, createdArgs } = setupPeerAccess({ sourceMode: "auto", peerModes: ["default", "full-access"] });

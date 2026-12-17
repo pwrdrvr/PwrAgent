@@ -714,6 +714,20 @@ describe("AcpSessionReplayNormalizer", () => {
     );
   });
 
+  it("preserves a terminal RPC failure on live and restored turns", () => {
+    const failure = { turnId: "failed-rpc", error: "Provider unavailable", errorCode: -32000, httpStatusCode: 503 };
+    const params = { sessionId: "session", receivedAt: 1234 };
+    const live = new AcpSessionReplayNormalizer().recordTurnFailed({ ...params, ...failure });
+    const restored = new AcpSessionReplayNormalizer().apply({
+      ...params, update: { kind: "pwragent_turn_failed", ...failure },
+    });
+    for (const replay of [live, restored]) {
+      expect(replay.entries.at(-1)?.turn).toMatchObject({ status: "failed", error: {
+        category: "error", message: failure.error, turnId: failure.turnId, errorCode: -32000, httpStatusCode: 503,
+      } });
+    }
+  });
+
   it("replaces waiting activity with the provider failure", () => {
     const normalizer = new AcpSessionReplayNormalizer();
 

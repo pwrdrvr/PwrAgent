@@ -33,7 +33,7 @@ function relay() {
   const controller = new AbortController();
   const responses: Pwf3Frame[] = [];
   const session = {
-    peer: "hop", sessionBindingId: Buffer.alloc(32), signal: controller.signal, scopes: 8191n, features: 15n,
+    peer: "hop", sessionBindingId: Buffer.alloc(32), signal: controller.signal, scopes: 8191n, receiveScopes: 8191n, features: 15n,
     profiles: new Map([[1, 1], [3, 1]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
   } as unknown as Session;
   carrier.adaptClient!(session, { onEnvelope: vi.fn() });

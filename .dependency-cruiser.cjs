@@ -1,6 +1,26 @@
 module.exports = {
   forbidden: [
     {
+      name: "script-guest-and-wire-are-self-contained",
+      severity: "error",
+      comment: "Guest code and the wire decoder must not depend on privileged modules.",
+      from: { path: "^apps/desktop/src/main/scripts/script-(guest|bridge)\\.ts$" },
+      to: {},
+    },
+    {
+      name: "script-executor-is-isolated",
+      severity: "error",
+      comment: "The executor owns QuickJS and the guest bootstrap only. All operations go through the owner.",
+      from: { path: "^apps/desktop/src/main/scripts/script-executor\\.ts$" },
+      to: { pathNot: "^(?:apps/desktop/src/main/scripts/script-guest\\.ts$|(?:node:)?worker_threads$|.*node_modules/(?:quickjs-emscripten-core|@jitl/quickjs-singlefile-mjs-release-sync)/)" },
+    },
+    {
+      name: "script-host-has-no-native-execution-fallback",
+      severity: "error",
+      from: { path: "^apps/desktop/src/main/scripts/" },
+      to: { path: "^(?:node:)?(?:vm|child_process|module)$" },
+    },
+    {
       name: "desktop-owner-does-not-import-shell",
       severity: "error",
       comment: "Desktop owners depend on owner-defined host ports. index.ts is the thin Electron entry, outside the owner layer.",

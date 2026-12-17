@@ -4989,7 +4989,8 @@ export type ThreadCodexInvalidIdRecovery = {
  * `readThread` reconciliation and app restart — Codex does not persist a
  * failure marker in its own transcript, so we keep our own.
  */
-export type ThreadTurnFailure = {
+export type ThreadTurnFailure = Pick<import("../turn-error").ThreadTurnError,
+  "errorCode" | "codexErrorInfo" | "httpStatusCode"> & {
   /** Stable id, used as a React key + dedupe handle. */
   id: string;
   /**

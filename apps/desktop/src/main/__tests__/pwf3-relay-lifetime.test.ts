@@ -1,5 +1,6 @@
 import { getEventListeners } from "node:events";
 import { expect, it } from "vitest";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { StreamRelay } from "../federation/pwf3-stream-relay";
@@ -19,7 +20,7 @@ async function replay(steps: Step[], tcp: boolean) {
   const outstanding = new Set<number>();
   const setup: Promise<boolean>[] = [];
   const leg = (peer: string, signal: AbortSignal) => ({
-    peer, signal, features: 128n, scopes: 192n, streamSignal: () => signal,
+    peer, signal, features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 192n, streamSignal: () => signal,
     send() {}, allocateRpcId: () => ++serial,
     request(value: number, _method: string, _ms: number, _params: unknown, aborted: AbortSignal) {
       rpc = value;
@@ -41,7 +42,8 @@ async function replay(steps: Step[], tcp: boolean) {
         caller = new AbortController();
         expected = true;
         setup.push(relay.handle(from, { lane: 2, flags: 0, frameType: 1, streamId: id,
-          payload: fields(tcp ? "relay.tcp" : "relay.pty", 5000, tuple("D", ["B", "A"], 0x40000000 + id)) }, caller.signal));
+          payload: encodeCbor(tuple(tcp ? "relay.tcp" : "relay.pty", 5000, tuple(0x40000000 + id),
+            undefined, tuple("D", ["B", "A"], tcp ? 128 : 64))) }, caller.signal));
       } else if (step === "reset" && id) {
         await relay.forward(from, { ...data, streamId: 0x40000000 + id });
         expected = false;
@@ -50,7 +52,7 @@ async function replay(steps: Step[], tcp: boolean) {
         expected = false;
       } else if (step === "reply" && expected) {
         outstanding.delete(rpc);
-        await relay.handle(next, { lane: 2, flags: 0, frameType: 2, streamId: rpc, payload: fields(0x40000000 + id) }, outbound.signal);
+        await relay.handle(next, { lane: 2, flags: 0, frameType: 2, streamId: rpc, payload: fields(tuple(0x40000000 + id)) }, outbound.signal);
         await relay.forward(from, { ...data, streamId: 0x40000000 + id });
         expected = false;
       } else if (step === "close") {

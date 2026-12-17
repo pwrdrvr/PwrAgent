@@ -66,11 +66,20 @@ async function replay(commands: Command[]) {
           if (read.owner === owner && !suspended) {
             if (newest?.owner === owner && newest.acceptedAt > read.startedAt) {
               expect(result.current.error, label).toBe(previousError);
-            } else if (!read.quota || visible?.owner !== owner) visible = undefined;
+            } else {
+              expect(result.current.error, label).toBe(`Owner request ${step} failed`);
+              if (!read.quota || visible?.owner !== owner) visible = undefined;
+            }
           }
         } else {
           const { fetchedAt } = command;
           const label = `${read.owner}:${fetchedAt}`;
+          // Resolving a dirty read starts its follow-up before act returns.
+          // The follow-up starts after this response has been accepted.
+          if (read.owner === owner && !suspended && (newest?.owner !== owner || fetchedAt >= newest.fetchedAt)) {
+            newest = { owner, fetchedAt, acceptedAt: ++settled };
+            visible = newest;
+          }
           await act(async () => {
             read.result.resolve({
               fetchedAt,
@@ -84,10 +93,6 @@ async function replay(commands: Command[]) {
               }],
             });
           });
-          if (read.owner === owner && !suspended && (newest?.owner !== owner || fetchedAt >= newest.fetchedAt)) {
-            newest = { owner, fetchedAt, acceptedAt: ++settled };
-            visible = newest;
-          }
         }
       }
       const shown = result.current.backends[0]?.label;
@@ -115,6 +120,13 @@ describe("Antigravity owner quota sequences", () => {
 
   it("keeps a completed quota snapshot when an older request fails", async () => {
     await replay([{ kind: "gesture" }, { kind: "complete", pick: 1, fetchedAt: 2 }, { kind: "fail", pick: 0 }]);
+  });
+
+  it("reports a failed follow-up read started after the returning owner's snapshot settled", async () => {
+    await replay([
+      { kind: "switch", owner: "b" }, { kind: "switch", owner: "a" },
+      { kind: "complete", pick: 0, fetchedAt: 0 }, { kind: "fail", pick: 1 },
+    ]);
   });
 
   it("matches the current owner's latest settled response during interleaved gestures", async () => {

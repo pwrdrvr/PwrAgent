@@ -1,3 +1,6 @@
+import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
+import type { SavingsRequest } from "@pwragent/shared/automation-savings";
+import { WorkflowSetupStore, workflowScope as scope } from "./workflow-setup-store";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +12,18 @@ import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const WORKFLOW_GRAPH_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS workflow_setup_history (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    version INTEGER NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL, file TEXT NOT NULL,
+    PRIMARY KEY (scope, slug, revision)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS workflow_bindings (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    next_at INTEGER, turn_id TEXT, delivered INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (scope, slug)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS workflow_due ON workflow_bindings(next_at) WHERE next_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS workflow_events ON workflow_bindings(scope, turn_id) WHERE turn_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS workflow_graph_versions (
     slug TEXT NOT NULL, version INTEGER NOT NULL, id TEXT NOT NULL, file TEXT NOT NULL,
     PRIMARY KEY (slug, version), UNIQUE (id, version)
@@ -18,16 +33,13 @@ export const WORKFLOW_GRAPH_SCHEMA = `
     revision INTEGER NOT NULL, active INTEGER NOT NULL, summary TEXT NOT NULL, checkpoint TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS workflow_graph_history ON workflow_graph_runs(scope, seq);
+  CREATE INDEX IF NOT EXISTS workflow_graph_slug_history ON workflow_graph_runs(scope, json_extract(summary, '$.slug'), seq);
   CREATE INDEX IF NOT EXISTS workflow_graph_active ON workflow_graph_runs(active) WHERE active = 1;
   CREATE TABLE IF NOT EXISTS workflow_graph_steps (
     run TEXT NOT NULL, seq INTEGER NOT NULL, status TEXT NOT NULL, metadata TEXT NOT NULL,
     PRIMARY KEY (run, seq)
   ) WITHOUT ROWID;
 `;
-
-function scope({ backend, threadId }: WorkflowActor) {
-  return JSON.stringify([backend, threadId]);
-}
 
 type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
 
@@ -40,11 +52,24 @@ export class WorkflowGraphStore implements WorkflowStore {
   // separately from the mutable stack, including across a recovery claim.
   private readonly committed = new WeakMap<WorkflowRun, Set<string>>();
 
+  readonly setup: WorkflowSetupStore;
+
   constructor(
     private readonly state: StateDb,
     private readonly directory: string,
     private readonly builtins: readonly WorkflowGraph[],
-  ) {}
+  ) {
+    this.setup = new WorkflowSetupStore(state, {
+      write: value => this.write(value), read: key => this.read(key), remove: key => this.remove(key),
+    });
+  }
+
+  versions(slug: string) {
+    const builtin = this.builtins.find(g => g.slug === slug);
+    if (builtin) return [builtin.version];
+    return (this.state.raw.prepare("SELECT version FROM workflow_graph_versions WHERE slug = ? ORDER BY version DESC")
+      .all(slug) as { version: number }[]).map(row => row.version);
+  }
 
   // Install an immutable, opaque file before committing its pointer. Neither a
   // slug nor a tool-supplied path participates in resolving a file name.
@@ -94,9 +119,11 @@ export class WorkflowGraphStore implements WorkflowStore {
   get(slug: string, version?: number) {
     const builtin = this.builtins.find((g) => g.slug === slug && (!version || g.version === version));
     if (builtin) return structuredClone(builtin);
-    const row = this.state.raw.prepare(`
-      SELECT file FROM workflow_graph_versions WHERE slug = ? AND (? IS NULL OR version = ?) ORDER BY version DESC LIMIT 1
-    `).get(slug, version ?? null, version ?? null) as { file: string } | undefined;
+    const db = this.state.raw;
+    const row = (version === undefined
+      ? db.prepare("SELECT file FROM workflow_graph_versions WHERE slug = ? ORDER BY version DESC LIMIT 1").get(slug)
+      : db.prepare("SELECT file FROM workflow_graph_versions WHERE slug = ? AND version = ?").get(slug, version)
+    ) as { file: string } | undefined;
     if (!row) throw new Error("Unknown workflow version");
     return validateWorkflowGraph(this.read(row.file));
   }
@@ -143,9 +170,13 @@ export class WorkflowGraphStore implements WorkflowStore {
         for (const step of completed) {
           for (const index of step.accounting?.keys() ?? []) this.recordReceipt(run, step, index);
         }
-        if (steps.length) {
+        // Failed and cancelled frames still own their in-flight steps. Their
+        // original dispatch checkpoints predate admission of any child turns.
+        if (completed.length) {
           const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);
-          for (const step of steps) saveStep.run(run.id, step.seq, step.status, JSON.stringify(step));
+          for (const step of completed) {
+            saveStep.run(run.id, step.seq, steps.length ? step.status : run.status, JSON.stringify(step));
+          }
         } else if (!active) {
           db.prepare(`UPDATE workflow_graph_steps SET status = ? WHERE run = ? AND status IN ('running', 'approval', 'waiting')`)
             .run(run.status, run.id);
@@ -234,14 +265,48 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
-  runs(actor: WorkflowActor, id?: string) {
+  runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular"): {
+    runs: WorkflowSummary[]; steps?: WorkflowStep[]; spend?: ReturnType<typeof workflowSpend>;
+  } {
     const db = this.state.raw;
-    const rows = db.prepare(`SELECT summary FROM workflow_graph_runs WHERE scope = ?
-      AND (? IS NULL OR id = ?) ORDER BY seq DESC LIMIT 100`).all(scope(actor), id ?? null, id ?? null) as { summary: string }[];
-    const runs = rows.map(({ summary }) => JSON.parse(summary) as WorkflowSummary);
-    if (!id || !runs.length) return { runs };
-    const steps = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? ORDER BY seq DESC LIMIT 100")
-      .all(id) as { metadata: string; status: string }[];
-    return { runs, steps: steps.map(({ metadata, status }) => ({ ...JSON.parse(metadata), status })) };
+    if (id === undefined) {
+      const rows = (slug === undefined
+        ? db.prepare("SELECT summary FROM workflow_graph_runs WHERE scope = ? ORDER BY seq DESC LIMIT 100").all(scope(actor))
+        : db.prepare(`SELECT summary FROM workflow_graph_runs WHERE scope = ?
+          AND json_extract(summary, '$.slug') = ? ORDER BY seq DESC LIMIT 100`).all(scope(actor), slug)
+      ) as { summary: string }[];
+      return { runs: rows.map(row => JSON.parse(row.summary) as WorkflowSummary) };
+    }
+    // Another owner can finish the run between the summary and its receipts.
+    return db.transaction(() => this.runDetail(scope(actor), id, slug, baseline)).deferred();
+  }
+
+  private runDetail(owner: string, id: string, slug: string | undefined, baseline: SavingsRequest["baseline"]) {
+    const db = this.state.raw;
+    const row = db.prepare("SELECT summary FROM workflow_graph_runs WHERE id = ? AND scope = ?")
+      .get(id, owner) as { summary: string } | undefined;
+    if (!row) return { runs: [] };
+    const summary = JSON.parse(row.summary) as WorkflowSummary;
+    if (slug !== undefined && summary.slug !== slug) return { runs: [] };
+    const rows = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? ORDER BY seq DESC LIMIT 100")
+      .all(id) as { metadata: string; status: WorkflowStep["status"] }[];
+    const steps = rows.map(({ metadata, status }) => ({ ...(JSON.parse(metadata) as WorkflowStep), status }));
+    const events = this.savings().workflowReceipts(id);
+    // A turn can be admitted after the dispatch checkpoint, even if the
+    // owner never writes a terminal step. Merge by numeric fan-out position.
+    const bySeq = new Map(steps.map(step => [step.seq, step]));
+    const prefix = "workflow:" + id + ":";
+    for (const event of events) {
+      const [seq, index] = event.id.slice(prefix.length).split(":").map(Number);
+      const step = bySeq.get(seq);
+      if (!step || !Number.isSafeInteger(index) || index < 0 || index >= 256) continue;
+      const { backend, threadId, turnId, units, measuredMicros, estimatedMicros, tokens } = event;
+      const accounting = step.accounting ??= [];
+      const turn = backend && threadId && turnId ? { backend, threadId, turnId } : accounting[index]?.turn;
+      accounting[index] = { units, measuredMicros, estimatedMicros, tokens, turn };
+    }
+    // Some sibling receipts may not have arrived or may have expired.
+    for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);
+    return { runs: [summary], steps, spend: events.length ? workflowSpend(events, baseline) : undefined };
   }
 }

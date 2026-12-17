@@ -35,6 +35,8 @@ import type {
   AgentToolDispatchResult,
 } from "./agent-tool-definition.js";
 import { agentToolFailure, agentToolSuccess } from "./agent-tool-definition.js";
+import { localMemberRole } from "../member-containment";
+import { getOptionalOwnerHostServices } from "../owner-host";
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { buildInitialContinueAfterInputSchema } from "./continue-after-schema.js";
 import type {
@@ -79,6 +81,7 @@ const CLAIM_GUIDANCE = [
 ].join(" ");
 
 type ThreadTodoToolContext = {
+  draftsOnly?: boolean;
   turnId?: string;
   backend: AppServerBackendKind;
   threadId: string;
@@ -149,15 +152,50 @@ export function isPwrAgentThreadTodoToolName(
   return (PWRAGENT_THREAD_TODO_OPERATION_NAMES as readonly string[]).includes(tool);
 }
 
+const textField = { type: "string" };
+const checklist = { type: "array", items: textField };
+const draftFields = { title: textField, detail: textField, key: textField, items: checklist, prerequisites: checklist };
+const proposalFields = { type: { type: "string", enum: ["start_thread"] }, prompt: textField, title: textField };
+const containedFields = {
+  add_todo: {
+    ...draftFields,
+    action: { type: "object", additionalProperties: false, properties: proposalFields, required: ["type", "prompt"] },
+  },
+  update_todo: { ...draftFields, id: textField, check: checklist, uncheck: checklist, prompt: textField },
+  list_todos: { status: { type: "string", enum: ["open", "done", "dismissed", "all"] } },
+  resolve_todo: {
+    id: textField, key: textField, status: { type: "string", enum: ["done", "dismissed"] },
+    allowOpenItems: { type: "boolean" },
+  },
+} satisfies Record<PwrAgentThreadTodoOperationName, Record<string, unknown>>;
+
+function containedCards(): boolean {
+  return !!getOptionalOwnerHostServices() && localMemberRole() === "contained";
+}
+
+function acceptsDraft(operation: PwrAgentThreadTodoOperationName, args: Record<string, unknown>): boolean {
+  if (Object.keys(args).some((key) => !Object.hasOwn(containedFields[operation], key))) return false;
+  const action = args.action;
+  return action === undefined || (operation === "add_todo" && !!action && typeof action === "object"
+    && !Array.isArray(action) && "type" in action && action.type === "start_thread"
+    && Object.keys(action).every((key) => Object.hasOwn(proposalFields, key)));
+}
+
 export function buildPwrAgentThreadTodoToolDefinitions(
   handler: PwrAgentThreadTodoHandler | undefined,
 ): AgentToolDefinition<PwrAgentThreadTodoOperationName>[] {
+  const restricted = containedCards();
   return PWRAGENT_THREAD_TODO_OPERATION_NAMES.map((operation) => ({
     namespace: PWRAGENT_TOOL_NAMESPACE,
     name: operation,
     annotations: { readOnlyHint: operation === "list_todos" },
-    description: descriptionForOperation(operation),
-    inputSchema: inputSchemaForOperation(operation),
+    description: restricted
+      ? `${operation} for this thread only. Use id or key for updates and resolution. A start_thread prompt is a proposal only. Only the operator can choose a destination and launch it.`
+      : descriptionForOperation(operation),
+    inputSchema: restricted ? {
+      type: "object", additionalProperties: false, properties: containedFields[operation],
+      ...(operation === "add_todo" ? { required: ["title"] } : {}),
+    } : inputSchemaForOperation(operation),
     deferLoading: false,
     dispatch: async (args, context): Promise<AgentToolDispatchResult> => {
       if (!handler) {
@@ -167,7 +205,12 @@ export function buildPwrAgentThreadTodoToolDefinitions(
         });
       }
       try {
-        return await dispatchOperation(operation, args, context, handler);
+        // A live session can still hold the full catalog after a role change.
+        const draftsOnly = containedCards();
+        if (draftsOnly && (!context.threadId?.trim() || !acceptsDraft(operation, args))) {
+          return agentToolFailure({ code: "invalid_arguments", message: "Only this thread’s reminders, checklists and start_thread drafts are allowed." });
+        }
+        return await dispatchOperation(operation, args, context, handler, draftsOnly);
       } catch (error) {
         if (error instanceof ThreadTodoError) {
           return agentToolFailure({ code: error.code, message: error.message });
@@ -240,8 +283,10 @@ async function dispatchOperation(
   args: Record<string, unknown>,
   callContext: AgentToolCallContext,
   handler: PwrAgentThreadTodoHandler,
+  draftsOnly: boolean,
 ): Promise<AgentToolDispatchResult> {
   const context = {
+    ...(draftsOnly ? { draftsOnly: true } : {}),
     backend: callContext.backend,
     threadId: callContext.threadId,
   };

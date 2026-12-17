@@ -78,7 +78,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
   try {
     await measure("script-register", "Publish one new script version", async () => {
       expect(await call("script_upsert", {
-        slug, source, capabilities: { tools: ["get_forge_status"], decisions: true, kv: true },
+        slug, scope: "agent", source, capabilities: { tools: ["get_forge_status"], decisions: true, kv: true },
       })).toMatchObject({ version: 1 });
     });
     await measure("script-idle", "List, read and dry-run without any durable write", async () => {
@@ -99,6 +99,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
       executionMode: "script", scriptSlug: slug, scriptInput: input,
       schedule: { kind: "interval", every: 5, unit: "minutes" },
     });
+    expect(store.getAutomation(automation.id)?.scriptScope).toBe("agent");
     const trigger = async () => {
       const { run } = await service.runNow({ automationId: automation.id });
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
@@ -144,15 +145,64 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
     expect(await call("script_test", { source, input, capabilities: { tools: ["get_forge_status"] } }))
       .toMatchObject({ status: "failed", error: expect.stringContaining("fixture") });
     expect(forge).toHaveBeenCalledTimes(3);
-    await call("script_upsert", { slug, source: "export default function(){ return 2 }" });
+    await call("script_upsert", { slug, scope: "agent", source: "export default function(){ return 2 }" });
     await service.update({ automationId: automation.id, executionMode: "script", name: "Renamed" });
     expect(store.getAutomation(automation.id)?.scriptRevision).toBe(automation.scriptRevision);
     expect((await trigger()).run.status).toBe("failed");
-    await measure("script-delete", "Retire one active version", () => call("script_delete", { slug }));
+    await measure("script-delete", "Retire one active version", () => call("script_delete", { slug, scope: "agent" }));
     for (const budget of budgets) expectSqliteWriteBudget(budget);
   } finally {
     unregister();
     service.dispose();
+    await server.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
+  }
+});
+
+it("quarantines a missing catalog operation across automation timeout overrides and direct runs", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-quarantine-");
+  vi.stubEnv("PWRAGENT_HOME", tempDir);
+  const db = StateDb.open(dbPath);
+  const actor = { backend: "codex" as const, threadId: "author", turnId: "turn", transport: "mcp" as const };
+  const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+  const forge = vi.fn();
+  const authorize = vi.fn(() => null);
+  const catalogs = resolveAgentToolCatalogs({ forgeReadHandler: forge });
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => catalogs, resolveCallContext: () => actor, authorizeToolCall: authorize,
+  });
+  const callScriptTool = vi.fn(server.callFromScript.bind(server));
+  const host = {
+    resolveThreadFileAccessRoots: async () => [tempDir],
+    resolveAgentCallerExecutionMode: async () => "default",
+    getThreadAgentMetadata: async () => ({}),
+    callScriptTool,
+  } as unknown as DesktopBackendRegistry;
+  try {
+    const scripts = new ScriptService(host, registry);
+    const slug = "unknown-message";
+    await scripts.handle("script_upsert", {
+      slug, capabilities: { tools: ["invented_message", "get_forge_status"] },
+      source: `export default async function(ctx) {
+        try { await ctx.tools.invented_message({}); } catch {}
+        return ctx.tools.get_forge_status({});
+      }`,
+    }, actor);
+    const binding = await scripts.bind(actor, { executionMode: "script", scriptSlug: slug });
+    const record = new AutomationStore(db).createAutomation({
+      ...binding, backend: actor.backend, threadId: actor.threadId, name: "Check", taskPrompt: "",
+      schedule: { kind: "interval", every: 5, unit: "minutes" },
+    });
+    expect(await scripts.automate({ ...record, runTimeoutMs: 5000 }, new AbortController().signal))
+      .toMatchObject({ status: "failed", error: expect.stringContaining("UNKNOWN_OPERATION") });
+    expect(await new ScriptService(host, registry).handle("script_run", { slug }, actor))
+      .toMatchObject({ status: "failed", error: expect.stringContaining("quarantined") });
+    expect(callScriptTool).toHaveBeenCalledOnce();
+    expect(authorize).not.toHaveBeenCalled();
+    expect(forge).not.toHaveBeenCalled();
+  } finally {
     await server.close();
     db.close();
     removeTempStateDbDir(tempDir);

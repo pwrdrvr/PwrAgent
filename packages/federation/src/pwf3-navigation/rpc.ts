@@ -28,14 +28,14 @@ export interface CollectionRoute {
 export function outgoingRoute(session: Session, route?: CollectionRoute) {
   if (route) return {
     destination: route.target, path: route.path,
-    effectiveScopeMask: (route.effectiveScopeMask ?? session.scopes) & session.scopes,
+    effectiveScopeMask: (route.effectiveScopeMask ?? session.peerReceiveScopes) & session.peerReceiveScopes,
   };
 }
 
 export function incomingRoute(session: Session, value: DetCbor | undefined, required: bigint) {
   if (value === undefined) return;
   const route = decodeValue(routeSchema, value);
-  const effectiveScopeMask = route.effectiveScopeMask & session.scopes & (session.profiles?.get(5) ? 8191n : ~16n);
+  const effectiveScopeMask = route.effectiveScopeMask & session.receiveScopes & (session.profiles?.get(5) ? 8191n : ~16n);
   if (route.delegatedCaller !== undefined || (effectiveScopeMask & required) !== required) {
     throw Object.assign(new Error("Denied route"), { code: E.ERR_SCOPE_DENIED });
   }
@@ -43,6 +43,14 @@ export function incomingRoute(session: Session, value: DetCbor | undefined, requ
 }
 
 export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
+
+// Only registered projections with a replay cursor use collection.read.
+// Preserve the inventory adapter for callers using scalar resume sequences.
+export function registeredProjection({ collection_id: id, scope_params: scope }: CollectionRead) {
+  if (!(scope instanceof Map)) return false;
+  return (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
+    || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
+}
 
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {
@@ -73,12 +81,13 @@ export class CollectionRpc {
       signal.addEventListener("abort", cancel, { once: true });
       try {
         const params = requestMap(negotiated(session, request));
-        // Directory discovery retains the existing relay contract until its own migration.
-        if (route && request.collection_id === Id.PEER_DIRECTORY) {
+        if (registeredProjection(request)) {
+          session.request(id, "collection.read", budget, params, signal, outgoingRoute(session, route));
+        } else if (route) {
           params.set(9, route.target);
           params.set(10, route.path);
           session.request(id, "relay.collection.read", budget, params, signal);
-        } else session.request(id, "collection.read", budget, params, signal, outgoingRoute(session, route));
+        } else session.request(id, "navigation.read", budget, params, signal);
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -110,23 +119,24 @@ export class CollectionRpc {
     }
     const envelope = body(payload);
     const oldRelay = envelope.get(1) === "relay.collection.read";
-    if (!oldRelay && envelope.get(1) !== "collection.read") return false;
+    const native = envelope.get(1) === "collection.read";
+    if (!oldRelay && !native && envelope.get(1) !== "navigation.read") return false;
     let result: Result;
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;
     try {
       request = negotiated(session, readRequest(envelope.get(3)));
-      const code = denied(session, request.collection_id);
+      const code = denied(session, request.collection_id, session.receiveScopes);
       const capture = (bytes: Uint8Array) => { page = bytes; };
       const params = record(envelope.get(3));
       const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
       if (code) result = failure(code);
-      else if ((oldRelay && (envelope.has(5) || scopedList || request.collection_id === Id.THREAD_QUEUE))
+      else if (native !== registeredProjection(request) || (!native && envelope.has(5))
         || [...params.keys()].some(k => k < 1 || k > (oldRelay ? 10 : 8))) result = failure(E.ERR_INVALID_REQUEST);
       else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else {
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
-        const route = incomingRoute(session, oldRelay ? tuple(params.get(9), params.get(10), session.scopes)
+        const route = incomingRoute(session, oldRelay ? tuple(params.get(9), params.get(10), session.receiveScopes)
           : envelope.get(5), collectionRule(request.collection_id)![0]);
         result = !route ? await read(request, signal, capture)
           : relay ? await relay(route, uint(envelope.get(2)), request, signal, capture)
@@ -134,7 +144,7 @@ export class CollectionRpc {
       }
       if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
         && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
-      const revoked = denied(session, request.collection_id);
+      const revoked = denied(session, request.collection_id, session.receiveScopes);
       if (revoked) result = failure(revoked);
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"

@@ -46,7 +46,7 @@ async function replay(phase: string, event: "revoke" | "storage" | "close") {
       commit: async signal => { step("commit"); signal.throwIfAborted(); },
     };
   });
-  const common = { features: 0n, scopes: sender.scopes, profiles: new Map(), now: () => performance.now() };
+  const common = { features: 256n, scopes: sender.scopes, profiles: new Map([[10, 1]]), now: () => performance.now() };
   const server: Session = new Session(port(() => client), {
     ...common, identity: receiver, pins: () => [sender],
     async handle(frame, signal, session) {

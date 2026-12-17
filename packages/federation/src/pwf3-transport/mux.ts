@@ -12,6 +12,12 @@ export function unwrap<T>(result: Pwf3IpcResult<T>): T {
 const streamLimit = 512 * 1024;
 const connectionLimit = 8 * streamLimit;
 
+// RFC §11.3 reserves the upper ID range for relay bindings. Even IDs
+// belong to calls opened by the responder, including data in both directions.
+export function reverseRelay(streamId: number) {
+  return streamId >= 0x40000000 && streamId % 2 === 0;
+}
+
 export class Credit {
   private total = 0;
   private lanes = new Map<number, number>();
@@ -43,6 +49,50 @@ export class Credit {
     if (next) this.streams.set(key, next);
     else this.streams.delete(key);
     this.changed?.(lane, stream, bytes);
+  }
+}
+
+interface Update {
+  lane: number;
+  stream: number;
+  delta: number;
+  ready: boolean;
+}
+
+// A drained stream makes its tail ready immediately. While the carrier is
+// busy, fold further consumption into that same update until the threshold.
+export class ConsumedCredit {
+  private readonly pending = new Map<string, Update>();
+  private readonly ready = new Queue<Update>();
+  private count = 0;
+
+  consume(lane: number, stream: number, size: number, flush: boolean) {
+    const key = lane + "/" + stream;
+    let update = this.pending.get(key);
+    if (!update) {
+      if (this.count >= 4096) throw flow;
+      update = { lane, stream, delta: 0, ready: false };
+      this.pending.set(key, update);
+      this.count++;
+    }
+    update.delta += size;
+    const full = update.delta >= Math.min(streamLimit / 2, 32 * 1024);
+    if (full) this.pending.delete(key);
+    if (!update.ready && (full || flush)) {
+      update.ready = true;
+      this.ready.append(update);
+    }
+  }
+
+  take() {
+    const head = this.ready.first;
+    if (!head) return;
+    this.ready.remove(head);
+    this.count--;
+    const update = head.value;
+    const key = update.lane + "/" + update.stream;
+    if (this.pending.get(key) === update) this.pending.delete(key);
+    return update;
   }
 }
 
@@ -213,10 +263,27 @@ export class Mux {
     return true;
   }
 
-  discardRevoked(lost: bigint) {
+  cancelReply(streamId: number) {
+    const stream = this.lanes[2]!.streams.get(streamId);
+    if (!stream) return;
+    for (let link = stream.items.first; link; link = link.next) {
+      // A crossed request and its cancellation belong to the opposite caller.
+      const type = link.value.frame.frameType;
+      if (type === 2 || type === 5) this.remove(stream, link).complete?.(false);
+    }
+  }
+
+  discardRevoked(lost: bigint, local?: boolean, transfer = true) {
     for (const lane of order) {
       for (const stream of this.lanes[lane]!.streams.values()) {
         for (let link = stream.items.first; link; link = link.next) {
+          const { frameType, streamId } = link.value.frame;
+          const forward = !(lane === 4 && reverseRelay(streamId));
+          if (local !== undefined) {
+            if (lane === 2 && local !== (frameType !== 1)) continue;
+            if (lane === 3 && local !== (frameType === 1 || frameType === 3)) continue;
+            if (lane >= 4 && transfer !== forward) continue;
+          }
           if (link.value.required & lost) this.remove(stream, link).complete?.(false);
         }
       }

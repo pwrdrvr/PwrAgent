@@ -7,3 +7,6 @@ import { resolveActiveProfileDir } from "../profile";
 export function workflowGraphStorage(builtins: WorkflowGraph[]) {
   return new WorkflowGraphStore(getAppStateDb(), path.join(resolveActiveProfileDir(), "workflow-graphs"), builtins);
 }
+
+export type { WorkflowGraphStore };
+export type { WorkflowDelivery } from "@pwragent/sqlite-storage/workflow-setup-store";

@@ -341,6 +341,8 @@ export type ContinueThreadEnvironmentStartupResponse = Pick<
 >;
 
 export type StartTurnResponse = {
+  /** Accepted, but failed before dispatch returned. */
+  turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   turnId: string;

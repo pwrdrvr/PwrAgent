@@ -34,6 +34,7 @@ import {
   rememberCollapsedDirectoryWithPinnedThread,
   createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
+import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import { PWRAGENT_TOOL_SEARCH, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import fc from "fast-check";
@@ -8322,6 +8323,12 @@ describe("DesktopBackendRegistry", () => {
       backend: "codex",
       threadId,
       turnId: "turn-failed-before-response",
+      turnError: {
+        turnId: "turn-failed-before-response",
+        category: "error",
+        message: expect.stringContaining("invalid_id_prefix"),
+        occurredAt: expect.any(Number),
+      },
     });
     await waitForCondition(() => codexClient.startTurnCallCount === 2);
 
@@ -12229,6 +12236,97 @@ command = "pnpm dev"
     expect(codexClient.startTurnCallCount).toBe(1);
 
     await registry.close();
+  });
+
+  it.each(["response", "notification"] as const)("settles a terminal start once with %s first", async (first) => {
+    const threadId = "early-failure";
+    const turnId = "failed-turn";
+    const turn = { id: turnId, status: "failed" as const, error: { message: "Refused", codexErrorInfo: "cyberPolicy" } };
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    const failures: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "turn/failed") failures.push(notification.params.turnId ?? "missing");
+    });
+    const notify = () => codexClient.emit({ method: "turn/failed", params: { threadId, turnId, turn } });
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      if (first === "notification") await notify();
+      const request = params as Parameters<import("../app-server/backend-registry-types").BackendClient["startTurn"]>[0];
+      request.onTerminalResult?.({ threadId, turn });
+      return { threadId, turnId };
+    });
+    const result = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Start" }] });
+    expect(result.turnError?.category).toBe("refusal");
+    const state = registryModules(registry).turnState;
+    expect.soft(state.hasRetry(threadId)).toBe(false);
+    expect.soft(state.hasStartReservation(threadId)).toBe(false);
+    expect.soft(registry.getActiveTurnForThread(result)).toBeUndefined();
+    if (first === "response") await notify();
+    expect(failures).toEqual([turnId]);
+  });
+
+  it("keeps rejected placeholder errors scoped to one admission", async () => {
+    const threadId = "placeholder";
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    vi.spyOn(codexClient, "startTurn").mockRejectedValueOnce(new Error("first rejected"))
+      .mockResolvedValueOnce({ threadId, turnId: `pending:${threadId}` });
+    const start = () => registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Start" }] });
+    await expect(start()).rejects.toThrow("first rejected");
+    expect((await start()).turnError).toBeUndefined();
+  });
+
+  it.each([
+    { display: true, replayMessage: "", savedCode: "cyberPolicy" },
+    { display: false, replayMessage: "Provider refused", savedCode: "cyberPolicy" },
+    { display: false, replayMessage: "", savedCode: undefined },
+  ])("combines failure fields on display=$display with replay '$replayMessage' and saved code $savedCode",
+    async ({ display, replayMessage, savedCode }) => {
+      const turnId = "refused";
+      const error = threadTurnError(turnId, {
+        message: replayMessage, codexErrorInfo: savedCode ? undefined : "cyberPolicy",
+      }, 1000);
+      const codexClient = new MockBackendClient({ replay: {
+        entries: [turnFailureEntry(error)], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+      } });
+      const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock({ overlays: {
+        "codex:child": { backend: "codex", threadId: "child", extraLinkedDirectories: [], turnFailureLog: [
+          { id: "log", turnId, occurredAt: 1000, error: "Saved refusal", codexErrorInfo: savedCode },
+        ] },
+      } }) });
+      onTestFinished(() => registry.close());
+      const result = await registry.readThread({ backend: "codex", threadId: "child",
+        ...(display ? { display: { resource: "transcript" as const } } : {}),
+      });
+      const message = replayMessage || "Saved refusal";
+      expect(result.replay.entries).toMatchObject([{ turn: { error: {
+        turnId, message, category: "refusal", codexErrorInfo: "cyberPolicy", errorCode: "cyberPolicy",
+      } }, details: [{ label: message }] }]);
+    });
+
+  it("pages overlay-only failures exactly once including between provider pages", async () => {
+    const page = (time: number): AppServerThreadReplay => ({
+      messages: [], entries: [{ type: "message", role: "user", text: "hello", id: String(time), createdAt: time }],
+      pagination: { supportsPagination: true, hasPreviousPage: time > 10, ...(time > 10 ? { previousCursor: "older" } : {}) },
+    });
+    const codexClient = new MockBackendClient({ readThreadReplays: [page(30), page(10)] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock({ overlays: {
+      "codex:child": { backend: "codex", threadId: "child", extraLinkedDirectories: [],
+        turnFailureLog: [5, 20, 35].map((occurredAt) => ({
+          id: String(occurredAt), turnId: String(occurredAt), occurredAt, error: "Failed before first item",
+        })),
+      },
+    } }) });
+    onTestFinished(() => registry.close());
+    const read = async (before?: string) => (await registry.readThread({ backend: "codex", threadId: "child", before })).replay;
+    const recent = await read();
+    const older = await read(recent.pagination.previousCursor);
+    expect(codexClient.readThreadCalls.at(-1)?.before).toBe("older");
+    expect([...older.entries, ...recent.entries].map((entry) => entry.id)).toEqual([
+      "turn-failed:5", "10", "turn-failed:20", "30", "turn-failed:35",
+    ]);
   });
 
   it("clears Codex start reservations after startTurn fails", async () => {

@@ -17,7 +17,11 @@ function identity(id) {
 }
 
 function frame(lane, type, value, padding = 0) {
-  const payload = encodeBytes(tuple(value, new Uint8Array(padding)));
+  return message(lane, type, value, new Uint8Array(padding));
+}
+
+function message(lane, type, ...values) {
+  const payload = encodeBytes(tuple(...values));
   const header = Buffer.alloc(16);
   header.writeUInt32BE(PWF3_MAGIC);
   header.set([3, lane, 0, type], 4);
@@ -25,7 +29,7 @@ function frame(lane, type, value, padding = 0) {
   return Buffer.concat([header, payload]);
 }
 
-async function connect() {
+async function handshake() {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
   const closed = vi.fn(), changed = vi.fn();
@@ -42,6 +46,7 @@ async function connect() {
     provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
     new AbortController().signal, changed, () => {});
   const init = decodeClientInit(await take());
+  expect(init.features).toBe(0x120n);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, init);
   deliver(encodeServerAccept(server.reply));
@@ -49,14 +54,36 @@ async function connect() {
     pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: 7n }] });
   const rx = new RecordCipher(session.c2s, "receive"), tx = new RecordCipher(session.s2c, "send");
   session.zeroize();
-  rx.receive(await take());
+  expect(rx.receive(await take())).toEqual(message(1, 11, 1, 0));
   function send(data, epoch = 1) {
     for (const record of tx.send(data, frame(1, 7, epoch))) deliver(record);
   }
+  return { changed, closed, sent, send, tx, rx, take, opening };
+}
+
+async function connect() {
+  const { changed, closed, sent, send, tx, rx, take, opening } = await handshake();
+  send(message(1, 11, 2, 7));
+  expect(rx.receive(await take())).toEqual(message(3, 2, 1, 1, null));
   send(frame(3, 3, 1));
   const viewer = await opening;
   return { changed, closed, sent, send, tx, rx, take, close() { viewer.close(); tx.zeroize(); rx.zeroize(); } };
 }
+
+it.each([
+  ["a premature subscription ACK", frame(3, 3, 1)],
+  ["a grant exceeding the signed selection", message(1, 11, 2, 15)],
+])("rejects %s without subscribing", async (_, first) => {
+  const peer = await handshake();
+  try {
+    peer.send(first);
+    await expect(peer.opening).rejects.toThrow("Could not authenticate computer");
+    expect(peer.sent).toHaveLength(0);
+  } finally {
+    peer.tx.zeroize();
+    peer.rx.zeroize();
+  }
+});
 
 it("returns feed credit in batches across increasing burst sizes", async () => {
   const peer = await connect();
@@ -102,8 +129,8 @@ it("interoperates with Node through hourly updates in both directions", async ()
 it("retains the partial frame across a count-based update", async () => {
   const peer = await connect();
   try {
-    // Subscription ACK + 62 invalidations + first fragment = 64 records.
-    for (const target of [20, 40, 62]) {
+    // SESSION_ROLE + subscription ACK + 61 invalidations + first fragment = 64 records.
+    for (const target of [20, 40, 61]) {
       const start = peer.changed.mock.calls.length;
       for (let i = start; i < target; i++) peer.send(frame(3, 1, 1));
       await vi.waitFor(() => expect(peer.changed).toHaveBeenCalledTimes(target), { interval: 1 });
@@ -112,6 +139,6 @@ it("retains the partial frame across a count-based update", async () => {
     peer.send(bytes.subarray(0, 65535));
     peer.send(bytes.subarray(65535));
     expect(peer.rx.receive(await peer.take())[7]).toBe(6);
-    expect(peer.changed).toHaveBeenCalledTimes(63);
+    expect(peer.changed).toHaveBeenCalledTimes(62);
   } finally { peer.close(); }
 });

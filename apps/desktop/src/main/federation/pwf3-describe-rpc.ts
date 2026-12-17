@@ -12,8 +12,8 @@ type Result = Pwf3IpcResult<DescribeResult>;
 export type RelayDescribe = (route: CollectionRoute, budget: number, request: DescribeRequest,
   signal: AbortSignal) => Promise<Result>;
 
-function denied(session: Session) {
-  if (!(session.scopes & 1n)) return E.ERR_SCOPE_DENIED;
+function denied(session: Session, scopes: bigint) {
+  if (!(scopes & 1n)) return E.ERR_SCOPE_DENIED;
   if (!session.profiles?.get(ProfileId.THREADS_CORE)) return E.ERR_PROFILE_UNSUPPORTED;
 }
 
@@ -27,7 +27,7 @@ export class DescribeRpc {
   }
 
   async read(request: DescribeRequest, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<Result> {
-    const code = denied(this.session);
+    const code = denied(this.session, this.session.peerReceiveScopes);
     if (code) return failure(code);
     if (this.session.signal.aborted) return failure(E.ERR_PEER_DISCONNECTED);
     if (signal.aborted) return failure(E.ERR_CANCELLED);
@@ -62,7 +62,7 @@ export class DescribeRpc {
         const payload = body(frame.payload);
         const value = decodeValue(detail, payload.get(1));
         const { backend, threadId } = call.request.thread;
-        const code = denied(this.session);
+        const code = denied(this.session, this.session.peerReceiveScopes);
         if (frame.frameType !== 2 || payload.size !== 1 || value.thread.backend !== backend
           || value.thread.threadId !== threadId) call.finish(failure());
         else call.finish(code ? failure(code) : { ok: true, value });
@@ -83,12 +83,12 @@ export class DescribeRpc {
     try {
       const request = decodeValue(describe, envelope.get(3));
       const route = incomingRoute(this.session, envelope.get(5), 1n);
-      const code = denied(this.session);
+      const code = denied(this.session, this.session.receiveScopes);
       if (code) result = failure(code);
       else if (!route) result = await serve(request);
       else if (relay) result = await relay(route, uint(envelope.get(2)), request, signal);
       else result = failure(E.ERR_SCOPE_DENIED);
-      const revoked = denied(this.session);
+      const revoked = denied(this.session, this.session.receiveScopes);
       if (revoked) result = failure(revoked);
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"

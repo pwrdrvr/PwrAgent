@@ -7864,6 +7864,24 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("preserves refusal codes on a cold systemError status read without fetching items", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "cold-failure";
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, status: { type: "systemError" } } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}::notLoaded`, {
+      data: [{ id: "turn", status: "failed", error: { message: "Request refused", codexErrorInfo: "cyberPolicy" } }],
+    });
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId, includeTurns: false, limit: 0 });
+      expect(replay).toMatchObject({ threadStatus: "systemError", entries: [], messages: [], lastError: {
+        turnId: "turn", errorCode: "cyberPolicy", category: "refusal", message: "Request refused",
+      } });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("hydrates paginated Codex transcripts through turn and item list requests", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 
@@ -12027,6 +12045,28 @@ describe("CodexAppServerClient", () => {
         } } },
       }]);
       expect(transport.sentMessages).toHaveLength(sent);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("preserves refusal codes in a terminal turn/start response and live completion", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "thread-2";
+    const turn = { id: "refused", status: "failed", error: { message: "Request refused", codex_error_info: "cyber_policy" } };
+    MockTransport.turnStartResult = { thread: { id: threadId }, turn };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      await client.getInitializeResult();
+      const onTerminalResult = vi.fn();
+      const seen: unknown[] = [];
+      client.onNotification((event) => { seen.push(event); });
+      await client.startTurn({ threadId, input: [{ type: "text", text: "Start" }], onTerminalResult });
+      const error = { message: turn.error.message, codexErrorInfo: "cyber_policy" };
+      expect.soft(onTerminalResult).toHaveBeenCalledWith({ threadId, turn: { id: turn.id, status: "failed", error } });
+      MockTransport.instances.at(-1)!.emitInbound({ method: "turn/completed", params: { threadId, turn } });
+      await vi.waitFor(() => expect(seen).toContainEqual(expect.objectContaining({ method: "turn/failed" })));
+      expect(seen.at(-1)).toMatchObject({ params: { turn: { error } } });
     } finally {
       await client.close();
     }

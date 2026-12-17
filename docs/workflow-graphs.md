@@ -27,6 +27,62 @@ A graph starts at its first node. Every port has one edge to another node or a n
 }
 ```
 
+### Setup and triggers
+
+A definition can declare a `setup` object. Keys name durable parameters. Each field
+has a label and a type. String limits count characters, number and integer limits
+are inclusive, and choice options are distinct strings. Reference types
+`agentRef`, `scriptRef` and `apiKeyRef` carry opaque identifiers only. Neither
+setup nor a graph grants Git access or resolves credentials. Keep credentials out
+of definitions, setup and trigger payloads.
+
+```json
+{
+  "setup": {
+    "enabled": { "type": "boolean", "label": "Inspect changes", "default": false },
+    "limit": { "type": "integer", "label": "Batch size", "required": true, "min": 1, "max": 30 },
+    "lane": { "type": "choice", "label": "Lane", "choices": ["fast", "deep"], "default": "fast" }
+  }
+}
+```
+
+Use `$setup.limit` in an argument or template variable and `setup.enabled` in a
+match path. The root checkpoint freezes effective parameters and run inputs.
+Retries reuse them. Nested workflow frames use their own pinned defaults. Map
+parent setup into a child’s declared inputs through `args`.
+
+`workflow_setup` accepts `slug`, definition `version` and `action`. Read first,
+then include the returned setup `revision` on edits. The revision belongs to
+the profile, backend, thread ID and workflow slug. Renaming an Agent keeps its
+private setup. The owner checks the current Agent designation and Full Access
+on setup reads, writes and dispatch. The desktop uses the same service in
+Automations → Workflows.
+
+| Action | Effect |
+| --- | --- |
+| read | Returns schema, overrides, effective values, missing fields, revision history, binding and availability. |
+| validate, preview | Apply proposed `values` by key without writing. A null value removes an override. |
+| patch | Commit validated values at the latest definition version. Missing required fields block the write. |
+| bind | Replace the single automatic binding. Set `enabled` to false to pause. |
+| reset | Clear overrides and remove the binding. |
+
+For a schedule, pass `binding: {kind: "schedule", enabled: true, schedule: {kind: "interval", every: 15, unit: "minutes"}, input: {...}}`.
+The existing automation scheduler also supports weekly and weekday schedules.
+The owner coalesces missed windows and advances the due time with the first
+run checkpoint. For a one-shot local completion use `{kind: "turn_completed",
+turnId, enabled: true, input: {...}}`. Only successful events observed in this
+Agent while its owner is online qualify. Duplicate observers compete for the
+same admission. A new definition cannot silently change a bound graph. Pause
+the earlier binding or replace it explicitly.
+
+Use `workflow_versions` to list versions and `workflow_copy` with `slug`,
+`version`, `newSlug` and `newId` to publish an independent copy. Script nodes
+may include `pin: {revision, scope, version, sourceHash}` using the SHA-256
+revision from `script_get`. Only revision is required in a pin. Owners without
+pin support reject pinned dispatch. The setup response reports that capability.
+
+### Run inputs
+
 Call `workflow_trigger` with `{ slug, version, input }`. Omitting the version selects the latest. Inputs are required and typed as string, number, boolean, object or array. In action arguments and template variables, a whole string such as `$input.url`, `$nodes.review.findings` or `$item.id` substitutes a value. Paths use own properties and decimal array indexes. The latest successful visit supplies each node's output.
 
 | Node | Behavior and ports |

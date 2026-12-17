@@ -1027,6 +1027,7 @@ export type ThreadLinkedRepositorySummary = {
 };
 
 export type ThreadStatusInspectionSummary = ThreadInspectionSummary & {
+  lastError?: import("../turn-error").ThreadTurnError;
   status?: AppServerThreadStatus;
   queuedExecutionMode?: ThreadExecutionMode;
   queuedExecutionModeAt?: number;
@@ -1188,6 +1189,7 @@ export type ThreadReadEntrySummary =
     };
 
 export type ThreadReadResult = {
+  lastError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   /** Effective Token Miser state when reported by the owning backend. */
