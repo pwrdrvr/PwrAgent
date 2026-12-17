@@ -273,7 +273,7 @@ function inputSchemaForOperation(
           model: {
             type: "string",
             description:
-              "Exact model ID from list_instance_projects. Match modelOptions.label and pass its id, which may be an alias. Omit to inherit the launchpad model.",
+              "Match modelOptions.label in list_instance_projects. Pass its exact id or omit to inherit.",
           },
           modelOptions: modelOptionsSchema,
           reasoningEffort: { type: "string" },
