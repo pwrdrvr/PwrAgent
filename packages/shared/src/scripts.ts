@@ -1,3 +1,5 @@
+import type { ScriptToolDefinitions, ScriptTools } from "./script-tools";
+
 export type ScriptData = Record<string, unknown>;
 
 export type ScriptCapabilities = {
@@ -46,9 +48,9 @@ export type ScriptPrompt = {
   maxTokens?: number;
 };
 
-export type ScriptContext = Readonly<{
+export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefined> = Readonly<{
   input: Readonly<ScriptData>;
-  tools: { call(name: string, args?: ScriptData): Promise<unknown> }
+  tools: T extends ScriptToolDefinitions ? ScriptTools<T> : { call(name: string, args?: ScriptData): Promise<unknown> }
     & Record<string, (args?: ScriptData) => Promise<unknown>>;
   decisions: {
     invoke(decisionId: string, input: unknown): Promise<unknown>;
@@ -67,3 +69,15 @@ export type ScriptContext = Readonly<{
   warn(...args: unknown[]): void;
   error(...args: unknown[]): void;
 }>;
+
+export const promptSchema = {
+  type: "object", additionalProperties: false, required: ["prompt"],
+  properties: {
+    prompt: { type: "string", minLength: 1, maxLength: 16384 },
+    backend: { type: "string", maxLength: 1024, default: "codex" },
+    model: { type: "string", maxLength: 1024 },
+    reasoningEffort: { type: "string", maxLength: 1024 },
+    cwd: { type: "string", maxLength: 1024, description: "Current project only" },
+    maxTokens: { type: "integer", minimum: 1, maximum: 4096, default: 1024 },
+  } satisfies Record<keyof ScriptPrompt, ScriptData>,
+};

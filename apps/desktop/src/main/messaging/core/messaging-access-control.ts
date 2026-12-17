@@ -18,7 +18,7 @@ import type {
   RbacResolution,
 } from "@pwragent/shared/contracts/rbac";
 import type { PwrAgentMessagingRequest } from "@pwragent/shared/contracts/messaging-tools";
-import type { DynamicToolPermissionResult } from "../messaging-agent-tool-service";
+import type { DiscoveryTool, DynamicToolPermissionCheck, DynamicToolPermissionResult } from "../messaging-agent-tool-service";
 import type { MessagingRequestSource } from "./messaging-storage";
 import type { MessagingBindingRecord, MessagingBrowseSessionRecord, MessagingConfirmationIntent, MessagingInboundEvent } from "@pwragent/messaging-interface";
 import { MESSAGING_CALLBACK_HANDLE_TTL_MS } from "@pwragent/messaging-interface";
@@ -386,6 +386,38 @@ export class MessagingAccessControl {
       .every((permission) => permissions.permissions.has(permission));
   }
 
+  private async workingUpdatesAllowed(context: PwrAgentMessagingRequest["context"], source: MessagingRequestSource) {
+    const active = () => context.turnId && this.context.host().activeAgentMessagingOriginsByTurnKey.get(
+      agentMessagingTurnKey(context.backend, context.threadId, context.turnId),
+    );
+    const origin = active();
+    return Boolean(origin && !context.requestingInstanceId && sameCausalMessagingSource(source.ref, origin.source?.ref)
+      && !origin.binding?.federatedThread && await this.retainedSourceIsAuthorized(source, true, true)
+      && active() === origin);
+  }
+
+  /** Resolve the actor once per catalog. No invocation, approval or denial audit. */
+  async discoverTools(context: PwrAgentMessagingRequest["context"], tools: DiscoveryTool[]): Promise<string[] | undefined> {
+    const source = context.causalMessagingSource ? this.retainedRequestSource(context) : undefined;
+    const active = context.turnId && this.context.host().activeAgentMessagingOriginsByTurnKey.get(
+      agentMessagingTurnKey(context.backend, context.threadId, context.turnId),
+    );
+    const event = context.causalMessagingSource ? source?.event : active && active.event;
+    if (!event || !this.context.host().isChannelInScope(event.channel)) return undefined;
+    if (context.containedPeer || (source && (!this.retainedRequestCanCrossInstance(context, source)
+      || !await this.retainedSourceIsAuthorized(source, false)))) return [];
+    const placement = source && tools.some(t => t.category === "federation_placement")
+      && await this.retainedSourceIsAuthorized(source, true);
+    const settings = source && tools.some(t => permissionForDynamicTool(t.category, t.tool) === "tools.messaging_profile_settings")
+      && await this.workingUpdatesAllowed(context, source);
+    const resolution = this.resolveActorPermissions(event);
+    return tools.filter(({ category, tool }) => {
+      if (category === "federation_placement" && !placement) return false;
+      if (permissionForDynamicTool(category, tool) === "tools.messaging_profile_settings" && !settings) return false;
+      return this.evaluateTool({ ...context, category, tool }, resolution).allowed;
+    }).map(t => t.tool);
+  }
+
   async authorizeRetainedTool(
     context: PwrAgentMessagingRequest["context"],
     check: Parameters<MessagingAccessControl["checkDynamicToolPermission"]>[0],
@@ -406,13 +438,7 @@ export class MessagingAccessControl {
     if (!source || !this.context.host().isChannelInScope(source.event.channel)) return { owns: false, allowed: false };
     const permission = permissionForDynamicTool(check.category, check.tool);
     if (permission === "tools.messaging_profile_settings") {
-      const active = () => context.turnId && this.context.host().activeAgentMessagingOriginsByTurnKey.get(
-        agentMessagingTurnKey(context.backend, context.threadId, context.turnId),
-      );
-      const origin = active();
-      if (!origin || Boolean(context.requestingInstanceId) || !sameCausalMessagingSource(source.ref, origin.source?.ref)
-        || origin.binding?.federatedThread
-        || !await this.retainedSourceIsAuthorized(source, true, true) || active() !== origin) {
+      if (!await this.workingUpdatesAllowed(context, source)) {
         return { owns: true, allowed: false, permission };
       }
       return this.checkDynamicToolPermission(check, source);
@@ -718,6 +744,12 @@ export class MessagingAccessControl {
       return { owns: false, allowed: true };
     }
     const resolution = this.resolveActorPermissions(origin.event);
+    return this.evaluateTool(params, resolution, origin.event);
+  }
+
+  private evaluateTool(
+    params: DynamicToolPermissionCheck, resolution: RbacResolution | null, attempted?: MessagingInboundEvent,
+  ): DynamicToolPermissionResult & { owns: boolean } {
     if (resolution === null) {
       if (params.tool === "manage_pwragent") {
         // Lifecycle control requires an explicit current grant, including in legacy mode.
@@ -761,8 +793,8 @@ export class MessagingAccessControl {
     if (!missing) {
       return { owns: true, allowed: true };
     }
-    this.recordCapabilityDenied(
-      origin.event,
+    if (attempted) this.recordCapabilityDenied(
+      attempted,
       missing,
       resolution.roleIds,
       `tool:${params.category}:${params.tool}`,

@@ -25,13 +25,13 @@ const descriptions: Record<ForgeReadOperation, string> = {
 export function buildForgeReadToolDefinitions(handler?: ForgeReadHandler): AgentToolDefinition[] {
   const string = { type: "string", minLength: 1 };
   const id = { type: "integer", minimum: 1 };
-  const page = { page: { ...id, maximum: 1000 }, perPage: { ...id, maximum: 100, description: "Page size, default 20." } };
+  const page = { page: { ...id, maximum: 1000 }, perPage: { ...id, maximum: 100, default: 20, description: "Page size, default 20." } };
   const specifics: Record<ForgeReadOperation, Record<string, unknown>> = {
-    get_forge_status: { url: { ...string, description: "Explicit PR/MR URL in the thread's repository scope." }, branch: string, refresh: { type: "boolean", description: "Default false. Explicitly request a budgeted provider refresh." } },
+    get_forge_status: { url: { ...string, description: "Explicit PR/MR URL in the thread's repository scope." }, branch: string, refresh: { type: "boolean", default: false, description: "Default false. Explicitly request a budgeted provider refresh." } },
     list_ci_runs: { branch: string, headSha: string, ...page }, get_ci_run: { runId: id, ...page }, get_ci_job: { jobId: id },
     read_ci_job_log: {
       jobId: id,
-      maxChars: { ...id, maximum: READ_CI_JOB_LOG_MAX_CHARS, description: `Maximum retained log characters, default ${READ_CI_JOB_LOG_DEFAULT_MAX_CHARS}, max ${READ_CI_JOB_LOG_MAX_CHARS}.` },
+      maxChars: { ...id, maximum: READ_CI_JOB_LOG_MAX_CHARS, default: READ_CI_JOB_LOG_DEFAULT_MAX_CHARS, description: `Maximum retained log characters, default ${READ_CI_JOB_LOG_DEFAULT_MAX_CHARS}, max ${READ_CI_JOB_LOG_MAX_CHARS}.` },
       startLine: { ...id, description: "1-based inclusive starting line in the redacted log. Cannot be combined with beforeChar." },
       endLine: { ...id, description: "1-based inclusive ending line in the redacted log. Cannot be combined with beforeChar." },
       beforeChar: { ...id, description: "Exclusive offset into redacted text, from next.beforeChar. Requires logSnapshot." },
@@ -42,7 +42,7 @@ export function buildForgeReadToolDefinitions(handler?: ForgeReadHandler): Agent
     download_ci_artifact: { runId: id, artifactId: id },
   };
   return FORGE_READ_OPERATIONS.map((operation) => ({
-    namespace: PWRAGENT_TOOL_NAMESPACE, name: operation, description: descriptions[operation],
+    namespace: PWRAGENT_TOOL_NAMESPACE, name: operation, description: descriptions[operation], scriptAvailable: Boolean(handler),
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object", additionalProperties: false,

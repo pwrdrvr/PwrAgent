@@ -42,6 +42,7 @@
   "script-delete": {"commits": 1, "note": "Retire one active version", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "script-no-op": {"commits": 6, "note": "One unchanged script trigger including scheduler and history", "observedWalBytes": 127720, "rowsChanged": 7, "statements": 8},
   "script-automation": {"commits": 6, "note": "One manual script trigger including scheduler, history and cursor", "observedWalBytes": 131840, "rowsChanged": 8, "statements": 9},
+  "script-discovery-restricted": {"commits": 0, "note": "List and inspect without auditing denied tools", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "script-idle": {"commits": 0, "note": "List, read and dry-run without any durable write", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "script-register": {"commits": 1, "note": "Publish one new script version", "observedWalBytes": 12392, "rowsChanged": 1, "statements": 2},
   "turn-routing-remove": {"commits": 1, "note": "One routing remove operation", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

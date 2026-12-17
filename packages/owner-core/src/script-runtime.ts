@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { ScriptData, ScriptPrompt } from "@pwragent/shared/scripts";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import { promptSchema, type ScriptData, type ScriptPrompt } from "@pwragent/shared/scripts";
 import { scriptObject, type ScriptStorePort } from "./script-registry";
 
 export type ScriptCaller = {
@@ -20,11 +21,13 @@ export function permitsScriptTool(name: string, tools?: string[], allowlist?: re
 }
 
 export function scriptPrompt(args: ScriptData): ScriptPrompt {
-  const { prompt, backend, model, reasoningEffort, cwd, maxTokens = 1024 } = args;
-  if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 16_384
-    || typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 4096
-    || [backend, model, reasoningEffort, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > 1024))) {
-    throw new Error("Invalid bounded agent prompt");
+  const fields = promptSchema.properties;
+  const { prompt, backend, model, reasoningEffort, cwd, maxTokens = fields.maxTokens.default } = args;
+  if (typeof prompt !== "string" || !prompt.trim() || prompt.length > fields.prompt.maxLength
+    || Object.keys(args).some(key => !Object.hasOwn(fields, key))
+    || typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < fields.maxTokens.minimum || maxTokens > fields.maxTokens.maximum
+    || [backend, model, reasoningEffort, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > fields.model.maxLength))) {
+    throw new ScriptToolError("VALIDATION_ERROR");
   }
   return { prompt, backend, model, reasoningEffort, cwd, maxTokens } as ScriptPrompt;
 }
@@ -32,14 +35,19 @@ export function scriptPrompt(args: ScriptData): ScriptPrompt {
 export function decisionArgs(name: string, args: ScriptData): ScriptData {
   const { decisionId, inputs, input, definition, version } = args;
   if (name === "classify") {
+    if (Object.keys(args).some(key => !["decisionId", "definition", "input", "inputs", "version", "outputFile", "background"].includes(key))
+      || (decisionId === undefined) === (definition === undefined) || (inputs === undefined) === (input === undefined)
+      || (definition !== undefined && (version !== undefined || !definition || typeof definition !== "object" || Array.isArray(definition)))) {
+      throw new ScriptToolError("VALIDATION_ERROR");
+    }
     // Only inline classification. In particular, no file, background or research options.
     return { ...(definition ? { definition: scriptObject(definition) } : { decisionId, version }),
-      ...(inputs ? { inputs } : { input }) };
+      ...(inputs !== undefined ? { inputs } : { input }) };
   }
-  if (typeof decisionId !== "string" || !decisionId) throw new Error("Expected a decision ID");
+  if (typeof decisionId !== "string" || !decisionId) throw new ScriptToolError("VALIDATION_ERROR");
   if (name === "invoke" && input !== undefined) return { decisionId, input };
   if (name === "invokeBatch" && Array.isArray(inputs) && inputs.length) return { decisionId, inputs };
-  throw new Error("Invalid decision arguments");
+  throw new ScriptToolError("VALIDATION_ERROR");
 }
 
 export class ScriptCursor {

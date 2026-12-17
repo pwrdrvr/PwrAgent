@@ -1,3 +1,4 @@
+import { scriptToolGrant } from "@pwragent/shared/script-tools";
 import { createHash } from "node:crypto";
 import type { ScriptCapabilities, ScriptData, ScriptDefinition, ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
 
@@ -34,8 +35,7 @@ function capabilities(value: unknown): ScriptCapabilities {
   const result: ScriptCapabilities = {};
   for (const [key, flag] of Object.entries(raw)) {
     if (key === "tools" && Array.isArray(flag) && flag.length <= 64
-      && flag.every((name) => typeof name === "string" && /^[a-z][a-z0-9_]{0,95}$/.test(name)
-        && !/^(script_|decisions_|call_pwragent_tool$|call_tool$)/.test(name))) {
+      && flag.every(scriptToolGrant)) {
       result.tools = [...new Set<string>(flag)];
     } else if ((key === "kv" || key === "decisions" || key === "agentPrompt") && typeof flag === "boolean") {
       result[key] = flag;

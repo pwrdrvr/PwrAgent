@@ -1,3 +1,10 @@
+import { scriptDeclared, scriptOperationAllowed, scriptOperationSupported, type ScriptPolicy } from "../scripts/script-access";
+import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
+import { FORGE_PR_TOOL_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
+import { describeScriptSdk } from "../scripts/script-sdk";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import { scriptDecisionSchema, validateScriptArguments } from "../scripts/script-tool-schema";
+import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createResponseFlush } from "../util/response-flush";
@@ -197,6 +204,7 @@ type JobMonitorCatalogListing = { scope: string; enabled?: boolean };
 
 export type AgentToolMcpServerLike = {
   callFromScript?: AgentToolMcpServer["callFromScript"];
+  scriptCatalog?: AgentToolMcpServer["scriptCatalog"];
   registerClient(
     context: AgentToolMcpClientContext,
   ): Promise<AgentToolMcpRegistration>;
@@ -214,6 +222,7 @@ export type AgentToolMcpCatalogId =
  */
 export type AgentToolMcpCatalog = {
   id: AgentToolMcpCatalogId;
+  scriptEnabled?: boolean;
   router: ResolvedAgentToolCatalog["router"];
 };
 
@@ -248,6 +257,9 @@ export type AgentToolMcpServerOptions = {
   authorizeToolCall?: (
     params: AgentToolMcpAuthorization,
   ) => string | null | undefined | Promise<string | null | undefined>;
+  discoverScriptTools?: (
+    context: ResolvedAgentToolMcpCallContext, entries: { tool: string; catalogId: AgentToolMcpCatalogId }[],
+  ) => Promise<{ visible: ReadonlySet<string>; executionMode: ThreadExecutionMode }>;
   /**
    * Whether a client may see a tool. A contained member lists only its
    * allowed tools; `authorizeToolCall` still refuses the rest per call.
@@ -898,26 +910,92 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     return timingSafeEqual(Buffer.from(signature), Buffer.from(this.signSession(nonce, token))) ? nonce : undefined;
   }
 
+  /** Resolve each name to one live, advertised router. Keep the binding
+   * through validation and dispatch, never search again by unqualified name. */
+  private async scriptOperations(context: ResolvedAgentToolMcpCallContext, names?: string[]) {
+    const only = names && new Set(names);
+    const bindings = new Map<string, { tool: AgentMcpTool; catalog: AgentToolMcpCatalog } | null>();
+    const catalogs = await this.options.resolveCatalogs(context);
+    for (const catalog of catalogs) {
+      for (const tool of catalog.router.buildMcpTools(only)) {
+        const { name } = tool;
+        bindings.set(name, bindings.has(name) || catalog.scriptEnabled === false
+          || !catalog.router.scriptAvailable(name) ? null : { catalog, tool });
+      }
+    }
+    // Hidden compatibility definitions are known, but never eligible.
+    for (const name of names ?? []) {
+      if (!bindings.has(name) && (catalogs.some(c => c.router.acceptsMcpToolCall({ tool: name }))
+        || FORGE_READ_OPERATIONS.some(operation => operation === name)
+        || FORGE_PR_TOOL_OPERATIONS.some(operation => operation === name))) bindings.set(name, null);
+    }
+    return bindings;
+  }
+
+  private async scriptAuthorized(
+    context: ResolvedAgentToolMcpCallContext, catalog: AgentToolMcpCatalog, name: string, args?: Record<string, unknown>,
+  ) {
+    return Boolean(this.options.authorizeToolCall && allowsClientTool(context, name)
+      && await this.isToolAdvertised(name, context)
+      && !await this.toolPermissionDenial(context, name, args, catalog.id));
+  }
+
+  async scriptCatalog(context: ResolvedAgentToolMcpCallContext, names?: string[]) {
+    if (!this.options.authorizeToolCall || !this.options.discoverScriptTools) throw new ScriptToolError("CAPABILITY_DENIED");
+    const bindings = await this.scriptOperations(context, names);
+    const entries = [];
+    for (const [name, binding] of bindings) {
+      if (binding && scriptOperationSupported(name) && allowsClientTool(context, name)
+        // The owner projects the retained lifecycle grant with the rest of the catalog.
+        && (name === "manage_pwragent" || await this.isToolAdvertised(name, context))) {
+        entries.push({ tool: name, catalogId: binding.catalog.id });
+      }
+    }
+    const { visible, executionMode } = await this.options.discoverScriptTools(context, entries);
+    const tools = entries.filter(entry => visible.has(entry.tool) && scriptOperationAllowed(entry.tool, executionMode))
+      .map(entry => bindings.get(entry.tool)!.tool);
+    return { ...describeScriptSdk(tools, names), effective: { executionMode } };
+  }
+
   /** In-process owner call. The script cannot supply any field of the caller envelope. */
   async callFromScript(
     context: ResolvedAgentToolMcpCallContext,
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    policy?: ScriptPolicy,
+    checkAccess?: () => Promise<boolean>,
   ): Promise<unknown> {
-    if (!this.options.authorizeToolCall || !await this.resolveMcpTool(context, name)) {
-      throw new Error("Script tool unavailable");
-    }
-    const catalogs = await this.options.resolveCatalogs(context);
-    const catalog = catalogs.find(({ router }) => router.acceptsMcpToolCall({ tool: name }));
-    if (!catalog || await this.toolPermissionDenial(context, name, args, catalog.id)) {
-      throw new Error("Script tool denied");
-    }
     signal.throwIfAborted();
+    const binding = (await this.scriptOperations(context, [name])).get(name);
+    if (binding === undefined) throw new ScriptToolError("UNKNOWN_OPERATION");
+    if (!binding || (policy && !scriptOperationSupported(name))) throw new ScriptToolError("CAPABILITY_DENIED");
+    const { catalog, tool } = binding;
+    const gateway = policy && name === "call_mcp_tool";
+    const authorize = async () => {
+      if (!await this.scriptAuthorized(context, catalog, name, args)
+        || (policy && !scriptDeclared(policy.capabilities, name, args))
+        || (checkAccess && !await checkAccess())
+        || (gateway && !checkAccess)) throw new ScriptToolError("CAPABILITY_DENIED");
+      signal.throwIfAborted();
+    };
+    const schema = policy && name === "decisions_invoke" ? scriptDecisionSchema(tool.inputSchema) : tool.inputSchema;
+    await validateScriptArguments(name, schema, args);
+    await authorize();
     const response = await catalog.router.handleMcpToolCall({
       ...context, callId: randomUUID(), tool: name, args, signal,
+      ...(gateway ? { recheckScriptAccess: authorize } : {}),
     });
-    if (response.isError) throw new Error("Script tool failed: " + name);
+    if (response.isError) {
+      const code = response.structuredContent?.code;
+      if (code === "invalid_arguments" || code === "invalid_input" || code === "invalid_definition" || code === "invalid_image") {
+        throw new ScriptToolError("VALIDATION_ERROR");
+      }
+      if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
+        throw new ScriptToolError("CAPABILITY_DENIED");
+      }
+      throw new Error("Script tool failed: " + name);
+    }
     return response.structuredContent ?? response.content;
   }
 

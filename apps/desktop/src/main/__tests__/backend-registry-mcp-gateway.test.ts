@@ -754,6 +754,36 @@ describe("backend MCP gateway dispatch", () => {
     expect(f.callTool).toHaveBeenCalledTimes(restoreBeforeResponse ? 1 : 0);
   });
 
+  it.each(["end", "revoke", "end during selection", "keep"] as const)("checks live script authority when approval settles (%s)", async change => {
+    const actor = { backend: "codex" as const, threadId: "thread-1", turnId: "turn-1" };
+    let allowed = true;
+    Object.assign(registry, { messagingAgentToolService: {
+      checkDynamicToolPermission: () => ({ allowed, permission: "tools.instance_management" }),
+    } });
+    const pending = approval();
+    const call = registry.callScriptTool(actor, "call_mcp_tool", args, new AbortController().signal, {
+      capabilities: { tools: ["call_mcp_tool", "mcp__one__lookup"] },
+    });
+    const event = await Promise.race([pending, call.then(() => { throw new Error("Approval was skipped"); })]);
+    if (change === "end") registryModules(registry).turnState.unregisterTurn("codex:thread-1:turn-1");
+    if (change === "revoke") allowed = false;
+    if (change === "end during selection") {
+      const { turnState, threadMcpConnections } = registryModules(registry);
+      vi.spyOn(threadMcpConnections, "readMcpGatewaySelection").mockImplementationOnce(async () => {
+        turnState.unregisterTurn("codex:thread-1:turn-1");
+        return ["one"];
+      });
+    }
+    await registry.submitServerRequest({
+      ...actor, requestId: String(event.notification.params.requestId),
+      response: { action: "accept", content: {}, _meta: null },
+    });
+    if (change === "keep") await expect(call).resolves.toBeDefined();
+    else await expect(call).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
+    expect(operation.mock.calls.filter(([entry]) => entry.operation === "gateway/tools/call"))
+      .toHaveLength(change === "keep" ? 1 : 0);
+  });
+
   it("invokes a selected MCP tool without a prompt in Full Access", async () => {
     await store.setThreadExecutionMode({ backend: "codex", threadId: "thread-1", executionMode: "full-access" });
     const events = declineUnexpectedApproval();
