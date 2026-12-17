@@ -135,13 +135,17 @@ function bounds(min: number, max: number) {
   return { min, max };
 }
 
-const utf8 = new TextEncoder();
 export function text(max: number, min = 0) {
   return scalar({ kind: "text", ...bounds(min, max) }, (v, _, p) => {
     if (typeof v !== "string" || v.length > max || /[\uD800-\uDFFF]/u.test(v)) {
       return fail("type", p, "bounded Unicode text");
     }
-    const size = utf8.encode(v).length;
+    let size = 0;
+    for (const char of v) {
+      const cp = char.codePointAt(0)!;
+      size += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (size > max) break;
+    }
     return size >= min && size <= max ? v : fail("range", p, `${min}..${max} UTF-8 bytes`);
   });
 }
@@ -228,7 +232,7 @@ export function dictionary<T>(item: Schema<T>, maxKey: number, max = maxKey): Sc
   };
 }
 
-export function optional<T>(schema: Schema<T>) {
+export function optional<S extends Schema>(schema: S) {
   return { ...schema, optional: true } as const;
 }
 
