@@ -113,7 +113,7 @@ export type MergeConflictDispatch = Identity & {
 };
 
 type MergeConflictWorkflow = {
-  enabled: () => boolean;
+  enabled: (identity: Identity) => boolean;
   directory: (identity: Identity) => Promise<string | undefined>;
   isIdle: (identity: Identity) => boolean;
   // Explicit cancellation settles the incident without a repair turn.
@@ -148,6 +148,10 @@ export class PrAutoDispatchCoordinator {
     private readonly options: {
       store: PrAutoDispatchStorage;
       mergeConflictWorkflow?: MergeConflictWorkflow;
+      // Resolve only on the winning thread. A bound CI workflow replaces the
+      // wake for this incident. Its own isolated workers acquire provider slots.
+      ciWorkflow?: (owner: Identity, pr: PrSummary) =>
+        ((canAdmit: () => Promise<boolean>) => Promise<string | undefined>) | undefined;
       onActivity?: (event: Omit<PrActivityEvent, "id" | "occurredAt">) => void;
       registry: PrAutoDispatchRegistry;
       providerConcurrency?: ProviderConcurrencyScheduler;
@@ -655,7 +659,11 @@ export class PrAutoDispatchCoordinator {
     if (this.closed || !stillEligible()) return;
     // Workflow child turns acquire their own provider slots. Holding a slot
     // for the parent while waiting for those turns can deadlock a cap of one.
-    if (!currentEvent.conflict && this.options.providerConcurrency && !ownsSlot) {
+    const ciWorkflow = currentPr && currentPr.mergeState !== "conflicting"
+      && currentEvent.eventKinds.includes("ci-failure")
+      ? this.options.ciWorkflow?.(identity, currentPr) : undefined;
+    const background = Boolean(currentEvent.conflict || ciWorkflow);
+    if (!background && this.options.providerConcurrency && !ownsSlot) {
       const slot = this.options.providerConcurrency.requestSlot({
         id: waitId,
         provider: identity.backend,
@@ -757,12 +765,12 @@ export class PrAutoDispatchCoordinator {
     let admissionHandsOff: string | undefined;
     let admissionWinnerChanged = false;
     const currentAdmissionPr = () => {
-      if (currentEvent.conflict && (this.closed || this.options.isBackgroundPollingEnabled?.() === false)) return;
+      if (background && (this.closed || this.options.isBackgroundPollingEnabled?.() === false)) return;
       if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
       const latest = this.options.getCurrentPr?.(record.pending.prKey);
       const latestEvent = latest && this.eventFor(identity, latest);
       if (!latest || latestEvent?.fingerprint !== fingerprint) return;
-      if (currentEvent.conflict && latest.headRefName !== currentPr?.headRefName) return;
+      if (background && latest.headRefName !== currentPr?.headRefName) return;
       admissionHandsOff = this.options.handsOff?.(identity, latest);
       return admissionHandsOff ? undefined : latest;
     };
@@ -795,13 +803,13 @@ export class PrAutoDispatchCoordinator {
         admissionWinnerChanged = true;
         return false;
       }
-      if (currentEvent.conflict) {
+      if (background) {
         const owner = await this.options.store.getThreadOverlayState(identity);
         if (!owner?.prAutoDispatchEnabled || owner.lock || owner.archiveRetentionStartedAt !== undefined
           || owner.archiveTombstonedAt !== undefined || this.options.providerAutomationBlockedReason?.(identity.backend)
           || await this.options.isPrAttached?.({ ...identity, prKey: currentEvent.prKey }) === false) return false;
       }
-      if (currentEvent.conflict && !await ownsLease()) return false;
+      if (background && !await ownsLease()) return false;
       const current = currentAdmissionPr();
       // The legacy incident fingerprint survives a retarget. Settlement evidence
       // still belongs to the base branch and tip that the stack read saw.
@@ -847,7 +855,10 @@ export class PrAutoDispatchCoordinator {
         },
       });
       const workflow = this.options.mergeConflictWorkflow;
-      if (!currentEvent.conflict || !workflow || conflictFailure) {
+      if (ciWorkflow) {
+        const receipt = await ciWorkflow(canAdmit);
+        submission = receipt ? { status: "silent", receipt } : { status: "busy" };
+      } else if (!currentEvent.conflict || !workflow || conflictFailure) {
         submission = await wakeOwner();
       } else if (begin.record.conflictWorkspace) {
         // A previous process crossed the durable admission boundary. An
@@ -1062,7 +1073,7 @@ export class PrAutoDispatchCoordinator {
 
   private eventFor(identity: Identity, pr: PrSummary): PrAutoDispatchEvent | undefined {
     return buildPrAutoDispatchEvent(pr, this.kindFilter(identity),
-      pr.mergeState === "conflicting" && this.options.mergeConflictWorkflow?.enabled());
+      pr.mergeState === "conflicting" && this.options.mergeConflictWorkflow?.enabled(identity));
   }
 
   private kindFilter(

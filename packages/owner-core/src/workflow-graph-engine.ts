@@ -18,6 +18,7 @@ export type WorkflowRequest = {
   model?: string;
   reasoningEffort?: string;
   scriptRevision?: string;
+  effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
 };
 export type WorkflowStep = {
   port?: string;
@@ -47,10 +48,18 @@ type Frame = {
   node: string;
   step?: WorkflowStep;
 };
+export type WorkflowForgeContext = {
+  event: import("@pwragent/shared/workflow-setup").WorkflowForgeEvent;
+  project: string;
+  repository: { host: string; provider: "github" | "gitlab"; owner: string; repo: string };
+  prKey: string;
+  owner: Pick<WorkflowActor, "backend" | "threadId">;
+};
 export type WorkflowRun = {
   id: string;
   actor: WorkflowActor;
-  source?: "manual" | "schedule" | "turn_completed" | "retry";
+  forge?: WorkflowForgeContext;
+  source?: "forge" | "manual" | "schedule" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
   revision: number;
@@ -250,7 +259,7 @@ export class WorkflowEngine {
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
   create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
-    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
+    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
       id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",

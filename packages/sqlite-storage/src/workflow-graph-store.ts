@@ -30,6 +30,9 @@ export const WORKFLOW_GRAPH_SCHEMA = `
     PRIMARY KEY (scope, slug)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS workflow_forge_events ON workflow_forge_bindings(event);
+  CREATE TABLE IF NOT EXISTS workflow_forge_admissions (
+    fingerprint TEXT PRIMARY KEY, run TEXT NOT NULL
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS workflow_graph_versions (
     slug TEXT NOT NULL, version INTEGER NOT NULL, id TEXT NOT NULL, file TEXT NOT NULL,
     PRIMARY KEY (slug, version), UNIQUE (id, version)
@@ -68,6 +71,25 @@ export class WorkflowGraphStore implements WorkflowStore {
     this.setup = new WorkflowSetupStore(state, {
       write: value => this.write(value), read: key => this.read(key), remove: key => this.remove(key),
     });
+  }
+
+  // The fingerprint belongs to the incident, not the current binding. Changing
+  // the selected Agent, version or setup must never replay an observed event.
+  forgeRun(fingerprint: string) {
+    const row = this.state.raw.prepare("SELECT run FROM workflow_forge_admissions WHERE fingerprint = ?")
+      .get(fingerprint) as { run: string } | undefined;
+    return row?.run;
+  }
+
+  admitForge(fingerprint: string, eligible: () => boolean, create: () => WorkflowRun) {
+    const db = this.state.raw;
+    return db.transaction(() => {
+      if (this.forgeRun(fingerprint) || !eligible()) return;
+      // engine.create saves its first checkpoint in this same transaction.
+      const run = create();
+      db.prepare("INSERT INTO workflow_forge_admissions (fingerprint, run) VALUES (?, ?)").run(fingerprint, run.id);
+      return run;
+    }).immediate();
   }
 
   versions(slug: string) {
@@ -309,7 +331,7 @@ export class WorkflowGraphStore implements WorkflowStore {
       const { backend, threadId, turnId, units, measuredMicros, estimatedMicros, tokens } = event;
       const accounting = step.accounting ??= [];
       const turn = backend && threadId && turnId ? { backend, threadId, turnId } : accounting[index]?.turn;
-      accounting[index] = { units, measuredMicros, estimatedMicros, tokens, turn };
+      accounting[index] = { ...accounting[index], units, measuredMicros, estimatedMicros, tokens, turn };
     }
     // Some sibling receipts may not have arrived or may have expired.
     for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);

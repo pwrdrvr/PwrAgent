@@ -1,6 +1,9 @@
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
+import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
+import type { ForgeDelivery } from "../workflows/forge-delivery";
+import { repositoryFromPr } from "../pr-status/forge-read-service";
 import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
@@ -4402,7 +4405,11 @@ class DesktopAppServerService {
 
   private async runMergeConflictWorkflow(input: MergeConflictDispatch): Promise<string | null> {
     if (!this.workflows) throw new Error("Workflow service unavailable");
-    return this.workflows.runConflict(input, getDesktopSettingsService().resolveMergeConflictWorkflow());
+    const pr = this.prStatusRegistry.get(input.prKey)?.pr;
+    const event = pr && this.forgeDelivery(input, pr, "merge-conflict", input.canAdmit);
+    const settings = getDesktopSettingsService().resolveMergeConflictWorkflow();
+    if (!event && !settings.enabled) throw new Error("The conflict workflow binding changed.");
+    return this.workflows.runConflict(input, settings, event);
   }
 
   async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
@@ -12598,8 +12605,7 @@ class DesktopAppServerService {
    */
   private async getPrAutoDispatchWinner(pr: PrSummary, prKey: string) {
     const store = this.getOverlayStore();
-    const eventKinds = getPrAutoDispatchEventKinds(pr,
-      pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled());
+    const eventKinds = getPrAutoDispatchEventKinds(pr);
     const hasProjectRules = getProjectForgeAutomationIndex().hasAny();
     const validate = this.isPrAutoDispatchAvailable() && Boolean(pr.headSha) && eventKinds.length > 0;
     const active = (candidate: { backend: AppServerBackendKind; threadId: string }) =>
@@ -12611,7 +12617,9 @@ class DesktopAppServerService {
     // of a thread in a project that repairs it.
     const allowsRepair = (candidate: { backend: AppServerBackendKind; threadId: string }) => {
       const automation = this.threadForgeAutomation(candidate);
-      return eventKinds.some((kind) => projectAllowsAutoFixKind(automation, kind))
+      const kinds = pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled(candidate)
+        ? ["merge-conflict" as const] : eventKinds;
+      return kinds.some((kind) => projectAllowsAutoFixKind(automation, kind))
         && !(automation?.handsOff && findHandsOffMatch(automation, pr));
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
@@ -12643,6 +12651,9 @@ class DesktopAppServerService {
       const hasWatch = watchedPrKeys?.has(prKey);
       const watchOnly = hasWatch && !this.primaryPrThreadsByKey.has(prKey);
       const winner = watchOnly ? undefined : await this.getPrAutoDispatchWinner(pr, prKey);
+      if (!watchOnly && this.backgroundPrPollingEnabled && this.workflows) {
+        this.observeWorkflowPr(pr, prKey, winner);
+      }
       const threadKeys = winner
         ? [buildThreadIdentityKey(winner.backend, winner.threadId)]
         : [];
@@ -12695,7 +12706,7 @@ class DesktopAppServerService {
             outcome.status === "scheduled"
             || outcome.status === "pending"
             || (outcome.status === "duplicate" && pr.mergeState === "conflicting"
-              && this.mergeConflictWorkflowEnabled())
+              && winner && this.mergeConflictWorkflowEnabled(winner))
               ? [outcome.threadKey]
               : [],
           ),
@@ -15574,8 +15585,68 @@ class DesktopAppServerService {
     return placement !== "settled" && placement !== "unknown";
   }
 
-  private mergeConflictWorkflowEnabled(): boolean {
-    return getDesktopConfigStore().read("git")?.mergeConflictWorkflow?.enabled === true;
+  private workflowProject(thread: ForgeDelivery["context"]["owner"]) {
+    const key = this.threadForgeDirectoryKey(thread);
+    return key?.startsWith("directory:") ? key.slice("directory:".length) : undefined;
+  }
+
+  private mergeConflictWorkflowEnabled(thread: ForgeDelivery["context"]["owner"]): boolean {
+    if (getDesktopConfigStore().read("git")?.mergeConflictWorkflow?.enabled === true) return true;
+    const project = this.workflows && this.workflowProject(thread);
+    return Boolean(project && this.workflows?.matchForge("merge-conflict", project));
+  }
+
+  private forgeDelivery(
+    thread: ForgeDelivery["context"]["owner"], pr: PrSummary, event: WorkflowForgeEvent, canAdmit: () => Promise<boolean>,
+  ): ForgeDelivery | undefined {
+    const owner = { backend: thread.backend, threadId: thread.threadId };
+    const project = this.workflows && this.workflowProject(owner);
+    if (!project) return;
+    const match = this.workflows?.matchForge(event, project);
+    if (!match) return;
+    const repository = repositoryFromPr(pr.url);
+    if (!repository) return;
+    const prKey = getPrStatusKey(pr);
+    return {
+      pr, match, context: { event, owner, project, repository, prKey },
+      canAdmit: async () => await canAdmit() && this.workflowProject(owner) === project,
+    };
+  }
+
+  // Feedback and lifecycle transitions are read-only observations. They do
+  // not require Auto-fix, but still belong to a live, attached PR project.
+  private observeWorkflowPr(pr: PrSummary, prKey: string, winner?: ForgeDelivery["context"]["owner"]) {
+    const workflows = this.workflows;
+    if (!workflows || pr.lifecycleState === "closed") return;
+    const merged = pr.lifecycleState === "merged";
+    const event = merged ? "pr-merged" : "pr-review";
+    const keys = this.primaryPrThreadsByKey.get(prKey);
+    if (!keys?.size) return;
+    const preferred = winner && buildThreadIdentityKey(winner.backend, winner.threadId);
+    for (const key of new Set([...(preferred ? [preferred] : []), ...keys])) {
+      const thread = parseThreadIdentityKey(key);
+      if (!thread) continue;
+      const allowed = () => {
+        const current = this.prStatusRegistry.get(prKey)?.pr;
+        return this.workflows === workflows && this.backgroundPrPollingEnabled
+          && this.primaryPrThreadsByKey.get(prKey)?.has(key) === true
+          && this.canUseAutomaticPrAttachment(thread) && this.isThreadPlacementEligibleForAutoFix(thread)
+          && projectAllowsForgePolling(this.threadForgeAutomation(thread)) && !this.prHandsOff(thread, pr)
+          && current?.lifecycleState === pr.lifecycleState && current?.headSha === pr.headSha;
+      };
+      const delivery = this.forgeDelivery(thread, pr, event, async () => allowed()
+        && await this.isPrimaryPrAttached({ ...thread, prKey }, false) && allowed());
+      if (!delivery || !allowed()) continue;
+      if (merged && pr.mergedAt !== undefined && pr.mergedAt < delivery.match.since) return;
+      const job = merged ? workflows.dispatchForge(delivery) : workflows.observeFeedback(delivery);
+      void job.catch(() => {
+        this.prActivity.record({
+          category: "repair", source: "Auto-fix", prKeys: [prKey], threadKeys: [key],
+          tone: "warning", message: "Forge workflow was not admitted. Check the Agent’s access and workflow setup.",
+        });
+      });
+      return;
+    }
   }
 
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {
@@ -15598,8 +15669,18 @@ class DesktopAppServerService {
           return winner?.backend === thread.backend && winner.threadId === thread.threadId;
         },
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
+        ciWorkflow: (thread, pr) => {
+          const workflows = this.workflows;
+          if (!workflows) return;
+          const delivery = this.forgeDelivery(thread, pr, "ci-failure", async () => true);
+          if (!delivery) return;
+          return async canAdmit => {
+            const run = await workflows.dispatchForge({ ...delivery, canAdmit: async () => await canAdmit() && await delivery.canAdmit() });
+            return run ? "CI workflow started · " + run.id : undefined;
+          };
+        },
         mergeConflictWorkflow: {
-          enabled: () => this.mergeConflictWorkflowEnabled(),
+          enabled: (thread) => this.mergeConflictWorkflowEnabled(thread),
           directory: (thread) => registry.resolveThreadWorkspaceCwd(thread.backend, thread.threadId),
           isIdle: (thread) => !registry.hasActiveTurn(thread.threadId, thread.backend),
           run: (input: MergeConflictDispatch) => this.runMergeConflictWorkflow(input),
