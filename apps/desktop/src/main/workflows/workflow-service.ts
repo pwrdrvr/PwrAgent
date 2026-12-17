@@ -1,5 +1,5 @@
 import { savingsRequest } from "@pwragent/shared/automation-savings";
-import type { WorkflowDesktopRequest, WorkflowPin } from "@pwragent/shared/workflow-setup";
+import type { WorkflowDesktopRequest } from "@pwragent/shared/workflow-setup";
 import type { WorkflowDelivery } from "../storage/desktop-workflow-graph-storage";
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
 import { checkWorkflowData, configureWorkflow, redactWorkflowData } from "./workflow-setup";
@@ -214,7 +214,7 @@ export class WorkflowService {
   }
 
   private get pinsAvailable() {
-    return "supportsWorkflowPins" in this.scripts && this.scripts.supportsWorkflowPins === true;
+    return this.scripts.supportsWorkflowPins === true;
   }
 
   readonly handle: WorkflowHandler = async (operation, args, caller) => {
@@ -357,9 +357,7 @@ export class WorkflowService {
               workflowCheck(pr, "selected PR attachment");
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
-            const scripts: { workflow: (a: WorkflowActor, slug: string, data: WorkflowData, signal: AbortSignal,
-              pin?: WorkflowPin) => Promise<unknown> } = this.scripts;
-            const output = await scripts.workflow(actor, node.slug, input, signal, node.pin);
+            const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin);
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());
             if (step.slug !== "dreaming") return drafts;

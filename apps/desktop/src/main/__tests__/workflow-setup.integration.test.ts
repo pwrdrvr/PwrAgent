@@ -1,13 +1,19 @@
 import { WorkflowEngine } from "@pwragent/owner-core/workflow-graph-engine";
+import { ScriptRegistry, type SelectedScript } from "@pwragent/owner-core/script-registry";
 import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
+import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { AutomationScheduler } from "../automations/automation-scheduler";
 import type { AutomationSchedulerOptions } from "../automations/automation-scheduler";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ScriptFileStore } from "../scripts/script-file-store";
+import { ScriptService } from "../scripts/script-service";
+import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
@@ -226,37 +232,68 @@ it("reaches authorized work behind a page of overdue schedules whose Agents lost
   }
 });
 
-it("never falls back to an unpinned script on an older owner", async () => {
+it("dispatches the stored script revision after publication and never falls back on mismatch or an older owner", async () => {
   const { dbPath, tempDir } = createTempStateDb("workflow-pins-");
   const db = StateDb.open(dbPath);
   const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), builtinWorkflows);
   const host = {
+    resolveThreadFileAccessRoots: async () => [tempDir],
     resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({ name: "Grower" }),
   } as unknown as DesktopBackendRegistry;
-  const pin = { scope: "agent", version: 7, revision: "a".repeat(64), sourceHash: "b".repeat(64) };
-  const scripts = { supportsWorkflowPins: false, workflow: vi.fn(async () => ({})) };
-  const owner = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, store,
-    scripts as unknown as import("../scripts/script-service").ScriptService);
+  const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir, tempDir), [], compileScript);
+  const scripts = new ScriptService(host, registry);
+  const dispatch = vi.spyOn(scripts, "workflow");
+  const legacy = { workflow: vi.fn() };
+  const service = (runtime: ScriptService) =>
+    new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, store, runtime);
+  const older = service(legacy as unknown as ScriptService);
+  const owner = service(scripts);
   const caller = { ...actor, transport: "mcp" as const };
+  const slug = "sample";
+  const publish = (value: number) => scripts.handle("script_upsert", {
+    slug, source: `export default function() { return ${value} }`,
+  }, caller);
+  async function run(workflows: WorkflowService, version: number, expected: { status: string; exit?: string }) {
+    const { id } = await workflows.handle("workflow_trigger", { ...ref, version }, caller) as { id: string };
+    await vi.waitFor(() => expect(store.runs({ ...actor, turnId: "" }, id).runs[0]).toMatchObject(expected));
+  }
   try {
+    await publish(1);
+    const { scope, revision, manifest: { version, sourceHash } } =
+      await scripts.handle("script_get", { slug }, caller) as SelectedScript;
+    const pin = { scope, version, sourceHash, revision } satisfies Required<WorkflowPin>;
+    const inspect = { id: "inspect", type: "script", slug, pin, timeoutMs: 5000 };
     const definition = {
       ...ref, id: ref.slug, inputs: {}, limits: graph.limits,
-      nodes: [{ id: "inspect", type: "script", slug: "sample", pin, timeoutMs: 5000 }],
-      edges: [{ from: "inspect", port: "ok", exit: "done" }],
+      nodes: [inspect, { id: "verify", type: "match", path: "nodes.inspect", op: "eq", value: 1, timeoutMs: 1000 }],
+      edges: [
+        { from: "inspect", port: "ok", to: "verify" },
+        { from: "verify", port: "true", exit: "historical" },
+        { from: "verify", port: "false", exit: "wrong_revision" },
+      ],
     };
     await owner.handle("workflow_upsert", { graph: definition }, caller);
-    for (const supported of [false, true]) {
-      scripts.supportsWorkflowPins = supported;
-      expect(await owner.handle("workflow_setup", { ...ref, action: "read" }, caller))
-        .toMatchObject({ availability: { scriptPins: supported } });
-      const run = await owner.handle("workflow_trigger", ref, caller) as { id: string };
-      await vi.waitFor(() => expect(store.runs({ ...actor, turnId: "" }, run.id).runs[0]?.status)
-        .toBe(supported ? "succeeded" : "failed"));
-      expect(scripts.workflow).toHaveBeenCalledTimes(Number(supported));
-    }
-    expect(scripts.workflow).toHaveBeenCalledWith(expect.objectContaining(actor), "sample", {}, expect.any(AbortSignal), pin);
+    expect(await publish(2)).toMatchObject({ version: 2 });
+    expect(await owner.handle("workflow_get", ref, caller)).toMatchObject({ nodes: [inspect, { id: "verify" }] });
+    expect(await older.handle("workflow_setup", { ...ref, action: "read" }, caller))
+      .toMatchObject({ availability: { scriptPins: false } });
+    await run(older, 1, { status: "failed" });
+    expect(legacy.workflow).not.toHaveBeenCalled();
+
+    expect(await owner.handle("workflow_setup", { ...ref, action: "read" }, caller))
+      .toMatchObject({ availability: { scriptPins: true } });
+    await run(owner, 1, { status: "succeeded", exit: "historical" });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining(actor), slug, {}, expect.any(AbortSignal), pin);
+    const mismatch = { ...pin, sourceHash: "0".repeat(64) };
+    await owner.handle("workflow_patch_node", { ...ref, node: { ...inspect, pin: mismatch } }, caller);
+    await run(owner, 2, { status: "failed" });
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining(actor), slug, {}, expect.any(AbortSignal), mismatch);
+    expect(await scripts.handle("script_runs", { slug }, caller)).toMatchObject([
+      { slug, version: 1, sourceHash, revision, status: "succeeded" },
+    ]);
   } finally {
+    older.stop();
     owner.stop();
     db.close();
     removeTempStateDbDir(tempDir);

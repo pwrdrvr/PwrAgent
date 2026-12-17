@@ -1,5 +1,6 @@
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
+import type { ScriptPin } from "./scripts";
 import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
 
 export type WorkflowField = {
@@ -14,12 +15,7 @@ export type WorkflowField = {
 };
 export type WorkflowSchema = Record<string, WorkflowField>;
 export type WorkflowValues = Record<string, unknown>;
-export type WorkflowPin = {
-  revision: string;
-  scope?: "agent" | "profile" | "builtin" | "repository";
-  version?: number;
-  sourceHash?: string;
-};
+export type WorkflowPin = ScriptPin & { revision: string };
 export type WorkflowBinding = { enabled: boolean; input: WorkflowValues } & (
   | { kind: "schedule"; schedule: AutomationScheduleDefinition }
   | { kind: "turn_completed"; turnId: string }
