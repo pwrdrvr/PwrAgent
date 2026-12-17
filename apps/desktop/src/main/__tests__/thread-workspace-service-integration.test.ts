@@ -62,6 +62,9 @@ import type { Query as ClaudeQuery, SDKMessage as ClaudeMessage } from "@anthrop
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
+import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { createResearchAgentHandler } from "../research/research-runtime";
 import { ResearchService } from "@pwragent/owner-core/research-service";
@@ -921,6 +924,40 @@ describe("DesktopBackendRegistry", () => {
 
     await registry.close();
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("rejects same-backend rules that override explicit handoff options before creating a child", async () => {
+    const db = openInMemoryStateDb();
+    const store = new TurnRoutingStore(db);
+    const models = ["first", "second"].map((id) => ({
+      id, supportsReasoning: true, reasoningEfforts: ["low", "high"], supportsFast: true, serviceTiers: ["priority", "flex"],
+    }));
+    const turnRouting = new TurnRoutingService(store, undefined, async () => ({ models }), () => true);
+    const codexClient = new MockBackendClient({ models, threads: [
+      { id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 },
+    ] });
+    const registry = createDesktopBackendRegistry({ codexClient, turnRouting, overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null, createScratchProjectDirectory: async () => "/fixture/child" });
+    try {
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "parent", turnId: "parent-turn", turn: { id: "parent-turn" } },
+      } });
+      for (const set of [{ model: "second" }, { reasoningEffort: "low" }, { serviceTier: "flex" }]) {
+        store.upsert(parseTurnRoutingRule({ id: "override", match: { backend: "codex", callerKind: "handoff" }, set }));
+        const result = await callRegistryMcpTool({
+          registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
+          callId: JSON.stringify(set), args: { task: "Inspect", model: "first", workspaceMode: "none",
+            modelOptions: { reasoningEffort: "high", serviceTier: "priority" } },
+        });
+        expect(result).toMatchObject({ isError: true, structuredContent: {
+          code: "invalid_arguments", message: expect.stringContaining("modelOptions"),
+        } });
+        expect(codexClient.lastStartThreadParams).toBeUndefined();
+      }
+    } finally {
+      await registry.close();
+      db.close();
+    }
   });
 
   it.each([false, true])("normalizes inherited handoff settings for a new model with reasoning=%s", async (supportsReasoning) => {

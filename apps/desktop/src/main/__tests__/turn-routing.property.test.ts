@@ -317,6 +317,27 @@ it("routes every Claude dispatch kind and never selects an unapproved or foreign
   }
 });
 
+it("rechecks selected effort when a project rule first matches at dispatch", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, store } = fixture(db);
+    const tags = { callerKind: "handoff", stepKind: "subagent" };
+    const settings = { model: "opus", reasoningEffort: "high" };
+    store.upsert(parseTurnRoutingRule({
+      id: "project", match: { projectKey: "p", backend: "claude" }, set: { reasoningEffort: "low" },
+    }));
+    await service.handoff(tags, "claude", settings, { reasoningEffort: "high" });
+    const dispatch = { backend: "claude" as const, threadId: "child", routing: tags };
+    await expect(service.route(dispatch, settings, "p")).rejects.toThrow("modelOptions");
+    await expect(service.route(dispatch, settings, "other")).resolves.toEqual(settings);
+    const legacy = { ...tags };
+    await service.handoff(legacy, "claude", settings);
+    await expect(service.route({ ...dispatch, routing: legacy }, settings, "p")).resolves.toMatchObject({ reasoningEffort: "low" });
+  } finally {
+    db.close();
+  }
+});
+
 it("a fresh handoff can switch backend once and revalidates the destination at dispatch", async () => {
   const db = openInMemoryStateDb();
   try {

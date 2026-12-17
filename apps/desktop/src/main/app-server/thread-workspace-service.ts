@@ -2964,21 +2964,12 @@ export class ThreadWorkspaceService {
         serviceTier: explicit.serviceTier ?? (selections.fastMode === undefined ? inherited.serviceTier : undefined),
         fastMode: explicit.fastMode ?? (selections.serviceTier === undefined ? inherited.fastMode : undefined),
       });
-      if ((request.args.seedMode ?? "clean") === "clean") {
-        const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings);
+      if ((request.args.seedMode ?? "clean") === "clean" || Object.keys(selections).length) {
+        const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings, selections);
         if (target) {
-          if (Object.keys(selections).length && (
-            target.backend !== backend || target.model !== handoffModelSettings.model
-            || (selections.reasoningEffort !== undefined && target.reasoningEffort !== selections.reasoningEffort)
-            || (selections.serviceTier !== undefined && target.serviceTier !== selections.serviceTier)
-            || (selections.fastMode !== undefined && target.serviceTier !== handoffModelSettings.serviceTier)
-          )) {
-            throw new Error("Handoff routing conflicts with modelOptions. Choose options for the routed destination.");
-          }
           backend = target.backend;
           handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
             model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
-            ...(selections.fastMode !== undefined ? { fastMode: selections.fastMode } : {}),
           });
         }
       }

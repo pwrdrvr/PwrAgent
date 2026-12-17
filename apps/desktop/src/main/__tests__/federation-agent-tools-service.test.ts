@@ -141,6 +141,47 @@ it("admission checks the actual project mode and deduplicates accepted creation 
   expect(launch).toHaveBeenCalledOnce();
 });
 
+it("honors owner Fast policy in discovery and before materialization", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
+  }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, codexFastAllowed: false,
+        launchpadOptions: { serviceTiers: ["flex"], models: [
+          { id: "sample", supportsFast: true, serviceTiers: ["priority"], supportsReasoning: true, reasoningEfforts: ["low"] },
+          { id: "fallback", supportsFast: true },
+        ] },
+      }] }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const instanceId = "pwr_local";
+  const listed = await handler({ operation: "list_instance_projects", context, args: { instanceId } });
+  expect.soft(listed).toMatchObject({ ok: true, data: { backends: [{ modelOptions: [
+    { id: "sample", supportsFast: false, serviceTiers: [], options: [{ id: "reasoningEffort" }] },
+    { id: "fallback", supportsFast: false, serviceTiers: [] },
+  ] }] } });
+  const disallowed: Pick<CreateInstanceThreadToolArgs, "model" | "modelOptions" | "fastMode">[] = [
+    { model: "sample", modelOptions: { fastMode: true } },
+    { model: "sample", modelOptions: { serviceTier: "priority" } },
+    { model: "fallback", modelOptions: { serviceTier: "flex" } },
+    { model: "sample", fastMode: true },
+    { fastMode: true },
+  ];
+  for (const choice of disallowed) {
+    const response = await handler({ operation: "create_instance_thread", context,
+      args: { instanceId, projectKey: directory.key, ...choice } });
+    expect.soft(response).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  }
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+});
+
 it("uses the project catalog and replaces saved speed before creating the thread", async () => {
   const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
     threadKeys: [], needsAttentionCount: 0 };

@@ -9,7 +9,7 @@ import type {
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { describeModelOptions, resolveModelOptions } from "@pwragent/shared/model-option-selections";
-import type { BackendLaunchpadOptions, BackendModelOption } from "@pwragent/shared/contracts/backend";
+import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -551,6 +551,14 @@ async function listInstanceProjects(
   return ok(result);
 }
 
+// Mirror BackendRegistry.applyCodexFastPolicy. An empty per-model list also
+// prevents falling back to the backend's tiers when the owner clears all tiers.
+function ownerModelOption(summary: BackendSummary, model: BackendModelOption): BackendModelOption {
+  return summary.kind === "codex" && summary.codexFastAllowed === false
+    ? { ...model, supportsFast: false, serviceTiers: [] }
+    : model;
+}
+
 /**
  * The providers an instance can start threads on, with exact model IDs. A
  * spoken "Grok 4.7" otherwise has nothing to be matched against, and the model
@@ -573,7 +581,9 @@ async function listInstanceBackends(
             models: models.map((model) => model.id),
             // Labels can carry a version that the launch alias does not. Keep
             // the UI's mapping rather than making callers guess a model ID.
-            modelOptions: models.map((model) => describeModelOptions(summary.kind, model, summary.launchpadOptions)),
+            modelOptions: models.map((model) => describeModelOptions(
+              summary.kind, ownerModelOption(summary, model), summary.launchpadOptions,
+            )),
             ...(defaultModel ? { defaultModel } : {}),
             ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };
@@ -718,21 +728,26 @@ async function createInstanceThread(
     ?? config.defaults.backend;
   let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
-  if (args.model) {
-    // Match a model named the way a person says it ("Refuseless / GLM-5.3
-    // abliterated") to the owner's exact id. Anything unmatched passes
-    // through as before, for the owner to accept or refuse.
-    // Only discovery needs menus for every model. Resolve against the raw owner
-    // catalog and build choices just for the selected model during admission.
+  let summary: BackendSummary | undefined;
+  const requestsSpeed = projectBackend === "codex" && (args.fastMode === true || args.serviceTier !== undefined);
+  if (args.model || requestsSpeed) {
+    // Only discovery needs menus for every model. Apply owner policy just to
+    // the selected model, even when the project uses a large catalog.
     try {
       const listed = await backend.listBackends({});
-      catalog = listed.backends.find((entry) => entry.available && entry.kind === projectBackend)?.launchpadOptions;
+      summary = listed.backends.find((entry) => entry.available && entry.kind === projectBackend);
+      catalog = summary?.launchpadOptions;
     } catch (error) {
       if (args.modelOptions && Object.keys(args.modelOptions).length) {
         return failure("invalid_arguments", `Cannot verify modelOptions on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
       }
       // Preserve owner-side admission for legacy calls without a readable catalog.
     }
+    if (requestsSpeed && summary?.codexFastAllowed === false) {
+      return failure("invalid_arguments", `Codex Fast and service tiers are disabled on ${instance.label}.`);
+    }
+  }
+  if (args.model) {
     const options = catalog?.models ?? [];
     const reference = resolveModelOptionReference(options, args.model);
     if (reference.candidates.length > 1) {
@@ -745,6 +760,7 @@ async function createInstanceThread(
       args = { ...args, model: reference.id };
     }
     modelOption = findOfferedModelOption(options, args.model);
+    if (summary && modelOption) modelOption = ownerModelOption(summary, modelOption);
     // Inherited-effort filtering also needs the backend-wide fallback menu.
     if (modelOption?.supportsReasoning && !modelOption.reasoningEfforts && catalog?.reasoningEfforts) {
       modelOption = { ...modelOption, reasoningEfforts: catalog.reasoningEfforts };

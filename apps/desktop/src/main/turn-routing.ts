@@ -6,7 +6,7 @@ import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend
 import type { AppServerBackendKind, AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
-  parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type StoredTurnRoutingRule,
+  parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type TurnRouteTarget, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
 import { getMainLogger } from "./log";
 
@@ -66,13 +66,38 @@ export class TurnRoutingService {
   // Keep that authority local to the owner's tag object, never on the wire.
   private readonly cleanHandoffs = new WeakMap<TurnRouteTags, TurnRouteContext>();
 
-  async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model) {
+  // An explicit selection pins its model and only the requested preferences.
+  // Check again at dispatch when project rules and recent edits become visible.
+  private readonly requiredHandoffSettings = new WeakMap<TurnRouteTags, TurnRouteTarget>();
+
+  private checkHandoffSettings(tags: TurnRouteTags, target: TurnRouteTarget) {
+    const required = this.requiredHandoffSettings.get(tags);
+    if (required && (
+      required.backend !== target.backend || required.model !== target.model
+      || ("reasoningEffort" in required && required.reasoningEffort !== target.reasoningEffort)
+      || ("serviceTier" in required && required.serviceTier !== target.serviceTier)
+    )) {
+      throw new Error("Handoff routing conflicts with modelOptions. Choose options for the routed destination.");
+    }
+  }
+
+  async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model, selections?: Model) {
     const raw = { backend, ...tags, model: settings.model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier };
     const rules = this.matches(raw);
-    if (!rules.some((rule) => rule.set.backend && rule.set.backend !== backend)) return undefined;
+    if (selections && Object.keys(selections).length) {
+      this.requiredHandoffSettings.set(tags, {
+        backend, model: settings.model,
+        ...(selections.reasoningEffort !== undefined ? { reasoningEffort: selections.reasoningEffort } : {}),
+        ...(selections.serviceTier !== undefined || selections.fastMode !== undefined ? { serviceTier: settings.serviceTier } : {}),
+      });
+      if (!rules.length) return undefined;
+    } else if (!rules.some((rule) => rule.set.backend && rule.set.backend !== backend)) {
+      return undefined;
+    }
     const context = parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
     const decision = await this.evaluate(context, rules, true);
     if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+    this.checkHandoffSettings(tags, decision.effective);
     if (decision.effective.backend === backend) return undefined;
     this.cleanHandoffs.set(tags, context);
     return decision.effective;
@@ -146,6 +171,7 @@ export class TurnRoutingService {
     if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
     this.storage.record(result, params.threadId);
     if (result.diagnostics.length) throw new Error(result.diagnostics.join(" "));
+    if (params.routing) this.checkHandoffSettings(params.routing, result.effective);
     // Workflow turns are already priced against the same substituted baseline.
     if (callerKind !== "workflow" && result.matchedRuleIds.length && isRoutingDownshift(result)) {
       this.downshifts.set(request, result.matchedRuleIds[0]!);
