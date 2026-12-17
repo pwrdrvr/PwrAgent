@@ -141,7 +141,7 @@ export function buildForgePrToolDefinitions(handler?: ForgePrToolHandler): Agent
   return FORGE_PR_TOOL_OPERATIONS.map((operation): AgentToolDefinition => {
     const write = forgePrToolGroup(operation, {}) !== "read";
     return {
-      namespace: PWRAGENT_TOOL_NAMESPACE, name: operation, description: descriptions[operation],
+      namespace: PWRAGENT_TOOL_NAMESPACE, name: operation, description: descriptions[operation], scriptAvailable: Boolean(handler),
       annotations: write ? { readOnlyHint: false, destructiveHint: operation === "merge_pull_request" || operation === "delete_pull_request_artifact" || operation.endsWith("_stack_operation") || operation === "publish_stack_layer", openWorldHint: true } : { readOnlyHint: true, openWorldHint: true },
       inputSchema: {
         type: "object", additionalProperties: false,

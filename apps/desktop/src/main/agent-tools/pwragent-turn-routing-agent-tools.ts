@@ -77,7 +77,10 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
             }
             case "routing_rule_test": {
               const candidate = args.rule === undefined ? undefined : { ...readRule(service, args.rule), version: 0 };
-              return agentToolSuccess(await service.preview(parseTurnRouteContext(args.context), candidate));
+              const preview = await service.preview(parseTurnRouteContext(args.context), candidate);
+              // A no-op route can share the original object. Keep both values
+              // independent for in-process callers that redact repeated refs.
+              return agentToolSuccess({ ...preview, effective: { ...preview.effective } });
             }
           }
         } catch {

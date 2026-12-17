@@ -1,32 +1,64 @@
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import { automationMcpToolAllowed, type AutomationMcpServer, selectAutomationMcpServers } from "../automations/automation-mcp-policy";
 import type { AutomationExecutionProfile } from "@pwragent/shared/contracts/automations";
-import type { ScriptData } from "@pwragent/shared/scripts";
+import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
+import { scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+
+export type ScriptPolicy = { capabilities: ScriptCapabilities; profile?: AutomationExecutionProfile };
+
+export function scriptOperationSupported(name: string): boolean {
+  if (name !== "decisions_invoke" && !scriptToolName(name)) return false;
+  // Discovery and context reads can fan out across a connection. Agents
+  // discover with search_mcp_tools, then declare the specific target.
+  return !["search_mcp_tools", "read_mcp_context", "manage_mcp_connections"].includes(name);
+}
+
+export function scriptOperationAllowed(name: string, mode: unknown): boolean {
+  return isThreadExecutionMode(mode) && scriptOperationSupported(name)
+    && (mode === "full-access" || !/^(prompt_template|routing_rule)_(upsert|delete)$/.test(name));
+}
+
+export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData) {
+  if (name === "decisions_invoke") return capabilities.decisions === true;
+  if (!capabilities.tools?.includes(name)) return false;
+  if (name !== "call_mcp_tool") return true;
+  const grant = scriptConnectorGrant(args.connectionId, args.toolName);
+  return Boolean(grant && capabilities.tools.includes(grant));
+}
 
 export function scriptRequestAllowed(
   mode: unknown, name: string, args: ScriptData, profile?: AutomationExecutionProfile,
-  servers?: AutomationMcpServer[],
+  servers?: AutomationMcpServer[], capabilities?: ScriptCapabilities, role?: readonly string[],
 ): boolean {
-  if (!isThreadExecutionMode(mode) || checkAgentAccessRequest(mode, args)
-    || (profile?.executionMode && checkAgentAccessRequest(profile.executionMode, args))) return false;
-  if (name === "call_mcp_tool" || name === "read_mcp_context" || name === "search_mcp_tools") {
-    const { connectionId, toolName } = args;
-    const server = servers?.find((entry) => entry.connectionId === connectionId);
-    if (servers && !server) return false;
-    const names = server ? [server.name, ...(server.aliases ?? [])] : [String(connectionId)];
-    if (profile?.mcpAllowlist?.length) {
-      if (typeof connectionId !== "string") return false;
-      try {
-        const target = server ?? { name: connectionId, connectionId };
-        const selected = selectAutomationMcpServers(servers ?? [target], profile.mcpAllowlist);
-        if (selected && !selected.has(target)) return false;
-      } catch {
-        return false;
-      }
+  if (!isThreadExecutionMode(mode) || !scriptOperationAllowed(name, mode)
+    || checkAgentAccessRequest(mode, args)
+    || (profile?.executionMode && (!scriptOperationAllowed(name, profile.executionMode)
+      || checkAgentAccessRequest(profile.executionMode, args)))) return false;
+  if (capabilities && !scriptDeclared(capabilities, name, args)) return false;
+  if (role && !role.includes(name)) return false;
+  if (name !== "call_mcp_tool") return !profile?.toolAllowlist?.length || profile.toolAllowlist.includes(name);
+
+  const { connectionId, toolName } = args;
+  const grant = scriptConnectorGrant(connectionId, toolName);
+  if (!grant || !capabilities || (role && !role.includes(grant))
+    || !servers || typeof toolName !== "string") return false;
+  const targets = servers.filter(entry => entry.connectionId === connectionId);
+  const server = targets[0];
+  if (!server || targets.length !== 1) return false;
+  const names = [server.name, ...(server.aliases ?? [])];
+  try {
+    const selected = selectAutomationMcpServers(servers, profile?.mcpAllowlist);
+    if (selected && !selected.has(server)) return false;
+    const tools = profile?.toolAllowlist;
+    if (!automationMcpToolAllowed(tools, names, toolName)) return false;
+    // A qualified grant using a display alias must resolve uniquely too.
+    if (tools?.length && !tools.includes(toolName)) {
+      const aliases = names.filter(alias => tools.includes("mcp__" + alias + "__" + toolName));
+      if (!selectAutomationMcpServers(servers, aliases)?.has(server)) return false;
     }
-    if (name === "call_mcp_tool" && (typeof connectionId !== "string" || typeof toolName !== "string"
-      || !automationMcpToolAllowed(profile?.toolAllowlist, names, toolName))) return false;
+  } catch {
+    return false;
   }
   return true;
 }

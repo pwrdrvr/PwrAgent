@@ -8,7 +8,6 @@ import type { AutomationAgentAssignment, AutomationScriptBinding } from "@pwrage
 import type { ScriptData, ScriptDefinition, ScriptPrompt } from "@pwragent/shared/scripts";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
-import { scriptRequestAllowed } from "./script-access";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { resolvePwragentRoot } from "../profile";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
@@ -19,7 +18,7 @@ import { compileScript } from "./script-worker";
 import { runScript } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
-  | "scriptMcpServers" | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
+  | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
 type Actor = AutomationAgentAssignment & { turnId?: string };
 
 function cursorProject(project: string, actor: Actor, slug: string): string {
@@ -117,17 +116,8 @@ export class ScriptService {
     signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false,
   ) {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
-    const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
-      const mode = await this.host.resolveAgentCallerExecutionMode(context);
-      const servers = (profile?.mcpAllowlist?.length || profile?.toolAllowlist?.length)
-        && (name === "call_mcp_tool" || name === "read_mcp_context" || name === "search_mcp_tools")
-        ? await this.host.scriptMcpServers(context) : undefined;
-      if (!scriptRequestAllowed(mode, name, args, profile, servers)) {
-        throw new Error("Script exceeds caller access");
-      }
-      abort.throwIfAborted();
-      return this.host.callScriptTool(context, name, args, abort);
-    };
+    const tool = (name: string, args: ScriptData, abort: AbortSignal) =>
+      this.host.callScriptTool(context, name, args, abort, { capabilities: script.manifest.capabilities, profile });
     return runScript(script, input, {
       workflow,
       project: cursorProject(project, actor, script.manifest.slug),

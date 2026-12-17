@@ -48,6 +48,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
   const scripts = new ScriptService(host, registry);
   const catalogs = resolveAgentToolCatalogs({
     scriptHandler: scripts.handle, forgeReadHandler: forge,
+    scriptSdk: (_, names) => server.scriptCatalog(context, "default", names),
     openAIDecisionsHandler: { invoke } as unknown as PwrAgentOpenAIDecisionsHandler,
   });
   const service = new DesktopAutomationService({ registry: host, store, scripts });
@@ -78,6 +79,10 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
       })).toMatchObject({ version: 1 });
     });
     await measure("script-idle", "List, read and dry-run without any durable write", async () => {
+      expect((await call("script_sdk", {}))?.tools).toContain("get_forge_status");
+      expect(await call("script_sdk", { tool: "get_forge_status" })).toMatchObject({
+        capability: { tools: ["get_forge_status"] }, inputSchema: { properties: { refresh: { default: false } } },
+      });
       await call("script_list", {});
       await call("script_get", { slug });
       expect(await call("script_test", {

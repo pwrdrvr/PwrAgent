@@ -1449,6 +1449,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               assignedAgentHandler: ports.assignedAgentHandler,
               workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,
+              scriptSdk: ports.scriptSdk,
               federationHandler: ports.federationHandler,
               mcpGatewayTools: ports.mcpGatewayTools,
               mcpConnectionHandler: async (request) =>

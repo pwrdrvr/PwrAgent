@@ -121,6 +121,11 @@ export class AgentToolRouter {
     return Boolean(this.findDefinition(call.namespace, call.tool));
   }
 
+  scriptAvailable(name: string): boolean {
+    const definition = this.findMcpDefinition(undefined, name);
+    return Boolean(definition && definition.advertise !== false && definition.scriptAvailable !== false);
+  }
+
   acceptsMcpToolCall(params: {
     namespace?: string;
     tool: string;
@@ -170,6 +175,7 @@ export class AgentToolRouter {
     responseFlushed?: Promise<void>;
     reportProgress?: (message: string) => void;
     reportMcpProgress?: AgentToolCallContext["reportMcpProgress"];
+    recheckScriptAccess?: AgentToolCallContext["recheckScriptAccess"];
   }): Promise<AgentMcpToolCallResponse> {
     const definition = this.findMcpDefinition(params.namespace, params.tool);
     if (!definition) {
@@ -189,6 +195,7 @@ export class AgentToolRouter {
       transport: "mcp",
       signal: params.signal,
       responseFlushed: params.responseFlushed,
+      ...(params.recheckScriptAccess ? { recheckScriptAccess: params.recheckScriptAccess } : {}),
       ...(params.reportMcpProgress ? { reportMcpProgress: params.reportMcpProgress } : {}),
       ...(params.reportProgress ? { reportProgress: params.reportProgress } : {}),
     };

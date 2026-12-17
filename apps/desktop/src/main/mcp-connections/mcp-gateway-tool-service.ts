@@ -1,3 +1,4 @@
+import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { McpToolReauthorized } from "./mcp-connection-rpc-client";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import type { CallToolResult, ElicitRequestParams, Tool } from "@modelcontextprotocol/sdk/types.js";
@@ -413,6 +414,7 @@ export class McpGatewayToolService {
     const gatewayOnly = usesManagedAcpConnectionGateway(context.backend);
     const limit = gatewayOnly ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_INVOCATION_BYTES;
     if (Buffer.byteLength(JSON.stringify(args)) > limit) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("VALIDATION_ERROR");
       throw new Error(gatewayOnly
         ? `The MCP invocation exceeds the ${limit}-byte gateway size limit. No tool was invoked.`
         : "The MCP invocation exceeds the approval size limit. Use native MCP invocation for larger arguments.");
@@ -424,6 +426,7 @@ export class McpGatewayToolService {
         return await this.callWithApproval(args, context, signal, extend, args.schemaRevision);
       } catch (error) {
         if (!(error instanceof McpToolReauthorized)) throw error;
+        if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
         return await this.callWithApproval(args, context, signal, extend, error.revision);
       }
     }, MCP_CONNECTION_TOOL_MAX_TOTAL_TIMEOUT_MS + MCP_CONNECTION_TOOL_TIMEOUT_MS + MCP_DISCOVERY_RESPONSE_GRACE_MS);
@@ -442,11 +445,24 @@ export class McpGatewayToolService {
       onSignInRequired: this.signInElicitation(args.connectionId, context, signal),
     }) as McpGatewayTool[];
     const tool = tools.find((entry) => entry.toolName === args.toolName);
+    // A script cannot adopt a different identity or revision across sign-in.
+    if (context.recheckScriptAccess && (tool?.connectionId !== args.connectionId
+      || tool.schemaRevision !== revision || tools.filter(t => t.toolName === args.toolName).length !== 1)) {
+      throw new ScriptToolError("CAPABILITY_DENIED");
+    }
     if (!tool || !revision || (tool.schemaRevision !== revision && tool.priorSchemaRevision !== revision)) {
       throw new Error("The tool schema or authorization changed. Search again.");
     }
-    if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is not permitted for the calling thread.");
-    await validateGatewayArguments(tool.definition, args.arguments);
+    if (this.options.toolAllowed?.(tool, context) === false) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("This MCP tool is not permitted for the calling thread.");
+    }
+    try {
+      await validateGatewayArguments(tool.definition, args.arguments);
+    } catch (error) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("VALIDATION_ERROR");
+      throw error;
+    }
     await this.requireSelected(args.connectionId, context, signal);
     const source: McpGatewaySource = {
       connectionId: tool.connectionId, serverName: tool.serverName,
@@ -456,9 +472,16 @@ export class McpGatewayToolService {
     const approval = tool.consentRevision
       ? await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools), tool.consentRevision)
       : await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools));
-    if (!approval) throw new Error("The MCP tool invocation was not approved.");
+    if (!approval) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("The MCP tool invocation was not approved.");
+    }
+    await context.recheckScriptAccess?.();
     await this.requireSelected(args.connectionId, context, signal);
-    if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is no longer permitted for the calling thread.");
+    if (this.options.toolAllowed?.(tool, context) === false) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("This MCP tool is no longer permitted for the calling thread.");
+    }
     // The owner lists and validates again, preventing schema/auth changes while
     // approval was pending from executing a different operation under that grant.
     const elicit = this.options.elicit;
@@ -492,7 +515,10 @@ export class McpGatewayToolService {
 
   private async requireSelected(id: string, context: AgentToolCallContext, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (!(await this.options.selectedConnections(context)).includes(id)) throw new Error("This connection is no longer selected for the calling thread.");
+    if (!(await this.options.selectedConnections(context)).includes(id)) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("This connection is no longer selected for the calling thread.");
+    }
     signal.throwIfAborted();
   }
 

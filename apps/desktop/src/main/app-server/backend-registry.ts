@@ -1,3 +1,6 @@
+import { scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
@@ -2962,6 +2965,7 @@ export class DesktopBackendRegistry {
       get assignedAgentHandler() { return current().assignedAgents?.handle; },
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
+      get scriptSdk() { return current().scriptSdk; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
@@ -3683,14 +3687,31 @@ export class DesktopBackendRegistry {
     return action === "accept" ? "approved" as const : "rejected" as const;
   }
 
+  private get scriptSdk(): ScriptSdkHandler | undefined {
+    const server = this.agentToolMcpServer;
+    if (!this.scriptHandler || !server?.scriptCatalog) return undefined;
+    return async ({ backend, threadId, turnId }, names) => {
+      if (!turnId || !await this.getThreadAgentMetadata({ backend, threadId })) throw new Error("Expected an Agent turn");
+      const actor = { backend, threadId, turnId };
+      const executionMode = await this.resolveAgentCallerExecutionMode(actor);
+      return server.scriptCatalog!(actor, executionMode, names);
+    };
+  }
+
   async callScriptTool(
     context: { backend: AppServerBackendKind; threadId: string; turnId: string },
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    policy?: ScriptPolicy,
   ): Promise<unknown> {
-    if (!this.agentToolMcpServer?.callFromScript) throw new Error("Script tools unavailable");
-    return this.agentToolMcpServer.callFromScript(context, name, args, signal);
+    if (!this.agentToolMcpServer?.callFromScript) throw new ScriptToolError("CAPABILITY_DENIED");
+    return this.agentToolMcpServer.callFromScript(context, name, args, signal, policy, async () => {
+      const servers = name === "call_mcp_tool" ? await this.scriptMcpServers(context) : undefined;
+      const mode = await this.resolveAgentCallerExecutionMode(context);
+      return scriptRequestAllowed(mode, name, args, policy?.profile, servers, policy?.capabilities,
+        this.assignedAgents?.store.tools(context));
+    });
   }
 
   // Installed by the owner once the profile state database is open.
@@ -11856,6 +11877,7 @@ export class DesktopBackendRegistry {
       assignedAgentHandler: this.assignedAgents?.handle,
       workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
+      scriptSdk: this.scriptSdk,
       federationHandler: this.federationHandler,
       mcpGatewayTools: this.mcpGatewayTools,
       mcpConnectionHandler: async (request) =>
@@ -21928,6 +21950,7 @@ export class DesktopBackendRegistry {
         assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
+        scriptSdk: this.scriptSdk,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (request) =>
@@ -26152,6 +26175,7 @@ export class DesktopBackendRegistry {
         assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
+        scriptSdk: this.scriptSdk,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (connectionRequest) =>
