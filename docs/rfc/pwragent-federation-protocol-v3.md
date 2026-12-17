@@ -542,9 +542,9 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 ### 6.1.1 THREADS_CORE v2 — agent thread inbox (desktop compatibility)
 
-This section describes the desktop compatibility transport. The native resource contract in §8.7 supersedes this encoding for CORE_NATIVE sessions.
+This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The desktop host offers `0xa8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL` and `CORE_STREAM_RELAY`) and version 1 of profiles 1 through 6 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 12 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
