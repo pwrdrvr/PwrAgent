@@ -329,9 +329,11 @@ export class WorkflowService {
       }
       case "workflow_retry": {
         const run = this.store.load(actor, id);
-        workflowCheck(run.status === "failed" || run.status === "cancelled", "retry status");
-        const root = run.frames[0]!;
-        return this.trigger(actor, root.slug, root.version, workflowObject(this.store.read(root.input)), run);
+        const from = args.from === undefined ? "entry" : args.from;
+        workflowCheck(from === "entry" || from === "failed_step", "retry starting point");
+        workflowCheck(run.forge?.event !== "merge-conflict", "unsafe retry. Merge stages require a live Forge incident.");
+        const engine = this.engine(actor, run.forge);
+        return this.launch(engine.retry(run, actor, from), engine);
       }
       case "workflow_trigger":
         return this.trigger(actor, workflowKey(args.slug), version, workflowObject(args.input ?? {}), undefined, args.setupRevision);

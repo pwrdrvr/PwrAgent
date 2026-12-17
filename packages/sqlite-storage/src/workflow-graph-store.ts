@@ -53,7 +53,9 @@ export const WORKFLOW_GRAPH_SCHEMA = `
 type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
 
 function references(run: WorkflowRun) {
-  return new Set(run.frames.flatMap((frame) => [frame.input, ...Object.values(frame.outputs)]));
+  return new Set(run.frames.flatMap(frame => [
+    frame.input, ...Object.values(frame.outputs), ...(frame.returned ? [frame.returned] : []),
+  ]));
 }
 
 export class WorkflowGraphStore implements WorkflowStore {
@@ -165,6 +167,8 @@ export class WorkflowGraphStore implements WorkflowStore {
   }
 
   private recordReceipt(run: WorkflowRun, step: WorkflowStep, index: number, admission = false) {
+    // Admission and spend belong exclusively to the original attempt.
+    if (step.replayedFrom) return;
     const receipt = step.accounting![index]!;
     const id = "workflow:" + run.id + ":" + step.seq + ":" + index;
     if (receipt.turn && !admission) return this.savings().creditTurn(id, receipt.units);
@@ -173,16 +177,53 @@ export class WorkflowGraphStore implements WorkflowStore {
     }, receipt.turn);
   }
 
+  private copyPayloads(run: WorkflowRun) {
+    // A later child pop or output replacement must never unlink the source
+    // checkpoint's files, even when a second owner loses the retry race.
+    const copied: string[] = [];
+    const copy = (key: string) => {
+      const file = this.write(this.read(key));
+      copied.push(file);
+      return file;
+    };
+    try {
+      for (const f of run.frames) {
+        f.input = copy(f.input);
+        if (f.returned) f.returned = copy(f.returned);
+        for (const [name, key] of Object.entries(f.outputs)) f.outputs[name] = copy(key);
+      }
+    } catch (error) {
+      for (const file of copied) this.remove(file);
+      throw error;
+    }
+  }
+
   save(run: WorkflowRun, ...steps: WorkflowStep[]) {
     const db = this.state.raw;
     const revision = run.revision + 1;
-    const checkpoint = this.write({ ...run, revision });
+    const fork = revision === 1 && run.retryFrom === "failed_step";
+    if (fork) this.copyPayloads(run);
     const summary = JSON.stringify(workflowSummary(run));
     const active = Number(["waiting", "approval", "running"].includes(run.status));
     let previous: string | undefined;
+    let checkpoint: string | undefined;
     try {
+      checkpoint = this.write({ ...run, revision });
       db.transaction(() => {
         if (revision === 1) {
+          if (fork) {
+            // Consume the one retry opportunity atomically with its successor.
+            const claim = db.prepare(`UPDATE workflow_graph_runs SET summary = json_set(summary, '$.failedStepRetry', json('false'))
+              WHERE id = ? AND scope = ? AND active = 0 AND json_extract(summary, '$.failedStepRetry') = 1`)
+              .run(run.retryOf, scope(run.actor));
+            if (!claim.changes) throw new StaleWorkflowCheckpoint("Workflow step already retried");
+            // Only the last 100 receipts are visible. Older history and live
+            // pricing remain available under the original run ID.
+            db.prepare(`INSERT INTO workflow_graph_steps (run, seq, status, metadata)
+              SELECT ?, seq, status, metadata FROM workflow_graph_steps
+              WHERE run = ? AND status = 'succeeded' ORDER BY seq DESC LIMIT 100`)
+              .run(run.id, run.retryOf);
+          }
           if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
           db.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
             VALUES (?, ?, ?, ?, ?, ?, ?)`).run(run.id, scope(run.actor), process.pid, revision, active, summary, checkpoint);
@@ -211,7 +252,7 @@ export class WorkflowGraphStore implements WorkflowStore {
         }
       }).immediate();
     } catch (error) {
-      this.remove(checkpoint);
+      if (checkpoint) this.remove(checkpoint);
       if (revision === 1) for (const key of references(run)) this.remove(key);
       throw error;
     }
@@ -241,6 +282,7 @@ export class WorkflowGraphStore implements WorkflowStore {
       run.error = summary.error;
       run.revision = row.revision;
     }
+    run.failedStepRetry = summary.failedStepRetry;
     if (run.revision !== row.revision || run.status !== summary.status || run.count !== summary.count
       || run.micros !== summary.micros || run.frames.at(-1)!.node !== summary.node) throw new Error("Checkpoint mismatch");
     this.committed.set(run, references(run));

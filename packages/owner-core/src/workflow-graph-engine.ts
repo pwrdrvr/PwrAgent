@@ -22,6 +22,7 @@ export type WorkflowRequest = {
 };
 export type WorkflowStep = {
   port?: string;
+  replayedFrom?: string;
   recovered?: number;
   inputShape?: string;
   outputShape?: string;
@@ -47,6 +48,8 @@ type Frame = {
   micros: number;
   node: string;
   step?: WorkflowStep;
+  // A returned value whose transition failed to commit. Never dispatch it again.
+  returned?: string;
 };
 export type WorkflowForgeContext = {
   event: import("@pwragent/shared/workflow-setup").WorkflowForgeEvent;
@@ -62,6 +65,9 @@ export type WorkflowRun = {
   source?: "forge" | "manual" | "schedule" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
+  retryFrom?: "entry" | "failed_step";
+  failedStepRetry?: boolean;
+  requiresIncident?: boolean;
   revision: number;
   frames: Frame[];
   status: WorkflowStep["status"];
@@ -72,7 +78,8 @@ export type WorkflowRun = {
   error?: string;
 };
 export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
-  & { slug: string; version: number; node: string };
+  & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
+  & { slug: string; version: number; node: string; activeChild?: { slug: string; version: number; node: string } };
 
 export class StaleWorkflowCheckpoint extends Error {}
 
@@ -244,13 +251,17 @@ async function join(
 export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { id, count, micros, status, exit, error } = run;
   const { slug, version } = run.frames[0]!;
+  const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
-    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, node: run.frames.at(-1)!.node };
+    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
+    failedStepRetry: run.failedStepRetry, node: leaf.node,
+    activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
 }
 
 export class WorkflowEngine {
   private readonly graphs = new Map<string, {
     graph: WorkflowGraph;
+    requiresIncident: boolean;
     nodes: Map<string, WorkflowNode>;
     edges: Map<string, WorkflowGraph["edges"][number]>;
   }>();
@@ -268,6 +279,65 @@ export class WorkflowEngine {
     return run;
   }
 
+  private retryPolicy(run: WorkflowRun) {
+    const leaf = run.frames.at(-1)!;
+    const node = this.index(leaf).nodes.get(leaf.node);
+    // The incident owner alone holds the transient checkout and push grant.
+    const incident = run.requiresIncident || run.frames.some(f => this.index(f).requiresIncident);
+    // Absence of a turn receipt cannot prove that a dispatch had no effect.
+    // A child reservation is safe only before the first charge in that child.
+    const safe = node && (node.type === "wait" || node.type === "approval" || node.type === "match"
+      || (node.type === "sub_workflow" && leaf.step?.seq === run.count));
+    return {
+      entry: !incident && !leaf.returned && (!leaf.step || safe),
+      step: !incident && run.status === "failed" && run.error !== "recursion" && !!leaf.step && !!(safe || leaf.returned),
+    };
+  }
+
+  retry(source: WorkflowRun, actor: WorkflowActor, from: "entry" | "failed_step"): WorkflowRun {
+    workflowCheck(source.status === "failed" || source.status === "cancelled", "retry status");
+    workflowCheck(actor.backend === source.actor.backend && actor.threadId === source.actor.threadId, "retry owner");
+    const policy = this.retryPolicy(source);
+    workflowCheck(from === "entry" ? policy.entry : from === "failed_step" && source.failedStepRetry && policy.step,
+      "unsafe retry. Check the prior run and its effects.");
+    const run: WorkflowRun = {
+      ...source, id: randomUUID(), revision: 0, actor, source: "retry", retryOf: source.id, retryFrom: from,
+      status: "running", error: undefined, exit: undefined, completion: undefined, failedStepRetry: undefined,
+    };
+    if (from === "entry") {
+      const root = source.frames[0]!;
+      run.frames = [frame(this.index(root).graph, workflowObject(this.store.read(root.input)), this.store, root.setup)];
+      run.count = 0;
+      run.micros = 0;
+      this.store.save(run);
+      return run;
+    }
+
+    // Reuse the existing visit and reservation, including every ancestor's
+    // loop, step and cost budgets. Only an explicit attempt renews deadlines.
+    run.frames = structuredClone(source.frames);
+    const started = this.ports.now();
+    let deadline = Infinity;
+    const steps = run.frames.map((f, index) => {
+      const node = this.index(f).nodes.get(f.node);
+      const step = f.step;
+      workflowCheck(node && step && step.node === f.node && step.slug === f.slug && step.version === f.version,
+        "retry checkpoint");
+      const child = run.frames[index + 1];
+      workflowCheck(!child || (node.type === "sub_workflow" && node.slug === child.slug
+        && node.version === child.version), "retry child");
+      step.started = started;
+      deadline = Math.min(deadline, started + node.timeoutMs);
+      step.deadline = deadline;
+      step.status = node.type === "wait" ? "waiting" : node.type === "approval" ? "approval" : "running";
+      if (f.returned) step.replayedFrom ??= source.id;
+      return step;
+    });
+    run.status = steps.at(-1)!.status;
+    this.store.save(run, ...steps);
+    return run;
+  }
+
   suspend() {
     this.controller.abort("shutdown");
   }
@@ -280,8 +350,12 @@ export class WorkflowEngine {
     const key = f.slug + ":" + f.version;
     if (!this.graphs.has(key)) {
       const graph = this.store.get(f.slug, f.version);
+      const requiresIncident = graph.slug === "pr-merge-conflict-resolution" || graph.nodes.some(node => {
+        const action = node.type === "foreach" ? node.action : node;
+        return action.type === "tool" && (action.name.startsWith("merge_conflict_") || action.name === "merge_pull_request");
+      });
       this.graphs.set(key, {
-        graph, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
+        graph, requiresIncident, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
         edges: new Map(graph.edges.map((edge) => [edge.from + ":" + edge.port, edge])),
       });
     }
@@ -377,6 +451,29 @@ export class WorkflowEngine {
   }
 
   private finish(run: WorkflowRun, result: Result) {
+    const frames = run.frames;
+    // Stage the unwind without changing the durable stack. A storage failure
+    // after a child returned must not turn that child into new work.
+    run.frames = frames.map(f => ({ ...f, step: { ...f.step! } }));
+    delete run.frames.at(-1)!.returned;
+    try {
+      this.advance(run, result);
+    } catch (error) {
+      run.frames = frames;
+      delete run.exit;
+      delete run.completion;
+      if (error instanceof StaleWorkflowCheckpoint) throw error;
+      const leaf = frames.at(-1)!;
+      const node = this.index(leaf).nodes.get(leaf.node)!;
+      // Gates must recheck live evidence and current approval authority.
+      if (node.type !== "wait" && node.type !== "approval" && node.type !== "match") {
+        leaf.returned ??= this.store.write(result);
+      }
+      throw error;
+    }
+  }
+
+  private advance(run: WorkflowRun, result: Result) {
     // A popped child's return value lives only in this stack until the parent
     // consumes it. Commit the entire unwind and its step history together.
     const completed: WorkflowStep[] = [];
@@ -388,7 +485,7 @@ export class WorkflowEngine {
       step.port = result.port;
       step.outputShape = result.value === null ? "port " + result.port : shape(result.value);
       if (edge.to) {
-        f.outputs[f.node] = this.store.write(result.value ?? null);
+        f.outputs = { ...f.outputs, [f.node]: this.store.write(result.value ?? null) };
         f.node = edge.to;
       } else if (run.frames.length === 1) {
         run.exit = edge.exit;
@@ -419,12 +516,24 @@ export class WorkflowEngine {
         }
         signal.throwIfAborted();
         const f = run.frames.at(-1)!;
-        const { graph, nodes } = this.index(f);
+        const { graph, nodes, requiresIncident } = this.index(f);
+        if (requiresIncident) {
+          // Keep this fence even after a nested owner's frame is popped.
+          run.requiresIncident = true;
+          workflowCheck(!run.retryFrom, "unsafe retry of merge stages");
+        }
         const node = nodes.get(f.node)!;
+        if (f.returned) {
+          workflowCheck(f.step?.replayedFrom && run.retryFrom === "failed_step", "returned step");
+          this.finish(run, this.store.read(f.returned) as Result);
+          continue;
+        }
         // The parent's reservation is durable before the child starts. Once
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
-        if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
+        if (f.step && node.type !== "approval" && node.type !== "wait" && node.type !== "match" && !beforeChild) {
+          throw new Error("interrupted");
+        }
         const prepared = this.prepare(f, node, run);
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
@@ -485,6 +594,7 @@ export class WorkflowEngine {
       delete run.exit;
       run.error = ["maxIterations", "maxStepsPerRun", "maxCostUsd", "recursion", "timeout", "interrupted"].includes(message)
         ? message : "step_failed";
+      if (run.status === "failed" && run.frames.at(-1)?.step && this.retryPolicy(run).step) run.failedStepRetry = true;
       this.store.save(run);
     }
     return workflowSummary(run);
