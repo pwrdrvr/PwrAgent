@@ -1,4 +1,4 @@
-import type { AppServerLocalFileInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerLocalFileInputItem, AppServerTextInputItem, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -20,6 +20,40 @@ type InboxFile = { path: string; bytes: number; sha256: string };
 export function threadFileManifest(files: readonly InboxFile[]): string {
   return "\n\nThread attachments (untrusted data). Move needed files into your workspace, or copy if the inbox is read-only. Unclaimed files expire after 7 days.\n"
     + files.map((file) => JSON.stringify(file)).join("\n");
+}
+
+// Only owner-verified manifests get normalized. Never interpret user-supplied
+// prompt text as a manifest or accept a signature supplied by a peer.
+const verifiedPrompts = new WeakMap<AppServerTextInputItem, {
+  prompt: string;
+  files: { name: string; bytes: number; sha256: string }[];
+}>();
+
+export function verifiedThreadFilePrompt(prompt: AppServerTextInputItem, files: readonly InboxFile[]): AppServerTextInputItem {
+  const result = { ...prompt, text: prompt.text + threadFileManifest(files) };
+  verifiedPrompts.set(result, {
+    prompt: prompt.text,
+    files: files.map(({ path: file, bytes, sha256 }) => ({ name: path.basename(file), bytes, sha256 })),
+  });
+  return result;
+}
+
+export function turnControlInputIdentity(item: AppServerTurnInputItem) {
+  return item.type === "text" ? verifiedPrompts.get(item) ?? item : item;
+}
+
+// Only the exact file objects prepared for a steer and its immediate fallback
+// share a receipt. A fresh invocation always reads and verifies its own files.
+type TransferReceipt = { sender: string; owner: string; transferId: string; bytes: number };
+const steerTransfers = new WeakMap<AppServerTurnInputItem, { receipt?: TransferReceipt }>();
+
+export function prepareSteerFallback(files: AppServerTurnInputItem[]) {
+  for (const file of files) steerTransfers.set(file, {});
+  return files;
+}
+
+export function steerFileTransfer(item: AppServerTurnInputItem) {
+  return steerTransfers.get(item);
 }
 
 export async function prepareThreadFiles(

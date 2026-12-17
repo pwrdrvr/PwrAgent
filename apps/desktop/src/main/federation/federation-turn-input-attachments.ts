@@ -1,4 +1,4 @@
-import { createInboxDirectory, THREAD_FILE_MIME, threadFileManifest } from "../app-server/thread-file-delivery";
+import { createInboxDirectory, steerFileTransfer, THREAD_FILE_MIME, verifiedThreadFilePrompt } from "../app-server/thread-file-delivery";
 import { normalizeFederationImageFile } from "./federation-image-normalization";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -86,6 +86,14 @@ export async function prepareOutgoingFederationTurnInput(params: {
   let remaining = MAX_TURN_INPUT_ATTACHMENT_BYTES;
 
   for (const item of params.input) {
+    const transfer = steerFileTransfer(item);
+    const receipt = transfer?.receipt;
+    if (receipt && receipt.sender === params.localInstanceId && receipt.owner === params.targetInstanceId) {
+      remaining -= receipt.bytes;
+      if (remaining < 0) throw new Error("Thread files exceed 128 MiB.");
+      prepared.push({ type: "federationBlob", transferId: receipt.transferId });
+      continue;
+    }
     const staged = await stageTransferableInput(item, {
       privateStorageRoots: params.privateStorageRoots,
     });
@@ -99,18 +107,21 @@ export async function prepareOutgoingFederationTurnInput(params: {
       continue;
     }
     const threadFile = staged.type === "localFile" && staged.mimeType === THREAD_FILE_MIME;
-    if (threadFile) {
-      remaining -= staged.sizeBytes ?? (await stat(staged.path)).size;
-      if (remaining < 0) throw new Error("Thread files exceed 128 MiB.");
+    const bytes = threadFile ? staged.sizeBytes ?? (await stat(staged.path)).size : 0;
+    remaining -= bytes;
+    if (remaining < 0) throw new Error("Thread files exceed 128 MiB.");
+    const reference = await sendStagedAttachment({
+      attachment: threadFile ? staged : await normalizeFederationImageFile(staged, true),
+      localInstanceId: params.localInstanceId,
+      targetInstanceId: params.targetInstanceId,
+      sendEnvelope: params.sendEnvelope,
+    });
+    if (threadFile && transfer) {
+      transfer.receipt = {
+        sender: params.localInstanceId, owner: params.targetInstanceId, transferId: reference.transferId, bytes,
+      };
     }
-    prepared.push(
-      await sendStagedAttachment({
-        attachment: threadFile ? staged : await normalizeFederationImageFile(staged, true),
-        localInstanceId: params.localInstanceId,
-        targetInstanceId: params.targetInstanceId,
-        sendEnvelope: params.sendEnvelope,
-      }),
-    );
+    prepared.push(reference);
   }
 
   return prepared;
@@ -403,7 +414,7 @@ export class FederationTurnInputAttachmentReceiver {
       }
       const prompt = output.find((item) => item.type === "text");
       if (!prompt) throw new Error("Thread files require a prompt.");
-      return output.map((item) => item === prompt ? { ...prompt, text: prompt.text + threadFileManifest(files) } : item);
+      return output.map((item) => item === prompt ? verifiedThreadFilePrompt(prompt, files) : item);
     }
     return output;
   }

@@ -1,6 +1,11 @@
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
+import { FederationTurnInputAttachmentReceiver, prepareOutgoingFederationTurnInput } from "../federation/federation-turn-input-attachments";
+import type { AppServerThreadSummary, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   PwrAgentThreadOrchestrationRequest,
   PwrAgentThreadOrchestrationResponse,
@@ -10,7 +15,7 @@ import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import * as appState from "../state/app-state";
 import type { PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
-import type { PwrAgentFederatedThreadMessageHandler } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
+import { PwrAgentFederatedThreadMessageError, type PwrAgentFederatedThreadMessageHandler } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { getThreadTodoService, installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -157,6 +162,91 @@ function messageTarget(named: string | undefined): ThreadTodoMessageTarget {
     ...(named ? { instanceId: named, instanceLabel: "M2" } : {}),
   };
 }
+
+async function withAttachment(run: (sourcePath: string) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), "steer-files-"));
+  vi.stubEnv("PWRAGENT_HOME", root);
+  try {
+    const sourcePath = join(root, "big.py");
+    await writeFile(sourcePath, "first");
+    await run(sourcePath);
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+it("replays an accepted steer after retransmission but rejects changed files or prompt", async () => {
+  await withAttachment(async (sourcePath) => withOwner({ localInstanceId, peers }, async ({ registry }) => {
+    const receiver = new FederationTurnInputAttachmentReceiver();
+    const control = { backend: "codex", threadId: "target", operation: "steer", requestId: "retry" } as const;
+    const submit = vi.spyOn(registry as unknown as { submitActiveTurnControl: DesktopBackendRegistry["controlActiveTurn"] },
+      "submitActiveTurnControl").mockResolvedValue({ ...control, ok: true, turnId: "active", disposition: "steered" });
+    const retransmit = async (name = "big.py", text = "Review") => {
+      const wire = await prepareOutgoingFederationTurnInput({
+        input: [{ type: "text", text }, { type: "localFile", path: sourcePath, name, mimeType: THREAD_FILE_MIME }],
+        localInstanceId: "sender", targetInstanceId: "owner",
+        sendEnvelope: async (chunk) => {
+          if (chunk.kind === "blob_chunk") await receiver.receive(chunk, "sender");
+        },
+      });
+      return registry.controlActiveTurn({ ...control, input: await receiver.resolveInput(wire, "sender") });
+    };
+    expect(await retransmit()).toMatchObject({ ok: true });
+    expect(await retransmit()).toMatchObject({ ok: true, idempotentReplay: true });
+    const conflict = { ok: false, error: { code: "invalid_arguments" } };
+    expect(await retransmit("other.py")).toMatchObject(conflict);
+    expect(await retransmit("big.py", "Changed")).toMatchObject(conflict);
+    await writeFile(sourcePath, "other");
+    expect(await retransmit()).toMatchObject(conflict);
+    expect(submit).toHaveBeenCalledTimes(1);
+  }));
+});
+
+it.each(["local", "remote"])("reuses %s steer files on idle fallback even if the source disappears", async (route) => {
+  await withAttachment(async (sourcePath) => withOwner({ localInstanceId, peers }, async ({ registry, submit }) => {
+    await registry.publishLocalEvent({ backend: "codex", notification: { method: "turn/started", params: {
+      threadId: "sender", turnId: "turn", turn: { id: "turn" },
+    } } });
+    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValueOnce("\nmanifest").mockRejectedValue(new Error("gone"));
+    const prepare = vi.spyOn(registry, "prepareRemoteAgentFiles").mockResolvedValue([
+      { type: "localFile", path: sourcePath, name: "big.py", mimeType: THREAD_FILE_MIME },
+    ]);
+    vi.spyOn(registry, "listBackends").mockResolvedValue({
+      backends: [{ kind: "codex", available: true, capabilities: { steerTurn: true } }],
+    } as Awaited<ReturnType<DesktopBackendRegistry["listBackends"]>>);
+    vi.spyOn(registry, "controlActiveTurn").mockImplementation(async request => ({
+      ...request, ok: false, error: { code: "no_active_turn", message: "idle" },
+    }));
+    const chunks: string[] = [];
+    const transfer = (input: AppServerTurnInputItem[]) => prepareOutgoingFederationTurnInput({
+      input, localInstanceId, targetInstanceId: peers[0]!,
+      sendEnvelope: (chunk) => { if (chunk.kind === "blob_chunk") chunks.push(chunk.transferId); },
+    });
+    registry.setFederatedThreadControlHandler(async request => {
+      await transfer(request.input!);
+      await rm(sourcePath);
+      throw new PwrAgentFederatedThreadMessageError("no_active_turn", "idle");
+    });
+    registry.setFederatedThreadMessageHandler(async request => {
+      const wire = await transfer(request.input);
+      expect(wire[1]).toEqual({ type: "federationBlob", transferId: chunks[0] });
+      return { backend: request.backend, threadId: request.threadId, turnId: "new", instanceId: peers[0]!, instanceLabel: "Peer" };
+    });
+    const result = await (registry as unknown as Internals).performThreadTurnControlWithFallback({
+      operation: "steer_thread", context: { backend: "codex", threadId: "sender", turnId: "turn" },
+      args: { backend: "codex", threadId: "target", instanceId: route === "local" ? localInstanceId : peers[0],
+        prompt: "Review", requestId: "idle", attachments: [{ sourcePath }] },
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(stage).toHaveBeenCalledTimes(route === "local" ? 1 : 0);
+    expect(prepare).toHaveBeenCalledTimes(route === "local" ? 0 : 1);
+    expect(chunks).toHaveLength(route === "local" ? 0 : 1);
+    if (route === "local") expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: "Review\nmanifest" }],
+    }));
+  }));
+});
 
 it("resolves the owner before choosing local staging or remote attachment preparation", async () => {
   await withOwner({ localInstanceId, peers }, async ({ registry, remoteSends, submit }) => {

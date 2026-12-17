@@ -1,4 +1,4 @@
-import { prepareThreadFiles, stageThreadFiles, sweepThreadInbox } from "./thread-file-delivery";
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
@@ -1262,6 +1262,11 @@ function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): numb
   }
   return 0;
 }
+
+type SteerFileDelivery = {
+  localManifest?: string;
+  remoteFiles?: AppServerTurnInputItem[];
+};
 
 export class DesktopBackendRegistry {
   /** Immediate admissions only. This authority is never restored from a receipt. */
@@ -16731,7 +16736,7 @@ export class DesktopBackendRegistry {
     const signature = createHash("sha256")
       .update(JSON.stringify({
         expectedTurnId: request.expectedTurnId ?? null,
-        input: request.input ?? [],
+        input: request.input?.map(turnControlInputIdentity) ?? [],
         messageOrigin: withoutTurnAttribution(request.messageOrigin) ?? null,
         operation: request.operation,
       }))
@@ -27300,6 +27305,7 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     beforeDelivery?: () => Promise<void>,
     callerOrigin: ProviderInvocationCallerOrigin = "agent",
+    steerFiles?: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     // Before the paused-project gate, which leaves a peer's thread to its peer.
     const request = this.ownerRelativeRequest(named);
@@ -27341,6 +27347,7 @@ export class DesktopBackendRegistry {
     return await this.deliverMessageToThread(request, {
       ...(beforeDelivery ? { beforeDelivery } : {}),
       callerOrigin,
+      steerFiles,
     });
   }
 
@@ -27369,6 +27376,7 @@ export class DesktopBackendRegistry {
       operatorApproved?: boolean;
       beforeDelivery?: () => Promise<void>;
       callerOrigin?: ProviderInvocationCallerOrigin;
+      steerFiles?: SteerFileDelivery;
     },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
@@ -27537,7 +27545,9 @@ export class DesktopBackendRegistry {
         }
       }
       if (!localThread && includeRemote && request.args.attachments) {
-        remoteRequest.input = [...input, ...await this.prepareRemoteAgentFiles(request.context, request.args.attachments)];
+        const files = options?.steerFiles?.remoteFiles
+          ?? await this.prepareRemoteAgentFiles(request.context, request.args.attachments);
+        remoteRequest.input = [...input, ...files];
       }
       if (localThread && !options?.operatorApproved) {
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
@@ -27580,7 +27590,8 @@ export class DesktopBackendRegistry {
         }
       }
       if (localThread && request.args.attachments) {
-        message.text += await this.stageAgentFiles(request.context, request.args.attachments);
+        message.text += options?.steerFiles?.localManifest
+          ?? await this.stageAgentFiles(request.context, request.args.attachments);
       }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
@@ -27861,7 +27872,8 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
-    const controlled = await this.performThreadTurnControl(request);
+    const steerFiles: SteerFileDelivery = {};
+    const controlled = await this.performThreadTurnControl(request, steerFiles);
     if (
       request.operation !== "steer_thread"
       || controlled.ok
@@ -27888,7 +27900,7 @@ export class DesktopBackendRegistry {
         ...(request.args.attachments ? { attachments: request.args.attachments } : {}),
         prompt: request.args.prompt,
       },
-    });
+    }, undefined, "agent", steerFiles);
     if (!delivered.ok) {
       return delivered;
     }
@@ -27947,6 +27959,7 @@ export class DesktopBackendRegistry {
 
   private async performThreadTurnControl(
     request: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
+    steerFiles: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceTurnId = request.context.turnId?.trim();
     if (
@@ -28030,10 +28043,10 @@ export class DesktopBackendRegistry {
         }
       }
       if (!localThread && includeRemote && request.operation === "steer_thread" && request.args.attachments) {
-        remoteRequest.input = [
-          { type: "text", text: request.args.prompt },
-          ...await this.prepareRemoteAgentFiles(request.context, request.args.attachments),
-        ];
+        steerFiles.remoteFiles = prepareSteerFallback(
+          await this.prepareRemoteAgentFiles(request.context, request.args.attachments),
+        );
+        remoteRequest.input = [{ type: "text", text: request.args.prompt }, ...steerFiles.remoteFiles];
       }
       const rememberedRemote =
         !localThread && includeRemote && this.federatedThreadControlHandler
@@ -28108,7 +28121,8 @@ export class DesktopBackendRegistry {
             );
           }
           if (request.operation === "steer_thread" && request.args.attachments && remoteRequest.input) {
-            remoteRequest.input = [{ type: "text", text: request.args.prompt + await this.stageAgentFiles(request.context, request.args.attachments) }];
+            steerFiles.localManifest = await this.stageAgentFiles(request.context, request.args.attachments);
+            remoteRequest.input = [{ type: "text", text: request.args.prompt + steerFiles.localManifest }];
           }
           const controlled = await this.controlActiveTurn(remoteRequest);
           if (!controlled.ok) {
