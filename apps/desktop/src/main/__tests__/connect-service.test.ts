@@ -8,7 +8,7 @@ import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-
 import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
 import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
 import { disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
@@ -268,15 +268,15 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
     socket.once("close", () => ready.reject(new Error("Connection closed")));
     const session = bindSocket(socket, {
       identity: { ...phone, id }, pins: () => [pin], now: () => performance.now(),
-      features: 32n, profiles: new Map([[1, 1], [2, 1]]), scopes: 7n,
+      role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: 7n,
       ready: () => ready.resolve(),
       handle: async frame => { if (frame.streamId === 1) read.resolve(frame.frameType); },
     }, pin);
     await ready.promise;
     return { session, closed };
   };
-  const proposal = await connect("pair-" + params.get("nonce"));
-  await proposal!.closed;
+  // A pairing proposal authenticates the candidate but receives no SESSION_ROLE.
+  await expect(connect("pair-" + params.get("nonce"))).rejects.toThrow("Connection closed");
   expect(state.saved?.devices).toEqual([]);
   expect(service.status.invite?.candidate?.key).toBe(key);
   await service.run({ action: "connect-approve", nonce: invitation.nonce, key, send });

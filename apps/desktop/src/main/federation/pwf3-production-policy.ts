@@ -1,3 +1,4 @@
+import { Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { renameSync, linkSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -159,7 +160,9 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 168n, profiles: new Map([[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
+      features: 168n | Pwf3CoreFeature.CORE_NATIVE,
+      profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [profile, 1])),
+      role: Pwf3PeerRole.dual, receiveScopes: ceiling, scopes: ceiling,
       now: () => performance.now(),
       pins,
       subscribePins: listener => {

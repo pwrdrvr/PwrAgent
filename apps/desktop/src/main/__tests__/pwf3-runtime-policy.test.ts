@@ -42,13 +42,24 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
       } };
     }
     const server: Session = new Session(port(() => client), { ...config, identity });
-    const client: Session = new Session(port(() => server), { ...config, identity: viewer }, { ...identity, scopes: 65n });
+    const client: Session = new Session(port(() => server), {
+      ...config, identity: viewer, pins: () => [{ ...identity, scopes: 65n }],
+    }, { ...identity, scopes: 65n });
     const off = config.subscribePins(() => server.refresh());
     try {
-      while (queue.length) queue.shift()!();
+      do {
+        while (queue.length) queue.shift()!();
+        await Promise.resolve();
+      } while (queue.length);
+      expect(client.features).toBe(0x1a8n);
+      expect(client.peerRole).toBe(4);
+      expect(client.profiles).toEqual(new Map(Array.from({ length: 12 }, (_, i) => [i + 1, 1])));
       expect(server.peer).toBe("viewer");
       policy.changeGrant("viewer", 1n);
-      while (queue.length) queue.shift()!();
+      do {
+        while (queue.length) queue.shift()!();
+        await Promise.resolve();
+      } while (queue.length);
       expect(client.scopes).toBe(1n);
       expect(() => policy.changeGrant("viewer", 65n)).toThrow();
       policy.changeGrant("viewer");

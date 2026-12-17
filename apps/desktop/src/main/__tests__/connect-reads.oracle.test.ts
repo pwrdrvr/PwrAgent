@@ -6,7 +6,7 @@ import { dial } from "@pwragent/federation/pwf3-transport/client-dialer";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
 import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -49,7 +49,7 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
   const dialOptions = {
     identity: viewer, endpoint: "ws://127.0.0.1:" + port, securePairing: false,
     pin, pins: () => [pin], subscribePins: () => () => {}, now: () => performance.now(),
-    features: 32n, profiles: new Map([[1, 1], [2, 1]]), scopes: 8191n,
+    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: 8191n,
     handle: async (frame: Pwf3Frame) => { replies.get(frame.streamId)?.(frame); },
   };
   const peer = await dial(dialOptions, lifetime.signal);

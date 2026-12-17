@@ -27,7 +27,7 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
   let observer: FrameObserver;
   const session = {
     peer: "secret-target", sessionBindingId: Buffer.alloc(32), signal: controller.signal,
-    profiles: new Map([[1, 1], [4, 1]]), allocateRpcId: () => ++id,
+    profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), allocateRpcId: () => ++id,
     close: () => controller.abort(),
     observeFrames(value: FrameObserver) { observer = value; },
     request(streamId: number, method: string, budget: number, params: DetCbor) {
@@ -48,7 +48,7 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
   await link.client.sendEnvelopeWithBackpressure!(envelope);
   await link.client.sendEnvelopeWithBackpressure!({ ...envelope, method: "backend.readThread" });
   expect(snapshotPwf3Telemetry()).toMatchObject({
-    profiles: { "1/1": 1, "4/1": 1 },
+    profiles: { "1/1": 1, "4/1": 1, "10/1": 1, "11/1": 1, "12/1": 1 },
     selections: { "pwf3_ws/direct/federation.envelope": 1, "pwf3_ws/direct/backend.readThread": 1 },
     innerMethods: { "sent/direct/backend.startThread": 1, "sent/direct/backend.readThread": 1 },
     emissions: { "federation.envelope": 1, "backend.readThread": 1 },
@@ -139,7 +139,7 @@ async function pair() {
       });
     } };
   }
-  const options = { scopes: 8191n, features: 0n, profiles: new Map([[1, 1], [4, 1]]), now: () => now };
+  const options = { scopes: 8191n, features: 256n, profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), now: () => now };
   const server: Session = new Session(port(() => client, false), {
     ...options, identity: host, pins: () => [viewer], ready: () => ready.resolve(), handle: async () => {},
   });
