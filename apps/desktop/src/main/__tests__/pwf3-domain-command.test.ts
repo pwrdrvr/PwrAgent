@@ -100,7 +100,7 @@ function host() {
     transaction: run => run(), read: key => records.get(key), readLegacy: () => undefined,
     writeLegacy() { throw new Error("No legacy receipts"); },
     snapshot: () => ({ epoch: 7n, seq }), advance: () => ({ epoch: 7n, seq: ++seq }),
-    write: (key, value) => { records.set(key, value); }, pruneExpired() {},
+    write: (key, value) => { records.set(key, value); }, pruneExpired: () => undefined,
   };
   const turnActive = vi.fn<OwnerQueries["turnActive"]>(async () => ({ turnId: "running" }));
   const turnQueue = vi.fn<OwnerCommands["turnQueue"]>(async (_target, _input, _context, work) => ({

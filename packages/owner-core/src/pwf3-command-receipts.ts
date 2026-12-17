@@ -47,7 +47,8 @@ export interface CommandReceiptStore {
   snapshot(key: string): ReplayCursor;
   advance(key: string): ReplayCursor;
   write(key: string, record: StoredCommand): void;
-  pruneExpired(nowMs: bigint): void;
+  // Return the earliest remaining expiry, or undefined for an empty inbox.
+  pruneExpired(nowMs: bigint): bigint | undefined;
 }
 
 type Encode = (value: DetCbor) => Uint8Array;
@@ -88,6 +89,7 @@ type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
 
 export class CommandReceipts {
   private readonly pending = new Map<string, { request: Dispatch; result: Promise<Receipt> }>();
+  private nextPruneAt = 0n;
 
   constructor(private readonly owner: string, private readonly store: CommandReceiptStore,
     private readonly encode: Encode, private readonly now: () => number = Date.now) {}
@@ -188,7 +190,15 @@ export class CommandReceipts {
       const created = request.createdAtMs < now ? request.createdAtMs : now;
       const expiresAtMs = created + BigInt(DURABLE_TURN_REQUEST_RETENTION_MS);
       if (expiresAtMs <= now) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
-      this.store.pruneExpired(now);
+      // Lookup always enforces expiry, including entries from other owners.
+      // Sweep once per burst, revisiting the shared inbox within a minute
+      // even if another process has admitted an earlier expiry.
+      let nextPruneAt = this.nextPruneAt;
+      if (now >= nextPruneAt) {
+        const earliest = this.store.pruneExpired(now);
+        nextPruneAt = now + 60_000n;
+        if (earliest !== undefined && earliest < nextPruneAt) nextPruneAt = earliest;
+      }
       const workId = crypto.randomUUID();
       const queued = request.tag === "turn.queue" || request.tag === "turn.start" || request.tag === "turn.steer";
       const work: CommandWork = { key, workId, ...(queued ? { queueEntryId: workId } : {}) };
@@ -199,9 +209,10 @@ export class CommandReceipts {
         ...(queued ? { queueEntryId: workId } : {}),
         snapshot: this.store.advance(key),
       } as Receipt);
-      return { work };
+      return { work, nextPruneAt: expiresAtMs < nextPruneAt ? expiresAtMs : nextPruneAt };
     });
     if (admission.prior) return admission.prior;
+    if (admission.nextPruneAt !== undefined) this.nextPruneAt = admission.nextPruneAt;
     const result = Promise.resolve().then(() => this.execute(admission.work, request, run));
     this.pending.set(key, { request, result });
     try {
@@ -262,6 +273,15 @@ export class CommandReceipts {
       if (prior.state === "completed" || prior.state === progress.state
         || (queued && prior.state !== "dispatching")
         || (prior.state === "dispatched" && progress.state !== "completed")) {
+        // A terminal event can beat the provider ACK. Fill the missing
+        // identity once without undoing the terminal state or outcome.
+        if ((prior.state === "completed" || prior.state === "dispatched") && prior.result === undefined
+          && progress.state === "dispatched" && progress.result !== undefined) {
+          return this.save(work, saved.requiredGrants, {
+            ...prior, result: progress.result, updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
+            snapshot: this.store.advance(work.key),
+          } as Receipt);
+        }
         return { ...prior, snapshot: this.store.snapshot(work.key) };
       }
       return this.save(work, saved.requiredGrants, {

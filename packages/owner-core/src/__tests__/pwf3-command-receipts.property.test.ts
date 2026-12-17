@@ -31,6 +31,7 @@ function fixture(crashAfter?: Receipt["state"]) {
   const rows = new Map<string, StoredCommand>();
   const legacy = new Map<string, DurableRequestReceipt>();
   const events: Receipt[] = [];
+  const pruning = { passes: 0, visited: 0 };
   let active = false;
   let seq = 8n;
   let epoch = 7n;
@@ -67,12 +68,19 @@ function fixture(crashAfter?: Receipt["state"]) {
       rows.set(key, structuredClone(record));
     },
     pruneExpired(now) {
-      for (const [key, row] of rows) if (row.receipt.expiresAtMs <= now) rows.delete(key);
+      pruning.passes++;
+      pruning.visited += rows.size;
+      let earliest: bigint | undefined;
+      for (const [key, { receipt }] of rows) {
+        if (receipt.expiresAtMs <= now) rows.delete(key);
+        else if (earliest === undefined || receipt.expiresAtMs < earliest) earliest = receipt.expiresAtMs;
+      }
+      return earliest;
     },
   };
   const open = () => new CommandReceipts("owner", store, encode, () => time);
   return {
-    engine: open(), open, rows, events, legacy,
+    engine: open(), open, rows, events, legacy, pruning,
     advance(ms: number) { time += ms; },
     restart() { epoch++; seq = 0n; return open(); },
   };
@@ -295,4 +303,82 @@ it("models one effect per authenticated tuple across reloads and retries", async
       expect(run).toHaveBeenCalledTimes(seen.size);
     }
   }), { numRuns: 10 });
+});
+
+async function burst(retained: number, incoming: number) {
+  const f = fixture();
+  const input = await command();
+  for (let i = 0; i < retained; i++) {
+    await f.engine.dispatch(caller, { ...input, requestId: "old-" + i }, dispatched);
+  }
+  const cold = f.restart();
+  f.pruning.passes = f.pruning.visited = 0;
+  for (let i = 0; i < incoming; i++) {
+    await cold.dispatch(caller, { ...input, requestId: "new-" + i }, dispatched);
+  }
+  return f.pruning;
+}
+
+it("does not sweep retained receipts on every admission in a burst", async () => {
+  expect(await burst(8, 8)).toEqual({ passes: 1, visited: 8 });
+});
+
+it("brings pruning forward when a delayed submission expires inside the sweep window", async () => {
+  const f = fixture();
+  const request = await command();
+  f.advance(week - 1);
+  const fresh = { ...request, createdAtMs: BigInt(week + 99) };
+  await f.engine.dispatch(caller, { ...fresh, requestId: "first" }, dispatched);
+  await f.engine.dispatch(caller, request, dispatched);
+  expect(f.pruning.passes).toBe(1);
+  f.advance(1);
+  await f.engine.dispatch(caller, { ...fresh, requestId: "last" }, dispatched);
+  expect(f.pruning.passes).toBe(2);
+  expect([...f.rows.values()].map(r => r.receipt.requestId)).toEqual(["first", "last"]);
+});
+
+type QueueEvent = "start" | "terminal" | "restart" | "ack" | "read";
+
+async function replayQueue(steps: QueueEvent[]) {
+  const f = fixture();
+  const input: Dispatch = { ...await command(), tag: "turn.start", typedInput: { input: "go", queuePolicy: "queue" } };
+  input.payloadHash = await commandHash(input, encode);
+  let owner = f.engine;
+  let started = false;
+  let finished = false;
+  const turn = { turnId: "provider-turn" };
+  const run = vi.fn(async (work: CommandWork) => {
+    for (const event of steps) {
+      if (event === "restart") owner = f.open();
+      if (event === "terminal") {
+        finished = true;
+        owner.update(work, { state: "completed", outcome: "completed" });
+      }
+      if (event === "start" || event === "ack") {
+        started = true;
+        owner.update(work, { state: "dispatched", result: turn });
+      }
+      const current = owner.lookup(caller, { ...lookup, tag: "turn.start" });
+      expect(current.state).toBe(finished ? "completed" : started ? "dispatched" : "dispatching");
+      expect(current.result).toEqual(started ? turn : undefined);
+      // Admission and claim, then one event per new fact. Replays are reads.
+      expect(f.events).toHaveLength(2 + Number(finished) + Number(started));
+    }
+    return { state: "dispatched" as const, result: turn };
+  });
+  const receipt = await f.engine.dispatch(caller, input, run);
+  expect(receipt.state).toBe(finished ? "completed" : "dispatched");
+  expect(receipt.result).toEqual(turn);
+  expect((await f.restart().dispatch(caller, input, run)).result).toEqual(turn);
+  expect(f.events).toHaveLength(3 + Number(finished));
+  expect(run).toHaveBeenCalledTimes(1);
+}
+
+it("keeps the provider turn ID when terminal proof beats the start acknowledgment", () => replayQueue(["terminal"]));
+
+it("enriches terminal proof when the queue start arrives late", () => replayQueue(["terminal", "start"]));
+
+it("preserves both start and terminal evidence across redelivery and reload", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<QueueEvent>("start", "terminal", "read", "restart", "ack"),
+    { minLength: 1, maxLength: 12, size: "max" }), replayQueue), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
