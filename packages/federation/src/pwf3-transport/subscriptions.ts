@@ -1,6 +1,6 @@
 import { Pwf3FrameType, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { close, getPwf3Operation, reset, type Operation } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { encodeCbor } from "../pwf3/cbor";
 import type { Pwf3Frame } from "../pwf3/codec";
 import { authorizeNative } from "./native-rpc";
@@ -10,7 +10,7 @@ const { SUB_OPEN, SUB_ACK, EVENT_BATCH, SUB_CLOSE, SUB_RESET } = Pwf3FrameType.E
 type Feed = { operation: Operation; task: AbortController };
 
 export function subscriptionReset(subId: number, reasonCode: E): Pwf3Frame {
-  // No snapshot exists for a refused open. This is diagnostic only.
+  // No authoritative snapshot is available here. This is diagnostic only.
   const current = { epoch: 0n, seq: 0n };
   return { lane: 3, frameType: SUB_RESET, streamId: 0, flags: 0,
     payload: encodeCbor(encodeValue(reset, { subId, current, reasonCode })) };
@@ -74,7 +74,12 @@ export class NativeSubscriptions {
     } else if (type === SUB_ACK) {
       decodeValue(feed.operation.responseSchema, map);
     } else {
-      decodeValue(feed.operation.streamItemSchema!, map);
+      try {
+        decodeValue(feed.operation.streamItemSchema!, map);
+      } catch (error) {
+        if (!(error instanceof SchemaError)) throw error;
+        return { invalidBatch: true } as const;
+      }
     }
     return { required: feed.operation.requiredGrantScopes, signal: feed.task.signal };
   }

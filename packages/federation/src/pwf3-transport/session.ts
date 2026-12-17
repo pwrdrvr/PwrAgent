@@ -426,6 +426,7 @@ export class Session {
         const id = uint(map.get(1));
         const policy = this.subscriptions.admit(this, true, frame.frameType, id, map);
         if (policy === null) return;
+        if (policy?.invalidBatch) return this.send(subscriptionReset(id, E.ERR_INVALID_REQUEST));
         if (policy?.error) {
           void this.notifyError(subscriptionReset(id, policy.error), this.signal).catch(() => this.close(protocol));
           return;
@@ -466,11 +467,21 @@ export class Session {
     queueMicrotask(() => {
       this.flushScheduled = false;
       try {
+        this.flushCredit();
         this.flush();
       } catch (error) {
         this.close(error === flow ? flow : protocol);
       }
     });
+  }
+
+  private flushCredit() {
+    if (this.writing || this.closed) return;
+    const update = this.consumed.take();
+    if (!update) return;
+    const { lane, stream, delta } = update;
+    this.inbound.change(lane, stream, -delta);
+    this.send(control(6, lane, stream, delta));
   }
 
   private flush() {
@@ -653,17 +664,14 @@ export class Session {
       if (this.closed) return;
       const stream = (lane === 2 && frame.frameType === 5) || (lane === 3 && frame.frameType === 1);
       const flush = !stream || !!(frame.flags & Pwf3Flag.END_STREAM) || this.deliveries.get(key) === done;
-      const delta = this.consumed.consume(lane, streamId, size, flush);
+      this.consumed.consume(lane, streamId, size, flush);
       this.pending -= retained;
-      if (delta) {
-        this.inbound.change(lane, streamId, -delta);
-        this.send(control(6, lane, streamId, delta));
-      }
+      this.flushCredit();
       if (this.paused && this.pending < 512 * 1024) {
         this.paused = false;
         this.port.resume();
       }
-    }).catch(() => this.close(protocol));
+    }).catch(error => this.close(error === flow ? flow : protocol));
     if (!cancel) {
       this.deliveries.set(key, done);
       void done.then(() => {
@@ -682,6 +690,12 @@ export class Session {
     }
   }
 
+  private cancelReply(streamId: number) {
+    this.running.get(streamId)?.task.abort();
+    this.mux.cancelReply(streamId);
+    this.scheduleFlush();
+  }
+
   private async dispatch(frame: Pwf3Frame) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
@@ -691,6 +705,11 @@ export class Session {
         const id = uint(map.get(1));
         const policy = this.subscriptions.admit(this, false, frameType, id, map, this.options.supportsNative);
         if (policy === null) return;
+        if (policy?.invalidBatch) {
+          this.send({ lane, frameType: Pwf3FrameType.EventStream.SUB_CLOSE, streamId, flags: 0,
+            payload: fields(id, E.ERR_INVALID_REQUEST) });
+          return this.notifyError(subscriptionReset(id, E.ERR_INVALID_REQUEST), this.signal);
+        }
         if (policy?.error) return this.send(subscriptionReset(id, policy.error));
         if (policy) return this.options.handle(frame, policy.signal, this);
         if (frameType === 2) {
@@ -708,10 +727,7 @@ export class Session {
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
       return this.options.handle(frame, this.dataSignal(scope), this);
     }
-    if (frameType === 4) {
-      this.running.get(streamId)?.task.abort();
-      return;
-    }
+    if (frameType === 4) return this.cancelReply(streamId);
     if (frameType !== 1) {
       const rpc = this.pendingRpc.get(streamId);
       if (!rpc) return;
@@ -761,9 +777,12 @@ export class Session {
     if (this.running.has(streamId)) throw protocol;
     const task = new AbortController();
     this.running.set(streamId, { task, required: rule[0], native });
-    const timer = setTimeout(() => task.abort(), Math.min(left, 2147483647));
+    const timer = setTimeout(() => this.cancelReply(streamId), Math.min(left, 2147483647));
     try {
       await this.options.handle(frame, task.signal, this);
+    } catch (error) {
+      // A rejected sendStream wakes a producer blocked on the cancelled RPC.
+      if (!task.signal.aborted) throw error;
     } finally {
       clearTimeout(timer);
       this.running.delete(streamId);

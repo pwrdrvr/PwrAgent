@@ -398,3 +398,98 @@ it("authorizes a reverse relay independently of forward PTY scope and retires it
     p.session.close();
   }
 });
+
+async function slowWriter(streams: number, rounds: number) {
+  const p = link({ profiles: realtime, scopes: 64n });
+  try {
+    p.send(role(4, 64));
+    p.block();
+    const bytes = new Map<number, number>();
+    for (let round = 0; round < rounds; round++) {
+      for (let i = 0; i < streams; i++) {
+        const streamId = 0x40000001 + i * 2;
+        const payload = Buffer.of(round);
+        p.send({ lane: 4, streamId, frameType: 1, flags: 0, payload });
+        bytes.set(streamId, (bytes.get(streamId) ?? 0) + payload.length + 16);
+      }
+      await tick();
+    }
+    p.unblock();
+    await tick();
+    expect(p.session.closeCode).toBeUndefined();
+    const updates = p.read().filter(f => f.lane === 1 && f.frameType === 6);
+    for (const update of updates) {
+      const map = body(update.payload);
+      const id = Number(map.get(2));
+      bytes.set(id, bytes.get(id)! - Number(map.get(3)));
+    }
+    expect([...bytes.values()]).toEqual(Array(streams).fill(0));
+    return updates.length;
+  } finally {
+    p.session.close();
+  }
+}
+
+it("bounds window updates by active streams behind a blocked writer", async () => {
+  // The first update can already be in flight. Each remaining stream fits in one batch.
+  expect(await slowWriter(3, 8)).toBeLessThanOrEqual(4);
+});
+
+it.each(["cancel", "deadline"])("stops a queued stream item on %s without disturbing a crossed call", async reason => {
+  let stopped = false;
+  const p = link({ handle: async (frame, _, session) => {
+    if (frame.frameType !== 1) return;
+    try {
+      await session.sendStream({ ...frame, frameType: 5, payload: fields(0, tuple(tuple("t", "b"), "t", "i", "hit")) });
+    } finally {
+      stopped = true;
+    }
+  } });
+  try {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    p.send(role(4, 3));
+    p.block();
+    p.session.send({ ...role(), frameType: 3, payload: fields(1) });
+    const params = tuple(tuple("project", "p"), "a", 200);
+    p.session.request(1, "search.content", 5000, params, p.session.signal);
+    p.send({ ...rpc, payload: fields("search.content", 500, params) });
+    if (reason === "deadline") vi.advanceTimersByTime(500);
+    else p.send({ ...rpc, frameType: 4, payload: fields(E.ERR_CANCELLED) });
+    await tick();
+    expect(stopped).toBe(true);
+    p.unblock();
+    await tick();
+    expect(p.session.closeCode).toBeUndefined();
+    expect(p.read().filter(f => f.lane === 2).map(f => f.frameType)).toEqual([1]);
+  } finally {
+    p.session.close();
+    vi.useRealTimers();
+  }
+});
+
+it("retires only the malformed event feed and discards its late batches", async () => {
+  const received: [number, number][] = [];
+  const p = link({ profiles: realtime, handle: async frame => {
+    received.push([Number(body(frame.payload).get(1)), frame.frameType]);
+  } });
+  const batch = (id: number, sessionId: string) => ({
+    ...terminal, frameType: 1, payload: encodeCbor(tuple(id, 5, 6, [tuple(sessionId, "exit")], undefined, 4)),
+  });
+  try {
+    p.send(role(4, 64));
+    for (const id of [9, 10]) {
+      p.session.send({ ...terminal, payload: fields(id, "terminal", tuple("s", "lease"), tuple(4, 5)) });
+      p.send({ ...terminal, frameType: 3, payload: fields(id, tuple(4, 5)) });
+    }
+    p.send(batch(9, "wrong"));
+    p.send(batch(9, "s"));
+    p.send(batch(10, "s"));
+    await tick();
+    expect(p.session.closeCode).toBeUndefined();
+    expect(received).toEqual([[9, 3], [10, 3], [9, 5], [10, 1]]);
+    const close = p.read().find(f => f.lane === 3 && f.frameType === 4);
+    expect(body(close!.payload).get(1)).toBe(9);
+  } finally {
+    p.session.close();
+  }
+});
