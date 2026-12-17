@@ -99,8 +99,8 @@ it.each([
   const { service, store } = fixture(db);
   const overlayStore = new SqliteOverlayStore(db);
   const codexClient = new MockBackendClient({ models: [
-    { id: "opus", current: true, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
-    { id: "sonnet", availableAccessPrograms: { cyber: ["standard"] } },
+    { id: "opus", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+    { id: "sonnet", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
   ] });
   const registry = createDesktopBackendRegistry({ turnRouting: service, codexClient, overlayStore });
   try {

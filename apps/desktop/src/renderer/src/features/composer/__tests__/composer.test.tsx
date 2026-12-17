@@ -22312,7 +22312,7 @@ describe("Composer", () => {
     expect(startTurn).not.toHaveBeenCalled();
   });
 
-  it.each(["standard", "daybreakBlue"] as const)("offers a reset for stale %s without starting inference", (cyberAccessProgram) => {
+  it.each(["standard", "daybreakBlue"] as const)("holds Send for unconfirmed %s without exposing stale controls", (cyberAccessProgram) => {
     const onSetThreadModelSettings = vi.fn();
     render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", current: true }] })]}
       onSetThreadModelSettings={onSetThreadModelSettings}
@@ -22320,7 +22320,20 @@ describe("Composer", () => {
         cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />);
     fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
+    expect(screen.getByText("Loading models…")).toBeInTheDocument();
+    expect(screen.queryByText(/Daybreak|Cyber setting/)).toBeNull();
+    expect(onSetThreadModelSettings).not.toHaveBeenCalled();
+  });
+
+  it("clears a revoked selection once without showing an enrollment prompt", () => {
+    const onSetThreadModelSettings = vi.fn();
+    const view = render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{
+      id: "sol", current: true, availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
+    }] })]} onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "revoked", title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(view.container.innerHTML).not.toMatch(/daybreak|cyber|trusted access/i);
     expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
   });
 
@@ -22344,7 +22357,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show goal" }));
     await waitFor(() => expect(readThreadGoal).toHaveBeenCalledWith("thread-alias"));
     expect(startTurn).not.toHaveBeenCalled();
-    expect(screen.getByText(/then turn on Daybreak Blue/)).toBeInTheDocument();
+    expect(screen.getByText("Choose model")).toBeInTheDocument();
   });
 
   it("locks the thread from /lock with the rest of the line as its note", async () => {
