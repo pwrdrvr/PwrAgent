@@ -1,3 +1,4 @@
+import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { Pwf3CoreFeature } from "@pwragent/shared/contracts/pwf3";
 import { BlobReceiver, BlobStageError, blobFrame, blobFrames, type OpenStage } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import type { Options, Session } from "@pwragent/federation/pwf3-transport/session";
@@ -13,6 +14,22 @@ interface Incoming {
 }
 
 export class BlobBridge {
+  private readonly raw = new WeakMap<Session, Map<number, RawBinding>>();
+
+  bind(session: Session, id: number, scope: bigint, incoming: boolean, options: RawOptions) {
+    const streams = this.raw.get(session) ?? new Map<number, RawBinding>();
+    this.raw.set(session, streams);
+    if (this.incoming.get(session)?.has(id) || this.outgoing.get(session)?.has(id)
+      || this.cancelled.get(session)?.has(id) || streams.has(id)) throw new Error("Blob stream busy");
+    const grant = session.bindBulk(id, scope, incoming);
+    const binding = new RawBinding(session, id, options, grant.signal, () => {
+      streams.delete(id);
+      grant.release();
+    });
+    streams.set(id, binding);
+    return binding;
+  }
+
   private readonly incoming = new WeakMap<Session, Map<number, Incoming>>();
   // Stop-and-wait leaves at most one reply in flight per cancelled stream.
   private readonly cancelled = new WeakMap<Session, Set<number>>();
@@ -22,6 +39,8 @@ export class BlobBridge {
 
   readonly handle: Options["handle"] = async (frame, signal, session) => {
     const { streamId, frameType } = frame;
+    const raw = this.raw.get(session)?.get(streamId);
+    if (raw) return raw.receive(frame);
     if ((frameType === 3 || frameType === 5) && this.cancelled.get(session)?.delete(streamId)) return;
     const pending = this.outgoing.get(session)?.get(streamId);
     if (pending && frameType === 5) return pending.reject(new Error("Blob aborted"));
@@ -81,7 +100,7 @@ export class BlobBridge {
     this.cancelled.set(session, cancelled);
     const streams = this.outgoing.get(session) ?? new Map<number, Pending>();
     this.outgoing.set(session, streams);
-    if (cancelled.has(streamId) || streams.has(streamId) || streams.size >= 8
+    if (this.raw.get(session)?.has(streamId) || cancelled.has(streamId) || streams.has(streamId) || streams.size >= 8
       || streams.size + cancelled.size >= 128) throw new Error("Blob stream busy");
     let offset = start;
     let opened = false;
@@ -124,6 +143,116 @@ export class BlobBridge {
       throw error;
     } finally {
       streams.delete(streamId);
+    }
+  }
+}
+
+// Lane 2 has already authenticated the metadata and selected the offset.
+// A relay waits for exactly one downstream ACK before returning upstream credit.
+interface RawOptions {
+  start: bigint;
+  length: bigint;
+  check(): void;
+  consume?(frame: Pwf3Frame, next: bigint): Promise<void>;
+  progress?(offset: bigint, barrier: boolean): void;
+  ended?(error?: Error): void;
+}
+
+export class RawBinding {
+  private pending?: { next: bigint; barrier: boolean; resolve(): void };
+  private offset: bigint;
+  private timer: ReturnType<typeof setTimeout>;
+  private readonly completion = Promise.withResolvers<void>();
+  readonly done = this.completion.promise;
+  private closed = false;
+
+  constructor(private readonly session: Session, private readonly id: number, private readonly options: RawOptions,
+    private readonly grant: AbortSignal, private readonly release: () => void) {
+    this.offset = options.start;
+    this.timer = setTimeout(this.abort, 30000);
+    grant.addEventListener("abort", this.abort, { once: true });
+    // A binding may fail while its Lane 2 open is still outstanding.
+    void this.done.catch(() => {});
+  }
+
+  private finish(error?: Error) {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.grant.removeEventListener("abort", this.abort);
+    this.release();
+    if (error) this.completion.reject(error);
+    else this.completion.resolve();
+    this.options.ended?.(error);
+  }
+
+  readonly abort = () => {
+    if (this.closed) return;
+    if (!this.grant.aborted) this.session.send(blobFrame(this.id, 5));
+    this.finish(new Error("Resource transfer interrupted"));
+  };
+
+  private check() {
+    if (this.closed) throw new Error("Resource stream closed");
+    this.grant.throwIfAborted();
+    this.options.check();
+  }
+
+  async receive(frame: Pwf3Frame) {
+    try {
+      this.check();
+      const { frameType, payload } = frame;
+      if (frameType === 5) return this.finish(new Error("Resource aborted by peer"));
+      const data = Buffer.from(payload.buffer, payload.byteOffset, payload.length);
+      if (frameType === 3) {
+        const pending = this.pending;
+        if (!pending || data.length !== 8 || data.readBigUInt64BE() !== pending.next) return this.abort();
+        this.pending = undefined;
+        this.timer.refresh();
+        this.options.progress?.(pending.next, pending.barrier);
+        if (pending.barrier) this.finish();
+        pending.resolve();
+        return;
+      }
+      if (!this.options.consume) return this.abort();
+      let next = this.offset;
+      if (frameType === 2) {
+        if (data.length <= 8 || data.readBigUInt64BE() !== next) return this.abort();
+        next += BigInt(data.length - 8);
+        if (next > this.options.length) return this.abort();
+      } else if (frameType !== 4 || data.length || next !== this.options.length) return this.abort();
+      await this.options.consume(frame, next);
+      this.check();
+      this.offset = next;
+      const ack = Buffer.alloc(8);
+      ack.writeBigUInt64BE(next);
+      this.timer.refresh();
+      this.session.send(blobFrame(this.id, 3, ack));
+      if (frameType === 4) this.finish();
+    } catch {
+      this.abort();
+    }
+  }
+
+  async send(frame: Pwf3Frame, next: bigint) {
+    this.check();
+    if (this.pending || this.options.consume) throw new Error("Invalid bulk sender");
+    const ack = Promise.withResolvers<void>();
+    this.pending = { next, barrier: frame.frameType === 4, resolve: ack.resolve };
+    void this.session.sendStream({ ...frame, streamId: this.id }).catch(this.abort);
+    await Promise.race([ack.promise, this.done]);
+  }
+
+  async push(bytes: Uint8Array) {
+    try {
+      for (const frame of blobFrames(this.id, bytes, Number(this.options.start))) {
+        if (frame.frameType === 1) continue;
+        if (frame.frameType === 2) this.offset += BigInt(frame.payload.length - 8);
+        await this.send(frame, this.offset);
+      }
+    } catch (error) {
+      this.abort();
+      throw error;
     }
   }
 }

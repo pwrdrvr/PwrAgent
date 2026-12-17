@@ -201,6 +201,19 @@ export class Session {
     return this.dataSignal(blobScope);
   }
 
+  // A resource.open grant covers chunks and acknowledgements in both
+  // directions, including downloads on a read-only link.
+  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal }>();
+
+  bindBulk(streamId: number, scope: bigint, incoming: boolean) {
+    if (this.closed || this.bulk.has(streamId) || this.bulk.size >= 8
+      || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
+    const reverse = incoming === !!this.client;
+    const signal = this.dataSignal(scope, reverse);
+    this.bulk.set(streamId, { scope, reverse, signal });
+    return { signal, release: () => this.bulk.delete(streamId) };
+  }
+
   streamSignal(scope: bigint, streamId = 0) {
     const reverse = streamId !== 0 && streamId % 2 === 0;
     const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
@@ -458,6 +471,11 @@ export class Session {
           required = rpc?.required ?? 0n;
         }
       }
+      const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
+      if (bulk) {
+        if (bulk.signal.aborted) return complete?.(false);
+        required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
+      }
       if (frame.lane === 4 && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
         required <<= reverseMaskShift;
       }
@@ -708,6 +726,12 @@ export class Session {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       const scope = dataScope(frame);
+      if (lane === 5) {
+        const binding = this.bulk.get(streamId);
+        if (binding) return this.options.handle(frame, binding.signal, this);
+        // A late abort/ACK can cross a completed or revoked native binding.
+        if (streamId >= 0x40000000 && frameType !== 1) return;
+      }
       if (lane === 3) {
         const map = body(frame);
         const id = uint(map.get(1));

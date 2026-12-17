@@ -7,6 +7,7 @@ type Route = "direct" | "routed";
 type Fallback = "unavailable" | "upgrade_required" | "closed";
 const known = new Set([
   "federation.envelope", "backend.readThread", "blob_chunk", "collection.read", "collection.subscribe",
+  "resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort",
   "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.readPage",
   "backend.searchNavigationThreads", "backend.listThreads", "backend.startThread", "backend.renameThread",
   "navigation.read", "navigation/invalidated", "response", "error",

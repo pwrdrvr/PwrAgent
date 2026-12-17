@@ -19,6 +19,7 @@ import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
+import { ResourceRpc, resourceMethods, type ResourceHost } from "./pwf3-resource-rpc";
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import { ThreadOrigins } from "./pwf3-thread-origins";
@@ -29,6 +30,7 @@ type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
 interface Host {
   routing?: Routing;
+  resources?: ResourceHost["resources"];
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
@@ -182,7 +184,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { link, navigation, legacy } = get(session);
-    if (await realtime.handle(session, frame, signal)) return;
+    if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
     if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (!legacy || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
@@ -297,6 +299,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       },
     };
   }, (session, frame) => realtime.forward(session, frame));
+
+  const resources = new ResourceRpc({
+    routing: host.routing, resources: host.resources,
+    full: peer => host.full(peer),
+    permissions: () => host.permissions(),
+    session: peer => byPeer.get(peer),
+    capabilities: session => host.capabilities(session.peer!, get(session).upstream),
+  }, streams.blobs);
 
   function collections(peer: string, capabilities: FederationCapability[] | undefined,
     inventory: () => ReturnType<typeof entry>[], revisions?: CollectionRevisions, upstream?: boolean, gitAllowed?: () => boolean) {
@@ -470,7 +480,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
-    || !!supportsNative?.(method);
+    || resourceMethods.includes(method) || !!supportsNative?.(method);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
     if (disposed) throw new Error("Application disposed");
@@ -482,6 +492,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   };
   return {
     origins,
+    resources,
     connectTcp,
     async tryTcp(...args: Parameters<typeof connectTcp>) {
       if (!realtime.resolve(args[0])) return;
@@ -706,6 +717,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (disposed) return;
       disposed = true;
       for (const session of sessions.keys()) session.close();
+      resources.dispose();
       streams.dispose();
       removeEvents();
       removeRpc();

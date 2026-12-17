@@ -1,0 +1,482 @@
+import { createHash, randomUUID } from "node:crypto";
+import { realpath, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
+import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
+import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
+import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
+import {
+  decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse, type NativeCall,
+} from "@pwragent/federation/pwf3-transport/native-rpc";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { resourceRef, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { getDesktopBackendRegistry } from "../app-server/backend-registry";
+import { createInboxDirectory, verifiedThreadFilePrompt } from "../app-server/thread-file-delivery";
+import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
+import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
+import type { BlobBridge, RawBinding } from "./pwf3-blob-bridge";
+import { remainingBudget, validPath, type Routing } from "./pwf3-stream-relay";
+
+export const resourceMethods = ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"];
+type Target = { kind: "thread"; thread: ThreadKey } | { kind: "project"; projectKey: string } | { kind: "owner"; owner: string };
+type Download = {
+  direction: "download";
+  purpose: "filePull" | "preview" | "transcriptMedia";
+  target: Target;
+  selector: { path: string } | { turnId: string; itemId: string };
+};
+type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "length"> & {
+  direction: "upload";
+  requestedLifetime: bigint;
+  purpose: Exclude<ResourceRef["purpose"], Download["purpose"]>;
+  target: Target;
+});
+type Open = { ref: ResourceRef; direction: Prepare["direction"]; streamId: number; verifiedOffset: bigint; prefixDigest?: Uint8Array };
+type Status = { state: "prepared" | "transferring" | "aborted" | "committed" | "expired"; verifiedOffset: bigint };
+type Prepared = { ref: ResourceRef; status: Status };
+type Source = { name: string; mediaType: string; bytes: Buffer };
+type Receipt = Prepared & {
+  caller: string;
+  request: Prepare;
+  bytes?: Buffer;
+  stream?: RawBinding;
+  barrier: boolean;
+  publishing?: Promise<ResourceRef>;
+  file?: { path: string; bytes: number; sha256: string };
+  timer: ReturnType<typeof setTimeout>;
+};
+
+export interface ResourceHost {
+  routing?: Routing;
+  full(peer: string): boolean;
+  permissions(): { filePush: boolean; filePull?: boolean };
+  resources?: { inbox?: string; download?(request: Download, caller: string): Promise<Source> };
+  session(peer: string): Session | undefined;
+  capabilities(session: Session): FederationCapability[] | undefined;
+}
+
+const capability = {
+  threadFile: "turn_input_blobs", turnInput: "turn_input_blobs", filePush: "file_push",
+  filePull: "file_pull", preview: "file_pull", transcriptMedia: "file_pull", messagingAttachment: "messaging_files",
+} satisfies Record<ResourceRef["purpose"], FederationCapability>;
+const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
+const wireRef = (ref: ResourceRef) => fields(encodeValue(resourceRef, ref));
+const ttl = 600000;
+
+function fail(code: E = E.ERR_SCOPE_DENIED): never {
+  throw Object.assign(new Error("PWF3 resource operation failed"), { code });
+}
+
+function value<T>(result: Pwf3IpcResult<T>) {
+  return result.ok ? result.value : fail(result.error.code);
+}
+
+function streamId(session: Session) {
+  const id = session.allocateRpcId();
+  if (id >= 0x40000000) fail(E.ERR_OVERLOADED_BUSY);
+  return 0x40000000 + id;
+}
+
+async function readSource({ selector, target, purpose }: Download): Promise<Source> {
+  if (target.kind !== "thread" || !("path" in selector) || purpose === "transcriptMedia"
+    || !isAppServerBackendKind(target.thread.backend) || !path.isAbsolute(selector.path)) fail();
+  const thread = await getDesktopBackendRegistry().resolveThread({
+    backend: target.thread.backend, threadId: target.thread.threadId,
+  });
+  if (!thread) fail();
+  const roots = thread.linkedDirectories.flatMap(d => [d.path, d.worktreePath])
+    .filter((p): p is string => !!p && path.isAbsolute(p));
+  if (!checkHostFilePathSafety(selector.path, { approvedRoots: roots }).ok) fail();
+  const source = await resolveReadableLocalFilePath(selector.path, { allowedRoots: roots });
+  if (!source.ok || !checkHostFilePathSafety(source.path, {
+    approvedRoots: roots, canonicalPwragentRoots: await resolveCanonicalPwragentRoots(),
+  }).ok) fail();
+  const { bytes } = await readSafeRegularFileBounded(source.path, { maxBytes });
+  if (await realpath(selector.path) !== source.path) fail();
+  return { bytes, name: path.basename(source.path), mediaType: "application/octet-stream" };
+}
+
+export class ResourceRpc {
+  private readonly receipts = new Map<string, Receipt>();
+  private readonly pending = new WeakMap<Session, Map<number, (frame: Pwf3Frame) => void>>();
+  private readonly reservations = new Map<string, number>();
+  private reserved = 0;
+
+  constructor(private readonly host: ResourceHost, private readonly blobs: BlobBridge) {}
+
+  private next(owner: string) {
+    const routing = this.host.routing;
+    const peer = routing?.next(owner);
+    const session = peer && this.host.session(peer);
+    if (!routing || !peer || !session || routing.revoked(peer) || routing.revoked(owner)
+      || !this.host.full(peer) || !this.host.full(owner)) fail();
+    return session;
+  }
+
+  private async call(session: Session, call: NativeCall, signal: AbortSignal, route?: CollectionRoute, budget = 30000) {
+    signal.throwIfAborted();
+    if (!budget) fail(E.ERR_DEADLINE_EXCEEDED);
+    const id = session.allocateRpcId();
+    const calls = this.pending.get(session) ?? new Map<number, (frame: Pwf3Frame) => void>();
+    this.pending.set(session, calls);
+    const reply = Promise.withResolvers<Pwf3Frame>();
+    const cancel = () => reply.reject(Object.assign(new Error("Resource cancelled"), { code: E.ERR_CANCELLED }));
+    const closed = () => reply.reject(new Error("Resource disconnected"));
+    calls.set(id, reply.resolve);
+    signal.addEventListener("abort", cancel, { once: true });
+    session.signal.addEventListener("abort", closed, { once: true });
+    try {
+      session.request(id, call.method, budget, call.params, signal, outgoingRoute(session, route));
+      const frame = await reply.promise;
+      if (frame.frameType === 3) fail(value(decodeWireError(frame.payload)).code);
+      return value(decodeNativeResponse(call, body(frame.payload).get(1)!));
+    } finally {
+      calls.delete(id);
+      signal.removeEventListener("abort", cancel);
+      session.signal.removeEventListener("abort", closed);
+    }
+  }
+
+  private request(owner: string, method: string, request: unknown, signal?: AbortSignal) {
+    const session = this.next(owner);
+    const call = value(encodeNativeRequest(session, method, request));
+    const route = session.peer === owner ? undefined : { target: owner, path: [this.host.routing!.local] };
+    return this.call(session, call, signal ?? session.signal, route);
+  }
+
+  async prepare(owner: string, request: Prepare, signal?: AbortSignal) {
+    const result = await this.request(owner, "resource.prepare", request, signal) as Prepared;
+    const { ref } = result;
+    if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)
+      || ref.lifetime <= BigInt(Date.now()) || (request.direction === "upload"
+        && (ref.length !== request.length || !Buffer.from(ref.digest).equals(request.digest)))) fail(E.ERR_INVALID_REQUEST);
+    return result;
+  }
+
+  async status(ref: ResourceRef, signal?: AbortSignal) {
+    return await this.request(ref.owner, "resource.status", { ref }, signal) as Status;
+  }
+
+  async commit(ref: ResourceRef, signal?: AbortSignal) {
+    return await this.request(ref.owner, "resource.commit", { ref }, signal) as ResourceRef;
+  }
+
+  async abort(ref: ResourceRef, signal?: AbortSignal) {
+    return await this.request(ref.owner, "resource.abort", { ref }, signal) as Status;
+  }
+
+  async upload(ref: ResourceRef, bytes: Uint8Array, start = 0, signal?: AbortSignal) {
+    if (BigInt(bytes.length) !== ref.length) fail(E.ERR_INVALID_REQUEST);
+    await this.transfer(ref, "upload", bytes, start, signal);
+  }
+
+  async download(ref: ResourceRef, prefix = Buffer.alloc(0), signal?: AbortSignal) {
+    if (ref.length > BigInt(maxBytes) || prefix.length > ref.length) fail(E.ERR_INVALID_REQUEST);
+    const bytes = Buffer.alloc(Number(ref.length));
+    bytes.set(prefix);
+    await this.transfer(ref, "download", bytes, prefix.length, signal);
+    return bytes;
+  }
+
+  private async transfer(ref: ResourceRef, direction: Open["direction"], bytes: Uint8Array, start: number, signal?: AbortSignal) {
+    const session = this.next(ref.owner);
+    const id = streamId(session);
+    const open: Open = { ref, direction, streamId: id, verifiedOffset: BigInt(start),
+      ...(start && { prefixDigest: hash(bytes.subarray(0, start)) }) };
+    const call = value(encodeNativeRequest(session, "resource.open", open));
+    const check = () => {
+      if (this.next(ref.owner) !== session || ref.lifetime <= BigInt(Date.now())) fail();
+    };
+    const binding = this.blobs.bind(session, id, call.operation.requiredGrantScopes, false, {
+      check, start: open.verifiedOffset, length: ref.length,
+      consume: direction === "download" ? async frame => {
+        if (frame.frameType === 2) bytes.set(frame.payload.subarray(8), Number(Buffer.from(frame.payload).readBigUInt64BE()));
+        else if (!hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
+      } : undefined,
+    });
+    signal?.addEventListener("abort", binding.abort, { once: true });
+    try {
+      await this.open(session, call, open, signal ?? session.signal,
+        session.peer === ref.owner ? undefined : { target: ref.owner, path: [this.host.routing!.local] });
+      if (direction === "upload") await binding.push(bytes);
+      await binding.done;
+    } catch (error) {
+      binding.abort();
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", binding.abort);
+    }
+  }
+
+  private async open(session: Session, call: NativeCall, open: Open, signal: AbortSignal, route?: CollectionRoute, budget?: number) {
+    const result = await this.call(session, call, signal, route, budget) as { streamId: number; acceptedOffset: bigint };
+    if (result.streamId !== open.streamId || result.acceptedOffset !== open.verifiedOffset) fail(E.ERR_CONFLICT);
+  }
+
+  async handle(session: Session, frame: Pwf3Frame, signal: AbortSignal) {
+    if (frame.lane !== 2) return false;
+    if (frame.frameType !== 1) {
+      const resolve = this.pending.get(session)?.get(frame.streamId);
+      if (!resolve) return false;
+      resolve(frame);
+      return true;
+    }
+    const started = performance.now();
+    const envelope = body(frame.payload);
+    const method = envelope.get(1);
+    if (typeof method !== "string" || !resourceMethods.includes(method)) return false;
+    const reply = { lane: 2 as const, flags: 0, streamId: frame.streamId };
+    try {
+      const call = value(decodeNativeRequest(session, "incoming", method, envelope.get(3)!));
+      const scope = call.operation.requiredGrantScopes;
+      const route = incomingRoute(session, envelope.get(5), scope);
+      const routing = this.host.routing;
+      const from = session.peer!;
+      const caller = route?.path[0] ?? from;
+      if (!routing || (route && !validPath(route.path, routing.local, from, route.target))) fail();
+      const owner = route?.target ?? routing.local;
+      const request = call.request as Prepare | Open | { ref: ResourceRef };
+      const ref = "ref" in request ? request.ref : undefined;
+      const purpose = "ref" in request ? request.ref.purpose : request.purpose;
+      const required = capability[purpose];
+      if (ref && ref.owner !== owner) fail();
+      const check = () => {
+        const grants = this.host.capabilities(session);
+        if (this.host.session(from) !== session || !this.host.full(from) || !this.host.full(caller)
+          || routing.revoked(from) || routing.revoked(caller) || routing.revoked(owner)
+          || (scope & ~session.receiveScopes) || !grants?.includes(required)
+          || (route && !routing.source(caller, from, required)?.includes(required))) fail();
+        if (owner === routing.local) {
+          if (purpose === "filePush" && !this.host.permissions().filePush) fail();
+          if ((scope & 256n) && !this.host.permissions().filePull) fail();
+        }
+      };
+      check();
+      const result = route && owner !== routing.local
+        ? await this.forward(session, call, route, signal, started, uint(envelope.get(2)), check)
+        : await this.serve(session, call, caller, check, signal);
+      signal.throwIfAborted();
+      check();
+      const encoded = value(encodeNativeResponse(call, result));
+      session.send({ ...reply, frameType: 2, payload: fields(encoded) });
+    } catch (error) {
+      const code = error instanceof Error && "code" in error && typeof error.code === "number"
+        && Object.hasOwn(wireRetryable, error.code) ? error.code as E : E.ERR_INVALID_REQUEST;
+      if (!signal.aborted) session.send({ ...reply, frameType: 3, payload: encodeWireError({ code, retryable: wireRetryable[code] }) });
+    }
+    return true;
+  }
+
+  private async forward(session: Session, call: NativeCall, route: CollectionRoute, signal: AbortSignal,
+    started: number, budget: number, authorize: () => void) {
+    const next = this.next(route.target);
+    if (route.path.length >= 8 || route.path.includes(next.peer!)) fail();
+    const onward = { ...route, path: [...route.path, this.host.routing!.local] };
+    const check = () => {
+      authorize();
+      if (next !== this.next(route.target) || call.operation.requiredGrantScopes & ~next.peerReceiveScopes) fail();
+    };
+    if (call.method !== "resource.open") {
+      const outgoing = value(decodeNativeRequest(next, "outgoing", call.method, call.params));
+      const result = await this.call(next, outgoing, signal, onward, remainingBudget(started, budget));
+      check();
+      return result;
+    }
+    const request = call.request as Open;
+    const open = { ...request, streamId: streamId(next) };
+    const outgoing = value(encodeNativeRequest(next, call.method, open));
+    const scope = outgoing.operation.requiredGrantScopes;
+    const common = { start: open.verifiedOffset, length: open.ref.length, check() {
+      check();
+      if (open.ref.lifetime <= BigInt(Date.now())) fail();
+    } };
+    const upload = open.direction === "upload";
+    const sender = this.blobs.bind(upload ? next : session, upload ? open.streamId : request.streamId, scope, !upload, common);
+    let receiver: RawBinding | undefined;
+    try {
+      receiver = this.blobs.bind(upload ? session : next, upload ? request.streamId : open.streamId, scope, upload, {
+        ...common, consume: (frame, offset) => sender.send(frame, offset),
+        ended: error => { if (error) sender.abort(); },
+      });
+      void sender.done.catch(receiver.abort);
+      await this.open(next, outgoing, open, signal, onward, remainingBudget(started, budget));
+      check();
+      return { streamId: request.streamId, acceptedOffset: open.verifiedOffset };
+    } catch (error) {
+      sender.abort();
+      receiver?.abort();
+      throw error;
+    }
+  }
+
+  private release(caller: string, size: number) {
+    this.reserved -= size;
+    const count = this.reservations.get(caller)! - 1;
+    if (count) this.reservations.set(caller, count);
+    else this.reservations.delete(caller);
+  }
+
+  private discard(entry: Receipt, state: Status["state"]) {
+    entry.stream?.abort();
+    if (entry.bytes) this.release(entry.caller, entry.bytes.length);
+    entry.bytes = undefined;
+    entry.status.state = state;
+    if (state !== "committed") entry.status.verifiedOffset = 0n;
+  }
+
+  private async reserve(caller: string, request: Prepare, check: () => void, signal: AbortSignal) {
+    const owner = this.host.routing!.local;
+    const target = request.target;
+    if (target.kind === "owner" && target.owner !== owner) fail();
+    const upload = request.direction === "upload";
+    const size = upload ? Number(request.length) : maxBytes;
+    if (size > maxBytes || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
+    const count = this.reservations.get(caller) ?? 0;
+    if (count >= 8 || this.reserved + size > 2 * maxBytes || this.receipts.size >= 1024) fail(E.ERR_OVERLOADED_BUSY);
+    this.reservations.set(caller, count + 1);
+    this.reserved += size;
+    try {
+      const source = upload ? undefined : await (this.host.resources?.download?.(request, caller) ?? readSource(request));
+      signal.throwIfAborted();
+      check();
+      const bytes = source?.bytes ?? Buffer.alloc(size);
+      if (bytes.length > size) fail(E.ERR_ITEM_TOO_LARGE);
+      const duration = upload ? Math.min(ttl, Number(request.requestedLifetime)) : ttl;
+      const ref: ResourceRef = {
+        owner, transferId: randomUUID(), purpose: request.purpose, lifetime: BigInt(Date.now() + duration),
+        digest: upload ? request.digest : hash(bytes), length: BigInt(bytes.length),
+        name: sanitizeTurnAttachmentName(upload ? request.name : source!.name),
+        mediaType: upload ? request.mediaType : source!.mediaType,
+      };
+      wireRef(ref);
+      const status: Status = { state: "prepared", verifiedOffset: 0n };
+      const entry: Receipt = { request, caller, ref, status, bytes, barrier: false,
+        timer: setTimeout(() => {
+          this.receipts.delete(ref.transferId);
+          this.discard(entry, "expired");
+        }, duration) };
+      entry.timer.unref();
+      this.reserved -= size - bytes.length;
+      this.receipts.set(ref.transferId, entry);
+      return { ref, status };
+    } catch (error) {
+      this.release(caller, size);
+      throw error;
+    }
+  }
+
+  private lookup(caller: string, ref: ResourceRef) {
+    const entry = this.receipts.get(ref.transferId);
+    if (!entry || entry.caller !== caller || !Buffer.from(wireRef(entry.ref)).equals(wireRef(ref))) fail(E.ERR_RESOURCE_NOT_FOUND);
+    return entry;
+  }
+
+  private async serve(session: Session, call: NativeCall, caller: string, authorize: () => void, signal: AbortSignal) {
+    if (call.method === "resource.prepare") return this.reserve(caller, call.request as Prepare, authorize, signal);
+    const open = call.request as Open;
+    const { ref } = open;
+    const entry = this.lookup(caller, ref);
+    const { status } = entry;
+    const check = () => {
+      authorize();
+      if (ref.lifetime <= BigInt(Date.now()) || status.state === "expired") fail(E.ERR_RESOURCE_NOT_FOUND);
+    };
+    if (ref.lifetime <= BigInt(Date.now())) {
+      if (call.method === "resource.status") return { state: "expired", verifiedOffset: 0n };
+      fail(E.ERR_RESOURCE_NOT_FOUND);
+    }
+    if (call.method === "resource.status") return status;
+    if (call.method === "resource.abort") {
+      if (entry.publishing) await entry.publishing.catch(() => {});
+      if (status.state !== "committed") this.discard(entry, "aborted");
+      return status;
+    }
+    if (status.state === "aborted") fail(E.ERR_CONFLICT);
+    if (call.method === "resource.commit") {
+      if (status.state === "committed") return ref;
+      // On a download, Lane 2 can overtake the relayed final Lane 5 ACK.
+      // Never commit on the strength of the last chunk acknowledgement.
+      if (entry.request.direction === "download" && entry.stream) {
+        await entry.stream.done.catch(() => fail(E.ERR_CONFLICT));
+        signal.throwIfAborted();
+        check();
+      }
+      if (!entry.barrier || status.verifiedOffset !== ref.length) fail(E.ERR_CONFLICT);
+      entry.publishing ??= this.publish(entry, check).finally(() => { entry.publishing = undefined; });
+      return entry.publishing;
+    }
+    const { bytes } = entry;
+    const start = open.verifiedOffset;
+    const upload = open.direction === "upload";
+    if (!bytes || entry.stream || entry.publishing || open.direction !== entry.request.direction
+      || (upload && start > status.verifiedOffset)
+      || (start && !hash(bytes.subarray(0, Number(start))).equals(open.prefixDigest!))) fail(E.ERR_CONFLICT);
+    const progress = (offset: bigint, barrier: boolean) => {
+      status.verifiedOffset = offset;
+      entry.barrier = barrier;
+    };
+    const binding = this.blobs.bind(session, open.streamId, call.operation.requiredGrantScopes, true, {
+      check, start, length: ref.length, progress, ended: () => { entry.stream = undefined; },
+      consume: upload ? async (frame, next) => {
+        if (frame.frameType === 2) bytes.set(frame.payload.subarray(8), Number(status.verifiedOffset));
+        else if (!hash(bytes).equals(ref.digest)) {
+          status.verifiedOffset = 0n;
+          fail(E.ERR_CONFLICT);
+        }
+        progress(next, frame.frameType === 4);
+      } : undefined,
+    });
+    entry.stream = binding;
+    status.state = "transferring";
+    progress(start, false);
+    if (!upload) void binding.push(bytes).catch(binding.abort);
+    return { streamId: open.streamId, acceptedOffset: start };
+  }
+
+  private async publish(entry: Receipt, check: () => void) {
+    const { bytes, ref } = entry;
+    if (!bytes || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
+    if (entry.request.direction === "upload") {
+      const directory = await createInboxDirectory(bytes.length, this.host.resources?.inbox);
+      try {
+        const file = path.join(directory, ref.name);
+        await writeFile(file, bytes, { flag: "wx", mode: 0o600 });
+        check();
+        entry.file = { path: file, bytes: bytes.length, sha256: Buffer.from(ref.digest).toString("hex") };
+      } catch (error) {
+        await rm(directory, { recursive: true, force: true });
+        throw error;
+      }
+    }
+    this.discard(entry, "committed");
+    return ref;
+  }
+
+  threadPrompt(session: Session, caller: string, target: ThreadKey, refs: ResourceRef[], text: string) {
+    if (!refs.length || refs.length > 8 || (session.profiles?.get(2) ?? 0) < 2 || !(session.receiveScopes & 512n)
+      || !this.host.full(caller) || !this.host.capabilities(session)?.includes("turn_input_blobs")
+      || this.host.session(session.peer!) !== session || this.host.routing?.revoked(caller)
+      || (caller !== session.peer && !this.host.routing?.source(caller, session.peer!, "turn_input_blobs"))) fail();
+    let remaining = maxBytes;
+    const files = refs.map(ref => {
+      const { status, file, request } = this.lookup(caller, ref);
+      if (!file || status.state !== "committed" || ref.lifetime <= BigInt(Date.now()) || ref.purpose !== "threadFile"
+        || request.target.kind !== "thread" || request.target.thread.threadId !== target.threadId
+        || request.target.thread.backend !== target.backend || (remaining -= file.bytes) < 0) fail();
+      return file;
+    });
+    return verifiedThreadFilePrompt({ type: "text", text }, files);
+  }
+
+  dispose() {
+    for (const entry of this.receipts.values()) {
+      clearTimeout(entry.timer);
+      this.discard(entry, "expired");
+    }
+    this.receipts.clear();
+  }
+}
