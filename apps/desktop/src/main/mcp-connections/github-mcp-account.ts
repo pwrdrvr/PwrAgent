@@ -214,6 +214,18 @@ export function githubMcpHostedFetch(
 type CachedCheck = { check: GithubMcpAccountCheck; at: number; key: string };
 
 /**
+ * Whether two reads name the same account with the same grant: source,
+ * state, login and classic scopes. Scope order is GitHub's, not meaning.
+ */
+export function sameGithubMcpAccount(a: GithubMcpAccountCheck, b: GithubMcpAccountCheck): boolean {
+  if (a.source !== b.source || a.state !== b.state || a.login !== b.login) return false;
+  if (a.scopes === undefined || b.scopes === undefined) return a.scopes === b.scopes;
+  const left = [...a.scopes].sort();
+  const right = [...b.scopes].sort();
+  return left.length === right.length && left.every((scope, index) => scope === right[index]);
+}
+
+/**
  * The account each GitHub row shows, read at most once a minute.
  *
  * Settings lists connections on every window focus; asking `gh` and GitHub
@@ -250,6 +262,15 @@ export class GithubMcpAccountStatusCache {
     if (!entry || entry.key !== key) return undefined;
     const elapsed = this.now() - entry.at;
     return elapsed >= 0 && elapsed < this.ttlMs ? entry.check : undefined;
+  }
+
+  /**
+   * The last answer recorded for this configuration, however old. Only for
+   * telling whether a re-read changed anything; the row uses `cached`.
+   */
+  lastKnown(connectionId: string, key: string): GithubMcpAccountCheck | undefined {
+    const entry = this.entries.get(connectionId);
+    return entry && entry.key === key ? entry.check : undefined;
   }
 
   async read(

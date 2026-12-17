@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
 import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
-import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
+import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import { SettingsSheet } from "../src/renderer/src/features/settings/SettingsSheet";
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
@@ -95,8 +95,9 @@ const linear: McpConnectionStatus = {
 };
 // `?mcp=rows`: managed connections in each placement the row draws: working
 // (actions in the drawer), a lapsed sign-in and a never-signed-in server
-// (actions on the row), not offered, a local command and a local IPC server.
-// Long names and addresses stress the narrow widths.
+// (actions on the row), not offered, a local command and a local IPC server,
+// and a server that reports its account's access under a name PwrAgent made
+// from its address. Long names and addresses stress the narrow widths.
 const managedRows: McpConnectionStatus[] = [
   { ...linear, selectForNewThreads: true, projectToolApprovals: [{ repository: "github.com/example/a-rather-long-repository-name", toolApproval: "approve" }] },
   { id: "datadog", displayName: "Datadog observability for the platform team", serverUrl: "https://mcp.datadoghq.example/api/unstable/mcp-server/mcp", authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready" },
@@ -106,7 +107,23 @@ const managedRows: McpConnectionStatus[] = [
   { id: "files", displayName: "Project files", serverUrl: "stdio:files", authMode: "none", kind: "stdio", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready",
     stdio: { command: "/usr/local/bin/project-files-mcp", args: ["--root", "/Users/operator/src/a-rather-long-project-folder"], env: [] } },
   { id: "native", displayName: "Native app", serverUrl: "unix:///tmp/native-app/server.sock#/mcp", authMode: "none", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready" },
+  { id: "console", displayName: "Console", serverUrl: "https://console.pwrapps.example/mcp", authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready", discovery: { state: "ready", revision: 2 } },
 ];
+// `&access=confirm`: the Console row's Tool approval asks first, so its
+// access waits for Check access.
+const consolePermissions = ["apps:read", "apps:write", "versions:reserve", "versions:preview", "versions:promote", "versions:rollback"];
+const consoleAccess: McpConnectionAccess = params.get("access") === "confirm"
+  ? { state: "needs_confirmation", source: "list_workspaces" }
+  : {
+      state: "reported",
+      source: "list_workspaces",
+      workspaces: [
+        { id: "personal", name: "Personal", role: "owner", permissions: consolePermissions },
+        { id: "demos", name: "PwrApps demos", role: "owner", permissions: consolePermissions },
+        { id: "pwrdrvr", name: "PwrDrvr", role: "admin", permissions: consolePermissions.slice(0, 4) },
+        { id: "platform", name: "PwrApps platform", role: "operator", platform: true, production: true, permissions: consolePermissions },
+      ],
+    };
 const connections: McpConnectionStatus[] = params.get("mcp") === "rows"
   ? managedRows
   : params.get("linear") === "1" ? [linear] : [];
@@ -172,14 +189,26 @@ const desktopApi: DesktopApi = {
     };
   },
   listMcpConnections: async () => ({ connections, linearPasteImages: true }),
-  listMcpConnectionTools: async (request: { connectionId: string }) => ({
-    connectionId: request.connectionId,
-    tools: ["list_issues", "get_issue", "save_issue", "list_projects", "save_comment"],
-    fetchedAt: 1,
-  }),
+  listMcpConnectionTools: async (request: { connectionId: string }) => request.connectionId === "console"
+    ? {
+        connectionId: request.connectionId,
+        tools: ["list_workspaces", "list_apps", "get_app", "create_app", "reserve_version", "preview_version", "promote_version", "rollback_version"],
+        fetchedAt: 1,
+        serverName: "PwrApps",
+        access: consoleAccess,
+      }
+    : {
+        connectionId: request.connectionId,
+        tools: ["list_issues", "get_issue", "save_issue", "list_projects", "save_comment"],
+        fetchedAt: 1,
+      },
   listCodexMcpServers: async () => ({ codexHome: "/fixture/.codex", detail: "toolsAndAuthOnly", servers: [] }),
   setLinearPasteImages: async () => undefined,
   setMcpConnectionEnabled: async () => undefined,
+  updateMcpConnection: async (request: { connectionId: string }) => ({
+    connectionId: request.connectionId,
+    connection: connections.find((connection) => connection.id === request.connectionId)!,
+  }),
   setMcpConnectionSelectForNewThreads: async () => undefined,
   setMcpConnectionToolApproval: async () => undefined,
   setMcpConnectionProjectToolApproval: async () => undefined,
