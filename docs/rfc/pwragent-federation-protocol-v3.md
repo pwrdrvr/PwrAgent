@@ -83,8 +83,8 @@ Direct audit of `~/github/t3code` (`docs/internals/04_environment-auth.md`, `05_
 2. **Bounded Snapshots, Monotonic Resume Cursors & Separated Health/Freshness (`09_connection-runtime.md`, `shellSnapshotHttp.ts`, `boundedThreadSnapshotHttp.ts`):**
    - Transport liveness and projection freshness MUST be tracked as distinct state machines (an open socket is not a synced view; a failed subscription MUST NOT label a healthy socket "reconnecting").
    - State and replay cursors MUST commit atomically after a page/delta finishes applying; cancellation MUST NOT advance a cursor past applied data; an older query scope MUST NOT overwrite a newer scope's cache.
-   - Reconnecting subscribers present a monotonic `resume_seq` and receive either `Unchanged`/`Resumable` + bounded replay or an explicit `BaselineReset` when exceeding the replay ceiling.
-3. **Forward-Compatible Schema Decoding (`baseSchemas.ts` `ForwardCompatibleUnion`/`ForwardCompatibleArray`):** Unknown future enum tags or union members inside arrays degrade cleanly during decode (skipped or surfaced as `Unknown`) while malformed *known* variants fail closed immediately.
+   - Reconnecting subscribers present the last applied `ReplayCursor` (§8.5). The owner either acknowledges bounded replay in that epoch or sends `SUB_RESET`.
+3. **Forward-Compatible Schema Decoding (`baseSchemas.ts` `ForwardCompatibleUnion`/`ForwardCompatibleArray`):** Array membership alone never permits skipping a variant. Use §6.3's closed-tag rule, including inside arrays. Add variants through negotiated profile versions.
 4. **One Transport Retry Supervisor, In-Place Renewal & 20 s Reverse-Proxy Heartbeat (`09_connection-runtime.md`, `socketHeartbeat.ts`):** A single per-peer supervisor owns reconnects with jittered exponential backoff; foreground/network events probe the healthy session before replacing it; credential renewal happens in-place without dropping open streams; Control lane emits a 20 s `PING`/`PONG` so Cloudflare/nginx/ALB proxies never time out idle sockets at 60 s.
 5. **Narrowing-Only Scopes, Static Per-RPC Authorization & Fenced `linkOrigin` (`04_environment-auth.md`, `05_remote.md`):** Grants narrow only (never expand on split), every RPC statically declares its required `grant_scopes` bit, routes are untrusted hints (never fall back to loopback when a remote endpoint fails; never downgrade HTTPS→HTTP), and delegated remote threads carry immutable `link_origin` metadata fenced below full access.
 6. **URL Fragment Pairing Secrets (`05_remote.md:51-53`):** Pairing links place one-time CPace secrets strictly in the URL `#code=` fragment (never query parameters) so secrets never leak to HTTP access logs, proxies, or browser history.
@@ -351,7 +351,7 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 
 1. **No Unbounded Queues (Fixing P0-1):** On Carrier A (WebSocket / SSH), every lane has a bounded outbound queue and an explicit per-stream + per-lane byte credit window (`initial_stream_window = 512 KiB`, `initial_conn_window = 4 MiB`), replenished by `0x06 WINDOW_UPDATE { lane, stream_id, delta_bytes }`.
 2. **Control priority and deficit round-robin.** At each frame boundary the writer MUST service queued Control first. The 1.6.x mux visits InteractiveRpc, RealtimeIo, EventStream and BulkBlob in that order with respective byte quanta of 64, 64, 32 and 16 KiB. Credit-blocked streams yield to eligible streams. Deficits accumulate so even a full blob frame can make progress under load. A quantum is a scheduling weight, not a chunk size.
-3. **Inbound backpressure.** The receiver MUST pause socket reads at 2 MiB of pending work and resume only below 512 KiB. Charge the larger of encoded frame size and decoded payload size until the handler completes. Return credit with `WINDOW_UPDATE` on completion.
+3. **Inbound backpressure.** The receiver MUST pause socket reads at 2 MiB of pending work and resume only below 512 KiB. Charge the larger of encoded frame size and decoded payload size until the handler completes. Return credit with `WINDOW_UPDATE` as each frame is consumed (§4.4).
 4. **Heartbeat.** Both endpoints send Control `PING` every 20 seconds on established links, including busy links. The receiver MUST echo the monotonic timestamp in `PONG`. An unanswered ping at the next tick closes the session.
 5. **Relative Hop Deadlines & End-to-End Cancellation (Fixing P1-3):** `RPC_REQ` carries `remaining_budget_ms: u32` (NEVER sender wall-clock epoch `deadlineAt`!). Each forwarding hop decrements elapsed monotonic milliseconds and rejects if `<= 0`. When a caller aborts an `AbortSignal`, the client MUST transmit `0x04 RPC_CANCEL { 1: reason_code }` on `StreamId` (or QUIC `STOP_SENDING`), forwarded end-to-end to cancel remote SQLite/Git work immediately.
 
@@ -375,13 +375,13 @@ Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer ma
 | `InteractiveRpc 0x02 RPC_OK` | `{ 1: result (DetCBOR) }` (for `collection.read`, `CollectionResponse` keys `1..9` in §8.2) |
 | `InteractiveRpc 0x04 RPC_CANCEL` | `{ 1: reason_code (u16) }` |
 | `InteractiveRpc 0x05 RPC_STREAM_ITEM` | `{ 1: seq (u32), 2: item (DetCBOR) }` |
-| `EventStream 0x01 EVENT_BATCH` | `{ 1: sub_id (u32), 2: base_seq (u64), 3: new_seq (u64), 4: events (DetCBOR[]), 5?: string_table (tstr[]) }` |
-| `EventStream 0x02 SUB_OPEN` | `{ 1: sub_id (u32), 2: topic (tstr), 3: scope_params (typed map), 4?: resume_seq (u64), 5?: route (§11.3) }` |
-| `EventStream 0x03 SUB_ACK` | `{ 1: sub_id (u32), 2: current_seq (u64) }` |
+| `EventStream 0x01 EVENT_BATCH` | `{ 1: sub_id (u32), 2: base_seq (u64), 3: new_seq (u64), 4: events (typed topic updates[]), 5?: string_table (tstr[]), 6: epoch (u64) }` |
+| `EventStream 0x02 SUB_OPEN` | `{ 1: sub_id (u32), 2: topic (tstr), 3: scope_params (typed map), 4: resume (ReplayCursor), 5?: route (§11.3) }` |
+| `EventStream 0x03 SUB_ACK` | `{ 1: sub_id (u32), 2: current (ReplayCursor) }` |
 | `EventStream 0x04 SUB_CLOSE` | `{ 1: sub_id (u32), 2?: reason_code (u16) }` |
-| `EventStream 0x05 SUB_RESET` | `{ 1: sub_id (u32), 2: current_seq (u64), 3: reason_code (u16) }` |
+| `EventStream 0x05 SUB_RESET` | `{ 1: sub_id (u32), 2: current (ReplayCursor), 3: reason_code (u16) }` |
 
-Return credit per terminal RPC stream. On persistent feeds aggregate consumed frame bytes up to 32 KiB before returning credit. A subscription uses §8.5 and the same authorization rules as its initial read.
+On each hop return consumed credit incrementally for **both** finite RPC_STREAM_ITEM sequences and persistent feeds. Account once per frame including its header, after consumption or downstream acceptance under backpressure. Send WINDOW_UPDATE for the charged bytes immediately or batch per lane and stream up to 32 KiB. Flush on reaching the threshold, before a credit stall, and on termination (success, error, cancellation or close) for any remainder on a live link. Never wait for RPC_OK to replenish a streaming call. Return unary credit on consumption. A subscription uses §8.5 and the same authorization rules as its initial read.
 
 ---
 
@@ -551,7 +551,9 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 ### 6.3 Authoritative operation registry
 
-Define each operation once in `@pwragent/shared`. Use small, dependency-free typed schema combinators for bounded integers, bytes, text, arrays, positive-key records and tagged unions. Infer TypeScript types and derive runtime decoders, compact projections, direction, profile, feature and grant checks, error sets, streaming rules and positive/negative fixture cases from those definitions. Keep deterministic CBOR and byte accounting in `packages/federation`. Validate after canonical decoding and string expansion, before dispatch or cache mutation. Reject extra keys, missing required fields, unknown tags and out-of-range values. No opaque backend params, unchecked casts, string errors or parallel mobile tables.
+Define each operation once in `@pwragent/shared`. Use small, dependency-free typed schema combinators for bounded integers, bytes, text, arrays, positive-key records and tagged unions. Infer TypeScript types and derive runtime decoders, compact projections, direction, profile, feature and grant checks, error sets, streaming rules and positive/negative fixture cases from those definitions. Keep deterministic CBOR and byte accounting in `packages/federation`. Validate after canonical decoding and string expansion, before dispatch or cache mutation. Reject extra keys, missing required fields and out-of-range values. No opaque backend params, unchecked casts, string errors or parallel mobile tables.
+
+**Tag policy.** All enums and discriminated unions in this revision are closed, including collection rows, Delta ops, events, commands, resources and errors. There are no extensible array elements. Reject unknown tags and malformed known variants at any depth. Never skip an element or synthesize `Unknown`. Reject the whole containing value before applying any part of it. For an invalid EVENT_BATCH, close the subscription without advancing its applied cursor. A future profile must explicitly negotiate any extension and specify its decoding rule. Feature-mask intersection (§6.1) is independent of tagged-value validation.
 
 T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demonstrate tagged commands, per-RPC input/success/error binding and compact decoding into one schema. Effect Schema offers those composition and inference tools, but would add a runtime to [shared](../../packages/shared/package.json) (currently `jsonc-parser` and `yaml`) and still need integer-key CBOR and Swift interoperability. Prefer the smaller dependency surface. Budget the custom validators with malformed fixtures and independent Swift and Python checks. Reconsider a runtime only after measuring shipped bundle deltas and validating transitives and disclosures under the [MIT and third-party policy](../third-party-license-notices.md). No dependency approval is implied.
 
@@ -579,7 +581,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration |
+| 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
 
@@ -623,7 +625,7 @@ WireError = {
 | | `0x0302` | `ERR_PEER_DISCONNECTED` | `true` | Target peer disconnected mid-request |
 | | `0x0303` | `ERR_PROFILE_UNSUPPORTED` | `false` | Target peer lacks required `domain_profile` or minimum version (`upgrade_required`) |
 | | `0x0304` | `ERR_OVERLOADED_BUSY` | `true` | Owner/pool concurrency or memory gate saturated (`retry_after_ms` set) |
-| **0x04xx Collection & Domain** | `0x0401` | `ERR_CURSOR_EXPIRED` | `true` | Opaque cursor expired or revision evicted — caller MUST re-query from page 1 |
+| **0x04xx Collection & Domain** | `0x0401` | `ERR_CURSOR_EXPIRED` | `true` | Stale continuation or unavailable replay cursor. Restart pagination at page 1 or fetch a fresh topic snapshot (§8.5). |
 | | `0x0402` | `ERR_ITEM_TOO_LARGE` | `false` | Single indivisible item exceeds codec budget (hard bug signal; MUST NOT occur on normal schemas) |
 | | `0x0403` | `ERR_ANCHOR_NOT_FOUND` | `false` | Requested anchor ID does not exist in collection |
 | | `0x0404` | `ERR_INVALID_REQUEST` | `false` | Schema validation failed at codec boundary |
@@ -724,21 +726,23 @@ CollectionId: u16 =
           1: baseline_token: bstr[16],
           2: range_rev: bstr[32]
         },
-    8?: resume_seq: u64              // Monotonic event sequence (t3code ShellStream pattern)
+    8?: resume: ReplayCursor         // Last applied collection cursor (§8.5)
   }
   ```
 - **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..9`):**
-  1. **`1 = Unchanged`**: `{ 1: 1, 2: collection_rev (bstr[32]), 3: resume_seq (u64) }` (~46 B total!) — entire collection matches `known_rev`.
-  2. **`2 = RangeUnchanged`**: `{ 1: 2, 2: collection_rev (bstr[32]), 3: resume_seq (u64), 4: range_rev (bstr[32]), 7?: next_cursor (bstr <= 64 B) }` (~90 B total!) — requested page window matches `known_baseline.range_rev`.
-  3. **`3 = Page`**: `{ 1: 3, 2: collection_rev (bstr[32]), 3: resume_seq (u64), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: items (Item[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — full page encoded in a single `O(k)` pass.
-  4. **`4 = Delta`**: `{ 1: 4, 2: collection_rev (bstr[32]), 3: resume_seq (u64), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: ops (DeltaOp[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — unified delta ops shared identically across Federation AND local Electron IPC:
+  1. **`1 = Unchanged`**: `{ 1: 1, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor) }` — entire collection matches `known_rev`.
+  2. **`2 = RangeUnchanged`**: `{ 1: 2, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 7?: next_cursor (bstr <= 64 B) }` — requested page window matches `known_baseline.range_rev`.
+  3. **`3 = Page`**: `{ 1: 3, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: items (Item[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — full page encoded in a single `O(k)` pass.
+  4. **`4 = Delta`**: `{ 1: 4, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: ops (DeltaOp[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — unified delta ops shared identically across Federation AND local Electron IPC:
      - `Keep(prior_idx: u16)` = `[1, prior_idx]`. Match duplicate rows with distinct prior slots.
      - `Insert(item: Item)` = `[2, item]`.
      - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
 
 Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer in `0..4294967295`. Zero is present. Reject overflow, negative and noninteger values. One shared decoder MUST preserve this field through budget encoding, RPC, relay, IPC, cache and mobile. Never re-decode and patch it. On Unchanged or RangeUnchanged reject key 8. Request key 8 is a different field.
 
-**Scope contract.** `ThreadKey = {1: threadId, 2: backend}` (nonempty text) represents the exact pair `(backend, threadId)` within an owner. Use it for lookup, anchors, membership, parent/root resolution, deltas, subscriptions and receipts. Resolve bare parent/root fields only within that backend. Namespace viewer caches by owner too. Collection cursors are opaque binary tokens bound to owner, caller, collection, canonical scope, projection, ordering and snapshot revision. Reject stale or mismatched continuations with `ERR_CURSOR_EXPIRED`. Never reuse a baseline across these boundaries.
+**Scope contract.** `ThreadKey = {1: threadId, 2: backend}` (nonempty text) represents the exact pair `(backend, threadId)` within an owner. Use it for lookup, anchors, membership, parent/root resolution, deltas, subscriptions and receipts. Resolve bare parent/root fields only within that backend. Namespace viewer caches by owner too. Collection continuation cursors are opaque binary tokens bound to owner, caller, collection, canonical scope, projection, ordering and snapshot revision. Reject stale or mismatched continuations with `ERR_CURSOR_EXPIRED`. Validate the continuation before considering a baseline.
+
+**Delta baselines.** A baseline identifies the prior window. Its token and range revision MUST match retained authorized rows for the same owner, caller, collection, canonical scope, projection, ordering contract and window selector (including anchor and limit). A refresh MAY use that validated baseline across snapshot revisions, including a change in row order under the same sort rule. Do not send a stale pagination cursor to refresh a window. An exact `known_rev` match permits Unchanged without a baseline. Otherwise, if the baseline is missing, mismatched or evicted, return an authorized Page instead of indexing unknown rows. Apply Keep indices against the validated prior window, verify the resulting range revision and atomically replace the window and replay cursor. A baseline never proves replay continuity.
 
 | Collection | Key 2 scope map (native target) | Projection |
 |---|---|---|
@@ -762,11 +766,11 @@ Content search uses `search.content {1: ThreadKey or project scope, 2: query, 3:
 3. **Viewer Metadata Strictly Local:** Remote peer metadata (labels, connection health, collapse states, local drafts) lives in viewer-side stores indexed by `(peer_id, backend, thread_id)` and is NEVER mutated onto received wire payloads.
 4. **Clean Pool Separation (Fixing P0-11):** Replace `NavigationQueryPool`'s write-only 64 MiB `query.pages` map with:
    - A stateless **Single-Flight Coalescer & FIFO Concurrency Gate** (no dead retained pages, no thundering-herd `wake()`), PLUS
-   - An explicit, bounded **LRU Baseline Cache** (byte-capped at `16 MiB` globally across ALL queries, evicting oldest entries even for mounted queries!) that actually serves cache hits and delta baselines, committing `(state, range_rev, resume_seq)` atomically only after apply completes (`t3code` `09_connection-runtime.md` invariant).
+   - An explicit, bounded **LRU Baseline Cache** (byte-capped at `16 MiB` globally across ALL queries, evicting oldest entries even for mounted queries!) that actually serves cache hits and delta baselines, committing `(state, range_rev, ReplayCursor)` atomically only after apply completes (`t3code` `09_connection-runtime.md` invariant).
 
 **1.6.x collection backing.** The owner query pool MUST share a 64 MiB projection budget across viewers and scopes. Reserve six active slots of at most 8 MiB each and a process-wide retained LRU of at most 16 MiB and 256 entries. Evict the least recently used projections to satisfy both bounds. Viewer keys MUST NOT retain evicted backing or expose another viewer’s snapshot. This accounting is separate from the 16 MiB baseline cache above.
 
-`LiveCollections.forRead` projects the authorized inventory for the requested collection and scope. Unchanged revisions reuse their sequence. A stale continuation returns `ERR_CURSOR_EXPIRED`. Closing a session during a read completes pending requests with `ERR_PEER_DISCONNECTED`. Both are retryable. The federation window uses `pwf3:collection.read` and receives `Pwf3IpcResult<T>`. Direct and routed reads obey §11.3.
+`LiveCollections.forRead` projects the authorized inventory for the requested collection and scope. Return the cursor of the snapshot actually read, even if the content revision is unchanged. Request key 8 is a hint only and cannot authorize replay or replace SUB_OPEN. A stale continuation returns `ERR_CURSOR_EXPIRED`. Closing a session during a read completes pending requests with `ERR_PEER_DISCONNECTED`. Both are retryable. The federation window uses `pwf3:collection.read` and receives `Pwf3IpcResult<T>`. Direct and routed reads obey §11.3.
 
 ### 8.4 Incremental Peer Directory Sync (`PEER_DIR_DELTA`, Fixing P1-1)
 
@@ -774,16 +778,35 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - Gateways maintain a monotonic `(directory_epoch: u64, seq: u64)` log.
 - Peer joins, leaves, or profile updates emit coalesced (100 ms debounce) `Control 0x08 PEER_DIR_DELTA { epoch, base_seq, new_seq, upserts: PeerSummary[], removes: PeerId[] }` (`O(P)` work per event!).
 - `PeerSummary` carries compact `(peer_id, display_name, core_features: u64, domain_profiles, status_flags: u16)` (~90 B/peer vs. ~2.5 KiB/peer in v1!).
-- Only interested, authorized peers receive deltas. Initial sync and epoch or base gaps use a bounded, explicitly requested `PEER_DIRECTORY` snapshot. Atomically install the snapshot and sequence before resuming. No periodic replacement broadcast or second legacy publication to the same peer.
+- Only interested, authorized peers receive deltas. Initial sync and epoch or base gaps use a bounded, explicitly requested `PEER_DIRECTORY` snapshot. CollectionResponse key 3 carries the directory epoch and sequence. Atomically install the snapshot and cursor before resuming Control deltas. Exclude PEER_DIRECTORY from Lane 3 collection topics. No periodic replacement broadcast or second legacy publication to the same peer.
 - Directory entries are discovery hints only. Deduplicate by stable owner identity across paths. On route change discard stale support and bindings (§11.3).
 
 ### 8.5 Detail, history and subscriptions
 
-- `thread.describe {1: ThreadKey, 2: viewOnly (bool)}` returns `{1: ThreadKey, 2: ThreadDetailHeader, 3: snapshotSeq (u64)}`. Header keys 1–8 are thread ID, optional model, execution mode, provider state and lease, workspace count, inline summaries and manifest (§8.1). Bind the manifest to authorized collection IDs with count and revision. Omit inaccessible sections including Git. Link lookups require view-only. Reads never mark seen, claim activity, resume a provider or undo automatic archival.
-- `thread.history {1: ThreadKey, 2: limit (1..200 turns), 3?: beforeTurnId, 4?: gapCursor}` accepts at most one continuation. Return `{1: turns, 2?: earlierTurnId, 3?: gapCursor, 4: snapshotSeq}`. Page strictly before the anchor in owner order. Each turn carries ID and ordered typed items (item ID, role, text or ResourceRef, origin). Fit the Lane 2 budget with bounded item segments and explicit item offsets. For an oversized turn, preserve the visible ends and mark the missing **interior** with an opaque, snapshot-bound gap cursor. Fetch only that interval, deduplicate by turn/item/offset and never infer history completeness from event replay. Expired gap requires a fresh window.
-- `events.subscribe` and `thread.subscribe` are registry names for Lane 3 SUB_OPEN, with a single lifecycle per subscription. Topics are `collection` (validated collection ID and scope), `thread` (ThreadKey, via thread.subscribe), `git` (watched directory), `command` (caller-bound receipt key), `terminal` (attached lease and exit), `research` (run), `shutdown` and `update` (host). Require the corresponding read or receipt grant throughout. Bind each ID to owner, caller, topic and scope. Route only authorized interest. Retire backend.event, backend.eventStream and Lite invalidations.
-- SUB_ACK announces the owner's sequence. It advances no applied state. With no usable cursor install a typed snapshot at S via the matching bounded read, then replay from S. Buffer only within credit or reset. EVENT_BATCH carries contiguous updates `(base_seq, new_seq]` in owner order. Apply only when base equals the applied sequence. Ignore wholly applied duplicates. On overlap, gap, invalidation, owner epoch change or retention loss stop applying, issue SUB_RESET or reopen for a snapshot. A reset high-water mark cannot serve as a resume cursor.
-- Atomically commit projection, revision and sequence after successful validation and application. Cancellation, decoding failure and superseded views leave the prior cursor intact. Resume only from the last applied sequence for the same owner epoch and scope. SUB_CLOSE releases interest. Neither collection pagination nor an earlier-turn anchor substitutes for replay.
+- `thread.describe {1: ThreadKey, 2: viewOnly (bool)}` returns `{1: ThreadKey, 2: ThreadDetailHeader, 3: snapshot (ReplayCursor)}`. Header keys 1–8 are thread ID, optional model, execution mode, provider state and lease, workspace count, inline summaries and manifest (§8.1). Bind the manifest to authorized collection IDs with count and revision. Omit inaccessible sections including Git. Link lookups require view-only. Reads never mark seen, claim activity, resume a provider or undo automatic archival.
+- `thread.history {1: ThreadKey, 2: limit (1..200 turns), 3?: beforeTurnId, 4?: gapCursor}` accepts at most one continuation. Return `{1: turns, 2?: earlierTurnId, 3?: gapCursor, 4: snapshot (ReplayCursor)}`. Page strictly before the anchor in owner order. Each turn carries ID and ordered typed items (item ID, role, text or ResourceRef, origin). Fit the Lane 2 budget with bounded item segments and explicit item offsets. For an oversized turn, preserve the visible ends and mark the missing **interior** with an opaque, snapshot-bound gap cursor. Fetch only that interval, deduplicate by turn/item/offset and never infer history completeness from event replay. Expired gap requires a fresh window.
+
+**Replay cursor.** `ReplayCursor = {1: epoch (u64), 2: seq (u64)}`. Bind the cursor and cached state to the authenticated owner, caller, topic and canonical scope. The owner assigns a non-repeating epoch per log incarnation and MUST change it before serving a restarted or replaced log without proven continuity. Within one epoch sequence numbers increase monotonically. Gateways MUST preserve the owner's cursor across route changes. Never compare sequences across epochs.
+
+**Snapshot first.** `events.subscribe` and `thread.subscribe` use Lane 3 SUB_OPEN. For a new view, fetch the matching bounded read below. The owner MUST capture the authorized projection and cursor at one logical point, reflecting exactly the updates through that sequence. Atomically install both before subscribing. On reconnect reuse the last applied cursor only with its matching projection. Preserve the read grant throughout. Retire backend.event, backend.eventStream and Lite invalidations.
+
+| Topic and scope | Atomic snapshot source | Cursor field |
+|---|---|---|
+| `collection` (collection ID, scope and window) | `collection.read` after applying the validated response to the requested window. Directory uses §8.4 instead. | CollectionResponse key 3 |
+| `thread` (ThreadKey via thread.subscribe) | Latest `thread.history` window. Header-only reads use `thread.describe` key 3 for their own state. Earlier pages and gap fills never advance live replay. | History key 4 |
+| `command` (caller-bound Lookup) | `command.receipt` for the original request | Receipt key 13 |
+| `git` (watched directory) | `domain.read` Git status | Snapshot result key 2 |
+| `terminal` (attached lease) | `domain.read` terminal state and exit, independent of Lane 4 byte sequencing | Snapshot result key 2 |
+| `research` (run) | `domain.read` run snapshot | Snapshot result key 2 |
+| `shutdown` or `update` (host) | `domain.read` corresponding host lifecycle state | Snapshot result key 2 |
+
+For each topic backed by `domain.read`, its registered snapshot result is `{1: typedState, 2: snapshot (ReplayCursor)}` inside RPC_OK result key 1. A missing or failed snapshot yields no usable cursor. No subscriber may infer a cursor from a timestamp, transport ACK or unrelated projection.
+
+**Replay and reset.**
+
+1. Send SUB_OPEN with the applied cursor at key 4. The owner MUST reject a different epoch, a future sequence or unavailable replay range with SUB_RESET (`reason_code = 0x0401 ERR_CURSOR_EXPIRED`) before sending any events. Otherwise acknowledge with SUB_ACK and replay every scoped update strictly after the supplied cursor, including changes during the snapshot round trip, then follow live updates without a gap. ACK and RESET carry the current high-water mark for diagnostics only.
+2. Validate each EVENT_BATCH in full. Check key 6 against the applied epoch **before** duplicate suppression. Within that epoch require `base_seq < new_seq`. Ignore wholly applied duplicates (`new_seq <= applied.seq`). Otherwise require `base_seq == applied.seq` and apply the contiguous updates in `(base_seq, new_seq]` once in owner order. Commit projection, revision and `{epoch, new_seq}` together. Cancellation, failure or a superseded view leaves prior state and cursor intact.
+3. On epoch mismatch, overlap, gap, invalidation or SUB_RESET, stop applying, retire the subscription ID, discard late frames and fetch a fresh snapshot before reopening with a new ID. The owner MUST reset live subscribers if continuity is lost. SUB_CLOSE releases interest. Neither pagination nor an earlier-turn anchor substitutes for replay.
 
 ### 8.6 Commands and durable receipts
 
@@ -795,10 +818,10 @@ Dispatch = {1: tag, 2: owner, 3: requestId, 4: createdAtMs, 5: payloadHash,
 Lookup   = {1: tag, 2: owner, 3: requestId, 4: target, 5?: callerScope}
 Receipt  = {1: requestId, 2: owner, 3: payloadHash, 4: state, 5: acceptedAtMs,
             6: updatedAtMs, 7: expiresAtMs, 8?: queueEntryId, 9?: result,
-            10?: outcome, 11: tag, 12: target}
+            10?: outcome, 11: tag, 12: target, 13: snapshot (ReplayCursor)}
 ```
 
-IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
+IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
 
 The owner authenticates the origin and any delegated caller namespace (preserve `phone:device-<key>` through upgrades and route changes). Never key on last hop or trust a self-asserted namespace. Deduplicate by owner, authenticated origin, caller namespace and request ID, across connections and concurrent paths. Verify tag, target and hash on reuse. Mismatch returns `ERR_CONFLICT`. Atomically persist acceptance and the unique work/queue ID before acknowledging acceptance. Return the existing receipt for identical retries.
 
@@ -925,7 +948,7 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 
 ## 10. Canonical Wire & Cross-Implementation Crypto Test Vectors
 
-The TypeScript codec and [Python oracles](../../packages/federation/test-vectors/) cover the pre-freeze fixtures. Vectors 1–6 and 8–9 retain their inputs. Vectors 7 and 10 below replace the old handshake and dependent record outputs. Vectors 11–13 specify new application cases. Updating executable fixtures and verifying identical bytes, decoded values and failures in desktop TypeScript and iOS Swift are Tier 1 gates.
+The TypeScript codec and [Python oracles](../../packages/federation/test-vectors/) cover the pre-freeze fixtures. Vectors 1–5 and 8–9 retain their inputs. Vector 6 carries an epoch-bound cursor. Vectors 7 and 10 below replace the old handshake and dependent record outputs. Vectors 11–15 specify new application cases. Updating executable fixtures and verifying identical bytes, decoded values and failures in desktop TypeScript and iOS Swift are Tier 1 gates.
 
 Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
 
@@ -969,15 +992,15 @@ a1 01 19 01 05
 00 00 00 00 00 00 00 00 de ad be ef
 ```
 
-### Vector 6 — `CollectionResponse.Unchanged` Frame (58 bytes)
-- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=42 (0x2a)`
-- Payload: Deterministic CBOR `{ 1: { 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0"), 3: 0 (resume_seq) } }`
+### Vector 6 — `CollectionResponse.Unchanged` Frame (62 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=46 (0x2e)`
+- Payload: Deterministic CBOR `{ 1: { 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0"), 3: {1: 7, 2: 0} (ReplayCursor) } }`
 - `rev0 = 6d21077a58052e29b9d114869fa35dfa477664b3dc62b4eca33d98ae7002f225`
 ```hex
-50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 2a
+50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 2e
 a1 01 a3 01 01 02 58 20 6d 21 07 7a 58 05 2e 29 b9 d1
 14 86 9f a3 5d fa 47 76 64 b3 dc 62 b4 ec a3 3d
-98 ae 70 02 f2 25 03 00
+98 ae 70 02 f2 25 03 a2 01 07 02 00
 ```
 
 ### Vector 7 — Reconciled SIGMA-I Full Transcript, CBOR, HKDF, Mutual Ed25519 & AEAD
@@ -1055,17 +1078,27 @@ CollectionResponse payload (before RPC_OK wrapping), using zero-filled revision 
 ```hex
 a7 01 04 02 5820
 0000000000000000000000000000000000000000000000000000000000000000
-03 01 04 5820
+03 a2 01 07 02 01 04 5820
 0000000000000000000000000000000000000000000000000000000000000000
 05 50 00000000000000000000000000000000
 06 81 82 01 00 08 1a ffffffff
 ```
 
-Expect Delta, seq 1, Keep(0) against one prior row and total 4294967295. Replace the final value with `00` for present zero, `20` or `1b 0000000100000000` for rejection. Remove key and value and change `a7` to `a6` for absence. Repeat with Page and a valid row through every §8.2 path.
+Expect Delta, epoch 7, seq 1, Keep(0) against one prior row and total 4294967295. Replace the final value with `00` for present zero, `20` or `1b 0000000100000000` for rejection. Remove key and value and change `a7` to `a6` for absence. Repeat with Page and a valid row through every §8.2 path.
 
 ### Vector 13 — Composite anchors
 
-For two rows with thread ID `t`, the complete request key 5 and value are `05 a2 01 61 74 02 65 636f646578` for codex and `05 a2 01 61 74 02 66 636c61756465` for claude. Anchor each independently in both projections, reorder with a Delta and resume each subscription. Expect distinct rows, cache entries, receipts and sequences. Reject `05 61 74` and an unsupported list scope with `0x0404`. An absent well-formed anchor yields `0x0403`.
+For two rows with thread ID `t`, the complete request key 5 and value are `05 a2 01 61 74 02 65 636f646578` for codex and `05 a2 01 61 74 02 66 636c61756465` for claude. Anchor each independently in both projections and resume each subscription. Expect distinct rows, cache entries, receipts and independently tracked cursors. With the same caller, scope, projection, order rule and two-row window, refresh revision A at revision B using the retained A baseline. Reversing the rows uses `[Keep(1), Keep(0)]` (`82 82 01 01 82 01 00`). A stale A continuation instead returns `0x0401`. Changing projection invalidates the baseline and requires a Page. Reject `05 61 74` and an unsupported list scope with `0x0404`. An absent well-formed anchor yields `0x0403`.
+
+### Vector 14 — Snapshot race, restart and closed events
+
+- A command receipt at epoch 7, sequence 9 carries key 13 and value `0d a2 01 07 02 09`. It changes at sequence 10 before the read reaches the client. SUB_OPEN for ID 1 carries key 4 and value `04 a2 01 07 02 09`. SUB_ACK payload `a2 01 01 02 a2 01 07 02 0a` leaves the applied sequence at 9. A valid batch with epoch 7, base 9 and new sequence 10 advances it once. Repeat the race for each §8.5 snapshot source using its own cursor field.
+- Reopen ID 1 on a new session after the owner restarts at epoch 8 and reaches sequence 10 again. Presenting (7,10) MUST yield SUB_RESET payload `a3 01 01 02 a2 01 08 02 0a 03 19 04 01` and no replay. A late epoch 7 batch cannot update epoch 8 state.
+- Replace the last event in an otherwise valid batch with an unknown variant, then with a malformed known variant. Both fail the entire batch, including the valid prefix. Preserve the prior cursor. Reject scalar cursors and missing EVENT_BATCH key 6.
+
+### Vector 15 — Finite stream credit
+
+Stream 200 `search.content` hits with 3 KiB excerpts. Excerpts alone total 614,400 bytes, exceeding the 524,288-byte initial stream credit. With an actively consuming reader, verify WINDOW_UPDATE before RPC_OK on every hop, completion without a stall and exact credit balance including headers. Repeat with cancellation after a partial credit batch and verify the remainder is returned exactly once.
 
 ---
 
