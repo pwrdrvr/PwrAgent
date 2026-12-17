@@ -7,7 +7,8 @@ type Route = "direct" | "routed";
 type Fallback = "unavailable" | "upgrade_required" | "closed";
 const known = new Set([
   "federation.envelope", "backend.readThread", "blob_chunk", "collection.read", "collection.subscribe",
-  "relay.collection.read", "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.readPage",
+  "resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort",
+  "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.readPage",
   "backend.searchNavigationThreads", "backend.listThreads", "backend.startThread", "backend.renameThread",
   "navigation.read", "navigation/invalidated", "response", "error",
 ]);
@@ -59,10 +60,10 @@ export function recordEnvelopeMethod(session: Session, envelope: FederationProto
 // Encoded frame sizes include the header and any compression, before sealing.
 // Application error notifications never pass through the transport decoder.
 const observer: FrameObserver = {
-  selected(method) {
+  selected(method, routed) {
     // EnvelopeLink knows the end-to-end route for these two methods.
     if (method !== "federation.envelope" && method !== "backend.readThread") {
-      selectPwf3Method(method, method.startsWith("relay.") ? "routed" : "direct", "pwf3_ws");
+      selectPwf3Method(method, routed || method.startsWith("relay.") ? "routed" : "direct", "pwf3_ws");
     }
   },
   sent(lane, frameType, size, method) {

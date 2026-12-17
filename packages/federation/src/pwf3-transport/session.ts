@@ -22,7 +22,7 @@ export interface Port {
 
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
 export interface FrameObserver {
-  selected(method: string): void;
+  selected(method: string, routed?: boolean): void;
   sent(lane: number, frameType: number, bytes: number, method?: string): void;
   received(lane: number, frameType: number, bytes: number, error?: E): void;
 }
@@ -34,6 +34,8 @@ export interface Options extends crypto.Negotiation {
   supportsNative?: (method: string) => boolean;
   /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
   routedNavigation?: boolean;
+  /** Desktop direct streams use the same opener parity as relay bindings. */
+  directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
   /** Enable only on a dedicated reader endpoint with an owner-side handler. */
@@ -66,7 +68,6 @@ function uint(value: DetCbor | undefined) {
 }
 
 const methods = new Map<string, readonly [bigint, number, number]>([
-  ["relay.collection.read", [1n, 1, 1]],
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
@@ -79,12 +80,15 @@ const methods = new Map<string, readonly [bigint, number, number]>([
 
 function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   const base = typeof method === "string" ? methods.get(method) : undefined;
-  if (!base || !(params instanceof Map) || (method !== "relay.collection.read" && method !== "navigation.read" && method !== "collection.subscribe")) return base;
+  if (!base || !(params instanceof Map) || (method !== "navigation.read" && method !== "collection.subscribe")) return base;
   const collection = collectionRule(params.get(1));
   return collection ? [collection[0], collection[1], 1] as const : base;
 }
 
 const blobScope = 512n;
+// The mux recognizes reverse relay IDs. Keep reverse direct bindings in a
+// separate internal mask so dropping the forward grant leaves them intact.
+const reverseMaskShift = 16n;
 
 function isPublication({ lane, frameType }: Pwf3Frame) {
   return lane === 3 && (frameType === Pwf3FrameType.EventStream.SUB_ACK
@@ -205,8 +209,39 @@ export class Session {
     return this.dataSignal(blobScope);
   }
 
+  // A resource.open grant covers chunks and acknowledgements in both
+  // directions, including downloads on a read-only link.
+  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal }>();
+
+  allocateBulkId() {
+    // Keep native bindings clear of the compatibility stream allocator
+    // and of simultaneous opens in the other direction.
+    const id = this.allocateRpcId() * 2 + Number(!!this.client);
+    if (id >= 0x40000000) throw flow;
+    return 0x40000000 + id;
+  }
+
+  bindBulk(streamId: number, scope: bigint, incoming: boolean) {
+    if (this.closed || this.bulk.has(streamId) || this.bulk.size >= 8
+      || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
+    const reverse = incoming === !!this.client;
+    const signal = this.dataSignal(scope, reverse);
+    this.bulk.set(streamId, { scope, reverse, signal });
+    return { signal, release: () => this.bulk.delete(streamId) };
+  }
+
+  // Grants can only narrow. Retain only bindings live at revocation, keyed
+  // by both ID and protocol so a stale PTY cannot authorize a TCP frame.
+  private readonly retiredDirect = new Map<number, bigint>();
+
+  retireDirectStream(scope: bigint, streamId: number) {
+    if (this.closed || !this.options.directionalStreams || streamId <= 0 || streamId >= 0x40000000) return;
+    this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
+  }
+
   streamSignal(scope: bigint, streamId = 0) {
-    const reverse = reverseRelay(streamId);
+    const reverse = reverseRelay(streamId)
+      || (!!this.options.directionalStreams && streamId !== 0 && streamId % 2 === 0);
     const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
     if (this.closed || (scope & ~grant)) return AbortSignal.abort();
     return this.dataSignal(scope, reverse);
@@ -244,6 +279,7 @@ export class Session {
     else this.remoteGrant = next;
     const transfer = local !== !!this.client;
     this.mux.discardRevoked(lost, local, transfer);
+    if (!transfer) this.mux.discardRevoked(lost << reverseMaskShift);
     this.subscriptions.revoke(local, lost);
     const tasks = transfer ? this.dataTasks : this.reverseTasks;
     for (const [scope, task] of tasks) {
@@ -341,7 +377,7 @@ export class Session {
     signal.throwIfAborted();
     if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
-    this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other");
+    this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other", !!route);
     const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
     if (route) envelope.set(5, encodeValue(routeSchema, route));
     this.lastRequestId = streamId;
@@ -473,6 +509,14 @@ export class Session {
           }
           required = rpc?.required ?? 0n;
         }
+      }
+      const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
+      if (bulk) {
+        if (bulk.signal.aborted) return complete?.(false);
+        required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
+      }
+      if (frame.lane === 4 && this.options.directionalStreams && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
+        required <<= reverseMaskShift;
       }
       this.mux.push(frame, this.options.now(), required, lifetime ? sent => {
         // Cancellation can expose a smaller frame that already has credit.
@@ -725,6 +769,12 @@ export class Session {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       const scope = dataScope(frame);
+      if (lane === 5) {
+        const binding = this.bulk.get(streamId);
+        if (binding) return this.options.handle(frame, binding.signal, this);
+        // A late abort/ACK can cross a completed or revoked native binding.
+        if (streamId >= 0x40000000 && frameType !== 1) return;
+      }
       if (lane === 3) {
         const map = body(frame);
         const id = uint(map.get(1));
@@ -746,8 +796,12 @@ export class Session {
       } else if (lane === 4) {
         const signal = this.streamSignal(scope, streamId);
         if (!this.realtimeAllowed(scope)) return this.close(E.ERR_PROFILE_UNSUPPORTED);
-        // A relay can still have bytes in flight when a renewal retires its binding.
-        if (signal.aborted) return streamId >= 0x40000000 ? undefined : this.close(E.ERR_SCOPE_DENIED);
+        if (signal.aborted) {
+          // Delayed data and close frames can cross a grant renewal. TCP_OPEN
+          // always requests a new binding, even if it reuses a retired ID.
+          if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
+          return this.close(E.ERR_SCOPE_DENIED);
+        }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
       return this.options.handle(frame, this.dataSignal(scope), this);
@@ -790,7 +844,7 @@ export class Session {
       rule = [op.requiredGrantScopes, op.profileId, op.profileVersion];
     }
     // A route must never fall through to a reader of this gateway's own inventory.
-    if (envelope.has(5) && (method === "navigation.read" || method === "relay.collection.read"
+    if (envelope.has(5) && (method === "navigation.read"
       || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
       return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
