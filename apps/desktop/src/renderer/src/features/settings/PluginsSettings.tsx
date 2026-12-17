@@ -70,6 +70,7 @@ import { AtlassianEndpointNotice } from "./AtlassianEndpointNotice";
 import {
   McpAddServerCard,
   connectionsAtAddress,
+  indexRemoteConnectionsByAddress,
   suggestDistinctConnectionName,
   type McpAddPrefill,
   type McpAddRequest,
@@ -2004,6 +2005,9 @@ export function PluginsSettings(props: {
         ? `Waiting for ${pendingAction.name}.`
         : undefined;
 
+  // Built once per list so each row's rename suggestion looks up its address
+  // instead of parsing every connection's.
+  const connectionsByAddress = useMemo(() => indexRemoteConnectionsByAddress(connections), [connections]);
   const renderConnectionRow = (
     connection: McpConnectionStatus,
     options: { onSetUpStarted?: () => () => void } = {},
@@ -2016,7 +2020,7 @@ export function PluginsSettings(props: {
       authorizing={authorizing.has(connection.id)}
       busy={connectionPending?.connectionId === connection.id}
       connection={connection}
-      connections={connections}
+      connectionsByAddress={connectionsByAddress}
       desktopApi={props.desktopApi}
       disabled={Boolean(connectionPending)}
       gatewayEnabled={gatewayEnabled}
@@ -3531,8 +3535,8 @@ function ManagedMcpConnectionRow(props: {
   authorizing: boolean;
   busy: boolean;
   connection: McpConnectionStatus;
-  /** Every connection in the list, so a suggested name stays distinct at its address. */
-  connections: readonly McpConnectionStatus[];
+  /** Every remote connection by address, so a suggested name stays distinct there. */
+  connectionsByAddress: ReadonlyMap<string, readonly McpConnectionStatus[]>;
   desktopApi?: DesktopApi;
   disabled: boolean;
   gatewayEnabled: boolean;
@@ -3653,7 +3657,7 @@ function ManagedMcpConnectionRow(props: {
   const renameSuggestion = suggestDiscoveredConnectionRename(
     connection,
     discoveredServerName,
-    props.connections,
+    props.connectionsByAddress,
   );
   const health = readManagedMcpConnectionHealth(setup, inventory);
   const auth = describeMcpConnectionAuth(connection);

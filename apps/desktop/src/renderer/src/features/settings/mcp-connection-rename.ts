@@ -1,7 +1,7 @@
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { suggestMcpConnectionNameFromUrl } from "@pwragent/shared/mcp-paste-parser";
 import {
-  connectionsAtAddress,
+  mcpAddressKey,
   normalizeConnectionNameKey,
   suggestDistinctConnectionName,
 } from "./McpAddServerCard";
@@ -20,11 +20,15 @@ import {
  * the same address already has the server's name, this one is offered the
  * next free " N". Renaming keeps the connection's id, so its credentials,
  * thread selections, and the name agents see stay as they are.
+ *
+ * `connectionsByAddress` is `indexRemoteConnectionsByAddress` of the whole
+ * list, built once for it: each row then parses only its own address, not
+ * every connection's.
  */
 export function suggestDiscoveredConnectionRename(
   connection: Pick<McpConnectionStatus, "id" | "kind" | "displayName" | "serverUrl">,
   serverName: string | undefined,
-  connections: readonly McpConnectionStatus[],
+  connectionsByAddress: ReadonlyMap<string, readonly McpConnectionStatus[]>,
 ): string | undefined {
   if (connection.kind !== "remote" || !serverName) return undefined;
   const current = normalizeConnectionNameKey(connection.displayName);
@@ -32,7 +36,7 @@ export function suggestDiscoveredConnectionRename(
   if (!addressLabel || !isAddressLabel(current, addressLabel)) return undefined;
   const discovered = normalizeConnectionNameKey(serverName);
   if (!discovered || discovered === addressLabel) return undefined;
-  const others = connectionsAtAddress(connections, connection.serverUrl)
+  const others = (connectionsByAddress.get(mcpAddressKey(connection.serverUrl)) ?? [])
     .filter((other) => other.id !== connection.id);
   const suggestion = suggestDistinctConnectionName(serverName, others);
   if (!suggestion || normalizeConnectionNameKey(suggestion) === current) return undefined;
