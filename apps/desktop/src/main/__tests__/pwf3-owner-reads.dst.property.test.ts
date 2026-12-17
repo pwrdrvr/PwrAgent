@@ -71,3 +71,46 @@ it("isolates concurrent owner reads across cancellation and grant changes", asyn
     fc.array(fc.constantFrom("list", "queue", "describe"), { minLength: 2, maxLength: 6 }),
     fc.boolean(), fc.nat(), replay), { numRuns: dstRunCount(5) });
 });
+
+it("indexes an immutable observation once across viewers and rebuilds after replacement", async () => {
+  const measurements = [];
+  for (const [size, viewers] of [[8, 8], [16, 8], [32, 8], [8, 16], [8, 32], [16, 16], [32, 32]]) {
+    let visits = 0;
+    const observe = () => inventory(size, () => { visits++; });
+    let index = observe();
+    const readers = Array.from({ length: viewers }, () => new LiveCollections({ ...empty, index: async () => index }));
+    const { signal } = new AbortController();
+    for (const phase of ["cold", "warm", "changed"]) {
+      if (phase === "changed") index = observe();
+      const headers = await Promise.all(readers.map((reader, i) => reader.describe({
+        thread: { ...thread, threadId: String(i % size) }, viewOnly: true,
+      }, signal)));
+      headers.forEach(({ header }, i) => {
+        if (header.selected?.title !== String(i % size)) throw new Error("Wrong viewer result");
+      });
+    }
+    measurements.push({ size, viewers, visits });
+  }
+  expect(measurements.filter(({ size, viewers, visits }) => visits > 2 * size + 6 * viewers)).toEqual([]);
+});
+
+it("does not rescan every linked checkout on each description of the same thread", async () => {
+  const counts = [];
+  for (const size of [64, 128, 256]) {
+    let visits = 0;
+    const index = inventory(1, () => {});
+    index.threads[0].projectKey = "/primary";
+    index.threads[0].linkedDirectories = Array.from({ length: size }, (_, i) => ({
+      id: String(i), label: String(i), kind: "local" as const,
+      get path() { visits++; return i === size - 1 ? "/primary" : "/other/" + i; },
+    }));
+    const owner = new LiveCollections({ ...empty, index: async () => index });
+    const { signal } = new AbortController();
+    for (let i = 0; i < 8; i++) {
+      const { header } = await owner.describe({ thread, viewOnly: true }, signal);
+      expect(header.selected?.linkedDirectories[0].path).toBe("/primary");
+    }
+    counts.push({ size, visits });
+  }
+  expect(counts.filter(({ size, visits }) => visits > 6 * size + 8 * 16 * 3)).toEqual([]);
+});

@@ -131,7 +131,7 @@ export class Pwf3DesktopNavigation {
               ahead: workspace.ahead, behind: workspace.behind,
             } }) };
           }),
-          ...(description.header.workspaceCount > selected.linkedDirectories.length && { workspaceDirectoriesIncomplete: true as const }),
+          ...(description.header.workspaceCount > links.length && { workspaceDirectoriesIncomplete: true as const }),
         }),
       }),
     };

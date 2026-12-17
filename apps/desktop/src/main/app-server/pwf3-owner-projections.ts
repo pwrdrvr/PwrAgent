@@ -20,7 +20,7 @@ import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
   readRetainedProjection, retainProjection, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
-import { getDesktopNavigationDetailService } from "./navigation-detail-service";
+import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
 import { NavigationQueryError } from "./navigation-query-store";
 
@@ -87,11 +87,17 @@ type Observation = {
   list?: Projection;
   lenses?: Map<string, Projection>;
   pendingList?: { controller: AbortController; result: Promise<Projection>; readers: number };
-  threads?: Map<string, NavigationThreadSummary>;
-  byPath?: Map<string | undefined, NavigationDirectorySummary>;
+  lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
   externalKeys: WeakMap<NavigationThreadSummary, Map<Id | "summary", symbol>>;
 };
+// Only raw lookup tables are intrinsic to the immutable index. A caller
+// must still acquire that exact index through its authorized inventory.
+type IndexLookups = {
+  threads?: Map<string, NavigationThreadSummary>;
+  byPath?: Map<string | undefined, NavigationDirectorySummary>;
+};
+const indexLookups = new WeakMap<NavigationQueryIndex, IndexLookups>();
 const observations = new WeakMap<AuthorizedInventory, WeakMap<NavigationQueryIndex, Observation>>();
 
 function observationFor(owner: AuthorizedInventory, index: NavigationQueryIndex) {
@@ -102,7 +108,12 @@ function observationFor(owner: AuthorizedInventory, index: NavigationQueryIndex)
   }
   let observation = indexes.get(index);
   if (!observation) {
-    observation = { scoped: new WeakMap(), externalKeys: new WeakMap() };
+    let lookups = indexLookups.get(index);
+    if (!lookups) {
+      lookups = {};
+      indexLookups.set(index, lookups);
+    }
+    observation = { lookups, scoped: new WeakMap(), externalKeys: new WeakMap() };
     indexes.set(index, observation);
   }
   return observation;
@@ -169,7 +180,7 @@ function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryInde
   if (!isAppServerBackendKind(backend)) return unavailable();
   const { threads } = index;
   const observation = observationFor(owner, index);
-  const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
+  const byId = observation.lookups.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
   const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
   if (thread.source !== backend || thread.id !== key) return unavailable();
   return thread;
@@ -199,6 +210,18 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
   return Object.fromEntries(fields);
 }
 
+// The order depends only on the immutable thread, never on viewer grants.
+const primaryLinks = new WeakMap<NavigationThreadSummary, NavigationThreadSummary["linkedDirectories"]>();
+
+function inlineLinks(thread: NavigationThreadSummary) {
+  let links = primaryLinks.get(thread);
+  if (!links) {
+    links = orderWorkspaceDirectories(thread).slice(0, inlineWorkspaceLimit);
+    primaryLinks.set(thread, links);
+  }
+  return links;
+}
+
 export async function describeThread(owner: AuthorizedInventory, request: DescribeRequest,
   snapshot: DescribeResult["snapshot"], signal: AbortSignal): Promise<DescribeResult> {
   signal.throwIfAborted();
@@ -209,22 +232,26 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   // A header is a view-only read even on selection. Never resume a provider
   // or expose workspace paths without an independently authorized Git read.
   const git = owner.gitAllowed?.() ?? true;
+  const workspaces = git ? inlineLinks(thread) : [];
+  // Preserve the original links for small summaries. Above the inline bound,
+  // keep the primary checkout and expose the full count for lazy reads.
+  const selectedLinks = git && thread.linkedDirectories.length <= inlineWorkspaceLimit ? thread.linkedDirectories : workspaces;
   const header: DescribeResult["header"] = {
     threadId: request.thread.threadId,
     ...(thread.model && { model: thread.model }),
     ...(thread.executionMode && { executionMode: thread.executionMode }),
     ...(thread.threadStatus && { providerState: thread.threadStatus }),
     ...(thread.title !== undefined && { selected: selectedSummary.parse(defined({
-      title: thread.title, ...navigationFields(thread, summaryFields, git),
+      title: thread.title, ...navigationFields(thread, summaryFields, git), linkedDirectories: selectedLinks,
     }), "encode", []).value }),
-    workspaceCount: thread.linkedDirectories.length,
+    workspaceCount: git ? thread.linkedDirectories.length : 0,
     inline: [],
     manifest: new Map(),
   };
-  if (git && thread.linkedDirectories.length) {
+  if (workspaces.length) {
     const observation = observationFor(owner, index);
-    const byPath = observation.byPath ??= new Map(index.directories.map(d => [d.path, d]));
-    for (const link of thread.linkedDirectories.slice(0, inlineWorkspaceLimit)) {
+    const byPath = observation.lookups.byPath ??= new Map(index.directories.map(d => [d.path, d]));
+    for (const link of workspaces) {
       const status = byPath.get(link.path)?.gitStatus;
       if (!status) continue;
       const workspace = projectWorkspaceGitSummary(status, {
@@ -239,6 +266,10 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   if (owner.queue) {
     const queue = queueProjection(owner, thread, request.thread, snapshot.seq, signal);
     header.manifest.set(Id.THREAD_QUEUE, { count: queue.length, rev: queue.revision });
+    // A newer manifest invalidates a pending continuation even when the
+    // navigation index didn't change. Do not retain a queue for header-only readers.
+    const pending = observationFor(owner, index).externalKeys.get(thread)?.get("summary");
+    if (pending && readRetainedProjection(pending)) retainProjection(pending, queue);
   }
   const result = { thread: request.thread, header, snapshot };
   owner.authorizeDetail?.();
@@ -318,13 +349,16 @@ function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, lis
     const item = list.row(list.anchor?.(id) ?? unavailable()).item;
     if (!(item instanceof Map)) return unavailable();
     const copy = new Map(item);
+    copy.delete(16);
     if (!git) copy.delete(9);
     return copy;
   }
   if (selector.kind === "exact") {
     const thread = authorizedThread(owner, index, selector.selector);
     anchors.set(threadListAnchor(thread.source, thread.id), 0);
-    return projectCollection([lookup(thread)], seq, anchors);
+    const item = lookup(thread);
+    item.set(16, revision(encodeCbor(item)).subarray(0, 16));
+    return projectCollection([item], seq, anchors);
   }
   const projected = projectNavigationQuery({ index, request: {
     protocol: 2, consumer: "main-sidebar", query: selector.query, backend: selector.backend,
@@ -343,6 +377,7 @@ function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, lis
       attentionRank: attention ? Number(item.get(7)) : undefined,
       ...(placement.kind === "child" ? { parent: placement.parent } : { directoryAncestors: placement.directoryAncestors }),
     }), "encode", []).wire);
+    item.set(16, revision(encodeCbor(item)).subarray(0, 16));
     return item;
   });
   const result = projectCollection(rows, seq, anchors, { scope: tuple(Id.THREAD_LIST, scope), metadata });
@@ -373,7 +408,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     const observation = observationFor(owner, index);
     const order = await owner.attentionOrder?.(index, sharedSignal);
     sharedSignal.throwIfAborted();
-    const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
+    const byId = observation.lookups.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
     const roots = new Map<NavigationThreadSummary, string>();
     function root(thread: NavigationThreadSummary) {
       const path = new Set<NavigationThreadSummary>();
@@ -516,7 +551,7 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
   seq: bigint, observation: Observation, index: NavigationQueryIndex, signal: AbortSignal) {
   switch (id) {
     case Id.WORKSPACE_DIRS: {
-      const byPath = observation.byPath ??= new Map(index.directories.map(d => [d.path, d]));
+      const byPath = observation.lookups.byPath ??= new Map(index.directories.map(d => [d.path, d]));
       return projectWorkspaceDirs(thread.linkedDirectories.map(link => {
         const directory = byPath.get(link.path);
         const git = directory?.gitStatus ?? {};

@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -424,4 +424,60 @@ it.each([false, true])("withholds a sidebar page when navigation is withdrawn du
   resume.resolve();
   expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
+});
+
+it.each([false, true])("hashes the actual viewer row after projection and Git redaction (gateway %s)", async routed => {
+  const { read } = await topology(routed);
+  index.mockResolvedValue({ directories: [], threads: [{
+    id: "same", source: "codex", title: "Visible", inbox: { inInbox: false }, linkedDirectories: [],
+    primaryGitRepository: "private/repository",
+  }] });
+  for (const scope_params of [tuple("lens", "full", tuple("inbox")), tuple("exact", "full", tuple("same", "codex"))]) {
+    const page = await read({ ...list, scope_params });
+    if (!page.ok || page.value.kind !== "Page") throw new Error("Expected a list page");
+    const row = page.value.items[0];
+    if (!(row instanceof Map)) throw new Error("Expected a thread row");
+    expect(row.has(9)).toBe(false);
+    const digest = row.get(16);
+    row.delete(16);
+    expect(digest).toEqual(new Uint8Array(createHash("sha256").update(encodeCbor(row)).digest().subarray(0, 16)));
+  }
+});
+
+it.each([17, 65])("prioritizes the primary workspace in a bounded header with %i links", async size => {
+  const { reader, client } = await topology(true, 19n);
+  const linkedDirectories = Array.from({ length: size }, (_, i) => ({
+    id: String(i), path: "/repo/" + i, kind: "local", label: String(i),
+  }));
+  const primary = linkedDirectories[size - 1];
+  index.mockResolvedValue({
+    directories: linkedDirectories.map(link => ({ ...link, key: link.id, gitStatus: { currentBranch: "main" } })),
+    threads: [{ id: "same", source: "codex", title: "Large", inbox: { inInbox: false },
+      projectKey: primary.path, linkedDirectories }],
+  });
+  const result = await reader.describe({ thread: ref, viewOnly: true }, 1000, client.signal);
+  expect(result).toMatchObject({ ok: true, value: { header: { workspaceCount: size } } });
+  if (!result.ok) throw new Error("Expected a description");
+  expect(result.value.header.inline.length).toBeLessThanOrEqual(16);
+  expect(result.value.header.inline[0]?.dirId).toBe(primary.id);
+  const detail = await new Pwf3DesktopNavigation(reader, "owner").selected({
+    protocol: 2, ref: { ...ref, backend: "codex" }, includeWorkspaceConfiguration: true, workspaceDirectoryScope: "primary",
+  });
+  expect(detail.workspaceDirectories?.[0]).toMatchObject({ path: primary.path, gitStatus: { currentBranch: "main" } });
+  expect(detail.workspaceDirectoriesIncomplete).toBe(true);
+});
+
+it("expires a retained queue cursor when a newer description observes a replacement", async () => {
+  const { read, reader, client } = await topology(true);
+  const entry = { origin: "manual", displayText: "queued", createdAt: 1 };
+  queue.mockReturnValue([0, 1].map(position => ({ ...entry, position, queueEntryId: String(position) })));
+  const page = await read({ ...summary, page_limit: 1 });
+  if (!page.ok || page.value.kind !== "Page" || !page.value.next_cursor) throw new Error("Expected queue cursor");
+  queue.mockReturnValue([]);
+  const result = await reader.describe({ thread: ref, viewOnly: true }, 1000, client.signal);
+  if (!result.ok) throw new Error("Expected a description");
+  expect(result.value.header.manifest.get(Id.THREAD_QUEUE)?.count).toBe(0);
+  expect(await read({ ...summary, cursor: page.value.next_cursor })).toMatchObject({
+    ok: false, error: { code: E.ERR_CURSOR_EXPIRED },
+  });
 });
