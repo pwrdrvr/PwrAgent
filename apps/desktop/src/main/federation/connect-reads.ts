@@ -128,7 +128,7 @@ export class ConnectReads {
         session.refresh();
         signal.throwIfAborted();
         if (!thread || (session.scopes & 7n) !== 7n) return refuse(E.ERR_SCOPE_DENIED);
-        const scope = "phone:" + peer;
+        const scope = "lite:" + peer;
         let receipt: DurableTurnReceipt | null;
         if (method === "thread.reply") {
           const createdAt = args.get(4);

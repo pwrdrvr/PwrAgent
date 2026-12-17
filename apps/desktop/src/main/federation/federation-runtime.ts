@@ -2920,7 +2920,7 @@ export class DesktopFederationRuntime {
     }
   }
 
-  phoneGateway(listenPort: number) {
+  liteGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
       || getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) return undefined;
     return this.server;

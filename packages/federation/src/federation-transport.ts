@@ -1,4 +1,4 @@
-import { createConnectRoute, phonePath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
+import { createConnectRoute, litePath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
   FederationConnectionVia,
@@ -709,7 +709,7 @@ export class FederationGatewayWebSocketServer {
         return;
       }
       // Never let a phone upgrade reach desktop pairing, peer RPC or a legacy handler.
-      if (request.url === phonePath) {
+      if (request.url === litePath) {
         if (this.phone) this.phone.upgrade(request, socket, head);
         else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;

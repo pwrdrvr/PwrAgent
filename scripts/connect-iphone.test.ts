@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
-import { createConnectRoute, phonePath } from "../packages/federation/src/pwf3-transport/connect-host";
+import { createConnectRoute, litePath } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
 import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
 import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
@@ -63,7 +63,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     ownerInstanceId: id,
     storage: new SqliteDurableTurnRequestStore({ raw } as ConstructorParameters<typeof SqliteDurableTurnRequestStore>[0]),
     authorize: async (scope, request) => {
-      assert.equal(scope, durableFederationCallerScope(id, "phone:device-" + approved));
+      assert.equal(scope, durableFederationCallerScope(id, "lite:device-" + approved));
       assert.equal(request.threadId, "a");
       assert.equal(request.backend, "codex");
     },
@@ -84,7 +84,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       ownerId: () => id,
       submit: async (scope, submission) => {
         const { clientRequest, request } = submission;
-        assert.equal(scope, "phone:device-" + approved);
+        assert.equal(scope, "lite:device-" + approved);
         if (request.input[0].text === "Recover this draft.") {
           assert.equal(refusedReply, undefined);
           refusedReply = clientRequest.id;
@@ -102,7 +102,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         return receipt;
       },
       get: async (scope, request) => {
-        assert.equal(scope, "phone:device-" + approved);
+        assert.equal(scope, "lite:device-" + approved);
         if (request.id === refusedReply) {
           missing++;
           return null;
@@ -215,7 +215,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       if (event.startsWith("error")) result.reject(new Error(event));
       return;
     }
-    assert.equal(request.url, phonePath);
+    assert.equal(request.url, litePath);
     if (request.headers.authorization !== "Bearer " + (refreshes ? "next" : "first")) {
       if (request.headers.authorization === "Bearer denied") {
         assert.equal(origins, 0);
@@ -244,7 +244,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const endpoint = "wss://127.0.0.1:" + proxy.address().port;
   const edge = endpoint.replace("wss:", "https:");
   for (const upgrade of [true, false]) {
-    const denied = httpsRequest(edge + phonePath, { ca: readFileSync(cert), agent: false, headers: upgrade
+    const denied = httpsRequest(edge + litePath, { ca: readFileSync(cert), agent: false, headers: upgrade
       ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3" } : {} });
     denied.end();
     const [response] = await once(denied, "response");
@@ -265,7 +265,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     .replace('let origin = "https://" + host', 'let origin = "' + edge + '"')
     .replace('url.port == nil,', 'url.port == ' + proxy.address().port + ',')
     .replace("url.host == host || url.host == team", 'url.host == "127.0.0.1"')
-    .replace('"wss://" + host + "/v3/fed/phone"', '"' + endpoint + phonePath + '"')
+    .replace('"wss://" + host + "/v3/fed/lite"', '"' + endpoint + litePath + '"')
     .replace(/let browser = ASWebAuthenticationSession[\s\S]*?if !browser.start\(\) \{ self.close\(\) \}/, `
               let http = URLSession(configuration: .ephemeral, delegate: Transport(), delegateQueue: .main)
               let (_, response) = try await http.data(from: url)

@@ -17,7 +17,7 @@ export interface Options extends crypto.Negotiation {
   identity: crypto.Identity;
   /** Enable only on a dedicated reader endpoint with an owner-side handler. */
   transcriptPages?: boolean;
-  phoneReplies?: boolean;
+  liteReplies?: boolean;
   pins(): readonly crypto.Pin[];
   observePairing?: (peer: crypto.Peer) => void;
   now(): number;
@@ -528,7 +528,7 @@ export class Session {
     const method = envelope.get(1);
     const rule = rpcRule(method, envelope.get(3));
     if (!rule || (method === "thread.readPage" && !this.options.transcriptPages)
-      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.phoneReplies)
+      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.liteReplies)
       || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }

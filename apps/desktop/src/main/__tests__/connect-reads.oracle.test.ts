@@ -175,7 +175,7 @@ it.each([false, true])("only permits exact text turns from a locally approved se
     }
     await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello", "extra"));
     expect(submit).toHaveBeenCalledTimes(Number(send));
-    if (send) expect(submit).toHaveBeenCalledWith("phone:" + viewer.id, {
+    if (send) expect(submit).toHaveBeenCalledWith("lite:" + viewer.id, {
       clientRequest: { id, createdAt, version: 1, payloadHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
       request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
     });
