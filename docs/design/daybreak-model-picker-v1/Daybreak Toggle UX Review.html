@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Daybreak Toggle Review</title>
+<meta name="claude:viewport-fit-sides" content="cover" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="./daybreak-toggle-app.css" />
+<link rel="stylesheet" href="./daybreak-toggle.css" />
+</head>
+<body>
+<div class="app page-root" id="root">
+<main class="page" data-screen-label="Daybreak toggle review">
+  <div class="topbar">
+    <p class="eyebrow">PwrAgent · Composer · Model settings · v2, compact · rev. Dec 17</p>
+    <div class="theme-toggle" role="group" aria-label="Theme">
+      <button type="button" data-theme-pick="dark" aria-pressed="true">Dark</button>
+      <button type="button" data-theme-pick="light" aria-pressed="false">Light</button>
+    </div>
+  </div>
+  <h1>Daybreak is a toggle next to Persistent</h1>
+  <p class="lede">
+    The first build gave Cyber access its own section, with a large Standard / Daybreak Blue control, a boxed note
+    and suggestion chips. It made the Codex panel up to 180px taller than any other provider. Speed has had the
+    same problem since the one-pill picker shipped: when Fast is off in Settings, one full-width Standard button
+    sits above a note. This version puts all three on <b>one row under the effort bar</b>:
+    <b>Persistent</b>, <b>Daybreak Blue</b> and the <b>Speed bolts</b>. The Codex panel keeps the same 320px body
+    as every other provider. A single muted line appears under the row only when a toggle has something to explain.
+    Frames use the as-built picker CSS at true size; the proposed rules are in <code>daybreak-toggle.css</code>, part 1.
+  </p>
+  <p class="lede" style="margin-top:10px">
+    <b>Revision, Dec 17.</b> Daybreak now appears only when this account can use it on the current model.
+    When the account isn&rsquo;t enrolled, access is unavailable or not yet known, or the model doesn&rsquo;t offer it,
+    the picker is an ordinary model picker: no toggle, tags, hints, locks, disabled controls or gaps. A saved setting
+    that is no longer shown is deleted, so it can&rsquo;t keep applying out of sight. Section 02 shows those states;
+    the disabled and enrolment states from the first v2 draft are removed.
+  </p>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">01</span><h2>Before and after</h2>
+    <p class="body">The same states, as built today and proposed. First, GPT-6.3-Astra with Fast off in Settings. Astra doesn&rsquo;t offer Daybreak, so the proposed panel has only Persistent and the Speed bolt. Second, GPT-6-Luna on an enrolled account, where the toggle takes the Cyber section&rsquo;s place. Heights are each panel&rsquo;s full content, measured from these frames.</p></div>
+  <div class="frames" id="compare"></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">02</span><h2>Hidden unless this account can use it</h2>
+    <p class="body">Daybreak shows only when the catalog says this account has access <b>and</b> the current model offers the program. In every other case the picker and composer render as they do for a provider that has never heard of it: not enrolled, access unavailable, access not answered yet, or a model without support. There is no toggle, row tag, Other hint, pill segment, thread chip, sidebar mark, tooltip, accessible name or reserved space. These mockups use generic names. Every frame marked <b>Plain</b> is scanned on load for Daybreak wording in text and attributes; the result is under the table.</p></div>
+  <div class="frames" id="hidden"></div>
+  <p class="subhead">Speed and effort controls are unchanged</p>
+  <div class="frames frames--strips" id="hidden-speed"></div>
+  <p class="subhead">Access refreshed or revoked with a saved setting</p>
+  <div class="frames" id="stale"></div>
+  <p class="subhead">What the next turn sends</p>
+  <div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>Catalog says</th><th>Thread had Blue on</th><th>Picker shows</th><th>Next turn sends</th><th>Saved setting</th></tr></thead>
+    <tbody>
+      <tr><td><b>Access</b>, model offers it</td><td>Yes</td><td>Toggle on, tags, pill segment</td><td><code>cyberAccessProgram: "daybreakBlue"</code></td><td>Kept</td></tr>
+      <tr><td><b>Access</b>, model doesn&rsquo;t offer it</td><td>Yes, until you switch</td><td>Plain, plus one Undo line right after your own switch</td><td>No program field</td><td>Deleted when the switch is saved; Undo restores both</td></tr>
+      <tr><td><b>Not enrolled</b> or <b>unavailable</b> (refresh or revoke)</td><td>Yes</td><td>Plain</td><td>No program field</td><td>Deleted at the refresh. No banner, no transcript marker</td></tr>
+      <tr><td><b>Not answered yet</b> (loading, offline)</td><td>Yes</td><td>Plain; Send waits in the ordinary &ldquo;Loading models&rdquo; state</td><td>Nothing until the catalog answers</td><td>Kept, then resolved by one of the rows above</td></tr>
+      <tr><td>Any</td><td>No</td><td>Plain unless the first row applies</td><td>No program field</td><td>None</td></tr>
+    </tbody>
+  </table></div>
+  <p class="audit" id="audit" role="status"><span class="audit__verdict">Scanning…</span></p>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">03</span><h2>The row, state by state</h2>
+    <p class="body">For an account with access, on a model that offers it. Daybreak Blue is the Persistent pill toggle with a sunrise glyph, tinted info-blue when on. It never turns on from a model pick. Rows tagged &#9728; Blue and the Other hint (&ldquo;4 run Daybreak Blue&rdquo;) show where else it runs, so the suggestion chips are gone. On a model without it the toggle and tags are not drawn (02), so there is no disabled or locked state.</p></div>
+  <div class="frames" id="states"></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">04</span><h2>Speed is two bolts again</h2>
+    <p class="body">Before the one-pill picker (#4387), the composer showed an icon-only &#9889; toggle, and &#9889;&#9889; for Ultrafast. These bolts bring them back at the end of the toggle row: one bolt is Fast, two are Ultrafast, none pressed is Standard. Each is a pressed toggle with its description in a tooltip; pressing the pressed bolt returns to Standard. When Fast is off in Settings, a single dimmed bolt stays, and its tooltip says where to turn it on. The pill keeps its bolts.</p></div>
+  <div class="frames frames--strips" id="speed"></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">05</span><h2>Light theme</h2></div>
+  <div class="frames" id="light"></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">06</span><h2>Build spec</h2>
+    <p class="body">This replaces sections 3&ndash;5 of the first <code>NOTES.md</code>. The composer&rsquo;s alias banner and the per-thread program stay as built. <code>cyberAccessProgram</code> is sent only on turns where the picker would show Daybreak on.</p></div>
+  <div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>Piece</th><th>Markup</th><th>Behaviour</th></tr></thead>
+    <tbody>
+      <tr><td class="nowrap"><b>Visibility</b></td><td>One selector, <code>daybreakVisible(thread, catalog)</code> = <code>daybreakAvailability === "available"</code> and the thread&rsquo;s model lists a non-Standard program</td><td>Every Daybreak surface reads it: toggle, row tags, Other hint, pill segment, thread chip, sidebar mark, transcript markers for new turns, <code>data-program</code>, tooltips and accessible names. When it is false none of them render, and nothing is reserved for them. Unknown availability counts as false.</td></tr>
+      <tr><td class="nowrap"><b>Stale setting</b></td><td>Catalog refresh handler + send path</td><td>A refresh that answers &ldquo;not available&rdquo; for the account, or that drops the program from the thread&rsquo;s model, deletes the thread&rsquo;s saved program in the same write. Until availability is known, a saved program is neither shown nor sent, and Send waits in the generic models-loading state. Queued sends re-check at dispatch. Invariant for tests: a turn carries a program exactly when <code>daybreakVisible</code> and the toggle is on.</td></tr>
+      <tr><td class="nowrap"><b>Toggle row</b></td><td><code>div.model-settings__toggles</code> under <code>.model-settings__effort-row</code>, in the Effort section</td><td>Holds Persistent (if the model lists it), Daybreak (only when visible) and the Speed bolts (Codex). If the row would be empty, it isn&rsquo;t rendered, so the effort bar ends the section. It wraps on narrow panels.</td></tr>
+      <tr><td class="nowrap"><b>Persistent</b></td><td>As built, minus <code>p.model-settings__persistent-note</code>. Description goes to <code>data-tooltip</code> + <code>aria-description</code></td><td>Unchanged. If Persistent is the model&rsquo;s only effort, it is <code>aria-disabled</code> and the tooltip adds that note.</td></tr>
+      <tr><td class="nowrap"><b>Daybreak Blue</b></td><td><code>button.model-settings__persistent-toggle[aria-pressed][data-program=daybreakBlue]</code> + switch + <code>DaybreakIcon</code> + &ldquo;Daybreak Blue&rdquo;</td><td>Rendered only when visible. Off = Standard. On sends <code>daybreakBlue</code>. On the retiring alias: on, <code>data-program=warning</code>. No disabled, locked or placeholder state.</td></tr>
+      <tr><td class="nowrap"><b>Daybreak Red</b></td><td>A second toggle, <code>data-program=daybreakRed</code></td><td>Only when the current model offers Red and the account has access. Turning one on turns the other off.</td></tr>
+      <tr><td class="nowrap"><b>Speed</b></td><td><code>div.model-settings__bolts[role=group][aria-label=Speed]</code> &gt; <code>button.model-settings__bolt[aria-pressed]</code> per non-standard option, <code>aria-label</code> Fast / Ultrafast, two <code>LightningIcon</code>s for Ultrafast</td><td>Press = that speed; press again = Standard. Tooltip = <code>CODEX_SPEED_DESCRIPTIONS</code>. When only Standard is allowed, there is one bolt with <code>aria-disabled</code> and the tooltip &ldquo;Fast mode is off in Settings &rarr; Models.&rdquo; Delete the Speed section and its <code>model-settings__note</code>.</td></tr>
+      <tr><td class="nowrap"><b>Hint line</b></td><td><code>div.model-settings__toggle-hint[role=status]</code>, optional <code>[data-tone=warning]</code>; actions are <code>button.model-settings__toggle-action</code></td><td>At most one line: the auto-off Undo, or the alias retirement. It clears on the next pick or when the panel closes.</td></tr>
+      <tr><td class="nowrap"><b>Auto-off</b></td><td>Hint: &ldquo;<b>Daybreak Blue off</b> for GPT-6.3-Astra&rdquo; + <b>Undo</b></td><td>Only after the user&rsquo;s own model pick while Blue was on and visible. The model changes, the saved program is deleted, Undo restores both and moves focus to the toggle. Never shown after a refresh or revoke.</td></tr>
+      <tr><td class="nowrap"><b>Model rows</b></td><td><code>.model-settings__access-tag</code> &#9728; Blue as built</td><td>Only while Daybreak is visible on the current model; tag only models that offer it. Drop the &ldquo;Standard only&rdquo; tag. The Other hint follows the same rule.</td></tr>
+      <tr><td class="nowrap"><b>Panel body</b></td><td>Delete the two <code>.model-settings__panel--cyber</code> rules</td><td>Codex keeps the 320px grid like every provider; the model list scrolls.</td></tr>
+      <tr><td class="nowrap"><b>Removed</b></td><td colspan="2"><span class="gone">Cyber access section and label value</span> · <span class="gone">Standard / Daybreak radiogroup</span> · <span class="gone">boxed access note</span> · <span class="gone">suggestion chips and &ldquo;N more&rdquo;</span> · <span class="gone">&ldquo;Every turn in this thread requests&hellip;&rdquo;</span> · <span class="gone">Persistent paragraph</span> · <span class="gone">Speed section and its note</span> · <span class="gone">dashed <code>aria-disabled</code> Daybreak toggle and its reason line</span> · <span class="gone">lock glyph, enrolment line and Request link</span> · <span class="gone">&ldquo;unavailable&rdquo; banner and Send as Standard</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <p class="footer">Model names in sections 01, 03 and 04 are from the catalog; section 02 uses generic names. Threads and settings are made up.</p>
+</main>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const icon = (size, vb, body, extra = "") => `<svg width="${size}" height="${size}" viewBox="0 0 ${vb} ${vb}" aria-hidden="true" focusable="false" ${extra}>${body}</svg>`;
+  // DaybreakIcon and LightningIcon, as in the app.
+  const SUN = (s = 11) => icon(s, 24, '<path d="M2 17h20M6 21h12M6 17a6 6 0 0 1 12 0M12 3v4M3 7l3 3M21 7l-3 3M1 13h2M21 13h2"/>', 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"');
+  const BOLT = (s = 11) => icon(s, 24, '<path d="M13 2 3 14h9l-1 8 10-12h-9z"/>');
+  const WARN = (s = 11) => icon(s, 16, '<path d="M8 2.2l6.3 11.3H1.7z"/><path d="M8 6.6v3.1M8 11.6v.1"/>', 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"');
+  const CHECK = icon(12, 16, '<path d="M3 8.5l3.2 3L13 4.5"/>', 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"');
+  const CHEV_R = icon(12, 16, '<path d="M6 3.5 10.5 8 6 12.5"/>', 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"');
+  const UP = icon(14, 16, '<path d="M8 13V3.5M3.8 7.5 8 3.3l4.2 4.2"/>', 'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"');
+
+  const PERSISTENT_NOTE = "Works toward your goal in this same turn, possibly for hours, and may use substantially more tokens. It can finish early.";
+  const SPEED_DESC = { fast: "Faster, lower-latency responses", ultrafast: "The fastest tier this model offers" };
+  const L6 = ["low", "medium", "high", "xhigh", "max", "ultra"], L4 = ["low", "medium", "high", "xhigh"];
+
+  // Two catalogs: the named one for the eligible-user frames, a generic one for section 02.
+  const NAMED = {
+    models: {
+      astra: { label: "GPT-6.3-Astra", persistent: true, levels: L6 },
+      sol: { label: "GPT-6.2-Sol", levels: L4 },
+      terra: { label: "GPT-6.1-Terra", levels: L4 },
+      luna: { label: "GPT-6-Luna", blue: true, levels: L4 },
+      alias: { label: "Daybreak Blue Latest", blue: true, alias: true, levels: L4 },
+      astra2: { label: "GPT-6.2-Astra", levels: L4 },
+      sol6: { label: "GPT-6-Sol", blue: true, levels: L4 },
+      sol56: { label: "GPT-5.6-Sol", blue: true, levels: L4 },
+      terra56: { label: "GPT-5.6-Terra", blue: true, levels: L4 },
+      luna56: { label: "GPT-5.6-Luna", blue: true, levels: L4 },
+    },
+    primary: ["astra", "sol", "terra", "luna"],
+    other: ["astra2", "sol6", "sol56", "terra56", "luna56"],
+    provider: "OpenAI",
+    providers: ["OpenAI", "Claude", "Grok", "Antigravity"],
+    fallback: "GPT-6.3-Astra · high",
+  };
+  const GENERIC = {
+    models: {
+      a: { label: "Model A", persistent: true, levels: L6 },
+      b: { label: "Model B", levels: L4 },
+      c: { label: "Model C", levels: L4 },
+      d: { label: "Model D", blue: true, levels: L4 },
+      e: { label: "Model E", levels: L4 },
+      f: { label: "Model F", blue: true, levels: L4 },
+      g: { label: "Model G", levels: L4 },
+      h: { label: "Model H", blue: true, levels: L4 },
+    },
+    primary: ["a", "b", "c", "d"],
+    other: ["e", "f", "g", "h"],
+    provider: "Provider A",
+    providers: ["Provider A", "Provider B", "Provider C", "Provider D"],
+    fallback: "Model A · high",
+  };
+  const catOf = (s) => s.cat || NAMED;
+  const modelOf = (s) => catOf(s).models[s.model];
+  // The one rule: shown only with access AND a model that offers it. "unknown" is not access.
+  const visible = (s) => (s.access || "available") === "available" && Boolean(modelOf(s).blue);
+  // A saved program is sent only when it would be shown on.
+  const sends = (s) => Boolean(s.blue) && visible(s);
+
+  let uid = 0;
+  const id = (p) => `${p}-${++uid}`;
+
+  // ---------- as-built pieces ----------
+  function tag(m, s) {
+    if (!s.asBuilt && !visible(s)) return "";
+    if (m.alias) return `<span class="model-settings__access-tag" data-program="daybreakBlue" role="img" aria-label="Daybreak Blue, retires Dec 18" style="color:var(--status-warning-text);border-color:var(--warning-border)">${WARN(10)}Retires Dec 18</span>`;
+    if (m.blue) return `<span class="model-settings__access-tag" data-program="daybreakBlue" role="img" aria-label="Daybreak Blue">${SUN(10)}Blue</span>`;
+    if (s.legacyStandardTags) return `<span class="model-settings__access-tag" data-program="standard" role="img" aria-label="Standard only">Standard only</span>`;
+    return "";
+  }
+  function option(key, s) {
+    const m = catOf(s).models[key], on = key === s.model;
+    return `<div class="model-settings__option" role="option" tabindex="-1" aria-selected="${on}"><span aria-hidden="true" class="model-settings__check">${on ? CHECK : ""}</span><span class="model-settings__option-body"><span class="model-settings__option-label">${m.label}</span></span>${tag(m, s)}</div>`;
+  }
+  function models(s) {
+    const cat = catOf(s);
+    const keys = cat.primary.concat(s.model === "alias" ? ["alias"] : []);
+    const blueOther = cat.other.filter((k) => cat.models[k].blue).length;
+    const showHint = (s.asBuilt || visible(s)) && blueOther > 0;
+    const open = Boolean(s.otherOpen);
+    return `<section aria-label="Model" class="model-settings__section model-settings__models">
+      <div aria-hidden="true" class="model-settings__label">Model</div>
+      <div class="model-settings__listbox" role="listbox" aria-label="Model">${keys.map((k) => option(k, s)).join("")}</div>
+      <button type="button" class="model-settings__disclosure" aria-expanded="${open}"><span aria-hidden="true" class="model-settings__check"></span><span class="model-settings__option-label">Other</span>${showHint ? `<span class="model-settings__disclosure-hint">${SUN(11)} ${blueOther} run Daybreak Blue</span>` : ""}<span aria-hidden="true" class="model-settings__disclosure-mark${open ? " is-open" : ""}">${CHEV_R}</span></button>
+      ${open ? `<div class="model-settings__listbox" role="listbox" aria-label="Other models">${cat.other.map((k) => option(k, s)).join("")}</div>` : ""}
+    </section>`;
+  }
+  function effortBar(m, at) {
+    const n = m.levels.length, cols = `grid-template-columns:repeat(${n},minmax(0,1fr))`;
+    return `<div class="model-settings__effort-row"><div class="model-settings__effort-bar">
+      <div class="stepped-bar__track" role="slider" tabindex="-1" aria-label="Effort" aria-valuemin="0" aria-valuemax="${n - 1}" aria-valuenow="${at}" aria-valuetext="${m.levels[at]}" style="${cols}">${m.levels.map((_, i) => `<span class="stepped-bar__stop${i <= at ? " is-on" : ""}"></span>`).join("")}</div>
+      <div class="stepped-bar__ticks" aria-hidden="true" style="${cols}">${m.levels.map((e, i) => `<span class="stepped-bar__tick${i === at ? " is-on" : ""}">${e}</span>`).join("")}</div>
+    </div></div>`;
+  }
+  const effortLabel = (m, at) => `<div aria-hidden="true" class="model-settings__label"><span>Effort</span><span class="model-settings__label-value is-level">${m.levels[at]}</span></div>`;
+
+  // ---------- as built today (before) ----------
+  function beforeCyber(s) {
+    const m = modelOf(s);
+    return `<section aria-label="Cyber access" class="model-settings__section model-settings__cyber">
+      <div class="model-settings__label">Cyber access<span class="model-settings__label-value" data-program="standard">Standard</span></div>
+      <div aria-label="Cyber access" class="model-settings__access" role="radiogroup">
+        <button type="button" role="radio" aria-checked="true" tabindex="0" class="model-settings__access-option" data-program="standard">Standard</button>
+        <button type="button" role="radio" aria-checked="false"${m.blue ? "" : ' aria-disabled="true"'} tabindex="-1" class="model-settings__access-option" data-program="daybreakBlue">${SUN(11)}Daybreak Blue</button>
+      </div>
+    </section>`;
+  }
+  function beforeEffort(s) {
+    const m = modelOf(s), at = 2;
+    const speed = s.speed.off
+      ? `<div aria-label="Speed" class="model-settings__speed" role="radiogroup"><button type="button" role="radio" aria-checked="true" class="model-settings__speed-option is-on" data-speed="standard">Standard</button></div>
+      <p class="model-settings__note">Fast mode is turned off in Settings &rarr; Models.</p>`
+      : `<div aria-label="Speed" class="model-settings__speed" role="radiogroup">${["standard"].concat(s.speed.options).map((o) => `<button type="button" role="radio" aria-checked="${s.speed.value === o}" class="model-settings__speed-option${s.speed.value === o ? " is-on" : ""}" data-speed="${o}">${o[0].toUpperCase() + o.slice(1)}</button>`).join("")}</div>`;
+    return `<section aria-label="Effort" class="model-settings__section model-settings__effort">${effortLabel(m, at)}${effortBar(m, at)}
+      ${m.persistent ? `<div class="model-settings__persistent"><button type="button" aria-pressed="false" class="model-settings__persistent-toggle"><span aria-hidden="true" class="model-settings__persistent-switch"></span>Persistent</button><p class="model-settings__persistent-note">${PERSISTENT_NOTE}</p></div>` : ""}
+    </section>
+    <section aria-label="Speed" class="model-settings__section"><div aria-hidden="true" class="model-settings__label">Speed</div>${speed}</section>`;
+  }
+
+  // ---------- proposed (after) ----------
+  function daybreakToggle(s, hintId) {
+    const m = modelOf(s);
+    const on = Boolean(s.blue);
+    const program = on && m.alias ? "warning" : "daybreakBlue";
+    const glyph = program === "warning" ? WARN(11) : SUN(11);
+    return `<button type="button" aria-pressed="${on}" data-program="${program}"${hintId ? ` aria-describedby="${hintId}"` : ""} class="model-settings__persistent-toggle${on ? " is-on" : ""}" data-tooltip="Every turn in this thread requests Daybreak Blue"><span aria-hidden="true" class="model-settings__persistent-switch"></span>${glyph}Daybreak Blue</button>`;
+  }
+  function bolts(speed) {
+    // speed: { options: ["fast","ultrafast"], value } | { off: true } | null (provider has no speed tiers)
+    if (!speed) return "";
+    if (speed.off) return `<div class="model-settings__bolts" role="group" aria-label="Speed"><button type="button" class="model-settings__bolt" aria-pressed="false" aria-disabled="true" aria-label="Fast" aria-description="Fast mode is off in Settings → Models." data-tooltip="Fast mode is off in Settings → Models.">${BOLT()}</button></div>`;
+    return `<div class="model-settings__bolts" role="group" aria-label="Speed">${speed.options.map((o) => `<button type="button" class="model-settings__bolt" aria-pressed="${speed.value === o}" aria-label="${o === "fast" ? "Fast" : "Ultrafast"}" aria-description="${SPEED_DESC[o]}" data-tooltip="${o === "fast" ? "Fast" : "Ultrafast"}: ${SPEED_DESC[o]}">${BOLT()}${o === "ultrafast" ? BOLT() : ""}</button>`).join("")}</div>`;
+  }
+  function hint(s, hintId) {
+    const m = modelOf(s);
+    // The one exception: right after an enrolled user's own switch away from a model running Blue.
+    if (s.undo) return `<div class="model-settings__toggle-hint" role="status" id="${hintId}"><span><b>Daybreak Blue off</b> for ${m.label}</span><button type="button" class="model-settings__toggle-action">Undo</button></div>`;
+    if (visible(s) && m.alias) return `<div class="model-settings__toggle-hint" role="status" data-tone="warning" id="${hintId}"><span><b>Daybreak Blue Latest retires Dec 18.</b> Pick a model tagged Blue to keep it.</span></div>`;
+    return "";
+  }
+  function afterEffort(s) {
+    const m = modelOf(s), at = 2;
+    const hintId = id("hint");
+    const h = hint(s, hintId);
+    const persistent = m.persistent ? `<button type="button" aria-pressed="false" class="model-settings__persistent-toggle" aria-description="${PERSISTENT_NOTE}" data-tooltip="${PERSISTENT_NOTE}"><span aria-hidden="true" class="model-settings__persistent-switch"></span>Persistent</button>` : "";
+    const row = persistent + (visible(s) ? daybreakToggle(s, h ? hintId : "") : "") + bolts(s.speed);
+    return `<section aria-label="Effort" class="model-settings__section model-settings__effort">${effortLabel(m, at)}${effortBar(m, at)}${row ? `<div class="model-settings__toggles">${row}</div>` : ""}${h}</section>`;
+  }
+
+  function rail(s) {
+    const p = (l, on) => `<div class="model-settings__option" role="option" tabindex="-1" aria-selected="${on}"><span aria-hidden="true" class="model-settings__check">${on ? CHECK : ""}</span><span class="model-settings__option-body"><span class="model-settings__option-label">${l}</span></span></div>`;
+    return `<div class="model-settings__rail"><div aria-hidden="true" class="model-settings__label">Provider</div><div class="model-settings__listbox" role="listbox" aria-label="Provider">${catOf(s).providers.map((l, i) => p(l, i === 0)).join("")}</div></div>`;
+  }
+  function panel(s, mode) {
+    const before = mode === "before";
+    const body = before ? models({ ...s, asBuilt: true }) + beforeCyber(s) + beforeEffort(s) : models(s) + afterEffort(s);
+    return `<div class="model-settings__panel model-settings__panel--rail${before ? " model-settings__panel--cyber" : ""}" role="dialog" aria-label="Model settings">
+      <div class="model-settings__grid">${rail(s)}<div class="model-settings__main">${body}</div></div>
+      <p class="model-settings__reset model-settings__reset--current"><span aria-hidden="true" class="model-settings__reset-mark">&#10003;</span>Using AI Providers default <span class="model-settings__reset-detail">${catOf(s).fallback}</span></p>
+    </div>`;
+  }
+  function pill(s) {
+    const m = modelOf(s), cat = catOf(s);
+    const meter = `<span class="model-settings__meter" aria-hidden="true">${[4, 6, 8, 11].map((h, i) => `<i class="${i <= 2 ? "is-on" : ""}" style="height:${h}px"></i>`).join("")}</span>`;
+    const sp = s.speed && s.speed.value;
+    const show = sends(s);
+    const prog = show ? (m.alias ? "warning" : "daybreakBlue") : "";
+    return `<div class="model-settings model-settings--composer"><button type="button" class="model-settings__pill" aria-haspopup="dialog" aria-expanded="false"${prog ? ` data-program="${prog}"` : ""}${sp ? ` data-speed="${sp}"` : ""} aria-label="${cat.provider} · ${m.label} high${sp && sp !== "standard" ? `, ${sp}` : ""}${show ? ", Daybreak Blue" : ""}">
+      <span class="model-settings__pill-provider">${cat.provider}</span> <span aria-hidden="true" class="model-settings__pill-sep">·</span> <span class="model-settings__pill-model">${m.label}</span> <span class="model-settings__pill-effort">${meter}<span>high</span></span>
+      ${sp && sp !== "standard" ? `<span aria-hidden="true" class="model-settings__pill-bolt">${BOLT(12)}${sp === "ultrafast" ? BOLT(12) : ""}</span>` : ""}
+      ${show ? `<span class="model-settings__pill-access">${prog === "warning" ? WARN(12) : SUN(13)} Blue</span>` : ""}</button></div>`;
+  }
+  // Composer bar (review-only shell): the closed pill and Send. While the catalog hasn't answered
+  // for a thread with a saved setting, Send waits in the same state as any thread whose models load.
+  function composer(s) {
+    const waiting = s.access === "unknown" && s.blue;
+    return `<div class="cmpbar"><div class="cmpbar__input">Ask for follow-up changes</div><div class="cmpbar__row">${pill(s)}${waiting
+      ? `<span class="cmpbar__status" role="status">Loading models…</span><button type="button" class="cmpbar__send" aria-label="Send" aria-disabled="true" aria-description="Loading models">${UP}</button>`
+      : `<button type="button" class="cmpbar__send" aria-label="Send">${UP}</button>`}</div></div>`;
+  }
+
+  // data-scan marks a frame that must carry no trace of the program (section 02 and its light copies).
+  const frame = (cap, html, note = "", light = false, key = "", scan = false) =>
+    `<div><p class="cap">${cap}</p><div class="frame${light ? " frame--light app th-light" : ""}"${key ? ` data-frame="${key}"` : ""}${scan ? " data-scan" : ""}>${html}</div>${note ? `<p class="note">${note}</p>` : ""}</div>`;
+
+  const FAST_OFF = { off: true };
+  const FAST_BOTH = { options: ["fast", "ultrafast"], value: "standard" };
+  const STATES = {
+    astraIdle: { model: "astra", speed: FAST_OFF },
+    lunaIdle: { model: "luna", speed: FAST_BOTH },
+    lunaOff: { model: "luna", speed: FAST_BOTH },
+    lunaOn: { model: "luna", blue: true, speed: { options: ["fast", "ultrafast"], value: "fast" } },
+    astraUndo: { model: "astra", speed: FAST_OFF, undo: true },
+    alias: { model: "alias", blue: true, speed: FAST_BOTH },
+  };
+  const G = (over) => ({ cat: GENERIC, ...over });
+  const HIDDEN = {
+    closed: G({ model: "a", access: "none", speed: { options: ["fast", "ultrafast"], value: "fast" } }),
+    expanded: G({ model: "a", access: "none", speed: FAST_OFF }),
+    other: G({ model: "b", access: "unknown", speed: FAST_BOTH, otherOpen: true }),
+    capable: G({ model: "d", access: "none", speed: { options: ["fast", "ultrafast"], value: "ultrafast" } }),
+    beforeRefresh: G({ model: "d", blue: true, speed: { options: ["fast", "ultrafast"], value: "fast" } }),
+    // After the refresh the saved program is gone: blue is false, not merely hidden.
+    afterRefresh: G({ model: "d", access: "none", speed: { options: ["fast", "ultrafast"], value: "fast" } }),
+    unknown: G({ model: "d", access: "unknown", blue: true, speed: { options: ["fast", "ultrafast"], value: "fast" } }),
+  };
+
+  function draw() {
+    uid = 0;
+    document.getElementById("compare").innerHTML = [
+      frame("<b>Before</b> · as built · GPT-6.3-Astra, Fast off", panel(STATES.astraIdle, "before"), "", false, "b-idle"),
+      frame("<b>After</b> · same state", panel(STATES.astraIdle, "after"), "", false, "a-idle"),
+      frame("<b>Before</b> · as built · GPT-6-Luna, enrolled", panel(STATES.lunaIdle, "before"), "", false, "b-luna"),
+      frame("<b>After</b> · same state", panel(STATES.lunaIdle, "after"), "", false, "a-luna"),
+    ].join("");
+
+    const strip = (s, tip, scan = false) => `<div class="strip" style="position:relative"${scan ? " data-scan" : ""}>${afterEffort(s)}${tip ? `<div class="demo-tip" data-tip="bolt" style="display:none">${tip}</div>` : ""}</div>`;
+    document.getElementById("hidden").innerHTML = [
+      frame("<b>Plain</b> · closed picker · Fast on", composer(HIDDEN.closed), "The pill is provider, model, effort and the speed bolt. Same for every account state below.", false, "h-closed", true),
+      frame("<b>Plain</b> · expanded · Model A · Fast off in Settings", panel(HIDDEN.expanded, "after"), "Not enrolled, access unavailable, access unknown, or Model A has no support: all four draw this panel. The row is Persistent and the dimmed bolt, with no gap between them.", false, "h-expanded", true),
+      frame("<b>Plain</b> · Other opened · access not known yet", panel(HIDDEN.other, "after"), "Other is a plain disclosure: no count, no tags on any row, including Models F and H, which offer the program to other accounts.", false, "h-other", true),
+      frame("<b>Plain</b> · a model that offers it, account without access", panel(HIDDEN.capable, "after") + composer(HIDDEN.capable), "Model D supports the program, but this account can&rsquo;t use it, so Model D looks like every other model. Ultrafast stays on.", false, "h-capable", true),
+    ].join("");
+    document.getElementById("hidden-speed").innerHTML = [
+      frame("<b>Plain</b> · Persistent · Fast off", strip(HIDDEN.expanded, "", true), "One dimmed bolt, its tooltip says where Fast is turned on."),
+      frame("<b>Plain</b> · Fast and Ultrafast · Fast on", strip(G({ model: "b", access: "none", speed: { options: ["fast", "ultrafast"], value: "fast" } }), "", true), "No Persistent here, so the bolts sit alone at the end of the row."),
+      frame("<b>Plain</b> · no Persistent, no speed tiers", strip(G({ model: "c", access: "none", speed: null }), "", true), "The row would be empty, so it isn&rsquo;t rendered and the effort bar ends the section."),
+    ].join("");
+    document.getElementById("stale").innerHTML = [
+      frame("1 · Before the refresh · account with access", panel(HIDDEN.beforeRefresh, "after") + composer(HIDDEN.beforeRefresh), "Eligible view, for comparison. Model D runs Blue, Blue is on and saved on the thread."),
+      frame("<b>Plain</b> · 2 · After the refresh · access revoked", panel(HIDDEN.afterRefresh, "after") + composer(HIDDEN.afterRefresh), "The refresh said &ldquo;not available&rdquo;, so the saved setting was deleted with it. Model, effort and Fast are kept. The next turn carries no program field. There is no banner, no transcript marker and no prompt, and a later re-enrolment starts with the toggle off.", false, "h-after", true),
+      frame("<b>Plain</b> · 3 · Access not answered yet · saved setting", composer(HIDDEN.unknown), "Hidden and not sent. Send waits in the generic loading state, which any thread shows while its models load, then follows row 1 or 2 of the table. A thread without a saved setting sends normally.", false, "h-unknown", true),
+    ].join("");
+
+    document.getElementById("states").innerHTML = [
+      frame("A · GPT-6-Luna · Daybreak off", panel(STATES.lunaOff, "after"), "No Persistent on this model, so the row starts with Daybreak Blue. Off means Standard; nothing else changes."),
+      frame("B · Daybreak Blue on, Fast on", panel(STATES.lunaOn, "after") + pill(STATES.lunaOn), "Info-blue toggle. The pill shows the bolt and the Blue segment; the thread strip and sidebar mark stay as built."),
+      frame("C · Auto-off after picking GPT-6.3-Astra", panel(STATES.astraUndo, "after"), "The model changes and Blue turns off. Astra doesn&rsquo;t run it, so there is no toggle and no tags; the one status line with <b>Undo</b> is the only trace, and it clears on the next pick or when the panel closes. Undo restores the model and Blue and focuses the toggle.", false, "s-undo"),
+      frame("D · Thread on the retiring alias", panel(STATES.alias, "after") + pill(STATES.alias), "The toggle stays on in the warning tone and the hint names the date. The composer&rsquo;s blocking banner (as built) still handles the replacement."),
+    ].join("");
+
+    document.getElementById("speed").innerHTML = [
+      frame("Fast off in Settings", strip({ model: "luna", speed: FAST_OFF }, "Fast mode is off in Settings &rarr; Models."), "One dimmed bolt, aria-disabled. No section, no note."),
+      frame("Fast only · Fast on", strip({ model: "luna", speed: { options: ["fast"], value: "fast" } }) + pill({ model: "luna", speed: { value: "fast" } })),
+      frame("Fast and Ultrafast · Ultrafast on", strip({ model: "luna", speed: { options: ["fast", "ultrafast"], value: "ultrafast" } }) + pill({ model: "luna", speed: { value: "ultrafast" } })),
+      frame("GPT-6.3-Astra · Persistent and both bolts", strip({ model: "astra", speed: { options: ["fast", "ultrafast"], value: "standard" } }), "Astra doesn&rsquo;t run Daybreak, so the row is Persistent and the bolts, with nothing held open for it."),
+    ].join("");
+
+    document.getElementById("light").innerHTML = [
+      frame("Light · <b>Plain</b> · expanded · Model A", panel(HIDDEN.expanded, "after") + composer(HIDDEN.closed), "", true, "l-expanded", true),
+      frame("Light · <b>Plain</b> · after the refresh", panel(HIDDEN.afterRefresh, "after") + composer(HIDDEN.afterRefresh), "", true, "l-after", true),
+      frame("Light · <b>Plain</b> · access not answered yet", composer(HIDDEN.unknown), "", true, "l-unknown", true),
+      frame("Light · B · Daybreak Blue on", panel(STATES.lunaOn, "after") + pill(STATES.lunaOn), "", true),
+      frame("Light · C · Auto-off with Undo", panel(STATES.astraUndo, "after"), "", true),
+    ].join("");
+    placeTips();
+    measure();
+    revealOther();
+    audit();
+  }
+
+  // The model list scrolls inside the 320px body; show the opened Other group in its frame.
+  function revealOther() {
+    for (const f of document.querySelectorAll('[data-frame="h-other"]')) {
+      const d = f.querySelector('.model-settings__disclosure[aria-expanded="true"]');
+      let sc = d && d.parentElement;
+      while (sc && sc !== f && !(sc.scrollHeight > sc.clientHeight + 1 && getComputedStyle(sc).overflowY !== "visible")) sc = sc.parentElement;
+      if (d && sc && sc !== f) sc.scrollTop += d.getBoundingClientRect().top - sc.getBoundingClientRect().top - 4;
+    }
+  }
+
+  // Static tooltips, placed from the element they describe.
+  function placeTips() {
+    for (const tip of document.querySelectorAll('[data-tip="bolt"]')) {
+      const s = tip.parentElement, bolt = s.querySelector(".model-settings__bolt");
+      const host = s.getBoundingClientRect(), r = bolt.getBoundingClientRect();
+      tip.style.display = "block";
+      tip.style.right = `${host.right - r.right}px`;
+      tip.style.top = `${r.bottom - host.top + 6}px`;
+    }
+  }
+
+  function measure() {
+    const h = (k) => { const p = document.querySelector(`[data-frame="${k}"] .model-settings__panel`); return p ? Math.round(p.getBoundingClientRect().height) : 0; };
+    const pairs = [["b-idle", "a-idle"], ["b-luna", "a-luna"]];
+    for (const [b, a] of pairs) {
+      const hb = h(b), ha = h(a);
+      const cap = (k, txt) => { const c = document.querySelector(`[data-frame="${k}"]`).previousElementSibling; c.querySelector(".measure")?.remove(); c.insertAdjacentHTML("beforeend", `<span class="measure"> · ${txt}</span>`); };
+      cap(b, `${hb}px`);
+      cap(a, `${ha}px · ${hb - ha}px shorter`);
+    }
+  }
+
+  // Disclosure audit over every Plain frame: words in text and in every attribute but class and
+  // style, Daybreak-only elements, and empty or reserved rows.
+  function audit() {
+    const WORDS = /daybreak|cyber|\bblue\b|\bred\b|trusted|enrol|\block|program|access/i;
+    const FORBIDDEN = ".model-settings__access-tag, .model-settings__pill-access, .model-settings__disclosure-hint, .model-settings__toggle-hint, [data-program], .model-settings__persistent-toggle[aria-disabled]";
+    const frames = [...document.querySelectorAll("[data-scan]")];
+    const hits = [];
+    let attrs = 0, els = 0;
+    for (const f of frames) {
+      const name = f.dataset.frame || f.closest("[data-frame]")?.dataset.frame || "strip";
+      if (WORDS.test(f.textContent)) hits.push(`${name}: text “${f.textContent.match(WORDS)[0]}”`);
+      for (const el of f.querySelectorAll("*")) {
+        els++;
+        for (const a of el.attributes) {
+          if (a.name === "class" || a.name === "style" || a.name === "data-scan") continue;
+          attrs++;
+          if (WORDS.test(a.name) || WORDS.test(a.value)) hits.push(`${name}: ${a.name}="${a.value.slice(0, 40)}"`);
+        }
+      }
+      for (const el of f.querySelectorAll(FORBIDDEN)) hits.push(`${name}: ${el.className || el.tagName}`);
+      for (const row of f.querySelectorAll(".model-settings__toggles")) if (!row.children.length) hits.push(`${name}: empty toggle row`);
+    }
+    const out = document.getElementById("audit");
+    out.dataset.result = hits.length ? "fail" : "pass";
+    out.innerHTML = `<span class="audit__verdict">${hits.length ? `${hits.length} found` : "Pass"}</span><span>Scanned <b>${frames.length}</b> Plain frames in both themes&rsquo; markup: ${els} elements, ${attrs} attributes and all text. Looked for Daybreak, Cyber, Blue, Red, Trusted, enrol, lock, program and access, Daybreak-only elements and empty rows. ${hits.length ? hits.join("; ") : "Nothing found."}</span>`;
+  }
+
+  function setTheme(t) {
+    document.getElementById("root").classList.toggle("th-light", t === "light");
+    document.documentElement.style.colorScheme = t;
+    for (const b of document.querySelectorAll("[data-theme-pick]")) b.setAttribute("aria-pressed", String(b.dataset.themePick === t));
+    requestAnimationFrame(() => { placeTips(); measure(); });
+  }
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-theme-pick]");
+    if (t) setTheme(t.dataset.themePick);
+  });
+  draw();
+  const explicit = document.documentElement.getAttribute("data-theme");
+  const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+  setTheme(explicit === "light" || explicit === "dark" ? explicit : prefersLight ? "light" : "dark");
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { placeTips(); measure(); revealOther(); });
+})();
+</script>
+</body>
+</html>

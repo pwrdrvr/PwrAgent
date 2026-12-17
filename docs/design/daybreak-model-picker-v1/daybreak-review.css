@@ -1,0 +1,426 @@
+/* ============================================================
+   Daybreak model picker review.
+   daybreak-app.css is the as-built model picker CSS taken from
+   apps/desktop/src/renderer/src/app.css, with the dark :root tokens on
+   .app and the light tokens on .app.th-light.
+
+   PART 1 is proposed for app.css. Its selectors keep the `.app ` prefix
+   the extract uses; strip that prefix when moving them over.
+   PART 2 is page chrome for this review only.
+   ============================================================ */
+
+/* ================= PART 1 · proposed app.css additions ================= */
+
+/* Daybreak Blue borrows the info family, Daybreak Red the danger family.
+   Both sit beside the orange accent without being mistaken for selection;
+   every use also carries the sunrise glyph and the word, so colour is
+   never the only signal. */
+.app {
+  --access-blue-text: var(--info-text);
+  --access-blue-soft: var(--info-soft);
+  --access-blue-border: var(--info-border);
+  --access-blue-rim: color-mix(in srgb, var(--info-text) 55%, transparent);
+  --access-red-text: var(--danger-text);
+  --access-red-soft: var(--danger-surface);
+  --access-red-rim: var(--danger-border);
+}
+
+/* -- Picker: the Cyber access section (sits right after Model) -- */
+.app .model-settings__label-value.is-blue { color: var(--access-blue-text); }
+.app .model-settings__label-value.is-red { color: var(--access-red-text); }
+.app .model-settings__label-value.is-warning { color: var(--status-warning-text); }
+
+.app .model-settings__access {
+  display: flex;
+  gap: 4px;
+  padding: 2px 10px 8px;
+}
+
+.app .model-settings__access-option {
+  display: inline-flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+.app .model-settings__access-option svg { flex: none; }
+.app .model-settings__access-option:hover:not([aria-disabled="true"]) {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+.app .model-settings__access-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.app .model-settings__access-option.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+.app .model-settings__access-option--blue.is-on {
+  border-color: var(--access-blue-rim);
+  background: var(--access-blue-soft);
+  color: var(--access-blue-text);
+}
+.app .model-settings__access-option--blue:hover:not([aria-disabled="true"]):not(.is-on) {
+  border-color: var(--access-blue-rim);
+  color: var(--access-blue-text);
+}
+.app .model-settings__access-option--red.is-on {
+  border-color: var(--access-red-rim);
+  background: var(--access-red-soft);
+  color: var(--access-red-text);
+}
+/* aria-disabled, not disabled: the option keeps focus and a click so it
+   can explain itself in the note below. */
+.app .model-settings__access-option[aria-disabled="true"] {
+  border-style: dashed;
+  color: var(--text-muted);
+  cursor: default;
+}
+
+/* A model row's Daybreak tag. */
+.app .model-settings__access-tag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--access-blue-border);
+  border-radius: 4px;
+  color: var(--access-blue-text);
+  font-size: 10.5px;
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+.app .model-settings__access-tag--muted {
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+}
+.app .model-settings__access-tag--warning {
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+  color: var(--status-warning-text);
+}
+
+/* The Other row says how many models behind it run Daybreak Blue. */
+.app .model-settings__disclosure-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--access-blue-text);
+  font-size: 11px;
+}
+.app .model-settings__disclosure-hint + .model-settings__disclosure-mark { margin-left: 2px; }
+
+/* Reason, retirement and enrolment notes, with explicit switch actions. */
+.app .model-settings__access-note {
+  margin: 0 10px 8px;
+  padding: 7px 9px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.app .model-settings__access-note b { color: var(--text-primary); font-weight: 600; }
+.app .model-settings__access-note--warning {
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+}
+.app .model-settings__access-note--plain {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+}
+.app .model-settings__access-link {
+  color: var(--accent-bright);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-underline);
+  text-underline-offset: 2px;
+}
+.app .model-settings__access-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.app .model-settings__access-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--access-blue-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--access-blue-text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+.app .model-settings__access-pick:hover,
+.app .model-settings__access-pick:focus-visible {
+  border-color: var(--access-blue-rim);
+  background: var(--access-blue-soft);
+}
+.app .model-settings__access-pick:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.app .model-settings__access-pick--more {
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+/* "Daybreak Blue is off" after a pick that cannot run it. role="status". */
+.app .model-settings__notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 10px 8px;
+  padding: 6px 6px 6px 9px;
+  border-radius: 6px;
+  background: var(--bg-panel-hover);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.app .model-settings__notice-action {
+  flex: none;
+  margin-left: auto;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+}
+.app .model-settings__notice-action:hover { border-color: var(--accent-border); color: var(--accent-bright); }
+.app .model-settings__notice-action:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* -- Composer pill: Daybreak segment -- */
+.app .model-settings--daybreak .model-settings__pill { border-color: var(--access-blue-border); }
+.app .model-settings--daybreak .model-settings__pill:hover:not(:disabled),
+.app .model-settings--daybreak.model-settings--open .model-settings__pill { border-color: var(--access-blue-rim); }
+.app .model-settings--access-warning .model-settings__pill { border-color: var(--warning-border); }
+.app .model-settings__pill-access {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding-left: 7px;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--access-blue-text);
+  font-size: 12px;
+}
+.app .model-settings__pill-access--warning { color: var(--status-warning-text); }
+
+/* -- Composer banner: only for states that need a choice -- */
+.app .composer__access-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 7px 8px 7px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: 8px;
+  background: var(--warning-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.app .composer__access-banner-text { display: flex; min-width: 0; flex: 1 1 260px; align-items: flex-start; gap: 7px; }
+.app .composer__access-banner-text svg { flex: none; margin-top: 2px; color: var(--status-warning-text); }
+.app .composer__access-banner-text span { min-width: 0; }
+.app .composer__access-banner-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.app .composer__access-banner .model-settings__access-pick { background: var(--bg-panel-elevated); }
+.app .composer__access-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.app .composer__access-action:hover { border-color: var(--accent-border); color: var(--accent-bright); }
+.app .composer__access-action:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* -- Thread title strip chip -- */
+.app .thread-header__access {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--access-blue-border);
+  border-radius: 999px;
+  background: var(--access-blue-soft);
+  color: var(--access-blue-text);
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+.app .thread-header__access--warning {
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+  color: var(--status-warning-text);
+}
+
+/* -- Transcript marker where the program changes -- */
+.app .transcript__access-marker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.app .transcript__access-marker::before,
+.app .transcript__access-marker::after {
+  height: 1px;
+  flex: 1 1 0;
+  background: var(--border-subtle);
+  content: "";
+}
+.app .transcript__access-marker-label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.app .transcript__access-marker-label b { color: var(--access-blue-text); font-weight: 600; }
+.app .transcript__access-marker--off .transcript__access-marker-label b { color: var(--text-secondary); }
+
+/* -- Sidebar thread row mark -- */
+.app .thread-row__access-mark { display: inline-flex; flex: none; color: var(--access-blue-text); }
+
+/* ================= PART 2 · review page chrome ================= */
+
+html, body { margin: 0; background: #000; }
+body:has(> .app.th-light) { background: #fff; }
+.app.page-root {
+  min-height: 100vh;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+.page {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding-block: 36px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page * { box-sizing: border-box; }
+.topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between; }
+.eyebrow { margin: 0; color: var(--text-muted); font: 600 11px/1.4 var(--font-mono); letter-spacing: 0.1em; text-transform: uppercase; }
+.theme-toggle { display: inline-flex; padding: 2px; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--bg-panel); }
+.theme-toggle button { height: 24px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; color: var(--text-secondary); cursor: pointer; font: 500 12px/1 var(--font-sans); }
+.theme-toggle button[aria-pressed="true"] { background: var(--bg-row-active); color: var(--accent-bright); }
+.theme-toggle button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+h1 { margin: 14px 0 10px; font-size: clamp(26px, 4vw, 34px); font-weight: 600; letter-spacing: -0.02em; line-height: 1.12; }
+.lede { max-width: 78ch; margin: 0; color: var(--text-secondary); font-size: 14.5px; line-height: 1.6; text-wrap: pretty; }
+.rule { height: 1px; margin: 40px 0 22px; border: 0; background: var(--border-subtle); }
+.section-head { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; align-items: baseline; margin-bottom: 18px; }
+.section-head .num { color: var(--accent); font: 600 12px/1 var(--font-mono); }
+.section-head h2 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+.section-head .body { grid-column: 2; max-width: 80ch; margin: 4px 0 0; color: var(--text-secondary); font-size: 13.5px; line-height: 1.6; text-wrap: pretty; }
+code { padding: 1px 4px; border-radius: 4px; background: var(--bg-panel-hover); color: var(--text-primary); font: 500 0.88em/1 var(--font-mono); }
+.tbl-wrap { overflow-x: auto; border: 1px solid var(--border-subtle); border-radius: 8px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.5; }
+.tbl th { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-panel); color: var(--text-muted); font: 600 10px/1.3 var(--font-mono); letter-spacing: 0.08em; text-align: left; text-transform: uppercase; white-space: nowrap; }
+.tbl td { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); color: var(--text-secondary); vertical-align: top; }
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl td b { color: var(--text-primary); font-weight: 600; }
+.tbl td.nowrap { white-space: nowrap; }
+.yes { color: var(--access-blue-text); white-space: nowrap; }
+.no { color: var(--text-muted); white-space: nowrap; }
+.warn { color: var(--status-warning-text); white-space: nowrap; }
+
+.frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 22px; align-items: start; }
+.frames--3 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
+.cap { margin: 0 0 8px; color: var(--text-muted); font: 600 10px/1.4 var(--font-mono); letter-spacing: 0.1em; text-transform: uppercase; }
+.cap b { color: var(--accent); font-weight: 600; }
+.note { margin: 10px 0 0; color: var(--text-secondary); font-size: 12.5px; line-height: 1.55; text-wrap: pretty; }
+.note b { color: var(--text-primary); font-weight: 600; }
+
+.frame { position: relative; min-width: 0; overflow-x: auto; padding: 16px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-app); color: var(--text-primary); font-family: var(--font-sans); }
+.frame--light { border-color: var(--border-strong); }
+.frame .model-settings__panel,
+.live .model-settings__panel { position: relative; bottom: auto; left: auto; z-index: 1; max-height: none; margin: 0 0 8px 34px; overflow: visible; }
+.fold { position: relative; height: 0; margin: 0 0 8px 34px; border-top: 1px dashed var(--border-strong); }
+
+/* Composer, thread strip, transcript and sidebar: simplified as-built shapes. */
+.cmp { display: flex; flex-direction: column; gap: 8px; }
+.cmp__box { padding: 10px 10px 8px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-panel); }
+.cmp__input { min-height: 34px; padding: 2px 4px 8px; color: var(--text-muted); font-size: 13.5px; }
+.cmp__row { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cmp__icon { display: inline-grid; place-items: center; width: 26px; height: 26px; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--bg-input); color: var(--text-secondary); }
+.cmp__chip { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--bg-input); color: var(--text-secondary); font-size: 13px; font-weight: 500; }
+.cmp__send { display: inline-grid; place-items: center; width: 28px; height: 28px; margin-left: auto; border: 0; border-radius: 999px; background: var(--accent); color: var(--accent-on); cursor: pointer; }
+.cmp__send:disabled { background: var(--border-strong); color: var(--text-muted); cursor: not-allowed; }
+.cmp__send:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cmp__blocked { margin: 0; color: var(--status-warning-text); font-size: 11.5px; }
+
+.ths { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-panel); }
+.ths__title { min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.ths__meta { margin-left: auto; color: var(--text-muted); font: 500 11px/1 var(--font-mono); }
+
+.tx { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+.tx__turn { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 8px; background: var(--bg-panel); font-size: 12.5px; line-height: 1.45; }
+.tx__turn--you { align-self: flex-end; max-width: 85%; background: var(--bg-panel-hover); }
+.tx__who { color: var(--text-muted); font: 600 10px/1.3 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; }
+
+.sb { display: flex; flex-direction: column; gap: 2px; padding: 6px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-sidebar); }
+.sb__row { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; color: var(--text-secondary); font-size: 13px; }
+.sb__row.is-on { background: var(--bg-row-active); color: var(--text-primary); box-shadow: inset 2px 0 0 var(--accent); }
+.sb__row span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb__row .thread-row__access-mark { margin-left: auto; }
+
+/* Live prototype controls */
+.scenarios { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.scenarios button { height: 28px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-panel); color: var(--text-secondary); cursor: pointer; font: 500 12px/1 var(--font-sans); }
+.scenarios button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-bright); }
+.scenarios button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.live { max-width: 560px; }
+.live-log { margin: 10px 0 0; color: var(--text-muted); font: 500 11px/1.5 var(--font-mono); }
+.live-log b { color: var(--text-secondary); }
+
+.footer { margin-top: 48px; color: var(--text-muted); font-size: 12px; }
+
+@media (max-width: 520px) {
+  .frame { padding: 10px; }
+  .frame .model-settings__panel, .live .model-settings__panel, .fold { margin-left: 0; }
+  .section-head .body { grid-column: 1 / -1; }
+}

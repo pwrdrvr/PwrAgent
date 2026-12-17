@@ -1,0 +1,1447 @@
+
+
+.app {
+  color-scheme: dark;
+  /* Each stack leads with the family its bundled @font-face registers
+     (fonts.css). For the sans that is @fontsource's "Geist Sans", not
+     upstream's "Geist": until the bundle landed this asked for "Geist",
+     nothing supplied it, and every sans node drew in the platform UI font
+     (`.SF NS` on macOS) and every mono node in Menlo. "Geist" stays second,
+     so a system-wide install of upstream Geist is tried for glyphs outside
+     the bundled latin subset. The stacks match PwrGit and PwrSnap.
+     __tests__/bundled-fonts.test.ts holds the lead. */
+  --font-sans: "Geist Sans", "Geist", "SF Pro Text", "Inter", system-ui, sans-serif;
+  font-family: var(--font-sans);
+  --font-mono: "Geist Mono", "SF Mono", "JetBrains Mono", Consolas, monospace;
+  /* Painted title-bar strip height. Matches TITLE_BAR_OVERLAY_HEIGHT
+     (appearance-bootstrap.ts) so the painted menu bar and the OS caption
+     buttons sit on the same line. Consumed by the two platforms that paint
+     the strip — win32 and linux (`paintsAppTitleBar`) — and contributes
+     nothing on macOS, which keeps its native inset title bar. The `win`
+     in the name is where the strip came from, not where it applies. */
+  --win-titlebar-h: 40px;
+  /* Height of every top-of-window chrome band: the sidebar masthead, the
+     thread header, the Activity/Settings title bars, and the Settings nav
+     masthead. All of them center their content in this box, so one
+     centerline (y=20) runs across the whole top of the app — and the macOS
+     stoplights land on it too (`MACOS_TRAFFIC_LIGHT_POSITION`).
+
+     Derived, not chosen: `.sidebar__icon-button` is 28px around a 16px
+     icon, i.e. a 6px ring. The band gives the button row the same 6px
+     ring, so 28 + 6 + 6 = 40 and the row nests concentrically.
+
+     These bands used to declare `min-height: 44px` with `padding-top:
+     10px` and no bottom padding — "10px + the 34px icon button". The
+     button was tightened to 28px and the bands were never re-derived, so
+     every one of them put all its slack above the content and drifted
+     below its own center, by different amounts (24 / 24 / 26.5 / 27
+     against `.settings-titlebar`'s balanced 19.5). Center content in this
+     band; never re-introduce one-sided padding to position it. */
+  --chrome-band-h: 40px;
+  /* Width reserved at the strip's right edge for the OS caption buttons
+     (min/max/close) so title-bar content never sits under them. Windows
+     only: that reservation holds a Window Controls Overlay the OS paints
+     into, and there is no overlay on Linux — `WindowControls` paints the
+     buttons there as real flex children of the strip, which need no
+     reservation and would sit before an empty 140px gap if they had one. */
+  --win-caption-w: 140px;
+  --bg-app: #000000;
+  --bg-sidebar: #050505;
+  --bg-panel: #0a0a0a;
+  --bg-panel-elevated: #101010;
+  --panel: var(--bg-panel);
+  --panel-elevated: var(--bg-panel-elevated);
+  --bg-panel-hover: #14110d;
+  --bg-row-active: #120800;
+  --bg-input: #080808;
+  --border-subtle: rgba(247, 243, 235, 0.1);
+  --border-strong: rgba(247, 243, 235, 0.2);
+  --text-primary: #f7f3eb;
+  --text-secondary: #b8b0a5;
+  --text-muted: #8c857a;
+
+  /* Integrated terminals use their own canvas colors. The ANSI values mirror
+     VS Code's light/dark defaults so tools that emit indexed terminal colors
+     remain readable across themes. */
+  --terminal-bg: #000000;
+  --terminal-fg: #cccccc;
+  --terminal-cursor: #ffb35c;
+  --terminal-cursor-accent: #160a00;
+  --terminal-ansi-black: #000000;
+  --terminal-ansi-red: #cd3131;
+  --terminal-ansi-green: #0dbc79;
+  --terminal-ansi-yellow: #e5e510;
+  --terminal-ansi-blue: #2472c8;
+  --terminal-ansi-magenta: #bc3fbc;
+  --terminal-ansi-cyan: #11a8cd;
+  --terminal-ansi-white: #e5e5e5;
+  --terminal-ansi-bright-black: #666666;
+  --terminal-ansi-bright-red: #f14c4c;
+  --terminal-ansi-bright-green: #23d18b;
+  --terminal-ansi-bright-yellow: #f5f543;
+  --terminal-ansi-bright-blue: #3b8eea;
+  --terminal-ansi-bright-magenta: #d670d6;
+  --terminal-ansi-bright-cyan: #29b8db;
+  --terminal-ansi-bright-white: #e5e5e5;
+  --terminal-scrollbar-thumb: color-mix(in srgb, var(--terminal-fg) 34%, transparent);
+
+  --accent: #ff8a1f;
+  --accent-strong: #ffa33d;
+  --accent-bright: #ffb35c;
+  /* Accent under --button-text / --accent-on ink. A theme whose accent is
+     too light for text keeps its own color here. */
+  --accent-fill: var(--accent);
+  --accent-fill-strong: var(--accent-strong);
+  /* Foreground for content sitting on a solid `--accent` fill (the orange
+     "composing source" thread row). Near-black on the bright dark-theme
+     accent for a strong AA-passing contrast. */
+  --accent-on: #160a00;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 42%, transparent);
+  --accent-shadow: color-mix(in srgb, var(--accent) 34%, transparent);
+  --focus-ring: var(--accent);
+  --danger-soft: rgba(185, 66, 50, 0.24);
+  /* Was `var(--danger-border)` — self-referential, so the property was invalid
+     at computed-value time and all 33 `var(--danger-border)` consumers fell
+     back to `currentColor` in the default (dark) theme. Alpha follows the
+     light theme's soft:border ratio against this theme's --danger-soft. */
+  --danger-border: rgba(185, 66, 50, 0.45);
+  --danger-text: #ffb0a1;
+  --success-soft: rgba(74, 148, 92, 0.18);
+  --success-text: #9ce5b3;
+  --info-soft: rgba(86, 137, 196, 0.16);
+  --info-border: rgba(86, 137, 196, 0.28);
+  --info-text: #9fc8ff;
+  --success-border: rgba(74, 148, 92, 0.32);
+  --text-subtle: rgba(247, 243, 235, 0.42);
+  --status-ok: #5fa969;
+  --status-warning: #d99a3d;
+  /* Warning as text (a figure or sentence), not a dot or a stroke. Light
+     theme overrides it; --status-warning is under 4.5:1 there. */
+  --status-warning-text: var(--status-warning);
+  --status-suspended: #6b6660;
+  --status-error: #c45a3a;
+  /* What the critical context moon's red is dimmed toward: the dark side of
+     the scheme, so the eclipsed moon reads darker than a full one in every
+     color theme, whatever its --status-error. */
+  --context-moon-umbra: var(--bg-input);
+  /* Usage Activity chart series: the five costliest threads, then the rest. */
+  --usage-series-1: var(--accent);
+  --usage-series-2: #7aa7e0;
+  --usage-series-3: #4fb8a8;
+  --usage-series-4: #b59be0;
+  --usage-series-5: #d8c07a;
+  --usage-series-other: color-mix(in srgb, var(--text-muted) 55%, transparent);
+  /* Token Miser verdict, by degrees (`classifyTokenMiserSavings`). Every
+     surface that reports what the gate did to the bill reads these four, so
+     a win is green and a loss is orange wherever the operator meets it. The
+     exceptional tier shares great's ink; its card changes instead. */
+  --savings-great: var(--success-text);
+  --savings-great-soft: var(--success-soft);
+  --savings-great-border: var(--success-border);
+  --savings-good: var(--status-ok);
+  --savings-even: var(--text-secondary);
+  --savings-over: var(--status-warning);
+  /* Closed-without-merge PR dot. Intentionally black (not GitHub's red) —
+     product choice. Pure black reads correctly in light theme; on dark
+     surfaces it's the `--pr-dot-ring` hairline that keeps it visible. Both
+     tokens live only in this base block, so light theme inherits them and the
+     ring follows the active theme via --text-primary. */
+  --status-closed: #000000;
+  --pr-dot-ring: color-mix(in srgb, var(--text-primary) 32%, transparent);
+  --button-text: #120800;
+  --shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.42);
+
+  /* Edge treatment for the Star Map's floating chat cards and their
+     satellites (`.star-map-chat-card`, `.star-map-satellite-card`). The
+     sky is black and the card surface sits one step above it, so a plain
+     popover shadow vanishes: where one card overlaps another it lands on
+     an equally dark surface, and a `--border-subtle` edge weighs the same
+     as the message bubbles INSIDE the card, so nothing told the eye where
+     one card stopped and the next began. The rim is brighter than
+     `--border-strong` and the shadow stacks four layers: a 1px inner
+     highlight lifts the rim above the card's own content, a 1px dark ring
+     outside the rim keeps two touching rims from merging into one, a soft
+     light halo lets the card glow against the sky the way every other
+     map body does, and a heavy lift shadow darkens whatever it sits on.
+     Light theme overrides both: on white the glow is invisible and a
+     black ring would read as a hard outline. */
+  --star-map-float-border: color-mix(in srgb, var(--text-primary) 26%, transparent);
+  --star-map-float-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 8%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--shadow-base) 85%, transparent),
+    0 0 0 2px color-mix(in srgb, var(--text-primary) 5%, transparent),
+    0 0 28px color-mix(in srgb, var(--text-primary) 7%, transparent),
+    0 22px 56px color-mix(in srgb, var(--shadow-base) 70%, transparent);
+
+  /* Theme-following surface overlays. Derived from base tokens via
+     color-mix so they follow whichever theme is active — flip the base
+     and every alpha variant follows automatically. Mathematically
+     equivalent to rgba(base.r, base.g, base.b, alpha) when the base is
+     fully opaque. */
+  --surface-overlay-subtle: color-mix(in srgb, var(--text-primary) 3%, transparent);
+  --surface-overlay-faint: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
+  --surface-overlay-soft: color-mix(in srgb, var(--text-primary) 4%, transparent);
+  /* Pointer hover on a row, in a list or on a raised panel. Neutral on
+     purpose: the accent fill belongs to the row Enter takes or the row
+     already chosen, and a hovered row must never look like either
+     (UI-THEME.md, "Hover is not a selection"). An overlay rather than
+     `--bg-panel-hover`, because that flat surface is darker than
+     `--bg-panel-elevated` in some themes and vanishes on a popover. 5% is
+     about the most it can take: a hovered row keeps its muted metadata,
+     and at 6% `--text-muted` on it falls to 4.46:1 over Tangerine light's
+     `--bg-panel` (4.47:1 over Tangerine dark's raised panel at 7%). */
+  --surface-overlay-hover: color-mix(in srgb, var(--text-primary) 5%, transparent);
+
+  /* Popover backdrops use the panel base at high alpha so they read as
+     the same surface as the rest of the panel. */
+  --popover-bg: color-mix(in srgb, var(--bg-panel) 98%, transparent);
+  --popover-bg-soft: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+
+  /* Active-row tint for thread-row hover / pressed states inside scroll
+     containers. Derived from --bg-row-active at 42% so it follows the
+     theme; the original literal was rgba(18, 14, 10, 0.42) — close to
+     --bg-row-active (#120800 = rgb(18, 8, 0)) but slightly more muted.
+     The sub-pixel hue shift is below perception threshold on the
+     surfaces this token paints onto. Restored from a self-reference
+     `var(--surface-row-tint)` introduced in #476 that silently
+     resolved to `unset`. */
+  --surface-row-tint: color-mix(in srgb, var(--bg-row-active) 42%, transparent);
+
+  /* Modal scrims stay dark across both light and dark themes — the
+     standard pattern for modal overlays in either mode. Restored from
+     self-references introduced in #476 (see --shadow-tint-* block
+     for the same fix rationale). */
+  --scrim-subtle: color-mix(in srgb, var(--shadow-base) 22%, transparent);
+  --scrim-medium: var(--shadow-tint-strong);
+  --scrim-strong: color-mix(in srgb, var(--shadow-base) 62%, transparent);
+  --scrim-opaque: color-mix(in srgb, var(--shadow-base) 88%, transparent);
+
+  /* Image diff legend. The pixel-diff worker bakes these exact values into
+     its PNG (`image-diff/pixel-diff-options.ts`), so they do not flip with
+     the theme: the swatch has to match the picture it explains. Magenta, not
+     pixelmatch's red, because game art and UI screenshots already carry red. */
+  --image-diff-changed: #ff2d9b;
+  --image-diff-aa: #ffe14d;
+  /* The dark square of the transparency checkerboard behind a preview. */
+  --image-diff-checker: color-mix(in srgb, var(--text-primary) 7%, transparent);
+
+  /* Scrollbar tones — thumb + track for the native (`scrollbar-color`)
+     thin scrollbars; no hover tone since the OS handles thumb hover. */
+  --scrollbar-track: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-muted) 46%, transparent);
+
+  /* Text-decoration underline overlay (e.g. dotted underlines on links
+     under secondary text). */
+  --text-secondary-underline: color-mix(in srgb, var(--text-secondary) 42%, transparent);
+
+  /* Accent surface + outline variants beyond the existing --accent-soft
+     (12%) and --accent-border (42%). */
+  --accent-underline: color-mix(in srgb, var(--accent) 55%, transparent);
+  --accent-border-soft: color-mix(in srgb, var(--accent) 24%, transparent);
+  --accent-bg-medium: color-mix(in srgb, var(--accent) 16%, transparent);
+  --accent-bright-soft: color-mix(in srgb, var(--accent-bright) 28%, transparent);
+
+  /* Syntax highlighting tokens for Shiki CSS-variables theme. Every value
+     derives from PwrAgent's AA-verified semantic tokens so syntax coloring
+     adapts across all color themes without raw color literals. */
+  --syntax-foreground: var(--text-primary);
+  --syntax-background: transparent;
+  --syntax-token-comment: var(--text-muted);
+  --syntax-token-punctuation: var(--text-secondary);
+  --syntax-token-keyword: var(--accent-bright);
+  --syntax-token-function: var(--info-text);
+  --syntax-token-constant: var(--status-warning-text);
+  --syntax-token-string: var(--success-text);
+  --syntax-token-string-expression: var(--success-text);
+  --syntax-token-parameter: var(--text-primary);
+  --syntax-token-link: var(--info-text);
+  --syntax-token-inserted: var(--success-text);
+  --syntax-token-deleted: var(--danger-text);
+  --syntax-token-changed: var(--status-warning-text);
+
+  /* Warning surface variants (lower-alpha than --info-soft etc.). */
+  --warning-surface-faint: color-mix(in srgb, var(--status-warning) 4.5%, transparent);
+  --warning-surface: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
+
+  /* Factory Timeline dwell buckets (PWR-280). Status hues only; the accent is
+     reserved for "Needs you", the one bucket requiring operator action. */
+  --dwell-agent: var(--status-ok);
+  --dwell-ci: var(--info-text);
+  --dwell-review: var(--text-secondary);
+  --dwell-you: var(--accent);
+  --dwell-blocked: var(--text-muted);
+
+  /* Danger base — distinct hue from --status-error. Foundation for
+     --danger-soft (24%) and per-usage variants. */
+  --danger-base: #b94232;
+  --danger-surface-faint: color-mix(in srgb, var(--danger-base) 7.5%, transparent);
+  --danger-surface: color-mix(in srgb, var(--danger-base) 12%, transparent);
+
+  /* Status-error surface variants. */
+  --status-error-border: color-mix(in srgb, var(--status-error) 42%, transparent);
+  --status-error-soft: color-mix(in srgb, var(--status-error) 16%, transparent);
+
+  /* Success-text overlay for borders. */
+  --success-text-overlay: color-mix(in srgb, var(--success-text) 34%, transparent);
+
+  /* One-off accent colors used by specific component surfaces. */
+  --info-teal: #2dd6d0;
+  --brand-purple: #8a6dc4;
+  --danger-text-light: #ffba8a;
+
+  /* Shadow tints. Drop shadows stay dark in both light and dark themes
+     (standard drop-shadow pattern), so they all derive from a pure-black
+     base. The earlier definitions in this slot were self-referencing
+     (each shadow-tint var pointed at itself), which resolves to `unset`
+     and silently hid every drop shadow that read them — pre-existing
+     bug from the cleanup pass in #476 that lint:colors surfaced. Values
+     mirror the original literals these tokens were created to replace
+     (see the diff of #476 for the rgba alphas: soft 0.32, medium 0.4,
+     strong 0.58, faint 0.18). */
+  --shadow-base: #000000;
+  --shadow-tint-faint: color-mix(in srgb, var(--shadow-base) 18%, transparent);
+  --shadow-tint-soft: color-mix(in srgb, var(--shadow-base) 32%, transparent);
+  --shadow-tint-medium: color-mix(in srgb, var(--shadow-base) 40%, transparent);
+  --shadow-tint-strong: color-mix(in srgb, var(--shadow-base) 58%, transparent);
+
+  /* Labels drawn over live video, on a scrim that is dark in every theme,
+     so the light theme deliberately does not override either. */
+  --media-overlay-scrim: color-mix(in srgb, var(--shadow-base) 62%, transparent);
+  --media-overlay-text: #f7f3eb;
+
+  /* Surface-border overlays for inset box-shadows that read as
+     hairline borders. */
+  --surface-border-faint: color-mix(in srgb, var(--text-primary) 8%, transparent);
+
+  /* Active-row tints used inside box-shadow rings. Reference the same
+     base as --bg-row-active so they follow theme. */
+  --row-active-tint-soft: color-mix(in srgb, var(--bg-row-active) 24%, transparent);
+  --row-active-tint-strong: color-mix(in srgb, var(--bg-row-active) 72%, transparent);
+
+  /* Status-error tints used inside box-shadow rings. */
+  --status-error-ring-soft: color-mix(in srgb, var(--status-error) 22%, transparent);
+  /* Issue #240: max reading width for the centered chat column —
+     transcript message column AND composer rows both cap here so
+     the input's text-block lines up with the messages above it. The
+     value is high enough to fit code blocks comfortably yet narrow
+     enough that on a 32" monitor people aren't reading line lengths
+     that defeat scanning. Themes / future surfaces can override
+     this single token to retune both surfaces in lockstep. */
+  --chat-column-max: 940px;
+  /* The composer's side padding. The workspace recovery slot beside it uses
+     the same gutter so the two share one column. */
+  --composer-gutter: 16px;
+
+  /* Sidebar title size — the user-adjustable text-size axis
+     (Settings → General → Appearance → Sidebar text size). 13px is the
+     "md" default; `:root[data-sidebar-text]` notches override it ±2px
+     (see the TEXT SIZE section). Thread titles read it
+     directly; directory labels derive from it (−1px) so the hierarchy
+     holds at every notch. */
+  --sidebar-title-size: 13px;
+
+  /* Transcript body size — the second user-adjustable text-size axis
+     (Settings → General → Appearance → Transcript text size). 14px is
+     the "md" default; `:root[data-transcript-text]` notches override it
+     ±2px (see the TEXT SIZE section, which carries both axes' notch
+     blocks). Every 14px transcript BODY surface reads it: message text
+     (markdown inherits), plan summaries/steps, review bodies, request
+     prompts, questionnaire options, and expanded activity details.
+     Labels (13px) and code (12px) deliberately stay fixed so the
+     subordinate hierarchy survives every notch. */
+  --transcript-text-size: 14px;
+
+  /* Label size for a `.button` nothing else sizes. Most component buttons
+     (toolbars, toasts, Settings rows) already set 12px themselves; this makes
+     it the default for the rest, such as dialog actions, instead of the
+     browser's 16px. Not user-adjustable. */
+  --control-text-size: 12px;
+  /* The editor's type: the markdown editors a prompt is written in (the
+     reply composer, the Star Map's compact composer). Each is a user axis
+     (Settings → General → Appearance), set through `<html data-editor-*>` like
+     the text sizes above; see the FONTS section for the overrides. The
+     family follows the interface stack until the operator picks one, and
+     14px / regular is the composer as it was tuned. */
+  --font-editor: var(--font-sans);
+  --editor-text-size: 14px;
+  --editor-font-weight: 400;
+
+  /* Menu text size — the interface axis (Settings → General → Appearance →
+     Menu text size): menus, select lists, context menus and
+     popovers. Their sizes differ by role (a 10px eyebrow, a 13px item, a
+     14px picker row), so each keeps its tuned size and adds the offset:
+     `calc(12px + var(--menu-text-offset))`. "md" is 0px, which draws every
+     menu exactly as tuned; each notch moves every menu's text 1px. A row
+     height adds `--menu-row-offset` instead, which grows 2px a notch up:
+     a line box at line-height 1–2 grows at most 2px per pixel of text, so
+     a row that fits its text at "md" fits it at L and XL. Rows never
+     shrink: the shortest already sit at the 24px target-size floor
+     (WCAG 2.5.8, audited in a11y.spec.ts). Notches live in the TEXT SIZE
+     section; `menu-text-size-contract.test.ts` lists the families. */
+  --menu-text-offset: 0px;
+  --menu-row-offset: 0px;
+  /* The two body weights a rule names outright. They are tokens, not
+     numbers, because the interface weight (Settings → General → Appearance)
+     has to reach every rule that holds its own regular or medium text —
+     menu items, options, labels — not only text that inherits. Weights
+     above them (600 and up) are hierarchy and stay literal. */
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  /* Theme picker swatches (GeneralSettings): each color theme's canvas,
+     sidebar, accent, and primary text, readable while any other theme
+     renders. The contract test holds each to its theme block. */
+  --theme-swatch-tangerine-dark-app: #000000;
+  --theme-swatch-tangerine-dark-sidebar: #050505;
+  --theme-swatch-tangerine-dark-accent: #ff8a1f;
+  --theme-swatch-tangerine-dark-text: #f7f3eb;
+  /* Behind a third-party mark published for a light page, in every theme. */
+  --brand-mark-plate: #ffffff;
+  --theme-swatch-tangerine-light-app: #ffffff;
+  --theme-swatch-tangerine-light-sidebar: #f7f4ef;
+  --theme-swatch-tangerine-light-accent: #b54a00;
+  --theme-swatch-tangerine-light-text: #1a1612;
+  --theme-swatch-catppuccin-mocha-app: #1e1e2e;
+  --theme-swatch-catppuccin-mocha-sidebar: #181825;
+  --theme-swatch-catppuccin-mocha-accent: #fab387;
+  --theme-swatch-catppuccin-mocha-text: #cdd6f4;
+  --theme-swatch-catppuccin-latte-app: #eff1f5;
+  --theme-swatch-catppuccin-latte-sidebar: #e6e9ef;
+  --theme-swatch-catppuccin-latte-accent: #953500;
+  --theme-swatch-catppuccin-latte-text: #343648;
+  --theme-swatch-solarized-dark-app: #002b36;
+  --theme-swatch-solarized-dark-sidebar: #073642;
+  --theme-swatch-solarized-dark-accent: #dba600;
+  --theme-swatch-solarized-dark-text: #b1bfbf;
+  --theme-swatch-solarized-light-app: #fdf6e3;
+  --theme-swatch-solarized-light-sidebar: #eee8d5;
+  --theme-swatch-solarized-light-accent: #9a3911;
+  --theme-swatch-solarized-light-text: #3a4f56;
+  --theme-swatch-gray-dark-app: #2b2b2e;
+  --theme-swatch-gray-dark-sidebar: #252528;
+  --theme-swatch-gray-dark-accent: #ffa95a;
+  --theme-swatch-gray-dark-text: #ececee;
+  --theme-swatch-gray-light-app: #ebebed;
+  --theme-swatch-gray-light-sidebar: #e2e2e5;
+  --theme-swatch-gray-light-accent: #8a3900;
+  --theme-swatch-gray-light-text: #1d1d20;
+  --theme-swatch-blue-dark-app: #0f1724;
+  --theme-swatch-blue-dark-sidebar: #0b121d;
+  --theme-swatch-blue-dark-accent: #5baaff;
+  --theme-swatch-blue-dark-text: #e4ecf8;
+  --theme-swatch-blue-light-app: #f3f7fc;
+  --theme-swatch-blue-light-sidebar: #e8eff8;
+  --theme-swatch-blue-light-accent: #1c56ac;
+  --theme-swatch-blue-light-text: #0f223b;
+  --theme-swatch-phosphor-dark-app: #050a06;
+  --theme-swatch-phosphor-dark-sidebar: #030704;
+  --theme-swatch-phosphor-dark-accent: #00ff41;
+  --theme-swatch-phosphor-dark-text: #c8f5d0;
+}
+.app.th-light {
+  color-scheme: light;
+
+  /* Surfaces — apex-white through warm-tinted hovers. */
+  --bg-app: #ffffff;
+  --bg-sidebar: #f7f4ef;
+  --bg-panel: #fdfcfa;
+  --bg-panel-elevated: #ffffff;
+  --bg-panel-hover: #f2eee6;
+  --bg-row-active: #fff5e9;
+  --bg-input: #ffffff;
+
+  /* Borders — darker tints for visibility on light surfaces. */
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.18);
+
+  /* Text — near-black primary, progressively lighter for hierarchy. */
+  --text-primary: #1a1612;
+  --text-secondary: #524a40;
+  /* Warm neutral, same hue/saturation as the old #807870, darkened from
+     47% to 42% lightness. The old value cleared AA only against pure
+     white (4.34:1) and missed on every tinted surface it actually paints
+     on — 4.23:1 on --bg-panel (the six .context-grid dt thread-info
+     labels), 3.96:1 on the sidebar, 3.82:1 on a hovered row. Now 4.61:1
+     at worst, on the hover. */
+  --text-muted: #716a62;
+  --text-subtle: rgba(26, 22, 18, 0.43);
+
+  /* Accent — darker Tangerine variants for contrast on white. The three
+     derived accent-soft / -border / -shadow are color-mix() of --accent
+     in :root, so flipping the bases here is sufficient — no need to
+     redefine the derivatives.
+
+     Hue and saturation are held at the original values (25deg / 30deg,
+     fully saturated) so this stays the same tangerine; only lightness
+     moves. See the ramp-direction note in the block comment above.
+     Worst-case ratios: accent 4.60:1 and strong 4.75:1 against
+     --bg-panel-hover, the darkest flat surface. --accent-bright is floored
+     against the --accent-soft tint instead, at 4.61:1, because that is
+     where 34 of its rules put it; on flat surfaces it reads 5.43:1. White
+     --accent-on / --button-text on an --accent fill is 5.32:1. */
+  --accent: #b54a00;
+  --accent-strong: #b14900;
+  --accent-bright: #984b00;
+  /* Light foreground on the darker light-theme accent fill. */
+  --accent-on: #ffffff;
+  --focus-ring: var(--accent);
+
+  /* Light terminal chrome follows VS Code's readable light ANSI palette:
+     ANSI white is gray, not white-on-white. */
+  --terminal-bg: #ffffff;
+  --terminal-fg: #333333;
+  --terminal-cursor: #d96d00;
+  --terminal-cursor-accent: #ffffff;
+  --terminal-ansi-black: #000000;
+  --terminal-ansi-red: #cd3131;
+  --terminal-ansi-green: #107c10;
+  --terminal-ansi-yellow: #949800;
+  --terminal-ansi-blue: #0451a5;
+  --terminal-ansi-magenta: #bc05bc;
+  --terminal-ansi-cyan: #0598bc;
+  --terminal-ansi-white: #555555;
+  --terminal-ansi-bright-black: #666666;
+  --terminal-ansi-bright-red: #cd3131;
+  --terminal-ansi-bright-green: #14ce14;
+  --terminal-ansi-bright-yellow: #b5ba00;
+  --terminal-ansi-bright-blue: #0451a5;
+  --terminal-ansi-bright-magenta: #bc05bc;
+  --terminal-ansi-bright-cyan: #0598bc;
+  --terminal-ansi-bright-white: #a5a5a5;
+
+  /* Semantic — darker bases for contrast. */
+  --danger-soft: rgba(138, 31, 18, 0.12);
+  --danger-border: rgba(138, 31, 18, 0.28);
+  --danger-text: #8a1f12;
+  --success-soft: rgba(46, 110, 64, 0.14);
+  --success-text: #1a5c2e;
+  --success-border: rgba(46, 110, 64, 0.28);
+  --info-soft: rgba(54, 102, 165, 0.12);
+  --info-border: rgba(54, 102, 165, 0.24);
+  --info-text: #1a4f8a;
+
+  /* Status indicators — darker for visibility on light. */
+  --status-ok: #2c7b3b;
+  --status-warning: #a66900;
+  --status-suspended: #6b6660;
+  --status-error: #a64528;
+  --context-moon-umbra: var(--text-primary);
+  --usage-series-1: var(--accent);
+  --usage-series-2: #2f64a8;
+  --usage-series-3: #11806f;
+  --usage-series-4: #7250b0;
+  --usage-series-5: #8a6d12;
+  --usage-series-other: color-mix(in srgb, var(--text-muted) 55%, transparent);
+
+  /* A verdict is a figure the operator reads, not an 8px pip, and
+     --status-warning is 4.0:1 on the rail card here. This amber is 5.0:1.
+     The other savings tokens follow their base tokens into this theme. */
+  --savings-over: #925a00;
+  /* The same amber for any warning read as text: 4.7:1 on the warning chip,
+     where --status-warning is 3.8:1. */
+  --status-warning-text: #925a00;
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
+
+  /* Button text on accent flips: white reads better on the darker
+     light-theme accent (vs. near-black on the brighter dark-theme one). */
+  --button-text: #ffffff;
+
+  /* Lighter drop-shadow on light surface (the dark theme's 42% is too
+     heavy against white). */
+  --shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.18);
+
+  /* Floating Star Map cards on white: the strong border already separates
+     card from sky and card from card, so no glow, and the dark ring drops
+     to a hairline so it does not read as a drawn outline. */
+  --star-map-float-border: var(--border-strong);
+  --star-map-float-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 4%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--shadow-base) 10%, transparent),
+    0 18px 48px color-mix(in srgb, var(--shadow-base) 18%, transparent);
+
+  /* Light-surface drop shadows need much lower alpha than dark-surface
+     ones — at the dark-theme values (32 / 40 / 58%) on white, the soft
+     blur reads as a hard rectangular slab behind the card and visually
+     overrides the card's own rounded corners. Approximately matches
+     the shadow-popover ratio (dark 0.42 → light 0.18). The four
+     --shadow-tint-* tokens cascade through every popover, drag-image,
+     and modal scrim in the renderer, so getting these right per theme
+     is what makes elevation read correctly on both. */
+  --shadow-tint-faint: color-mix(in srgb, var(--shadow-base) 8%, transparent);
+  --shadow-tint-soft: color-mix(in srgb, var(--shadow-base) 14%, transparent);
+  --shadow-tint-medium: color-mix(in srgb, var(--shadow-base) 17%, transparent);
+  --shadow-tint-strong: color-mix(in srgb, var(--shadow-base) 22%, transparent);
+
+  /* Modal scrims also need to be lighter on white — at the dark-theme
+     alphas (22 / 62 / 88%) they obliterate the underlying surface
+     instead of dimming it. */
+  --scrim-subtle: color-mix(in srgb, var(--shadow-base) 10%, transparent);
+  --scrim-strong: color-mix(in srgb, var(--shadow-base) 32%, transparent);
+  --scrim-opaque: color-mix(in srgb, var(--shadow-base) 55%, transparent);
+
+  /* Danger base override — darker for light theme. */
+  --danger-base: #8a1f12;
+
+  /* One-off accent colors — darker variants for light surface. */
+  --info-teal: #089993;
+  --brand-purple: #6a4ba8;
+  --danger-text-light: #b03517;
+}
+
+.app .button:focus, .app .thread-row:focus, .app .transcript-activity__toggle:focus, .app .composer__select:focus, .app .composer__review-input:focus, .app .composer__review-option:focus, .app .composer__attachment-remove:focus, .app .composer-dropdown__button:focus, .app .composer-dropdown__option:focus, .app .model-settings__pill:focus, .app .button:focus-visible, .app .thread-row:focus-visible, .app .transcript-activity__toggle:focus-visible, .app .composer__select:focus-visible, .app .composer__review-input:focus-visible, .app .composer__review-option:focus-visible, .app .composer__checkbox input:focus-visible, .app .composer__attachment-remove:focus-visible, .app .composer-dropdown__button:focus-visible, .app .composer-dropdown__option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.app .composer__setup .composer__pending-controls > .model-settings {
+  flex: 0 1 auto;
+  min-width: var(--composer-row-floor, 0px);
+}
+
+.app .composer__setup .model-settings__pill {
+  overflow: hidden;
+}
+.app .composer__setup .model-settings__pill-provider {
+  flex: 0 0.1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app .model-settings {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 300px;
+}
+
+.app .model-settings__pill {
+  display: inline-flex;
+  max-width: 100%;
+  min-height: 26px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.app .model-settings__pill:hover:not(:disabled), .app .model-settings__pill:focus-visible, .app .model-settings--open .model-settings__pill {
+  border-color: var(--accent-border);
+  background: var(--bg-panel-hover);
+}
+
+.app .model-settings__pill:disabled {
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+.app .model-settings__pill-provider {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.app .model-settings__pill-sep {
+  flex: none;
+  color: var(--text-muted);
+}
+.app .model-settings__pill-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app .model-settings__pill-effort {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+}
+
+.app .model-settings__pill:hover:not(:disabled) .model-settings__pill-effort, .app .model-settings--open .model-settings__pill-effort {
+  color: var(--text-primary);
+}
+.app .model-settings__pill-effort.is-persistent, .app .model-settings__pill:hover:not(:disabled) .model-settings__pill-effort.is-persistent, .app .model-settings--open .model-settings__pill-effort.is-persistent {
+  color: var(--accent-bright);
+}
+
+.app .model-settings__pill-bolt {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--accent);
+}
+
+.app .model-settings__pill-bolt svg {
+  fill: currentColor;
+  stroke: none;
+}
+
+.app .model-settings__pill-bolt svg:where(:not(:first-child)) {
+  margin-left: -5px;
+}
+
+.app .model-settings__pill-chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.app .model-settings__meter {
+  display: inline-flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 1.5px;
+  height: 11px;
+}
+
+.app .model-settings__meter i {
+  width: 3px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+
+.app .model-settings__meter i.is-on {
+  background: currentColor;
+}
+
+.app .model-settings__pill:hover:not(:disabled) .model-settings__meter i.is-on, .app .model-settings--open .model-settings__meter i.is-on {
+  background: var(--accent);
+}
+.app .model-settings__meter--default i {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.app .model-settings--card {
+  max-width: 100%;
+}
+
+.app .model-settings--card .model-settings__pill {
+  min-height: 22px;
+  gap: 6px;
+  padding: 0 7px 0 9px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.app .model-settings--card .model-settings__meter {
+  height: 10px;
+}
+
+.app .model-settings--changed .model-settings__pill {
+  border-color: var(--accent-border);
+}
+
+.app .model-settings--setting {
+  max-width: 100%;
+}
+
+.app .model-settings--setting .model-settings__pill {
+  min-height: 30px;
+  padding: 0 10px 0 12px;
+  border-color: var(--border-strong);
+}
+
+.app .model-settings__panel {
+  position: absolute;
+  z-index: 30;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 344px;
+  max-width: calc(100vw - 16px);
+  max-height: min(560px, calc(100dvh - 96px));
+  box-sizing: border-box;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  white-space: normal;
+}
+
+.app .model-settings__panel--rail {
+  width: 512px;
+}
+.app .model-settings__panel--below {
+  position: fixed;
+  z-index: 150;
+  bottom: auto;
+}
+.app .model-settings__grid {
+  display: grid;
+  height: 320px;
+  grid-template-columns: 156px minmax(0, 1fr);
+}
+
+.app .model-settings__rail {
+  min-width: 0;
+  min-height: 0;
+  padding-right: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--border-subtle);
+  scrollbar-width: thin;
+}
+
+.app .model-settings__main {
+  min-width: 0;
+}
+
+.app .model-settings__grid .model-settings__main {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  padding-left: 8px;
+}
+
+.app .model-settings__grid .model-settings__section {
+  flex: none;
+}
+
+.app .model-settings__grid .model-settings__models {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.app .model-settings__quick {
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.app .model-settings__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.app .model-settings__head-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app .model-settings__head-note {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.app .model-settings__label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px 3px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.app .model-settings__label-value {
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+.app .model-settings__label-value.is-level {
+  color: var(--accent-bright);
+}
+
+.app .model-settings__section + .model-settings__section {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.app .model-settings__group {
+  margin-top: 4px;
+  padding-top: 2px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.app .model-settings__option, .app .model-settings__disclosure {
+  display: flex;
+  width: 100%;
+  min-height: 30px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.3;
+  text-align: left;
+}
+
+.app .model-settings__option[aria-selected="true"] {
+  background: var(--bg-row-active);
+}
+
+.app .model-settings__rail .model-settings__option[aria-selected="true"] {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.app .model-settings__rail-recent .model-settings__check {
+  color: var(--text-muted);
+}
+
+.app .model-settings__rail-recent.is-on {
+  background: var(--bg-row-active);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.app .model-settings__rail-recent.is-on .model-settings__check {
+  color: var(--accent);
+}
+
+.app .model-settings__rail--recent .model-settings__option[aria-selected="true"] {
+  background: transparent;
+  box-shadow: none;
+}
+
+.app .model-settings__recent {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.app .model-settings__option:hover:not([aria-disabled="true"]):not([aria-selected="true"]), .app .model-settings__option:focus-visible:not([aria-disabled="true"]):not([aria-selected="true"]), .app .model-settings__disclosure:hover, .app .model-settings__disclosure:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.app .model-settings__rail .model-settings__rail-recent.is-on:hover, .app .model-settings__rail .model-settings__rail-recent.is-on:focus-visible {
+  background: var(--bg-row-active);
+  color: var(--text-primary);
+}
+
+.app .model-settings__option:focus-visible, .app .model-settings__context-chip:focus-visible, .app .model-settings__disclosure:focus-visible, .app .model-settings__reset:focus-visible, .app .model-settings__effort-default:focus-visible, .app .model-settings__speed-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.app .model-settings__option-pair {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-radius: 6px;
+}
+
+.app .model-settings__option-pair.is-selected {
+  background: var(--bg-row-active);
+}
+
+.app .model-settings__option--paired-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 2px;
+}
+
+.app .model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"], .app .model-settings__option-pair .model-settings__option--paired-main:hover:not([aria-disabled="true"]), .app .model-settings__option-pair .model-settings__option--paired-main:focus-visible:not([aria-disabled="true"]) {
+  background: transparent;
+}
+.app .model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:hover:not([aria-disabled="true"])), .app .model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:focus-visible:not([aria-disabled="true"])) {
+  background: var(--accent-soft);
+}
+
+.app .model-settings__context-chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  cursor: pointer;
+}
+.app .model-settings__context-chip.is-lit {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.app .model-settings__context-chip:hover:not([aria-disabled="true"]), .app .model-settings__context-chip:focus-visible:not([aria-disabled="true"]), .app .model-settings__option-pair:has(> .model-settings__option--paired-main:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit, .app .model-settings__context-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.app .model-settings__context-chip.is-active {
+  font-weight: 600;
+}
+.app .model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:hover), .app .model-settings__option-pair:has(> .model-settings__context-chip:focus-visible:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:focus-visible) {
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.app .model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:hover), .app .model-settings__option-pair:has(> .model-settings__context-chip:focus-visible:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:focus-visible) {
+  border-color: var(--accent-border);
+  background: transparent;
+}
+
+.app .model-settings__context-chip[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.app .model-settings__option[aria-disabled="true"] {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.app .model-settings__disclosure {
+  color: var(--text-secondary);
+}
+
+.app .model-settings__disclosure-mark {
+  display: inline-flex;
+  margin-left: auto;
+  color: var(--text-muted);
+  transition: transform 120ms ease;
+}
+
+.app .model-settings__disclosure-mark.is-open {
+  transform: rotate(90deg);
+}
+
+.app .model-settings__check {
+  display: inline-grid;
+  width: 14px;
+  flex: 0 0 14px;
+  place-items: center;
+  color: var(--accent-bright);
+}
+
+.app .model-settings__option-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.app .model-settings__option-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.app .model-settings__option-description {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.app .model-settings__option:hover:not([aria-disabled="true"]) .model-settings__option-description, .app .model-settings__option:focus-visible:not([aria-disabled="true"]) .model-settings__option-description {
+  color: var(--text-secondary);
+}
+
+.app .model-settings__separator {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border-subtle);
+}
+
+.app .model-settings__effort-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 10px 8px;
+}
+
+.app .model-settings__effort-default {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+}
+
+.app .model-settings__effort-default.is-on {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.app .model-settings__effort-default:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.app .model-settings__persistent {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px 8px;
+}
+
+.app .model-settings__persistent-toggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 9px 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+}
+
+.app .model-settings__persistent-toggle:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.app .model-settings__persistent-toggle.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.app .model-settings__persistent-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.app .model-settings__persistent-toggle:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.app .model-settings__persistent-switch {
+  position: relative;
+  width: 20px;
+  height: 12px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.app .model-settings__persistent-switch::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  content: "";
+  transition: transform 120ms ease;
+}
+
+.app .model-settings__persistent-toggle.is-on .model-settings__persistent-switch {
+  background: var(--accent);
+}
+
+.app .model-settings__persistent-toggle.is-on .model-settings__persistent-switch::before {
+  transform: translateX(8px);
+}
+
+.app .model-settings__persistent-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.app .model-settings__effort-bar {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.app .stepped-bar__track {
+  display: grid;
+  gap: 3px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 7px 0;
+  border-radius: 6px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.app .stepped-bar__track:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.app .stepped-bar__track[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.app .stepped-bar__stop {
+  border-radius: 2px;
+  background: var(--border-strong);
+  transition: background-color 80ms ease;
+}
+
+.app .stepped-bar__stop.is-on {
+  background: var(--accent);
+}
+
+.app .stepped-bar__stop.is-hover {
+  background: var(--accent-border);
+}
+
+.app .stepped-bar__track.is-unset .stepped-bar__stop {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.app .stepped-bar__ticks {
+  display: grid;
+  gap: 3px;
+}
+
+.app .stepped-bar__tick {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.3;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.app .stepped-bar__tick.is-on {
+  color: var(--accent-bright);
+  font-weight: 700;
+}
+.app .stepped-bar__track.is-hot .stepped-bar__stop.is-on {
+  background: var(--accent);
+}
+.app .stepped-bar__track .stepped-bar__stop.is-disabled {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  cursor: not-allowed;
+}
+.app button.stepped-bar__tick {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  cursor: help;
+}
+
+.app .stepped-bar__tick--disabled {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+
+.app button.stepped-bar__tick:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.app .model-settings__speed {
+  display: flex;
+  gap: 4px;
+  padding: 2px 10px 8px;
+}
+
+.app .model-settings__speed-option {
+  display: inline-flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+}
+
+.app .model-settings__speed-option svg {
+  fill: currentColor;
+  stroke: none;
+}
+
+.app .model-settings__speed-option svg:where(:not(:first-child)) {
+  margin-left: -5px;
+}
+
+.app .model-settings__speed-option:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.app .model-settings__speed-option.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.app .model-settings__speed-option:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.app .model-settings__note {
+  margin: 0;
+  padding: 0 10px 6px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.app .model-settings__reset {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px 10px 4px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+.app .model-settings__reset:hover:not(.model-settings__reset--current) {
+  color: var(--accent-bright);
+}
+
+.app .model-settings__reset--current {
+  margin-bottom: 0;
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.app .model-settings__reset--current .model-settings__reset-detail {
+  color: var(--text-secondary);
+}
+
+.app .model-settings__reset-mark {
+  color: var(--text-muted);
+}
+
+.app .model-settings__reset-detail {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+.app .model-settings__label-value--muted {
+  color: var(--text-muted);
+  font-weight: var(--font-weight-medium);
+}
+
+.app .model-settings__quick-summary {
+  display: inline-flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.app .model-settings__quick-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app .model-settings__quick-summary .model-settings__meter {
+  height: 9px;
+}
+
+.app .model-settings__quick-detail {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.app .model-settings__option:hover .model-settings__quick-detail, .app .model-settings__option:focus-visible .model-settings__quick-detail {
+  color: var(--text-secondary);
+}
+
+.app .model-settings__footnote {
+  margin: 4px 0 0;
+  padding: 7px 10px 2px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.app .access-picker__level .stepped-bar__stop.is-on {
+  background: var(--text-secondary);
+}
+
+.app .access-picker__level .stepped-bar__track.is-hot .stepped-bar__stop.is-on {
+  background: var(--accent);
+}
+
+.app .access-picker__level .stepped-bar__stop.is-hover {
+  background: var(--border-subtle);
+  box-shadow: inset 0 0 0 1px var(--text-muted);
+}
+.app .access-picker__level .stepped-bar__track .stepped-bar__stop.is-disabled:is(.is-on, .app .is-hover) {
+  background: transparent;
+}
+
+.app .composer__review-reviewer-chips > .model-settings {
+  max-width: min(300px, 100%);
+}

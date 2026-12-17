@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Daybreak Model Picker UX Review</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="./daybreak-app.css" />
+<link rel="stylesheet" href="./daybreak-review.css" />
+</head>
+<body>
+<div class="app page-root" id="root">
+<main class="page" data-screen-label="Daybreak model picker review">
+  <div class="topbar">
+    <p class="eyebrow">PwrAgent · Composer · Model settings · Codex Cyber access</p>
+    <div class="theme-toggle" role="group" aria-label="Theme">
+      <button type="button" data-theme-pick="dark" aria-pressed="true">Dark</button>
+      <button type="button" data-theme-pick="light" aria-pressed="false">Light</button>
+    </div>
+  </div>
+  <h1>Daybreak Blue in the model picker</h1>
+  <p class="lede">
+    Codex now reports, for each model, which Cyber access programs this account may request: Standard,
+    Daybreak Blue or Daybreak Red. A program is requested per turn, so PwrAgent keeps the choice on the thread
+    and sends it with every turn. This review adds a Cyber access control to the model picker. It also helps you
+    find the models that run Daybreak Blue, including those under Other. While Daybreak is on, every view of the
+    thread shows it. Three cases are drawn in full: a current model that runs only Standard, Daybreak Blue on,
+    and a thread left on the <code>-latest</code> alias that retires on Dec 18. Picking a model never turns
+    Daybreak on by itself. It turns on only from the control or from a button that says so. The frames use the
+    as-built picker CSS at true size. Model names are from the catalog; everything else is made up.
+  </p>
+  <p class="lede">
+    <b>Revision, Dec 17.</b> When the account can&rsquo;t use Daybreak now (not enrolled, unavailable, or not answered
+    yet), or the thread&rsquo;s model runs only Standard, the picker is the ordinary one with no hint of Daybreak.
+    A refresh that says access is gone deletes the saved program in the same write, so a hidden setting never stays
+    in effect. Rules 5, 6 and 8 changed and rule 9 is new; Case A and section 07 are redrawn, and every plain frame is
+    scanned for disclosure. The <b>Daybreak Toggle UX Review</b>, section 02, applies the same rule to the current toggle design.
+  </p>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">01</span><h2>What Codex reports</h2>
+    <p class="body"><code>model/list</code> gives each model <code>availableAccessPrograms.cyber</code> and a <code>daybreakAvailability</code>. <code>turn/start</code> takes <code>cyberAccessProgram</code>; omitting it keeps automatic behaviour, and asking does not grant access. The table shows this account&rsquo;s catalog and where the current menu rule places each model.</p></div>
+  <div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>Model</th><th>Programs</th><th>Daybreak</th><th>Menu today</th><th>Proposed</th></tr></thead>
+    <tbody>
+      <tr><td class="nowrap"><b>GPT-6.3-Astra</b>, GPT-6.2-Sol, GPT-6.1-Terra</td><td class="no">Standard</td><td class="no">unavailableForModel</td><td>Main list</td><td>Unchanged. Tagged &ldquo;Standard only&rdquo; while Blue is on.</td></tr>
+      <tr><td class="nowrap"><b>GPT-6-Luna</b></td><td class="yes">Standard, Blue</td><td class="yes">available</td><td>Main list</td><td>Tagged <b>Blue</b>. The first suggestion.</td></tr>
+      <tr><td class="nowrap">GPT-6.2-Astra, GPT-6.1-Sol, GPT-6-Astra</td><td class="no">Standard</td><td class="no">unavailableForModel</td><td>Other</td><td>Unchanged.</td></tr>
+      <tr><td class="nowrap"><b>GPT-6-Sol</b>, GPT-5.6-Sol, GPT-5.6-Terra, GPT-5.6-Luna</td><td class="yes">Standard, Blue</td><td class="yes">available</td><td>Other</td><td>Tagged <b>Blue</b>. The Other row counts them, and the suggestions name them.</td></tr>
+      <tr><td class="nowrap"><b>Daybreak Blue Latest</b> <span class="no">(gpt-daybreak-blue-latest)</span></td><td class="yes">Blue only</td><td class="yes">available</td><td>Main list (the menu rule doesn&rsquo;t recognise it)</td><td class="warn">Listed only while it is a thread&rsquo;s current model. Retires Dec 18.</td></tr>
+      <tr><td class="nowrap">Any model, account not enrolled, unavailable or not answered</td><td class="no">any</td><td class="no">anything but available</td><td>Main list</td><td>Unchanged and plain: no section, tags or hint (rule 5).</td></tr>
+      <tr><td class="nowrap">Any model</td><td class="no">Daybreak Red</td><td colspan="3">Offered by no model on this account. The control adds a Red option only when some model in the catalog offers it.</td></tr>
+    </tbody>
+  </table></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">02</span><h2>Rules</h2></div>
+  <div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>#</th><th>Rule</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><b>Opt in on purpose.</b> Daybreak turns on only from the Cyber access control, or from a suggestion that says &ldquo;GPT-6-Luna with Daybreak Blue&rdquo;. Picking a model row never turns it on.</td><td>The program changes what the model will do, so it must never come along with a model choice by accident.</td></tr>
+      <tr><td>2</td><td><b>Opt out loudly.</b> If Blue is on and you pick a model that runs only Standard, the model changes, Blue turns off, and the picker shows <i>Daybreak Blue is off</i> with an <b>Undo</b> button.</td><td>The model is what you asked for. A program the model cannot run should not block it, but it must not drop silently either.</td></tr>
+      <tr><td>3</td><td><b>Keep it on the thread.</b> The choice is saved per thread and sent as <code>cyberAccessProgram</code> on every <code>turn/start</code>, including queued turns and turns that continue a goal.</td><td>Codex reads the field per turn. Leaving it off one turn would quietly change the program.</td></tr>
+      <tr><td>4</td><td><b>Show it everywhere the thread shows.</b> While Blue is on, the composer pill carries a Blue segment and the thread title strip a chip. The sidebar row gets a sunrise mark, and the transcript marks the turn where the program changed.</td><td>You need to see the mode from the transcript, from the sidebar and from a peer window.</td></tr>
+      <tr><td>5</td><td><b>Hide what can&rsquo;t be chosen.</b> When the account can&rsquo;t use Daybreak now (not enrolled, unavailable, or not answered yet) or the current model runs only Standard, there is no Cyber access section, no row tags, no Other hint, and nothing in the pill, title strip, sidebar, tooltips or accessible names. Nothing is reserved for them. The picker matches an account that has never heard of Daybreak.</td><td>A locked or explained option discloses the program to accounts that can&rsquo;t use it, and is noise on a model that can&rsquo;t run it. An enrolled user finds Blue by picking a model that runs it.</td></tr>
+      <tr><td>6</td><td><b>Drop a stale setting; never hide it.</b> When a catalog refresh says the saved program is no longer available for this account or model, PwrAgent deletes it in the same write. The next turn omits <code>cyberAccessProgram</code>. There is no banner, chip or transcript marker. While availability hasn&rsquo;t answered, the setting is kept but hidden and not sent, and Send waits in the ordinary &ldquo;Loading models&rdquo; state.</td><td>A hidden setting that still shaped turns would be a silent mode; a banner would disclose the program.</td></tr>
+      <tr><td>7</td><td><b>Retire the alias openly.</b> A thread on <code>gpt-daybreak-*-latest</code> gets a warning banner before the date, offering named Blue models. After the date Send is blocked until a model is chosen. The alias is never offered for a new pick.</td><td>The alias stops working on Dec 18. Named models keep Blue.</td></tr>
+      <tr><td>8</td><td><b>Show the control only when it does something.</b> Cyber access appears only when availability is <code>available</code> and the current model offers more than Standard.</td><td>Most accounts never need it, and the panel has no room for a control that does nothing.</td></tr>
+      <tr><td>9</td><td><b>Sent only when shown.</b> A turn carries <code>cyberAccessProgram</code> exactly when the control is visible and set to a program. A program never reaches <code>turn/start</code> from a picker that doesn&rsquo;t show it.</td><td>One check covers queued turns, goal continuations and refreshes.</td></tr>
+    </tbody>
+  </table></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">03</span><h2>Try it</h2>
+    <p class="body">A working prototype of rules 1&ndash;9. Pick a starting case, open the pill, change models and the Cyber access control, and send. In the last case, the review buttons under the composer stand in for a catalog refresh. The transcript marks each turn where the program changes. Every change is listed under the composer.</p></div>
+  <div class="scenarios" role="group" aria-label="Starting case" id="scenarios">
+    <button type="button" data-scenario="unsupported">GPT-6.3-Astra (Standard only, plain)</button>
+    <button type="button" data-scenario="enabled">Blue on · GPT-6-Luna</button>
+    <button type="button" data-scenario="stale">Alias · Dec 14</button>
+    <button type="button" data-scenario="retired">Alias · Dec 19</button>
+    <button type="button" data-scenario="enrollment">Not enrolled (plain)</button>
+    <button type="button" data-scenario="lost">Blue on, then access refreshed</button>
+  </div>
+  <div class="frame live" id="live"></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">04</span><h2>Case A &middot; the current model runs only Standard</h2>
+    <p class="body">The thread is on GPT-6.3-Astra and the account is enrolled. Because the model runs only Standard, the picker is the ordinary one: Model, then Effort, with no Cyber access section, no row tags and no hint on Other. It is the same markup an account without Daybreak gets. Picking a model that runs Blue brings the section in, right after Model, with Standard selected.</p></div>
+  <div class="frames">
+    <div><p class="cap"><b>Plain</b> · at rest</p><div class="frame" data-frame="a-rest" data-scan></div>
+      <p class="note">No dashed option, no lock, no note and no gap where the section was. The pill reads model and effort only.</p></div>
+    <div><p class="cap"><b>Plain</b> · Other, opened</p><div class="frame" data-frame="a-other" data-scan></div>
+      <p class="note">Rows that run Blue look like the rest while the current model runs only Standard. The Other row has no count.</p></div>
+  </div>
+  <div class="frames" style="margin-top:22px">
+    <div><p class="cap"><b>Picked</b> GPT-6-Luna</p><div class="frame" data-frame="a-found"></div>
+      <p class="note">The section appears because this model runs Blue and the account may use it. It opens on Standard: picking a model never turns Blue on (rule 1). Rows that run Blue now carry the tag, and the Other row counts them.</p></div>
+  </div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">05</span><h2>Case B &middot; Daybreak Blue is on</h2>
+    <p class="body">The thread is on GPT-6-Luna with Daybreak Blue. Blue is the one colour that means this mode: <code>--info-*</code> tokens with a sunrise glyph and the word, so neither the orange selection accent nor an error red is confused for it. Four places show it, and none of them is a banner. A mode that is working as chosen needs no alarm.</p></div>
+  <div class="frames">
+    <div><p class="cap"><b>Picker</b> · Blue on</p><div class="frame" data-frame="b-open"></div>
+      <p class="note">The label reads <b>Daybreak Blue</b>. One plain line says the choice applies to every turn. While Blue is on, rows that can&rsquo;t run it say <b>Standard only</b>, so a switch never comes as a surprise.</p></div>
+    <div><p class="cap"><b>Picked</b> a Standard-only model</p><div class="frame" data-frame="b-off"></div>
+      <p class="note">The status line is <code>role="status"</code>. <b>Undo</b> restores both the model and Daybreak Blue. The status line clears on the next change or when the panel closes.</p></div>
+  </div>
+  <div class="frames frames--3" style="margin-top:22px">
+    <div><p class="cap">Thread title strip &amp; transcript</p><div class="frame" data-frame="b-thread"></div></div>
+    <div><p class="cap">Composer pill, closed</p><div class="frame" data-frame="b-pill"></div>
+      <p class="note">The pill keeps its blue rim. Its segment reads <b>Blue</b>. The pill&rsquo;s accessible name ends &ldquo;Daybreak Blue on&rdquo;.</p></div>
+    <div><p class="cap">Sidebar</p><div class="frame" data-frame="b-sidebar"></div>
+      <p class="note">The mark is <code>aria-label="Daybreak Blue on"</code>. Threads in Standard carry nothing.</p></div>
+  </div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">06</span><h2>Case C &middot; the stale alias</h2>
+    <p class="body">The thread runs <code>gpt-daybreak-blue-latest</code>, shown as Daybreak Blue Latest, which retires Dec 18. This is the one Daybreak state that needs a banner, because it needs a choice. The banner offers the named Blue models, and one click moves the thread there and keeps Blue on. Once the date passes, Send is blocked until you choose a model.</p></div>
+  <div class="frames">
+    <div><p class="cap"><b>Dec 14</b> · retires in 4 days</p><div class="frame" data-frame="c-stale"></div></div>
+    <div><p class="cap"><b>Dec 14</b> · picker open</p><div class="frame" data-frame="c-open"></div>
+      <p class="note">The alias stays listed because it is this thread&rsquo;s model. It is tagged <b>Retires Dec 18</b> in warning tone. Standard is <code>aria-disabled</code>, because the alias runs only Blue. Any other thread&rsquo;s picker leaves the alias out.</p></div>
+  </div>
+  <div class="frames" style="margin-top:22px">
+    <div><p class="cap"><b>Dec 19</b> · retired, Send blocked</p><div class="frame" data-frame="c-retired"></div>
+      <p class="note">Send is <code>aria-disabled</code> and keeps focus. Its description is the banner text. A draft written now is kept, and it sends once you choose a model.</p></div>
+  </div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">07</span><h2>Other states</h2></div>
+  <div class="frames">
+    <div><p class="cap"><b>Plain</b> · not enrolled, unavailable or unknown</p><div class="frame" data-frame="d-enroll" data-scan></div>
+      <p class="note">The thread is on GPT-6-Luna, which runs Blue, but <code>daybreakAvailability</code> isn&rsquo;t <code>available</code>. Nothing says so: no section, tags, lock, link or Other count.</p></div>
+    <div><p class="cap"><b>Plain</b> · access revoked with Blue saved</p><div class="frame" data-frame="d-lost" data-scan></div>
+      <p class="note">The refresh said Blue is no longer available, so the saved program was deleted in the same write. The next turn omits <code>cyberAccessProgram</code>. No banner, chip or marker. If the account enrols again, the thread starts at Standard.</p></div>
+  </div>
+  <div class="frames" style="margin-top:22px">
+    <div><p class="cap"><b>Plain</b> · access not answered yet, Blue saved</p><div class="frame" data-frame="d-unknown" data-scan></div>
+      <p class="note">The setting is kept but hidden and not sent. Send waits in the ordinary loading state until the catalog answers, then the frame beside this one or Case B applies. A hidden program never rides along on a turn (rule 9).</p></div>
+    <div><p class="cap">If a model offers Daybreak Red</p><div class="frame" data-frame="d-red"></div>
+      <p class="note">Not offered on this account. A third option appears only when the catalog has Red. It uses the danger tokens with the same glyph, and its note says what Red is for. Red needs the same explicit choice.</p></div>
+  </div>
+  <p class="note" id="audit" role="status"></p>
+  <div class="frames" style="margin-top:22px">
+    <div><p class="cap">New thread · provider rail</p><div class="frame" data-frame="d-rail"></div>
+      <p class="note">The same section in the 512&nbsp;px rail panel. The grid stays 320&nbsp;px tall (the dashed line). Cyber access is <code>flex: none</code>, so it takes its height from the model list, which scrolls.</p></div>
+  </div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">08</span><h2>Both themes</h2>
+    <p class="body">The key frames in the light theme, beside the page&rsquo;s own theme. Light <code>--info-text</code> is #1a4f8a on white (8.6:1), and light warning text is <code>--status-warning-text</code>.</p></div>
+  <div class="frames">
+    <div><p class="cap">Light · Blue on</p><div class="frame frame--light app th-light" data-frame="b-open"></div></div>
+    <div><p class="cap">Light · alias, Dec 14</p><div class="frame frame--light app th-light" data-frame="c-stale"></div></div>
+  </div>
+  <div class="frames" style="margin-top:22px">
+    <div><p class="cap">Light · title strip &amp; transcript</p><div class="frame frame--light app th-light" data-frame="b-thread"></div></div>
+    <div><p class="cap">Light · <b>Plain</b> · Case A at rest</p><div class="frame frame--light app th-light" data-frame="a-rest" data-scan></div></div>
+  </div>
+  <div class="frames" style="margin-top:22px">
+    <div><p class="cap">Light · <b>Plain</b> · not enrolled</p><div class="frame frame--light app th-light" data-frame="d-enroll" data-scan></div></div>
+    <div><p class="cap">Light · <b>Plain</b> · not answered yet</p><div class="frame frame--light app th-light" data-frame="d-unknown" data-scan></div></div>
+  </div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">09</span><h2>Build map</h2></div>
+  <div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>Piece</th><th>Where</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><b>Catalog field</b></td><td class="nowrap">shared <code>BackendModelOption</code></td><td>Add <code>cyberAccessPrograms?: CyberAccessProgram[]</code> and <code>daybreakAvailability?</code>, mapped from <code>availableAccessPrograms</code> in the Codex client. Leave both absent for other backends.</td></tr>
+      <tr><td><b>Thread setting</b></td><td class="nowrap">thread model settings</td><td><code>cyberAccessProgram?: "daybreakBlue" | "daybreakRed" | "standard"</code>. Leave it unset for threads that never chose. Send it on every <code>turn/start</code> while it is set, and omit it when unset.</td></tr>
+      <tr><td><b>Picker section</b></td><td class="nowrap"><code>ModelSettingsPicker</code></td><td>One selector, <code>daybreakVisible</code>: availability is <code>available</code> and the current model lists a program besides Standard. Render <code>AccessSection</code> after <code>ModelSection</code> only when it is true; otherwise render nothing and reserve nothing. A radiogroup copied from <code>SpeedSection</code> (arrow keys, roving tabindex). The new classes are in PART&nbsp;1 of <code>daybreak-review.css</code>.</td></tr>
+      <tr><td><b>Row tags</b></td><td class="nowrap"><code>toModelChoices</code></td><td>Add an optional <code>trailing</code> node to a choice. The Other disclosure takes a <code>hint</code>. Both only while <code>daybreakVisible</code>.</td></tr>
+      <tr><td><b>Menu rule</b></td><td class="nowrap"><code>splitModelMenuOptions</code></td><td>Drop <code>gpt-daybreak-*-latest</code> unless it is the thread&rsquo;s current model; then list it under Other. Keep the retirement date in one shared table.</td></tr>
+      <tr><td><b>Indicators</b></td><td class="nowrap">pill, title strip, sidebar row, transcript</td><td>All of them read the thread setting, the one source of truth, which also reaches peers through thread state, through <code>daybreakVisible</code>. When it is false they render nothing, accessible names and tooltips included.</td></tr>
+      <tr><td><b>Send gate</b></td><td class="nowrap">composer send path</td><td>Block Send only for a retired alias. When a refresh says the saved program isn&rsquo;t available, delete it in the same write. While availability is unknown, keep it, don&rsquo;t send it, and hold Send in the ordinary loading state. Send the field only while <code>daybreakVisible</code> (rule 9). Queued sends check the same at dispatch.</td></tr>
+    </tbody>
+  </table></div>
+
+  <p class="footer">PwrAgent design review · Daybreak model picker · Frames use the as-built model picker CSS. The catalog follows Codex <code>model/list</code>; thread titles and messages are made up. Plain frames are scanned for disclosure on load.</p>
+</main>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------- glyphs (decorative; every use sits beside a word) ----------
+  const svg = (size, body, sw = 1.6) => `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
+  const SUN = (s = 12) => svg(s, '<path d="M1.5 12.5h13"/><path d="M4.5 12.5a3.5 3.5 0 0 1 7 0"/><path d="M8 3.2v2.1M2.9 6.4l1.4 1.2M13.1 6.4l-1.4 1.2"/>');
+  const LOCK = (s = 12) => svg(s, '<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>');
+  const WARN = (s = 13) => svg(s, '<path d="M8 2.2l6.3 11.3H1.7z"/><path d="M8 6.6v3.1M8 11.6v.1"/>');
+  const CHECK = svg(12, '<path d="M3 8.5l3.2 3L13 4.5"/>', 2);
+  const CHEV_R = svg(12, '<path d="M6 3.5 10.5 8 6 12.5"/>');
+  const CHEV_D = svg(12, '<path d="M4 6l4 4 4-4"/>');
+  const PLUS = svg(13, '<path d="M8 3v10M3 8h10"/>');
+  const UP = svg(14, '<path d="M8 13V3.5M3.8 7.5 8 3.3l4.2 4.2"/>', 1.9);
+  const EXT = svg(11, '<path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9"/>');
+
+  // ---------- catalog (from Codex model/list on a Blue-capable account) ----------
+  const BLUE = "daybreakBlue", RED = "daybreakRed", STD = "standard";
+  const CATALOG = [
+    { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", group: "primary", programs: [STD] },
+    { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", group: "primary", programs: [STD] },
+    { id: "gpt-6.1-terra", label: "GPT-6.1-Terra", group: "primary", programs: [STD] },
+    { id: "gpt-6-luna", label: "GPT-6-Luna", group: "primary", programs: [STD, BLUE] },
+    { id: "gpt-6.2-astra", label: "GPT-6.2-Astra", group: "other", programs: [STD] },
+    { id: "gpt-6.1-sol", label: "GPT-6.1-Sol", group: "other", programs: [STD] },
+    { id: "gpt-6-astra", label: "GPT-6-Astra", group: "other", programs: [STD] },
+    { id: "gpt-6-sol", label: "GPT-6-Sol", group: "other", programs: [STD, BLUE] },
+    { id: "gpt-5.6-sol", label: "GPT-5.6-Sol", group: "other", programs: [STD, BLUE] },
+    { id: "gpt-5.6-terra", label: "GPT-5.6-Terra", group: "other", programs: [STD, BLUE] },
+    { id: "gpt-5.6-luna", label: "GPT-5.6-Luna", group: "other", programs: [STD, BLUE] },
+    { id: "gpt-daybreak-blue-latest", label: "Daybreak Blue Latest", group: "other", programs: [BLUE], alias: true, retiresDay: 18 },
+  ];
+  const PROGRAM_LABEL = { [STD]: "Standard", [BLUE]: "Daybreak Blue", [RED]: "Daybreak Red" };
+  const EFFORTS = ["low", "medium", "high", "xhigh"];
+
+  const byId = (id) => CATALOG.find((m) => m.id === id);
+  const offers = (m, p) => m.programs.includes(p);
+  // A program the model offers AND the account may use now.
+  const canRun = (s, m, p) => offers(m, p) && (p === STD || s.availability === "available");
+  const retired = (s, m) => Boolean(m.alias) && s.day > m.retiresDay;
+  const blueModels = (s) => CATALOG.filter((m) => !m.alias && offers(m, BLUE));
+  // daybreakVisible: the one gate for every Daybreak surface. Unknown availability counts as false.
+  const shows = (s) => s.availability === "available" && byId(s.model).programs.some((p) => p !== STD);
+  // Rule 9: a turn carries a program exactly when the control is visible and set to one.
+  const sends = (s) => shows(s) && s.access !== STD;
+  const loading = (s) => s.availability === "unknown" && s.access !== STD;
+  const blocked = (s) => (retired(s, byId(s.model)) ? "retired" : null);
+
+  let uid = 0;
+  const nextId = (p) => `${p}-${++uid}`;
+
+  // ---------- render: picker pieces ----------
+  function tagFor(s, m, current) {
+    if (!shows(s)) return "";
+    if (m.alias) {
+      return retired(s, m)
+        ? `<span class="model-settings__access-tag model-settings__access-tag--warning">${WARN(10)}Retired</span>`
+        : `<span class="model-settings__access-tag model-settings__access-tag--warning">${WARN(10)}Retires Dec ${m.retiresDay}</span>`;
+    }
+    if (offers(m, BLUE)) {
+      return s.availability === "available"
+        ? `<span class="model-settings__access-tag">${SUN(10)}Blue</span>`
+        : `<span class="model-settings__access-tag model-settings__access-tag--muted">${LOCK(10)}Blue</span>`;
+    }
+    if (s.access === BLUE && !current) return `<span class="model-settings__access-tag model-settings__access-tag--muted">Standard only</span>`;
+    return "";
+  }
+
+  function row(s, m) {
+    const selected = m.id === s.model;
+    return `<div class="model-settings__option" role="option" tabindex="-1" aria-selected="${selected}" data-model="${m.id}">
+      <span class="model-settings__check" aria-hidden="true">${selected ? CHECK : ""}</span>
+      <span class="model-settings__option-body"><span class="model-settings__option-label">${m.label}</span>${m.alias && shows(s) ? `<span class="model-settings__option-description">Runs Daybreak Blue only</span>` : ""}</span>
+      ${tagFor(s, m, selected)}
+    </div>`;
+  }
+
+  function modelSection(s) {
+    const visible = CATALOG.filter((m) => !m.alias || m.id === s.model);
+    const primary = visible.filter((m) => m.group === "primary");
+    const other = visible.filter((m) => m.group === "other");
+    const otherBlue = other.filter((m) => !m.alias && offers(m, BLUE)).length;
+    const otherOpen = s.otherOpen || other.some((m) => m.id === s.model);
+    const hint = otherBlue && shows(s)
+      ? `<span class="model-settings__disclosure-hint">${SUN(11)}${otherBlue} run Daybreak Blue</span>` : "";
+    return `<section aria-label="Model" class="model-settings__section model-settings__models">
+      <div aria-hidden="true" class="model-settings__label">Model</div>
+      <div role="listbox" aria-label="Model">${primary.map((m) => row(s, m)).join("")}</div>
+      <button type="button" class="model-settings__disclosure" aria-expanded="${otherOpen}" data-act="other">
+        <span>Other</span>${hint}<span class="model-settings__disclosure-mark${otherOpen ? " is-open" : ""}" aria-hidden="true">${CHEV_R}</span>
+      </button>
+      ${otherOpen ? `<div role="listbox" aria-label="Model: Other">${other.map((m) => row(s, m)).join("")}</div>` : ""}
+    </section>`;
+  }
+
+  function suggestions(s, limit = 3) {
+    const list = blueModels(s);
+    const shown = list.slice(0, limit);
+    const rest = list.length - shown.length;
+    return `<div class="model-settings__access-suggest">${shown.map((m) =>
+      `<button type="button" class="model-settings__access-pick" data-pick="${m.id}" aria-label="Switch to ${m.label} with Daybreak Blue">${SUN(11)}${m.label}</button>`).join("")}${rest > 0
+      ? `<button type="button" class="model-settings__access-pick model-settings__access-pick--more" data-act="more" aria-label="Show ${rest} more models that run Daybreak Blue">${rest} more</button>` : ""}</div>`;
+  }
+
+  function accessSection(s) {
+    const m = byId(s.model);
+    const programs = [STD, BLUE].concat(s.redOffered ? [RED] : []);
+    const noteId = nextId("access-note");
+    const isBlocked = blocked(s);
+    let note = "";
+    if (s.notice) {
+      note = `<div class="model-settings__notice" role="status"><span>${s.notice}</span><button type="button" class="model-settings__notice-action" data-act="undo">Undo</button></div>`;
+    } else if (m.alias) {
+      note = `<div class="model-settings__access-note model-settings__access-note--warning" id="${noteId}">${retired(s, m)
+        ? `<b>Daybreak Blue Latest was retired on Dec ${m.retiresDay}.</b> Choose a model to send. Daybreak Blue runs on:`
+        : `<b>Daybreak Blue Latest retires Dec ${m.retiresDay}.</b> Keep Daybreak Blue on a named model:`}${suggestions(s)}</div>`;
+    } else if (s.reason === BLUE && s.availability !== "available") {
+      note = `<div class="model-settings__access-note" id="${noteId}"><b>Daybreak Blue needs Trusted Access for Cyber.</b> To get authorized for security work, join the Trusted Access for Cyber program: <a class="model-settings__access-link" href="https://chatgpt.com/cyber" target="_blank" rel="noreferrer">chatgpt.com/cyber</a></div>`;
+    } else if (s.reason === BLUE) {
+      note = `<div class="model-settings__access-note" id="${noteId}"><b>${m.label} runs Standard only.</b> Daybreak Blue runs on:${suggestions(s)}</div>`;
+    } else if (s.reason === STD) {
+      note = `<div class="model-settings__access-note" id="${noteId}"><b>${m.label} runs Daybreak Blue only.</b> Pick a named model to use Standard.</div>`;
+    } else if (s.access === RED) {
+      note = `<p class="model-settings__access-note model-settings__access-note--plain" id="${noteId}">Daybreak Red is for authorized offensive security work. Every turn in this thread requests it until you switch it off.</p>`;
+    } else if (s.access === BLUE && !isBlocked) {
+      note = `<p class="model-settings__access-note model-settings__access-note--plain" id="${noteId}">Every turn in this thread requests Daybreak Blue until you switch it off.</p>`;
+    }
+    const value = isBlocked
+      ? `<span class="model-settings__label-value is-warning">${PROGRAM_LABEL[s.access]} · unavailable</span>`
+      : `<span class="model-settings__label-value${s.access === BLUE ? " is-blue" : s.access === RED ? " is-red" : ""}">${PROGRAM_LABEL[s.access]}</span>`;
+    const option = (p) => {
+      const on = s.access === p;
+      const runs = canRun(s, m, p);
+      const glyph = p === STD ? "" : (offers(m, p) && s.availability !== "available" ? LOCK(11) : SUN(11));
+      const variant = p === BLUE ? " model-settings__access-option--blue" : p === RED ? " model-settings__access-option--red" : "";
+      return `<button type="button" role="radio" aria-checked="${on}" tabindex="${on ? 0 : -1}"${runs ? "" : ` aria-disabled="true"`}${note && !s.notice ? ` aria-describedby="${noteId}"` : ""} class="model-settings__access-option${variant}${on ? " is-on" : ""}" data-access="${p}">${glyph}${PROGRAM_LABEL[p]}</button>`;
+    };
+    return `<section aria-label="Cyber access" class="model-settings__section">
+      <div aria-hidden="true" class="model-settings__label"><span>Cyber access</span>${value}</div>
+      <div role="radiogroup" aria-label="Cyber access" class="model-settings__access">${programs.map(option).join("")}</div>
+      ${note}
+    </section>`;
+  }
+
+  function effortSection() {
+    const at = 2, cols = `grid-template-columns:repeat(${EFFORTS.length},minmax(0,1fr))`;
+    return `<section aria-label="Effort" class="model-settings__section model-settings__effort">
+      <div aria-hidden="true" class="model-settings__label"><span>Effort</span><span class="model-settings__label-value is-level">${EFFORTS[at]}</span></div>
+      <div class="model-settings__effort-row"><div class="model-settings__effort-bar">
+        <div class="stepped-bar__track" role="slider" tabindex="-1" aria-label="Effort" aria-valuemin="0" aria-valuemax="${EFFORTS.length - 1}" aria-valuenow="${at}" aria-valuetext="${EFFORTS[at]}" style="${cols}">${EFFORTS.map((_, i) => `<span class="stepped-bar__stop${i <= at ? " is-on" : ""}"></span>`).join("")}</div>
+        <div class="stepped-bar__ticks" aria-hidden="true" style="${cols}">${EFFORTS.map((e, i) => `<span class="stepped-bar__tick${i === at ? " is-on" : ""}">${e}</span>`).join("")}</div>
+      </div></div>
+    </section>`;
+  }
+
+  // The one exception to rule 5: right after an enrolled user's own model switch turned Blue off,
+  // the Undo line stays where the section was, until the next change or the panel closes.
+  function noticeSection(s) {
+    return `<section aria-label="Model change" class="model-settings__section"><div class="model-settings__notice" role="status"><span>${s.notice}</span><button type="button" class="model-settings__notice-action" data-act="undo">Undo</button></div></section>`;
+  }
+
+  function panel(s) {
+    const access = shows(s) ? accessSection(s) : s.notice ? noticeSection(s) : "";
+    return `<div class="model-settings__panel" role="dialog" aria-label="Model settings">
+      <div class="model-settings__head"><span class="model-settings__head-name">Codex</span><span class="model-settings__head-note">Fixed for this thread</span></div>
+      <div class="model-settings__main">${modelSection(s)}${access}${effortSection()}</div>
+    </div>`;
+  }
+
+  function railPanel(s) {
+    const prov = (label, on) => `<div class="model-settings__option" role="option" tabindex="-1" aria-selected="${on}"><span class="model-settings__check" aria-hidden="true"></span><span class="model-settings__option-body"><span class="model-settings__option-label">${label}</span></span></div>`;
+    return `<div class="model-settings__panel model-settings__panel--rail" role="dialog" aria-label="Model settings">
+      <div class="model-settings__grid" style="position:relative">
+        <div class="model-settings__rail">
+          <div aria-hidden="true" class="model-settings__label">Provider</div>
+          <div role="listbox" aria-label="Provider">${prov("Codex", true)}${prov("Claude", false)}${prov("Gemini", false)}</div>
+        </div>
+        <div class="model-settings__main">${modelSection(s)}${shows(s) ? accessSection(s) : ""}${effortSection()}</div>
+      </div>
+    </div>`;
+  }
+
+  // ---------- render: composer, thread, sidebar ----------
+  function pill(s, open) {
+    const m = byId(s.model);
+    const b = blocked(s);
+    const on = shows(s) && s.access !== STD;
+    const meter = `<span class="model-settings__meter" aria-hidden="true">${[4, 6, 8, 11].map((h, i) => `<i class="${i <= 2 ? "is-on" : ""}" style="height:${h}px"></i>`).join("")}</span>`;
+    const access = on
+      ? `<span class="model-settings__pill-access${b || m.alias ? " model-settings__pill-access--warning" : ""}">${b || m.alias ? WARN(11) : SUN(11)}${s.access === RED ? "Red" : "Blue"}</span>` : "";
+    const warn = on && (b || m.alias);
+    const name = `Model settings: ${m.label}, high effort${on ? `, ${PROGRAM_LABEL[s.access]} on` : ""}${!on ? "" : b ? ", unavailable" : m.alias ? `, retires Dec ${m.retiresDay}` : ""}`;
+    const cls = ["model-settings", on && !warn ? "model-settings--daybreak" : "", warn ? "model-settings--access-warning" : "", open ? "model-settings--open" : ""].filter(Boolean).join(" ");
+    return `<span class="${cls}"><button type="button" class="model-settings__pill" aria-haspopup="dialog" aria-expanded="${Boolean(open)}" aria-label="${name}" data-act="pill">
+      <span class="model-settings__pill-model">${m.label}</span>
+      <span class="model-settings__pill-effort">${meter}high</span>${access}
+      <span class="model-settings__pill-chevron" aria-hidden="true">${CHEV_D}</span></button></span>`;
+  }
+
+  function banner(s) {
+    const m = byId(s.model);
+    if (m.alias && shows(s)) {
+      const text = retired(s, m)
+        ? `<b>Daybreak Blue Latest was retired on Dec ${m.retiresDay}.</b> Choose a model to send from this thread.`
+        : `<b>Daybreak Blue Latest retires Dec ${m.retiresDay}</b>, in ${m.retiresDay - s.day} days. Move this thread to a named model to keep Daybreak Blue.`;
+      return `<div class="composer__access-banner" role="${retired(s, m) ? "alert" : "status"}" id="banner-${s.key}">
+        <div class="composer__access-banner-text">${WARN(13)}<span>${text}</span></div>
+        <div class="composer__access-banner-actions">${blueModels(s).slice(0, 2).map((x) =>
+          `<button type="button" class="model-settings__access-pick" data-pick="${x.id}" aria-label="Switch to ${x.label} with Daybreak Blue">${SUN(11)}${x.label}</button>`).join("")}<button type="button" class="composer__access-action" data-act="pill">More models</button></div>
+      </div>`;
+    }
+    return "";
+  }
+
+  function composer(s, open) {
+    const b = blocked(s);
+    return `<div class="cmp">
+      ${banner(s)}
+      <div class="cmp__box">
+        <div class="cmp__input">Ask Codex to keep going…</div>
+        <div class="cmp__row">
+          <span class="cmp__icon" aria-hidden="true">${PLUS}</span>
+          <span class="cmp__chip">Full access</span>
+          ${pill(s, open)}
+          ${loading(s) ? `<span role="status" style="margin-left:auto;color:var(--text-muted);font-size:12px">Loading models…</span>` : ""}
+          <button type="button" class="cmp__send" data-act="send" aria-label="Send"${b ? ` aria-disabled="true" aria-describedby="banner-${s.key}" disabled` : loading(s) ? ` aria-disabled="true" disabled style="margin-left:8px"` : ""}>${UP}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function headerStrip(s) {
+    const m = byId(s.model);
+    const b = blocked(s);
+    const chip = s.access === STD || !shows(s) ? ""
+      : b || m.alias
+        ? `<span class="thread-header__access thread-header__access--warning">${WARN(11)}${PROGRAM_LABEL[s.access]}${b ? " · unavailable" : ` · retires Dec ${m.retiresDay}`}</span>`
+        : `<span class="thread-header__access" title="Every turn in this thread requests ${PROGRAM_LABEL[s.access]}">${SUN(11)}${PROGRAM_LABEL[s.access]}</span>`;
+    return `<div class="ths"><span class="ths__title">${s.title}</span>${chip}<span class="ths__meta">PwrAgent · main</span></div>`;
+  }
+
+  function marker(p, model) {
+    return p === STD
+      ? `<div class="transcript__access-marker transcript__access-marker--off" role="separator" aria-label="Daybreak off from this turn"><span class="transcript__access-marker-label"><b>Daybreak off</b> · Standard from here · ${model}</span></div>`
+      : `<div class="transcript__access-marker" role="separator" aria-label="${PROGRAM_LABEL[p]} on from this turn"><span class="transcript__access-marker-label">${SUN(11)}<b>${PROGRAM_LABEL[p]} on</b> from this turn · ${model}</span></div>`;
+  }
+
+  function transcript(turns) {
+    if (!turns.length) return "";
+    let prev = STD;
+    const out = [];
+    for (const t of turns) {
+      if (t.program !== prev && !t.quiet) out.push(marker(t.program, t.model));
+      prev = t.program;
+      out.push(`<div class="tx__turn tx__turn--you"><span class="tx__who">You</span>${t.text}</div>`);
+      out.push(`<div class="tx__turn"><span class="tx__who">Codex · ${t.model}</span>${t.reply}</div>`);
+    }
+    return `<div class="tx">${out.join("")}</div>`;
+  }
+
+  function sidebar() {
+    return `<div class="sb" role="list" aria-label="Threads">
+      <div class="sb__row is-on" role="listitem"><span>Audit the session token parser</span><span class="thread-row__access-mark" role="img" aria-label="Daybreak Blue on">${SUN(12)}</span></div>
+      <div class="sb__row" role="listitem"><span>Fix flaky upload retry</span></div>
+      <div class="sb__row" role="listitem"><span>Fuzz the config loader</span><span class="thread-row__access-mark" role="img" aria-label="Daybreak Blue on">${SUN(12)}</span></div>
+      <div class="sb__row" role="listitem"><span>Draft release notes</span></div>
+    </div>`;
+  }
+
+  // ---------- states ----------
+  const BASE = { model: "gpt-6-luna", access: STD, availability: "available", day: 14, otherOpen: false, reason: null, notice: null, undo: null, redOffered: false, title: "Audit the session token parser", turns: [] };
+  const T1 = { text: "Map every place the parser trusts a length field.", reply: "Found four call sites; two read the length before checking the buffer." };
+  const T2 = { text: "Write a proof-of-concept input for the second one.", reply: "Here is a minimal input that reaches the unchecked read, with a test that shows it." };
+  const st = (over) => ({ ...BASE, key: nextId("s"), ...over });
+
+  const FRAMES = {
+    "a-rest": () => { const s = st({ model: "gpt-6.3-astra" }); return panel(s) + composer(s, true); },
+    "a-found": () => { const s = st({ model: "gpt-6-luna" }); return panel(s) + composer(s, true); },
+    "a-other": () => { const s = st({ model: "gpt-6.3-astra", otherOpen: true }); return panel(s) + composer(s, true); },
+    "b-open": () => { const s = st({ access: BLUE }); return panel(s) + composer(s, true); },
+    "b-off": () => { const s = st({ model: "gpt-6.3-astra", notice: "Daybreak Blue is off. GPT-6.3-Astra runs Standard only." }); return panel(s) + composer(s, true); },
+    "b-thread": () => { const s = st({ access: BLUE, turns: [{ ...T1, program: STD, model: "GPT-6-Luna" }, { ...T2, program: BLUE, model: "GPT-6-Luna" }] }); return headerStrip(s) + transcript(s.turns); },
+    "b-pill": () => { const s = st({ access: BLUE }); return composer(s, false); },
+    "b-sidebar": () => sidebar(),
+    "c-stale": () => { const s = st({ model: "gpt-daybreak-blue-latest", access: BLUE, turns: [{ ...T1, program: BLUE, model: "Daybreak Blue Latest" }] }); return headerStrip(s) + transcript(s.turns) + composer(s, false); },
+    "c-open": () => { const s = st({ model: "gpt-daybreak-blue-latest", access: BLUE }); return panel(s) + composer(s, true); },
+    "c-retired": () => { const s = st({ model: "gpt-daybreak-blue-latest", access: BLUE, day: 19 }); return headerStrip(s) + composer(s, false) + `<p class="cmp__blocked" style="margin-top:8px">Send is unavailable until this thread has a model.</p>`; },
+    "d-enroll": () => { const s = st({ availability: "enrollmentRequired" }); return panel(s) + composer(s, true); },
+    // After the refresh: the saved Blue was deleted with the "not available" answer.
+    "d-lost": () => { const s = st({ access: STD, availability: "unavailable" }); return headerStrip(s) + composer(s, false); },
+    "d-unknown": () => { const s = st({ access: BLUE, availability: "unknown" }); return panel(s) + composer(s, true); },
+    "d-red": () => { const s = st({ access: RED, redOffered: true }); return accessSectionFrame(s); },
+    "d-rail": () => { const s = st({ model: "gpt-6-luna", access: BLUE }); return railPanel(s) + `<p class="cap" style="margin:0 0 0 34px">— 320 px grid —</p>`; },
+  };
+  // Red is drawn on a model that offers it (hypothetical).
+  function accessSectionFrame(s) {
+    const red = { ...byId("gpt-6-luna"), id: "gpt-6-luna", programs: [STD, BLUE, RED] };
+    const i = CATALOG.findIndex((m) => m.id === "gpt-6-luna");
+    const saved = CATALOG[i];
+    CATALOG[i] = red;
+    const html = `<div class="model-settings__panel" role="dialog" aria-label="Model settings"><div class="model-settings__main">${accessSection(s)}</div></div>` + composer(s, true);
+    CATALOG[i] = saved;
+    return html;
+  }
+
+  function drawFrames() {
+    uid = 0;
+    document.querySelectorAll("[data-frame]").forEach((el) => {
+      const make = FRAMES[el.dataset.frame];
+      if (make) el.innerHTML = make();
+      el.querySelectorAll("button, [tabindex], a").forEach((n) => {
+        if (n.closest("[data-frame]")) { n.setAttribute("tabindex", "-1"); }
+      });
+      el.setAttribute("inert", "");
+    });
+  }
+
+  // ---------- live prototype ----------
+  const SCENARIOS = {
+    unsupported: () => st({ model: "gpt-6.3-astra", open: true }),
+    enabled: () => st({ access: BLUE, open: true, turns: [{ ...T1, program: BLUE, model: "GPT-6-Luna" }] }),
+    stale: () => st({ model: "gpt-daybreak-blue-latest", access: BLUE, turns: [{ ...T1, program: BLUE, model: "Daybreak Blue Latest" }] }),
+    retired: () => st({ model: "gpt-daybreak-blue-latest", access: BLUE, day: 19, turns: [{ ...T1, program: BLUE, model: "Daybreak Blue Latest" }] }),
+    enrollment: () => st({ availability: "enrollmentRequired", open: true }),
+    lost: () => st({ access: BLUE, turns: [{ ...T1, program: BLUE, model: "GPT-6-Luna" }] }),
+  };
+  let live = null, scenario = "unsupported", log = [];
+  const live$ = document.getElementById("live");
+
+  function drawLive(focusSel) {
+    live$.innerHTML = headerStrip(live) + transcript(live.turns) + (live.open ? panel(live) : "") + composer(live, live.open)
+      + (scenario === "lost" ? `<div class="scenarios" role="group" aria-label="Review: simulate a catalog refresh" style="margin-top:10px">
+        <button type="button" data-act="refresh-unknown">Review · refresh pending</button>
+        <button type="button" data-act="refresh-revoked">Review · refresh says not available</button>
+        <button type="button" data-act="refresh-available">Review · refresh says available</button></div>` : "")
+      + `<p class="live-log" aria-live="polite">${log.length ? log.slice(-3).map((l) => `› ${l}`).join("<br>") : "Changes are listed here."}</p>`;
+    document.querySelectorAll("#scenarios button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.scenario === scenario)));
+    if (focusSel) live$.querySelector(focusSel)?.focus();
+  }
+  function setScenario(name) { scenario = name; live = SCENARIOS[name](); log = []; drawLive(); }
+  const say = (t) => log.push(t);
+
+  function pickModel(id) {
+    const m = byId(id);
+    if (id === live.model) return;
+    const prev = { model: live.model, access: live.access };
+    live.reason = null;
+    live.notice = null;
+    if (!shows(live)) {
+      // Nothing was shown, so nothing is announced. A kept program the new model can't run is dropped.
+      if (live.access !== STD && !offers(m, live.access)) { live.access = STD; say(`Model → ${m.label}; hidden saved program dropped, nothing shown`); }
+      else say(`Model → ${m.label}`);
+    } else if (live.access !== STD && !canRun(live, m, live.access)) {
+      live.undo = prev;
+      live.notice = `${PROGRAM_LABEL[live.access]} is off. ${m.label} runs Standard only.`;
+      say(`Model → ${m.label}; ${PROGRAM_LABEL[live.access]} turned off (Undo offered)`);
+      live.access = STD;
+    } else {
+      say(`Model → ${m.label}; Cyber access stays ${PROGRAM_LABEL[live.access]}`);
+    }
+    live.model = id;
+  }
+
+  function pickAccess(p) {
+    const m = byId(live.model);
+    live.notice = null;
+    if (p === live.access) { live.reason = null; return; }
+    if (!canRun(live, m, p)) {
+      live.reason = p;
+      say(`${PROGRAM_LABEL[p]} can't run on ${m.label}: reason shown, nothing changed`);
+      return;
+    }
+    live.reason = null;
+    live.access = p;
+    say(`Cyber access → ${PROGRAM_LABEL[p]} (saved on the thread)`);
+  }
+
+  live$.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-act], [data-model], [data-access], [data-pick]");
+    if (!t || t.getAttribute("aria-disabled") === "true" && t.dataset.act === "send") return;
+    let focus = null;
+    if (t.dataset.model) { pickModel(t.dataset.model); focus = `[data-model="${t.dataset.model}"]`; }
+    else if (t.dataset.access) { pickAccess(t.dataset.access); focus = `[data-access="${t.dataset.access}"]`; }
+    else if (t.dataset.pick) {
+      const m = byId(t.dataset.pick);
+      live.model = m.id; live.access = BLUE; live.reason = null; live.notice = null;
+      say(`Switched to ${m.label} with Daybreak Blue (explicit)`);
+      focus = '[data-act="pill"]';
+    } else {
+      switch (t.dataset.act) {
+        case "pill": live.open = !live.open; live.notice = null; live.reason = null; focus = '[data-act="pill"]'; break;
+        case "other": live.otherOpen = !live.otherOpen; focus = '[data-act="other"]'; break;
+        case "more": live.otherOpen = true; focus = '[data-model="gpt-6-sol"]'; break;
+        case "undo":
+          if (live.undo) { live.model = live.undo.model; live.access = live.undo.access; say(`Undo → ${byId(live.model).label} with ${PROGRAM_LABEL[live.access]}`); }
+          live.notice = null; live.undo = null; focus = `[data-access="${live.access}"]`; break;
+        case "refresh-unknown": live.availability = "unknown"; live.open = false; say("Refresh pending: setting kept, hidden and not sent; Send waits in Loading models"); break;
+        case "refresh-revoked":
+          live.availability = "unavailable"; live.open = false;
+          say(live.access !== STD ? "Refresh: not available → saved program deleted in the same write; nothing shown" : "Refresh: not available; nothing saved, nothing shown");
+          live.access = STD; break;
+        case "refresh-available": live.availability = "available"; say(`Refresh: available → ${live.access === STD ? "control shown again, at Standard" : `${PROGRAM_LABEL[live.access]} shown and sent again`}`); break;
+        case "send": {
+          if (blocked(live) || loading(live)) return;
+          const n = live.turns.length % 2 ? T2 : T1;
+          live.turns.push({ ...n, program: sends(live) ? live.access : STD, quiet: !shows(live), model: byId(live.model).label });
+          say(`Turn sent with cyberAccessProgram: ${sends(live) ? `"${live.access}"` : "(omitted)"}`);
+          live.open = false; live.notice = null; live.reason = null; focus = '[data-act="send"]'; break;
+        }
+        default: return;
+      }
+    }
+    drawLive(focus);
+  });
+  live$.addEventListener("keydown", (e) => {
+    const r = e.target.closest('[role="radio"][data-access]');
+    if (!r || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+    e.preventDefault();
+    const opts = [...live$.querySelectorAll('[role="radio"][data-access]')];
+    const at = opts.indexOf(r);
+    const next = opts[(at + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length];
+    pickAccess(next.dataset.access);
+    drawLive(`[data-access="${next.dataset.access}"]`);
+  });
+  document.getElementById("scenarios").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-scenario]");
+    if (b) setScenario(b.dataset.scenario);
+  });
+
+  // ---------- theme ----------
+  const root = document.getElementById("root");
+  function setTheme(t) {
+    root.classList.toggle("th-light", t === "light");
+    document.querySelectorAll("[data-theme-pick]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themePick === t)));
+    try { localStorage.setItem("daybreak-review-theme", t); } catch { /* storage unavailable */ }
+  }
+  document.querySelector(".theme-toggle").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-theme-pick]");
+    if (b) setTheme(b.dataset.themePick);
+  });
+  let saved = null;
+  try { saved = localStorage.getItem("daybreak-review-theme"); } catch { /* storage unavailable */ }
+  const hash = location.hash.replace("#", "");
+  setTheme(hash === "light" || hash === "dark" ? hash : saved || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+
+  // Disclosure audit over every plain frame: words in text and in every attribute but class and
+  // style, Daybreak-only elements, and empty sections. "Full access" is the sandbox chip, not Daybreak.
+  function audit() {
+    const WORDS = /daybreak|cyber|\bblue\b|\bred\b|trusted|enrol|\block|program|access/i;
+    const FORBIDDEN = ".model-settings__access, .model-settings__access-tag, .model-settings__pill-access, .model-settings__disclosure-hint, .model-settings__access-note, .composer__access-banner, .thread-header__access, .thread-row__access-mark, .transcript__access-marker, .model-settings--daybreak, .model-settings--access-warning";
+    const frames = [...document.querySelectorAll("[data-scan]")];
+    const hits = [];
+    let attrs = 0, els = 0;
+    for (const f of frames) {
+      const name = f.dataset.frame;
+      const text = f.textContent.replace(/Full access/g, "");
+      if (WORDS.test(text)) hits.push(`${name}: text “${text.match(WORDS)[0]}”`);
+      for (const el of f.querySelectorAll("*")) {
+        els++;
+        for (const a of el.attributes) {
+          if (a.name === "class" || a.name === "style") continue;
+          attrs++;
+          if (WORDS.test(a.name) || WORDS.test(a.value)) hits.push(`${name}: ${a.name}="${a.value.slice(0, 40)}"`);
+        }
+      }
+      for (const el of f.querySelectorAll(FORBIDDEN)) hits.push(`${name}: ${el.className}`);
+      for (const sec of f.querySelectorAll(".model-settings__section")) if (!sec.textContent.trim()) hits.push(`${name}: empty section`);
+    }
+    const out = document.getElementById("audit");
+    out.dataset.result = hits.length ? "fail" : "pass";
+    out.innerHTML = `<b>Disclosure audit: ${hits.length ? `${hits.length} found` : "pass"}.</b> Scanned ${frames.length} plain frames: ${els} elements, ${attrs} attributes and all text, for Daybreak, Cyber, Blue, Red, Trusted, enrol, lock, program and access, Daybreak-only elements and empty sections. ${hits.length ? hits.join("; ") : "Nothing found."}`;
+  }
+
+  drawFrames();
+  audit();
+  setScenario("unsupported");
+})();
+</script>
+</body>
+</html>
