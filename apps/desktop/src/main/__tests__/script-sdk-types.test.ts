@@ -16,6 +16,8 @@ it("typechecks author code against live declarations and rejects missing, misspe
     ctx.tools.call("get_ci_job", { jobId: 4 });
     ctx.tools.handoff_task({ task: "Review", seedMode: "clean" });
     ctx.decisions.classify({ decisionId: "triage", inputs: ["ok"] });
+    // @ts-expect-error closed input rejects misspelled version pins
+    ctx.decisions.classify({ decisionId: "triage", input: "x", versoin: 2 });
     // @ts-expect-error invalid batch item
     ctx.decisions.invokeBatch("triage", [false]);
     // @ts-expect-error unknown name

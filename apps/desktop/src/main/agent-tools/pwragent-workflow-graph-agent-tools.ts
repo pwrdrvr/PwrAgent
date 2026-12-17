@@ -42,6 +42,11 @@ const operations = {
 } as const;
 
 type Operation = keyof typeof operations;
+const readOnly = new Set<Operation>(["automation_savings_summary", "workflow_list", "workflow_get", "workflow_validate", "workflow_runs"]);
+
+export function workflowRequiresFullAccess(name: string) {
+  return Object.hasOwn(operations, name) && !readOnly.has(name as Operation);
+}
 export type WorkflowHandler = (name: Operation, args: WorkflowData, caller: AgentToolCallContext) => Promise<unknown>;
 export function workflowTools(handler?: WorkflowHandler): AgentToolDefinition[] {
   if (!handler) return [];
@@ -49,7 +54,7 @@ export function workflowTools(handler?: WorkflowHandler): AgentToolDefinition[] 
     const [description, properties, required] = operations[name];
     return {
       name, description, namespace: PWRAGENT_TOOL_NAMESPACE, deferLoading: true,
-      annotations: { readOnlyHint: ["automation_savings_summary", "workflow_list", "workflow_get", "workflow_validate", "workflow_runs"].includes(name) },
+      annotations: { readOnlyHint: readOnly.has(name) },
       inputSchema: { type: "object", additionalProperties: false, properties, required },
       async dispatch(args, context) {
         try {

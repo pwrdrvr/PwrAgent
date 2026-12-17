@@ -1,4 +1,6 @@
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { assignedAgentRequiresFullAccess } from "../agent-tools/pwragent-assigned-agent-tools";
+import { workflowRequiresFullAccess } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import { automationMcpToolAllowed, type AutomationMcpServer, selectAutomationMcpServers } from "../automations/automation-mcp-policy";
 import type { AutomationExecutionProfile } from "@pwragent/shared/contracts/automations";
 import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
@@ -16,12 +18,13 @@ export function scriptOperationSupported(name: string): boolean {
 
 export function scriptOperationAllowed(name: string, mode: unknown): boolean {
   return isThreadExecutionMode(mode) && scriptOperationSupported(name)
-    && (mode === "full-access" || !/^(prompt_template|routing_rule)_(upsert|delete)$/.test(name));
+    && (mode === "full-access" || (!assignedAgentRequiresFullAccess(name) && !workflowRequiresFullAccess(name)
+      && !/^(prompt_template|routing_rule)_(upsert|delete)$/.test(name)));
 }
 
 export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData) {
   if (name === "decisions_invoke") return capabilities.decisions === true;
-  if (!capabilities.tools?.includes(name)) return false;
+  if (!scriptOperationSupported(name) || !capabilities.tools?.includes(name)) return false;
   if (name !== "call_mcp_tool") return true;
   const grant = scriptConnectorGrant(args.connectionId, args.toolName);
   return Boolean(grant && capabilities.tools.includes(grant));

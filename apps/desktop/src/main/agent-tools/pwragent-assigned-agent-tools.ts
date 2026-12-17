@@ -1,11 +1,13 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { workflowObject } from "@pwragent/shared/workflow-graph";
+import { SCRIPT_CONNECTOR_GRANT_PATTERN } from "@pwragent/shared/script-tools";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 
 const string = { type: "string", minLength: 1, maxLength: 256 };
 const slug = { ...string, pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$" };
+const roleTool = /^(?!mcp__)[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const scope = { type: "string", enum: ["profile", "project"] };
 const key = { slug, scope, projectKey: { type: "string" } };
 const operations = {
@@ -16,7 +18,11 @@ const operations = {
     ...key, name: string, description: { type: "string", maxLength: 2048 },
     mode: { type: "string", enum: ["singleton", "isolated"] },
     defaultBackend: string, defaultModel: string, defaultReasoningEffort: string, instructionsTemplateId: string,
-    toolAllowlist: { type: "array", items: slug, maxItems: 256 },
+    toolAllowlist: {
+      type: "array", maxItems: 256,
+      items: { type: "string", anyOf: [{ pattern: roleTool.source }, { pattern: SCRIPT_CONNECTOR_GRANT_PATTERN.source }] },
+      description: "Exact owner tool names. For a script connector also grant mcp__<connectionId>__<toolName>.",
+    },
   }, ["slug", "scope", "name", "description", "mode", "defaultBackend", "defaultModel", "defaultReasoningEffort"]],
   assigned_agent_dispatch: ["Run a task and wait for completion. Singletons queue in order. Pass flat template variables in vars.", {
     ...key, task: { type: "string", minLength: 1 }, title: string,
@@ -27,6 +33,9 @@ const operations = {
 } as const;
 
 type Operation = keyof typeof operations;
+export function assignedAgentRequiresFullAccess(name: string) {
+  return Object.hasOwn(operations, name);
+}
 export type AssignedAgentHandler = (name: Operation, args: Record<string, unknown>, caller: AgentToolCallContext) => Promise<unknown>;
 
 export function assignedAgentTools(handler?: AssignedAgentHandler): AgentToolDefinition[] {
@@ -46,7 +55,7 @@ export function assignedAgentTools(handler?: AssignedAgentHandler): AgentToolDef
               : field === "vars" ? Object.values(workflowObject(value)).every((v) =>
               typeof v === "string" || typeof v === "boolean" || Number.isFinite(v))
               : field === "toolAllowlist" ? Array.isArray(value) && value.length <= 256
-                && value.every((tool) => typeof tool === "string" && new RegExp(slug.pattern).test(tool))
+                && value.every((tool) => typeof tool === "string" && (roleTool.test(tool) || SCRIPT_CONNECTOR_GRANT_PATTERN.test(tool)))
               : typeof value === "string" && (field === "description" || !!value.trim())
                 && value.length <= (field === "task" ? 100000 : field === "description" || field === "projectKey" ? 2048 : 256)
                 && (field !== "slug" || new RegExp(slug.pattern).test(value))

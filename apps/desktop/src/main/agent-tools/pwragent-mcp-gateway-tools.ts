@@ -5,6 +5,7 @@ import { MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH, type McpGatewayToolService } from 
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import { agentToolFailure, type AgentToolCallContentItems, type AgentToolDefinition, type AgentToolMcpContentItem } from "./agent-tool-definition";
 import { isMcpError, loadedMcpTypes } from "../mcp-connections/mcp-sdk";
+import { isStaleGatewayTool } from "../mcp-connections/mcp-connection-rpc-client";
 import { MCP_CONTEXT_METHODS, parseMcpContextRequest, READ_MCP_CONTEXT, type McpContextMethod } from "../mcp-connections/mcp-gateway-context";
 
 export function buildMcpContextToolDefinition(service: McpGatewayToolService): AgentToolDefinition {
@@ -163,7 +164,7 @@ export function buildMcpGatewayToolDefinitions(service?: McpGatewayToolService, 
         // during its final check, after local argument validation succeeded.
         if (context.recheckScriptAccess && (error instanceof ScriptToolError
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.InvalidParams))) {
-          const invalid = error instanceof ScriptToolError && error.code === "VALIDATION_ERROR";
+          const invalid = error instanceof ScriptToolError ? error.code === "VALIDATION_ERROR" : !isStaleGatewayTool(error);
           return agentToolFailure({ code: invalid ? "invalid_arguments" : "forbidden", message: "Script connector call refused." });
         }
         return gatewayFailure(error);

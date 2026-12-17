@@ -122,3 +122,28 @@ it("runs each CI decision once per attempt even when classifiers share the proje
     db.close();
   }
 });
+
+it("mocks only an exact declared connector and never invokes a grant as a tool", async () => {
+  const { db, scripts, tool } = fixture();
+  const target = "mcp__selected__issues.get";
+  const gateway = "call_mcp_tool";
+  try {
+    for (const [name, tools, status] of [
+      [gateway, [gateway], "failed"],
+      [gateway, [gateway, "mcp__other__issues.get"], "failed"],
+      [target, [target], "failed"],
+      [gateway, [gateway, target], "succeeded"],
+    ] as const) {
+      const result = await scripts.handle("script_test", {
+        source: `export default async function(ctx) { return ctx.tools.call("${name}", {
+          connectionId: "selected", toolName: "issues.get", schemaRevision: "current", arguments: {}
+        }); }`,
+        capabilities: { tools }, mockTools: { [name]: { ok: true } },
+      }, author);
+      expect(result).toMatchObject({ status });
+    }
+    expect(tool).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});

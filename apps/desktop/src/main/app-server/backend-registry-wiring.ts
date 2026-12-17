@@ -1501,6 +1501,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             }),
           authorizeToolCall: (params) =>
             ports.authorizeAgentToolMcpCall(params),
+          discoverScriptTools: (context, entries) => ports.discoverScriptTools(context, entries),
           onCodexToolResult: (call) => ports.publishNativeVoiceMcpToolCall(call),
           isToolAdvertised: async (name, context) => isAgentToolAdvertisedLocally(name)
             && (name !== "capture_token_miser_command" || !context.threadId

@@ -6,6 +6,8 @@ import { scriptScope, type ScriptCaller } from "@pwragent/owner-core/script-runt
 import type { AutomationRecord } from "@pwragent/owner-core/automation-storage";
 import type { AutomationAgentAssignment, AutomationScriptBinding } from "@pwragent/shared/contracts/automations";
 import type { ScriptData, ScriptDefinition, ScriptPrompt } from "@pwragent/shared/scripts";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import { scriptDeclared } from "./script-access";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
@@ -26,7 +28,7 @@ function cursorProject(project: string, actor: Actor, slug: string): string {
   return slug === "stale-todo-sweeper" ? JSON.stringify([project, actor.backend, actor.threadId]) : project;
 }
 
-function fixtureCaller(args: ScriptData): ScriptCaller {
+function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
     const values = scriptObject(stubs ?? {});
     if (!Object.hasOwn(values, name)) throw new Error("Missing script fixture: " + name);
@@ -34,7 +36,10 @@ function fixtureCaller(args: ScriptData): ScriptCaller {
   }
   return {
     project: "fixture",
-    tool: async (name) => mock(args.mockTools, name),
+    tool: async (name, params) => {
+      if (!scriptDeclared(script.manifest.capabilities, name, params)) throw new ScriptToolError("CAPABILITY_DENIED");
+      return mock(args.mockTools, name);
+    },
     decision: async (spec) => mock(args.mockDecisions, String(spec.decisionId ?? "classify")),
     prompt: async () => {
       if (typeof args.mockPrompt !== "string") throw new Error("Missing script prompt fixture");
@@ -74,7 +79,7 @@ export class ScriptService {
         const script = typeof args.source === "string"
           ? defineScript({ ...args, slug: args.slug ?? "fixture" }, args.source)
           : this.registry.get(args.slug, root);
-        return runScript(script, scriptObject(args.input ?? {}), fixtureCaller(args), undefined, context.signal);
+        return runScript(script, scriptObject(args.input ?? {}), fixtureCaller(args, script), undefined, context.signal);
       }
       case "script_run":
         return this.execute(this.registry.get(args.slug, root), project, context, scriptObject(args.input ?? {}), context.signal);

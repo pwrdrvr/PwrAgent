@@ -35,7 +35,8 @@ export function scriptPrompt(args: ScriptData): ScriptPrompt {
 export function decisionArgs(name: string, args: ScriptData): ScriptData {
   const { decisionId, inputs, input, definition, version } = args;
   if (name === "classify") {
-    if ((decisionId === undefined) === (definition === undefined) || (inputs === undefined) === (input === undefined)
+    if (Object.keys(args).some(key => !["decisionId", "definition", "input", "inputs", "version", "outputFile", "background"].includes(key))
+      || (decisionId === undefined) === (definition === undefined) || (inputs === undefined) === (input === undefined)
       || (definition !== undefined && (version !== undefined || !definition || typeof definition !== "object" || Array.isArray(definition)))) {
       throw new ScriptToolError("VALIDATION_ERROR");
     }

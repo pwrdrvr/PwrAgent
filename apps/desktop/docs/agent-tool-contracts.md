@@ -124,6 +124,12 @@ required capability, output information and effective caller mode. Unknown
 and denied lookups both return `available: false`. Looking up a name never
 executes that operation.
 
+Discovery resolves a read-only permission snapshot for one request. A retained
+actor on a peer requires one bounded projection from the messaging owner. If
+the owner cannot provide it, the SDK omits those tools. Catalog queries do
+not record denials for tools the caller did not invoke. A real call checks
+the current grants again, including argument-specific restrictions.
+
 Pass `tools` to request a standalone TypeScript declaration for up to 16
 exact names. For example, request `["get_forge_status", "prompt_template_preview",
 "decisions_invoke", "handoff_task", "get_thread_status"]`. The returned
@@ -151,4 +157,5 @@ and its capabilities without editing the checkout.
   current schema revision and arguments to `ctx.tools.call_mcp_tool`.
   Script calls require a live gateway turn. Any restricted role must grant
   both entries. Automation connection and tool filters apply independently.
+  Fixture calls enforce the same declaration without contacting the connector.
   Existing scripts with only the transport grant require an explicit target.

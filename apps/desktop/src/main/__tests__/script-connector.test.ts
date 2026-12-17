@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { McpToolReauthorized } from "../mcp-connections/mcp-connection-rpc-client";
+import { McpToolReauthorized, staleGatewayTool } from "../mcp-connections/mcp-connection-rpc-client";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { mcpTypes } from "../mcp-connections/mcp-sdk";
 
@@ -58,9 +58,11 @@ it("keeps the exact connected tool, arguments, current revision and approval gra
   const { McpError, ErrorCode } = await mcpTypes.load();
   invoke.mockRejectedValueOnce(new McpToolReauthorized("new"));
   await expect(call()).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
-  invoke.mockRejectedValueOnce(new McpError(ErrorCode.InvalidParams, "Revision changed"));
+  invoke.mockRejectedValueOnce(staleGatewayTool(new McpError(ErrorCode.InvalidParams, "Revision changed")));
   await expect(call()).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
-  expect(invoke).toHaveBeenCalledTimes(2);
+  invoke.mockRejectedValueOnce(new McpError(ErrorCode.InvalidParams, "Revision changed", { staleTool: true }));
+  await expect(call()).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+  expect(invoke).toHaveBeenCalledTimes(3);
   invoke.mockClear();
   await expect(call()).resolves.toEqual({ status: "ok" });
   expect(invoke).toHaveBeenCalledTimes(1);

@@ -130,6 +130,7 @@ import {
 } from "./core/messaging-delivery-budget";
 import { MessagingDeliveryLane } from "./core/messaging-delivery-lane";
 import type {
+  DiscoveryTool,
   DynamicToolPermissionCheck,
   DynamicToolPermissionResult,
   MessagingAgentToolService,
@@ -641,6 +642,16 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       if (contained && !(CONTAINED_OUTPOST_MESSAGING_OPERATIONS as readonly string[]).includes(tool ?? "")) {
         return { allowed: false, permission: "federation.remote_control" };
       }
+      if (operation?.kind === "discover") {
+        const context = { ...operation.context, requestingInstanceId: callerInstanceId, containedPeer: contained };
+        if (contained || !context.causalMessagingSource
+          || context.causalMessagingSource.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()
+          || !Array.isArray(operation.tools) || operation.tools.length > 512) return { allowed: false };
+        const tools = operation.tools.filter(entry => typeof entry?.tool === "string" && entry.tool.length <= 96
+          && typeof entry.category === "string" && entry.category.length <= 64
+          && (entry.tool !== "send_messaging_file" || getDesktopFederationRuntime().receiverPermissions().filePush));
+        return { allowed: false, visibleTools: await this.discoverTools(context, tools) };
+      }
       if (operation?.kind === "authorize") {
         const context = { ...operation.context, requestingInstanceId: callerInstanceId, containedPeer: contained };
         if (!context.causalMessagingSource || context.causalMessagingSource.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()
@@ -739,6 +750,32 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         message: "No running messaging adapter has this Agent turn location.",
       },
     };
+  }
+
+  async discoverTools(context: PwrAgentMessagingContext, tools: DiscoveryTool[]): Promise<string[]> {
+    if (!tools.length || tools.length > 512 || context.causalMessagingAmbiguous) return [];
+    const source = context.causalMessagingSource;
+    if (source?.instanceId && source.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
+      try {
+        const reply = await getDesktopFederationRuntime().requestMessagingDestination(source.instanceId, {
+          kind: "discover", context, tools,
+        });
+        if ("allowed" in reply && !reply.allowed && Array.isArray(reply.visibleTools)
+          && reply.visibleTools.length <= tools.length) return reply.visibleTools;
+      } catch {
+        // Older or unavailable owners cannot establish visibility.
+      }
+      return [];
+    }
+    const localSettings = source?.instanceId && !context.requestingInstanceId
+      && source.instanceId === getDesktopFederationRuntime().knownLocalInstanceId();
+    const candidates = tools.filter(t => localSettings
+      || permissionForDynamicTool(t.category, t.tool) !== "tools.messaging_profile_settings");
+    for (const controller of source ? this.controllersForTurn(context) : this.allControllers()) {
+      const names = await controller.discoverTools(context, candidates);
+      if (names) return names;
+    }
+    return source ? [] : candidates.map(t => t.tool);
   }
 
   async authorizeRetainedTool(

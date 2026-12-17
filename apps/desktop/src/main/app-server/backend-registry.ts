@@ -676,7 +676,7 @@ import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-s
 import { threadPromptContext, threadPromptIssue } from "../saved-prompts/prompt-context-tokens";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
-import type { DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
+import type { DiscoveryTool, DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 
 import { buildAutomationMcpConsent, isMcpToolApproval } from "../mcp-connections/mcp-approval-consent";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -2671,6 +2671,7 @@ export class DesktopBackendRegistry {
       assertThreadOwnership: (...args: Parameters<typeof this.assertThreadOwnership>) => this.assertThreadOwnership(...args),
       attributeCodexProviderUsage: (...args: Parameters<typeof this.attributeCodexProviderUsage>) => this.attributeCodexProviderUsage(...args),
       authorizeAgentToolMcpCall: (...args: Parameters<typeof this.authorizeAgentToolMcpCall>) => this.authorizeAgentToolMcpCall(...args),
+      discoverScriptTools: (...args: Parameters<typeof this.discoverScriptTools>) => this.discoverScriptTools(...args),
       canManagePwrAgent: (...args: Parameters<typeof this.canManagePwrAgent>) => this.canManagePwrAgent(...args),
       get automationInspectionHandler() { return current().automationInspectionHandler; },
       beginStartingTurnOrigin: (...args: Parameters<typeof this.beginStartingTurnOrigin>) => this.beginStartingTurnOrigin(...args),
@@ -3457,6 +3458,7 @@ export class DesktopBackendRegistry {
     context: import("@pwragent/shared/contracts/app-tools").PwrAgentAppManagementContext,
     discovery = false,
     acceptedOperation = false,
+    projected?: AppServerThreadMessageOrigin["causalMessagingSource"],
   ): Promise<string | null> {
     let sourceKey: string | undefined;
     const denial = await appManagementDenial({
@@ -3476,6 +3478,9 @@ export class DesktopBackendRegistry {
         return bound && bound !== sourceKey ? undefined : origin;
       },
       actorDenial: async (caller, origin) => {
+        if (discovery && projected) {
+          return sameRetainedMessagingRequest({ causalMessagingSource: projected }, origin) ? null : "Actor changed";
+        }
         if (!caller.backend || !caller.threadId) return "PwrAgent could not verify app management authorization.";
         const identity = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId };
         const result = await this.messagingAgentToolService?.authorizeRetainedTool?.({
@@ -3706,10 +3711,12 @@ export class DesktopBackendRegistry {
     policy?: ScriptPolicy,
   ): Promise<unknown> {
     if (!this.agentToolMcpServer?.callFromScript) throw new ScriptToolError("CAPABILITY_DENIED");
+    // Workflow tool nodes have their own graph admission and no script manifest.
+    if (!policy) return this.agentToolMcpServer.callFromScript(context, name, args, signal);
     return this.agentToolMcpServer.callFromScript(context, name, args, signal, policy, async () => {
       const servers = name === "call_mcp_tool" ? await this.scriptMcpServers(context) : undefined;
       const mode = await this.resolveAgentCallerExecutionMode(context);
-      return scriptRequestAllowed(mode, name, args, policy?.profile, servers, policy?.capabilities,
+      return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities,
         this.assignedAgents?.store.tools(context));
     });
   }
@@ -26933,6 +26940,58 @@ export class DesktopBackendRegistry {
       return "unverified_messaging_source";
     }
     return result.denialReason ?? result.permission ?? "required capability";
+  }
+
+  /** A projection is valid for this listing only. Dispatch always takes the
+   * audited, argument-aware authorization path below. */
+  async discoverScriptTools(
+    actor: ResolvedAgentToolMcpCallContext, entries: { tool: string; catalogId: AgentToolMcpCatalogId }[],
+  ): Promise<ReadonlySet<string>> {
+    const visible = new Set<string>();
+    if (!entries.length || this.isFactoryBuilderCall(actor.backend, actor)) return visible;
+    const role = this.assignedAgents?.store.tools(actor);
+    const service = this.messagingAgentToolService;
+    const origin = await this.readCausalMessagingContext(actor);
+    const source = origin.causalMessagingSource;
+    const checks: DiscoveryTool[] = [];
+    const lifecycle = "manage_pwragent";
+    const live = this.isLiveDynamicToolCall(actor.backend, actor);
+    const bound = entries.some(t => t.tool.endsWith("_messaging_working_updates_default"))
+      && await this.readTurnCausalMessagingOrigin(actor, false);
+    for (const { tool, catalogId } of entries) {
+      if ((role && (!role.includes(tool) || tool === "assigned_agent_upsert" || tool === "assigned_agent_delete"))
+        || localAgentToolRefusal(tool)) continue;
+      if (catalogId === "managed_review") {
+        if (this.managedReviewService.candidateLedger.hasToolTurn(actor)) visible.add(tool);
+        continue;
+      }
+      const category = messagingDynamicToolCategoryForCatalog(catalogId, tool);
+      if (!category || tool === GET_CURRENT_TURN_INPUT_SOURCE) {
+        visible.add(tool);
+        continue;
+      }
+      if (origin.causalMessagingAmbiguous) continue;
+      if ((tool === lifecycle || tool.startsWith("routing_rule_")) && (!source || !live)) continue;
+      if (permissionForDynamicTool(category, tool) === "tools.messaging_profile_settings"
+        && (!live || !this.messagingWorkingUpdatesSettings || !source
+          || !bound || !sameRetainedMessagingRequest(origin, bound))) continue;
+      if (category === "federation_placement" && !source && this.currentTurnInputSource(actor) === "messaging") continue;
+      checks.push({ category, tool });
+    }
+    const needsLifecycle = checks.some(t => t.tool === lifecycle || t.tool.startsWith("routing_rule_"));
+    if (needsLifecycle && !checks.some(t => t.tool === lifecycle)) checks.push({ category: "app_management", tool: lifecycle });
+    const allowed = new Set(service ? await service.discoverTools?.({ ...actor, ...origin }, checks)
+      : source ? [] : checks.map(t => t.tool));
+    const manage = needsLifecycle && source && allowed.has(lifecycle)
+      && !await this.appManagementPermissionDenied(actor, true, false, source);
+    if (service !== this.messagingAgentToolService || !sameRetainedMessagingRequest(origin, await this.readCausalMessagingContext(actor))) {
+      return new Set();
+    }
+    for (const { tool } of checks) {
+      if ((tool === lifecycle || tool.startsWith("routing_rule_")) && !manage) continue;
+      if (allowed.has(tool)) visible.add(tool);
+    }
+    return visible;
   }
 
   private async authorizeAgentToolMcpCall(params: {

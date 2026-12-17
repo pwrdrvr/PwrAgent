@@ -48,6 +48,7 @@ it("uses the schema of the one bound registration and rejects ambiguity", async 
   const resolveCatalogs = vi.fn(() => [catalog]);
   const server = new AgentToolMcpServer({
     resolveCatalogs, resolveCallContext: () => actor, authorizeToolCall: () => null,
+    discoverScriptTools: async (_, entries) => new Set(entries.map(e => e.tool)),
   });
   await expect(server.callFromScript(actor, "get_forge_status", { refresh: true }, signal)).resolves.toEqual({ observations: [] });
   expect(resolveCatalogs).toHaveBeenCalledTimes(1);

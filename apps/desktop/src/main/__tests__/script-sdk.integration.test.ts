@@ -19,6 +19,7 @@ function fixture(decisions: OpenAIDecisionsService) {
   const server = new AgentToolMcpServer({
     resolveCatalogs: () => catalogs, resolveCallContext: () => actor,
     authorizeToolCall: ({ tool }) => denied.has(tool) ? "restricted" : null,
+    discoverScriptTools: async (_, entries) => new Set(entries.map(e => e.tool).filter(name => !denied.has(name))),
   });
   const pr: PrSummary = {
     provider: "github.com", org: "fixture", repo: "project", number: 7,

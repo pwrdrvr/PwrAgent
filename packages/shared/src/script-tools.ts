@@ -1,10 +1,15 @@
+/** Match the first separator only. An underscore in the connection ID
+ * must be followed by a non-underscore. Shared with the role input schema. */
+export const SCRIPT_CONNECTOR_GRANT_PATTERN = /^mcp__(?:[a-zA-Z0-9.:-]|_(?!_)){1,256}__[a-zA-Z0-9_.-]{1,256}$/;
+
 /** A connector grant is data, never an invocable owner tool name. The first
  * separator after the prefix must identify exactly one connection. */
 export function scriptConnectorGrant(connectionId: unknown, toolName: unknown): string | undefined {
-  if (typeof connectionId !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(connectionId)
+  if (typeof connectionId !== "string" || connectionId.length > 256
     || connectionId.includes("__") || connectionId.endsWith("_")
-    || typeof toolName !== "string" || !/^[a-zA-Z0-9_.-]{1,256}$/.test(toolName)) return undefined;
-  return "mcp__" + connectionId + "__" + toolName;
+    || typeof toolName !== "string" || toolName.length > 256) return undefined;
+  const grant = "mcp__" + connectionId + "__" + toolName;
+  return SCRIPT_CONNECTOR_GRANT_PATTERN.test(grant) ? grant : undefined;
 }
 
 export function scriptToolName(name: unknown): name is string {
@@ -14,10 +19,7 @@ export function scriptToolName(name: unknown): name is string {
 }
 
 export function scriptToolGrant(name: unknown): name is string {
-  if (scriptToolName(name)) return true;
-  if (typeof name !== "string" || !name.startsWith("mcp__")) return false;
-  const separator = name.indexOf("__", 5);
-  return separator > 5 && scriptConnectorGrant(name.slice(5, separator), name.slice(separator + 2)) === name;
+  return scriptToolName(name) || (typeof name === "string" && SCRIPT_CONNECTOR_GRANT_PATTERN.test(name));
 }
 
 export type ScriptToolErrorCode = "UNKNOWN_OPERATION" | "CAPABILITY_DENIED" | "VALIDATION_ERROR";

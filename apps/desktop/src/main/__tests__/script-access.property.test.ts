@@ -105,6 +105,7 @@ it("accepts exact connector grants without opening a wildcard or host fallback",
 it("rejects contradictory decision targets and invalid bounded prompt arguments", () => {
   for (const args of [
     {}, { decisionId: "id", definition: {}, input: 1 }, { decisionId: "id", input: 1, inputs: [2] },
+    { decisionId: "id", input: "x", versoin: 2 },
   ]) {
     expect(() => decisionArgs("classify", args)).toThrow("VALIDATION_ERROR");
   }

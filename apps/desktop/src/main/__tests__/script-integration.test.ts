@@ -32,6 +32,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
     resolveCatalogs: () => catalogs,
     resolveCallContext: () => context,
     authorizeToolCall: authorize,
+    discoverScriptTools: async (_, entries) => new Set(entries.map(e => e.tool)),
   });
   const events = vi.fn();
   const deliver = vi.fn(async ({ text }: { text: string }) => ({ ok: true, message: text }));

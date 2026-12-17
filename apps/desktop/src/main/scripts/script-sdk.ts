@@ -27,7 +27,9 @@ function typeOfSchema(value: unknown): string {
     const keys = new Set([...Object.keys(fields), ...required]);
     const members = [...keys].map(key =>
       JSON.stringify(key) + (required.has(key) ? ": " : "?: ") + typeOfSchema(fields[key]));
-    if (schema.additionalProperties !== false) {
+    // A required-only branch constrains its enclosing object. An index
+    // signature here would reopen every closed schema intersected with it.
+    if (schema.additionalProperties !== false && (schema.type === "object" || schema.properties)) {
       members.push("[key: string]: " + (members.length ? "unknown" : typeOfSchema(schema.additionalProperties)));
     }
     parts.push(members.length ? "{ " + members.join("; ") + " }" : "Record<string, never>");

@@ -64,6 +64,9 @@ import {
 } from "./mcp-server-icons";
 import {
   ConnectionRpcClient,
+  type RpcResponse as BridgeResponse,
+  isStaleGatewayTool,
+  staleGatewayTool,
   McpToolReauthorized,
   PROGRESS_WIRE_OPT_IN,
   bridgeProgress,
@@ -371,10 +374,6 @@ function upstreamToolCallOptions(
 function cancelOnly(signal: AbortSignal | undefined): RequestOptions | undefined {
   return signal ? { signal } : undefined;
 }
-
-type BridgeResponse =
-  | { ok: true; result: unknown }
-  | { ok: false; error: string; code?: number; data?: unknown; reauthorizedRevision?: string };
 
 type ProfileOwnership =
   | { owned: true }
@@ -5561,6 +5560,7 @@ export class McpConnectionGatewayService {
         ok: false,
         error: message,
         ...(error instanceof McpToolReauthorized ? { reauthorizedRevision: error.revision } : {}),
+        ...(isStaleGatewayTool(error) ? { staleTool: true } : {}),
         ...(isMcpError(error) ? { code: error.code, data: error.data } : {}),
       });
     }
@@ -6399,13 +6399,13 @@ export class McpConnectionGatewayService {
             const { tools: catalog } = await this.readGatewayCatalog(token, grant, client, discovery);
             const tool = catalog.find((entry) => entry.toolName === values.toolName);
             if (!tool || values.connectionId !== grant.connectionId) {
-              throw new McpError(ErrorCode.InvalidParams, "The selected MCP tool is no longer available. Search again.");
+              throw staleGatewayTool(new McpError(ErrorCode.InvalidParams, "The selected MCP tool is no longer available. Search again."));
             }
             if (tool.schemaRevision !== values.schemaRevision) {
               if (typeof values.schemaRevision === "string" && priorRevision(tool) === values.schemaRevision) {
                 throw new McpToolReauthorized(tool.schemaRevision);
               }
-              throw new McpError(ErrorCode.InvalidParams, "The MCP tool schema or authorization changed. Search again before calling.");
+              throw staleGatewayTool(new McpError(ErrorCode.InvalidParams, "The MCP tool schema or authorization changed. Search again before calling."));
             }
             if (!values.arguments || typeof values.arguments !== "object" || Array.isArray(values.arguments)) {
               throw new McpError(ErrorCode.InvalidParams, "Tool arguments must be an object.");

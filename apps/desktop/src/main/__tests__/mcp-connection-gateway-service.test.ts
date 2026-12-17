@@ -15,7 +15,7 @@ import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { McpReauthorizationRequiredError } from "../mcp-connections/mcp-oauth-session-coordinator";
 import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
-import { ConnectionRpcClient } from "../mcp-connections/mcp-connection-rpc-client";
+import { ConnectionRpcClient, isStaleGatewayTool } from "../mcp-connections/mcp-connection-rpc-client";
 import { RelaySessionPool } from "../mcp-connections/mcp-relay-session-pool";
 
 /**
@@ -471,7 +471,9 @@ describe("McpConnectionGatewayService", () => {
     await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation });
     expect(callTool).toHaveBeenCalledOnce();
     requiredType = "number";
-    await expect(service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation })).rejects.toThrow("schema or authorization changed");
+    const stale = service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation });
+    await expect(stale).rejects.toThrow("schema or authorization changed");
+    await expect(stale.catch(isStaleGatewayTool)).resolves.toBe(true);
     expect(callTool).toHaveBeenCalledOnce();
     const updated = await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/list" }) as McpGatewayTool[];
     await expect(service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation: { ...updated[0], arguments: { id: "wrong" } } })).rejects.toThrow("validated");

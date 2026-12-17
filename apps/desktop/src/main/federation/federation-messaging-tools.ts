@@ -1,7 +1,7 @@
 import { FederationRoleDeniedError } from "@pwragent/federation/federation-router";
 import type { FilePushResult } from "@pwragent/federation/federation-file-push";
 import type { OriginalAttachmentConsumer } from "../messaging/core/messaging-original-attachment-store";
-import type { DynamicToolPermissionResult } from "../messaging/messaging-agent-tool-service";
+import type { DiscoveryTool, DynamicToolPermissionResult } from "../messaging/messaging-agent-tool-service";
 import type {
   PwrAgentMessagingRequest,
   PwrAgentMessagingResponse,
@@ -13,6 +13,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 export const FEDERATION_MESSAGING_DESTINATION_METHOD = "messaging.destination";
 
 export type FederationMessagingDestinationOperation =
+  | { kind: "discover"; context: PwrAgentMessagingContext; tools: DiscoveryTool[] }
   | { kind: "request"; request: PwrAgentMessagingRequest; file?: FilePushResult }
   | { kind: "authorize"; context: PwrAgentMessagingContext; check: {
       backend: AppServerBackendKind; threadId: string; turnId?: string;
