@@ -161,6 +161,10 @@ export async function withConflictWorktree<T>(
   if (!isGitObjectId(headSha) || !isGitObjectId(baseSha) || branch === baseRefName) {
     throw new Error("Expected distinct PR and base refs with full commit IDs.");
   }
+  // Git otherwise searches ancestors and can silently select a different project.
+  if (!path.isAbsolute(cwd) || await git(cwd, "rev-parse", "--show-prefix")) {
+    throw new Error("Expected the authorized checkout root.");
+  }
   for (const ref of [branch, baseRefName]) await git(cwd, "check-ref-format", "refs/heads/" + ref);
   await requireRemote(cwd, input, headSha);
   await git(cwd, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", "refs/heads/" + baseRefName, "refs/heads/" + branch);

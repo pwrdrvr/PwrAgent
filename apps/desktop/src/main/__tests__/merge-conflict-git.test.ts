@@ -281,3 +281,12 @@ it("cannot publish a resolution whose evidence exceeds the inspection limit", as
     await expect(run.push(allowed)).rejects.toThrow(/not been inspected/);
   });
 });
+
+it("refuses to expand an authorized subdirectory into its enclosing checkout", async () => {
+  const { cwd, input } = await fixture(false);
+  const nested = path.join(cwd, "nested");
+  await mkdir(nested);
+  const callback = vi.fn();
+  await expect(withConflictWorktree({ ...input, cwd: nested }, callback)).rejects.toThrow(/checkout root/);
+  expect(callback).not.toHaveBeenCalled();
+});

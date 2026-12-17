@@ -9,7 +9,7 @@ import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-stor
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { conflictGraph } from "../workflows/merge-conflict-graph";
-import { resolveConflict, classifyConflict, type ConflictPorts } from "../workflows/merge-conflict-runner";
+import { resolveConflict, classifyConflict, type ConflictMatch, type ConflictPorts } from "../workflows/merge-conflict-runner";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
@@ -22,9 +22,10 @@ const conflict = { files: ["a.ts"], lines: 80, hunks: 1, excerpt: "ours vs their
 function fixture(clean = false) {
   const settings = structuredClone(DEFAULT_MERGE_CONFLICT_WORKFLOW);
   settings.enabled = true;
+  const graph = structuredClone(conflictGraph);
   const data: unknown[] = [];
   const memory: WorkflowStore = {
-    get: () => validateWorkflowGraph(conflictGraph), write: value => String(data.push(value) - 1),
+    get: () => validateWorkflowGraph(graph), write: value => String(data.push(value) - 1),
     read: key => data[Number(key)], save: vi.fn(), admitTurn: vi.fn(),
   };
   const tree = {
@@ -50,8 +51,9 @@ function fixture(clean = false) {
   };
   const incident = { ...input };
   const active = new Map<string, WorkflowEngine>();
-  const run = (store = memory) => resolveConflict(store, actor, incident, tree, settings, ports, active);
-  return { active, settings, incident, tree, calls, verdicts, notice, ports, run };
+  const run = (store = memory, match?: ConflictMatch) =>
+    resolveConflict(store, actor, incident, tree, settings, ports, active, match);
+  return { graph, memory, active, settings, incident, tree, calls, verdicts, notice, ports, run };
 }
 
 it("uses every inclusive threshold and never routes sensitive files as mechanical", () => {
@@ -144,7 +146,7 @@ it("refuses a real graph push after the owner loses admission during judging", a
     if (args[1] === "judge") f.incident.canAdmit = async () => false;
     return result;
   };
-  await expect(f.run()).rejects.toThrow(/push.*admission/);
+  await expect(f.run()).rejects.toThrow(/policy.*admission/);
   expect(f.tree.push).not.toHaveBeenCalled();
   expect(f.notice).not.toHaveBeenCalled();
 });
@@ -197,4 +199,72 @@ it("retains verified success if the next-turn journal cannot be written", async 
   await expect(f.run()).resolves.toContain("PR #9 rebased");
   expect(f.tree.push).toHaveBeenCalledOnce();
   expect(f.notice).toHaveBeenCalledOnce();
+});
+
+function copyFixture() {
+  const f = fixture();
+  const { graph, settings } = f;
+  settings.workflowSlug = graph.id = graph.slug = "team-merge";
+  graph.version = 3;
+  graph.inputs.project = "string";
+  const runScript = vi.fn(async (): Promise<unknown> => ({ summary: "keep both changes" }));
+  const match: ConflictMatch = {
+    input: { prKey: input.prKey, headSha: input.headSha, baseRefName: input.baseRefName, baseSha: input.baseSha, project: input.cwd },
+    version: graph.version, values: {}, revision: 7, runScript,
+  };
+  const pin = { scope: "agent" as const, revision: "d".repeat(64) };
+  graph.nodes.push({
+    id: "reviewChanges", type: "script", slug: "compare", pin, timeoutMs: 5000,
+    args: { project: "$input.project", inspected: "$nodes.inspect.clean" },
+  });
+  graph.edges.find(edge => edge.from === "inspect")!.to = "reviewChanges";
+  graph.edges.push({ from: "reviewChanges", port: "ok", to: "judge" });
+  const judge = graph.nodes.find(node => node.id === "judge")!;
+  judge.id = "evaluate";
+  for (const edge of graph.edges) {
+    if (edge.from === "judge") edge.from = judge.id;
+    if (edge.to === "judge") edge.to = judge.id;
+  }
+  const policy = graph.nodes.find(node => node.id === "policy")!;
+  if (policy.type !== "script") throw new Error("Expected policy");
+  policy.id = "apply";
+  policy.args = { decision: "$nodes.evaluate" };
+  for (const edge of graph.edges) {
+    if (edge.from === "policy") edge.from = policy.id;
+    if (edge.to === "policy") edge.to = policy.id;
+  }
+  const approved = graph.nodes.find(node => node.id === "approved")!;
+  if (approved.type === "match") approved.path = "nodes.apply.approved";
+  return { ...f, match, runScript, pin, runCopy: () => f.run(f.memory, match) };
+}
+
+it("runs pinned evidence on a renamed copy with the matched version, inputs and setup", async () => {
+  const f = copyFixture();
+  f.match.values = { lowRiskMaxFiles: 0, highRiskSelector: "team-high", judgeTemplate: "team-judge" };
+  const render = f.ports.render;
+  f.ports.render = (name, vars) => render(name === "team-judge" ? "merge-judge" : name, vars);
+  const turn = vi.fn(f.ports.turn);
+  f.ports.turn = turn;
+  const get = vi.spyOn(f.memory, "get");
+  await f.runCopy();
+  expect(get).toHaveBeenCalledWith("team-merge", 3);
+  expect(f.runScript).toHaveBeenCalledWith("compare", { project: "/owner", inspected: true }, expect.any(AbortSignal), f.pin);
+  expect(turn.mock.calls[0]?.[5]).toBe("team-high");
+  expect(turn.mock.calls[1]?.[2]).toContain("keep both changes");
+  expect(f.tree.push).toHaveBeenCalledOnce();
+  expect(f.notice).toHaveBeenCalledOnce();
+  expect(f.memory.save).toHaveBeenCalledWith(expect.objectContaining({ source: "forge", setupRevision: 7 }), expect.anything());
+});
+
+it("rejects an otherwise valid graph starting directly at inspection even on a clean rebase", async () => {
+  const f = fixture(true);
+  const { graph } = f;
+  graph.nodes = graph.nodes.slice(graph.nodes.findIndex(n => n.id === "inspect"));
+  graph.edges = graph.edges.filter(edge => graph.nodes.some(node => node.id === edge.from));
+  graph.nodes.unshift({ id: "bypass", type: "match", path: "input.prKey", op: "eq", value: input.prKey, timeoutMs: 1000 });
+  graph.edges.push({ from: "bypass", port: "true", to: "inspect" }, { from: "bypass", port: "false", exit: "ignored" });
+  validateWorkflowGraph(graph);
+  await expect(f.run()).rejects.toThrow(/preflight/);
+  expect(f.tree.push).not.toHaveBeenCalled();
+  expect(f.notice).not.toHaveBeenCalled();
 });
