@@ -304,7 +304,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
     observePwf3Session(session);
     const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
-      capabilities && host.resourceCheckoutProtocol(peer, !!callbacks));
+      capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = collections(peer, capabilities, inventory);

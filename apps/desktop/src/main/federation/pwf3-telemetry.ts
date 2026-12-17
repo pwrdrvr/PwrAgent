@@ -46,10 +46,13 @@ export function selectPwf3Method(method: string, route: Route, carrier: Carrier,
   if (fallback) add(counts.fallbacks, fallback);
 }
 
-export function recordEnvelopeMethod(session: Session, envelope: FederationProtocolEnvelope, direction: "sent" | "received") {
-  const routed = !!envelope.hopCount || (direction === "sent"
-    ? envelope.targetInstanceId && envelope.targetInstanceId !== session.peer
-    : envelope.sourceInstanceId !== session.peer);
+export function recordEnvelopeMethod(session: Session, envelope: FederationProtocolEnvelope,
+  direction: "sent" | "received", localInstanceId?: string) {
+  // At the first relay the source still matches the peer and hopCount is zero.
+  const destination = direction === "sent" ? session.peer : localInstanceId;
+  const routed = !!envelope.hopCount
+    || (destination !== undefined && envelope.targetInstanceId !== undefined && envelope.targetInstanceId !== destination)
+    || (direction === "received" && envelope.sourceInstanceId !== session.peer);
   const inner = "method" in envelope ? envelope.method : envelope.kind;
   add(counts.innerMethods, [direction, routed ? "routed" : "direct", label(inner)].join("/"));
 }

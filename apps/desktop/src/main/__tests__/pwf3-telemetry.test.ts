@@ -90,3 +90,19 @@ it("counts successful Lane 4 and Lane 5 writes and excludes rejected writes", as
   expect(snapshotPwf3Telemetry().emissions).toEqual({ lane4: 1, blob_chunk: 1 });
   controller.abort();
 });
+
+it("distinguishes a first-hop relay from a local delivery before the router increments hopCount", () => {
+  const session = { peer: envelope.sourceInstanceId, sessionBindingId: Buffer.alloc(32),
+    signal: new AbortController().signal } as Session;
+  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() }, undefined, undefined, "secret-local");
+  link.client.startReceiving!();
+  link.deliver(envelope, 100);
+  link.deliver({ ...envelope, targetInstanceId: "secret-local" }, 100);
+  link.deliver({ ...envelope, targetInstanceId: undefined }, 100);
+  const snapshot = snapshotPwf3Telemetry();
+  expect(snapshot.innerMethods).toEqual({
+    "received/direct/backend.startThread": 2,
+    "received/routed/backend.startThread": 1,
+  });
+  expect(JSON.stringify(snapshot)).not.toContain("secret");
+});

@@ -50,7 +50,7 @@ export class EnvelopeLink {
   readonly client: FederationClientWebSocketClient;
 
   constructor(private readonly session: Session, capabilities: FederationCapability[], private readonly callbacks: Callbacks,
-    private readonly blobs?: BlobBridge, resourceCheckoutProtocol?: 2) {
+    private readonly blobs?: BlobBridge, resourceCheckoutProtocol?: 2, private readonly localInstanceId?: string) {
     const signal = session.signal;
     signal.addEventListener("abort", () => {
       for (const item of this.pending.values()) item.reject(new Error("Federation session closed"));
@@ -94,7 +94,7 @@ export class EnvelopeLink {
   async commitBlob(envelope: Envelope, size: number, commit: () => Promise<void>) {
     if (!this.receiving || this.session.signal.aborted) throw new Error("Federation link unavailable");
     await commit();
-    recordEnvelopeMethod(this.session, envelope, "received");
+    recordEnvelopeMethod(this.session, envelope, "received", this.localInstanceId);
     this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
   }
 
@@ -106,7 +106,7 @@ export class EnvelopeLink {
       return;
     }
     this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
-    recordEnvelopeMethod(this.session, envelope, "received");
+    recordEnvelopeMethod(this.session, envelope, "received", this.localInstanceId);
     this.callbacks.onEnvelope?.(envelope);
   }
 
