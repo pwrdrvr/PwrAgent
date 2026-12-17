@@ -50,6 +50,7 @@ function entry(peer: FederationPeerSummary) {
 }
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
+  let disposed = false;
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
   const origins = new ThreadOrigins(host.originRoot);
   const byPeer = new Map<string, Session>();
@@ -130,6 +131,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       state.terminals.delete(id);
     },
   });
+  policy.assertApplicationLanesAvailable();
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { link, navigation, legacy } = get(session);
@@ -314,6 +316,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       sessions.delete(session);
       if (byPeer.get(peer) === session) byPeer.delete(peer);
       navigation.dispose();
+      directory.dispose();
       if (connection) host.disconnected(connection);
     }, { once: true });
     if (connection) {
@@ -361,8 +364,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     };
   }
 
-  carrier.adaptClient = (session, callbacks) => attach(session, callbacks);
-  carrier.ready = session => { if (!sessions.has(session)) attach(session); };
+  carrier.adaptClient = (session, callbacks) => {
+    if (disposed) throw new Error("Application disposed");
+    return attach(session, callbacks);
+  };
+  carrier.ready = session => {
+    if (disposed) return session.close();
+    if (!sessions.has(session)) attach(session);
+  };
   return {
     origins,
     connectTcp,
@@ -531,6 +540,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       for (const id of previous.keys()) directory.change(id);
     },
     dispose() {
+      if (disposed) return;
+      disposed = true;
       for (const session of sessions.keys()) session.close();
       streams.dispose();
       removeEvents();

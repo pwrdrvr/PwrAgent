@@ -88,6 +88,13 @@ export class PeerDirectoryPublisher {
     this.timer ??= setTimeout(() => this.flush(), 100);
   }
 
+  dispose() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.pending.clear();
+    this.sinks.clear();
+  }
+
   flush() {
     clearTimeout(this.timer);
     this.timer = undefined;

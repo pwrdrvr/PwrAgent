@@ -23,8 +23,8 @@ function revision(bytes: Uint8Array, length = 16): Uint8Array {
 
 // The owner supplies rank, badges, provider code and the normalized timestamp.
 export function projectThreadIndexRow(
-  thread: Pick<AppServerThreadSummary, "id" | "title" | "linkedDirectories">,
-  meta: Omit<ThreadIndexRow, "threadId" | "title" | "linkedRepoCount">,
+  thread: Pick<AppServerThreadSummary, "id" | "title" | "linkedDirectories" | "source">,
+  meta: Omit<ThreadIndexRow, "threadId" | "title" | "linkedRepoCount" | "backendId">,
 ): ThreadIndexRow {
   return {
     threadId: thread.id,
@@ -43,6 +43,7 @@ export function projectThreadIndexRow(
     queueDepth: unsigned(meta.queueDepth),
     linkOriginId: meta.linkOriginId,
     rowRev: revision(meta.rowRev),
+    backendId: thread.source,
   };
 }
 

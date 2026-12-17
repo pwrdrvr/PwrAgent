@@ -62,7 +62,7 @@ it("round trips overlapping lists including duplicates and conflicting details",
 
 it("bounds 100 repos with 100 branches and 20 commits apiece", () => {
   const id = "0193cc09-d335-7122-a923-5434a1cfc04a";
-  const thread = { id, title: "Review the navigation baseline cache", linkedDirectories: [],
+  const thread = { id, source: "acp:antigravity" as const, title: "Review the navigation baseline cache", linkedDirectories: [],
     capabilities: ["private"], draft: "private", auditLogs: ["private"] };
   const summaries = Array.from({ length: 100 }, (_, i) => {
     const branches = Array.from({ length: 100 }, (_, j) => "feature/" + i + "/" + j);
@@ -87,9 +87,10 @@ it("bounds 100 repos with 100 branches and 20 commits apiece", () => {
   expect(header.workspaceSummaryCount).toBe(100);
   expect(size(header) + size(summaries)).toBeLessThan(25 * 1024);
   const row = projectThreadIndexRow(thread, {
-    rootThreadId: id, providerKind: 1, attentionRank: 1n, updatedAtMs: 1700000000000n,
+    rootThreadId: id, providerKind: 3, attentionRank: 1n, updatedAtMs: 1700000000000n,
     rowRev: new Uint8Array(16), statusFlags: 0, unreadCount: 1, pendingRequestCount: 0, queueDepth: 0,
   });
+  expect(row.backendId).toBe(thread.source);
   expect(size(row)).toBeLessThanOrEqual(250);
   for (const key of ["capabilities", "draft", "auditLogs", "linkedDirectories"]) {
     expect(row).not.toHaveProperty(key);
