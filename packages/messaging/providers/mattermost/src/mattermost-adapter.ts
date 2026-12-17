@@ -48,6 +48,7 @@ import type {
   MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
 import {
+  readAttachmentResponse,
   captureMessagingInboundReceipt,
   evictStaleStreamAnchors,
   extractMessagingPairingToken,
@@ -966,19 +967,12 @@ export class MattermostAdapter implements MattermostProviderAdapter {
         "User-Agent": "PwrAgent",
       },
     });
-    if (!response.ok) {
-      throw new Error(
-        `mattermost file download failed: ${response.status} ${response.statusText}`,
-      );
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    const data = new Uint8Array(arrayBuffer);
-    const maxBytes = this.capabilityProfile.inboundAttachments?.maxDownloadBytes;
-    if (typeof maxBytes === "number" && data.byteLength > maxBytes) {
-      throw new Error(
-        `mattermost attachment exceeds inbound size limit (${data.byteLength} > ${maxBytes})`,
-      );
-    }
+    const providerLimit = this.capabilityProfile.inboundAttachments?.maxDownloadBytes;
+    const maxBytes = Math.min(request.maxBytes, providerLimit ?? request.maxBytes);
+    const data = await readAttachmentResponse(response, maxBytes, {
+      http: `mattermost file download failed: ${response.status} ${response.statusText}`,
+      limit: "mattermost attachment exceeds inbound size limit",
+    });
     return {
       data,
       fileName: request.attachment.name,

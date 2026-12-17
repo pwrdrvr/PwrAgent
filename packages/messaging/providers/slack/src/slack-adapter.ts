@@ -55,6 +55,7 @@ import type {
   MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
 import {
+  readAttachmentResponse,
   captureMessagingInboundReceipt,
   evictStaleStreamAnchors,
   extractMessagingPairingToken,
@@ -4378,14 +4379,10 @@ export function createSlackApi(botToken: string): SlackApi {
       const response = await fetch(params.url, {
         headers: { Authorization: `Bearer ${botToken}` },
       });
-      if (!response.ok) {
-        throw new Error(`Slack file download failed: HTTP ${response.status}`);
-      }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength > params.maxBytes) {
-        throw new Error("Slack file exceeds configured download limit");
-      }
-      return bytes;
+      return readAttachmentResponse(response, params.maxBytes, {
+        http: `Slack file download failed: HTTP ${response.status}`,
+        limit: "Slack file exceeds configured download limit",
+      });
     },
     async filesInfo(params) {
       const response = await client.files.info(params);

@@ -400,3 +400,25 @@ describe("processMessagingAttachments", () => {
     });
   });
 });
+
+it("limits simultaneous downloads across messages and releases slots after failures", async () => {
+  let active = 0;
+  let peak = 0;
+  let started = 0;
+  const results = await Promise.all(Array.from({ length: 9 }, () => processMessagingAttachments({
+    adapter: {
+      ...createAdapter({}),
+      async downloadAttachment() {
+        started++;
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        throw new Error("download failed");
+      },
+    },
+    attachments: [{ id: "file", kind: "file", disposition: "available", name: "test.txt" }],
+    text: "",
+  })));
+  expect(peak).toBe(4);
+  expect(started).toBe(results.length);
+});

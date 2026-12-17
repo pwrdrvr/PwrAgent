@@ -43,6 +43,7 @@ import type {
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
 import {
+  readAttachmentResponse,
   captureMessagingInboundReceipt,
   evictStaleStreamAnchors,
   looksLikePairingAttempt,
@@ -148,12 +149,7 @@ type TelegramPendingStreamCleanup = {
   failures: number;
 };
 
-type FetchLike = (url: string) => Promise<{
-  arrayBuffer(): Promise<ArrayBuffer>;
-  ok: boolean;
-  status: number;
-  statusText: string;
-}>;
+type FetchLike = (url: string) => Promise<Response>;
 
 type TelegramTypingSignal = {
   interval: ReturnType<typeof setInterval>;
@@ -1049,15 +1045,10 @@ export class TelegramAdapter implements TelegramProviderAdapter {
     const response = await this.fetch(
       `https://api.telegram.org/file/bot${this.options.config.botToken}/${file.file_path}`,
     );
-    if (!response.ok) {
-      throw new Error(
-        `Telegram attachment download failed: ${response.status} ${response.statusText}`,
-      );
-    }
-    const data = new Uint8Array(await response.arrayBuffer());
-    if (data.byteLength > request.maxBytes) {
-      throw new Error("Telegram attachment exceeds the configured download limit.");
-    }
+    const data = await readAttachmentResponse(response, request.maxBytes, {
+      http: `Telegram attachment download failed: ${response.status} ${response.statusText}`,
+      limit: "Telegram attachment exceeds the configured download limit.",
+    });
     return {
       data,
       fileName: request.attachment.name,

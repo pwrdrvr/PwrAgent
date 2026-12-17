@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { TelegramAdapter, type TelegramBotLike, type TelegramChatMember } from "../telegram-adapter.ts";
 import type { MessagingRejectedInboundEvent } from "@pwragent/messaging-interface";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 
 describe("TelegramAdapter inbound security boundary", () => {
   it.each([
@@ -562,4 +562,24 @@ describe("TelegramAdapter inbound-rejected listeners", () => {
       });
     }
   });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const bot = fakeBot();
+  vi.mocked(bot.api.getFile).mockResolvedValue({ file_path: "test" });
+  const adapter = new TelegramAdapter({
+    bot, config: { authorizedActorIds: [], botToken: "token", channel: "telegram" },
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockResolvedValueOnce(response);
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { fileId: "file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

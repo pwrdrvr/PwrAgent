@@ -78,6 +78,28 @@ const DEFAULT_DEPENDENCIES: MessagingAttachmentProcessingDependencies = {
   renderPdfPages,
 };
 
+// Each message already processes attachments serially. Share the remaining
+// budget across simultaneous inbound messages from all connections.
+const MAX_CONCURRENT_DOWNLOADS = 4;
+let activeDownloads = 0;
+const waitingDownloads: Array<() => void> = [];
+
+async function withDownloadSlot<T>(download: () => Promise<T>): Promise<T> {
+  if (activeDownloads < MAX_CONCURRENT_DOWNLOADS) {
+    activeDownloads++;
+  } else {
+    await new Promise<void>((resolve) => waitingDownloads.push(resolve));
+  }
+  try {
+    return await download();
+  } finally {
+    // Transfer the occupied slot directly to the oldest waiter.
+    const next = waitingDownloads.shift();
+    if (next) next();
+    else activeDownloads--;
+  }
+}
+
 export async function processMessagingAttachments(params: {
   adapter: MessagingAdapter;
   attachments: MessagingAttachmentDescriptor[];
@@ -137,7 +159,8 @@ export async function processMessagingAttachments(params: {
       });
       continue;
     }
-    if (!params.adapter.downloadAttachment) {
+    const download = params.adapter.downloadAttachment?.bind(params.adapter);
+    if (!download) {
       rejections.push({
         name: attachment.name,
         reason: "This messaging adapter cannot download attachments.",
@@ -147,10 +170,10 @@ export async function processMessagingAttachments(params: {
 
     let originalRetained = false;
     try {
-      const downloaded = await params.adapter.downloadAttachment({
+      const downloaded = await withDownloadSlot(() => download({
         attachment,
         maxBytes: policy.maxAttachmentBytes,
-      });
+      }));
       if (downloaded.sizeBytes > policy.maxAttachmentBytes || downloaded.data.byteLength > policy.maxAttachmentBytes) {
         rejections.push({
           name: attachment.name,

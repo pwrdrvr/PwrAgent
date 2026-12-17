@@ -21,7 +21,7 @@ import type {
   MessagingRejectedInboundEvent,
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 
 describe("createSlackApi", () => {
   it("calls Agent Session methods through the generic Web API surface", async () => {
@@ -6193,4 +6193,22 @@ describe("SlackAdapter inbound-rejected listeners", () => {
       });
     }
   });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const adapter = new SlackAdapter({
+    config: baseConfig, callbackHandleStore: fakeStore(), socketClient: fakeSocket(),
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockResolvedValueOnce(response);
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { url: "https://example.test/file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });
