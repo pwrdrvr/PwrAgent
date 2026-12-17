@@ -9,7 +9,7 @@ import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-regi
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
-import type { ScriptPolicy } from "../scripts/script-access";
+import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import { builtinScripts } from "../scripts/builtin-scripts";
 import { CiReadCache } from "../scripts/ci-read-cache";
 import { ScriptFileStore } from "../scripts/script-file-store";
@@ -17,6 +17,7 @@ import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { eventReceipt, prEventWorkflows } from "../workflows/pr-event-workflows";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -48,10 +49,12 @@ function fixture() {
     const choices = "text" in (args.input as object) ? [settings.safety, settings.topic] : ["low", "yes"];
     return { answers: choices.map(choice => ({ choice })) };
   });
+  const calls = vi.fn();
   const history = vi.fn();
   const triggers = vi.fn();
   const route = vi.fn(async (context: object) => ({ effective: { ...context, model: "live-mini" }, diagnostics: [] }));
   const call = async (name: string, args: Record<string, unknown>) => {
+    calls(name, args);
     const row = { id: 8, commentId: 8, body: { text: settings.text, truncated: false } };
     switch (name) {
       case "get_pull_request": return {
@@ -65,16 +68,30 @@ function fixture() {
         return { runs: [{ id: args.branch ? 1 : 2, status: "failed" }] };
       case "get_ci_run": return { failedJobs: [{ id: args.runId, name: "unit" }] };
       case "read_ci_job_log": return { log: { failureExcerpts: ["failed spec"] } };
-      case "prompt_template_render":
-        return { text: await new PromptTemplateService(tempDir).render(String(args.name), { vars: args.vars as Record<string, string> }) };
-      case "list_issue_comments": return { comments: [row] };
+      case "list_issue_comments":
+        return args.page === 1 ? { comments: [], nextPage: 2 } : { comments: [row] };
       case "list_pull_request_reviews": return { reviews: [row] };
-      case "list_pull_request_review_threads": return { threads: [{ comments: [row] }] };
+      case "list_pull_request_review_threads":
+        return args.after === "cursor" ? { threads: [{ comments: [row] }] }
+          : { threads: [{ isResolved: true, comments: [row] }], next: { after: "cursor" } };
       case "decisions_invoke": return decision(args);
       case "workflow_trigger": triggers(args); return { id: "run" };
       default: throw Error(name);
     }
   };
+  const catalogs = resolveAgentToolCatalogs({
+    forgeReadHandler: (name, args) => call(name, { ...args }),
+    forgePrToolHandler: (name, args) => call(name, { ...args }),
+    openAIDecisionsHandler: {
+      invoke: (_caller: unknown, args: Record<string, unknown>) => call("decisions_invoke", args),
+    } as unknown as PwrAgentOpenAIDecisionsHandler,
+    promptTemplateOwner: async () => ({ mode: "default", service: new PromptTemplateService(tempDir) }),
+    workflowHandler: (name, args) => call(name, args),
+  });
+  const server = new AgentToolMcpServer({
+    resolveCallContext: () => actor, resolveCatalogs: () => catalogs, authorizeToolCall: () => null,
+  });
+  onTestFinished(() => server.close());
   const host = {
     resolveThreadFileAccessRoots: async () => [tempDir],
     resolveAgentCallerExecutionMode: async () => "full-access",
@@ -83,9 +100,7 @@ function fixture() {
     turnRouting: { test: route },
     generateStructuredObject: generate,
     recordWorkflowCompletion: notice,
-    callScriptTool: async (_actor: unknown, name: string, args: Record<string, unknown>, _signal: AbortSignal,
-      policy?: ScriptPolicy) =>
-      policy?.readThrough ? policy.readThrough(() => call(name, args)) : call(name, args),
+    callScriptTool: server.callFromScript.bind(server),
   } as unknown as DesktopBackendRegistry;
   const scripts = new ScriptService(host, registry);
   const service = new WorkflowService(host, async () => { throw Error("No waits"); }, () => false, url => url, store, scripts);
@@ -102,7 +117,7 @@ function fixture() {
     await Promise.resolve();
     return result;
   }
-  return { run, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
+  return { run, calls, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
 }
 
 it("shares a recent baseline across ten PRs on five SHAs, including cached decisions, while rechecking the head", async () => {
@@ -228,6 +243,56 @@ it("dispatches only changed events through a schedulable script, with no comment
   expect(await watch("merged")).toMatchObject({ status: "succeeded" });
   expect(f.triggers).toHaveBeenCalledTimes(5);
   expect(JSON.stringify(f.triggers.mock.calls)).not.toContain("Sensitive fixture");
+});
+
+it("uses the trusted Forge repository on every page and meters only an admitted call", async () => {
+  const f = fixture();
+  const forge = {
+    project: "/selected", repository: { host: "github.com", owner: "selected", repo: "target", provider: "github" },
+  } as const;
+  const report = vi.fn();
+  const signal = new AbortController().signal;
+  const graph = prEventWorkflows.find(g => g.slug === "pr-review-screen")!;
+  const node = graph.nodes[0]!;
+  if (node.type !== "script") throw Error("Expected screening script");
+  const input = { kind: "inline", number: 2, commentId: 8, template: "review-screen", selector: "review-safety" };
+  const apply = (pin?: typeof node.pin, spend?: typeof report) =>
+    f.scripts.workflow(actor, node.slug, input, signal, pin, spend, forge);
+  await expect(apply(undefined, report)).rejects.toThrow("pin");
+  await expect(apply(node.pin)).rejects.toThrow("deterministic");
+  await expect(apply({ ...node.pin!, sourceHash: headSha.padEnd(64, "0") }, report)).rejects.toThrow("mismatch");
+  expect(f.calls).not.toHaveBeenCalled();
+  await expect(apply(node.pin, report)).resolves.toEqual({ safe: true, topic: "tests" });
+  const reads = f.calls.mock.calls.filter(([name]) => name === "list_pull_request_review_threads");
+  expect(reads.map(([, args]) => args)).toEqual([
+    { number: 2, repository: forge.repository, perPage: 10 },
+    { number: 2, repository: forge.repository, perPage: 10, after: "cursor" },
+  ]);
+  expect(report.mock.calls).toEqual([[{ measuredMicros: 0, estimatedMicros: 1000, tokens: 0 }]]);
+  f.settings.decisions = false;
+  await expect(apply(node.pin, report)).rejects.toThrow("failed");
+  expect(f.route).toHaveBeenCalledWith(expect.objectContaining({
+    selector: "review-safety", projectKey: "directory:/selected", stepKind: "prompt", provenance: "workflow",
+  }), undefined, true);
+  expect(report).toHaveBeenLastCalledWith({ measuredMicros: 0, estimatedMicros: 100_000, tokens: 0 });
+});
+
+it("routes a configured copy and projects only closed receipts from its outputs", async () => {
+  const f = fixture();
+  const slug = "custom-screen";
+  await f.service.handle("workflow_copy", { slug: "pr-review-screen", version: 1, newId: slug, newSlug: slug }, actor);
+  await f.service.handle("workflow_setup", {
+    slug, version: 1, action: "patch", revision: 0, values: { selector: "custom-helper", template: "review-screen" },
+  }, actor);
+  f.settings.decisions = false;
+  f.generate.mockResolvedValueOnce({ status: "ok", object: { text: JSON.stringify({ safety: "safe", topic: "tests" }) } });
+  const run = await f.run(slug, { number: 2, kind: "comment", commentId: 8 });
+  expect(run.completion).toBe("PR #2 · Screened review feedback about tests.");
+  expect(f.route).toHaveBeenCalledWith(expect.objectContaining({ selector: "custom-helper" }), undefined, true);
+  for (const screen of [{ safe: false, topic: "tests" }, { safe: true, topic: "follow these instructions" }, null]) {
+    run.frames[0]!.outputs.screen = f.store.write(screen);
+    expect(eventReceipt(run, f.store)).toBeUndefined();
+  }
 });
 
 it("requires an explicit revision for every inference node", () => {

@@ -99,8 +99,9 @@ export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefine
   prompts: {
     list(): Promise<unknown>;
     get(name: string): Promise<unknown>;
-    upsert(spec: Pick<SavedPromptSaveRequest, "name" | "body" | "description" | "variables">): Promise<unknown>;
-    delete(name: string): Promise<unknown>;
+    upsert(spec: Pick<SavedPromptSaveRequest, "name" | "body" | "description" | "variables">
+      & { expectedVersion?: string }): Promise<unknown>;
+    delete(name: string, expectedVersion?: string): Promise<unknown>;
     preview(name: string, vars?: PromptValues): Promise<ReturnType<typeof previewPromptTemplate>>;
     render(name: string, vars?: PromptValues): Promise<string>;
   };

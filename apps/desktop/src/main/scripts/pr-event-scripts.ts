@@ -52,7 +52,12 @@ const feedback = `
       if (target !== undefined) {
         const found = batch.find(item => item.id === target);
         if (found) return [found];
-      } else rows.push(...batch);
+      } else {
+        // A scheduled watch also digests one revision per row. Leave room
+        // under the 64-call limit for its cursor and workflow dispatch.
+        rows.push(...batch);
+        if (rows.length > 48) rows.splice(0, rows.length - 48);
+      }
       if (!more) break;
     }
     return rows;

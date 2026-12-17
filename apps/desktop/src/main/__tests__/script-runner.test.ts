@@ -155,3 +155,37 @@ it("denies even a one-item workflow batch before a prompt, and cannot infer agai
   });
   expect(decision).not.toHaveBeenCalled();
 });
+
+it("enforces the underlying tool grants for every SDK operation and keeps task handles distinct from inference", async () => {
+  const task = { backend: "codex", threadId: "child", turnId: "one" };
+  const tool = vi.fn(async (name: string, args) => {
+    if (name === "prompt_template_render") return { text: "Rendered " + args.vars.subject };
+    if (name === "handoff_task") return task;
+    if (name === "call_mcp_tool") return { vectors: [[1, 0]] };
+    return { state: "complete" };
+  });
+  const source = `export default async function(ctx) {
+    const vars = { subject: "PR" };
+    const selection = await ctx.agent.select({ selector: "test", stepKind: "handoff" });
+    const handle = await ctx.agent.start({ template: "review", vars, selector: "test" });
+    const status = await ctx.agent.status(handle);
+    const answer = await ctx.agent.prompt({ template: "ask", vars, selector: "cheap" });
+    const vectors = await ctx.embeddings.embed({connectionId:"selected", toolName:"embed", schemaRevision:"r1",
+      arguments:{input:[answer]}});
+    return { handle, status, answer, vectors, selection };
+  }`;
+  const tools = ["routing_rule_test", "handoff_task", "get_thread_status", "prompt_template_render", "call_mcp_tool"];
+  const allowed = { ...caller, tool, select: async () => ({ matchedRuleIds: ["first"] }) };
+  const script = defineScript({
+    slug: "sdk", capabilities: { tools: [...tools, "mcp__selected__embed"], agentPrompt: true },
+  }, source);
+  for (const excluded of tools) {
+    expect((await runScript(script, {}, { ...allowed, toolAllowlist: tools.filter(t => t !== excluded) })).status).toBe("failed");
+  }
+  expect(await runScript(script, {}, allowed)).toMatchObject({
+    status: "succeeded", agentPromptCount: 1, result: { handle: task, status: { state: "complete" },
+      answer: "ok", vectors: { vectors: [[1, 0]] }, selection: { matchedRuleIds: ["first"] } },
+  });
+  expect(tool).toHaveBeenCalledWith("handoff_task", { selector: "test", task: "Rendered PR" }, expect.any(AbortSignal));
+  expect(tool).toHaveBeenCalledWith("get_thread_status", { backend: "codex", threadId: "child" }, expect.any(AbortSignal));
+});

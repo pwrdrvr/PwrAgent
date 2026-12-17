@@ -133,6 +133,13 @@ export class ScriptService {
     const location = await this.location(actor);
     signal.throwIfAborted();
     if ((pin || reportSpend) && !pin?.revision) throw new Error("Expected an exact workflow script pin");
+    if (forge) {
+      const { project, repository } = forge;
+      if (!repository || !["github", "gitlab"].includes(repository.provider)
+        || [project, repository.host, repository.owner, repository.repo].some(value => typeof value !== "string" || !value.trim())) {
+        throw new Error("Missing Forge event project or repository");
+      }
+    }
     const project = forge?.project ?? location.project;
     // A Forge binding identifies an event. It cannot grant file access.
     const root = forge ? location.roots.find(path => path === project) : location.root;
@@ -140,7 +147,7 @@ export class ScriptService {
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
     tools?.forEach(checkWorkflowTool);
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
-    const result = await this.execute(script, project, actor, input, signal, undefined, true, undefined, forge);
+    const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge });
     // A failed attempt still consumes the single slot. A cache hit consumes none.
     reportSpend?.(result.decisionSpend ?? {
       measuredMicros: 0, tokens: 0, estimatedMicros: result.agentPromptCount * 100_000 + result.decisionCallCount * 1000,
@@ -163,13 +170,15 @@ export class ScriptService {
     if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     // Keep the published manifest intact for revision quarantine.
     return this.execute(script, project, record, scriptObject(record.scriptInput ?? {}),
-      signal, record.executionProfile, false, record.runTimeoutMs);
+      signal, { profile: record.executionProfile, runTimeoutMs: record.runTimeoutMs });
   }
 
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
-    signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false, runTimeoutMs?: number,
-    forge?: ForgeContext,
+    signal?: AbortSignal,
+    { profile, workflow, forge, runTimeoutMs }: {
+      profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
+    } = {},
   ) {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     // Derive identity and provenance on the owner. Script input can name a
@@ -232,8 +241,11 @@ export class ScriptService {
         return { ...preview, provenance };
       },
       prompt: async (spec, abort, remainingMs) => {
+        const deadline = performance.now() + remainingMs;
         const selected = await select(spec, "prompt");
-        return this.prompt({ ...spec, ...selected }, project, abort, remainingMs);
+        const timeoutMs = Math.floor(deadline - performance.now());
+        if (timeoutMs <= 0) throw Error("Script deadline exceeded");
+        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs);
       },
     }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));

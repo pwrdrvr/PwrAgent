@@ -101,7 +101,7 @@ export const prEventWorkflows = [ci, review, merged];
 // model output, ref, or user-defined graph exit is promoted into a turn.
 export function eventReceipt(run: WorkflowRun, store: WorkflowStore): string | undefined {
   const frame = run.frames[0];
-  if (!frame) return;
+  if (!frame || !run.exit || !["triaged", "also_on_base", "screened", "proposed"].includes(run.exit)) return;
   function read(key?: string): WorkflowData {
     const value = key && store.read(key);
     return value && typeof value === "object" && !Array.isArray(value) ? value as WorkflowData : {};

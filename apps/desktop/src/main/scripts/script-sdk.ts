@@ -96,17 +96,51 @@ function scriptDefinitions(details: Detail[]): string {
       entries.push(`  ${JSON.stringify(name)}: { input: ${input}; output: ${outputType} };`);
     }
   }
+  const available = new Set(details.map(detail => detail.name));
+  const prompts: string[] = [];
+  const agent: string[] = [];
+  const template = available.has("prompt_template_render");
+  for (const [action, signature] of [
+    ["list", "()"], ["get", "(name: string)"], ["delete", "(name: string, expectedVersion?: string)"],
+    ["upsert", '(spec: Definitions["prompt_template_upsert"]["input"])'],
+    ["preview", "(name: string, vars?: Vars)"], ["render", "(name: string, vars?: Vars)"],
+  ] as const) {
+    const name = "prompt_template_" + action;
+    if (available.has(name)) {
+      const result = action === "render" ? "string" : `Definitions["${name}"]["output"]`;
+      prompts.push(`${action}${signature}: Promise<${result}>`);
+    }
+  }
+  if (available.has("routing_rule_test")) {
+    agent.push('select(spec: Model & { stepKind?: "prompt" | "handoff" }): Promise<Definitions["routing_rule_test"]["output"] & { provenance: string }>');
+  }
+  if (available.has("handoff_task")) {
+    const text = template ? '({ task: string; template?: never } | Template & { task?: never })' : '{ task: string }';
+    agent.push(`start(spec: Model & Omit<Definitions["handoff_task"]["input"], "task"> & ${text}): Promise<Definitions["handoff_task"]["output"]>`);
+  }
+  if (available.has("get_thread_status")) {
+    agent.push('status(handle: { backend: string; threadId: string }): Promise<Definitions["get_thread_status"]["output"]>');
+  }
+  agent.push(template
+    ? 'prompt(spec: Prompt & { template?: never } | Omit<Prompt, "prompt"> & Template & { prompt?: never }): Promise<string>'
+    : "prompt(spec: Prompt): Promise<string>");
   return `export type Definitions = {
 ${entries.join("\n")}
 };
 type Args<T> = Record<never, never> extends T ? [args?: T] : [args: T];
+type Prompt = ${typeOfSchema(promptSchema)};
+type Vars = Record<string, string | number | boolean>;
+type Template = { template: string; vars?: Vars };
+type Model = Omit<Prompt, "prompt" | "cwd" | "maxTokens">;
 export type ScriptContext = {
   input: Readonly<Record<string, unknown>>;
   tools: { [K in keyof Definitions]: (...args: Args<Definitions[K]["input"]>) => Promise<Definitions[K]["output"]> } & {
     call<K extends keyof Definitions>(name: K, ...args: Args<Definitions[K]["input"]>): Promise<Definitions[K]["output"]>;
   };
   ${decisions}
-  agent: { prompt(spec: ${typeOfSchema(promptSchema)}): Promise<string> };
+  agent: { ${agent.join("; ")} };
+  ${prompts.length ? "prompts: { " + prompts.join("; ") + " };" : ""}
+  ${available.has("call_mcp_tool") ? 'embeddings: { embed(request: Definitions["call_mcp_tool"]["input"]): Promise<unknown> };' : ""}
   kv: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; digest(value: unknown): Promise<string> };
   log(...args: unknown[]): void;
   warn(...args: unknown[]): void;
@@ -123,7 +157,7 @@ const methods = new Map([
   ["prompt_template_get", "ctx.prompts.get(name)"],
   ["prompt_template_preview", "ctx.prompts.preview(name,vars)"],
   ["prompt_template_upsert", "ctx.prompts.upsert(spec)"],
-  ["prompt_template_delete", "ctx.prompts.delete(name)"],
+  ["prompt_template_delete", "ctx.prompts.delete(name,expectedVersion?)"],
   ["decisions_invoke", "ctx.decisions.available()/invoke(id,input)/invokeBatch(id,inputs)/classify(spec)"],
   ["call_mcp_tool", "ctx.embeddings.embed({connectionId,toolName,schemaRevision,arguments})"],
 ]);
