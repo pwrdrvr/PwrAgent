@@ -1206,18 +1206,6 @@ describe("sidebar thread card", () => {
       "11 ahead of main · 1 unpublished on a detached HEAD",
     ],
     [
-      "a fresh detached HEAD even with its base",
-      { baseBranch: "main", baseAheadCommitCount: 0, baseBehindCommitCount: 0 },
-      "HEAD",
-      "Even with main",
-    ],
-    [
-      "a fresh detached HEAD behind its base",
-      { baseBranch: "main", baseAheadCommitCount: 0, baseBehindCommitCount: 4 },
-      "HEAD",
-      "4 behind main",
-    ],
-    [
       "only new files, which change no line count",
       { dirtyFiles: 2, untrackedFiles: 2 },
       "fix/factory-icons",
@@ -1232,6 +1220,36 @@ describe("sidebar thread card", () => {
     });
     const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((row) => row.textContent);
     expect(facts).toContain(fact);
+  });
+
+  it.each([
+    ["even with its base", { baseAheadCommitCount: 0, baseBehindCommitCount: 0 }, "Even with main"],
+    ["behind its base", { baseAheadCommitCount: 0, baseBehindCommitCount: 4 }, "4 behind main"],
+  ])("names a fresh detached HEAD's base drift in the card: %s", (_name, counts, fact) => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: "HEAD",
+        gitWorkingState: {
+          dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+          baseBranch: "main", ...counts,
+        },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((row) => row.textContent);
+    expect(facts).toContain(fact);
+  });
+
+  it("says nothing about drift when the base's counts never arrived", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: "HEAD",
+        gitWorkingState: {
+          dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+          baseBranch: "main",
+        },
+      })],
+    });
+    expect(hoverOpen("a")).not.toHaveTextContent("Even with main");
   });
 
   it("opens no tooltip beside the card from the unpushed and uncommitted chips", () => {
