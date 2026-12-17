@@ -79,7 +79,8 @@ describe("ProjectForgeAutomationIndex", () => {
     index.rememberDirectories(buildDirectorySummaries({ threads, launchpadsByKey: {
       [key]: {
         directoryKey: key, directoryKind: "directory", directoryLabel: "repo", directoryPath: clone,
-        backend: "codex", executionMode: "full-access", prompt: "", createdAt: 1, registeredAt: 1, updatedAt: 1,
+        backend: "codex", workMode: "local", executionMode: "full-access", prompt: "",
+        createdAt: 1, registeredAt: 1, updatedAt: 1,
       },
     } }));
     expect(index.threadKeysForDirectory(key)).toEqual([`codex:${clone}`]);
