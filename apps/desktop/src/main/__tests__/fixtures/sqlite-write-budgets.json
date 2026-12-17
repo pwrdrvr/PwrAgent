@@ -1,6 +1,8 @@
 {
   "workflow-forge-duplicate": {"commits": 0, "note": "Reject duplicate and unauthorized Forge deliveries", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-forge-admission": {"commits": 3, "note": "Admit once and complete one Forge script step", "observedWalBytes": 65920, "rowsChanged": 7, "statements": 7},
+  "workflow-forge-remove": {"commits": 1, "note": "Reset one active Forge binding and release its scope", "observedWalBytes": 16480, "rowsChanged": 3, "statements": 3},
+  "workflow-forge-forget": {"commits": 1, "note": "Permanently forget an overlay and one Forge assignment", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 5},
   "workflow-forge-read": {"commits": 0, "note": "Inspect, match and reject conflicting Forge rules", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-forge-bind": {"commits": 1, "note": "Bind a Forge trigger and index its scope", "observedWalBytes": 16512, "rowsChanged": 3, "statements": 3},
   "merge-conflict-evidence": {"commits": 39, "note": "Pinned script and Decision judge before and after verification", "observedWalBytes": 729240, "rowsChanged": 84, "statements": 86},

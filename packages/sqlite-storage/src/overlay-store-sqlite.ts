@@ -81,6 +81,7 @@ import { ThreadDependencyStore } from "./thread-dependency-store";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
+import { forgetWorkflowForgeBindings } from "./workflow-setup-store";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 import { CodexEnvironmentLiveOutput } from "./codex-environment-live-output";
 import type {
@@ -14340,6 +14341,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       // fires delete triggers, which would erase a live thread's cards.
       this.subAgentTable.deleteForThreads(storageKeys);
       this.usageActivityTable.deleteForThreads(storageKeys);
+      forgetWorkflowForgeBindings(this.stateDb, records);
     })();
     this.navigationOverlayCache = undefined;
   }

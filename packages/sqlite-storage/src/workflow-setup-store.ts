@@ -12,8 +12,22 @@ export type WorkflowDelivery = {
   turn_id: string | null;
 };
 
-export function workflowScope({ backend, threadId }: WorkflowActor) {
+export function workflowScope({ backend, threadId }: Pick<WorkflowActor, "backend" | "threadId">) {
   return JSON.stringify([backend, threadId]);
+}
+
+// Only permanent retention cleanup retires a claim. Archiving or temporarily
+// losing Agent permissions cannot hand the project to another workflow.
+export function forgetWorkflowForgeBindings(state: StateDb, owners: WorkflowForgeMatch["actor"][]) {
+  if (!state.raw.prepare("SELECT 1 FROM workflow_forge_bindings LIMIT 1").get()) return;
+  state.raw.prepare("DELETE FROM workflow_forge_bindings WHERE scope IN (SELECT value FROM json_each(?))")
+    .run(JSON.stringify(owners.map(workflowScope)));
+}
+
+// A pre-Forge writer can advance the setup revision without advancing the
+// index. Treat an unindexed payload as paused until the Agent explicitly binds.
+function liveBinding(binding: WorkflowForgeBinding, event: string | null | undefined): WorkflowForgeBinding {
+  return binding.event === event ? binding : { ...binding, enabled: false };
 }
 
 type ForgeRow = {
@@ -51,24 +65,41 @@ export class WorkflowSetupStore {
     const history = db.prepare(`SELECT revision, version, at, action FROM workflow_setup_history
       WHERE scope = ? AND slug = ? ORDER BY revision DESC LIMIT 100`)
       .all(scope, slug) as { revision: number; version: number; at: number; action: string }[];
-    const row = db.prepare(`SELECT h.file, b.next_at, b.delivered, b.revision FROM workflow_setup_history h
+    const row = db.prepare(`SELECT h.file, b.next_at, b.delivered, b.revision, f.event FROM workflow_setup_history h
       LEFT JOIN workflow_bindings b ON b.scope = h.scope AND b.slug = h.slug AND b.revision = h.revision
+      LEFT JOIN workflow_forge_bindings f ON f.scope = b.scope AND f.slug = b.slug AND f.revision = b.revision
       WHERE h.scope = ? AND h.slug = ? AND h.version = ? ORDER BY h.revision DESC LIMIT 1`)
-      .get(scope, slug, version) as { file: string; next_at: number | null; delivered: number; revision: number | null } | undefined;
+      .get(scope, slug, version) as {
+        file: string; next_at: number | null; delivered: number; revision: number | null; event: string | null;
+      } | undefined;
     const activeVersion = history[0]?.version;
     const active = activeVersion && activeVersion !== version
-      ? db.prepare(`SELECT b.next_at, b.turn_id, h.file FROM workflow_bindings b
+      ? db.prepare(`SELECT b.next_at, b.turn_id, b.delivered, h.file, f.event FROM workflow_bindings b
           JOIN workflow_setup_history h USING (scope, slug, revision)
+          LEFT JOIN workflow_forge_bindings f USING (scope, slug, revision)
           WHERE b.scope = ? AND b.slug = ?`)
-        .get(scope, slug) as { next_at: number | null; turn_id: string | null; file: string } : undefined;
-    const prior = active ? this.files.read(active.file) as WorkflowSetup : undefined;
-    const priorForge = prior?.binding?.kind === "forge" ? prior.binding : undefined;
+        .get(scope, slug) as {
+          next_at: number | null; turn_id: string | null; delivered: number; file: string; event: string | null;
+        } : undefined;
+    // Old schedule and completion payloads are unnecessary for replacing them.
+    // A paused Forge rule has no live claim, but can still seed an upgrade.
+    let prior: WorkflowSetup | undefined;
+    if (active && active.next_at === null && active.turn_id === null && !active.delivered) {
+      try {
+        prior = this.files.read(active.file) as WorkflowSetup;
+      } catch {
+        // The live trigger is fenced by the database even if its old file is
+        // unavailable. Allow explicit reset or replacement on a healthy version.
+      }
+    }
+    const priorForge = prior?.binding?.kind === "forge" ? liveBinding(prior.binding, active?.event) : undefined;
     const saved = row ? this.files.read(row.file) as WorkflowSetup : undefined;
+    const binding = saved?.binding?.kind === "forge" ? liveBinding(saved.binding, row?.event) : saved?.binding;
     return {
       history, activeVersion, ...(priorForge && { priorForge, priorForgeValues: prior?.values }),
-      priorBinding: !!active && (active.next_at !== null || active.turn_id !== null || !!priorForge?.enabled),
+      priorBinding: !!active && (active.next_at !== null || active.turn_id !== null || !!active.event),
       version, revision: history[0]?.revision ?? 0,
-      values: saved?.values ?? {}, binding: row?.revision ? saved?.binding : undefined,
+      values: saved?.values ?? {}, binding: row?.revision ? binding : undefined,
       nextAt: row?.next_at ?? undefined, delivered: !!row?.delivered,
     };
   }
@@ -127,10 +158,10 @@ export class WorkflowSetupStore {
       db.transaction(() => {
         const latest = db.prepare("SELECT MAX(version) AS version FROM workflow_graph_versions WHERE slug = ?")
           .get(slug) as { version: number | null };
-        const current = db.prepare(`SELECT b.revision, b.next_at, b.turn_id, b.delivered, f.event FROM workflow_bindings b
+        const current = db.prepare(`SELECT b.revision, b.next_at, b.turn_id, b.delivered, f.revision AS forgeRevision FROM workflow_bindings b
           LEFT JOIN workflow_forge_bindings f USING (scope, slug)
           WHERE b.scope = ? AND b.slug = ?`)
-          .get(scope, slug) as (Pick<WorkflowDelivery, "revision" | "next_at"> & { delivered: number; event: string | null }) | undefined;
+          .get(scope, slug) as (Pick<WorkflowDelivery, "revision" | "next_at"> & { delivered: number; forgeRevision: number | null }) | undefined;
         // A trigger can fire after a draft was read without changing the setup
         // revision. A parameter edit must never re-arm the consumed event.
         const keep = action === "patch" && current && this.activeVersion(actor, slug) === version;
@@ -140,10 +171,13 @@ export class WorkflowSetupStore {
           throw new Error("Workflow setup conflict. Refresh before saving.");
         }
         if (binding?.kind === "forge" && binding.enabled) {
+          if (action !== "bind" && current?.forgeRevision !== revision) {
+            throw new Error("Forge binding conflict. Refresh and bind explicitly.");
+          }
           this.checkForge(actor, slug, binding);
           db.prepare(`INSERT OR REPLACE INTO workflow_forge_bindings (scope, slug, revision, event, filter, projects)
             VALUES (?, ?, ?, ?, ?, ?)`).run(scope, slug, revision + 1, binding.event, binding.scope, JSON.stringify(binding.projects));
-        } else if (current?.event) {
+        } else if (current?.forgeRevision) {
           db.prepare("DELETE FROM workflow_forge_bindings WHERE scope = ? AND slug = ?").run(scope, slug);
         }
         db.prepare(`INSERT INTO workflow_setup_history (scope, slug, revision, version, at, action, file)
