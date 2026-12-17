@@ -6,7 +6,7 @@ import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "./pwf3-application";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
-import { gatewayPin, pairingAuthorities, ProductionPolicy } from "./pwf3-production-policy";
+import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
@@ -6362,17 +6362,8 @@ export class DesktopFederationRuntime {
               if (!peer.pinnedPublicKeyPem || peer.revokedAt !== undefined || peer.status === "revoked"
                 || peer.status === "rejected" || peer.status === "disabled" || peer.id === localInstanceId) continue;
               try {
-                const pin = gatewayPin(peer.id, peer.pinnedPublicKeyPem);
-                let scopes = 1n;
-                if (peer.permissionRole === "full") {
-                  if (peer.capabilities.includes("thread_detail")) scopes |= 2n;
-                  if (peer.capabilities.includes("thread_navigation")) scopes |= 16n;
-                  if (permissions.remoteShells && peer.capabilities.includes("remote_pty")) scopes |= 64n;
-                  if (permissions.portForwarding && peer.capabilities.includes("service_forward_v2")) scopes |= 128n;
-                  if (peer.capabilities.includes("turn_input_blobs")
-                    || (permissions.filePush && peer.capabilities.includes("file_push"))) scopes |= 512n;
-                }
-                pins.set(peer.id, { ...pin, scopes });
+                pins.set(peer.id, trustedPeerPin(peer.id, peer.pinnedPublicKeyPem, peer.permissionRole,
+                  peer.capabilities, permissions));
               } catch {
                 // An unusable legacy key must never fall through to another pin.
               }

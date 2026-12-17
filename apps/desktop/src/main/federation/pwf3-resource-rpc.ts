@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
@@ -43,6 +43,7 @@ type Receipt = Prepared & {
   caller: string;
   request: Prepare;
   bytes?: Buffer;
+  prefix?: PrefixDigest;
   stream?: RawBinding;
   barrier: boolean;
   publishing?: Promise<ResourceRef>;
@@ -68,6 +69,41 @@ const capability = {
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
 const wireRef = (ref: ResourceRef) => fields(encodeValue(resourceRef, ref));
 const ttl = 600000;
+
+// A retry at the current offset needs only a hash copy. For an arbitrary
+// rewind, replay less than one block from the nearest saved SHA-256 state.
+// The 128 MiB file limit bounds this to 512 checkpoints per staged file.
+const block = 256 * 1024;
+class PrefixDigest {
+  private readonly checkpoints: Hash[] = [];
+  private current = createHash("sha256");
+  private length = 0;
+
+  append(bytes: Uint8Array) {
+    for (let pos = 0; pos < bytes.length;) {
+      const size = Math.min(block - this.length % block, bytes.length - pos);
+      this.current.update(bytes.subarray(pos, pos + size));
+      pos += size;
+      this.length += size;
+      if (this.length % block === 0) this.checkpoints.push(this.current.copy());
+    }
+  }
+
+  at(bytes: Buffer, offset: number) {
+    if (offset === this.length) return this.current.copy();
+    const index = Math.floor(offset / block);
+    const state = index ? this.checkpoints[index - 1].copy() : createHash("sha256");
+    return state.update(bytes.subarray(index * block, offset));
+  }
+
+  rewind(offset: number, state: Hash) {
+    this.checkpoints.length = Math.floor(offset / block);
+    this.current = state;
+    this.length = offset;
+  }
+
+  digest() { return this.current.copy().digest(); }
+}
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
   throw Object.assign(new Error("PWF3 resource operation failed"), { code });
@@ -330,6 +366,7 @@ export class ResourceRpc {
     entry.stream?.abort();
     if (entry.bytes) this.release(entry.caller, entry.bytes.length);
     entry.bytes = undefined;
+    entry.prefix = undefined;
     entry.status.state = state;
     if (state !== "committed") entry.status.verifiedOffset = 0n;
   }
@@ -353,16 +390,18 @@ export class ResourceRpc {
       check();
       const bytes = source?.bytes ?? Buffer.alloc(size);
       if (bytes.length > size) fail(E.ERR_ITEM_TOO_LARGE);
+      const prefix = new PrefixDigest();
+      if (!upload) prefix.append(bytes);
       const duration = upload ? Math.min(ttl, Number(request.requestedLifetime)) : ttl;
       const ref: ResourceRef = {
         owner, transferId: randomUUID(), purpose: request.purpose, lifetime: BigInt(Date.now() + duration),
-        digest: upload ? request.digest : hash(bytes), length: BigInt(bytes.length),
+        digest: upload ? request.digest : prefix.digest(), length: BigInt(bytes.length),
         name: sanitizeTurnAttachmentName(upload ? request.name : source!.name),
         mediaType: upload ? request.mediaType : source!.mediaType,
       };
       wireRef(ref);
       const status: Status = { state: "prepared", verifiedOffset: 0n };
-      const entry: Receipt = { request, caller, ref, status, bytes, barrier: false,
+      const entry: Receipt = { request, caller, ref, status, bytes, prefix, barrier: false,
         idle: setTimeout(() => {
           if (!entry.publishing) this.discard(entry, "aborted");
         }, 30000).unref(),
@@ -427,12 +466,13 @@ export class ResourceRpc {
       });
       return entry.publishing;
     }
-    const { bytes } = entry;
+    const { bytes, prefix } = entry;
     const start = open.verifiedOffset;
     const upload = open.direction === "upload";
-    if (!bytes || entry.stream || entry.publishing || status.state === "committed" || open.direction !== entry.request.direction
-      || (upload && start > status.verifiedOffset)
-      || (start && !hash(bytes.subarray(0, Number(start))).equals(open.prefixDigest!))) fail(E.ERR_CONFLICT);
+    if (!bytes || !prefix || entry.stream || entry.publishing || status.state === "committed" || open.direction !== entry.request.direction
+      || (upload && start > status.verifiedOffset)) fail(E.ERR_CONFLICT);
+    const state = prefix.at(bytes, Number(start));
+    if (start && !state.copy().digest().equals(open.prefixDigest!)) fail(E.ERR_CONFLICT);
     const progress = (offset: bigint, barrier: boolean) => {
       entry.idle.refresh();
       status.verifiedOffset = offset;
@@ -441,14 +481,18 @@ export class ResourceRpc {
     const binding = this.blobs.bind(session, open.streamId, call.operation.requiredGrantScopes, true, {
       check, start, length: ref.length, progress, ended: () => { entry.stream = undefined; },
       consume: upload ? async (frame, next) => {
-        if (frame.frameType === 2) bytes.set(frame.payload.subarray(8), Number(status.verifiedOffset));
-        else if (!hash(bytes).equals(ref.digest)) {
+        if (frame.frameType === 2) {
+          const chunk = frame.payload.subarray(8);
+          bytes.set(chunk, Number(status.verifiedOffset));
+          prefix.append(chunk);
+        } else if (!prefix.digest().equals(ref.digest)) {
           status.verifiedOffset = 0n;
           fail(E.ERR_CONFLICT);
         }
         progress(next, frame.frameType === 4);
       } : undefined,
     });
+    if (upload) prefix.rewind(Number(start), state);
     entry.stream = binding;
     status.state = "transferring";
     progress(start, false);
@@ -463,6 +507,7 @@ export class ResourceRpc {
     // bounded, purpose-specific content until the owner's consumer takes them.
     if (entry.request.direction === "upload" && ref.purpose !== "threadFile") {
       clearTimeout(entry.idle);
+      entry.prefix = undefined;
       entry.status.state = "committed";
       return ref;
     }

@@ -1,4 +1,5 @@
-import { Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
+import type { FederationCapability, FederationPeerRole, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
+import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { renameSync, linkSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
 const applicationLanes = [2, 3, 4, 5];
-const ceiling = 1n | 2n | 16n | 64n | 128n | 512n;
+const ceiling = 1n | 2n | 16n | 64n | 128n | Pwf3GrantScope.SCOPE_BLOB_READ | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
 
@@ -35,6 +36,21 @@ export function gatewayPin(id: string, pem: string): Pin {
   const key = createPublicKey(pem);
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Expected Ed25519 gateway");
   return { id, key: key.export({ type: "spki", format: "der" }).subarray(-32), scopes: ceiling };
+}
+
+export function trustedPeerPin(id: string, pem: string, role: FederationPeerRole | undefined,
+  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions): Pin {
+  const pin = gatewayPin(id, pem);
+  let scopes = 1n;
+  if (role === "full") {
+    if (capabilities.includes("thread_detail")) scopes |= 2n;
+    if (capabilities.includes("thread_navigation")) scopes |= 16n;
+    if (permissions.remoteShells && capabilities.includes("remote_pty")) scopes |= 64n;
+    if (permissions.portForwarding && capabilities.includes("service_forward_v2")) scopes |= 128n;
+    if (permissions.filePull && capabilities.includes("file_pull")) scopes |= Pwf3GrantScope.SCOPE_BLOB_READ;
+    if (capabilities.includes("turn_input_blobs") || (permissions.filePush && capabilities.includes("file_push"))) scopes |= 512n;
+  }
+  return { ...pin, scopes };
 }
 
 // Keep v3 grants separate from legacy capabilities. A successful SAS approval

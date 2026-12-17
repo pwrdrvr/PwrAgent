@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, Hash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "../federation/pwf3-application";
-import { ProductionPolicy } from "../federation/pwf3-production-policy";
+import { gatewayPin, ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
 const data = Buffer.from("deadbeef", "hex");
@@ -21,13 +21,15 @@ async function endpoint(local: string, next: string) {
   const inbox = join(originRoot, "state", "thread-inbox");
   const policy = new ProductionPolicy();
   const keys = generateKeyPairSync("ed25519");
+  const pem = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const trusted = new Map<string, ReturnType<typeof gatewayPin>>();
   const carrier = policy.build({
     readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
     getOrCreateFederationIdentityKeyPair: async () => ({
       privateKeyPem: keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      publicKeyPem: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      publicKeyPem: pem,
     }),
-  }, local, originRoot, [], pin => pin)!;
+  }, local, originRoot, [], pin => pin, () => trusted)!;
   const grants = ["turn_input_blobs", "file_pull", "gateway_relay"];
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => grants, directory: () => [],
@@ -38,24 +40,27 @@ async function endpoint(local: string, next: string) {
     routing: { local, next: () => next, source: () => grants, revoked: () => false },
   } as unknown as Parameters<typeof bindApplication>[2]);
   onTestFinished(() => { app.dispose(); rmSync(originRoot, { recursive: true, force: true }); });
-  return { app, carrier, identity: await carrier.keys.loadOrCreate(), grants, inbox };
+  return { app, carrier, pem, trusted, identity: await carrier.keys.loadOrCreate(), grants, inbox };
 }
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
-async function connect(a: Endpoint, b: Endpoint, scopes = 768n, version = 2, resume = true) {
+async function connect(a: Endpoint, b: Endpoint, scopes: bigint | "production" = 768n, version = 2, resume = true) {
   const port = (peer: () => Session) => ({
     close() {}, pause() {}, resume() {},
     write(bytes: Buffer, done: () => void) { queueMicrotask(() => { peer().receive(bytes); done(); }); },
   });
   const ready = Promise.withResolvers<void>();
-  const options = { scopes, receiveScopes: 0n, profiles: new Map([[2, version]]),
+  const options = scopes === "production" ? {} : { scopes, receiveScopes: 0n, profiles: new Map([[2, version]]),
     features: Pwf3CoreFeature.CORE_NATIVE | (resume ? Pwf3CoreFeature.CORE_BULK_RESUME : 0n) };
-  const pin = { ...a.identity, scopes };
-  const server: Session = new Session(port(() => client), { ...b.carrier, ...options, identity: b.identity, pins: () => [pin] });
+  const pin = scopes === "production" ? b.trusted.get(a.identity.id)! : { ...a.identity, scopes };
+  const remote = scopes === "production" ? gatewayPin(b.identity.id, b.pem) : { ...b.identity, scopes };
+  if (scopes === "production") a.trusted.set(remote.id, remote);
+  const server: Session = new Session(port(() => client), { ...b.carrier, ...options, identity: b.identity,
+    pins: scopes === "production" ? b.carrier.pins : () => [pin] });
   const client: Session = new Session(port(() => server), {
-    ...a.carrier, ...options, identity: a.identity, pins: () => [{ ...b.identity, scopes }],
+    ...a.carrier, ...options, identity: a.identity, pins: scopes === "production" ? a.carrier.pins : () => [remote],
     ready(session) { a.carrier.adaptClient!(session, { onEnvelope() {} }); ready.resolve(); },
-  }, { ...b.identity, scopes });
+  }, remote);
   await ready.promise;
   return { server, client, pin };
 }
@@ -291,4 +296,95 @@ it("reports a downstream disconnect while a relay awaits the commit receipt", as
   vi.spyOn(server, "send").mockImplementationOnce(() => client.close());
   await expect(resources.commit(ref)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
   expect(links[0].client.signal.aborted).toBe(false);
+});
+
+it("only grants blob reads to full, file-pull capable peers when receiver policy permits", () => {
+  const pem = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
+  for (const role of ["full", "contained"] as const) for (const capable of [true, false]) for (const filePull of [true, false]) {
+    const pin = trustedPeerPin("peer", pem, role, capable ? ["file_pull"] : [], {
+      filePull, filePush: false, remoteShells: false,
+    });
+    expect(pin.scopes & 768n).toBe(role === "full" && capable && filePull ? 256n : 0n);
+  }
+});
+
+it.each([1, 2])("downloads using production policy and loses read access on renewal (%i hops)", async hops => {
+  const viewer = await endpoint("viewer", hops === 1 ? "owner" : "hop");
+  const owner = await endpoint("owner", "");
+  const peer = hops === 1 ? viewer : await endpoint("hop", "owner");
+  const trust = (source: Endpoint, filePull: boolean) => trustedPeerPin(source.identity.id, source.pem, "full",
+    ["file_pull", "thread_detail"], { filePull, filePush: false, remoteShells: false });
+  if (peer !== viewer) {
+    peer.trusted.set("viewer", trust(viewer, true));
+    await connect(viewer, peer, "production");
+  }
+  owner.trusted.set(peer.identity.id, trust(peer, true));
+  const { client, server } = await connect(peer, owner, "production");
+  const resources = viewer.app.resources;
+  expect(client.peerReceiveScopes & 768n).toBe(256n);
+  const prepare = (purpose: "filePull" | "preview") => resources.prepare("owner", {
+    direction: "download", purpose, target, selector: { path: "/a.bin" },
+  });
+  for (const purpose of ["filePull", "preview"] as const) {
+    const { ref } = await prepare(purpose);
+    expect(await resources.download(ref)).toEqual(data);
+    expect(await resources.commit(ref)).toEqual(ref);
+  }
+  owner.trusted.set(peer.identity.id, trust(peer, false));
+  server.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(client.peerReceiveScopes & 256n).toBe(0n);
+  await expect(prepare("filePull")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+});
+
+// A rejected proof must not reset progress or rescan the owner's staged bytes.
+// The sender still hashes its potentially mutable input on every attempt.
+it("checks repeated bad resume proofs without rehashing the staged prefix", async () => {
+  const { resources, links } = await topology(1);
+  const prefix = 256 * 1024 - 24;
+  const bytes = Buffer.alloc(prefix + 1, 42);
+  const { ref } = await resources.prepare("owner", metadata(bytes));
+  const { client, sent } = links[0];
+  sent.mockImplementation(frame => {
+    if (frame.frameType === 2 && Buffer.from(frame.payload).readBigUInt64BE() === BigInt(prefix)) {
+      return Promise.reject(new Error("interrupted"));
+    }
+    return Session.prototype.sendStream.call(client, frame);
+  });
+  await expect(resources.upload(ref, bytes)).rejects.toThrow();
+  sent.mockRestore();
+  expect((await resources.status(ref)).verifiedOffset).toBe(BigInt(prefix));
+  bytes[0]++;
+  const updates = vi.spyOn(Hash.prototype, "update");
+  try {
+    for (let i = 0; i < 2; i++) {
+      await expect(resources.upload(ref, bytes, prefix)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    }
+    const scans = updates.mock.calls.filter(([input]) => Buffer.isBuffer(input) && input.length === prefix);
+    expect(scans).toHaveLength(2);
+    for (const [input] of scans) expect(Buffer.isBuffer(input) && input.buffer === bytes.buffer).toBe(true);
+  } finally {
+    updates.mockRestore();
+  }
+  bytes[0]--;
+  await resources.upload(ref, bytes, prefix);
+  expect(await resources.commit(ref)).toEqual(ref);
+});
+
+it("forgets overwritten SHA-256 checkpoints when an interrupted upload rewinds", async () => {
+  const { resources, links } = await topology(1);
+  const block = 256 * 1024;
+  const bytes = Buffer.alloc(2 * block + 1, 42);
+  const { ref } = await resources.prepare("owner", metadata(bytes));
+  const { client, sent } = links[0];
+  sent.mockImplementation(frame => frame.frameType === 4 ? Promise.reject(new Error("lost barrier"))
+    : Session.prototype.sendStream.call(client, frame));
+  const damaged = Buffer.from(bytes);
+  damaged[block + 1]++;
+  await expect(resources.upload(ref, damaged)).rejects.toThrow();
+  await expect(resources.upload(ref, bytes, block)).rejects.toThrow();
+  sent.mockRestore();
+  await expect(resources.upload(ref, damaged, 2 * block)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  await resources.upload(ref, bytes, 2 * block);
+  expect(await resources.commit(ref)).toEqual(ref);
 });

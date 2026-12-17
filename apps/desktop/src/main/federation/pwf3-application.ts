@@ -423,23 +423,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
       () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5));
-    const pool = getDesktopNavigationQueryPool();
-    const navigation = new Pwf3NavigationBridge(session, {
-      readPwf3: (...args) => pool.readPwf3(...args),
-      readCollection(request, sources, ...args) {
-        // The bridge caches one projection for both legacy and native reads.
-        // Only native snapshots use the epoch of this session's Control publisher.
-        const id = Pwf3CollectionId.PEER_DIRECTORY;
-        if (request.collection_id === id && registeredProjection(request)) {
-          const project = sources[id];
-          sources = { ...sources, [id]: scope => {
-            const snapshot = project(scope);
-            return snapshot.epoch === undefined ? { ...snapshot, epoch: directory.epoch } : snapshot;
-          } };
-        }
-        return pool.readCollection(request, sources, ...args);
-      },
-    }, owner,
+    const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
