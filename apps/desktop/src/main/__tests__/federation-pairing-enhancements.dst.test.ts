@@ -122,13 +122,19 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
     const jwkRsaB = { ...rsaB.publicKey.export({ format: "jwk" }), kid: "rsa-b" };
     const jwkEcA = { ...ecA.publicKey.export({ format: "jwk" }), kid: "ec-a" };
 
-    it("recovers from backward clock jumps during key rotation instead of permanently locking out JWKS refresh", async () => {
+    it.each([
+      { scenario: "backward jump", wallMs: -600_000, refresh: true },
+      { scenario: "sleep below cooldown", wallMs: 29_999, refresh: false },
+      { scenario: "sleep at cooldown", wallMs: 30_000, refresh: true },
+      { scenario: "two-minute sleep", wallMs: 120_000, refresh: true },
+    ])("bounds JWKS refresh after $scenario", async ({ wallMs, refresh }) => {
       let nowMs = 1_750_000_000_000;
       let activeJwks = [jwkRsaA];
       let fetchCalls = 0;
 
       const verifier = new CloudflareAccessJwtVerifier({
         now: () => nowMs,
+        monotonicNow: () => 0,
         fetchImpl: async () => {
           fetchCalls += 1;
           return new Response(JSON.stringify({ keys: activeJwks }), {
@@ -149,9 +155,8 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
       ).toBe(true);
       expect(fetchCalls).toBe(1);
 
-      // Clock jumps backward by 10 minutes (e.g. NTP step or VM resume), and
-      // Cloudflare rotates to rsa-b.
-      nowMs -= 10 * 60 * 1000;
+      // Only wall time advances during sleep on platforms that pause the monotonic clock.
+      nowMs += wallMs;
       activeJwks = [jwkRsaB];
       const tokB = makeSignedJwt({
         alg: "RS256",
@@ -162,8 +167,8 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
 
       expect(
         await verifier.verify({ token: tokB, expectedAud: EXPECTED_AUD, teamDomain: TEAM_DOMAIN }),
-      ).toBe(true);
-      expect(fetchCalls).toBe(2);
+      ).toBe(refresh);
+      expect(fetchCalls).toBe(refresh ? 2 : 1);
     });
 
     it.each(["wall", "monotonic"])("fails closed at JWKS expiry by %s time if refresh fails", async (clock) => {

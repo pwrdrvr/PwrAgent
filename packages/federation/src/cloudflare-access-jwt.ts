@@ -214,13 +214,12 @@ export class CloudflareAccessJwtVerifier {
     const now = this.now();
     const existing = this.cache.get(teamDomain);
     const monotonicNow = this.monotonicNow();
-    // Wall time can invalidate keys on rollback or after sleep, but a partial
-    // rollback must never extend the cooldown or the lifetime of cached keys.
-    const elapsed = existing ? monotonicNow - existing.fetchedAtMonotonic : -1;
-    const existingUnexpired = Boolean(
-      existing && now >= existing.fetchedAt && now - existing.fetchedAt < JWKS_CACHE_TTL_MS
-      && elapsed >= 0 && elapsed < JWKS_CACHE_TTL_MS,
-    );
+    // Monotonic time can pause during sleep and wall time can step back.
+    // Either clock can end the cooldown or expire the cache.
+    const wallAge = existing ? now - existing.fetchedAt : -1;
+    const monotonicAge = existing ? monotonicNow - existing.fetchedAtMonotonic : -1;
+    const elapsed = Math.max(wallAge, monotonicAge);
+    const existingUnexpired = wallAge >= 0 && monotonicAge >= 0 && elapsed < JWKS_CACHE_TTL_MS;
     if (existing && existingUnexpired) {
       if (!forceRefresh) {
         return existing;
