@@ -76,7 +76,7 @@ import { computeNextAutomationRunAt } from "./automation-schedule.js";
 import { ShellAutomationGateRunner } from "./automation-gate-runner.js";
 import { parseAutomationOutputDecision } from "./automation-output-decision.js";
 import { HeadlessAutomationRunner } from "./automation-runner.js";
-import { AutomationScheduler, type AutomationSchedulerOptions } from "./automation-scheduler.js";
+import { AutomationScheduler, type AutomationSchedulerOptions, type WorkflowSchedules } from "./automation-scheduler.js";
 import type { AutomationRecord, AutomationStorage, StartupReconciliationResult } from "@pwragent/owner-core/automation-storage";
 import {
   anyAutomationInboundMatch,
@@ -191,6 +191,12 @@ export function disposeDesktopAutomationService(): void {
 
 export class DesktopAutomationService {
   private readonly scheduler: AutomationScheduler;
+  private workflows?: WorkflowSchedules;
+
+  setWorkflowSchedules(workflows?: WorkflowSchedules) {
+    this.workflows = workflows;
+    if (workflows) this.startSchedulerIfEnabled();
+  }
   private readonly inspectionBus: AutomationInspectionBus;
   private unsubscribeRegistryEvents?: () => void;
   private shuttingDown = false;
@@ -265,6 +271,7 @@ export class DesktopAutomationService {
     },
   ) {
     this.scheduler = new AutomationScheduler({
+      workflows: () => this.workflows,
       store: options.store,
       scripts: options.scripts,
       onScriptComplete: (automation, run, result) => this.publishAutomationRunUpdate({

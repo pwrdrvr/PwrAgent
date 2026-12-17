@@ -1,4 +1,10 @@
 {
+  "workflow-setup-reset": {"commits": 1, "note": "Remove overrides and binding", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
+  "workflow-completion-match": {"commits": 3, "note": "Consume one completion with initial checkpoint", "observedWalBytes": 49440, "rowsChanged": 6, "statements": 6},
+  "workflow-scheduled-match": {"commits": 3, "note": "Claim one window with initial run checkpoint", "observedWalBytes": 49472, "rowsChanged": 6, "statements": 7},
+  "workflow-setup-bind": {"commits": 1, "note": "Install an Agent trigger", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
+  "workflow-setup-edit": {"commits": 1, "note": "Commit one setup revision", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
+  "workflow-setup-preview": {"commits": 0, "note": "Preview and rejected edits", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "script-restore": {"commits": 1, "note": "Republish a deleted script from an exact revision", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},
   "script-pinned-run": {"commits": 1, "note": "Run a historical revision and persist its digest", "observedWalBytes": 20600, "rowsChanged": 3, "statements": 4},
   "script-inspect": {"commits": 0, "note": "Read history, inspect and fixture-test a historical revision", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

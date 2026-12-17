@@ -61,11 +61,14 @@ it("preserves workflow owner calls without granting their names to scripts", asy
 });
 
 it("exposes privileged operations only at their owner's access level", async () => {
-  const privileged = ["assigned_agent_list", "task_lineage_get", "workflow_trigger", "workflow_cancel"];
+  const privileged = [
+    "assigned_agent_list", "task_lineage_get", "workflow_trigger", "workflow_cancel", "workflow_setup", "workflow_copy",
+  ];
   for (const mode of ["auto", "default", "full-access"] as const) {
     const { server } = fixture(mode);
     const list = await server.scriptCatalog(actor);
     expect(list.tools).toContain("workflow_get");
+    expect(list.tools).toContain("workflow_versions");
     for (const name of privileged) {
       expect(list.tools?.includes(name)).toBe(mode === "full-access");
       expect(await server.scriptCatalog(actor, [name])).toMatchObject({ available: mode === "full-access" });

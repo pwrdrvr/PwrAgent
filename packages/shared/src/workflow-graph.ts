@@ -1,9 +1,10 @@
+import { validateSetupSchema, type WorkflowPin, type WorkflowSchema } from "./workflow-setup";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import { isAppServerBackendKind } from "./contracts/navigation";
 
 export type WorkflowData = Record<string, unknown>;
 export type WorkflowAction =
-  | { type: "script"; slug: string; args?: WorkflowData }
+  | { type: "script"; slug: string; pin?: WorkflowPin; args?: WorkflowData }
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
   | ({ type: "agent_turn"; template: string; vars?: WorkflowData; costUsd: number } & (
@@ -25,6 +26,7 @@ export type WorkflowGraph = {
   id: string;
   slug: string;
   version: number;
+  setup?: WorkflowSchema;
   inputs: Record<string, "string" | "number" | "boolean" | "array" | "object">;
   nodes: WorkflowNode[];
   edges: { from: string; port: string; to?: string; exit?: string }[];
@@ -82,7 +84,15 @@ function ports(raw: unknown, actionOnly = false): string[] {
   if (n.args !== undefined) workflowObject(n.args);
   switch (n.type) {
     case "script":
-      fields("slug", "args");
+      fields("slug", "args", "pin");
+      if (n.pin !== undefined) {
+        const pin = workflowObject(n.pin, ["revision", "sourceHash", "version", "scope"]);
+        if (pin.version !== undefined) workflowNumber(pin.version);
+        workflowCheck(pin.scope === undefined || ["agent", "profile", "builtin", "repository"].includes(String(pin.scope)), "script scope");
+        for (const hash of [pin.revision, pin.sourceHash ?? pin.revision]) {
+          workflowCheck(typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash), "script revision");
+        }
+      }
       workflowKey(n.slug);
       break;
     case "tool":
@@ -179,12 +189,14 @@ function checkJson(value: unknown, depth = 0) {
 
 // The first node is the only entry. Every output port has exactly one destination.
 export function validateWorkflowGraph(value: unknown): WorkflowGraph {
-  const g = workflowObject(value, ["id", "slug", "version", "inputs", "nodes", "edges", "limits"]);
+  const g = workflowObject(value, ["id", "slug", "version", "inputs", "setup", "nodes", "edges", "limits"]);
   checkJson(value);
   workflowCheck(JSON.stringify(value).length <= 131072, "size");
   workflowKey(g.id);
   workflowKey(g.slug);
   workflowNumber(g.version);
+  const schema = workflowObject(g.setup === undefined ? {} : g.setup) as WorkflowSchema;
+  validateSetupSchema(schema, workflowKey);
   const limits = workflowObject(g.limits, ["maxIterations", "maxStepsPerRun", "maxCostUsd"]);
   workflowNumber(limits.maxIterations, 1000);
   workflowNumber(limits.maxStepsPerRun, 10_000);
@@ -202,6 +214,26 @@ export function validateWorkflowGraph(value: unknown): WorkflowGraph {
     workflowCheck(!remaining.has(node.id), "duplicate node");
     remaining.set(node.id, new Set(names));
     if (node.type === "approval") approvals.add(node.id);
+  }
+  function reference(raw: string, item: boolean) {
+    path(raw);
+    const [scope, key] = raw.split(".");
+    if (scope === "item") return workflowCheck(item, "item outside foreach");
+    if (scope === "input") return workflowCheck(!key || Object.hasOwn(g.inputs as WorkflowData, key), "input reference");
+    if (scope === "setup") return workflowCheck(key && Object.hasOwn(schema, key) && raw === "setup." + key, "setup reference");
+    workflowCheck(scope === "nodes" && key && remaining.has(key), "node reference");
+  }
+  function bindings(value: unknown, item: boolean) {
+    if (typeof value === "string" && value.startsWith("$")) reference(value.slice(1), item);
+    else if (value && typeof value === "object") for (const part of Object.values(value)) bindings(part, item);
+  }
+  for (const node of g.nodes as WorkflowNode[]) {
+    if (node.type === "match") reference(node.path, false);
+    if (node.type === "foreach") reference(node.items, false);
+    const action = node.type === "foreach" ? node.action : node;
+    if (action.type === "agent_turn") bindings(action.vars, node.type === "foreach");
+    else if ("args" in action) bindings(action.args, node.type === "foreach");
+    else if (action.type === "wait") bindings(action, false);
   }
   const entry = g.nodes[0].id;
   const next = new Map<string, string[]>();

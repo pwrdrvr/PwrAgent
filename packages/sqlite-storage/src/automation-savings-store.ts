@@ -47,8 +47,8 @@ export const expireSavingsSql = `
 
 // Late pricing replaces a reservation, even after the workflow owner exits.
 // Look up only the completed turn, never a request snapshot or cumulative line.
-export const savingsWindowSql = `
-  SELECT s.at, s.kind, s.slug, s.run_id AS runId,
+const savingsProjection = `
+  SELECT s.id, s.at, s.kind, s.slug, s.run_id AS runId,
     CASE WHEN s.kind = 'routing' AND l.usage_line_id IS NULL THEN 0 ELSE s.units END AS units,
     s.measured + COALESCE(l.total_cost_micros, 0) AS measuredMicros,
     CASE WHEN l.usage_line_id IS NULL THEN s.estimated ELSE 0 END AS estimatedMicros,
@@ -60,6 +60,8 @@ export const savingsWindowSql = `
       AND u.ended IS NOT NULL
     ORDER BY u.scope = 'monitor' DESC, u.updated_at DESC, u.line_id DESC LIMIT 1
   )
+`;
+export const savingsWindowSql = `${savingsProjection}
   WHERE s.at BETWEEN ? AND ?
   ORDER BY s.at DESC, s.id DESC LIMIT ?
 `;
@@ -176,6 +178,14 @@ export class AutomationSavingsStore implements SavingsReader {
   creditTurn(id: string, units: number) {
     if (units > 0) this.state.raw.prepare(`UPDATE automation_savings SET units = ?
       WHERE id = ? AND kind = 'workflow' AND turn_id IS NOT NULL AND units = 0`).run(units, id);
+  }
+
+  // The unique receipt key bounds this lookup to a single run, including
+  // nested steps, and uses the same late pricing as the profile report.
+  workflowReceipts(runId: string) {
+    return this.state.raw.prepare(`${savingsProjection}
+      WHERE s.id >= ? AND s.id < ? ORDER BY s.id LIMIT 10000`)
+      .all("workflow:" + runId + ":", "workflow:" + runId + ";") as (SavingsEvent & { id: string })[];
   }
 
   scanSource() {

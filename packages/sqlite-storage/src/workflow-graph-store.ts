@@ -1,3 +1,6 @@
+import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
+import type { SavingsRequest } from "@pwragent/shared/automation-savings";
+import { WorkflowSetupStore, workflowScope as scope, type WorkflowDelivery } from "./workflow-setup-store";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +12,18 @@ import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const WORKFLOW_GRAPH_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS workflow_setup_history (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    version INTEGER NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL, file TEXT NOT NULL,
+    PRIMARY KEY (scope, slug, revision)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS workflow_bindings (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    next_at INTEGER, turn_id TEXT, delivered INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (scope, slug)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS workflow_due ON workflow_bindings(next_at) WHERE next_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS workflow_events ON workflow_bindings(scope, turn_id) WHERE turn_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS workflow_graph_versions (
     slug TEXT NOT NULL, version INTEGER NOT NULL, id TEXT NOT NULL, file TEXT NOT NULL,
     PRIMARY KEY (slug, version), UNIQUE (id, version)
@@ -25,10 +40,6 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   ) WITHOUT ROWID;
 `;
 
-function scope({ backend, threadId }: WorkflowActor) {
-  return JSON.stringify([backend, threadId]);
-}
-
 type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
 
 function references(run: WorkflowRun) {
@@ -40,11 +51,31 @@ export class WorkflowGraphStore implements WorkflowStore {
   // separately from the mutable stack, including across a recovery claim.
   private readonly committed = new WeakMap<WorkflowRun, Set<string>>();
 
+  readonly setup: WorkflowSetupStore;
+
   constructor(
     private readonly state: StateDb,
     private readonly directory: string,
     private readonly builtins: readonly WorkflowGraph[],
-  ) {}
+  ) {
+    this.setup = new WorkflowSetupStore(state, {
+      write: value => this.write(value), read: key => this.read(key), remove: key => this.remove(key),
+    });
+  }
+
+  admitDelivery(row: WorkflowDelivery, nextAt: number | undefined, create: () => WorkflowRun) {
+    return this.state.raw.transaction(() => {
+      this.setup.advance(row, nextAt);
+      return create();
+    }).immediate();
+  }
+
+  versions(slug: string) {
+    const builtin = this.builtins.find(g => g.slug === slug);
+    if (builtin) return [builtin.version];
+    return (this.state.raw.prepare("SELECT version FROM workflow_graph_versions WHERE slug = ? ORDER BY version DESC")
+      .all(slug) as { version: number }[]).map(row => row.version);
+  }
 
   // Install an immutable, opaque file before committing its pointer. Neither a
   // slug nor a tool-supplied path participates in resolving a file name.
@@ -234,14 +265,27 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
-  runs(actor: WorkflowActor, id?: string) {
+  runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular") {
     const db = this.state.raw;
     const rows = db.prepare(`SELECT summary FROM workflow_graph_runs WHERE scope = ?
-      AND (? IS NULL OR id = ?) ORDER BY seq DESC LIMIT 100`).all(scope(actor), id ?? null, id ?? null) as { summary: string }[];
+      AND (? IS NULL OR id = ?) AND (? IS NULL OR json_extract(summary, '$.slug') = ?)
+      ORDER BY seq DESC LIMIT 100`).all(scope(actor), id ?? null, id ?? null, slug ?? null, slug ?? null) as { summary: string }[];
     const runs = rows.map(({ summary }) => JSON.parse(summary) as WorkflowSummary);
     if (!id || !runs.length) return { runs };
     const steps = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? ORDER BY seq DESC LIMIT 100")
       .all(id) as { metadata: string; status: string }[];
-    return { runs, steps: steps.map(({ metadata, status }) => ({ ...JSON.parse(metadata), status })) };
+    const events = this.savings().workflowReceipts(id);
+    const costs = new Map(events.map(event => [event.id, event]));
+    return {
+      runs, spend: events.length ? workflowSpend(events, baseline) : undefined,
+      steps: steps.map(({ metadata, status }) => {
+        const step = JSON.parse(metadata) as WorkflowStep;
+        const accounting = step.accounting?.map((receipt, index) => {
+          const event = costs.get("workflow:" + id + ":" + step.seq + ":" + index);
+          return event ? { ...receipt, measuredMicros: event.measuredMicros, estimatedMicros: event.estimatedMicros } : receipt;
+        });
+        return { ...step, status, accounting };
+      }),
+    };
   }
 }

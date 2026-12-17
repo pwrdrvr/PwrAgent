@@ -30,7 +30,13 @@ import type { AutomationRecord, AutomationStorage } from "@pwragent/owner-core/a
 
 const automationSchedulerLog = getMainLogger("pwragent:automation-scheduler");
 
+export type WorkflowSchedules = {
+  next(): number | undefined;
+  evaluate(now: number, available: () => boolean): Promise<void>;
+};
+
 export type AutomationSchedulerOptions = {
+  workflows?: () => WorkflowSchedules | undefined;
   store: AutomationStorage;
   runner: AutomationRunner;
   scripts?: Pick<ScriptService, "automate">;
@@ -252,6 +258,14 @@ export class AutomationScheduler {
         }
       } catch (error) {
         logFailure("automation dead-owner release failed", error);
+      }
+      const available = () => this.running && !this.stopped && this.dispatchPauseCount === 0;
+      if (available()) {
+        try {
+          await this.options.workflows?.()?.evaluate(now, available);
+        } catch (error) {
+          logFailure("workflow schedule evaluation failed", error);
+        }
       }
       const dueAutomations = this.options.store.listEnabledDueAutomations(now);
       for (const automation of dueAutomations) {
@@ -1291,7 +1305,7 @@ export class AutomationScheduler {
       this.clearTimer(this.timer);
       this.timer = null;
     }
-    const nextRunAt = this.options.store
+    const automationAt = this.options.store
       .listAutomations()
       .filter((automation) =>
         automation.status === "enabled"
@@ -1299,8 +1313,10 @@ export class AutomationScheduler {
       .map((automation) => automation.nextRunAt)
       .filter((value): value is number => value !== undefined)
       .sort((left, right) => left - right)[0];
-    if (nextRunAt === undefined) return;
-    const delayMs = Math.max(minDelayMs, nextRunAt - this.now());
+    const workflowAt = this.dispatchPauseCount ? undefined : this.options.workflows?.()?.next();
+    const nextRunAt = Math.min(automationAt ?? Infinity, workflowAt ?? Infinity);
+    if (!Number.isFinite(nextRunAt)) return;
+    const delayMs = Math.min(2_147_483_647, Math.max(minDelayMs, nextRunAt - this.now()));
     this.timer = this.setTimer(() => {
       void this.evaluateDueAutomations();
     }, delayMs);
