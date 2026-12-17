@@ -13,7 +13,7 @@ it.each([-1, 1.5, 0x100000000])("blocks invalid owner Delta total %s before RPC 
     send: (frame: Pwf3Frame) => frames.push(frame),
   } as unknown as Session;
   const params = requestMap({ collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null });
-  const payload = fields("collection.read", 500, params);
+  const payload = fields("navigation.read", 500, params);
   await rpc.handle(session, { lane: 2, frameType: 1, streamId: 1, flags: 0, payload },
     new AbortController().signal, () => ({ ok: true, value: {
       kind: "Delta", collection_rev: Buffer.alloc(32), range_rev: Buffer.alloc(32), resume_seq: 1n,

@@ -684,7 +684,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       apply: async (state: number) => ({ state: state + 1, rangeRev: new Uint8Array(32) }),
       reset: vi.fn(),
     };
-    navigation.events.open(123, request, subscription);
+    expect(() => navigation.events.open(123, request, subscription)).toThrow();
     await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
     gateway.application.update("client_one", [
       { id: "temporary", label: "Transient", role: "client", status: "connected", capabilities: [] },
@@ -693,11 +693,10 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     gateway.application.update("client_one", [{
       id: "gateway_one", label: "Renamed", role: "gateway", status: "connected", capabilities: [],
     }]);
-    await vi.waitFor(() => expect(subscription.current.state).toBe(1));
-    expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed");
+    await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed"));
+    expect(subscription.current.state).toBe(0);
     expect.soft(navigation.directory?.peers.has("temporary")).toBe(false);
     expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);
-    navigation.events.close(123);
     const data = Buffer.alloc(512 * 1024, 17);
     const sha256 = createHash("sha256").update(data).digest("hex");
     await client.client.sendEnvelopeWithBackpressure!({

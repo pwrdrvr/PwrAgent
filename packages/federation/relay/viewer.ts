@@ -1,4 +1,9 @@
-import { PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import {
+  PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole,
+  type DetCbor,
+} from "@pwragent/shared/contracts/pwf3";
+import { sessionRole } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 
@@ -93,22 +98,23 @@ export interface PhoneIdentity {
 
 async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) {
   const subtle = crypto.subtle;
+  const features = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
   const scopes = "sign" in identity ? 7 : 3;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const profiles = Uint8Array.of(0, 2, 0, 1, 0, 1, 0, 2, 0, 1);
   return {
-    init: encodeBytes(tuple(3, pub, nonce, 32, tuple(1, 1), scopes)),
+    init: encodeBytes(tuple(3, pub, nonce, features, tuple(1, 1), scopes)),
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
-      check(msg.size === 5 && msg.get(1) === 3 && msg.get(4) === 32);
+      check(msg.size === 5 && msg.get(1) === 3 && msg.get(4) === features);
       const remote = binary(msg.get(2), 32);
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
-      const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(32),
-        profiles, u64(scopes), remote, serverNonce, u64(32)));
+      const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
+        profiles, u64(scopes), remote, serverNonce, u64(features)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -193,6 +199,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const handshake = await initiate(host, pair);
   signal.throwIfAborted();
   const ws: ViewerSocket = "sign" in pair ? pair.socket : browserSocket(host.hostname);
+  let roleReceived = false;
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
@@ -255,7 +262,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       check(!stopped);
       keys = accepted;
       ws.send(keys.finish);
-      send(3, 2, 0, tuple(1, 1, null));
+      send(1, Pwf3FrameType.Control.SESSION_ROLE, 0, tuple(Pwf3PeerRole.client, 0));
       return;
     }
     const rx = keys.rx;
@@ -270,6 +277,16 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     const length = header.getUint32(12) + 16;
     check(length <= 262144 + 16 && frame.length <= length);
     const lane = frame[5], type = frame[7], id = header.getUint32(8);
+    if (!roleReceived) {
+      check(lane === 1 && type === Pwf3FrameType.Control.SESSION_ROLE && id === 0 && length === frame.length);
+      const { role, receiveScopes } = decodeValue(sessionRole, unpack(frame.subarray(16)));
+      check(role === Pwf3PeerRole.owner || role === Pwf3PeerRole.dual);
+      check((receiveScopes & ~BigInt(keys.scopes)) === 0n && (receiveScopes & 1n) !== 0n);
+      keys.scopes = Number(receiveScopes);
+      roleReceived = true;
+      send(3, 2, 0, tuple(1, 1, null));
+      return;
+    }
     if (required || (lane === 1 && type === 7)) {
       check(lane === 1 && type === 7 && id === 0 && length === frame.length);
       check(unpack(frame.subarray(16)).get(1) === ((rx.epoch + 1) & 255));

@@ -21,9 +21,15 @@ def expected():
     yield "5", frame(5, 2, 99, u64(0) + bytes.fromhex("deadbeef"), 1)
     yield "6", frame(2, 2, 12, b"\xa1\x01\xa3\x01\x01\x02\x58\x20" + rev + b"\x03\x00", 1)
     for lane in range(1, 6):
-        for kind in range(1, 11 if lane == 1 else 7 if lane == 4 else 6):
+        for kind in range(1, 12 if lane == 1 else 7 if lane == 4 else 6):
+            payload = b"\xa0" if lane <= 3 else b""
+            if lane == 1 and kind == 11:
+                payload = bytes.fromhex("a201010200")
+            if lane == 1 and kind in (1, 2):
+                payload = (bytes.fromhex("a70103026170035820") + bytes(32)
+                           + bytes.fromhex("041901a805a101010601075840") + bytes(64))
             yield f"frame.{lane}.{kind}", frame(lane, kind, 0 if lane in (1, 3) else 1,
-                                                b"\xa0" if lane <= 3 else b"")
+                                                payload)
     for group, count in enumerate([6, 5, 4, 6, 4], 1):
         for low in range(1, count + 1):
             code = 256 * group + low

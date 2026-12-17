@@ -1,4 +1,4 @@
-import { WireErrorCode as E, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { check, encodeCbor } from "../pwf3/cbor";
 import type { Session } from "../pwf3-transport/session";
 import type { Pwf3Frame } from "../pwf3/codec";
@@ -30,7 +30,8 @@ export class EventStream {
   }
 
   open<T>(id: number, request: CollectionRead, slot: Subscription<T>) {
-    check(!this.views.has(uint(id)) && !this.feeds.has(id) && !denied(this.session, request.collection_id));
+    check(request.collection_id !== Id.PEER_DIRECTORY);
+    check(!this.views.has(uint(id)) && !this.feeds.has(id) && !denied(this.session, request.collection_id, this.session.peerReceiveScopes));
     const view = {
       ack: false, reset: (reason: number) => slot.reset(reason),
       commit: async (base: bigint, next: bigint, events: DetCbor[], strings: string[], signal: AbortSignal) => {
@@ -38,7 +39,7 @@ export class EventStream {
         if (prior.resumeSeq !== base || next <= base) return false;
         const update = await slot.apply(structuredClone(prior.state), events, strings);
         if (signal.aborted || slot.current !== prior || this.views.get(id) !== view
-          || update.rangeRev.length !== 32 || denied(this.session, request.collection_id)) return false;
+          || update.rangeRev.length !== 32 || denied(this.session, request.collection_id, this.session.peerReceiveScopes)) return false;
         slot.current = { state: update.state, rangeRev: new Uint8Array(update.rangeRev), resumeSeq: next };
         return true;
       },
@@ -52,6 +53,7 @@ export class EventStream {
   }
 
   publishCollection(collectionId: number, next: bigint, events: DetCbor[]) {
+    if (collectionId === Id.PEER_DIRECTORY) return;
     for (const [id, feed] of this.feeds) {
       if (feed.request.collection_id === collectionId && feed.current < next) this.publish(id, next, events);
     }
@@ -61,7 +63,7 @@ export class EventStream {
     const feed = this.feeds.get(id);
     if (!feed) return;
     check(seq(next) > feed.current);
-    const code = denied(this.session, feed.request.collection_id);
+    const code = denied(this.session, feed.request.collection_id, this.session.receiveScopes);
     if (code) {
       this.feeds.delete(id);
       this.send(5, id, feed.current, code);
@@ -78,7 +80,8 @@ export class EventStream {
     if (frame.frameType === 2) {
       check(!view && !this.feeds.has(id) && m.has(3));
       const request = { collection_id: collection(m.get(2)), scope_params: m.get(3)! };
-      const code = denied(this.session, request.collection_id);
+      if (request.collection_id === Id.PEER_DIRECTORY) return this.send(5, id, 0, E.ERR_INVALID_REQUEST);
+      const code = denied(this.session, request.collection_id, this.session.receiveScopes);
       if (code || this.feeds.size >= 4096) return this.send(5, id, 0, code ?? E.ERR_OVERLOADED_BUSY);
       let current: bigint;
       try {
@@ -86,7 +89,7 @@ export class EventStream {
       } catch {
         return this.send(5, id, 0, E.ERR_SCOPE_DENIED);
       }
-      if (signal.aborted || denied(this.session, request.collection_id)) return;
+      if (signal.aborted || denied(this.session, request.collection_id, this.session.receiveScopes)) return;
       if (m.has(4) && seq(m.get(4)) !== current) return this.send(5, id, current, E.ERR_CURSOR_EXPIRED);
       this.feeds.set(id, { request, current });
       return this.send(3, id, current);
