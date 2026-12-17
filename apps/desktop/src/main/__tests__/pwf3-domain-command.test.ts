@@ -94,6 +94,7 @@ function host() {
   const records = new Map<string, StoredCommand>();
   const store: CommandReceiptStore = {
     transaction: run => run(), read: key => records.get(key), readLegacy: () => undefined,
+    writeLegacy() { throw new Error("No legacy receipts"); },
     snapshot: () => ({ epoch: 7n, seq }), advance: () => ({ epoch: 7n, seq: ++seq }),
     write: (key, value) => { records.set(key, value); }, pruneExpired() {},
   };
@@ -173,9 +174,7 @@ it("narrows grants on the outgoing hop and never serves the gateway inventory", 
   expect(turnActive).not.toHaveBeenCalled();
 });
 
-it("requires the original attachment grant even though Lookup omits the refs", async () => {
-  const { server, policy } = host();
-  const { rpc } = await connect("viewer", server);
+async function attachmentRequest() {
   const withFile: Dispatch = {
     ...request(), typedInput: { input: "go", resources: [{
       transferId: "ref", digest: new Uint8Array(32), length: 1n, name: "a", mediaType: "text/plain",
@@ -183,7 +182,30 @@ it("requires the original attachment grant even though Lookup omits the refs", a
     }] },
   };
   withFile.payloadHash = await commandHash(withFile, encodeCbor);
+  return withFile;
+}
+
+it("requires the original attachment grant even though Lookup omits the refs", async () => {
+  const { server, policy } = host();
+  const { rpc } = await connect("viewer", server);
+  const withFile = await attachmentRequest();
   expect(await rpc.dispatch(withFile, 3000, signal)).toMatchObject({ ok: true });
   policy.grants = 7n;
   expect(await rpc.receipt(lookup, 3000, signal)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+});
+
+it("withholds a routed receipt if origin policy narrows before the reply", async () => {
+  const gateway = host();
+  const owner = host();
+  const last = await connect("gateway", owner.server);
+  const first = await connect("viewer", { ...gateway.server, local: "gateway", next: () => last.rpc });
+  const hop = { ...route, effectiveScopeMask: 519n };
+  expect(await first.rpc.dispatch(await attachmentRequest(), 3000, signal, hop)).toMatchObject({ ok: true });
+  const receipt = owner.server.owner!.receipt.bind(owner.server.owner);
+  owner.server.owner!.receipt = (request, context) => {
+    const result = receipt(request, context);
+    gateway.policy.grants = 7n;
+    return result;
+  };
+  expect(await first.rpc.receipt(lookup, 3000, signal, hop)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
 });

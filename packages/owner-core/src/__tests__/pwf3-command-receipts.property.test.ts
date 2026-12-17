@@ -27,7 +27,7 @@ async function command(input = "one", requestId = "id") {
   return { ...request, payloadHash: await commandHash(request, encode) };
 }
 
-function fixture() {
+function fixture(crashAfter?: Receipt["state"]) {
   const rows = new Map<string, StoredCommand>();
   const legacy = new Map<string, DurableRequestReceipt>();
   const events: Receipt[] = [];
@@ -39,10 +39,20 @@ function fixture() {
     transaction(run) {
       expect(active).toBe(false);
       active = true;
-      try { return run(); } finally { active = false; }
+      try {
+        const result = run();
+        if (crashAfter && events.at(-1)?.state === crashAfter) {
+          crashAfter = undefined;
+          throw new Error("crash after commit");
+        }
+        return result;
+      } finally {
+        active = false;
+      }
     },
     read: key => structuredClone(rows.get(key)),
     readLegacy: (scope, id) => legacy.get(scope)?.id === id ? legacy.get(scope) : undefined,
+    writeLegacy: (scope, row) => { legacy.set(scope, row); },
     snapshot() {
       expect(active).toBe(true);
       return { epoch, seq };
@@ -69,6 +79,77 @@ function fixture() {
 }
 
 const dispatched = async () => ({ state: "dispatched" } as const);
+
+it("resumes only an unclaimed admission with its original work ID across two owners", async () => {
+  const f = fixture("accepted");
+  const input = await command();
+  const run = vi.fn(dispatched);
+  await expect(f.engine.dispatch(caller, input, run)).rejects.toThrow("crash after commit");
+  const reopened = f.restart();
+  const admission = reopened.lookup(caller, lookup);
+  expect(admission.state).toBe("accepted");
+  await expect(reopened.dispatch(caller, await command("changed"), run)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  await Promise.all([reopened, f.open()].map(owner => owner.dispatch(caller, input, run)));
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workId: admission.queueEntryId }), input);
+  expect(f.events.map(r => r.state)).toEqual(["accepted", "dispatching", "dispatched"]);
+});
+
+it("retains a queued start as accepted without making it claimable again", async () => {
+  const f = fixture();
+  const input: Dispatch = { ...await command(), tag: "turn.start", typedInput: { input: "go", queuePolicy: "queue" } };
+  input.payloadHash = await commandHash(input, encode);
+  const queue = vi.fn(async (_work: CommandWork) => ({ state: "accepted" } as const));
+  const receipt = await f.engine.dispatch(caller, input, queue);
+  expect(receipt.state).toBe("accepted");
+  expect([...f.rows.values()][0].queued).toBe(true);
+  const owner = f.open();
+  expect(await owner.dispatch(caller, input, queue)).toEqual(receipt);
+  expect(queue).toHaveBeenCalledTimes(1);
+  const work = queue.mock.calls[0][0];
+  expect(owner.update(work, { state: "dispatched", result: { turnId: "started" } }).state).toBe("dispatched");
+  expect(owner.update(work, { state: "accepted" }).state).toBe("dispatched");
+});
+
+it("marks a stale claim uncertain exactly once and permits later proof without redispatch", async () => {
+  const f = fixture("dispatching");
+  const input = await command();
+  const run = vi.fn(dispatched);
+  await expect(f.engine.dispatch(caller, input, run)).rejects.toThrow("crash after commit");
+  const reopened = f.restart();
+  f.advance(299999);
+  expect(reopened.lookup(caller, lookup).state).toBe("dispatching");
+  f.advance(1);
+  const stale = await reopened.dispatch(caller, input, run);
+  expect(stale).toMatchObject({ state: "uncertain", snapshot: { epoch: 8n, seq: 1n } });
+  expect(reopened.lookup(caller, lookup)).toEqual(stale);
+  expect(run).not.toHaveBeenCalled();
+  const [key, record] = [...f.rows][0];
+  expect(reopened.update({ key, workId: record.workId }, { state: "dispatched" }).state).toBe("dispatched");
+});
+
+it("reconciles a stale in-process retry even when the original provider call has not returned", async () => {
+  const f = fixture();
+  const input = await command();
+  let release!: () => void;
+  let enter!: () => void;
+  const started = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const run = vi.fn(async () => {
+    enter();
+    await gate;
+    return dispatched();
+  });
+  const job = f.engine.dispatch(caller, input, run);
+  await started;
+  f.advance(300000);
+  try {
+    expect((await f.engine.dispatch(caller, input, run)).state).toBe("uncertain");
+  } finally {
+    release();
+  }
+  expect((await job).state).toBe("dispatched");
+  expect(run).toHaveBeenCalledTimes(1);
+});
 
 it("coalesces across paths and fences conflicts while the effect is pending", async () => {
   const { engine, open, events } = fixture();
@@ -165,6 +246,25 @@ it("reads pre-cutover phone start and steer IDs without recomputing or replacing
   }
   await expect(f.engine.dispatch(caller, await command(), dispatched)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   expect(f.rows.size).toBe(0);
+  const forged: Dispatch = {
+    ...lookup, tag: "turn.start", createdAtMs: 1n, payloadHash: new Uint8Array(32).fill(0xab),
+    typedInput: { input: "different", queuePolicy: "reject" },
+  };
+  await expect(f.engine.dispatch(caller, forged, dispatched)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+});
+
+it("reconciles a legacy claim in its original inbox and advances the command cursor", () => {
+  const f = fixture();
+  const scope = JSON.stringify(["federation", "phone", "phone:device-key"]);
+  f.legacy.set(scope, {
+    version: 1, ownerInstanceId: "owner", id: "id", backend: "codex", threadId: "t", payloadHash: "ab".repeat(32),
+    state: "dispatching", acceptedAt: 1, updatedAt: 100, expiresAt: week, queueEntryId: "old",
+  });
+  f.advance(300000);
+  expect(f.engine.lookup(caller, { ...lookup, tag: "turn.start" })).toMatchObject({
+    state: "uncertain", snapshot: { epoch: 7n, seq: 9n },
+  });
+  expect(f.legacy.get(scope)?.state).toBe("uncertain");
 });
 
 it("models one effect per authenticated tuple across reloads and retries", async () => {

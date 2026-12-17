@@ -38,7 +38,7 @@ function errorResult(error: unknown) {
 }
 
 export class DomainCommandRpc {
-  private readonly pending = new Map<number, { call: NativeCall; finish: (result: Result) => void }>();
+  private readonly pending = new Map<number, { call: NativeCall; grants: bigint; finish: (result: Result) => void }>();
 
   constructor(private readonly session: Session, private readonly nextId: () => number) {}
 
@@ -78,7 +78,7 @@ export class DomainCommandRpc {
         signal.removeEventListener("abort", cancel);
         resolve(result);
       };
-      this.pending.set(id, { call, finish });
+      this.pending.set(id, { call, grants: hop?.effectiveScopeMask ?? this.session.peerReceiveScopes, finish });
       signal.addEventListener("abort", cancel, { once: true });
       try {
         this.session.request(id, call.method, budget, call.params, signal, hop);
@@ -95,6 +95,9 @@ export class DomainCommandRpc {
     try {
       const code = authorizeNative(this.session, "outgoing", call.method, call.params);
       if (code) finish(failure(code));
+      else if (call.method === "command.receipt" && (pending.grants & ~this.session.peerReceiveScopes)) {
+        finish(failure(E.ERR_SCOPE_DENIED));
+      }
       else if (frame.frameType === 3) {
         const error = decodeWireError(frame.payload);
         finish(error.ok ? { ok: false, error: error.value } : error);
@@ -174,6 +177,9 @@ export class DomainCommandRpc {
         const response = await this.serve(server, call, route, context, remaining, signal);
         const current = this.admit(server, call, route);
         if (current.callerNamespace !== context.callerNamespace || current.role !== context.role) denied();
+        // Lookup omits the input that determined the original grant mask.
+        // On any narrowing require a fresh lookup under current authority.
+        if (call.method === "command.receipt" && (context.grants & ~current.grants)) denied();
         result = response.ok ? encodeNativeResponse(call, response.value, false) : response;
       }
     } catch (error) {

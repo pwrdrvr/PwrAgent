@@ -21,6 +21,7 @@ export interface CommandWork {
 }
 
 export type CommandProgress<R = Receipt["result"]> = { result?: R } & (
+  | { state: "accepted" } // Confirmed enqueue, still awaiting provider start.
   | { state: "dispatched" | "uncertain" }
   | { state: "completed"; outcome: NonNullable<Receipt["outcome"]> }
 );
@@ -29,6 +30,9 @@ export interface StoredCommand {
   receipt: Receipt;
   workId: string;
   requiredGrants: bigint;
+  // A queued turn.start may have no turnId yet. Its acknowledgment must
+  // survive restart independently of the optional wire result.
+  queued: boolean;
 }
 
 // Serialize across owner processes, including the pre-cutover inbox. Commit
@@ -39,6 +43,7 @@ export interface CommandReceiptStore {
   transaction<T>(run: () => T): T;
   read(key: string): StoredCommand | undefined;
   readLegacy(scope: string, requestId: string): DurableRequestReceipt | undefined;
+  writeLegacy(scope: string, receipt: DurableRequestReceipt, event: Receipt): void;
   snapshot(key: string): ReplayCursor;
   advance(key: string): ReplayCursor;
   write(key: string, record: StoredCommand): void;
@@ -78,6 +83,7 @@ function legacyReceipt(row: DurableRequestReceipt, snapshot: ReplayCursor): Rece
 }
 
 type Command = Dispatch | Lookup;
+const staleDispatchMs = 5n * 60_000n;
 type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
 
 export class CommandReceipts {
@@ -115,7 +121,13 @@ export class CommandReceipts {
       if (saved.requiredGrants & ~grants) throw new CommandError(E.ERR_SCOPE_DENIED);
       this.match(request, saved.receipt);
       if (hash && !equal(hash, saved.receipt.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
-      return { ...saved.receipt, snapshot: this.store.snapshot(key) };
+      const prior = saved.receipt;
+      if (prior.state === "dispatching" && now - prior.updatedAtMs >= staleDispatchMs) {
+        return this.save({ key, workId: saved.workId }, saved.requiredGrants, {
+          ...prior, state: "uncertain", updatedAtMs: now, snapshot: this.store.advance(key),
+        });
+      }
+      return { ...prior, snapshot: this.store.snapshot(key) };
     }
     // Start and steer had separate ID spaces. Preserve both lookups even
     // when both rows exist, and fence every other command from either ID.
@@ -123,8 +135,17 @@ export class CommandReceipts {
     for (const old of request.tag === "turn.steer" ? [steer, scope] : [scope, steer]) {
       const row = this.store.readLegacy(old, request.requestId);
       if (!row || BigInt(row.expiresAt) <= now) continue;
+      // V1 hashed a different submission format. A copied digest cannot
+      // prove the submitted native body. Only a Lookup may read this row.
+      if (hash) throw new CommandError(E.ERR_CONFLICT);
       const receipt = legacyReceipt(row, this.store.snapshot(key));
       this.match(request, receipt);
+      if (row.state === "dispatching" && now - BigInt(row.updatedAt) >= staleDispatchMs) {
+        const stale = { ...row, state: "uncertain" as const, updatedAt: Number(now) };
+        const event = legacyReceipt(stale, this.store.advance(key));
+        this.store.writeLegacy(old, stale, event);
+        return event;
+      }
       return receipt;
     }
   }
@@ -149,12 +170,20 @@ export class CommandReceipts {
     if (flight) {
       this.match(request, flight.request);
       if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
-      return flight.result;
+      // Never wait indefinitely on a stale provider promise. A queue event
+      // or another owner may also have supplied newer evidence.
+      const current = this.lookup(caller, request);
+      return current.state === "dispatching" ? flight.result : current;
     }
     const admission = this.store.transaction(() => {
       const now = BigInt(this.now());
       const prior = this.existing(key, scope, request, now, caller.grants, hash);
-      if (prior) return { prior };
+      if (prior) {
+        if (prior.state !== "accepted") return { prior };
+        const saved = this.store.read(key);
+        if (!saved || saved.queued || prior.result) return { prior };
+        return { work: { key, workId: saved.workId, queueEntryId: prior.queueEntryId } };
+      }
       if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_INVALID_REQUEST);
       const created = request.createdAtMs < now ? request.createdAtMs : now;
       const expiresAtMs = created + BigInt(DURABLE_TURN_REQUEST_RETENTION_MS);
@@ -182,14 +211,28 @@ export class CommandReceipts {
     }
   }
 
-  private save(work: CommandWork, requiredGrants: bigint, receipt: Receipt) {
+  private save(work: CommandWork, requiredGrants: bigint, receipt: Receipt, queued = false) {
     encodeValue(commandSchemas(receipt.tag).receipt, receipt);
-    this.store.write(work.key, { receipt, workId: work.workId, requiredGrants });
+    this.store.write(work.key, { receipt, workId: work.workId, requiredGrants, queued });
     return receipt;
   }
 
   private async execute(work: CommandWork, request: Dispatch, run: Run) {
-    this.transition(work, { state: "dispatching" });
+    // Another owner can resume the admission between the two commits.
+    // Only the transaction that changed unclaimed -> dispatching may run.
+    const existing = this.store.transaction(() => {
+      const now = BigInt(this.now());
+      const saved = this.current(work, now);
+      const prior = saved.receipt;
+      if (prior.state !== "accepted" || saved.queued || prior.result) {
+        return { ...prior, snapshot: this.store.snapshot(work.key) };
+      }
+      this.save(work, saved.requiredGrants, {
+        ...prior, state: "dispatching", updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
+        snapshot: this.store.advance(work.key),
+      });
+    });
+    if (existing) return existing;
     let progress: CommandProgress;
     try {
       progress = await run({ ...work }, structuredClone(request));
@@ -199,21 +242,25 @@ export class CommandReceipts {
     return this.update(work, progress);
   }
 
+  private current(work: CommandWork, now: bigint) {
+    const saved = this.store.read(work.key);
+    if (!saved || saved.workId !== work.workId || saved.receipt.expiresAtMs <= now) {
+      throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
+    }
+    return saved;
+  }
+
   // Queue workers may finish before the dispatch callback returns. A late
   // acknowledgment must never replace a terminal result or a newer work ID.
   update(work: CommandWork, progress: CommandProgress) {
-    return this.transition(work, progress);
-  }
-
-  private transition(work: CommandWork, progress: CommandProgress | { state: "dispatching" }) {
     return this.store.transaction(() => {
-      const saved = this.store.read(work.key);
       const now = BigInt(this.now());
-      if (!saved || saved.workId !== work.workId || saved.receipt.expiresAtMs <= now) {
-        throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
-      }
+      const saved = this.current(work, now);
       const prior = saved.receipt;
+      const queued = progress.state === "accepted";
+      if (queued && !prior.queueEntryId) throw new CommandError(E.ERR_INVALID_REQUEST);
       if (prior.state === "completed" || prior.state === progress.state
+        || (queued && prior.state !== "dispatching")
         || (prior.state === "dispatched" && progress.state !== "completed")) {
         return { ...prior, snapshot: this.store.snapshot(work.key) };
       }
@@ -223,7 +270,7 @@ export class CommandReceipts {
         ...(progress.state === "completed" ? { outcome: progress.outcome } : {}),
         updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
         snapshot: this.store.advance(work.key),
-      } as Receipt);
+      } as Receipt, queued);
     });
   }
 }
