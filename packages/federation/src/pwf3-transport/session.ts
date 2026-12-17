@@ -2,10 +2,10 @@ import {
   PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
   Pwf3ProfileId as Profile, WireErrorCode as E, wireRetryable, type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
-import { PeerRole, sessionRole, wireError } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { PeerRole, route as routeSchema, sessionRole, wireError } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { NativeSubscriptions, subscriptionReset } from "./subscriptions";
-import { decodeNativeRequest, decodeNativeResponse, registeredMethod, type NativeCall } from "./native-rpc";
+import { decodeNativeRequest, decodeNativeResponse, registeredMethod, type NativeCall, type NativeRoute } from "./native-rpc";
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
@@ -187,6 +187,7 @@ export class Session {
   }
 
   get signal() { return this.lifetime.signal; }
+  get localId() { return this.options.identity.id; }
   get peer() { return this.keys?.peer.id; }
   get sessionBindingId() { return this.keys?.sessionBindingId; }
   get features() { return this.selected; }
@@ -336,24 +337,25 @@ export class Session {
 
   // Local request IDs increase for the entire session, even after cancellation.
   request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal,
-    route?: { destination: string; path: string[]; effectiveScopeMask: bigint }) {
+    route?: NativeRoute) {
     signal.throwIfAborted();
     if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
     this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other");
     const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
-    if (route) envelope.set(5, new Map<number, DetCbor>([
-      [1, route.destination], [2, route.path], [3, route.effectiveScopeMask],
-    ]));
-    const payload = encodeCbor(envelope);
+    if (route) envelope.set(5, encodeValue(routeSchema, route));
     this.lastRequestId = streamId;
     const rule = rpcRule(method, params);
     let native: NativeCall | undefined;
     if (registeredMethod(method)) {
-      const checked = decodeNativeRequest(this, "outgoing", method, params);
+      const checked = decodeNativeRequest(this, "outgoing", method, params, envelope.get(5));
       if (!checked.ok) return this.dispatchError(streamId, checked.error.code);
       native = checked.value;
+      // Dispatch key 3 is the validated request ID. Rebuild the outer
+      // idempotency key on every link, independently of the link stream ID.
+      if (method === "command.dispatch" && params instanceof Map) envelope.set(4, params.get(3));
     }
+    const payload = encodeCbor(envelope);
     const required = native?.operation.requiredGrantScopes ?? rule?.[0] ?? 0n;
     if (this.remoteRole === PeerRole.client || (required & ~this.remoteGrant)) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
@@ -775,9 +777,12 @@ export class Session {
     let rule = rpcRule(method, params);
     let native: NativeCall | undefined;
     if (registeredMethod(method)) {
-      const checked = decodeNativeRequest(this, "incoming", method, params);
+      const checked = decodeNativeRequest(this, "incoming", method, params, envelope.get(5));
       if (!checked.ok) return this.dispatchError(streamId, checked.error.code, true);
       native = checked.value;
+      if (method === "command.dispatch" && (!(params instanceof Map) || envelope.get(4) !== params.get(3))) {
+        return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+      }
       if (this.options.supportsNative && !this.options.supportsNative(method)) {
         return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
       }

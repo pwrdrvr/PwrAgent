@@ -1,14 +1,16 @@
 import { WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, getPwf3Operation, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
+  authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
+  validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
   type describe, type detail, type history, type historyWindow,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "../pwf3/cbor";
 import type { Session } from "./session";
 
 type Direction = "incoming" | "outgoing";
+export type NativeRoute = Infer<typeof routeSchema>;
 interface Contracts {
   "thread.describe": [Infer<typeof describe>, Infer<typeof detail>];
   "thread.history": [Infer<typeof history>, Infer<typeof historyWindow>];
@@ -25,6 +27,7 @@ export interface NativeCall<M extends string = string> {
   params: DetCbor;
   request: Request<M>;
   features: bigint;
+  route?: NativeRoute;
 }
 
 // Cache only registered families. Constructing a tagged union for each
@@ -43,38 +46,72 @@ export function registeredMethod(method: string) {
   return !!family(method);
 }
 
-export function authorizeNative(session: Session, direction: Direction, method: string, params: DetCbor) {
+function domainMethod(method: string) {
+  return method === "domain.read" || method === "command.dispatch" || method === "command.receipt";
+}
+
+function gateway(role: PeerRole) {
+  return role === PeerRole.gateway || role === PeerRole.dual;
+}
+
+export function authorizeNative(session: Session, direction: Direction, method: string, params: DetCbor,
+  route?: NativeRoute) {
   const incoming = direction === "incoming";
   const { profiles, features, peerRole, role } = session;
   if (!peerRole || !profiles) return E.ERR_SCOPE_DENIED;
-  return authorizePwf3Operation(incoming ? peerRole : role, { profiles, coreFeatureBits: features },
-    incoming ? session.receiveScopes : session.peerReceiveScopes, method, params, incoming ? role : peerRole);
+  const caller = incoming ? peerRole : role;
+  const responder = incoming ? role : peerRole;
+  const grants = incoming ? session.receiveScopes : session.peerReceiveScopes;
+  const support = { profiles, coreFeatureBits: features };
+  if (!route || !domainMethod(method)) {
+    return authorizePwf3Operation(caller, support, grants, method, params, responder);
+  }
+
+  // §11.3 distinguishes the two link roles from the operation endpoints.
+  // Check the pinned sender, route shape and transit roles on both sides of
+  // every link. A singleton path is ingress, never a caller attestation.
+  const sender = incoming ? session.peer : session.localId;
+  const receiver = incoming ? session.localId : session.peer;
+  const forwarded = route.path.length > 1;
+  const forwarding = route.destination !== receiver;
+  if (!sender || !receiver || route.path.at(-1) !== sender || route.path.includes(receiver)
+    || (forwarded && !gateway(caller)) || (!forwarded && route.delegatedCaller !== undefined)
+    || (forwarding && (!gateway(responder) || route.path.length >= 8))) return E.ERR_SCOPE_DENIED;
+
+  // Apply the registry's R -> O capability and grant gate for endpoints
+  // beyond this link. The receiver must separately authenticate the original
+  // requester over its live reverse route before serving or forwarding.
+  return authorizePwf3Operation(forwarded ? PeerRole.client : caller, support,
+    grants & route.effectiveScopeMask, method, params, forwarding ? PeerRole.owner : responder);
 }
 
 // Values here are the inner RPC_REQ.params, RPC_OK.result and RPC_STREAM_ITEM.item.
 // Session owns canonical CBOR, deadlines, cancellation and stream IDs.
 export function decodeNativeRequest<M extends string>(session: Session, direction: Direction, method: M,
-  params: DetCbor): Pwf3IpcResult<NativeCall<M>>;
+  params: DetCbor, wireRoute?: DetCbor): Pwf3IpcResult<NativeCall<M>>;
 export function decodeNativeRequest(session: Session, direction: Direction, method: string,
-  params: DetCbor): Pwf3IpcResult<NativeCall> {
+  params: DetCbor, wireRoute?: DetCbor): Pwf3IpcResult<NativeCall> {
   try {
     const operation = family(method)?.resolve(params);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
-    const code = authorizeNative(session, direction, method, params);
+    const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;
+    const code = authorizeNative(session, direction, method, params, route);
     if (code) return failure(code);
     const request = validatePwf3Request(method, params);
-    return { ok: true, value: { method, operation, params, request, features: session.features } };
+    return { ok: true, value: { method, operation, params, request, features: session.features, route } };
   } catch {
     return failure(E.ERR_INVALID_REQUEST);
   }
 }
 
 export function encodeNativeRequest<M extends string>(session: Session, method: M,
-  request: Request<NoInfer<M>>): Pwf3IpcResult<NativeCall<M>>;
-export function encodeNativeRequest(session: Session, method: string, request: unknown): Pwf3IpcResult<NativeCall> {
+  request: Request<NoInfer<M>>, route?: NativeRoute): Pwf3IpcResult<NativeCall<M>>;
+export function encodeNativeRequest(session: Session, method: string, request: unknown,
+  route?: NativeRoute): Pwf3IpcResult<NativeCall> {
   try {
     const entry = family(method);
-    if (entry) return decodeNativeRequest(session, "outgoing", method, encodeValue(entry.requestSchema, request));
+    if (entry) return decodeNativeRequest(session, "outgoing", method, encodeValue(entry.requestSchema, request),
+      route && encodeValue(routeSchema, route));
   } catch {
     return failure(E.ERR_INVALID_REQUEST);
   }
