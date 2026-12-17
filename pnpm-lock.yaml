@@ -384,8 +384,8 @@ importers:
         specifier: ^3.22.5
         version: 3.35.2(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)
       '@xterm/addon-fit':
-        specifier: 0.12.0-beta.333
-        version: 0.12.0-beta.333(@xterm/xterm@6.1.0-beta.340)
+        specifier: 0.12.0-beta.336
+        version: 0.12.0-beta.336(@xterm/xterm@6.1.0-beta.340)
       '@xterm/addon-search':
         specifier: 0.17.0-beta.334
         version: 0.17.0-beta.334(@xterm/xterm@6.1.0-beta.340)
@@ -2889,10 +2889,10 @@ packages:
     resolution: {integrity: sha512-/5NV/vDALVFDXgLmfsy9TRCBlKwO2LNBFzpzvb9iIj+jR+eSc6DLYYvVOdivT/jm7MtU6TebYuRmzEOI7w40UA==}
     engines: {node: '>=10.0.0'}
 
-  '@xterm/addon-fit@0.12.0-beta.333':
-    resolution: {integrity: sha512-klXLc84a/fU3ct9SViM0V9FP1BcrWukm3UsGtppVbi3nuXNid/Oe7ThzHdDjrqKuxISl0ENQ2pkIha6CAnU9kw==}
+  '@xterm/addon-fit@0.12.0-beta.336':
+    resolution: {integrity: sha512-GaP1onQgAR6DD7vSqg6Yv+RgPpWNweu0nAgjV2/iNCfxSK77K7McV4Z6K1g9NBl2WO5Y8LcHm4Ei9WAni44qXg==}
     peerDependencies:
-      '@xterm/xterm': ^6.1.0-beta.337
+      '@xterm/xterm': ^6.1.0-beta.340
 
   '@xterm/addon-search@0.17.0-beta.334':
     resolution: {integrity: sha512-EWfEkYY5Dx7/NxPkjsd/11s81TXgdnPa2fSpDmI9dEzqrk3OTdNqFArmDlunmKs6WSsawwjGpacxfkihDfRvTA==}
@@ -8167,7 +8167,7 @@ snapshots:
 
   '@xmldom/xmldom@0.8.15': {}
 
-  '@xterm/addon-fit@0.12.0-beta.333(@xterm/xterm@6.1.0-beta.340)':
+  '@xterm/addon-fit@0.12.0-beta.336(@xterm/xterm@6.1.0-beta.340)':
     dependencies:
       '@xterm/xterm': 6.1.0-beta.340
 
