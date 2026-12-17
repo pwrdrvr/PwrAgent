@@ -319,7 +319,8 @@ it("reads every live inventory projection and rejects scopes outside the authori
   const p = await pair(undefined, 8191n, owner);
   try {
     for (const id of Object.values(Id)) {
-      const scope = id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS ? tuple("d") : tuple("t", "codex");
+      const scope = id === Id.THREAD_LIST || id === Id.PROJECT_DIRS || id === Id.PEER_DIRECTORY ? null
+        : id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS ? tuple("d") : tuple("t", "codex");
       const request = { collection_id: id, scope_params: scope };
       const sources = await owner.forRead(request, new AbortController().signal);
       const local = p.service.read("federation:viewer", request, sources);
@@ -538,6 +539,66 @@ it.each([Id.THREAD_TODOS, Id.THREAD_DEPENDENCIES, Id.THREAD_QUEUE])("visits scop
       rows.pop();
       expect(await pageAll(p, request)).toBe(11);
     }
+  } finally {
+    p.close();
+  }
+});
+
+it("pages, anchors and refreshes equal thread IDs by backend over collection RPC", async () => {
+  const inventory = (title: string) => ({
+    directories: [],
+    threads: ["codex", "claude"].map(source => ({
+      source, id: "same:id", title: source === "codex" ? "fixed" : title,
+      inbox: { inInbox: false }, linkedDirectories: [],
+    })),
+  } as unknown as NavigationQueryIndex);
+  let index = inventory("before");
+  const owner = new LiveCollections({
+    index: async () => index, peers: () => [], todos: async () => [], dependencies: async () => [],
+  });
+  const p = await pair(undefined, 8191n, owner);
+  const request = { collection_id: Id.THREAD_LIST, scope_params: null, page_limit: 1 };
+  try {
+    const first = await p.read(request);
+    if (!first.ok || first.value.kind !== "Page") throw new Error("Missing first page");
+    expect(first.value.next_cursor).toBeInstanceOf(Uint8Array);
+    const second = await p.read({ ...request, cursor: first.value.next_cursor });
+    for (const [backend, expected] of [["codex", first], ["claude", second]] as const) {
+      const anchored = await p.read({ ...request, anchor_id: backend + ":same:id" });
+      if (!expected.ok || expected.value.kind !== "Page") throw new Error("Missing page");
+      expect(anchored).toMatchObject({ value: { items: expected.value.items } });
+      if (!anchored.ok || anchored.value.kind !== "Page") throw new Error("Missing anchor");
+      const row = anchored.value.items[0];
+      expect(row instanceof Map && row.get(17)).toBe(backend);
+    }
+    const baseline = await p.read({ ...request, page_limit: 2 });
+    if (!baseline.ok || baseline.value.kind !== "Page") throw new Error("Missing baseline");
+    index = inventory("after");
+    const update = await p.read({ ...request, page_limit: 2, known_baseline: baseline.value });
+    expect(update).toMatchObject({ value: { kind: "Delta", total_hint: 2,
+      ops: [{ kind: "Keep", prior_idx: 0 }, { kind: "Insert" }] } });
+    if (!update.ok || update.value.kind !== "Delta") throw new Error("Missing delta");
+    const op = update.value.ops[1];
+    expect(op.kind === "Insert" && op.item instanceof Map && [op.item.get(17), op.item.get(4)])
+      .toEqual(["claude", "after"]);
+    expect(await p.read({ ...request, cursor: first.value.next_cursor }))
+      .toMatchObject({ error: { code: E.ERR_CURSOR_EXPIRED } });
+  } finally {
+    p.close();
+  }
+});
+
+it.each([Id.THREAD_LIST, Id.PROJECT_DIRS, Id.PEER_DIRECTORY])("rejects unsupported inventory scope for %i", async collection_id => {
+  const owner = new LiveCollections({
+    index: async () => ({ threads: [], directories: [] } as unknown as NavigationQueryIndex),
+    peers: () => [], todos: async () => [], dependencies: async () => [],
+  });
+  const p = await pair(undefined, 8191n, owner);
+  try {
+    await expect(owner.forRead({ collection_id, scope_params: tuple("unknown") }, new AbortController().signal))
+      .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    expect(await p.read({ collection_id, scope_params: tuple("unknown") }))
+      .toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
   } finally {
     p.close();
   }

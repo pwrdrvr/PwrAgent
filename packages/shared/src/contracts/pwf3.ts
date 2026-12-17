@@ -193,6 +193,11 @@ export interface CollectionRead {
   resume_seq?: bigint;
 }
 
+export function unsupportedInventoryScope({ collection_id: id, scope_params }: CollectionRead) {
+  return scope_params !== null && (id === Pwf3CollectionId.THREAD_LIST
+    || id === Pwf3CollectionId.PROJECT_DIRS || id === Pwf3CollectionId.PEER_DIRECTORY);
+}
+
 export type DeltaOp<T> =
   | { kind: "Keep"; prior_idx: number }
   | { kind: "Insert"; item: T };
@@ -203,6 +208,7 @@ interface WindowMetadata {
 }
 
 interface PageMetadata extends WindowMetadata {
+  total_hint?: number;
   baseline_token: Uint8Array;
   string_table?: readonly string[];
 }
@@ -213,6 +219,6 @@ export type CollectionResponse<T = DetCbor> = {
 } & (
   | { kind: "Unchanged" }
   | ({ kind: "RangeUnchanged" } & WindowMetadata)
-  | ({ kind: "Page"; items: readonly T[]; total_hint?: number } & PageMetadata)
+  | ({ kind: "Page"; items: readonly T[] } & PageMetadata)
   | ({ kind: "Delta"; ops: readonly DeltaOp<T>[] } & PageMetadata)
 );

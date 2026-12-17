@@ -62,6 +62,8 @@ export class Pwf3CollectionService {
       return failure(WireErrorCode.ERR_CURSOR_EXPIRED);
     }
     const common = { collection_rev: snapshot.revision, resume_seq: snapshot.seq };
+    // Thread-list revisions cover ordered rows including backend (17) and id (1).
+    // Bind the binary offset to that revision, never to a bare thread ID.
     const mintCursor = (offset: number) => {
       const position = Buffer.alloc(4);
       position.writeUInt32BE(offset);
@@ -82,7 +84,7 @@ export class Pwf3CollectionService {
       return { ok: true, value: { kind: "Unchanged", ...common } };
     }
 
-    const window = this.codec.encode([start, page_limit]);
+    const window = this.codec.encode([start, page_limit, anchor_id ?? null]);
     const token = (range: Uint8Array) => createHmac("sha256", this.secret)
       .update(scope).update(window).update(range).digest().subarray(0, 16);
     const prior = known_baseline && token(known_baseline.range_rev).equals(known_baseline.baseline_token)
