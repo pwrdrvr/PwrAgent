@@ -50,6 +50,10 @@ function entry(peer: FederationPeerSummary) {
     coreFeatures: 0n, statusFlags: peer.status === "connected" ? 1 : 0 };
 }
 
+// Each routed viewer can pin a list projection while its immutable index is live.
+// Detail snapshots additionally share the process-wide retained byte budget.
+const maxRelayViewers = 16;
+
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
   let disposed = false;
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
@@ -64,6 +68,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     tunnels: Map<number, Tunnel>;
     receivers: Map<number, { receive(bytes: Buffer): void | Promise<void>; close(): void }>;
     revisions: CollectionRevisions;
+    viewers: Map<string, { grants: Set<FederationCapability>; owner: LiveCollections }>;
     terminals: Map<number, { id: string; detach?: () => void }>;
     outputs: Map<number, Output>;
     viewerStreams: Map<string, number>;
@@ -81,12 +86,19 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const source = path[0];
     const reject = () => failure(WireErrorCode.ERR_SCOPE_DENIED);
     if (!routing || !get(session).legacy || !validPath(path, routing.local, from, target)) return reject();
+    const { viewers, revisions, navigation } = get(session);
     if (routing.revoked(source) || routing.revoked(from) || routing.revoked(target)) {
+      viewers.delete(source);
       return failure(WireErrorCode.ERR_PEER_REVOKED);
     }
     const authorize = () => host.full(from) && host.full(source) && routing.source(source, from);
-    const capabilities = authorize();
-    if (!capabilities || !capabilities.includes("thread_navigation")) return reject();
+    const authorized = authorize();
+    if (!authorized || !authorized.includes("thread_navigation")) {
+      viewers.delete(source);
+      return reject();
+    }
+    const grants = new Set(authorized);
+    const capabilities = [...grants];
     const stillAuthorized = () => {
       const current = authorize();
       if (!current) return false;
@@ -94,9 +106,21 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       return capabilities.every(cap => granted.has(cap));
     };
     if (target === routing.local) {
-      const owner = collections(source, capabilities, () => host.directory(source).map(entry), get(session).revisions);
-      const result = await get(session).navigation.serve(source, owner)(request, signal, page);
-      return stillAuthorized() ? result : reject();
+      // LiveCollections owns the observation identity used by list and detail cursors.
+      // Reauthorize every read and never reuse snapshots across grant changes.
+      const prior = viewers.get(source);
+      const viewer = prior && prior.grants.size === grants.size && capabilities.every(cap => prior.grants.has(cap))
+        ? prior : {
+          grants,
+          owner: collections(source, capabilities, () => host.directory(source).map(entry), revisions),
+        };
+      viewers.delete(source);
+      viewers.set(source, viewer);
+      if (viewers.size > maxRelayViewers) viewers.delete(viewers.keys().next().value!);
+      const result = await navigation.serve(source, viewer.owner)(request, signal, page);
+      if (stillAuthorized()) return result;
+      if (viewers.get(source) === viewer) viewers.delete(source);
+      return reject();
     }
     if (path.length >= 8) return reject();
     const hop = routing.next(target);
@@ -305,7 +329,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const owner = collections(peer, capabilities, inventory);
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
-    sessions.set(session, { revisions: new CollectionRevisions(), link, legacy: !!capabilities, navigation, directory, tunnels: new Map(), terminals: new Map(),
+    sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,
+      tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
       receivers: new Map(), upstream: !!callbacks });
     if (capabilities) {
