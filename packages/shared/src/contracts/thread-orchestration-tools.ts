@@ -110,6 +110,7 @@ export type ThreadFileSource = { sourcePath: string };
 
 export type HandoffTaskToolArgs = {
   attachments?: ThreadFileSource[];
+  modelOptions?: import("./backend").ModelOptionSelections;
   task: string;
   title?: string;
   context?: string;

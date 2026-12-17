@@ -99,8 +99,8 @@ it.each([
   const { service, store } = fixture(db);
   const overlayStore = new SqliteOverlayStore(db);
   const codexClient = new MockBackendClient({ models: [
-    { id: "opus", current: true, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
-    { id: "sonnet", availableAccessPrograms: { cyber: ["standard"] } },
+    { id: "opus", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+    { id: "sonnet", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
   ] });
   const registry = createDesktopBackendRegistry({ turnRouting: service, codexClient, overlayStore });
   try {
@@ -312,6 +312,49 @@ it("routes every Claude dispatch kind and never selects an unapproved or foreign
       }
     }
     expect(resolveNamedApiKeyById).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});
+
+it("accepts equivalent Fast tiers at handoff and dispatch but rejects a different speed", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { store, resolveNamedApiKeyById } = fixture(db);
+    const service = new TurnRoutingService(store, { readApiKeyRecords: () => [], resolveNamedApiKeyById },
+      async () => ({ models: [{ id: "sample", supportsFast: true, serviceTiers: ["flex"] }] }), () => true);
+    const tags = { callerKind: "handoff", stepKind: "subagent" };
+    const settings = { model: "sample", serviceTier: "priority", fastMode: true };
+    const setTier = (serviceTier: string) => store.upsert(parseTurnRoutingRule({
+      id: "speed", match: { backend: "codex" }, set: { serviceTier },
+    }));
+    setTier("fast");
+    await service.handoff(tags, "codex", settings, { fastMode: true });
+    const dispatch = { backend: "codex" as const, threadId: "child", routing: tags };
+    await expect(service.route(dispatch, settings, "p")).resolves.toMatchObject({ fastMode: true });
+    setTier("flex");
+    await expect(service.route(dispatch, settings, "p")).rejects.toThrow("modelOptions");
+  } finally {
+    db.close();
+  }
+});
+
+it("rechecks selected effort when a project rule first matches at dispatch", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, store } = fixture(db);
+    const tags = { callerKind: "handoff", stepKind: "subagent" };
+    const settings = { model: "opus", reasoningEffort: "high" };
+    store.upsert(parseTurnRoutingRule({
+      id: "project", match: { projectKey: "p", backend: "claude" }, set: { reasoningEffort: "low" },
+    }));
+    await service.handoff(tags, "claude", settings, { reasoningEffort: "high" });
+    const dispatch = { backend: "claude" as const, threadId: "child", routing: tags };
+    await expect(service.route(dispatch, settings, "p")).rejects.toThrow("modelOptions");
+    await expect(service.route(dispatch, settings, "other")).resolves.toEqual(settings);
+    const legacy = { ...tags };
+    await service.handoff(legacy, "claude", settings);
+    await expect(service.route({ ...dispatch, routing: legacy }, settings, "p")).resolves.toMatchObject({ reasoningEffort: "low" });
   } finally {
     db.close();
   }

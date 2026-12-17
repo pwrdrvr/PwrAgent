@@ -91,9 +91,9 @@ function canvas(): HTMLElement {
 /** The view as the canvas transform currently shows it. */
 function canvasView(): { x: number; y: number; scale: number } {
   const raw = canvas().style.transform;
-  const match = /translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(raw);
+  const match = /translate\((-?[\d.]+)px(?:, (-?[\d.]+)px)?\) scale\(([\d.]+)\)/.exec(raw);
   if (!match) throw new Error(`unparsable transform: ${raw}`);
-  return { x: Number(match[1]), y: Number(match[2]), scale: Number(match[3]) };
+  return { x: Number(match[1]), y: Number(match[2] ?? 0), scale: Number(match[3]) };
 }
 
 function canvasSize(): { width: number; height: number } {

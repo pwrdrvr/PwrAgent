@@ -8,6 +8,14 @@ import {
 } from "../../../lib/interactive-svg-preferences";
 import { addTabSentinels, pressTab, walkTab } from "../../../test/tab-walk";
 
+// Compare both transforms through the same CSS serializer. A zero y-axis can
+// be serialized as either translate(x) or translate(x, 0px).
+function serializedTransform(value: string): string {
+  const element = document.createElement("div");
+  element.style.transform = value;
+  return element.style.transform;
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -698,7 +706,7 @@ describe("shared lightbox gestures", () => {
     expect(image.style.transform).toBe("translate(-230px, -60px)");
     fireEvent.click(screen.getByRole("button", { name: "Fit to window" }));
     expect(image.style.width).toBe("800px");
-    expect(image.style.transform).toBe("translate(0px, 0px)");
+    expect(image.style.transform).toBe(serializedTransform("translate(0px, 0px)"));
     fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
     view.rerender(<ImageLightbox src="second.png" alt="Second" onClose={() => {}} />);
     measureImage();
@@ -722,9 +730,9 @@ describe("shared lightbox gestures", () => {
     expect(image.style.transform).toBe("translate(-40px, -40px)");
     fireEvent.keyDown(viewport, { key: "ArrowLeft" });
     fireEvent.keyDown(viewport, { key: "ArrowUp" });
-    expect(image.style.transform).toBe("translate(0px, 0px)");
+    expect(image.style.transform).toBe(serializedTransform("translate(0px, 0px)"));
     for (let index = 0; index < 50; index++) fireEvent.keyDown(viewport, { key: "ArrowRight" });
-    expect(image.style.transform).toBe("translate(-936px, 0px)");
+    expect(image.style.transform).toBe(serializedTransform("translate(-936px, 0px)"));
     expect(onNext).not.toHaveBeenCalled();
     expect(onPrevious).not.toHaveBeenCalled();
     fireEvent.keyDown(viewport, { key: "Escape" });
@@ -774,7 +782,7 @@ describe("shared lightbox gestures", () => {
     pointer(image, "pointerdown", { clientX: 300, clientY: 200 });
     expect(image.setPointerCapture).toHaveBeenCalledWith(1);
     pointer(image, "pointermove", { pointerId: 2, clientX: 600 });
-    expect(image.style.transform).toBe("translate(0px, 0px)");
+    expect(image.style.transform).toBe(serializedTransform("translate(0px, 0px)"));
     pointer(image, "pointermove", { clientX: 340, clientY: 250 });
     expect(image.style.transform).toBe("translate(40px, 50px)");
     pointer(image, "pointercancel", {});

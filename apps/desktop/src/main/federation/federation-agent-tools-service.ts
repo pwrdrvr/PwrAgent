@@ -8,7 +8,9 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import { modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
+import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
+import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -559,6 +561,28 @@ async function listInstanceProjects(
   return ok(result);
 }
 
+// Mirror BackendRegistry.applyCodexFastPolicy. An empty per-model list also
+// prevents falling back to the backend's tiers when the owner clears all tiers.
+function ownerModelOption(summary: BackendSummary, model: BackendModelOption): BackendModelOption {
+  return summary.kind === "codex" && summary.codexFastAllowed === false
+    ? { ...model, supportsFast: false, serviceTiers: [] }
+    : model;
+}
+
+// A provider can report raw program names even after enrollment expires.
+// Never publish those as available when owner admission would reject them.
+function discoveryModelOption(summary: BackendSummary, model: BackendModelOption): BackendModelOption {
+  const option = ownerModelOption(summary, model);
+  if (!option.availableAccessPrograms) return option;
+  const cyber = summary.kind === "codex" ? modelCyberPrograms(option) : [];
+  if (cyber.length) {
+    return { ...option, availableAccessPrograms: { ...option.availableAccessPrograms, cyber } };
+  }
+  const filtered = { ...option };
+  delete filtered.availableAccessPrograms;
+  return filtered;
+}
+
 /**
  * The providers an instance can start threads on, with exact model IDs. A
  * spoken "Grok 4.7" otherwise has nothing to be matched against, and the model
@@ -574,6 +598,7 @@ async function listInstanceBackends(
         .filter((summary) => summary.available)
         .map((summary): FederationInstanceBackendSummary => {
           const models = summary.launchpadOptions?.models ?? [];
+          const describe = createModelOptionDescriber(summary.kind, summary.launchpadOptions);
           const defaultModel = models.find((model) => model.current)?.id;
           return {
             backend: summary.kind,
@@ -581,7 +606,7 @@ async function listInstanceBackends(
             models: models.map((model) => model.id),
             // Labels can carry a version that the launch alias does not. Keep
             // the UI's mapping rather than making callers guess a model ID.
-            modelOptions: models,
+            modelOptions: models.map((model) => describe(discoveryModelOption(summary, model))),
             ...(defaultModel ? { defaultModel } : {}),
             ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };
@@ -733,13 +758,29 @@ async function createInstanceThread(
   const projectBackend = args.backend
     ?? config.launchpad?.backend
     ?? config.defaults.backend;
+  let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
+  let summary: BackendSummary | undefined;
+  const requestsSpeed = projectBackend === "codex" && (args.fastMode === true || args.serviceTier !== undefined);
+  if (args.model || requestsSpeed) {
+    // Only discovery needs menus for every model. Apply owner policy just to
+    // the selected model, even when the project uses a large catalog.
+    try {
+      const listed = await backend.listBackends({});
+      summary = listed.backends.find((entry) => entry.available && entry.kind === projectBackend);
+      catalog = summary?.launchpadOptions;
+    } catch (error) {
+      if (args.modelOptions && Object.keys(args.modelOptions).length) {
+        return failure("invalid_arguments", `Cannot verify modelOptions on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // Preserve owner-side admission for legacy calls without a readable catalog.
+    }
+    if (requestsSpeed && summary?.codexFastAllowed === false) {
+      return failure("invalid_arguments", `Codex Fast and service tiers are disabled on ${instance.label}.`);
+    }
+  }
   if (args.model) {
-    // Match a model named the way a person says it ("Refuseless / GLM-5.3
-    // abliterated") to the owner's exact id. Anything unmatched passes
-    // through as before, for the owner to accept or refuse.
-    const listed = await listInstanceBackends(backendFor(runtime, instance));
-    const options = listed.backends?.find((entry) => entry.backend === projectBackend)?.modelOptions ?? [];
+    const options = catalog?.models ?? [];
     const reference = resolveModelOptionReference(options, args.model);
     if (reference.candidates.length > 1) {
       return failure(
@@ -751,6 +792,23 @@ async function createInstanceThread(
       args = { ...args, model: reference.id };
     }
     modelOption = findOfferedModelOption(options, args.model);
+    if (summary && modelOption) modelOption = ownerModelOption(summary, modelOption);
+    // Inherited-effort filtering also needs the backend-wide fallback menu.
+    if (modelOption?.supportsReasoning && !modelOption.reasoningEfforts && catalog?.reasoningEfforts) {
+      modelOption = { ...modelOption, reasoningEfforts: catalog.reasoningEfforts };
+    }
+  }
+  // Both spellings must use the same menu and replace the saved speed.
+  // Preserve both values when present so resolution can reject conflicts.
+  if (args.serviceTier !== undefined && args.modelOptions?.serviceTier === undefined) {
+    args = { ...args, modelOptions: { ...args.modelOptions, serviceTier: args.serviceTier } };
+  }
+  if (args.modelOptions !== undefined) {
+    try {
+      args = { ...args, ...resolveModelOptions(projectBackend, modelOption, args, catalog) };
+    } catch (error) {
+      return failure("invalid_arguments", error instanceof Error ? error.message : String(error));
+    }
   }
   if (args.tokenMiserEnabled !== undefined && projectBackend !== "codex") {
     return failure(
@@ -1431,6 +1489,10 @@ export function buildLaunchpadDraft(params: {
     ...(args.model !== undefined ? { model: args.model } : {}),
     ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
     ...(args.executionMode !== undefined ? { executionMode: args.executionMode } : {}),
+    // A speed selection replaces the saved speed, including its other representation.
+    ...(args.modelOptions?.fastMode !== undefined ? { serviceTier: undefined } : {}),
+    ...(args.modelOptions?.serviceTier !== undefined ? { fastMode: undefined } : {}),
+    ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
     ...(args.fastMode !== undefined ? { fastMode: args.fastMode } : {}),
   });
   return dropInheritedSettingsTheModelRefuses(patched, args, modelOption);

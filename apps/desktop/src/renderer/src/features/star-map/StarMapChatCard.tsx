@@ -1,4 +1,5 @@
-import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { useAccessReset } from "../composer/CyberAccess";
+import { isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { codexSpeedOptions, codexSpeedSettings, selectedCodexSpeed, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import {
@@ -1892,7 +1893,8 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     // Shown before any catalog is read: the card names the thread's own
     // model, and why there is nothing else to choose yet.
     if (!threadModel && models.length === 0 && stops.length === 0) return undefined;
-    const modelLabel = currentModelOption?.label ?? threadModel ?? "Default model";
+    const retired = isRetiredDaybreakAlias(threadModel);
+    const modelLabel = retired ? "Retired model" : currentModelOption?.label ?? threadModel ?? "Default model";
     const canChange = Boolean(setModelSettings);
     // Mirror the full composer's model change: a model that cannot reason
     // clears the effort, one that cannot go fast clears fast, and a Daybreak
@@ -1929,7 +1931,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         // The card changes this thread, so it lists what the full
         // composer's pill lists for it.
         thread: { model: threadModel },
-        leadingOptions: threadModel && models.length > 0 && !currentModelOption
+        leadingOptions: threadModel && !retired && models.length > 0 && !currentModelOption
           ? [{ value: threadModel, label: threadModel, disabled: true,
               description: "This model is absent from this provider's catalog. Choose an available model." }]
           : [],
@@ -2000,6 +2002,15 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     threadServiceTier,
     threadCyberProgram,
   ]);
+
+  const resetUnavailable = composerReady && desktopApi?.setThreadModelSettings ? modelSettings?.model.cyber?.onReset : undefined;
+  const accessPending = useAccessReset(
+    composerScopeKey,
+    findModelOption(modelOptions, threadModel),
+    // Keep Send blocked until the owner confirms an optimistic clear.
+    threadSource === "codex" ? threadCyberProgram ?? selectedConfiguration?.cyberAccessProgram : undefined,
+    resetUnavailable,
+  );
 
   /**
    * The strip's access picker: the same control the full composer offers,
@@ -2493,6 +2504,11 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           ref={queuedReorder.announcerRef}
         />
 
+        {accessPending && backendSummary?.launchpadOptions?.models && resetUnavailable ? (
+          <button className="composer__secondary-action" type="button" onClick={resetUnavailable}>
+            Use default settings
+          </button>
+        ) : null}
         <MemoizedCompactComposer
           busy={session.threadBusy}
           quoteThreadKey={quoteThreadKey}
@@ -2500,7 +2516,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             !federationTarget || !isRemoteFederationTarget(federationTarget)
           }
           canSteer={canSteer}
-          disabled={composerDisabled}
+          disabled={composerDisabled || accessPending}
           draftRestore={draftRestore}
           draftScopeKey={composerScopeKey}
           draftStore={ownedComposerDraftStore}

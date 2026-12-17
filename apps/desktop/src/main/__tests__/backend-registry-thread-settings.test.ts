@@ -2735,8 +2735,8 @@ describe("DesktopBackendRegistry", () => {
         linkedDirectories: [], createdAt: 1, model: choice.model,
       }],
       models: [
-        { id: "source", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
-        { id: "target", availableAccessPrograms: { cyber: ["standard"] } },
+        { id: "source", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+        { id: "target", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
       ],
     });
     const registry = createDesktopBackendRegistry({

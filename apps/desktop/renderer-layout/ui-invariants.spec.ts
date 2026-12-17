@@ -48,12 +48,7 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       };
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       await checkCompact();
-      await expect(blue).toHaveAttribute("aria-disabled", "true");
-      await blue.press("Enter");
-      await expect(blue).toBeFocused();
-      await expect(blue).toHaveAttribute("aria-pressed", "false");
-      await expect(panel.getByRole("status")).toContainText("GPT-6.3-Astra runs Standard only");
-      await checkCompact();
+      await expect(blue).toHaveCount(0);
       await panel.getByRole("button", { name: /Other/ }).click();
       await panel.getByRole("option", { name: /GPT-6-Sol/ }).click();
       await expect(blue).toHaveAttribute("aria-pressed", "false");
@@ -80,7 +75,7 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       await expect(panel.getByRole("status")).toContainText("Daybreak Blue off");
       await checkCompact();
       await expect(pill).not.toContainText("Blue");
-      await expect(blue).toHaveAttribute("aria-pressed", "false");
+      await expect(blue).toHaveCount(0);
       await panel.getByRole("button", { name: "Undo" }).click();
       await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
       await panel.getByRole("button", { name: /Use AI Providers default/ }).click();
@@ -94,7 +89,7 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     }
   });
 
-  test("Daybreak retirement and enrollment hints stay on one line", async ({ page }) => {
+  test("Daybreak stays hidden without enrollment and retired models have neutral guidance", async ({ page }) => {
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
     for (const state of ["alias", "locked"] as const) {
@@ -105,9 +100,10 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       const panel = page.getByTestId("composer-model-settings-panel");
       const hint = panel.getByRole("status");
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
-      await expect(hint).toContainText(state === "alias" ? "retires Dec 18" : "Needs Trusted Access for Cyber");
-      expect((await hint.boundingBox())!.height).toBeLessThanOrEqual(20);
+      await expect(hint).toHaveCount(0);
       if (state === "locked") {
+        await expect(panel.locator("[data-program], .model-settings__access-tag")).toHaveCount(0);
+        expect(await panel.innerHTML()).not.toMatch(/daybreak|cyber|trusted access|enroll/i);
         const fast = panel.getByRole("button", { name: "Fast", exact: true });
         await fast.press("Enter");
         await expect(fast).toBeFocused();

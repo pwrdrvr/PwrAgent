@@ -135,6 +135,11 @@ it("closes the outline when the pointer leaves after a mouse click", () => {
     act(() => { vi.advanceTimersByTime(300); });
     expect(panel().hasAttribute("hidden")).toBe(false);
     // Chromium focuses a clicked button; that focus is not the keyboard's.
+    // jsdom does not model input modality for :focus-visible.
+    const matches = rail.matches.bind(rail);
+    vi.spyOn(rail, "matches").mockImplementation((selector) =>
+      selector === ":focus-visible" ? false : matches(selector),
+    );
     act(() => rail.focus());
     fireEvent.click(rail, { detail: 1, clientY: 0 });
     fireEvent.pointerLeave(nav, { pointerType: "mouse" });

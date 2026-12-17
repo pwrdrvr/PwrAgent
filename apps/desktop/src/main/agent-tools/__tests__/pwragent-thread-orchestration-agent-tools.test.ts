@@ -625,6 +625,8 @@ describe("pwragent thread orchestration agent tools", () => {
           workspaceMode: "same_workspace",
           cwd: " /Users/test/OtherRepo ",
           messagingAttachment: "auto",
+          model: "sample",
+          modelOptions: { fastMode: true },
           environment: " PwrAgent ",
         },
       },
@@ -645,6 +647,8 @@ describe("pwragent thread orchestration agent tools", () => {
         workspaceMode: "same_workspace",
         cwd: "/Users/test/OtherRepo",
         messagingAttachment: "auto",
+        model: "sample",
+        modelOptions: { fastMode: true },
         environment: "PwrAgent",
       },
     });

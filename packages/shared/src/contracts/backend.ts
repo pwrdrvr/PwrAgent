@@ -264,7 +264,15 @@ export type ThreadRewindSupport = {
   undo: boolean;
 };
 
+export type ModelOptionSelections = Record<string, string | boolean>;
+
+export type ModelOptionDescriptor = { id: string; label: string } & (
+  | { kind: "select"; choices: { value: string; label: string }[]; defaultValue?: string }
+  | { kind: "boolean"; defaultValue?: boolean }
+);
+
 export type BackendModelOption = {
+  options?: ModelOptionDescriptor[];
   availableAccessPrograms?: import("../codex-daybreak").ModelAccessPrograms;
   id: string;
   label?: string;

@@ -1,4 +1,6 @@
 import { readThreadFiles, threadFilesSchema } from "./thread-file-arguments";
+import { isModelOptionSelections } from "@pwragent/shared/model-option-selections";
+import { modelOptionsSchema } from "./model-options-schema";
 import type { AdvertiseServiceArgs } from "@pwragent/shared/contracts/federation-services";
 import type {
   AppServerBackendKind,
@@ -273,8 +275,10 @@ function inputSchemaForOperation(
           model: {
             type: "string",
             description:
-              "Exact model ID from list_instance_projects. Match modelOptions.label and pass its id, which may be an alias. Omit to inherit the launchpad model.",
+              "Match modelOptions.label in list_instance_projects. Pass its exact id or omit to inherit.",
           },
+          modelOptions: modelOptionsSchema,
+          serviceTier: { type: "string" },
           reasoningEffort: { type: "string" },
           executionMode: { type: "string" },
           fastMode: { type: "boolean" },
@@ -596,6 +600,7 @@ function normalizeCreateInstanceThreadArgs(
     "backend",
     "model",
     "reasoningEffort",
+    "serviceTier",
     "executionMode",
     "branchName",
     "environment",
@@ -612,6 +617,7 @@ function normalizeCreateInstanceThreadArgs(
   const backend = readTrimmedString(args.backend);
   const model = readTrimmedString(args.model);
   const reasoningEffort = readTrimmedString(args.reasoningEffort);
+  const serviceTier = readTrimmedString(args.serviceTier);
   const executionMode = readTrimmedString(args.executionMode);
   const branchName = readTrimmedString(args.branchName);
   const environment = readTrimmedString(args.environment);
@@ -624,14 +630,17 @@ function normalizeCreateInstanceThreadArgs(
   ) {
     return undefined;
   }
+  if (args.modelOptions !== undefined && !isModelOptionSelections(args.modelOptions)) return undefined;
   return {
     instanceId,
     projectKey,
+    ...(args.modelOptions !== undefined ? { modelOptions: args.modelOptions } : {}),
     ...(input ? { input } : {}),
     ...(attachments ? { attachments } : {}),
     ...(backend ? { backend: backend as AppServerBackendKind } : {}),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(serviceTier ? { serviceTier } : {}),
     ...(executionMode
       ? { executionMode: executionMode as ThreadExecutionMode }
       : {}),

@@ -1,3 +1,4 @@
+import { useAccessReset } from "./CyberAccess";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
@@ -12420,6 +12421,18 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetryId,
     composerErrorEntries,
   } = useComposerPresentation();
+  useComposerAccessReset();
+
+  function useComposerAccessReset() {
+    useAccessReset(
+      props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
+      selectedModelOption,
+      (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
+        ? currentSettings?.cyberAccessProgram : undefined,
+      props.launchpad || props.onSetThreadModelSettings ? resetCyberAccess : undefined,
+    );
+  }
+
   // Choosing an environment keeps the command chosen for it before, as
   // Details › Thread › Environment does.
   const selectThreadEnvironment = (value: string): Promise<void> => {
@@ -12434,23 +12447,28 @@ function useComposerController(props: ComposerProps) {
     );
   };
 
-  const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
-    || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
-    || reviewSubmissionUnavailable;
-  const reviewStartLabel = reviewPullRequestsTogether
-    ? "Start combined review"
-    : reviewPullRequestBatch
-      ? `Start ${selectedReviewPullRequests.length} reviews`
-      : "Start review";
-  const reviewStartButtonRef = useReviewCardStart({
-    todoId: reviewSetupTodoId,
-    label: reviewStartLabel,
-    unavailable: reviewStartDisabled || Boolean(futureScheduledDraftSendAt),
-    start: () => {
-      void submitConfiguredReviewComposer();
-    },
-    onReviewSetupChange: props.onReviewSetupChange,
-  });
+  const { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef } = useComposerReviewStart();
+
+  function useComposerReviewStart() {
+    const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
+      || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
+      || reviewSubmissionUnavailable;
+    const reviewStartLabel = reviewPullRequestsTogether
+      ? "Start combined review"
+      : reviewPullRequestBatch
+        ? `Start ${selectedReviewPullRequests.length} reviews`
+        : "Start review";
+    const reviewStartButtonRef = useReviewCardStart({
+      todoId: reviewSetupTodoId,
+      label: reviewStartLabel,
+      unavailable: reviewStartDisabled || Boolean(futureScheduledDraftSendAt),
+      start: () => {
+        void submitConfiguredReviewComposer();
+      },
+      onReviewSetupChange: props.onReviewSetupChange,
+    });
+    return { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef };
+  }
 
   function useComposerPresentation() {
     // Remote controls use the owner's feature gate/default, never the viewer's.
@@ -12831,7 +12849,7 @@ function useComposerController(props: ComposerProps) {
         label: option.label,
       })),
     ];
-    const cyberBlocked = backend?.kind === "codex" && (
+    const cyberBlocked = (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && (
       isRetiredDaybreakAlias(currentSettings?.model)
       || (currentSettings?.cyberAccessProgram !== undefined
         && !modelCyberPrograms(selectedModelOption).includes(currentSettings.cyberAccessProgram))
@@ -14130,12 +14148,6 @@ function useComposerController(props: ComposerProps) {
     const sessionModel = readAcpSelectedModel(props.thread?.acpRuntime);
     const quotaLabels = new Map<number, string>();
     const alias = isRetiredDaybreakAlias(currentSettings?.model);
-    const wanted = alias
-      ? currentSettings?.model?.toLowerCase().includes("red") ? "daybreakRed" : "daybreakBlue"
-      : currentSettings?.cyberAccessProgram;
-    const replacement = cyberBlocked && isDaybreak(wanted)
-      ? modelOptions.find((option) => modelCyberPrograms(option).includes(wanted))
-      : undefined;
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -14152,41 +14164,24 @@ function useComposerController(props: ComposerProps) {
         unavailableReason={props.unavailableReason}
         unavailableTone={props.unavailableTone}
       />
-      {cyberBlocked ? (
+      {alias ? (
         <div className="composer__queued composer__queued--unavailable" role="alert">
-          <div className="composer__queued-copy">
-            <span className="composer__queued-label">
-              {alias ? "Replace Daybreak alias" : wanted === "standard" ? "Cyber setting unavailable" : "Daybreak unavailable"}
-            </span>
-            <span className="composer__queued-text composer__queued-text--wrap">
-              {alias
-                ? `Pick a named model, then turn on Daybreak ${wanted === "daybreakRed" ? "Red" : "Blue"}.`
-                : modelCyberPrograms(selectedModelOption).includes("standard")
-                ? "Choose an available Cyber access option before sending."
-                : "Clear the saved Cyber setting to use the model’s default."}
-            </span>
-          </div>
-          {replacement && isDaybreak(wanted) ? (
-            <button className="composer__secondary-action" type="button"
-              onClick={() => buildComposerModelSettingsPicker()?.model.cyber?.onSelect(wanted, replacement.id)}>
-              {replacement.label ?? replacement.id} · Turn on Daybreak {wanted === "daybreakRed" ? "Red" : "Blue"}
-            </button>
-          ) : null}
-          {!alias && modelCyberPrograms(selectedModelOption).includes("standard") ? (
-            <button className="composer__secondary-action" type="button"
-              onClick={() => buildComposerModelSettingsPicker()?.model.cyber?.onSelect("standard")}>
-              Use Standard
-            </button>
-          ) : !alias ? (
-            <button className="composer__secondary-action" type="button"
-              onClick={resetCyberAccess}>
-              Reset to automatic
-            </button>
-          ) : null}
+          <span>This model has retired.</span>
           <button className="composer__secondary-action" type="button" onClick={(event) => {
             event.currentTarget.closest(".composer")?.querySelector<HTMLButtonElement>("#composer-model")?.click();
           }}>Choose model</button>
         </div>
+      ) : cyberBlocked ? (
+        !backend?.launchpadOptions?.models ? <span role="status">Loading models…</span> : (
+          <div className="composer__queued composer__queued--unavailable" role="status">
+            <span>Couldn’t confirm saved model settings.</span>
+            {props.launchpad || props.onSetThreadModelSettings ? (
+              <button className="composer__secondary-action" type="button" onClick={resetCyberAccess}>
+                Use default settings
+              </button>
+            ) : null}
+          </div>
+        )
       ) : <ComposerUnavailableModelRow
         model={
           props.thread
@@ -16298,7 +16293,7 @@ function useComposerController(props: ComposerProps) {
       && modelOptions.length > 0
       && !findModelOption(modelOptions, selectedModelOption.id),
     );
-    const modelLabel = selectedModelUnavailable
+    const modelLabel = isRetiredDaybreakAlias(selectedModelOption?.id) ? "Retired model" : selectedModelUnavailable
       ? `${selectedModelOption?.label ?? selectedModelOption?.id} (unavailable)`
       : selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
     // A new thread can start on any provider, so it is offered the whole
@@ -16366,14 +16361,12 @@ function useComposerController(props: ComposerProps) {
         kind: backend.kind,
         models: modelOptions,
         thread: props.launchpad ? launchpadModelScope : props.thread,
-        leadingOptions: selectedModelUnavailable && selectedModelOption
+        leadingOptions: selectedModelUnavailable && selectedModelOption && !isRetiredDaybreakAlias(selectedModelOption.id)
           ? [{
               value: selectedModelOption.id,
               label: selectedModelOption.id,
               disabled: true,
-              description: isRetiredDaybreakAlias(selectedModelOption.id)
-                ? "Choose a named model and select Daybreak before sending."
-                : props.launchpad
+              description: props.launchpad
                 ? "This model is absent from this provider's catalog. Choose an available model."
                 : `Not available in this provider's catalog. ${UNAVAILABLE_MODEL_SWITCH_COST_NOTE}`,
             }]

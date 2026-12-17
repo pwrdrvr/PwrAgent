@@ -236,6 +236,8 @@ export type ListInstanceProjectsResult = {
 
 export type CreateInstanceThreadToolArgs = {
   attachments?: ThreadFileSource[];
+  modelOptions?: import("./backend").ModelOptionSelections;
+  serviceTier?: string;
   instanceId: FederationInstanceId;
   /** Directory key from list_instance_projects. */
   projectKey: string;
