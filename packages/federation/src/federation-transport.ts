@@ -24,6 +24,7 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import { getMainLogger } from "./observability";
 import {
+  FEDERATION_CAPABILITIES,
   FEDERATION_PROTOCOL_VERSION,
   FEDERATION_TRANSPORT_VERSION,
   filterKnownFederationCapabilities,
@@ -405,13 +406,13 @@ export type FederationGatewayWebSocketServerOptions = {
   /**
    * Cryptographic verifier for `cf-access-jwt-assertion` headers on
    * Cloudflare-proxied pairing and PWF3 upgrades. When unset or returning
-   * false, every Cloudflare-proxied pairing request receives 404 so plain
+   * false (invalid) or undefined (verifier unavailable), pairing returns 404 so plain
    * Cloudflare Tunnels without verified Access JWTs never expose pairing.
    */
   verifyCloudflareAccessAssertion?: (params: {
     token: string;
     request: http.IncomingMessage;
-  }) => Promise<boolean> | boolean;
+  }) => Promise<boolean | undefined> | boolean | undefined;
   /**
    * Gateway's Noise static keypair. When set, every connection runs a Noise_IK
    * handshake (responder role) before auth, and all frames are encrypted. When
@@ -825,18 +826,20 @@ export class FederationGatewayWebSocketServer {
       && (typeof request.headers["cf-ray"] === "string" || typeof request.headers["cf-connecting-ip"] === "string");
   }
 
-  private async verifyIngress(request: http.IncomingMessage): Promise<boolean> {
+  private async verifyIngress(request: http.IncomingMessage): Promise<boolean | undefined> {
     const verify = this.options.verifyCloudflareAccessAssertion;
     const assertion = request.headers["cf-access-jwt-assertion"];
     const token = typeof assertion === "string" ? assertion.trim() : "";
-    if (!verify || !token || !isLoopbackAddress(request.socket.remoteAddress)
-      || this.options.cloudflareEnabled?.() === false) return false;
+    if (!isLoopbackAddress(request.socket.remoteAddress) || this.options.cloudflareEnabled?.() === false) return false;
+    if (!verify) return undefined;
+    if (!token) return false;
     const epoch = this.cloudflareEpoch;
     try {
-      return await verify({ token, request }) === true && epoch === this.cloudflareEpoch
-        && this.options.cloudflareEnabled?.() !== false;
+      const verified = await verify({ token, request });
+      if (epoch !== this.cloudflareEpoch || this.options.cloudflareEnabled?.() === false) return false;
+      return verified === undefined ? undefined : verified === true;
     } catch {
-      return false;
+      return undefined;
     }
   }
 
@@ -856,8 +859,11 @@ export class FederationGatewayWebSocketServer {
     socket.once("error", () => socket.destroy());
     const verified = await this.verifyIngress(request);
     if (socket.destroyed) return;
-    if (!verified || !this.pwf3) {
-      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", () => socket.destroy());
+    if (verified !== true || !this.pwf3) {
+      const refusal = verified === undefined
+        ? "503 Service Unavailable\r\nX-PwrAgent-Error: cloudflare-verifier-unavailable"
+        : "403 Forbidden";
+      socket.end(`HTTP/1.1 ${refusal}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n`, () => socket.destroy());
       return;
     }
     this.pwf3.upgrade(request, socket, head);
@@ -1117,7 +1123,16 @@ export class FederationGatewayWebSocketServer {
       socket.close();
       return;
     }
-    const decision = this.authenticate(message, channelBinding);
+    // Keep the signed advertisement intact. Limit the grant for this
+    // connection only, so direct routes remain independently upgradeable.
+    let supported = this.options.supportedCapabilities ?? FEDERATION_CAPABILITIES;
+    if (hasCloudflareIngressHeaders(request) && supported.includes("pwf3_ready_v1")
+      && Array.isArray(message.capabilities) && message.capabilities.includes("pwf3_ready_v1")) {
+      const verified = await this.verifyIngress(request);
+      if (socket.readyState !== WebSocket.OPEN || this.stopping) return;
+      if (verified !== true) supported = supported.filter(name => name !== "pwf3_ready_v1");
+    }
+    const decision = this.authenticate(message, channelBinding, supported);
     if (!decision.accepted) {
       this.options.store.appendAudit({
         peerId: isFederationInstanceId(message.peerInstanceId)
@@ -1411,7 +1426,11 @@ export class FederationGatewayWebSocketServer {
     }
   }
 
-  private authenticate(message: FederationSocketAuthMessage, channelBinding: string) {
+  private authenticate(
+    message: FederationSocketAuthMessage,
+    channelBinding: string,
+    supportedCapabilities: readonly FederationCapability[],
+  ) {
     if (message.gatewayInstanceId !== this.options.gatewayInstanceId) {
       return {
         accepted: false as const,
@@ -1427,7 +1446,7 @@ export class FederationGatewayWebSocketServer {
       }
       return completeFederationEnrollment({
         store: this.options.store,
-        supportedCapabilities: this.options.supportedCapabilities,
+        supportedCapabilities,
         gatewayInstanceId: this.options.gatewayInstanceId,
         inviteToken: message.inviteToken,
         now: Date.now(),
@@ -1451,7 +1470,7 @@ export class FederationGatewayWebSocketServer {
     }
     return authenticateFederationReconnect({
       store: this.options.store,
-      supportedCapabilities: this.options.supportedCapabilities,
+      supportedCapabilities,
       gatewayInstanceId: this.options.gatewayInstanceId,
       peerInstanceId: message.peerInstanceId,
       protocolVersion: message.protocolVersion,

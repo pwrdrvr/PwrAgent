@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   dial: vi.fn(),
   protocolMode: undefined as string | undefined,
   noise: vi.fn(),
+  routes: {} as { gatewayEndpoints?: string[]; advertisedEndpoints?: string[]; cloudflareEndpoint?: string; cloudflareMtlsEnabled?: boolean },
+  credentials: vi.fn(async () => ({ clientCertificate: "fixture", clientPrivateKey: "fixture" })),
 }));
 vi.mock("@pwragent/federation/pwf3-transport/client-dialer", () => ({ dial: mocks.dial }));
 vi.mock("../state/app-state", () => ({
@@ -17,8 +19,8 @@ vi.mock("../state/app-state", () => ({
 }));
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({
-    readFederationConfig: () => ({ protocolMode: mocks.protocolMode }),
-    resolveFederationCloudflareCredentials: async () => ({}),
+    readFederationConfig: () => ({ ...mocks.routes, protocolMode: mocks.protocolMode }),
+    resolveFederationCloudflareCredentials: mocks.credentials,
     getOrCreateFederationIdentityKeyPair: async () => ({}),
     getOrCreateFederationNoiseStaticKeyPair: mocks.noise,
   }),
@@ -129,4 +131,61 @@ it.each([true, false])("binds a blob to its actual next hop (direct route: %s)",
   controller.abort();
   expect(connection.didDisconnect()).toBe(!direct);
   expect(transport.isConnected?.()).toBe(direct);
+});
+
+// Count array entries touched by the real walker, configuration projection
+// and PWF3 route checks. The network is down on every route.
+async function failedWalk(routes: string[], advertised: number) {
+  const visits = { configured: 0, gateway: 0, advertised: 0 };
+  function counted(values: string[], kind: keyof typeof visits) {
+    return new Proxy(values, {
+      get(array, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) visits[kind]++;
+        return Reflect.get(array, key, receiver);
+      },
+    });
+  }
+  const noise = generateFederationNoiseStaticKeyPair();
+  mocks.meta.set("federation_instance_id", "pwr_client-under-test");
+  mocks.meta.set("federation_gateway_instance_id", "gateway_one");
+  mocks.meta.set("federation_gateway_public_key_pem",
+    generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString());
+  mocks.meta.set("federation_gateway_noise_public_key", noise.publicKeyBase64);
+  mocks.routes = {
+    gatewayEndpoints: counted(routes, "gateway"),
+    advertisedEndpoints: counted(Array<string>(advertised).fill("ws://local.example"), "advertised"),
+    cloudflareEndpoint: "wss://edge.example", cloudflareMtlsEnabled: true,
+  };
+  mocks.noise.mockResolvedValue(noise);
+  mocks.credentials.mockClear();
+  mocks.dial.mockReset().mockRejectedValue(new Error("unreachable"));
+  const runtime = Object.assign(new DesktopFederationRuntime(), {
+    stopping: false, configuredEndpoints: counted(routes, "configured"),
+    store: () => ({ appendAudit: vi.fn() }),
+    pwf3Config: { keys: { loadOrCreate: async () => ({}) }, adaptClient: vi.fn() },
+  }) as unknown as { connectToGateway(): Promise<void> };
+  try {
+    await expect(runtime.connectToGateway()).rejects.toThrow("unreachable on every configured endpoint");
+    const attempts = mocks.dial.mock.calls.map(([options]) => options.endpoint);
+    expect(attempts).toEqual([...new Set(routes)]);
+    return { ...visits, credentials: mocks.credentials.mock.calls.length };
+  } finally {
+    mocks.routes = {};
+  }
+}
+
+it("bounds route visits and Cloudflare credential reads across a failed PWF3 walk", async () => {
+  const routes = [
+    "ws://lan.example", "ws://tail.example", "ws://lan.example",
+    "ws://third.example", "ws://fourth.example", "wss://edge.example",
+  ];
+  const work = await failedWalk(routes, 8);
+  expect(work.credentials).toBe(1);
+  expect(work.configured).toBeLessThanOrEqual(2 * routes.length);
+  expect(work.gateway).toBeLessThanOrEqual(routes.length);
+  expect(work.advertised).toBeLessThanOrEqual(8);
+});
+
+it("never reads Cloudflare credentials for an all-LAN walk", async () => {
+  expect((await failedWalk(["ws://lan.example", "ws://tail.example"], 0)).credentials).toBe(0);
 });

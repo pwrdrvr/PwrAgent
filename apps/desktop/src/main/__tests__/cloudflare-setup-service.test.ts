@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CloudflareSetupService, type CloudflareSetupState } from "../federation/cloudflare-setup-service";
+import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
 import { CloudflareApi } from "../federation/cloudflare-api";
 import { CloudflareOriginProbes } from "../federation/cloudflare-origin-probes";
 
@@ -79,6 +80,35 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
     provision: () => service.provision("federation.example.com", 47830, gate, gate === "oauth" ? emails : undefined),
   };
 }
+
+it("reports missing verification metadata until an authenticated audit backfills it", async () => {
+  const h = harness("oauth");
+  await h.connect();
+  await h.provision();
+  h.service.disconnect();
+  const state = h.state()!;
+  delete state.applicationAud;
+  delete state.teamDomain;
+  const requests = h.calls.length;
+  const warn = vi.fn();
+  let version = 0;
+  const cache = new CloudflareAccessVerificationTargetCache({
+    loadSetup: async () => h.state(), getVersion: () => version, warn,
+  });
+  expect(await Promise.all([cache.resolve(), cache.resolve()])).toEqual([undefined, undefined]);
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Audit Cloudflare settings"));
+  expect(JSON.stringify(warn.mock.calls)).not.toContain("connector-secret");
+  expect(h.calls).toHaveLength(requests);
+  const base = "/accounts/" + state.accountId + "/access";
+  h.resources.get(base + "/apps/" + state.applicationId)!.aud = "fixture-aud";
+  h.resources.set(base + "/organizations", { auth_domain: "team.cloudflareaccess.com" });
+  await h.connect();
+  await h.service.audit();
+  expect(h.state()).toMatchObject({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  version++;
+  expect(await cache.resolve()).toEqual({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  expect(warn).toHaveBeenCalledOnce();
+});
 
 // Both gates ride the same provisioning order, audit, and revocation flow, so
 // every one of these runs twice. The credential is the only thing that differs.
@@ -623,4 +653,43 @@ describe("Cloudflare API failure reporting", () => {
     await expect(api.request(`/accounts/${account}/access/apps`))
       .rejects.toThrow("Cloudflare API returned HTTP 502. Check token permissions and account access.");
   });
+});
+
+it.each([
+  ["save", "old"], ["save", "new"], ["clear", "old"], ["clear", "new"], ["invalidate", "old"], ["invalidate", "new"],
+] as const)("isolates concurrent verification reads across %s when %s finishes first", async (change, order) => {
+  let version = 0;
+  const old = Promise.withResolvers<CloudflareSetupState>();
+  const target = (applicationAud: string): CloudflareSetupState => ({
+    version: 1, accountId: "account", zoneId: "zone", zoneName: "example.com", hostname: "edge.example.com",
+    listenPort: 47830, name: "gateway", verifier: { id: "v", label: "v", expiresAt: "", revoked: false },
+    clients: [], dnsId: "dns", applicationId: "app", teamDomain: "team.cloudflareaccess.com", applicationAud,
+  });
+  const next = change === "clear" ? undefined : target("new");
+  const fresh = Promise.withResolvers<CloudflareSetupState | undefined>();
+  const loadSetup = vi.fn(() => fresh.promise).mockImplementationOnce(() => old.promise);
+  const cache = new CloudflareAccessVerificationTargetCache({ loadSetup, getVersion: () => version });
+  const first = cache.resolve();
+  if (change === "invalidate") cache.invalidate();
+  else version++;
+  const second = cache.resolve();
+  expect(loadSetup).toHaveBeenCalledTimes(2);
+  // Finishing the old load must neither evict the current flight nor
+  // overwrite an already cached result. Later readers share the new load.
+  if (order === "old") {
+    old.resolve(target("old"));
+    await first;
+  } else {
+    fresh.resolve(next);
+    await second;
+  }
+  const third = cache.resolve();
+  if (order === "old") fresh.resolve(next);
+  else old.resolve(target("old"));
+  const [a, b] = await Promise.all([second, third]);
+  const latest = next?.applicationAud;
+  expect({
+    superseded: (await first)?.applicationAud, burst: [a?.applicationAud, b?.applicationAud],
+    cached: (await cache.resolve())?.applicationAud, reads: loadSetup.mock.calls.length,
+  }).toEqual({ superseded: undefined, burst: [latest, latest], cached: latest, reads: 2 });
 });
