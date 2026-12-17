@@ -117,6 +117,15 @@ export function configureWorkflow(
       ? computeNextAutomationRunAt(binding.schedule, Date.now()) : undefined;
   } else workflowCheck(previewing || action === "patch", "setup operation");
   if (previewing || action === "patch" || (action === "bind" && next.binding?.kind === "forge")) {
+    // Publishing a successor never changes the live rule. An explicit upgrade
+    // carries only still-declared keys and revalidates after applying the patch,
+    // so an incompatible key can be replaced or cleared in the same request.
+    if (saved.priorForgeValues && saved.activeVersion !== undefined && saved.activeVersion < version && version === latestVersion
+      && (next.binding?.kind === "forge" || (previewing && !proposing))) {
+      for (const [key, value] of Object.entries(saved.priorForgeValues)) {
+        if (Object.hasOwn(schema, key)) next.values[key] = value;
+      }
+    }
     const values = workflowObject(args.values ?? {}, Object.keys(schema));
     checkWorkflowData(values);
     for (const [key, value] of Object.entries(values)) {

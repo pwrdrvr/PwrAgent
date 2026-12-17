@@ -61,11 +61,11 @@ export class WorkflowSetupStore {
           JOIN workflow_setup_history h USING (scope, slug, revision)
           WHERE b.scope = ? AND b.slug = ?`)
         .get(scope, slug) as { next_at: number | null; turn_id: string | null; file: string } : undefined;
-    const prior = active ? (this.files.read(active.file) as WorkflowSetup).binding : undefined;
-    const priorForge = prior?.kind === "forge" ? prior : undefined;
+    const prior = active ? this.files.read(active.file) as WorkflowSetup : undefined;
+    const priorForge = prior?.binding?.kind === "forge" ? prior.binding : undefined;
     const saved = row ? this.files.read(row.file) as WorkflowSetup : undefined;
     return {
-      history, activeVersion, ...(priorForge && { priorForge }),
+      history, activeVersion, ...(priorForge && { priorForge, priorForgeValues: prior?.values }),
       priorBinding: !!active && (active.next_at !== null || active.turn_id !== null || !!priorForge?.enabled),
       version, revision: history[0]?.revision ?? 0,
       values: saved?.values ?? {}, binding: row?.revision ? saved?.binding : undefined,

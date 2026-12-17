@@ -75,6 +75,7 @@ export type WorkflowPreview = WorkflowSetup & {
   latestVersion?: number;
   priorBinding?: boolean;
   priorForge?: WorkflowForgeBinding;
+  priorForgeValues?: WorkflowValues;
   availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean; forge?: boolean };
   history: { revision: number; version: number; at: number; action: string }[];
 };

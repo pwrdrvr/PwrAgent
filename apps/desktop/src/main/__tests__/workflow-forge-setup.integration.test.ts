@@ -4,6 +4,7 @@ import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-stor
 import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowDesktopRequest, WorkflowForgeBinding } from "@pwragent/shared/workflow-setup";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { workflowTools } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { ScriptService } from "../scripts/script-service";
 import { StateDb } from "../state/state-db";
@@ -27,6 +28,16 @@ const rule: WorkflowForgeBinding = {
 };
 const only = { ...rule, scope: "only", projects: ["/repo"] };
 const bind = { ...ref, revision: 0, action: "bind", binding: rule, values: { greeting: "Hello" } };
+
+it("preserves legacy retry arguments and rejects unknown retry modes before dispatch", async () => {
+  const retry = workflowTools(async (_operation, args) => args).find(tool => tool.name === "workflow_retry")!;
+  const runId = "12345678-1234-1234-1234-123456789abc";
+  const context = { ...actor, transport: "mcp" as const };
+  for (const args of [{ runId }, { runId, from: "entry" }, { runId, from: "failed_step" }]) {
+    expect(await retry.dispatch(args, context)).toMatchObject({ ok: true, data: args });
+  }
+  expect(await retry.dispatch({ runId, from: "latest" }, context)).toMatchObject({ ok: false });
+});
 
 it("selects one profile-wide winner across backend scopes after restart, including inside admission", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -59,6 +70,14 @@ it("selects one profile-wide winner across backend scopes after restart, includi
       await expect(desktop({ ...bind, action: "preview" }, other)).rejects.toThrow(/conflict/i);
       expect(await desktop({ ...ref, action: "read" }, other)).toMatchObject({ revision: 0, values: {} });
       expect(store.setup.matchForge("pr-review", "/repo")?.actor).toEqual(actor);
+      for (const invalid of [
+        { event: "unknown" }, { projects: [] }, { projects: ["/repo", "/repo"] },
+        { projects: ["directory:/repo"] }, { scope: "all" }, { scope: "some" }, { actor: other },
+        { input: {} }, { input: { dry: 1 } }, { input: { dry: true, number: 40 } },
+        { input: { dry: true, headSha: "stale" } },
+      ]) {
+        await expect(desktop({ ...bind, revision: 1, binding: { ...only, ...invalid } })).rejects.toThrow(/invalid/i);
+      }
     });
     expectSqliteWriteBudget({ scenario: "workflow-forge-read", note: "Inspect, match and reject conflicting Forge rules", writes: idle });
     mode = "read-only";
@@ -84,5 +103,71 @@ it("selects one profile-wide winner across backend scopes after restart, includi
     db.close();
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
+  }
+});
+
+it("keeps a copied graph pinned until an explicit, compatible upgrade and protects its revision across owners", async () => {
+  const { dbPath, tempDir } = createTempStateDb("forge-upgrade-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  const directory = path.join(tempDir, "graphs");
+  const store = new WorkflowGraphStore(db, directory, [stock]);
+  const second = new WorkflowGraphStore(peer, directory, [stock]);
+  const host = {
+    resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({ name: "Reviewer" }),
+  } as unknown as DesktopBackendRegistry;
+  const service = new WorkflowService(host, async () => ({ state: "satisfied" }), () => false, String, store, {} as ScriptService);
+  let enabled = true;
+  service.start({ eventsEnabled: () => enabled, available: () => false, changed: () => {} });
+  const call = (operation: WorkflowDesktopRequest["operation"], args: Record<string, unknown>) =>
+    service.desktop({ actor, operation, args });
+  const slug = "my-review";
+  const setup = (args: Record<string, unknown>) => call("workflow_setup", { slug, version: 1, ...args });
+  const winner = () => second.setup.matchForge("pr-review", "/repo");
+  const copy = { ...bind, slug, binding: only };
+  try {
+    await call("workflow_setup", bind);
+    await expect(call("workflow_patch_node", { ...ref, node: stock.nodes[0] })).rejects.toThrow(/read-only/i);
+    await expect(call("workflow_upsert", { graph: { ...stock, version: 2 } })).rejects.toThrow(/read-only/i);
+    const graph = validateWorkflowGraph(await call("workflow_copy", { ...ref, newId: slug, newSlug: slug }));
+    expect(await setup({ action: "read" })).toMatchObject({ revision: 0, values: {} });
+    expect(winner()?.slug).toBe(stock.slug);
+    await setup(copy);
+    const local = { ...actor, turnId: "turn" };
+    const stale = second.setup.read(local, slug, 1);
+    const next = await call("workflow_patch_node", { slug, version: 1, node: { ...graph.nodes[0], timeoutMs: 125 } });
+    expect(next).toMatchObject({ version: 2, slug });
+    expect(() => second.setup.commit(local, slug, stale, "patch", 1)).toThrow(/conflict/i);
+    expect(await setup({ action: "read", version: 2 })).toMatchObject({
+      activeVersion: 1, latestVersion: 2, revision: 1, priorBinding: true, priorForge: only, priorForgeValues: bind.values,
+    });
+    const upgrade = { ...copy, version: 2, revision: 1, values: {} };
+    await expect(setup({ ...upgrade, action: "patch" })).rejects.toThrow(/previous version/i);
+    await expect(setup({ ...copy, revision: 1 })).rejects.toThrow(/conflict/i);
+    expect(await setup({ ...upgrade, action: "preview" })).toMatchObject({ effective: bind.values });
+    expect(await setup({ ...upgrade, action: "validate", values: { greeting: null } }))
+      .toMatchObject({ effective: { greeting: "Welcome" } });
+    expect(winner()).toMatchObject({ slug, revision: 1, version: 1 });
+    expect(await setup(upgrade)).toMatchObject({ revision: 2, values: bind.values });
+    expect(winner()).toMatchObject({ slug, revision: 2, version: 2 });
+    await call("workflow_upsert", { graph: { ...graph, version: 3, setup: { greeting: { type: "boolean", label: "Enable" } } } });
+    const update = { ...upgrade, version: 3, revision: 2 };
+    await expect(setup(update)).rejects.toThrow(/greeting/);
+    expect(winner()).toMatchObject({ slug, revision: 2, version: 2 });
+    await setup({ ...update, values: { greeting: false } });
+    expect(winner()).toMatchObject({ slug, revision: 3, version: 3, values: { greeting: false } });
+    enabled = false;
+    expect(await setup({ action: "read", version: 3 })).toMatchObject({ availability: { forge: false } });
+    await expect(setup({ ...update, revision: 3 })).rejects.toThrow(/unavailable/);
+    await setup({ ...update, revision: 3, binding: { ...only, enabled: false } });
+    expect(winner()?.slug).toBe(stock.slug);
+    await call("workflow_setup", { ...ref, revision: 1, action: "reset" });
+    expect(winner()).toBeUndefined();
+  } finally {
+    service.stop();
+    peer.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
   }
 });
