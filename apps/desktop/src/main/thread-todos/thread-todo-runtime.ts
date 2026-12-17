@@ -81,6 +81,7 @@ import {
 import {
   ThreadTodoError,
   ThreadTodoService,
+  isThreadTodoDraft,
   type AddThreadTodoInput,
   type ThreadTodoActionPatch,
   type ThreadTodoActionRunners,
@@ -869,7 +870,10 @@ export function installThreadTodoRuntime(params: {
         input,
       });
     },
-    list: (context, status) => todos.list({ ...context, status }),
+    list: (context, status) => {
+      const cards = todos.list({ ...context, status });
+      return context.draftsOnly ? cards.filter(isThreadTodoDraft) : cards;
+    },
     resolve: (context, target) =>
       todos.resolveFromThread({ ...context, ...target }),
   });
@@ -1235,6 +1239,7 @@ export function createThreadTodoRunners(params: {
     ...(federation
       ? {
           startThreadOnInstance: async ({
+            remoteSource,
             instanceId,
             sourceBackend,
             sourceThreadId,
@@ -1257,7 +1262,7 @@ export function createThreadTodoRunners(params: {
             if (speed === "ultrafast") {
               throw new ThreadTodoError("invalid_arguments", "Ultrafast cannot be requested on another PwrAgent. Choose Standard or Fast.");
             }
-            const source = action.directorDestination
+            const source = remoteSource || action.directorDestination
               ? { executionMode: "default" as const, model: undefined, reasoningEffort: undefined }
               : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
             const destinationSettings = modelSettings ?? (action.backend
@@ -1286,7 +1291,7 @@ export function createThreadTodoRunners(params: {
             } else {
               // Match ordinary cards across all pages. A repository or label
               // match can take precedence over an earlier folder-name match.
-              const localProjects = listLocalProjects();
+              const localProjects = remoteSource ? [] : listLocalProjects();
               const candidates: ListInstanceProjectsResult["projects"] = [];
               const cursors = new Set<string>();
               let cursor: string | undefined;
@@ -1354,7 +1359,7 @@ export function createThreadTodoRunners(params: {
               action.continueAfter !== undefined
               && registerContinueAfter !== undefined
               && isLocalInstance?.(instanceId) === true;
-            const messageOrigin: AppServerThreadMessageOrigin = action.directorDestination
+            const messageOrigin: AppServerThreadMessageOrigin = remoteSource || action.directorDestination
               ? { kind: "agent", operatorApproved: true, threadTodo: todo }
               : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
             const createThread = params.federationWithOrigin?.(messageOrigin) ?? federation;
@@ -1422,7 +1427,7 @@ export function createThreadTodoRunners(params: {
             return {
               backend: thread.backend,
               threadId: thread.threadId,
-              ...(thread.isLocal
+              ...(thread.isLocal && !remoteSource
                 ? {}
                 : { instanceId: thread.instanceId, instanceLabel: thread.instanceLabel }),
               ...(notices.length > 0 ? { notice: notices.join(" ") } : {}),

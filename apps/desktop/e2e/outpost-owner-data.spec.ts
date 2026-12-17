@@ -214,3 +214,51 @@ test("viewer pause, order and held Retry controls act on the mounted owner's que
     await app.close(); await outpost.close();
   }
 });
+
+test("an operator reviews mounted Outpost cards and starts the proposal from To-dos", async ({ startOutpostDaemon }) => {
+  test.skip(process.platform === "win32", "The executable Outpost supports Linux and macOS");
+  test.setTimeout(120_000);
+  const { outpost, app, identity } = await mountOutpost(startOutpostDaemon, "Outpost planning");
+  const data = outpost.env.PWRAGENT_TEST_DATA!;
+  const calls = async () => (await readFile(path.join(data, "calls.jsonl"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line));
+  const starts = async () => (await calls()).filter((call) => call.method === "thread/start" && !call.params.ephemeral);
+  const draft = async (args: unknown) => {
+    const text = "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true });
+    const { turnId } = await outpost.client.startTurn({ ...identity, input: [{ type: "text", text }] });
+    await expect.poll(async () => (await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBe(turnId);
+    await writeFile(path.join(data, turnId + ".admitted"), "ready");
+    await expect.poll(async () => (await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBeUndefined();
+  };
+  try {
+    const stack = app.window.getByRole("region", { name: "To-dos for this thread" });
+    const prompt = "Review the release checklist and summarize open questions.";
+    await draft({ title: "Release checklist", items: ["Read notes", "Verify examples"] });
+    await expect(stack).toContainText("Release checklist");
+    await draft({ title: "Review proposal", action: { type: "start_thread", prompt } });
+    await expect(stack).toContainText("1/2");
+    if (!(await stack.getByText("Review proposal", { exact: true }).count())) {
+      await stack.getByRole("button", { name: "Next to-do" }).click();
+    }
+    await stack.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await expect(stack.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
+    await app.window.getByRole("tab", { name: /^To-dos/ }).click();
+    const panel = app.window.getByRole("tabpanel", { name: /^To-dos/ });
+    await expect(panel).toContainText("Release checklist");
+    const proposal = panel.locator(".thread-todo-card").filter({ hasText: "Review proposal" });
+    await proposal.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await expect(proposal.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
+    const model = proposal.getByRole("button", { name: /^Model for the new thread:/ });
+    await model.click();
+    const picker = app.window.getByRole("dialog", { name: "Model for the new thread", exact: true });
+    await picker.getByRole("listbox", { name: "Ready settings" }).getByRole("option").first().click();
+    await expect(starts()).resolves.toHaveLength(1);
+    await proposal.getByRole("button", { name: "Start thread", exact: true }).click();
+    await expect.poll(async () => (await calls()).filter((call) => call.method === "turn/start").at(-1)?.params.input[0].text)
+      .toBe(prompt);
+    expect(await starts()).toHaveLength(2);
+  } finally {
+    await app.close();
+    await outpost.close();
+  }
+});

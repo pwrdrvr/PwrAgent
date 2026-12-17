@@ -1,3 +1,4 @@
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
 import { randomUUID } from "node:crypto";
 import type {
@@ -5,6 +6,7 @@ import type {
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  RunThreadTodoActionRequest,
   ListThreadTodosRequest,
   ReviewThreadTodoCiDeploymentRequest,
   ThreadTodo,
@@ -131,6 +133,7 @@ export type ThreadTodoActionRunners = {
   }>;
   /** The same, on a federation peer, in that peer's copy of `project`. */
   startThreadOnInstance?: (params: {
+    remoteSource?: boolean;
     instanceId: string;
     sourceBackend: AppServerBackendKind;
     sourceThreadId: string;
@@ -265,7 +268,18 @@ export type ThreadTodoServiceOptions = {
   newId?: () => string;
 };
 
+export function isThreadTodoDraft(todo: ThreadTodo): boolean {
+  return !todo.dependencyId && !todo.ownerKind && !todo.reviewId && !todo.ciApprovals?.length
+    && (!todo.action || (todo.action.type === "start_thread"
+      && !todo.action.continueAfter && !todo.action.directorDestination));
+}
+
+export type ViewerStartRequest =
+  | (RunThreadTodoActionRequest & { phase: "claim" })
+  | { id: string; phase: "complete"; token: string; started?: ThreadTodoStartedThread; error?: string };
+
 export class ThreadTodoService {
+  private readonly viewerStarts = new Map<string, { token: string; instanceId: string; expiry: NodeJS.Timeout }>();
   private readonly store: ThreadTodoStorage;
   private readonly readCiApprovals: ThreadTodoServiceOptions["readCiApprovals"];
   private ciDeploymentReviewer: ThreadTodoCiDeploymentReviewer | undefined;
@@ -337,6 +351,7 @@ export class ThreadTodoService {
    * turn keeps one card instead of stacking them.
    */
   add(params: {
+    draftsOnly?: boolean;
     backend: AppServerBackendKind;
     threadId: string;
     cwd?: string;
@@ -368,6 +383,10 @@ export class ThreadTodoService {
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
       if (existing) {
+        if (params.draftsOnly && !isThreadTodoDraft(existing)) {
+          throw new ThreadTodoError("conflict", "Choose a different card key.");
+        }
+        if (this.running.has(existing.id)) throw new ThreadTodoError("conflict", "This to-do is already running.");
         const todo = this.store.replaceContent({
           id: existing.id,
           kind,
@@ -1022,6 +1041,7 @@ export class ThreadTodoService {
 
   /** One of the calling thread's cards, by id or by an open card's key. */
   findForThread(params: {
+    draftsOnly?: boolean;
     backend: AppServerBackendKind;
     threadId: string;
     id?: string;
@@ -1038,6 +1058,7 @@ export class ThreadTodoService {
         : undefined;
     if (
       !target
+      || (params.draftsOnly && !isThreadTodoDraft(target))
       || target.backend !== params.backend
       || target.threadId !== params.threadId
     ) {
@@ -1227,6 +1248,71 @@ export class ThreadTodoService {
     });
   }
 
+  /** Reserve the exact reviewed proposal on its owner without making an outbound request. */
+  viewerStart(request: ViewerStartRequest): { todo: ThreadTodo; token?: string } {
+    const { id } = request;
+    const todo = this.require(id);
+    if (request.phase === "claim") {
+      const action = todo.action;
+      if (this.running.has(id)) throw new ThreadTodoError("conflict", "This to-do is already running.");
+      if (todo.status !== "open" || action?.type !== "start_thread" || !isThreadTodoDraft(todo)
+        || !request.startOnInstanceId || action.prompt !== request.seenPrompt
+        || threadTodoStartAccessChanged(action, request.seenExecutionMode, request.seenNativeAccessMode)) {
+        throw new ThreadTodoError("conflict", "The proposal changed. Review it before starting.");
+      }
+      if (request.allowOpenItems !== true) assertNoBlockingItems(todo);
+      const token = randomUUID();
+      this.running.add(id);
+      // A disconnected viewer must not permanently lock the card.
+      const expiry = setTimeout(() => {
+        this.viewerStarts.delete(id);
+        this.running.delete(id);
+      }, 15 * 60_000);
+      expiry.unref();
+      this.viewerStarts.set(id, { token, instanceId: request.startOnInstanceId, expiry });
+      return { todo, token };
+    }
+    const pending = this.viewerStarts.get(id);
+    if (request.phase !== "complete" || !pending || pending.token !== request.token
+      || (request.started && (request.started.instanceId !== pending.instanceId
+        || typeof request.started.threadId !== "string" || !request.started.threadId.trim()
+        || !isAppServerBackendKind(request.started.backend)))) {
+      throw new ThreadTodoError("conflict", "This viewer start is no longer active.");
+    }
+    clearTimeout(pending.expiry);
+    this.viewerStarts.delete(id);
+    this.running.delete(id);
+    if (request.started) {
+      return { todo: this.finish(id, {
+        startedThread: request.started,
+        result: `Started thread on ${request.started.instanceLabel ?? pending.instanceId}`,
+      }) };
+    }
+    const failed = this.store.setError({ id, error: request.error || "Start failed.", now: this.now() });
+    this.emit(failed);
+    return { todo: failed };
+  }
+
+  /** Only the operator's viewer has a route to the selected destination. */
+  async startReviewedProposal(todo: ThreadTodo, request: RunThreadTodoActionRequest): Promise<ThreadTodoStartedThread> {
+    const action = todo.action;
+    const start = this.runners?.startThreadOnInstance;
+    if (!start || !request.startOnInstanceId || action?.type !== "start_thread"
+      || action.prompt !== request.seenPrompt || !request.modelSettings || request.messageTarget
+      || threadTodoStartAccessChanged(action, request.seenExecutionMode, request.seenNativeAccessMode)) {
+      throw new ThreadTodoError("conflict", "Review the proposal and select a destination and model.");
+    }
+    return start({
+      instanceId: request.startOnInstanceId,
+      sourceBackend: todo.backend, sourceThreadId: todo.threadId,
+      project: threadTodoActionProject(todo), crossProject: true, remoteSource: true,
+      action: { type: "start_thread", prompt: request.seenPrompt, executionMode: action.executionMode },
+      todo: { id: todo.id, title: todo.title },
+      modelSettings: request.modelSettings, speed: request.speed,
+      environment: request.environment, workMode: request.workMode,
+    });
+  }
+
   /**
    * Run a card's main-process action. Success marks the card done with its
    * result. Failure keeps the card open with the error, so the operator can
@@ -1237,6 +1323,7 @@ export class ThreadTodoService {
     options: {
       mergeMethod?: ThreadTodoMergeMethod;
       rememberMergeMethod?: boolean;
+      seenPrompt?: string;
       startOnInstanceId?: string;
       startNewThread?: boolean;
       messageTarget?: ThreadTodoMessageTarget;
@@ -1258,6 +1345,9 @@ export class ThreadTodoService {
     const startAction = threadTodoStartActionForRun(todo.action, options);
     if (options.startNewThread && !startAction) {
       throw new ThreadTodoError("invalid_arguments", "Choose a handoff and a single destination to start a new thread.");
+    }
+    if (options.seenPrompt !== undefined && startAction?.prompt !== options.seenPrompt) {
+      throw new ThreadTodoError("conflict", "The proposal changed. Review it before starting.");
     }
     const action = startAction ?? todo.action;
     if (!action || action.type === "start_review") {

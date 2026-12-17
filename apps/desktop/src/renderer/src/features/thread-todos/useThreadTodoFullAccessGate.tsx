@@ -40,6 +40,7 @@ export function withSeenExecutionMode(
   if (!action) return options;
   return {
     ...options,
+    ...(todo.federationTarget ? { seenPrompt: action.prompt } : {}),
     seenExecutionMode: threadTodoSeenExecutionMode(action),
     seenNativeAccessMode: threadTodoSeenNativeAccessMode(action),
   };

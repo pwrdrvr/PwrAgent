@@ -31,6 +31,23 @@ describe("ThreadTodoService", () => {
   let events: ThreadTodosChangedEvent[];
   let previousMetrics: string | undefined;
 
+  it("only a viewer holding the reviewed revision can complete a cross-instance start", () => {
+    const service = createService();
+    const input = { key: "proposal", title: "Proposal", action: { type: "start_thread" as const, prompt: "Inspect" } };
+    const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input });
+    const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer" };
+    expect(() => service.viewerStart({ ...request, seenPrompt: "old" })).toThrow(/changed/);
+    const { token } = service.viewerStart(request);
+    expect(token).toBeTruthy();
+    expect(() => service.viewerStart(request)).toThrow(/running/);
+    expect(() => service.add({ ...THREAD, input })).toThrow(/running/);
+    const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer" };
+    const finish = { id: todo.id, phase: "complete" as const, token: token!, started };
+    expect(() => service.viewerStart({ ...finish, token: "wrong" })).toThrow();
+    expect(service.viewerStart(finish).todo).toMatchObject({ ...THREAD, status: "done", startedThread: started });
+    expect(() => service.viewerStart(finish)).toThrow();
+  });
+
   const createService = (runners?: ThreadTodoActionRunners): ThreadTodoService =>
     new ThreadTodoService({
       store: new ThreadTodoStore(db),

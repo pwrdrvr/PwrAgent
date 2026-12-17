@@ -18,7 +18,7 @@ import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools"
  *
  * Refused, by family (the boot oracle lists every tool a booted Outpost
  * builds):
- * - Thread inspection, Attention, todos, reviews and automations read other
+ * - Thread inspection, Attention, reviews and automations read other
  *   threads' transcripts and the operator's queue.
  * - Thread orchestration, task monitors and thread mutation start, steer,
  *   stop or rewire other threads.
@@ -27,7 +27,7 @@ import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools"
  * - `manage_pwragent` restarts, stops or upgrades the owner.
  * - Star Map and focus tools drive or read an operator window.
  */
-export const OUTPOST_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
+export const CONTAINED_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "tool_search",
   "read_tool_guide",
   "search_token_miser_output",
@@ -35,6 +35,13 @@ export const OUTPOST_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "read_token_miser_output_batch",
   "read_all_token_miser_output",
 ].map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`));
+
+// Only the Outpost host grants caller-owned cards. A proposal is inert
+// until an authorized operator starts it from a viewer.
+export const OUTPOST_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
+  ...CONTAINED_AGENT_TOOL_ALLOWLIST,
+  ...["add_todo", "list_todos", "update_todo", "resolve_todo"].map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`),
+]);
 
 /**
  * `namespace/tool`, or the bare tool name for a tool outside any namespace.

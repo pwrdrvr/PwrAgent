@@ -888,6 +888,8 @@ export function isThreadTodoResolution(value: unknown): value is ThreadTodoResol
 }
 
 export type RunThreadTodoActionRequest = {
+  /** Exact proposal reviewed in a remote window or mounted thread. */
+  seenPrompt?: string;
   federationTarget?: FederationRemoteTarget;
   id: string;
   /** Start a new thread from a handoff proposed for an existing thread. */

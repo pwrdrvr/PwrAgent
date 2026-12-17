@@ -20,7 +20,7 @@ import { OUTPOST_AGENT_TOOL_ALLOWLIST } from "../headless/outpost-agent-tools";
 // threads, egress, MCP connections, and monitor-only calls never advertised.
 const REFUSED_PROBES = [
   "manage_pwragent", "handoff_task", "steer_thread", "stop_thread", "send_message_to_thread",
-  "add_todo", "send_private_response", "send_messaging_file", "manage_mcp_connections",
+  "update_review_item", "send_private_response", "send_messaging_file", "manage_mcp_connections",
   "call_mcp_tool", "create_instance_thread", "push_instance_file", "read_thread",
   "create_monitor_delegation", "inject_progress", "complete_monitoring", "merge_pull_request",
 ];

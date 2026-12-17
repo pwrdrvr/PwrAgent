@@ -21,6 +21,7 @@ function operations() {
     disarmReviewAutoFix: vi.fn((_request?: unknown) => ({ disarmed: true, status: { armedTurnIds: [], runs: {} } })),
     resolveTodo: vi.fn((_request?: unknown) => ({ todo: card })),
     resolveTodosBatch: vi.fn((_request?: unknown) => ({ todos: [card] })),
+    viewerStart: vi.fn((_request?: unknown) => ({ todo: card })),
     runAction: vi.fn(async (_request?: unknown) => ({ todo: card })),
     listProjects: vi.fn(async (_request?: unknown) => ({ projects: [] })),
     setItemChecked: vi.fn((_request?: unknown) => ({ todo: card })),
@@ -266,6 +267,30 @@ describe("federated To-do ownership", () => {
 });
 
 describe("To-do federation protocol", () => {
+  it("dispatches a contained proposal from the viewer and returns the result to the original owner", async () => {
+    const local = operations();
+    const proposal: ThreadTodo = { ...card, kind: "handoff", action: { type: "start_thread", prompt: "Inspect" } };
+    const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "launched", instanceId: "viewer" }));
+    const remote = vi.fn(async (_owner, _operation, request) => request.phase === "claim"
+      ? { todo: proposal, token: "reservation" }
+      : { todo: { ...proposal, startedThread: request.started, status: "done" } });
+    const viewer = new FederatedThreadTodoService({
+      local, remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
+      containedOutpost: (owner) => owner === target.instanceId, startReviewedProposal: launch,
+    });
+    const modelSettings = { backend: "codex" as const, model: "fixture-model", reasoningEffort: "high" };
+    const id = "remote-todo:peer:same-card";
+    const request = { startOnInstanceId: "viewer", modelSettings, seenPrompt: "Inspect" };
+    const result = await viewer.request("runAction", { ...request, id });
+    expect(launch).toHaveBeenCalledExactlyOnceWith({ ...proposal, id, federationTarget: target }, { ...request, id: card.id });
+    expect(remote).toHaveBeenLastCalledWith(target, "viewerStart", {
+      phase: "complete", id: card.id, token: "reservation",
+      started: { backend: "codex", threadId: "launched", instanceId: "viewer" },
+    });
+    expect(result.todo).toMatchObject({ id, federationTarget: target, status: "done" });
+    expect(local.runAction).not.toHaveBeenCalled();
+  });
+
   it("serves owner-local reads and refuses mutations from read-only peers", async () => {
     const local = operations();
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_THREAD_TODO_CAPABILITIES });
@@ -275,7 +300,7 @@ describe("To-do federation protocol", () => {
       id: "request", protocolVersion: 1, createdAt: Date.now(), kind: "request", sourceInstanceId: "viewer", targetInstanceId: "owner", method, params,
     } });
     expect((await send(FEDERATION_THREAD_TODO_METHODS.listTodos, { status: "open" })).status).toBe("handled");
-    for (const operation of ["updateReview", "resolveTodo", "runAction", "setItemChecked", "setProject", "raisePlan", "reviewCiDeployment"] as const) {
+    for (const operation of ["updateReview", "resolveTodo", "viewerStart", "runAction", "setItemChecked", "setProject", "raisePlan", "reviewCiDeployment"] as const) {
       expect((await send(FEDERATION_THREAD_TODO_METHODS[operation], { id: card.id, status: "dismissed" })).status).toBe("rejected");
       expect(local[operation]).not.toHaveBeenCalled();
     }

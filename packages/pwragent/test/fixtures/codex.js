@@ -176,9 +176,21 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       const initial = { turn: { id: active.id, status: "inProgress", items: [], error: null } };
       if (prompt.startsWith("tool ")) {
         reply(initial);
+        send({ method: "turn/started", params: { threadId: active.threadId, turn: initial.turn } });
         const tool = JSON.parse(prompt.slice(5));
-        send({ id: `fixture-tool-${active.id}`, method: "item/tool/call", params: { threadId: params.threadId, turnId: active.id,
+        // The viewer releases the call only after the owner has registered
+        // this exact turn. Keep reading RPCs while admission settles.
+        const invoke = () => send({ id: `fixture-tool-${active.id}`, method: "item/tool/call", params: { threadId: params.threadId, turnId: active.id,
           callId: `call-${active.id}`, namespace: "pwragent", tool: tool.operation, arguments: tool.args || {} } });
+        if (!tool.awaitAdmission) invoke();
+        else {
+          const release = path.join(directory, active.id + ".admitted");
+          active.timer = setInterval(() => {
+            if (!existsSync(release)) return;
+            clearInterval(active.timer);
+            invoke();
+          }, 10);
+        }
         continue;
       }
       if (prompt === "returned") {

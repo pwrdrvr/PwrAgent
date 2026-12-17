@@ -1,3 +1,6 @@
+import type { ViewerStartRequest } from "./thread-todo-service";
+import { localMemberRole } from "../member-containment";
+import { getOwnerHostServices } from "../owner-host";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   ThreadTodoModelSettings,
@@ -270,6 +273,12 @@ export const localThreadTodoOperations = {
       ...(allFailed.length > 0 ? { failed: allFailed } : {}),
     };
   },
+  viewerStart: (request: ViewerStartRequest) => {
+    if (!getOwnerHostServices().runtimePolicy || localMemberRole() !== "contained") {
+      throw new Error("Only contained Outpost proposals start through the viewer.");
+    }
+    return getThreadTodoService().viewerStart(request);
+  },
   runAction: async (
     request: RunThreadTodoActionRequest,
   ): Promise<ThreadTodoMutationResponse> => {
@@ -277,6 +286,7 @@ export const localThreadTodoOperations = {
     if (request.messageTarget !== undefined && !messageTarget) throw new Error("Choose a valid destination thread.");
     return {
       todo: await getThreadTodoService().runAction(request.id, {
+        ...(typeof request.seenPrompt === "string" ? { seenPrompt: request.seenPrompt } : {}),
         ...(request.startNewThread === true ? { startNewThread: true } : {}),
         ...(messageTarget ? { messageTarget } : {}),
         ...(isThreadTodoMergeMethod(request.mergeMethod)

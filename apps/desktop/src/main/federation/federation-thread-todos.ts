@@ -5,6 +5,8 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import type {
   ThreadTodo,
+  RunThreadTodoActionRequest,
+  ThreadTodoStartedThread,
   ListThreadTodosRequest,
   ResolveThreadTodoBatchItem,
   ResolveThreadTodoBatchRequest,
@@ -35,6 +37,7 @@ export type ThreadTodoRemoteRequest = <K extends ThreadTodoOperation>(
 export const FEDERATION_THREAD_TODO_METHODS = {
   listTodos: "threadTodos.list", listReviews: "threadReviews.list", updateReview: "threadReviews.update",
   resolveTodo: "threadTodos.resolve", resolveTodosBatch: "threadTodos.resolveBatch",
+  viewerStart: "threadTodos.viewerStart",
   runAction: "threadTodos.runAction", listProjects: "threadTodos.listProjects",
   setItemChecked: "threadTodos.setItemChecked", setProject: "threadTodos.setProject",
   // Needs `thread_todo_access` on the owner; viewers offer the Access menu only there.
@@ -65,6 +68,7 @@ export const FEDERATION_THREAD_TODO_CAPABILITIES: Record<string, FederationCapab
   [FEDERATION_THREAD_TODO_METHODS.setItemChecked]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.setProject]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.setAccess]: "turn_control",
+  [FEDERATION_THREAD_TODO_METHODS.viewerStart]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.runAction]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.raisePlan]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.readReviewAutoFix]: "thread_detail",
@@ -112,6 +116,8 @@ export type FederatedThreadTodoPeer = {
 export class FederatedThreadTodoService {
   constructor(private readonly options: {
     local: Operations;
+    containedOutpost?: (owner: string) => boolean;
+    startReviewedProposal?: (todo: ThreadTodo, request: RunThreadTodoActionRequest) => Promise<ThreadTodoStartedThread>;
     remote: ThreadTodoRemoteRequest;
     peerLabel?: (instanceId: string) => string;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: ThreadTodo["backend"]; threadId: string }>>;
@@ -143,6 +149,24 @@ export class FederatedThreadTodoService {
       // finding, and every owner still takes that name, so it crosses as that.
       if (operation === "updateReview" && request.itemId !== undefined && request.status === "declined") {
         request.status = "dismissed";
+      }
+      if (operation === "runAction" && request.startOnInstanceId && !request.messageTarget
+        && this.options.containedOutpost?.(target.instanceId)) {
+        const start = this.options.startReviewedProposal;
+        if (!start) throw new Error("This viewer cannot start a thread.");
+        const run = request as RunThreadTodoActionRequest;
+        const { todo, token } = await this.options.remote(target, "viewerStart", { ...run, phase: "claim" });
+        if (!token || todo.id !== run.id) throw new Error("The owner could not reserve the reviewed proposal.");
+        let outcome: { started: ThreadTodoStartedThread } | { error: string };
+        try {
+          outcome = { started: await start(projectTodo(todo, target), run) };
+        } catch (error) {
+          outcome = { error: error instanceof Error ? error.message : String(error) };
+        }
+        const completed = await this.options.remote(target, "viewerStart", {
+          phase: "complete", id: run.id, token, ...outcome,
+        });
+        return { todo: projectTodo(completed.todo, target) } as ThreadTodoOperationResponse<K>;
       }
       const response = await this.options.remote(target, operation, request as ThreadTodoOperationRequest<K>);
       if (operation === "listTodos") {
