@@ -1,0 +1,6 @@
+// Physical devices require the builder's own team and bundle ID.
+#include? "Signing.local.xcconfig"
+
+// Simulator tests also work in a fresh checkout without Apple credentials.
+PRODUCT_BUNDLE_IDENTIFIER[sdk=iphonesimulator*] = org.example.PwrAgent.Simulator
+DEVELOPMENT_TEAM[sdk=iphonesimulator*] =

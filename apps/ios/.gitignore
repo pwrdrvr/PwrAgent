@@ -1,0 +1,5 @@
+Web/client.js
+*.xcuserstate
+xcuserdata/
+build/
+Signing.local.xcconfig

@@ -180,6 +180,21 @@ describe("Cloudflare Access sign-in", () => {
     expect(access.calls.some((call) => call.method === "POST")).toBe(false);
   });
 
+  it("cancels a pending discovery fetch without falling back to another URL", async () => {
+    const stop = new AbortController();
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const oauth = new CloudflareAccessOAuth({
+      load: async () => undefined, save: async () => undefined, openExternal: async () => undefined,
+      fetch: async (_, init) => {
+        signals.push(init?.signal);
+        stop.abort();
+        throw stop.signal.reason;
+      },
+    });
+    await expect(oauth.probe(ENDPOINT, stop.signal)).rejects.toBe(stop.signal.reason);
+    expect(signals.map(signal => signal?.aborted)).toEqual([true]);
+  });
+
   it("says a name that does not resolve yet, rather than blaming Managed OAuth", async () => {
     const log = vi.fn();
     const oauth = new CloudflareAccessOAuth({

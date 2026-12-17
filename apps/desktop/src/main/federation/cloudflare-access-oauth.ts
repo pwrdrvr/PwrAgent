@@ -341,8 +341,8 @@ export class CloudflareAccessOAuth {
    * and name the host a person will be sent to. The gateway's validation uses
    * this to prove clients will be offered sign-in, without signing anyone in.
    */
-  async probe(endpoint: string): Promise<string> {
-    const metadata = await this.fetchMetadata(new URL(resourceFor(endpoint)).hostname);
+  async probe(endpoint: string, signal?: AbortSignal): Promise<string> {
+    const metadata = await this.fetchMetadata(new URL(resourceFor(endpoint)).hostname, signal);
     return new URL(metadata.authorizationEndpoint).hostname;
   }
 
@@ -405,17 +405,21 @@ export class CloudflareAccessOAuth {
     return value;
   }
 
-  private async fetchMetadata(host: string): Promise<Metadata> {
+  private async fetchMetadata(host: string, signal?: AbortSignal): Promise<Metadata> {
     const failures: unknown[] = [];
-    const fetched = (error: unknown) => { failures.push(error); return undefined; };
-    let document = await this.getJson(`https://${host}/.well-known/oauth-authorization-server`).catch(fetched);
+    const fetchDocument = (url: string) => this.getJson(url, signal).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      failures.push(error);
+      return undefined;
+    });
+    let document = await fetchDocument(`https://${host}/.well-known/oauth-authorization-server`);
     if (!hasOAuthEndpoints(document)) {
-      const resource = await this.getJson(`https://${host}/.well-known/cloudflare-access-protected-resource/`).catch(fetched);
+      const resource = await fetchDocument(`https://${host}/.well-known/cloudflare-access-protected-resource/`);
       const server = Array.isArray((resource as { authorization_servers?: unknown })?.authorization_servers)
         ? (resource as { authorization_servers: unknown[] }).authorization_servers[0]
         : undefined;
       if (typeof server === "string" && trustedOAuthUrl(server, host)) {
-        document = await this.getJson(`${server.replace(/\/$/, "")}/.well-known/oauth-authorization-server`).catch(fetched);
+        document = await fetchDocument(`${server.replace(/\/$/, "")}/.well-known/oauth-authorization-server`);
       }
     }
     if (!hasOAuthEndpoints(document)) {
@@ -498,8 +502,8 @@ export class CloudflareAccessOAuth {
     });
   }
 
-  private async getJson(url: string): Promise<unknown> {
-    const response = await this.send(url, { method: "GET", headers: { Accept: "application/json" } });
+  private async getJson(url: string, signal?: AbortSignal): Promise<unknown> {
+    const response = await this.send(url, { method: "GET", headers: { Accept: "application/json" }, signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return response.body;
   }
@@ -510,9 +514,12 @@ export class CloudflareAccessOAuth {
     try {
       // No redirects: a bearer or refresh token must only go where discovery,
       // after its host check, said to send it.
-      response = await this.fetcher(url, { ...init, redirect: "error", signal: AbortSignal.timeout(20_000) });
+      const timeout = AbortSignal.timeout(20_000);
+      const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      response = await this.fetcher(url, { ...init, redirect: "error", signal });
       text = (await response.text()).slice(0, RESPONSE_LIMIT);
     } catch (error) {
+      init.signal?.throwIfAborted();
       // Kept as the cause so a failed lookup can still be told apart.
       const target = new URL(url);
       const cause = error instanceof Error ? error.cause as { code?: unknown } | undefined : undefined;

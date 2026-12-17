@@ -32,6 +32,23 @@ describe("Cloudflare client certificates", () => {
 
 describe("Cloudflare admission proof", () => {
   const credentials = { certificate: "cert", privateKey: "key" };
+  it("cancels HTTP or upgrade validation without starting another probe", async () => {
+    for (const cancelAt of [1, 2, 3, 4]) {
+      const controller = new AbortController();
+      const calls: unknown[] = [];
+      const validation = validateCloudflareBoundary({
+        endpoint: "https://federation.example.com/", probes: new CloudflareOriginProbes(), credentials,
+        signal: controller.signal,
+        request: async input => {
+          calls.push(input.signal);
+          if (calls.length === cancelAt) controller.abort();
+          return { status: 503 };
+        },
+      });
+      await expect(validation).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toEqual(Array(cancelAt).fill(controller.signal));
+    }
+  });
   it("requires positive gateway proof and absent negative probes for HTTP and WebSocket", async () => {
     const probes = new CloudflareOriginProbes();
     const shapes: boolean[] = [];

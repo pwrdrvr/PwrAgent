@@ -269,6 +269,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Public URL","section":"federation","sectionSlug":"configuration","sectionTitle":"Configuration"},
   {"kind":"field","label":"Purpose notes","section":"federation","sectionSlug":"configuration","sectionTitle":"Configuration","description":"What this machine is for, e.g. 'Studio Mac — PwrSnap dev + screen recording'. Shown to peers and read by agents when routing work to an instance."},
   {"kind":"field","label":"Short name","section":"federation","sectionSlug":"configuration","sectionTitle":"Configuration","description":"Drawn in place of the instance name where space is tight: the Star Map, the Federation popover, Federation Activity. Chosen by the gateway unless you rename it, and synced across the federation."},
+  {"kind":"section","label":"PwrAgent Connect","section":"federation","sectionSlug":"connect"},
   {"kind":"section","label":"Connection","section":"federation","sectionSlug":"connection"},
   {"kind":"field","label":"Containment","section":"federation","sectionSlug":"connection","sectionTitle":"Connection","description":"A contained instance cannot operate other instances, and its models get only the contained agent tools."},
   {"kind":"field","label":"Gateway endpoints","section":"federation","sectionSlug":"connection","sectionTitle":"Connection","description":"Outbound candidates used by client mode. Startup and reconnects always try endpoints in configured order. The active endpoint carries the current session."},

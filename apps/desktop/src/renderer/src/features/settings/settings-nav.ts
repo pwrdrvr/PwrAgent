@@ -156,6 +156,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlySet<SettingsSection> = new Set<Setting
  * that sometimes goes nowhere reads as broken.
  */
 export const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string }> = [
+  { sub: "connect", label: "PwrAgent Connect" },
   { sub: "pairing", label: "Pairing" },
   { sub: "configuration", label: "Configuration" },
   { sub: "tailscale", label: "Tailscale" },
