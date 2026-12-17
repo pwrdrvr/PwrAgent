@@ -558,6 +558,7 @@ describe("thread verification", () => {
     const setThreadMcpConnections = vi.fn(async () => ({ connectionIds: [local.id], providerServersEnabled: true }));
     let fail!: (reason: Error) => void;
     setThreadMcpConnections.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    let reads = 0;
     render(
       <ThreadMcpAccessPanel
         backend="codex"
@@ -565,7 +566,7 @@ describe("thread verification", () => {
         desktopApi={{
           listMcpConnections: async () => ({ connections: [local] }),
           readThreadMcpConnections: async () => ({ connectionIds: [local.id], providerServersEnabled: true }),
-          describeThreadMcpConnections: async () => ({
+          describeThreadMcpConnections: async () => ++reads > 1 ? new Promise<never>(() => {}) : ({
             backend: "codex", threadId: "fixture-thread", providerServersEnabled: true,
             appliesAt: "next_turn", agentInventoryAvailable: true,
             connections: [{ connectionId: local.id, displayName: local.displayName, configured: true, enabled: true,
@@ -587,6 +588,7 @@ describe("thread verification", () => {
     expect(row.getByRole("alert").textContent).toContain("Owner offline");
     fireEvent.click(button);
     expect(await row.findByText("Session reset. Ask the agent to search for tools again to reconnect.")).toBeTruthy();
+    expect(screen.queryByText("Session ended (tool search)")).toBeNull();
     expect(row.queryByRole("alert")).toBeNull();
     expect(setThreadMcpConnections).toHaveBeenCalledTimes(2);
     expect(setThreadMcpConnections).toHaveBeenLastCalledWith({
@@ -863,5 +865,62 @@ describe("remote MCP connection count", () => {
     act(() => receive?.({ ...event, federationTarget }));
     await waitFor(() => expect(result.current).toBe(2));
     expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("reconnect ownership and work", () => {
+  it("ignores a successful reconnect from the previous thread", async () => {
+    let finish!: () => void;
+    const api = {
+      listMcpConnections: async () => ({ connections: [connection({ id: "disk", kind: "stdio" })] }),
+      readThreadMcpConnections: async ({ threadId }: { threadId: string }) => ({
+        connectionIds: threadId === "A" ? ["disk"] : [], providerServersEnabled: true,
+      }),
+      setThreadMcpConnections: async () => {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        return { connectionIds: ["disk"], providerServersEnabled: true };
+      },
+    };
+    const panel = (threadId: string) => (
+      <ThreadMcpAccessPanel backend="codex" threadId={threadId} desktopApi={api} onDismiss={vi.fn()} />
+    );
+    const view = render(panel("A"));
+    fireEvent.click(await screen.findByText("Reconnect"));
+    view.rerender(panel("B"));
+    await screen.findByText("disk");
+    await act(async () => finish());
+    expect(screen.queryByText("Reconnect")).toBeNull();
+    expect(screen.queryByText(/Session reset/)).toBeNull();
+  });
+
+  it("bounds connection ID reads across pending and completed reconnect renders", async () => {
+    const count = 32;
+    // Count inventory lookups and selection scans independently of render timing.
+    let reads = 0;
+    const ids = Array.from({ length: count }, (_, index) => String(index));
+    const connections = ids.map((id) => ({
+      ...connection({ id, kind: "stdio" }),
+      get id() { reads++; return id; },
+    }));
+    const connectionIds = new Proxy(ids, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const selection = { connectionIds, providerServersEnabled: true };
+    render(
+      <ThreadMcpAccessPanel backend="codex" threadId="A" onDismiss={vi.fn()} desktopApi={{
+        listMcpConnections: async () => ({ connections }),
+        readThreadMcpConnections: async () => selection,
+        setThreadMcpConnections: async () => selection,
+      }} />,
+    );
+    const buttons = await screen.findAllByText("Reconnect");
+    expect(buttons).toHaveLength(count);
+    reads = 0;
+    fireEvent.click(buttons[0]!);
+    await screen.findByText(/^Session reset/);
+    expect(reads).toBeLessThan(40 * count);
   });
 });
