@@ -213,6 +213,7 @@ import {
   githubMcpHostedFetch,
   normalizeGithubMcpToken,
   readGithubMcpToken,
+  sameGithubMcpAccount,
   type GithubMcpTokenSources,
 } from "./github-mcp-account";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
@@ -2020,9 +2021,19 @@ export class McpConnectionGatewayService {
     }
     if (connection.kind === "github") {
       // The sign-in lives in gh or in the stored token. Re-reading it is
-      // the one thing "authorize" can mean here.
+      // the one thing "authorize" can mean here. When the account or its
+      // grant changed, the tools read under the old one are stale, and the
+      // new revision tells Settings to read the row again. With no earlier
+      // answer to compare, the change cannot be ruled out.
+      const previous = this.githubAccounts.lastKnown(connection.id, githubAccountCacheKey(connection.github!));
       this.githubAccounts.forget(connection.id);
-      return this.announced(await this.connectionStatus(connection));
+      const status = await this.connectionStatus(connection);
+      const current = status.githubAccount;
+      if (!current || (previous && sameGithubMcpAccount(previous, current))) {
+        return this.announced(status);
+      }
+      this.invalidateConnectionTools(connection.id);
+      return this.announced({ ...status, discovery: this.discoveryStatus(connection.id) });
     }
     if (isPwrSuiteRelayKind(connection.kind)) {
       // The app approves each session in its own window, so there is nothing

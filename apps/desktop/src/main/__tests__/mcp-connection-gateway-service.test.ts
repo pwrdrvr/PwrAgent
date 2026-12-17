@@ -1369,6 +1369,62 @@ describe("McpConnectionGatewayService", () => {
         expect(await revision(service, connection.id)).toBe(after);
       });
 
+      it("gives a GitHub row a new revision when reauthorizing finds another account, and not when it finds the same one", async () => {
+        // gh is a pair of fakes and api.github.com/user answers from a table:
+        // nothing runs gh or reaches GitHub.
+        const accounts: Record<string, { login: string; scopes: string }> = {
+          gho_fixture_first: { login: "octo-first", scopes: "repo, read:org" },
+          gho_fixture_second: { login: "octo-second", scopes: "repo" },
+          gho_fixture_wider: { login: "octo-second", scopes: "repo, workflow" },
+        };
+        let ghToken = "gho_fixture_first";
+        const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          if (url.href !== "https://api.github.com/user") throw new Error(`unexpected request to ${url.href}`);
+          const bearer = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+          const account = accounts[bearer];
+          if (!account) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+          return new Response(JSON.stringify({ login: account.login }), {
+            headers: { "content-type": "application/json", "x-oauth-scopes": account.scopes },
+          });
+        });
+        const service = new McpConnectionGatewayService({
+          registry: temporaryRegistry(),
+          settings: createSettings(),
+          leaseManager: null,
+          fetchFn: fetchFn as unknown as typeof fetch,
+          findGh: async () => "/opt/homebrew/bin/gh",
+          readGhToken: async () => ghToken,
+        });
+        services.push(service);
+        const connection = await service.createConnection({
+          displayName: "GitHub",
+          github: { account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: false },
+        });
+        expect(connection.githubAccount).toMatchObject({ state: "ready", login: "octo-first" });
+        const before = await revision(service, connection.id);
+        expect(before).toEqual(expect.any(Number));
+
+        // Reauthorizing re-reads the same sign-in: nothing changed, so no
+        // window is told to read the row again.
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { login: "octo-first" }, discovery: { revision: before } });
+        expect(await revision(service, connection.id)).toBe(before);
+
+        // gh switched accounts outside PwrAgent.
+        ghToken = "gho_fixture_second";
+        const switched = await service.authorizeConnection(connection.id);
+        expect(switched.githubAccount).toMatchObject({ login: "octo-second" });
+        expect(switched.discovery?.revision).not.toBe(before);
+        expect(await revision(service, connection.id)).toBe(switched.discovery?.revision);
+
+        // Same login, wider grant: also a different account read.
+        ghToken = "gho_fixture_wider";
+        const widened = await service.authorizeConnection(connection.id);
+        expect(widened.githubAccount).toMatchObject({ login: "octo-second", scopes: ["repo", "workflow"] });
+        expect(widened.discovery?.revision).not.toBe(switched.discovery?.revision);
+      });
+
       it("reports the new access when the tool list is unchanged", async () => {
         const threeWorkspaces = ["personal", "demos", "pwrdrvr"].map((id) =>
           workspaceEntry(id, ["apps:read", "apps:write"]));
