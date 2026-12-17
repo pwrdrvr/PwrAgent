@@ -13,7 +13,7 @@ again at dispatch. A script's declared capabilities cannot increase access.
 | Scope | Read, test, run and copy from | Publish, edit, retire and restore |
 | --- | --- | --- |
 | `agent` | Owning Agent | Owning Agent |
-| `profile` | Agent in the profile | Unrestricted Full Access Agent explicitly targeting the profile |
+| `profile` | Agent in the profile | Unrestricted Full Access Agent |
 | `builtin` | Agent | Never through the registry |
 | `repository` | Agent with the workspace | Never through the registry |
 
@@ -45,7 +45,10 @@ contain up to 50 versions. Pass the oldest returned version as `beforeVersion`.
 
 ## Revision contract
 
-- New MCP publications default to private. `expectedVersion` compares against
+- Pass `scope: "agent"` for private upsert and deletion. Old MCP declarations
+  lack a scope field, so omitting scope for those operations still targets
+  the profile and requires unrestricted Full Access. Copy and restore default
+  to private. `expectedVersion` compares against
   the active version inside the write transaction. Zero means no active head.
   Version numbers keep increasing across retirement and restoration.
   Omission preserves unconditional upsert behavior for existing callers.
@@ -54,7 +57,9 @@ contain up to 50 versions. Pass the oldest returned version as `beforeVersion`.
   A revision verifies the manifest including version, capabilities and the
   source hash. Supply both scope and revision to bind an exact definition.
 - `script_get`, `script_copy`, `script_test` and `script_run` verify every
-  supplied pin. A stale automation binding requires an explicit rebind.
+  supplied pin. Scheduled bindings retain the selected `scriptScope`. Existing
+  bindings without scope require an unambiguous slug. A stale binding needs
+  an explicit rebind with `scriptSlug` or `scriptScope`.
   Historical executions keep the original digest even if a deadline shortens
   the effective timeout. Fixture execution has no live calls or durable writes.
 - Delete retires the head. History remains available for inspection.
@@ -62,4 +67,16 @@ contain up to 50 versions. Pass the oldest returned version as `beforeVersion`.
   A managed head with missing or changed bytes can be recovered from a
   different intact revision. Run and fixture execution by slug require an
   active script. Script runs and KV are private to the same Agent and project
-  for private publications. Repository scripts have a separate project namespace.
+  for private publications. New profile definitions declaring `list_todos`
+  also use a per-thread cursor, including copies of the built-in sweeper.
+
+## Project cursor upgrades
+
+Keep the original project and slug key for repository scripts unless a built-in
+or legacy profile publication claimed that name. New profile publications have
+their own namespace. Retiring a definition never transfers its cursor.
+When a legacy profile and repository could both have used the same project
+state, the owner refuses repository execution and history access. Reconcile
+the previous effects and resume with a fresh slug and a known starting cursor
+before rebinding. Use `script_runs` with `scope: "repository"` in the authorized
+workspace to inspect receipts even when the current checkout lacks the file.

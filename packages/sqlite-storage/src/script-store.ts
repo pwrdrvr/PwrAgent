@@ -48,13 +48,34 @@ export class ScriptStore implements ScriptStorePort {
     return row && decode(row);
   }
 
+  hasLegacyProfile(slug: string): boolean {
+    // The first publication decides ownership of the old (project, slug)
+    // cursor for the lifetime of the slug, including retirement and restore.
+    const row = this.state.raw.prepare("SELECT * FROM script_versions WHERE slug = ? ORDER BY version LIMIT 1")
+      .get(slug) as VersionRow | undefined;
+    return Boolean(row && !decode(row).publication);
+  }
+
+  hasState(scope: string): boolean {
+    return Boolean(this.state.raw.prepare("SELECT 1 FROM script_runs WHERE scope = ? LIMIT 1").get(scope)
+      || this.state.raw.prepare("SELECT 1 FROM script_kv WHERE scope = ? LIMIT 1").get(scope));
+  }
+
   exact(slug: string, pin: { version?: number; revision?: string }): ScriptManifest | undefined {
     const db = this.state.raw;
     const row = (pin.version !== undefined
       ? db.prepare("SELECT * FROM script_versions WHERE slug = ? AND version = ?").get(slug, pin.version)
       : db.prepare("SELECT * FROM script_versions WHERE slug = ? AND json_extract(manifest, '$.revision') = ?")
         .get(slug, pin.revision)) as VersionRow | undefined;
-    return row && decode(row);
+    if (row) return decode(row);
+    if (pin.version !== undefined || !pin.revision) return;
+    // Older archived rows have no stored digest. Use the revision index to
+    // stream only that slug's null entries. Never rewrite on inspection.
+    const legacy = db.prepare("SELECT * FROM script_versions WHERE slug = ? AND json_extract(manifest, '$.revision') IS NULL");
+    for (const candidate of legacy.iterate(slug)) {
+      const manifest = decode(candidate as VersionRow);
+      if (scriptRevision(manifest) === pin.revision) return manifest;
+    }
   }
 
   history(slug: string, before: number) {

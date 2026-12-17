@@ -8,6 +8,8 @@ import {
 export type ScriptStorePort = {
   current(slug: string): ScriptManifest | undefined;
   latest(slug: string): ScriptManifest | undefined;
+  hasLegacyProfile(slug: string): boolean;
+  hasState(scope: string): boolean;
   exact(slug: string, pin: ScriptPin): ScriptManifest | undefined;
   history(slug: string, before: number): { manifest: ScriptManifest; active: boolean }[];
   list(prefix?: string, after?: string): ScriptManifest[];
@@ -102,6 +104,10 @@ export class ScriptRegistry {
     private readonly validate: (script: ScriptDefinition) => void,
   ) {}
 
+  hasBuiltin(slug: string) {
+    return this.builtins.some((entry) => entry.manifest.slug === slug);
+  }
+
   private readOnly(root?: string, slug?: string, scope?: ScriptScope) {
     const scripts: (ScriptDefinition & { scope: ScriptScope })[] = [];
     if (!scope || scope === "builtin") {
@@ -176,14 +182,13 @@ export class ScriptRegistry {
     const slug = scriptSlug(value);
     const pin = scriptPin(selection);
     const exact = pin.version !== undefined || pin.revision !== undefined;
-    const selected = this.resolve(slug, root, pin.scope, access, exact || pin.sourceHash !== undefined);
+    // A hash alone is a condition on the active head, never a history selector.
+    const selected = this.resolve(slug, root, pin.scope, access, exact);
     const { scope, source } = selected;
     if (source !== undefined) return verify({ manifest: selected.manifest, source }, scope, pin);
     const key = storageKey(slug, scope, access);
     let manifest = selected.manifest;
-    if (exact || pin.sourceHash !== undefined) {
-      if ((requireActive || !exact) && !this.store.current(key)) throw new Error("Script is retired");
-    }
+    if (exact && requireActive && !this.store.current(key)) throw new Error("Script is retired");
     if ((pin.version !== undefined && pin.version !== manifest.version)
       || (pin.revision !== undefined && pin.revision !== scriptRevision(manifest))) {
       const historical = this.store.exact(key, pin);

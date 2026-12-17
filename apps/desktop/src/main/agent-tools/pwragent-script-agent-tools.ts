@@ -21,7 +21,11 @@ const definition = {
   },
 };
 
-const writable = { type: "string", enum: ["agent", "profile"], description: "Defaults to private agent. Explicit profile writes require Full Access." };
+const writable = { type: "string", enum: ["agent", "profile"], description: "Defaults to private agent. Profile writes require Full Access." };
+const legacyTarget = {
+  ...writable,
+  description: "Use agent for private scripts. Omission retains the original profile operation and requires Full Access.",
+};
 const scope = { type: "string", enum: ["agent", "profile", "builtin", "repository"] };
 const version = { type: "integer", minimum: 1 };
 const expectedVersion = { type: "integer", minimum: 0, description: "Compare active version. Use 0 for no active publication." };
@@ -30,7 +34,7 @@ const selection = { slug, scope, version, revision: digest, sourceHash: digest }
 
 const operations = {
   script_upsert: ["Validate and publish a version. Use ctx.input, await ctx.tools.NAME(args), ctx.decisions.invoke(id,input), invokeBatch(id,inputs), classify(spec), ctx.kv.get/set/delete and ctx.agent.prompt(spec). Declare each capability.", {
-    ...definition, scope: writable, expectedVersion,
+    ...definition, scope: legacyTarget, expectedVersion,
   }, ["slug", "source"]],
   script_get: ["Read verified source and metadata. Pin by version or manifest revision. Specify scope for ambiguous slugs.", selection, ["slug"]],
   script_list: ["List up to 100 slugs and their scoped manifests. Pass the last slug as after to continue.", { scope, after: slug }, []],
@@ -41,7 +45,7 @@ const operations = {
   script_restore: ["Republish a verified historical version as a new head.", {
     ...selection, scope: writable, expectedVersion,
   }, ["slug", "version"]],
-  script_delete: ["Retire a writable script and retain revision history.", { slug, scope: writable, expectedVersion }, ["slug"]],
+  script_delete: ["Retire a writable script and retain revision history.", { slug, scope: legacyTarget, expectedVersion }, ["slug"]],
   script_run: ["Execute a verified script with JSON input and current caller permissions.", { ...selection, input: data }, ["slug"]],
   script_test: ["Test inline source or a registered revision with isolated KV and no live calls. Map tool names and decision IDs (or classify) to JSON stub responses.", {
     ...definition, ...selection, input: data, mockTools: data, mockDecisions: data, mockPrompt: { type: "string" },
@@ -65,7 +69,10 @@ export function scriptTools(handler?: ScriptHandler): AgentToolDefinition[] {
           if (Object.keys(args).some((key) => !Object.hasOwn(properties, key))) {
             throw new Error("Unknown script argument");
           }
-          return agentToolSuccess(await handler(name, args, context));
+          // Persisted tool declarations only know profile upsert and delete.
+          // Normalize at the transport boundary before checking owner policy.
+          const legacy = (name === "script_upsert" || name === "script_delete") && args.scope === undefined;
+          return agentToolSuccess(await handler(name, legacy ? { ...args, scope: "profile" } : args, context));
         } catch (error) {
           return agentToolFailure({
             code: "invalid_arguments",

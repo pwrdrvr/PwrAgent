@@ -1,10 +1,10 @@
 # Script runtime
 
-The owner installs seven tools in the unified PwrAgent catalog for Agent threads. The production path starts in `ScriptService` and uses the same catalog, caller identity, and per-call permission handler as MCP. The owner reads the first workspace root from the thread. Threads without a directory get a private cursor scope.
+The owner installs script tools in the unified PwrAgent catalog for Agent threads. The production path starts in `ScriptService` and uses the same catalog, caller identity, and per-call permission handler as MCP. The owner reads the first workspace root from the thread. Threads without a directory get a private cursor scope.
 
 ## Authoring contract
 
-`script_upsert` takes `slug`, `source`, and optional manifest fields. The owner computes the version and SHA-256 digest. Each source exports one default function taking the frozen `ScriptContext` from `@pwragent/shared/scripts`. The module subset has no imports. Await every call. Input schemas must have an object root. A return value with `status: "no_op"` completes quietly and still counts toward automation run limits.
+`script_upsert` takes `slug`, `source`, and optional manifest fields. Pass `scope: "agent"` to publish privately. Unscoped upsert and deletion remain profile operations and require unrestricted Full Access. The owner computes the version and SHA-256 digest. Each source exports one default function taking the frozen `ScriptContext` from `@pwragent/shared/scripts`. The module subset has no imports. Await every call. Input schemas must have an object root. A return value with `status: "no_op"` completes quietly and still counts toward automation run limits.
 
 ```js
 export default async function(ctx) {
@@ -22,9 +22,9 @@ The host delegates single and bulk calls to `decisions_invoke`. For multiple que
 
 ## Persistence and dispatch
 
-The profile database owns manifests. The root's `scripts/<slug>.mjs` files are shared across profiles. An existing unmanaged file cannot be replaced by registration. A repository file under `.pwragent/scripts/` can declare metadata in a single leading line such as `// @pwragent {"capabilities":{"kv":true}}`. Discovery reads files without executing them. Registered scripts take precedence, then built-ins, then repository files.
+The profile database owns manifests. Each profile has immutable source files under `script-revisions/`. Legacy manifests can still read verified `scripts/<slug>.mjs` files under the root. An existing unmanaged file cannot be replaced by registration. A repository file under `.pwragent/scripts/` can declare metadata in a single leading line such as `// @pwragent {"capabilities":{"kv":true}}`. Discovery reads files without executing them. Select a [scope](../../../docs/script-registry.md) when more than one source matches.
 
-`DesktopAutomationService.create` accepts a top-level `executionMode: "script"`, `scriptSlug` and `scriptInput`. An empty task prompt is sufficient. The owner pins the manifest digest. A changed script requires an explicit update with its slug. The scheduler claims a lane and applies the configured gate before it selects the runner. Submission returns the admitted run while that lane remains claimed. Completion publishes a run update and passes the redacted result to configured output actions. SQLite stores only receipt metadata. A quiet completion suppresses the result.
+`DesktopAutomationService.create` accepts a top-level `executionMode: "script"`, `scriptSlug` and `scriptInput`. An empty task prompt is sufficient. An optional `scriptScope` selects the source. The owner pins the resolved scope and manifest digest. A changed script requires an explicit update with its slug or scope. The scheduler claims a lane and applies the configured gate before it selects the runner. Submission returns the admitted run while that lane remains claimed. Completion publishes a run update and passes the redacted result to configured output actions. SQLite stores only receipt metadata. A quiet completion suppresses the result.
 
 With the KV capability, `await ctx.kv.digest(value)` returns the SHA-256 hex digest of the JSON serialization, including field order. It uses one script call and stores nothing. The PR preflight stores a digest per target URL and a separate digest for the unfiltered query. The CI classifier remembers the latest successful attempt per decision ID.
 

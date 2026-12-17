@@ -50,7 +50,7 @@ it("copies a starter through MCP, edits, tests and restores it without changing 
     expect(first.source).toBe(stock.source);
     const pin = { slug, revision: first.revision };
     await budget("script-update", "Replace a private head with a checked version", () =>
-      call("script_upsert", { slug, source: "export default function() { return 2 }", expectedVersion: 1 }));
+      call("script_upsert", { slug, scope: "agent", source: "export default function() { return 2 }", expectedVersion: 1 }));
     const input = { url: "https://github.com/fixture/project/pull/1" };
     await budget("script-inspect", "Read history, inspect and fixture-test a historical revision", async () => {
       expect((await call("script_history", { slug })).result).toMatchObject([
@@ -65,7 +65,7 @@ it("copies a starter through MCP, edits, tests and restores it without changing 
       expect(await call("script_run", { ...pin, input })).toMatchObject({ version: 1, status: "succeeded" });
     });
     expect(tool).toHaveBeenCalledOnce();
-    await call("script_delete", { slug, expectedVersion: 2 });
+    await call("script_delete", { slug, scope: "agent", expectedVersion: 2 });
     await budget("script-restore", "Republish a deleted script from an exact revision", async () => {
       expect(await call("script_restore", { ...pin, version: 1, expectedVersion: 0 }))
         .toMatchObject({ version: 3, sourceHash: first.manifest.sourceHash });

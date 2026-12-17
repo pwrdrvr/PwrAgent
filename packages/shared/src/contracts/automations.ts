@@ -1,3 +1,4 @@
+import type { ScriptScope } from "../scripts";
 import type {
   AppServerBackendKind,
   AppServerThreadReplay,
@@ -1139,6 +1140,7 @@ export type AutomationScriptBinding = {
   /** Absent on legacy agent automations. Independent of thread access. */
   executionMode?: "agent" | "script";
   scriptSlug?: string;
+  scriptScope?: ScriptScope;
   scriptInput?: Record<string, unknown>;
   /** Owner-pinned content and permissions. An edit needs an explicit rebind. */
   scriptRevision?: string;
@@ -1150,12 +1152,13 @@ export function automationScriptBinding(
 ): AutomationScriptBinding {
   const executionMode = input.executionMode ?? current?.executionMode;
   if (executionMode === undefined) return {};
-  if (executionMode === "agent") return { executionMode, scriptSlug: undefined, scriptInput: undefined, scriptRevision: undefined };
+  if (executionMode === "agent") return { executionMode, scriptSlug: undefined, scriptScope: undefined, scriptInput: undefined, scriptRevision: undefined };
   const scriptSlug = input.scriptSlug ?? current?.scriptSlug;
   if (executionMode !== "script" || !scriptSlug) throw new Error("Expected a script slug.");
   return {
     executionMode,
     scriptSlug,
+    scriptScope: input.scriptScope ?? (scriptSlug === current?.scriptSlug ? current.scriptScope : undefined),
     scriptInput: input.scriptInput ?? current?.scriptInput,
     scriptRevision: input.scriptRevision ?? current?.scriptRevision,
   };

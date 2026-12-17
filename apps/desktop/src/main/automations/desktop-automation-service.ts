@@ -733,7 +733,8 @@ export class DesktopAutomationService {
     const binding = automationScriptBinding(request, actor);
     if (binding.executionMode !== "script") return binding;
     if (!this.options.scripts) throw new Error("Script automations unavailable");
-    if ("id" in actor && actor.executionMode === "script" && request.scriptSlug === undefined) {
+    if ("id" in actor && actor.executionMode === "script"
+      && request.scriptSlug === undefined && request.scriptScope === undefined) {
       return { ...binding, scriptRevision: actor.scriptRevision };
     }
     return this.options.scripts.bind({

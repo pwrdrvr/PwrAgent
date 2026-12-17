@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  defineScript, ScriptRegistry, scriptObject, scriptRevision, type SelectedScript,
+  defineScript, ScriptRegistry, scriptObject, scriptSlug, type SelectedScript,
 } from "@pwragent/owner-core/script-registry";
 import { scriptScope, type ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import type { AutomationRecord } from "@pwragent/owner-core/automation-storage";
@@ -14,7 +14,7 @@ import type { ScriptHandler, ScriptOperation } from "../agent-tools/pwragent-scr
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
-import { manageScript, scriptRunStore } from "./script-management";
+import { cursorProject, manageScript, repositoryProject, scriptRunStore } from "./script-management";
 import { resolveActiveProfileDir, resolvePwragentRoot } from "../profile";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { getScriptStorage } from "../storage/desktop-script-storage";
@@ -26,13 +26,6 @@ import { runScript } from "./script-runner";
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
   | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
 type Actor = AutomationAgentAssignment & { turnId?: string };
-
-function cursorProject(project: string, actor: Actor, script: Pick<SelectedScript, "scope" | "manifest">): string {
-  if (script.scope === "agent") return JSON.stringify(["agent", project, buildThreadIdentityKey(actor.backend, actor.threadId)]);
-  if (script.scope === "repository") return JSON.stringify(["repository", project]);
-  // list_todos belongs to one Agent thread even in a shared checkout.
-  return script.manifest.slug === "stale-todo-sweeper" ? JSON.stringify([project, actor.backend, actor.threadId]) : project;
-}
 
 function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
@@ -88,8 +81,13 @@ export class ScriptService {
     context.signal?.throwIfAborted();
     switch (operation) {
       case "script_runs": {
+        if (args.scope === "repository") {
+          if (!root) throw new Error("Expected an authorized workspace");
+          const slug = scriptSlug(args.slug);
+          return this.registry.store.runs(scriptScope(repositoryProject(this.registry, root, slug), slug));
+        }
         const script = this.registry.runIdentity(args, root, access);
-        return this.registry.store.runs(scriptScope(cursorProject(project, context, script), script.manifest.slug));
+        return this.registry.store.runs(scriptScope(cursorProject(this.registry, project, context, script), script.manifest.slug));
       }
       case "script_test": {
         if (args.source !== undefined && (typeof args.source !== "string" || args.version !== undefined
@@ -128,15 +126,15 @@ export class ScriptService {
   async bind(actor: Actor, binding: AutomationScriptBinding): Promise<AutomationScriptBinding> {
     if (binding.executionMode !== "script") return binding;
     const { root, access } = await this.location(actor);
-    const script = this.registry.get(binding.scriptSlug, root, {}, access);
+    const script = this.registry.get(binding.scriptSlug, root, { scope: binding.scriptScope }, access);
     compileScript(script);
-    return { ...binding, scriptRevision: scriptRevision(script.manifest) };
+    return { ...binding, scriptScope: script.scope, scriptRevision: script.revision };
   }
 
   async automate(record: AutomationRecord, signal: AbortSignal) {
     const { root, project, access } = await this.location(record);
-    const script = this.registry.get(record.scriptSlug, root, {}, access);
-    if (record.scriptRevision !== scriptRevision(script.manifest)) throw new Error("Rebind the changed script");
+    const script = this.registry.get(record.scriptSlug, root, { scope: record.scriptScope }, access);
+    if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     const timeoutMs = Math.min(script.manifest.timeoutMs, record.runTimeoutMs ?? Infinity);
     return this.execute({ ...script, manifest: { ...script.manifest, timeoutMs } },
       project, record, scriptObject(record.scriptInput ?? {}), signal, record.executionProfile);
@@ -151,7 +149,7 @@ export class ScriptService {
       this.host.callScriptTool(context, name, args, abort, { capabilities: script.manifest.capabilities, profile });
     return runScript(script, input, {
       workflow,
-      project: cursorProject(project, actor, script),
+      project: cursorProject(this.registry, project, actor, script),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.
       toolAllowlist: profile?.toolAllowlist?.length ? [...profile.toolAllowlist, "call_mcp_tool"] : undefined,
