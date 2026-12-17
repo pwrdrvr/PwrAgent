@@ -29,6 +29,8 @@ import {
 export type ComposerSlotLineage = {
   /** The composer scope of the launchpad this view showed last, until a thread shows. */
   launchpadScope?: string;
+  /** Only the uninterrupted first visit inherits the live launchpad editor. */
+  adoptedThreadScope?: string;
   /** Whether the two slot keys have swapped an odd number of times. */
   swapped?: boolean;
 };
@@ -71,9 +73,13 @@ export function nextComposerSlotLineage(
   if (view.launchpadScope) {
     return current.launchpadScope === view.launchpadScope
       ? current
-      : { ...current, launchpadScope: view.launchpadScope };
+      : { swapped: current.swapped, launchpadScope: view.launchpadScope };
   }
-  if (!current.launchpadScope) return current;
+  if (!current.launchpadScope) {
+    return current.adoptedThreadScope && current.adoptedThreadScope !== view.threadScope
+      ? { swapped: current.swapped }
+      : current;
+  }
   // The first view after a launchpad decides. The handoff records where the
   // launchpad's draft went, and only the thread it went to adopts the
   // launchpad's composer.
@@ -81,7 +87,9 @@ export function nextComposerSlotLineage(
     && store !== undefined
     && resolveLaunchpadComposerScope(store, current.launchpadScope)
       === view.threadScope;
-  return { swapped: adopted ? !current.swapped : current.swapped };
+  return adopted
+    ? { swapped: !current.swapped, adoptedThreadScope: view.threadScope }
+    : { swapped: current.swapped };
 }
 
 export function composerSlotKey(

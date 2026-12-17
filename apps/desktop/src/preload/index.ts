@@ -1157,6 +1157,7 @@ import {
   AGENT_PREVIEW_THREAD_REWIND_CHANNEL,
   AGENT_REWIND_THREAD_CHANNEL,
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
+  AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
   AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
@@ -3705,6 +3706,8 @@ const desktopApi = Object.freeze({
     request: UndoThreadRewindRequest,
   ): Promise<UndoThreadRewindResponse> =>
     await ipcRenderer.invoke(AGENT_UNDO_THREAD_REWIND_CHANNEL, request),
+  isClaudeResumeSessionMissing: async (request: { threadId: string }): Promise<boolean> =>
+    await ipcRenderer.invoke(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL, request),
   continueClaudeThreadInNewSession: async (
     request: { threadId: string },
   ): Promise<{ threadId: string }> =>
