@@ -2,6 +2,7 @@ import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { decodeClientInit, decodeServerAccept } from "../../pwf3-crypto/index";
 import { decodeWireError } from "../../pwf3/codec";
 import { Mux, Credit, unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
@@ -24,9 +25,11 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
   const pause = vi.fn();
   const resume = vi.fn();
   let time = 0;
+  const flights: Buffer[] = [];
   const queue: (() => void)[] = [];
   function port(target: () => Session) {
     return { pause, resume, close, write(bytes: Buffer, done: () => void) {
+      if (flights.length < 2) flights.push(bytes);
       queue.push(() => target().receive(bytes));
       void Promise.resolve().then(done);
     } };
@@ -42,7 +45,7 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
       await Promise.resolve();
     }
   }
-  return { server, client, queue, drain, close, pin, pause, resume, advance: (ms: number) => { time += ms; } };
+  return { server, client, flights, queue, drain, close, pin, pause, resume, advance: (ms: number) => { time += ms; } };
 }
 
 const bulk = (streamId: number) => ({
@@ -70,6 +73,8 @@ it("rejects over-credit and forged replenishment", () => {
 it("renews the narrowed grant first, rekeys, then wipes binding on revocation", async () => {
   const p = pair(undefined, 1n);
   await p.drain();
+  expect(decodeClientInit(p.flights[0]).pq).toHaveLength(1184);
+  expect(decodeServerAccept(p.flights[1]).pq).toHaveLength(1088);
   expect(p.client.scopes).toBe(1n);
   expect(p.server.features).toBe(1n);
   expect(p.server.profiles?.get(1)).toBe(1);

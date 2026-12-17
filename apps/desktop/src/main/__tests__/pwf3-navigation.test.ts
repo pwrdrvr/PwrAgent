@@ -1,6 +1,7 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { Session, type Options } from "@pwragent/federation/pwf3-transport/session";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -443,6 +444,30 @@ it.each([Id.THREAD_LIST, Id.PROJECT_DIRS])("projects inventory %i once per immut
   try {
     expect(await pageAll(p, { collection_id: id, scope_params: null, page_limit: 4 })).toBe(size);
     expect(visits).toBe(size);
+  } finally {
+    p.close();
+  }
+});
+
+it("binds the exact ACP backend into the desktop thread revision", async () => {
+  const index = { directories: [], threads: ["acp:antigravity", "acp:other"].map(source => ({
+    id: source, source, title: "title", inbox: { inInbox: false }, linkedDirectories: [],
+  })) } as unknown as NavigationQueryIndex;
+  const p = await pair(undefined, 8191n, new LiveCollections({
+    index: async () => index, peers: () => [], todos: async () => [], dependencies: async () => [],
+  }));
+  try {
+    const result = await p.read({ collection_id: Id.THREAD_LIST, scope_params: null });
+    if (!result.ok || result.value.kind !== "Page") throw new Error("Missing threads");
+    expect(result.value.items).toHaveLength(2);
+    for (const row of result.value.items) {
+      if (!(row instanceof Map)) throw new Error("Missing row");
+      expect(row.get(6)).toBe(3);
+      expect(row.get(17)).toBe(row.get(1));
+      const content = new Map(row);
+      content.delete(16);
+      expect(Buffer.from(row.get(16) as Uint8Array)).toEqual(revision(encodeCbor(content)).subarray(0, 16));
+    }
   } finally {
     p.close();
   }
