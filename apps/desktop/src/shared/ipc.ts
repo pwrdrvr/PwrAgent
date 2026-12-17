@@ -1062,6 +1062,7 @@ export const APPLICATIONS_READ_CHANNEL = "applications:read";
 export const APPLICATION_OPEN_CHANNEL = "application:open";
 export const PATH_OPEN_CHANNEL = "path:open";
 export const PATH_REVEAL_CHANNEL = "path:reveal";
+export const MARKDOWN_COPY_REVEAL_CHANNEL = "markdown-file:reveal-copy";
 export const MARKDOWN_COPY_SAVE_CHANNEL = "markdown-file:save-copy";
 export const MARKDOWN_FILE_READ_CHANNEL = "markdown-file:read";
 export const PLAN_SAVE_TO_WORKSPACE_CHANNEL = "plan:save-to-workspace";

@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { registerApplicationIpcHandlers } from "../shell/ipc/applications";
-import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
+import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, MARKDOWN_COPY_REVEAL_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
 import type {
   DesktopApplicationsSnapshot,
   OpenDesktopApplicationRequest,
@@ -47,6 +47,7 @@ const mocks = vi.hoisted(() => {
   return {
     handlers,
     showSaveDialog: vi.fn(),
+    revealCopy: vi.fn(),
     fromWebContents: vi.fn(),
     openApplication,
     readApplications,
@@ -82,7 +83,7 @@ vi.mock("electron", () => ({
   },
   shell: {
     openPath: vi.fn(async () => ""),
-    showItemInFolder: vi.fn(),
+    showItemInFolder: mocks.revealCopy,
   },
 }));
 
@@ -147,7 +148,16 @@ describe("application IPC", () => {
       expect(await save?.({ sender: {} }, request)).toBe(false);
       expect(await readFile(filePath, "utf8")).toBe("original");
       mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
-      expect(await save?.({ sender: {} }, request)).toBe(true);
+      const sender = {};
+      const saved = await save?.({ sender }, request) as { id: string; name: string };
+      expect(saved).toEqual({ name: "local.md", id: expect.any(String) });
+      const reveal = mocks.handlers.get(MARKDOWN_COPY_REVEAL_CHANNEL);
+      expect(await reveal?.({ sender: {} }, saved.id)).toBe(false);
+      expect(await reveal?.({ sender }, request.name)).toBe(false);
+      expect(mocks.revealCopy).not.toHaveBeenCalled();
+      expect(await reveal?.({ sender }, saved.id)).toBe(true);
+      expect(mocks.revealCopy).toHaveBeenCalledWith(filePath);
+      expect(await reveal?.({ sender }, saved.id)).toBe(false);
       expect(mocks.showSaveDialog).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
         defaultPath: "report (1).md",
       }));

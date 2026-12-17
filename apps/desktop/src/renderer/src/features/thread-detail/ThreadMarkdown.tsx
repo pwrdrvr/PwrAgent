@@ -169,6 +169,7 @@ type ThreadMarkdownProps = {
     | "readHtmlPreviewAssets"
     | "readMarkdownFile"
     | "saveMarkdownCopy"
+    | "revealSavedMarkdownCopy"
     | "resolveTranscriptFiles"
     | "revealPath"
   >;
@@ -1804,6 +1805,7 @@ function MarkdownDocumentModal(props: {
     | "readHtmlPreviewAssets"
     | "readMarkdownFile"
     | "saveMarkdownCopy"
+    | "revealSavedMarkdownCopy"
     | "revealPath"
   >;
   directoryPaths?: readonly string[];
@@ -1871,6 +1873,8 @@ function MarkdownDocumentModal(props: {
                   path={props.target.path}
                   content={loadState.content}
                   save={props.desktopApi.saveMarkdownCopy}
+                  reveal={props.desktopApi.revealSavedMarkdownCopy}
+                  platform={props.desktopApi.platform}
                 />
               ) : null}
               {props.editorApplication ? (

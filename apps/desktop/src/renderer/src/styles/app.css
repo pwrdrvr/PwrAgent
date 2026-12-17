@@ -41781,7 +41781,56 @@ ul.transcript-message__list > li::marker {
   display: none;
 }
 
+.markdown-save-result {
+  display: grid;
+  max-width: min(300px, 65vw);
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.markdown-save-result [role="status"] {
+  overflow: hidden;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown-save-result--header {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  width: max-content;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.markdown-save-result--header button {
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.markdown-save-result--header button:is(:hover, :focus-visible) {
+  background: var(--bg-panel-hover);
+}
+
+.markdown-save-result--header button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .file-viewer-header__actions {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
 import { access, realpath, writeFile } from "node:fs/promises";
 import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { openPath } from "../open-external";
@@ -35,6 +37,7 @@ import {
   APPLICATION_WORKSPACE_EXISTS_CHANNEL,
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
+  MARKDOWN_COPY_REVEAL_CHANNEL,
   MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
@@ -121,6 +124,10 @@ async function revealPathInFolder(
   if (!target) {
     return { opened: false, error: "No file path was provided." };
   }
+  return revealExactPath(target);
+}
+
+async function revealExactPath(target: string): Promise<OpenPathResponse> {
   try {
     await access(target);
   } catch {
@@ -373,8 +380,19 @@ export function registerApplicationIpcHandlers(): void {
       revealPathInFolder(request),
   );
 
+  ipcMain.removeHandler(MARKDOWN_COPY_REVEAL_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
+  // Remote viewers cannot reveal arbitrary local paths. A receipt is good for
+  // one reveal from the same window, shortly after a successful local save.
+  const savedCopies = new WeakMap<Electron.WebContents, Map<string, string>>();
+  ipcMain.handle(MARKDOWN_COPY_REVEAL_CHANNEL, async (event, id: string) => {
+    const copies = savedCopies.get(event.sender);
+    const destination = copies?.get(id);
+    if (!copies || !destination) return false;
+    copies.delete(id);
+    return (await revealExactPath(destination)).opened;
+  });
   ipcMain.handle(MARKDOWN_COPY_SAVE_CHANNEL, async (event, request: SaveMarkdownCopyRequest) => {
     const viewer = BrowserWindow.fromWebContents(event.sender);
     if (!viewer || typeof request?.content !== "string"
@@ -396,7 +414,12 @@ export function registerApplicationIpcHandlers(): void {
     });
     if (result.canceled || !result.filePath) return false;
     await writeFile(result.filePath, request.content, { mode: 0o600 });
-    return true;
+    const copies = savedCopies.get(event.sender) ?? new Map<string, string>();
+    savedCopies.set(event.sender, copies);
+    const id = randomUUID();
+    copies.set(id, result.filePath);
+    setTimeout(() => copies.delete(id), 60_000).unref();
+    return { id, name: basename(result.filePath) };
   });
   ipcMain.handle(
     MARKDOWN_FILE_READ_CHANNEL,
@@ -496,6 +519,7 @@ export function disposeApplicationIpcHandlers(): void {
   ipcMain.removeHandler(APPLICATION_OPEN_CHANNEL);
   ipcMain.removeHandler(PATH_OPEN_CHANNEL);
   ipcMain.removeHandler(PATH_REVEAL_CHANNEL);
+  ipcMain.removeHandler(MARKDOWN_COPY_REVEAL_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);

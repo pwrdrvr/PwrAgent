@@ -554,9 +554,11 @@ describe("inline file links", () => {
     const resolveTranscriptFiles = async () => ({ files: [{ reference: "notes.md", path, previewable: true }] });
     const readMarkdownFile = vi.fn(async (): Promise<{ path: string; content?: string; error?: string }> => ({ path, content }))
       .mockResolvedValueOnce({ path, error: "Access revoked" });
-    const saveMarkdownCopy = vi.fn(async () => false);
+    const saveMarkdownCopy = vi.fn<NonNullable<DesktopApi["saveMarkdownCopy"]>>().mockResolvedValue(false);
+    const revealSavedMarkdownCopy = vi.fn(async () => true);
     render(<ThreadMarkdown fileViewerContext={{ ...context, federationTarget }}
-      desktopApi={{ resolveTranscriptFiles, readMarkdownFile, saveMarkdownCopy }} text="Read `notes.md`." />);
+      desktopApi={{ resolveTranscriptFiles, readMarkdownFile, saveMarkdownCopy, revealSavedMarkdownCopy, platform: "win32" }}
+      text="Read `notes.md`." />);
     const link = await screen.findByRole("link", { name: "notes.md" });
     fireEvent.contextMenu(link);
     const save = await screen.findByRole("menuitem", { name: "Save As…" });
@@ -567,10 +569,14 @@ describe("inline file links", () => {
     fireEvent.click(save);
     await waitFor(() => expect(saveMarkdownCopy).toHaveBeenCalledWith({ name: "notes.md", content }));
     fireEvent.click(link);
-    saveMarkdownCopy.mockResolvedValueOnce(true);
+    expect(screen.queryByRole("status")).toBeNull();
+    saveMarkdownCopy.mockResolvedValueOnce({ id: "local-copy", name: "my-notes.md" });
     const headerSave = await screen.findByRole("button", { name: "Save As…: notes.md" });
     await act(async () => { fireEvent.click(headerSave); });
-    expect(screen.getByRole("status")).toHaveTextContent("Saved");
+    expect(screen.getByRole("status")).toHaveTextContent("Saved my-notes.md");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Reveal in File Explorer" })); });
+    expect(revealSavedMarkdownCopy).toHaveBeenCalledWith("local-copy");
+    expect(screen.queryByRole("status")).toBeNull();
     expect(saveMarkdownCopy).toHaveBeenCalledTimes(2);
     expect(readMarkdownFile).toHaveBeenCalledTimes(3);
   });

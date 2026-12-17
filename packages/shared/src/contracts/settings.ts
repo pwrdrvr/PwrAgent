@@ -3537,6 +3537,9 @@ export type OpenPathResponse = {
   missing?: true;
 };
 
+/** Only the saving window can reveal this copy. The destination stays in main. */
+export type SavedMarkdownCopy = { id: string; name: string };
+
 export type SaveMarkdownCopyRequest = {
   name: string;
   content: string;

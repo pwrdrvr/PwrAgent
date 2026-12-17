@@ -1,7 +1,7 @@
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { filePreviewKind } from "@pwragent/shared/file-preview";
-import { SaveMarkdownCopy } from "./SaveMarkdownCopy";
+import { revealFileLabel, SaveMarkdownCopy } from "./SaveMarkdownCopy";
 import type { DesktopApplicationsSnapshot, MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
 import { AppIcon } from "../../components/AppIcon";
 import { copyText } from "../../lib/copy-text";
@@ -36,20 +36,15 @@ export function editorModifierShortcut(platform: string | undefined): string {
   return platform === "darwin" ? "⌥Click" : "Alt+Click";
 }
 
-export function revealFileLabel(platform: string | undefined): string {
-  if (platform === "win32") return "Reveal in File Explorer";
-  if (platform === "darwin") return "Reveal in Finder";
-  return "Reveal in Files";
-}
-
 export const FileLinkContextMenu = memo(function FileLinkContextMenu(props: {
   desktopApi?: Pick<
     DesktopApi,
-    "saveMarkdownCopy" | "readMarkdownFile" | "copyText" | "openApplication" | "openPath" | "platform" | "revealPath"
+    "revealSavedMarkdownCopy" | "saveMarkdownCopy" | "readMarkdownFile" | "copyText" | "openApplication" | "openPath" | "platform" | "revealPath"
   >;
   editorApplication?: EditorApplication;
   menu?: FileLinkMenuRequest;
   context?: MarkdownFileViewerContext;
+  sidebar?: { selected: boolean; content?: string };
   onClose: () => void;
   onRetry?: (reference: string) => void;
   onOpenInEditor: (target: FileLinkActionTarget) => boolean;
@@ -78,10 +73,19 @@ export const FileLinkContextMenu = memo(function FileLinkContextMenu(props: {
 
   useLayoutEffect(() => {
     if (!menu || !menuRef.current) return;
-    const rect = menuRef.current.getBoundingClientRect();
-    const left = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
-    const top = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
-    setPlacement({ menu, left, top });
+    const element = menuRef.current;
+    const place = () => {
+      const rect = element.getBoundingClientRect();
+      const left = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
+      const top = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
+      setPlacement((previous) => previous?.menu === menu && previous.left === left && previous.top === top
+        ? previous : { menu, left, top });
+    };
+    place();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(place);
+    observer.observe(element);
+    return () => observer.disconnect();
   }, [menu]);
 
   useMenuNavigation({
@@ -116,7 +120,12 @@ export const FileLinkContextMenu = memo(function FileLinkContextMenu(props: {
   const canOpenInEditor = !menu.unavailable && Boolean(props.editorApplication && props.desktopApi?.openApplication);
   const { readMarkdownFile, saveMarkdownCopy } = props.desktopApi ?? {};
   const { thread, federationTarget } = props.context ?? {};
-  const canReveal = !menu.unavailable && Boolean(props.desktopApi?.revealPath);
+  const remote = federationTarget?.scope === "remote";
+  const sourceReady = !remote || Boolean(thread);
+  const canSave = menu.canPreview && sourceReady && (remote || props.sidebar)
+    && filePreviewKind(menu.target.path) === "markdown"
+    && (props.sidebar?.selected ? props.sidebar.content !== undefined : Boolean(readMarkdownFile));
+  const canReveal = !remote && !menu.unavailable && Boolean(props.desktopApi?.revealPath);
   const platform = props.desktopApi?.platform;
   const left = placement?.menu === menu ? placement.left : menu.x;
   const top = placement?.menu === menu ? placement.top : menu.y;
@@ -165,16 +174,21 @@ export const FileLinkContextMenu = memo(function FileLinkContextMenu(props: {
           Preview in PwrAgent
         </button>
       ) : null}
-      {menu.canPreview && federationTarget?.scope === "remote" && thread && readMarkdownFile
-        && saveMarkdownCopy && filePreviewKind(menu.target.path) === "markdown" ? (
+      {canSave && saveMarkdownCopy ? (
         <SaveMarkdownCopy
-          key={JSON.stringify([federationTarget.instanceId, thread.backend, thread.threadId, menu.target.path])}
+          key={JSON.stringify([remote ? federationTarget.instanceId : null, thread?.backend, thread?.threadId, menu.target.path])}
+          platform={platform}
+          reveal={props.desktopApi?.revealSavedMarkdownCopy}
           surface="menu"
           path={menu.target.path}
           close={onClose}
           save={saveMarkdownCopy}
           read={async () => {
-            const response = await readMarkdownFile({ path: menu.target.path, thread, federationTarget });
+            if (props.sidebar?.selected && props.sidebar.content !== undefined) return props.sidebar.content;
+            if (!readMarkdownFile) throw new Error("Could not read Markdown.");
+            const response = await readMarkdownFile({
+              path: menu.target.path, thread, ...(federationTarget ? { federationTarget } : {}),
+            });
             if (response.error || response.content === undefined) {
               throw new Error(response.error || "Could not read Markdown.");
             }

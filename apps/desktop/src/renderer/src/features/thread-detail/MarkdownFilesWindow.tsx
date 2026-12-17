@@ -16,6 +16,7 @@ import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { WindowControls } from "../chrome/WindowControls";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
+import { FileLinkContextMenu, type FileLinkMenuRequest } from "./FileLinkContextMenu";
 import { SaveMarkdownCopy } from "./SaveMarkdownCopy";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { FilePreviewBody, FilePreviewCopyButton } from "./FilePreview";
@@ -37,6 +38,9 @@ export function MarkdownFilesWindow() {
     (file) => file.path === snapshot.selectedPath,
   ) ?? snapshot?.files[0];
   const selectedPath = selectedFile?.path;
+  const [sidebarMenu, setSidebarMenu] = useState<FileLinkMenuRequest>();
+  const closeSidebarMenu = useCallback(() => setSidebarMenu(undefined), []);
+  const menuFile = snapshot?.files.find((file) => file === sidebarMenu?.target);
   const viewerKind = selectedFile?.viewerKind ?? fileViewerKind(selectedPath ?? "") ?? "markdown";
   // A PDF has its own owner-side read; it never goes through the text read.
   const pdfSelected = viewerKind === "pdf";
@@ -135,22 +139,23 @@ export function MarkdownFilesWindow() {
       });
   }, [desktopApi, snapshot]);
 
-  const openSelectedFileInEditor = useCallback(() => {
-    if (!viewerApi?.openApplication || !snapshot?.editorApplication || !selectedFile) {
-      return;
+  const openFileInEditor = useCallback((file: MarkdownFileViewerFile) => {
+    if (!viewerApi?.openApplication || !snapshot?.editorApplication) {
+      return false;
     }
     void viewerApi
       .openApplication({
         applicationId: snapshot.editorApplication.id,
         kind: "editor",
-        targetPath: selectedFile.path,
-        targetLine: selectedFile.line,
-        targetColumn: selectedFile.column,
+        targetPath: file.path,
+        targetLine: file.line,
+        targetColumn: file.column,
       })
       .catch((error: unknown) => {
         console.error("Failed to open markdown file in editor", error);
       });
-  }, [viewerApi, selectedFile, snapshot?.editorApplication]);
+    return true;
+  }, [viewerApi, snapshot?.editorApplication]);
 
   // A PDF here is a thread's retained copy: open only that, through the
   // owner's check, never an arbitrary path through the default handler.
@@ -238,6 +243,18 @@ export function MarkdownFilesWindow() {
                     .join(" ")}
                   data-tooltip={tildifyPath(file.path)}
                   onClick={() => selectFile(file)}
+                  onContextMenu={(event) => {
+                    if (file.viewerKind === "pdf" || fileViewerKind(file.path) !== "markdown") return;
+                    event.preventDefault();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    setSidebarMenu({
+                      target: file,
+                      canPreview: true,
+                      trigger: event.currentTarget,
+                      x: event.clientX || rect.left,
+                      y: event.clientY || rect.bottom,
+                    });
+                  }}
                 >
                   <span>{file.label}</span>
                   <span>
@@ -251,6 +268,19 @@ export function MarkdownFilesWindow() {
               ))}
             </div>
           </aside>
+          <FileLinkContextMenu
+            desktopApi={viewerApi}
+            editorApplication={snapshot?.editorApplication}
+            context={snapshot?.context}
+            menu={menuFile ? sidebarMenu : undefined}
+            sidebar={{
+              selected: menuFile === selectedFile,
+              content: menuFile === selectedFile && loadState.status === "loaded" ? loadState.content : undefined,
+            }}
+            onClose={closeSidebarMenu}
+            onOpenInEditor={openFileInEditor}
+            onPreview={selectFile}
+          />
 
           <article className="markdown-files-window__content">
             <FileViewerHeader
@@ -270,6 +300,8 @@ export function MarkdownFilesWindow() {
                       path={selectedPath}
                       content={loadState.content}
                       save={viewerApi.saveMarkdownCopy}
+                      reveal={viewerApi.revealSavedMarkdownCopy}
+                      platform={viewerApi.platform}
                     />
                   ) : null}
                   {/* The default app opens only a file named .pdf. */}
@@ -290,7 +322,7 @@ export function MarkdownFilesWindow() {
                       className="markdown-files-window__icon-button"
                       aria-label={`Open file in ${snapshot.editorApplication.name}: ${selectedFile.label}`}
                       title={`Open file in ${snapshot.editorApplication.name}`}
-                      onClick={openSelectedFileInEditor}
+                      onClick={() => openFileInEditor(selectedFile)}
                     >
                       <AppIcon
                         application={snapshot.editorApplication}
