@@ -274,13 +274,15 @@ export async function resolveConflict(
       }
       case "push": {
         next = "done";
-        const { newHeadSha, localWorktreeSynced } = await tree.push({
+        const { newHeadSha, localWorktreeSynced, migrationChecked } = await tree.push({
           canAdmit: input.canAdmit, signal,
           onPublishing: () => { pushIssued = true; },
         });
         receipt = "PR #" + input.prNumber + " rebased " + headSha.slice(0, 10) + " → " + newHeadSha.slice(0, 10)
           + " · " + (highestRisk ? highestRisk + " risk" : "clean rebase") + " · judge " + (highestRisk || attempts || Object.keys(scripts).length ? verdict : "not needed")
-          + " · checks " + (checked ? "passed" : "skipped") + " · localWorktreeSynced: " + localWorktreeSynced
+          + " · checks " + (checked ? "passed" : "skipped") + (migrationChecked ? " · database-migration passed" : "")
+          + " · localWorktreeSynced: " + localWorktreeSynced
+          + (match ? " · " + graph.slug + " · " + origin.runId : "")
           + " · estimated savings $" + Math.max(0, 0.5 - spent / 1e6).toFixed(2) + " (regular baseline)";
         run.completion = receipt;
         try {

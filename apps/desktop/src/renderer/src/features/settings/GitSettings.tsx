@@ -410,7 +410,7 @@ export function GitSettings(props: {
       <SettingsSection
         eyebrow="GitHub"
         title="Pull request automation"
-        description="Control whether PwrAgent can schedule a bounded repair turn for a linked pull request that fails CI or becomes conflicted."
+        description="Auto-fix sends CI failures and merge conflicts to the workflow enabled for that project. If none applies, the thread handles the repair."
         chip={prAutoDispatchAllowed.value ? "Allowed" : "Off"}
         chipKind={prAutoDispatchAllowed.value ? "ok" : "default"}
       >
@@ -419,7 +419,9 @@ export function GitSettings(props: {
             <SettingsField
               layout="trailing"
               label="Pull request workflows"
-              sub="Choose templates for merge conflicts, CI failures, reviews and merged pull requests. Set the projects each workflow handles."
+              sub={props.snapshot.git?.mergeConflictWorkflow?.enabled
+                ? "The old Git setting no longer starts rebases. Review your imported settings and enable a merge conflict workflow for the projects you choose."
+                : "Choose templates for merge conflicts, CI failures, reviews and merged pull requests. Set the projects each workflow handles."}
               control={<button className="button button--secondary" type="button"
                 onClick={() => props.onOpenWorkflows?.()}>Open workflows</button>}
             />
@@ -430,7 +432,7 @@ export function GitSettings(props: {
             label="Allow Auto-fix PR"
             sub={
               backgroundPrPolling.value
-                ? "When enabled, a thread with Auto-fix PR on can receive one bounded repair turn for a newly failing or conflicting pull request."
+                ? "Keep this and thread Auto-fix on for automatic dispatch. PR activity shows which workflow handled the event."
                 : "Turn on background pull request status above before allowing automatic PR repairs."
             }
             source={sourceBadge(prAutoDispatchAllowed)}

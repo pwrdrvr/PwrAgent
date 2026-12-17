@@ -7,6 +7,7 @@ import { getMainLogger } from "../log";
 import { computeWorktreePath } from "../app-server/git-directory-service";
 import { runGitCommand } from "../app-server/git-executable";
 import { addManagedWorktree, removeManagedWorktree } from "../app-server/managed-worktree";
+import { checkDatabaseMigration } from "./database-migration-check";
 
 export interface ConflictWorktreeInput {
   cwd: string;
@@ -16,6 +17,7 @@ export interface ConflictWorktreeInput {
   baseRefName: string;
   baseSha: string;
   isIdle: () => boolean;
+  requireDatabaseMigrationCheck?: boolean;
 }
 
 export interface ConflictTelemetry {
@@ -34,7 +36,7 @@ export interface ConflictWorktree {
     canAdmit: () => Promise<boolean>;
     signal: AbortSignal;
     onPublishing?: () => void;
-  }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean }>;
+  }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean; migrationChecked?: boolean }>;
 }
 
 const gitEnv = () => ({
@@ -250,6 +252,12 @@ export async function withConflictWorktree<T>(
         push: async ({ canAdmit, signal, onPublishing }) => {
           const newHeadSha = await verifyHead(worktreePath, baseSha);
           if (newHeadSha !== inspected) throw new Error("The resolution has not been inspected at this commit.");
+          if (input.requireDatabaseMigrationCheck) {
+            await checkDatabaseMigration(worktreePath, newHeadSha, baseSha, signal);
+            if (await verifyHead(worktreePath, baseSha) !== newHeadSha) {
+              throw new Error("Invalid workflow database-migration result for a changed candidate");
+            }
+          }
           await requireRemote(worktreePath, input, headSha);
           const ref = "refs/heads/" + branch;
           // Pin the exact inspected object even if HEAD moves during the remote probe.
@@ -268,7 +276,7 @@ export async function withConflictWorktree<T>(
           await requireRemote(worktreePath, input, newHeadSha, false);
           verified = true;
           const localWorktreeSynced = await syncOwner(input, newHeadSha).catch(() => false);
-          return { newHeadSha, localWorktreeSynced };
+          return { newHeadSha, localWorktreeSynced, migrationChecked: input.requireDatabaseMigrationCheck };
         },
       });
     } finally {

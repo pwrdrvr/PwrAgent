@@ -1,4 +1,5 @@
 import { validateAutomationScheduleDefinition, type AutomationScheduleDefinition } from "@pwragent/shared/contracts/automations";
+import type { MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
 import { workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import {
   effectiveSetup, workflowForgeEvents, workflowForgeInputType, workflowForgeStockEvents,
@@ -91,12 +92,22 @@ function bindingOf(raw: unknown, graph: WorkflowGraph): WorkflowBinding {
 export function configureWorkflow(
   store: WorkflowGraphStore, actor: WorkflowActor, args: WorkflowData,
   availability: WorkflowPreview["availability"], changed: () => void,
+  legacy?: MergeConflictWorkflowSettings,
 ): WorkflowPreview {
   const slug = workflowKey(args.slug);
   const version = workflowNumber(args.version);
   const graph = store.get(slug, version);
   const schema = graph.setup ?? {};
   const saved = store.setup.read(actor, slug, version);
+  // Old profiles have no Agent or project selection. Seed editable values on
+  // first setup only. Neither reading TOML nor resetting a setup arms a trigger.
+  if (!saved.revision && legacy?.workflowSlug === slug
+    && graph.nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
+    const { thresholds, verificationPolicy, modelPlan } = legacy;
+    const imported = { ...thresholds, highRiskPathPatterns: thresholds.highRiskPathPatterns.join("\n"),
+      verificationPolicy, classifier: modelPlan.classifier, judge: modelPlan.judge };
+    saved.values = Object.fromEntries(Object.entries(imported).filter(([key]) => Object.hasOwn(schema, key)));
+  }
   const latestVersion = store.versions(slug)[0];
   const { action } = args;
   const describe = (state: typeof saved): WorkflowPreview => {
@@ -134,6 +145,10 @@ export function configureWorkflow(
     // carries only still-declared keys and revalidates after applying the patch,
     // so an incompatible key can be replaced or cleared in the same request.
     if (saved.priorForgeValues && saved.activeVersion !== undefined && saved.activeVersion < version && version === latestVersion) {
+      if (saved.priorForge?.event === "merge-conflict" && saved.priorForgeValues.requireDatabaseMigrationCheck === true) {
+        workflowCheck(schema.requireDatabaseMigrationCheck?.type === "boolean",
+          "restore the required database-migration control before upgrading this resolver");
+      }
       for (const [key, value] of Object.entries(saved.priorForgeValues)) {
         if (Object.hasOwn(schema, key)) next.values[key] = value;
       }
@@ -144,6 +159,12 @@ export function configureWorkflow(
       if (value === null) delete next.values[key];
       else next.values[key] = value;
     }
+  }
+  // Persist the requirement even when the graph supplied a true default.
+  // A later definition can change defaults but cannot downgrade this binding.
+  if (next.binding?.kind === "forge" && next.binding.event === "merge-conflict"
+    && schema.requireDatabaseMigrationCheck?.default === true && next.values.requireDatabaseMigrationCheck === undefined) {
+    next.values.requireDatabaseMigrationCheck = true;
   }
   const preview = describe(next);
   if (previewing) return preview;

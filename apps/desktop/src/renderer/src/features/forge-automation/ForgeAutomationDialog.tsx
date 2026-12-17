@@ -258,12 +258,12 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
           </div>
         ) : (
           <fieldset className="forge-automation-dialog__group forge-automation-dialog__fieldset">
-            <legend className="forge-automation-dialog__label">Start turns automatically for</legend>
+            <legend className="forge-automation-dialog__label">Handle automatically</legend>
             {option({
               id: `${optionId}-conflicts`,
               type: "checkbox",
               title: "Merge conflicts",
-              description: "Auto-fix rebases a PR that can no longer merge.",
+              description: "Auto-fix runs the matching workflow first. It wakes the thread if resolution fails or no workflow applies.",
               checked: draft.autoFixMergeConflicts,
               onChange: () => update({ autoFixMergeConflicts: !draft.autoFixMergeConflicts }),
             })}
@@ -271,7 +271,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
               id: `${optionId}-ci`,
               type: "checkbox",
               title: "Failing CI",
-              description: "Auto-fix repairs a failed check on the PR's head commit.",
+              description: "Auto-fix sends the failure to the matching workflow. Without a match, the thread handles the repair.",
               checked: draft.autoFixCiFailures,
               onChange: () => update({ autoFixCiFailures: !draft.autoFixCiFailures }),
             })}

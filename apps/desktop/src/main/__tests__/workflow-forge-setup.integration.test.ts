@@ -258,3 +258,30 @@ it.each(["workflow_validate", "workflow_upsert"])("allows every stock setup fiel
   }
   expect(fields.format).toEqual({ type: "string", enum: ["prompt", "selector"] });
 });
+
+it("refuses a copied resolver upgrade that drops the bound migration requirement", async () => {
+  const { dbPath, tempDir } = createTempStateDb("migration-upgrade-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), []);
+  const slug = "with-migrations";
+  const graph = { ...conflictGraph, id: slug, slug };
+  const binding = { ...only, event: "merge-conflict", input: {} };
+  const configure = (args: Record<string, unknown>) => configureWorkflow(store, { ...actor, turnId: "edit" },
+    { slug, binding, ...args }, { forge: true, turn_completed: false, schedule: false, scriptPins: true }, vi.fn());
+  try {
+    store.publish(graph);
+    configure({ action: "bind", version: 1, revision: 0, values: { requireDatabaseMigrationCheck: true } });
+    const setup = { ...graph.setup };
+    delete setup.requireDatabaseMigrationCheck;
+    store.publish({ ...graph, setup, version: 2 });
+    for (const action of ["preview", "validate", "bind"]) {
+      expect(() => configure({ action, version: 2, revision: 1 })).toThrow(/migration/i);
+    }
+    expect(store.setup.matchForge("merge-conflict", "/repo")).toMatchObject({
+      version: 1, revision: 1, values: { requireDatabaseMigrationCheck: true },
+    });
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});

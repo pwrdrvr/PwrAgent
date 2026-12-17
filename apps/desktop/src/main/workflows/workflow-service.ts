@@ -9,9 +9,10 @@ import type { WorkflowDelivery } from "../storage/desktop-workflow-graph-storage
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
 import { checkWorkflowData, configureWorkflow, redactWorkflowData } from "./workflow-setup";
 import { AUTOMATION_EVALUATION_RETRY_MS } from "../automations/automation-scheduler";
-import type { MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
+import { DEFAULT_MERGE_CONFLICT_WORKFLOW, type MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
 import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
 import { withConflictWorktree } from "./merge-conflict-git";
+import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
 import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
@@ -44,7 +45,12 @@ import { eventReceipt } from "./pr-event-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
 const log = getMainLogger("pwragent:workflows");
-type WorkflowScheduling = { available: () => boolean; eventsEnabled?: () => boolean; changed: () => void };
+type WorkflowScheduling = {
+  available: () => boolean;
+  eventsEnabled?: () => boolean;
+  changed: () => void;
+  legacyConflict?: () => MergeConflictWorkflowSettings | undefined;
+};
 type TerminalListener = (event: AgentEvent) => void;
 type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation>;
 
@@ -303,7 +309,7 @@ export class WorkflowService {
           forge: this.scheduling?.eventsEnabled?.() ?? true,
           turn_completed: !!this.unsubscribeEvents && (this.scheduling?.eventsEnabled?.() ?? true),
           scriptPins: this.pinsAvailable,
-        }, () => this.scheduling?.changed());
+        }, () => this.scheduling?.changed(), this.scheduling?.legacyConflict?.());
       case "workflow_copy": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         checkWorkflowData(graph);
@@ -396,14 +402,19 @@ export class WorkflowService {
   async runConflict(input: MergeConflictDispatch, settings: MergeConflictWorkflowSettings, event?: ForgeDelivery) {
     const { backend, threadId } = event?.match.actor ?? input;
     const actor = { backend, threadId, turnId: randomUUID() };
+    let requireDatabaseMigrationCheck = false;
     if (event) {
       const { match } = event;
       const graph = this.store.get(match.slug, match.version);
       if (!graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_"))) {
         const result = await this.dispatchForge(event);
-        return result ? "Merge conflict workflow started · " + result.id : null;
+        return result ? "Merge conflict workflow · " + match.slug + " · " + result.id : null;
       }
       await this.authorize(actor);
+      requireDatabaseMigrationCheck = conflictControls(graph, match.values).requireDatabaseMigrationCheck;
+      // Legacy model pins belong only to their named resolver. A new copy
+      // starts from the live catalog and its own selectors.
+      if (settings.workflowSlug !== match.slug) settings = DEFAULT_MERGE_CONFLICT_WORKFLOW;
       settings = { ...settings, enabled: true, workflowSlug: match.slug };
       const admit = event.canAdmit;
       input = { ...input, canAdmit: async () => {
@@ -413,7 +424,7 @@ export class WorkflowService {
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
     const unavailable = new Map<string, string[]>();
-    return withConflictWorktree(input, tree => resolveConflict(this.store, actor, input, tree, settings, {
+    return withConflictWorktree({ ...input, requireDatabaseMigrationCheck }, tree => resolveConflict(this.store, actor, input, tree, settings, {
       render: async (name, vars) => {
         const { service } = await this.host.promptTemplateOwner({
           ...actor, transport: "mcp", ...(event ? { scriptProject: event.context.project } : {}),
@@ -596,7 +607,7 @@ export class WorkflowService {
             if (node.target) {
               workflowCheck(assigned, "assigned agent service");
               return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined,
-                { origin, accepted });
+                { origin, accepted, forgeProject: forge?.project });
             }
             const cwd = forge?.project ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");

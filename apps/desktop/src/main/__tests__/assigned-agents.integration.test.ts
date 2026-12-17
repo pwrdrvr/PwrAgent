@@ -748,3 +748,133 @@ it("checks owner liveness once per admission across repeated waits on the same s
     removeTempStateDbDir(tempDir);
   }
 });
+
+const projectA = "/one/repo";
+const projectB = "/two/repo";
+
+// The caller's first root and the event's authorized repository can have
+// identical names. Observe actual child creation and turn inputs, not a label.
+function forgeTarget() {
+  const { dbPath, tempDir } = createTempStateDb("assigned-forge-");
+  const db = StateDb.open(dbPath);
+  const store = new AssignedAgentStore(db, () => true);
+  const graphs = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), []);
+  const a = store.upsert({ ...role, scope: "project", projectKey: "directory:" + projectA, defaultModel: "a", toolAllowlist: [] });
+  const b = store.upsert({ ...role, scope: "project", projectKey: "directory:" + projectB, defaultModel: "b", toolAllowlist: [] });
+  const workerA = { backend: actor.backend, threadId: "worker-a" };
+  store.bind(a, workerA);
+  const graph = graphs.publish({
+    id: "delegate", slug: "delegate", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ type: "agent_turn", id: "step", template: "work", target: { agent: "lead" }, timeoutMs: 60000, costUsd: 1 }],
+    edges: [{ from: "step", port: "ok", exit: "done" }],
+  });
+  const access = { linked: true, full: true, workerDirectory: projectB, afterRender: () => {} };
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const start = vi.fn(async () => ({ backend: actor.backend, threadId: "worker-b" }));
+  let calls = 0;
+  const turn = vi.fn(async ({ threadId }: { threadId: string }) => {
+    const turnId = String(++calls);
+    for (const notify of listeners) notify({ backend: actor.backend, notification: { method: "turn/completed",
+      params: { threadId, turnId, turn: { id: turnId, status: "completed" } } } } as AgentEvent);
+    return { threadId, turnId };
+  });
+  const templates: string[] = [];
+  const host = {
+    turnRouting: {}, getThreadAgentMetadata: async () => ({}),
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({ projectKey: threadId === "worker-b" ? projectB : projectA }),
+    resolveAgentCallerExecutionMode: async () => access.full ? "full-access" : "read-only",
+    resolveThreadWorkspaceCwd: async (_: string, id: string) => id === "worker-b" ? access.workerDirectory : projectA,
+    resolveThreadFileAccessRoots: async () => access.linked ? [projectA, projectB] : [projectA],
+    promptTemplateOwner: async ({ scriptProject = projectA }) => ({ service: { render: async (name: string) => {
+      templates.push(scriptProject);
+      if (name === "guide") access.afterRender();
+      return name + " " + scriptProject;
+    } } }),
+    buildAgentMessageOrigin: async () => ({}), startThread: start, startAssignedTurn: turn,
+    getActiveTurnForThread: () => undefined, getThreadInfo: () => undefined, isThreadActiveForService: async () => true,
+    onEvent: (notify: (event: AgentEvent) => void) => { listeners.add(notify); return () => listeners.delete(notify); },
+  } as unknown as DesktopBackendRegistry;
+  host.assignedAgents = new DesktopAssignedAgents(host, store);
+  const service = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, graphs,
+    {} as import("../scripts/script-service").ScriptService);
+  const context = { owner: actor, event: "ci-failure", project: projectB, prKey: "github.com/org/repo#1",
+    repository: { host: "github.com", owner: "org", repo: "repo", provider: "github" } } as const;
+  const engine = service["engine"](actor, context);
+  return {
+    start, turn, templates, access, store, a, b, workerA,
+    run: () => engine.drive(engine.create(graph, {}, actor, {}, { source: "forge", forge: context })),
+    close: () => { service.stop(); db.close(); removeTempStateDbDir(tempDir); },
+  };
+}
+
+it("selects B's role, instructions and worker twice without touching A's same-name singleton", async () => {
+  const f = forgeTarget();
+  try {
+    expect(await f.run()).toMatchObject({ status: "succeeded" });
+    expect(await f.run()).toMatchObject({ status: "succeeded" });
+    expect(f.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: projectB, model: "b" }));
+    expect(f.templates).toEqual([projectB, projectB, projectB, projectB]);
+    expect(f.turn).toHaveBeenCalledTimes(2);
+    for (const [params] of f.turn.mock.calls) expect(params).toMatchObject({
+      threadId: "worker-b", model: "b", input: [{ text: "guide /two/repo\n\nwork /two/repo" }],
+      routing: { projectKey: "directory:/two/repo", provenance: "forge" },
+    });
+    expect(f.store.get("lead", f.a.projectKey)?.activeSingletonThreadRef).toEqual(f.workerA);
+    f.access.workerDirectory = projectA;
+    expect(await f.run()).toMatchObject({ status: "failed" });
+    expect(f.turn).toHaveBeenCalledTimes(2);
+  } finally { f.close(); }
+});
+
+it("refuses an A singleton registered for B without starting a replacement", async () => {
+  const f = forgeTarget();
+  try {
+    f.store.bind(f.b, f.workerA);
+    expect(await f.run()).toMatchObject({ status: "failed" });
+    expect(f.turn).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  } finally { f.close(); }
+});
+
+it("rechecks B authorization after rendering role instructions, before creating a worker", async () => {
+  const f = forgeTarget();
+  try {
+    f.access.afterRender = () => { f.access.linked = false; };
+    expect(await f.run()).toMatchObject({ status: "failed" });
+    expect(f.start).not.toHaveBeenCalled();
+    expect(f.turn).not.toHaveBeenCalled();
+    f.access.linked = true;
+    f.access.afterRender = () => { f.access.full = false; };
+    expect(await f.run()).toMatchObject({ status: "failed" });
+    expect(f.start).not.toHaveBeenCalled();
+    expect(f.turn).not.toHaveBeenCalled();
+  } finally { f.close(); }
+});
+
+it("creates an isolated role under B and rejects a profile singleton still rooted in A", async () => {
+  const f = forgeTarget();
+  try {
+    const isolated = f.store.upsert({ ...role, scope: "project", projectKey: f.b.projectKey,
+      defaultModel: "isolated-b", mode: "isolated", toolAllowlist: [] });
+    expect(await f.run()).toMatchObject({ status: "succeeded" });
+    expect(f.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: projectB, model: "isolated-b" }));
+    expect(f.store.delete(isolated)).toBe(true);
+    const profile = f.store.upsert({ ...role, toolAllowlist: [] });
+    f.store.bind(profile, f.workerA);
+    expect(await f.run()).toMatchObject({ status: "failed" });
+    expect(f.turn).toHaveBeenCalledTimes(1);
+    expect(f.start).toHaveBeenCalledTimes(1);
+    expect(f.store.get("lead")?.activeSingletonThreadRef).toEqual(f.workerA);
+  } finally { f.close(); }
+});
+
+it("does not delegate a tool removed from the caller while preparing B's role", async () => {
+  const f = forgeTarget();
+  try {
+    f.store.upsert({ ...role, scope: "project", projectKey: f.b.projectKey, toolAllowlist: ["tool_search"] });
+    f.access.afterRender = () => f.store.restrict(actor, []);
+    expect(await f.run()).toMatchObject({ status: "failed" });
+    expect(f.start).not.toHaveBeenCalled();
+    expect(f.turn).not.toHaveBeenCalled();
+  } finally { f.close(); }
+});

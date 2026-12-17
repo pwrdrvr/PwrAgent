@@ -1,3 +1,11 @@
+import * as settings from "../settings/desktop-settings-singleton";
+import { parseDesktopSettingsToml } from "../settings/desktop-config";
+import { WorkflowService } from "../workflows/workflow-service";
+import type { ScriptService } from "../scripts/script-service";
+import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { conflictGraph } from "../workflows/merge-conflict-graph";
+import { StateDb } from "../state/state-db";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { buildPullRequestStatusKey, buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
@@ -95,6 +103,7 @@ it("dispatches failing CI through the registered nested project without waking t
     },
   } });
   registry.rememberNavigationVisibilityIndex({ threads, directories });
+  const activity = vi.spyOn(service["prActivity"], "record");
   const wake = vi.spyOn(registry, "submitTurnIfIdle").mockResolvedValue({ status: "busy" });
   const dispatchForge = vi.fn(async (delivery: ForgeDelivery) => {
     if (await delivery.canAdmit()) return { id: "silent-run" };
@@ -116,6 +125,9 @@ it("dispatches failing CI through the registered nested project without waking t
       context: expect.objectContaining({ project, owner: identity, event: "ci-failure" }),
     }));
     expect(await dispatchForge.mock.results[0]!.value).toEqual({ id: "silent-run" });
+    expect(activity).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringMatching(/CI workflow.*ci-copy.*silent-run/),
+    }));
   } finally {
     service["workflows"] = original;
   }
@@ -220,3 +232,68 @@ it.each(["before refresh", "while refresh waits for the forge"])(
       .toMatchObject(alternate);
   },
 );
+
+it("imports legacy limits once but never lets TOML override exclusion, pause or reset", async () => {
+  const { service, identity, registry, prKey } = await autoFixFixture();
+  const legacy = parseDesktopSettingsToml(`[git.merge_conflict_workflow]
+enabled = true
+verification_policy = "always"
+[git.merge_conflict_workflow.thresholds]
+low_risk_max_files = 7
+max_cost_usd = 2
+high_risk_path_patterns = ["db/**", "schema/**"]
+[git.merge_conflict_workflow.model_plan]
+classifier = "none"
+`, "config.toml").git!.mergeConflictWorkflow!;
+  expect(legacy.enabled).toBe(true);
+  vi.spyOn(settings, "getDesktopConfigStore").mockReturnValue({
+    read: () => ({ mergeConflictWorkflow: legacy }),
+  } as unknown as ReturnType<typeof settings.getDesktopConfigStore>);
+  vi.spyOn(settings, "getDesktopSettingsService").mockReturnValue({
+    resolveMergeConflictWorkflow: () => legacy,
+  } as unknown as ReturnType<typeof settings.getDesktopSettingsService>);
+  const { dbPath, tempDir } = createTempStateDb("legacy-forge-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const workflows = new WorkflowService(registry, vi.fn(), () => false, String, store, {} as ScriptService);
+  const run = vi.spyOn(workflows, "runConflict").mockResolvedValue(null);
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  vi.spyOn(registry, "getThreadAgentMetadata").mockResolvedValue({ name: "Test", instructionLineCount: 0, instructionsTooLong: false, updatedAt: 1 });
+  const prior = service["workflows"];
+  service["workflows"] = workflows;
+  const project = vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockReturnValue("/repo");
+  const enabled = () => service["mergeConflictWorkflowEnabled"](identity);
+  const setup = (action: string, revision: number, binding?: object) => workflows.desktop({
+    operation: "workflow_setup", actor: identity, args: { action, revision, version: 1, slug: conflictGraph.slug, binding },
+  });
+  const binding = { kind: "forge", event: "merge-conflict", scope: "except", projects: ["/excluded"], enabled: true, input: {} };
+  try {
+    workflows.start({ available: () => true, changed: () => {}, legacyConflict: () => legacy });
+    expect.soft(enabled()).toBe(false);
+    await expect(setup("read", 0)).resolves.toMatchObject({
+      revision: 0, effective: { lowRiskMaxFiles: 7, highRiskPathPatterns: "db/**\nschema/**", verificationPolicy: "always",
+        maxCostUsd: 2, classifier: "none" },
+    });
+    await setup("bind", 0, binding);
+    legacy.thresholds.maxCostUsd = 10;
+    await expect(setup("read", 1)).resolves.toMatchObject({ effective: { maxCostUsd: 2 } });
+    expect(enabled()).toBe(true);
+    project.mockReturnValue("/excluded");
+    expect(enabled()).toBe(false);
+    project.mockReturnValue("/repo");
+    await setup("bind", 1, { ...binding, enabled: false });
+    expect(enabled()).toBe(false);
+    await expect(service["runMergeConflictWorkflow"]({ ...identity, prKey, prNumber: 42, branch: "topic", cwd: "/repo",
+      headSha: "a".repeat(40), baseSha: "b".repeat(40), baseRefName: "main", isIdle: () => true, canAdmit: async () => true,
+    })).rejects.toThrow(/binding changed/);
+    expect(run).not.toHaveBeenCalled();
+    await setup("reset", 2);
+    expect(enabled()).toBe(false);
+    await expect(setup("read", 3)).resolves.toMatchObject({ values: {} });
+  } finally {
+    service["workflows"] = prior;
+    workflows.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});

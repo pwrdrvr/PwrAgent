@@ -161,7 +161,7 @@ export function SetupForm({
       <small>An explicit project selection overrides the default for that event. Preview checks for competing triggers.</small>
       <p>Use a local full-access Agent with the required grants for the linked project.
         {(event === "merge-conflict" || event === "ci-failure")
-          && " Enable Auto-fix PR in Git Settings and on the thread tracking the pull request."}</p>
+          && " Enable Auto-fix PR in Git Settings and on the thread tracking the pull request. Keep the event on in Forge Automation. A match starts this workflow instead of a repair turn."}</p>
       {injected.length > 0 && <small>Supplied by the event · {injected.join(", ")}</small>}
       {fixedInputs.map(([key, type]) => <div key={key} className="wf-field">
         <strong>{key} · {type}</strong>

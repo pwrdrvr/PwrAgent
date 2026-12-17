@@ -15,7 +15,12 @@ import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage"
 
 type Outcome = { status: string; text: string; failure?: TaskEdge["failure"] };
 type Receive = (id: string, outcome: Outcome | string) => void;
-type WorkflowDispatch = { origin: NonNullable<TaskEdge["workflow"]>; accepted: (turn: WorkflowActor) => void };
+type WorkflowDispatch = {
+  origin: NonNullable<TaskEdge["workflow"]>;
+  accepted: (turn: WorkflowActor) => void;
+  // Only the owner can supply the project selected by a Forge binding.
+  forgeProject?: string;
+};
 
 // Persist an allowlisted reason only. Backends can echo task content in
 // error messages, even when the failure is a simple rate limit.
@@ -52,10 +57,13 @@ export class DesktopAssignedAgents {
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
   }
 
-  private async authorize(actor: TaskActor) {
+  private async authorize(actor: TaskActor, project?: string) {
     const mode = await this.host.resolveAgentCallerExecutionMode(actor);
     if (mode !== "full-access" || checkAgentAccessRequest(mode, { executionMode: "full-access" })
       || !await this.host.getThreadAgentMetadata(actor)) throw new Error("Assigned roles require a full-access Agent");
+    if (project !== undefined && (!project || !(await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId)).includes(project))) {
+      throw new Error("Forge project outside assigned Agent scope");
+    }
     return mode;
   }
 
@@ -110,13 +118,22 @@ export class DesktopAssignedAgents {
   dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
     cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch) {
     const signal = cancellation ? AbortSignal.any([this.shutdown.signal, cancellation]) : this.shutdown.signal;
-    const project = this.project(actor);
+    const forgeProject = workflow?.forgeProject;
+    const project = forgeProject === undefined ? this.project(actor) : "directory:" + forgeProject;
     const projectKey = scope === "profile" ? undefined : project;
     const initial = this.store.get(slug, projectKey, scope !== undefined);
     if (!initial || (scope && initial.scope !== scope)) throw new Error("Unknown assigned agent");
     if (initial.activeSingletonThreadRef?.threadId === actor.threadId && initial.defaultBackend === actor.backend) {
       throw new Error("A singleton cannot wait on itself");
     }
+    const authorizeRole = async (agent: AgentDefinition) => {
+      const mode = await this.authorize(actor, forgeProject);
+      const allowed = this.store.tools(actor);
+      if (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.includes(name)))) {
+        throw new Error("Role exceeds caller tool permissions");
+      }
+      return mode;
+    };
     let prompt = task;
     return this.lifecycle.dispatch(slug, projectKey, {
       caller: actor,
@@ -129,20 +146,16 @@ export class DesktopAssignedAgents {
       },
       busy: (ref) => !!this.host.getActiveTurnForThread(ref),
       prepare: async (agent) => {
-        await this.authorize(actor);
+        await authorizeRole(agent);
         if (!this.host.turnRouting) throw new Error("Turn routing unavailable");
-        const allowed = this.store.tools(actor);
-        if (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some((name) => !allowed.includes(name)))) {
-          throw new Error("Role exceeds caller tool permissions");
-        }
         if (agent.instructionsTemplateId) {
-          const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, true);
+          const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp", scriptProject: forgeProject }, true);
           prompt = (await service.render(agent.instructionsTemplateId, { vars })) + "\n\n" + task;
         }
       },
       create: async (agent) => {
-        const cwd = await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
-        const executionMode = await this.authorize(actor);
+        const cwd = forgeProject ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+        const executionMode = await authorizeRole(agent);
         signal.throwIfAborted();
         const { backend, threadId } = await this.host.startThread({
           backend: agent.defaultBackend, model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
@@ -155,16 +168,22 @@ export class DesktopAssignedAgents {
         return ref;
       },
       run: async (agent, ref) => {
-        await this.authorize(actor);
         const messageOrigin = await this.host.buildAgentMessageOrigin(actor);
         const executionMode = await this.host.resolveAgentCallerExecutionMode(ref);
+        // A singleton can predate the binding or have been moved while queued.
+        // Never silently move it, fork a replacement or reuse another repo's context.
+        if (forgeProject !== undefined && await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId) !== forgeProject) {
+          throw new Error("Assigned worker is outside the Forge project");
+        }
+        await authorizeRole(agent);
         signal.throwIfAborted();
         const startedAt = Date.now();
         return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
           const turn = await this.host.startAssignedTurn({
             ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
             model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
-            routing: { callerKind, role: slug, stepKind: slug, projectKey: project },
+            routing: { callerKind, role: slug, stepKind: slug, projectKey: project,
+              ...(forgeProject !== undefined ? { provenance: "forge" } : {}) },
           }, callerKind === "workflow" ? "automation" : "agent");
           if (turn === "busy") return turn;
           return {
