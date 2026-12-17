@@ -4,12 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { body, requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
+import { describe, detail } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
+import { LiveCollections } from "../app-server/pwf3-live-collections";
+import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
 import { bindApplication } from "../federation/pwf3-application";
+import type { OwnerNavigationRequest } from "../../shared/owner-request";
 import { Pwf3DesktopNavigation } from "../federation/pwf3-desktop-navigation";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
@@ -112,7 +117,29 @@ async function topology(routed: boolean) {
 }
 
 it.each([false, true])("reads the owner through native IPC (gateway %s)", async routed => {
-  const { read, reader } = await topology(routed);
+  const { read, reader, client: session } = await topology(routed);
+  const local = new LiveCollections({ index, queue, peers: () => [], todos: async () => [], dependencies: async () => [] });
+  const requestBytes = encodeCbor(encodeValue(describe, { thread: ref, viewOnly: true }));
+  const localDetail = await describeThreadIpc(requestBytes, async request =>
+    ({ ok: true, value: await local.describe(request, session.signal) }));
+  const remoteDetail = await describeThreadIpc(requestBytes, request => reader.describe(request, 2000, session.signal));
+  if (!localDetail.ok || !remoteDetail.ok) throw new Error("Expected detail bytes");
+  const expected = decodeValue(detail, body(localDetail.value));
+  const actual = decodeValue(detail, body(remoteDetail.value));
+  // Replay epochs and baseline tokens belong to independent owner sessions.
+  expect(actual.thread).toEqual(expected.thread);
+  expect(actual.header).toEqual(expected.header);
+  for (const request of [list, summary, { ...list, scope_params: tuple("lens", "full", tuple("inbox")) }]) {
+    const ipc = await readCollectionIpc(local, getDesktopNavigationQueryPool(), encodeCbor(requestMap(request)));
+    if (!ipc.ok) throw new Error("Expected local page bytes");
+    const owner = decodeCollectionResponse(ipc.value);
+    const remote = await read(request);
+    if (!owner.ok || owner.value.kind !== "Page" || !remote.ok || remote.value.kind !== "Page") throw new Error("Expected page");
+    expect(remote.value.items).toEqual(owner.value.items);
+    expect(remote.value.total_hint).toBe(owner.value.total_hint);
+    expect(remote.value.collection_rev).toEqual(owner.value.collection_rev);
+    expect(!!remote.value.next_cursor).toBe(!!owner.value.next_cursor);
+  }
   const first = await read(list);
   expect(first).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 2 } });
   if (!first.ok || first.value.kind !== "Page") throw new Error("Expected page");
@@ -120,7 +147,7 @@ it.each([false, true])("reads the owner through native IPC (gateway %s)", async 
   expect(next_cursor).toBeDefined();
   expect(await read({ ...list, cursor: next_cursor })).toMatchObject({ ok: true, value: { total_hint: 2 } });
   expect(await read({ ...list, known_rev: collection_rev })).toMatchObject({ ok: true, value: { kind: "Unchanged" } });
-  expect.soft(await read(summary)).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 1 } });
+  expect(await read(summary)).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 1 } });
   expect(await reader.describe({ thread: ref, viewOnly: true }, 2000, AbortSignal.timeout(2000))).toMatchObject({
     ok: true, value: { thread: ref, header: { threadId: ref.threadId, model: "codex-model" } },
   });
@@ -130,8 +157,10 @@ it.each([false, true])("reads the owner through native IPC (gateway %s)", async 
   const request = { protocol: 2, ref: { backend: "codex", threadId: "same" } } as const;
   const selected = await client.selected(request);
   expect(selected.thread).toMatchObject({ title: "codex", model: "codex-model" });
+  expect(await client.selected({ ...request, knownRevision: selected.revision })).toMatchObject({ unchanged: true });
   const projected = await client.queue(request);
   expect(projected.entries).toEqual(queue.mock.results.at(-1)?.value);
+  expect(projected.revision).toBe(Buffer.from(actual.header.manifest.get(Id.THREAD_QUEUE)!.rev).toString("base64url"));
   expect(await client.queue({ ...request, knownRevision: projected.revision })).toMatchObject({ unchanged: true });
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });
@@ -140,7 +169,7 @@ it("publishes directory changes only on Control", async () => {
   const { owner, server } = await topology(false);
   const control = vi.spyOn(server, "sendPeerDirDelta");
   const lane3 = vi.spyOn(owner.app.navigation("client")!.events, "publishCollection");
-  owner.app.update("client", [{ id: "next", label: "Next", status: "connected" } as never]);
+  owner.app.update("client", [{ id: "next", label: "Next", status: "connected", role: "client", capabilities: [] }]);
   await vi.waitFor(() => expect(control).toHaveBeenCalledTimes(1));
   expect(lane3).not.toHaveBeenCalled();
 });
@@ -161,7 +190,7 @@ it.each([false, true])("dispatches window reads through the desktop runtime (gat
     disposeDesktopAppServerService();
     await disposeDesktopFederationRuntime();
   });
-  const desktop = navigationBridgeReads(async <T>(request: import("../../shared/owner-request").OwnerNavigationRequest, consumer?: string) => ({
+  const desktop = navigationBridgeReads(async <T>(request: OwnerNavigationRequest, consumer?: string) => ({
     ok: true, value: await ownerNavigationTransport.request(request, consumer!) as T,
   }));
   const target = { scope: "remote", instanceId: "owner" } as const;

@@ -85,6 +85,7 @@ import type {
   MathosSwarmsResult,
 } from "@pwragent/shared/research-harness";
 import type { ResearchProfileRunsPage, ResearchProfileRunsQuery } from "@pwragent/shared/research";
+import type { Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { unwrapNavigationRead } from "../../../shared/navigation-ipc-result";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
 import type {
@@ -1983,6 +1984,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   getNavigationSnapshot?: (
     request?: GetNavigationSnapshotRequest
   ) => Promise<NavigationSnapshot>;
+  readCollection?: (request: Uint8Array) => Promise<Pwf3IpcResult<Uint8Array>>;
+  describePwf3Thread?: (request: Uint8Array) => Promise<Pwf3IpcResult<Uint8Array>>;
   getNavigationQueryPage?: (
     request: NavigationQueryRequest,
     consumerId?: string,

@@ -1,4 +1,4 @@
-import { desktopNavigationReads, readCollection } from "./pwf3-collection";
+import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
   FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
@@ -3867,6 +3867,7 @@ const desktopApi = Object.freeze({
       request,
     ),
   readCollection,
+  describePwf3Thread,
   ...desktopNavigationReads(),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),

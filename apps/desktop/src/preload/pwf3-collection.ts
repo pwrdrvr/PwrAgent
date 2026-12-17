@@ -8,6 +8,10 @@ export function readCollection(request: Uint8Array): Promise<Pwf3IpcResult<Uint8
   return ipcRenderer.invoke("pwf3:collection.read", request);
 }
 
+export function describePwf3Thread(request: Uint8Array): Promise<Pwf3IpcResult<Uint8Array>> {
+  return ipcRenderer.invoke("pwf3:thread.describe", request);
+}
+
 // The main process selects the authenticated protocol. Keep requests as
 // ordinary structured data and retain the consumer across all three reads.
 export function desktopNavigationReads() {

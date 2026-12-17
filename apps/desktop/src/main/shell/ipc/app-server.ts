@@ -4,7 +4,7 @@ import { LiveCollections } from "../../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
 import { readPwf3DetailPage, readPwf3Queue, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
-import { readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
+import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
 import { isAppServerBackendKind, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
@@ -1027,6 +1027,13 @@ export function registerAppServerIpcHandlers(
     })),
   });
   ipcMain.removeHandler("pwf3:collection.read");
+  ipcMain.removeHandler("pwf3:thread.describe");
+  ipcMain.handle("pwf3:thread.describe", (event, bytes: Uint8Array) => {
+    const target = federationWindowTargetForWebContents(event.sender);
+    return describeThreadIpc(bytes, async request => target
+      ? getDesktopFederationRuntime().describePwf3Thread(target, request)
+      : { ok: true, value: await collections.describe(request, AbortSignal.timeout(5000)) });
+  });
   ipcMain.handle("pwf3:collection.read", async (event, bytes: Uint8Array) => {
     const target = federationWindowTargetForWebContents(event.sender);
     if (target) {
@@ -2134,6 +2141,7 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   threadSearchControllers.clear();
   ipcMain.removeHandler(NAVIGATION_SNAPSHOT_CHANNEL);
   ipcMain.removeHandler("pwf3:collection.read");
+  ipcMain.removeHandler("pwf3:thread.describe");
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_REMOVE_DIRECTORY_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_SET_BROWSE_MODE_CHANNEL);
