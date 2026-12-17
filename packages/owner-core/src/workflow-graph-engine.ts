@@ -10,12 +10,25 @@ import { effectiveSetup } from "@pwragent/shared/workflow-setup";
 import { decisionSpend } from "./automation-savings-ledger";
 
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
+export type WorkflowRequest = {
+  template?: string;
+  renderedSha256?: string;
+  selector?: string;
+  backend?: string;
+  model?: string;
+  reasoningEffort?: string;
+  scriptRevision?: string;
+  effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
+};
 export type WorkflowStep = {
   port?: string;
+  replayedFrom?: string;
+  // Set only when the owner failed to save a reservation before dispatch.
+  undispatched?: true;
   recovered?: number;
   inputShape?: string;
   outputShape?: string;
-  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor }[];
+  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor; requested?: WorkflowRequest }[];
   seq: number;
   slug: string;
   version: number;
@@ -37,23 +50,39 @@ type Frame = {
   micros: number;
   node: string;
   step?: WorkflowStep;
+  // A returned value whose transition failed to commit. Never dispatch it again.
+  returned?: string;
+};
+export type WorkflowForgeContext = {
+  event: import("@pwragent/shared/workflow-setup").WorkflowForgeEvent;
+  feedbackRevision?: string;
+  project: string;
+  repository: { host: string; provider: "github" | "gitlab"; owner: string; repo: string };
+  prKey: string;
+  owner: Pick<WorkflowActor, "backend" | "threadId">;
 };
 export type WorkflowRun = {
   id: string;
   actor: WorkflowActor;
-  source?: "manual" | "schedule" | "turn_completed" | "retry";
+  forge?: WorkflowForgeContext;
+  source?: "forge" | "manual" | "schedule" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
+  retryFrom?: "entry" | "failed_step";
+  failedStepRetry?: boolean;
+  requiresIncident?: boolean;
   revision: number;
   frames: Frame[];
   status: WorkflowStep["status"];
   count: number;
   micros: number;
+  completion?: string;
   exit?: string;
   error?: string;
 };
-export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error">
-  & { slug: string; version: number; node: string };
+export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
+  & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
+  & { slug: string; version: number; node: string; activeChild?: { slug: string; version: number; node: string } };
 
 export class StaleWorkflowCheckpoint extends Error {}
 
@@ -71,9 +100,15 @@ type Admission = (step: WorkflowStep, index: number) => void;
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
 type WorkflowOrigin = { runId: string; slug: string; nodeId: string };
 export type WorkflowPorts = {
+  completion?: (run: WorkflowRun) => string | undefined;
+  // Only the publishing host can attest that a terminal write is in flight.
+  publicationStarted?: (node: WorkflowNode) => boolean;
+  // A host-managed sequence may substitute one owner turn across many internal steps.
+  accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; estimatedMicros: number; tokens: number };
   action: (
     node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
-    accepted: (turn: WorkflowActor) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
+    accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
+    reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
@@ -132,6 +167,7 @@ function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin
   if (action.type === "tool") checkWorkflowTool(action.name);
   let micros = 0;
   if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
+  if (action.type === "script" && action.inference === "bounded") micros = 100_000;
   if (action.type === "decision") {
     workflowObject(args, ["decisionId", "name", "input", "inputs", "version"]);
     workflowCheck((args.input !== undefined) !== (args.inputs !== undefined), "decision input");
@@ -148,14 +184,39 @@ async function dispatch(
   signal.throwIfAborted();
   const accounting = step.accounting ??= [];
   const receipt: typeof accounting[number] = { units: 0, measuredMicros: 0, estimatedMicros: micros, tokens: 0 };
-  const value = await ports.action(action, args, signal, (turn) => {
-    receipt.turn = turn;
-    const index = accounting.push(receipt) - 1;
-    admitted(step, index);
-  }, step, origin);
-  if (!receipt.turn) accounting.push(receipt);
+  if (action.type === "script" && action.pin?.revision) receipt.requested = { scriptRevision: action.pin?.revision };
+  if (action.type === "agent_turn" && !action.target) {
+    const { template, selector, backend, model, reasoningEffort } = action;
+    receipt.requested = { template, selector, backend, model, reasoningEffort };
+  }
+  // A timeout can close the step before action() settles. Attach the single
+  // receipt at admission and update it in place as actual costs arrive.
+  let index: number | undefined;
+  const attach = () => index ??= accounting.push(receipt) - 1;
+  let value: unknown;
+  try {
+    value = await ports.action(action, args, signal, (turn, effective) => {
+      if (ports.accounting) Object.assign(receipt, ports.accounting(action), { units: 0 });
+      if (effective && receipt.requested) receipt.requested.effective = effective;
+      receipt.turn = turn;
+      admitted(step, attach());
+    }, step, origin, usage => {
+      Object.assign(receipt, usage);
+      attach();
+    });
+  } catch (error) {
+    // A host may reject an already priced response at its post-call budget gate.
+    const usage = !receipt.turn && ports.accounting?.(action);
+    if (usage && (usage.measuredMicros || usage.tokens)) {
+      Object.assign(receipt, usage, { units: 0 });
+      attach();
+    }
+    throw error;
+  }
+  attach();
   if (action.type !== "decision") {
     receipt.units = 1;
+    if (ports.accounting) Object.assign(receipt, ports.accounting(action));
     return { port: "ok", value };
   }
   Object.assign(receipt, decisionSpend(value, micros));
@@ -202,27 +263,95 @@ async function join(
 export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { id, count, micros, status, exit, error } = run;
   const { slug, version } = run.frames[0]!;
-  return { id, slug, version, count, micros, status, exit, error,
-    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, node: run.frames.at(-1)!.node };
+  const leaf = run.frames.at(-1)!;
+  return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
+    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
+    failedStepRetry: run.failedStepRetry, node: leaf.node,
+    activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
 }
 
 export class WorkflowEngine {
   private readonly graphs = new Map<string, {
     graph: WorkflowGraph;
+    requiresIncident: boolean;
     nodes: Map<string, WorkflowNode>;
     edges: Map<string, WorkflowGraph["edges"][number]>;
   }>();
   private readonly controller = new AbortController();
+  // Only the admitting owner can consume a gate's initial revision. A loaded
+  // checkpoint (even in this process) still needs a compare-and-advance claim.
+  private readonly freshGates = new WeakSet<WorkflowStep>();
 
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
   create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
-    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
+    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
       id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",
     };
     this.store.save(run);
+    return run;
+  }
+
+  private retryPolicy(run: WorkflowRun & { forge?: { event: string } }) {
+    const leaf = run.frames.at(-1)!;
+    const node = this.index(leaf).nodes.get(leaf.node);
+    // The incident owner alone holds the transient checkout and push grant.
+    const incident = run.requiresIncident || run.forge?.event === "merge-conflict"
+      || run.frames.some(f => this.index(f).requiresIncident);
+    // Absence of a turn receipt cannot prove that a dispatch had no effect.
+    // A child reservation is safe only before the first charge in that child.
+    const safe = node && (leaf.step?.undispatched || node.type === "wait" || node.type === "approval" || node.type === "match"
+      || (node.type === "sub_workflow" && leaf.step?.seq === run.count));
+    return {
+      entry: !incident && !leaf.returned && (!leaf.step || safe),
+      step: !incident && run.status === "failed" && run.error !== "recursion" && !!leaf.step && !!(safe || leaf.returned),
+    };
+  }
+
+  retry(source: WorkflowRun, actor: WorkflowActor, from: "entry" | "failed_step"): WorkflowRun {
+    workflowCheck(source.status === "failed" || source.status === "cancelled", "retry status");
+    workflowCheck(actor.backend === source.actor.backend && actor.threadId === source.actor.threadId, "retry owner");
+    const policy = this.retryPolicy(source);
+    workflowCheck(from === "entry" ? policy.entry : from === "failed_step" && source.failedStepRetry && policy.step,
+      "unsafe retry. Check the prior run and its effects.");
+    const run: WorkflowRun = {
+      ...source, id: randomUUID(), revision: 0, actor, source: "retry", retryOf: source.id, retryFrom: from,
+      status: "running", error: undefined, exit: undefined, completion: undefined, failedStepRetry: undefined,
+    };
+    if (from === "entry") {
+      const root = source.frames[0]!;
+      run.frames = [frame(this.index(root).graph, workflowObject(this.store.read(root.input)), this.store, root.setup)];
+      run.count = 0;
+      run.micros = 0;
+      this.store.save(run);
+      return run;
+    }
+
+    // Reuse the existing visit and reservation, including every ancestor's
+    // loop, step and cost budgets. Only an explicit attempt renews deadlines.
+    run.frames = structuredClone(source.frames);
+    const started = this.ports.now();
+    let deadline = Infinity;
+    const steps = run.frames.map((f, index) => {
+      const node = this.index(f).nodes.get(f.node);
+      const step = f.step;
+      workflowCheck(node && step && step.node === f.node && step.slug === f.slug && step.version === f.version,
+        "retry checkpoint");
+      const child = run.frames[index + 1];
+      workflowCheck(!child || (node.type === "sub_workflow" && node.slug === child.slug
+        && node.version === child.version), "retry child");
+      step.started = started;
+      deadline = Math.min(deadline, started + node.timeoutMs);
+      step.deadline = deadline;
+      step.status = node.type === "wait" ? "waiting" : node.type === "approval" ? "approval" : "running";
+      if (f.returned) step.replayedFrom ??= source.id;
+      return step;
+    });
+    run.status = steps.at(-1)!.status;
+    this.store.save(run, ...steps);
+    if (run.status === "waiting" || run.status === "approval") this.freshGates.add(steps.at(-1)!);
     return run;
   }
 
@@ -238,8 +367,12 @@ export class WorkflowEngine {
     const key = f.slug + ":" + f.version;
     if (!this.graphs.has(key)) {
       const graph = this.store.get(f.slug, f.version);
+      const requiresIncident = graph.slug === "pr-merge-conflict-resolution" || graph.nodes.some(node => {
+        const action = node.type === "foreach" ? node.action : node;
+        return action.type === "tool" && (action.name.startsWith("merge_conflict_") || action.name === "merge_pull_request");
+      });
       this.graphs.set(key, {
-        graph, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
+        graph, requiresIncident, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
         edges: new Map(graph.edges.map((edge) => [edge.from + ":" + edge.port, edge])),
       });
     }
@@ -335,6 +468,29 @@ export class WorkflowEngine {
   }
 
   private finish(run: WorkflowRun, result: Result) {
+    const frames = run.frames;
+    // Stage the unwind without changing the durable stack. A storage failure
+    // after a child returned must not turn that child into new work.
+    run.frames = frames.map(f => ({ ...f, step: { ...f.step! } }));
+    delete run.frames.at(-1)!.returned;
+    try {
+      this.advance(run, result);
+    } catch (error) {
+      run.frames = frames;
+      delete run.exit;
+      delete run.completion;
+      if (error instanceof StaleWorkflowCheckpoint) throw error;
+      const leaf = frames.at(-1)!;
+      const node = this.index(leaf).nodes.get(leaf.node)!;
+      // Gates must recheck live evidence and current approval authority.
+      if (node.type !== "wait" && node.type !== "approval" && node.type !== "match") {
+        leaf.returned ??= this.store.write(result);
+      }
+      throw error;
+    }
+  }
+
+  private advance(run: WorkflowRun, result: Result) {
     // A popped child's return value lives only in this stack until the parent
     // consumes it. Commit the entire unwind and its step history together.
     const completed: WorkflowStep[] = [];
@@ -346,10 +502,11 @@ export class WorkflowEngine {
       step.port = result.port;
       step.outputShape = result.value === null ? "port " + result.port : shape(result.value);
       if (edge.to) {
-        f.outputs[f.node] = this.store.write(result.value ?? null);
+        f.outputs = { ...f.outputs, [f.node]: this.store.write(result.value ?? null) };
         f.node = edge.to;
       } else if (run.frames.length === 1) {
         run.exit = edge.exit;
+        if (this.ports.completion) run.completion = this.ports.completion(run);
         run.status = "succeeded";
       } else {
         run.frames.pop();
@@ -376,12 +533,25 @@ export class WorkflowEngine {
         }
         signal.throwIfAborted();
         const f = run.frames.at(-1)!;
-        const { graph, nodes } = this.index(f);
+        const { graph, nodes, requiresIncident } = this.index(f);
+        if (requiresIncident) {
+          // Keep this fence even after a nested owner's frame is popped.
+          run.requiresIncident = true;
+          workflowCheck(!run.retryFrom, "unsafe retry of merge stages");
+        }
         const node = nodes.get(f.node)!;
+        if (f.returned) {
+          workflowCheck(f.step?.replayedFrom && run.retryFrom === "failed_step", "returned step");
+          this.finish(run, this.store.read(f.returned) as Result);
+          continue;
+        }
         // The parent's reservation is durable before the child starts. Once
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
-        if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
+        const undispatched = !f.step || f.step.undispatched;
+        if (!undispatched && node.type !== "approval" && node.type !== "wait" && node.type !== "match" && !beforeChild) {
+          throw new Error("interrupted");
+        }
         const prepared = this.prepare(f, node, run);
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
@@ -404,7 +574,15 @@ export class WorkflowEngine {
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
         }
-        this.store.save(run, f.step);
+        // A retried action must durably clear this proof before it can run.
+        // On a storage failure only a known new reservation may retain it.
+        delete f.step.undispatched;
+        try {
+          if (!this.freshGates.delete(f.step)) this.store.save(run, f.step);
+        } catch (error) {
+          if (undispatched) f.step.undispatched = true;
+          throw error;
+        }
         const remaining = f.step.deadline - this.ports.now();
         if (remaining <= 0) throw new Error("timeout");
         if (node.type === "sub_workflow") {
@@ -417,12 +595,20 @@ export class WorkflowEngine {
         const local = new AbortController();
         const combined = AbortSignal.any([signal, local.signal]);
         try {
+          const execution = this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index));
           const result = await Promise.race([
-            this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index)),
+            execution,
             this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
-          ]);
-          signal.throwIfAborted();
-          if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          ]).catch((error: unknown) => {
+            // After Git has accepted the push, wait for remote verification.
+            // A failed push still rejects. No second execution or checkpoint.
+            if (this.ports.publicationStarted?.(node)) return execution;
+            throw error;
+          });
+          if (!this.ports.publicationStarted?.(node)) {
+            signal.throwIfAborted();
+            if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          }
           run.status = "running";
           this.finish(run, result);
         } catch (error) {
@@ -442,6 +628,7 @@ export class WorkflowEngine {
       delete run.exit;
       run.error = ["maxIterations", "maxStepsPerRun", "maxCostUsd", "recursion", "timeout", "interrupted"].includes(message)
         ? message : "step_failed";
+      if (run.status === "failed" && run.frames.at(-1)?.step && this.retryPolicy(run).step) run.failedStepRetry = true;
       this.store.save(run);
     }
     return workflowSummary(run);

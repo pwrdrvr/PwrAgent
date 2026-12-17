@@ -1,56 +1,79 @@
 import type { FederationActivitySeries } from "@pwragent/shared/contracts/federation";
-import type { FocusEvent, MouseEvent } from "react";
+import type { CSSProperties, FocusEvent, MouseEvent } from "react";
 import { CelestialIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { federationChipName, federationChipTooltip, type FederationInstanceChipModel } from "./FederationInstanceChips";
 import { federationTransportShortTag } from "./federation-transport";
 
-/**
- * Eight places around the sun, clockwise from twelve: the right column top
- * to bottom, then the left column bottom to top. Columns, not an ellipse: on
- * the ellipse a 120px body met both neighbours at six o'clock, while the
- * columns keep a 150px body clear of its neighbours and of the sun. Rows one
- * and four sit nearer the middle so the set still reads as an orbit. Rows
- * are 32px apart, which keeps the 20px-tall bodies outside each other's 24px
- * target-size circle.
- */
-const SLOTS: ReadonlyArray<{ left: string; top: string }> = [
-  { left: "72%", top: "22px" },
-  { left: "79%", top: "54px" },
-  { left: "79%", top: "86px" },
-  { left: "72%", top: "118px" },
-  { left: "28%", top: "118px" },
-  { left: "21%", top: "86px" },
-  { left: "21%", top: "54px" },
-  { left: "28%", top: "22px" },
-];
+/** Most bodies the sky draws; past this the last one says how many it stands for. */
+const MAX_BODIES = 8;
+/** The orbit's centre (px from the top) and radii (% across, px down). */
+const ORBIT_TOP = 66;
+const ORBIT_RX = 18;
+const ORBIT_RY = 50;
+/** Degrees between neighbours on one side, and the widest a side may fan. */
+const SIDE_STEP = 36;
+const SIDE_SPAN = 108;
 
 /**
- * A static picture of the Star Map that is also the popover's instance list:
- * this instance as the sun, every other instance as a body that opens the
- * Star Map at that instance. Connected bodies are outlined in the accent; a
- * body this instance reaches directly carries its transport. It is a doorway,
- * not a render of the map: the real layout needs the thread feed, which the
- * popover does not load. No motion.
+ * Where a body sits on the orbit. Bodies split between the right and left
+ * flanks, never the top or bottom, so every label can run outward from its
+ * planet without crossing the sun, the caption or another label. A flank of
+ * four fans over 108 degrees, which keeps rows 25px apart: outside each
+ * other's 24px target-size circle.
+ */
+export function federationSkyPlace(index: number, count: number): { x: number; y: number; side: "left" | "right" } {
+  const right = Math.ceil(count / 2);
+  const side = index < right ? "right" : "left";
+  const onSide = side === "right" ? right : count - right;
+  const position = side === "right" ? index : index - right;
+  const step = onSide > 1 ? Math.min(SIDE_STEP, SIDE_SPAN / (onSide - 1)) : 0;
+  const degrees = (position - (onSide - 1) / 2) * step;
+  // The left flank runs bottom to top, so the order reads clockwise.
+  const angle = ((side === "right" ? degrees : 180 - degrees) * Math.PI) / 180;
+  return {
+    x: Math.round((50 + ORBIT_RX * Math.cos(angle)) * 100) / 100,
+    y: Math.round(ORBIT_TOP + ORBIT_RY * Math.sin(angle)),
+    side,
+  };
+}
+
+/**
+ * A static picture of the Star Map that is also the popover's list of who is
+ * online: this instance as the sun, every connected instance as a planet on
+ * its orbit that opens the Star Map there. Offline instances are left out,
+ * as they are from the Profiles menu; the caption counts them and the Star
+ * Map itself shows them. It is a doorway, not a render of the map: the real
+ * layout needs the thread feed, which the popover does not load. No motion.
+ *
+ * While this window does not serve Federation (it is off, or another window
+ * holds the lease) nobody reads as online, but that says nothing about the
+ * other machines: the sky says it is not connected and counts them as known.
+ *
+ * A body this instance reaches directly hangs on a solid line from the sun,
+ * a relayed one on a dashed line; the transport itself is in the body's
+ * name and tooltip rather than a tag that would crowd its label.
  */
 export function FederationStarMapPreview(props: {
   chips: FederationInstanceChipModel[];
+  /** False while this window does not serve Federation; every chip then reads offline. */
+  serving?: boolean;
   /** Per-peer physical series, for each body's minute of traffic. */
   peerSeries?: Array<{ peerId: string; series: FederationActivitySeries }>;
   onOpen: () => void;
   onOpenInstance: (instanceId: string) => void;
 }) {
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
-  // Past eight, the last place says how many it stands for. Chips arrive
-  // online first, so a connected instance always gets a place of its own.
-  const bodies = props.chips.length > SLOTS.length ? props.chips.slice(0, SLOTS.length - 1) : props.chips;
-  const hidden = props.chips.slice(bodies.length);
-  const shown = bodies.length + (hidden.length ? 1 : 0);
-  // Fewer than eight spread over the places instead of bunching clockwise.
-  const place = (index: number) => SLOTS[shown >= SLOTS.length ? index : Math.floor((index * SLOTS.length) / shown)];
-  const total = props.chips.length + 1;
-  const online = props.chips.filter((chip) => chip.online).length;
+  const online = props.chips.filter((chip) => chip.online);
+  const serving = props.serving ?? true;
+  const offline = props.chips.length - online.length;
+  const bodies = online.length > MAX_BODIES ? online.slice(0, MAX_BODIES - 1) : online;
+  const hidden = online.slice(bodies.length);
+  const count = bodies.length + (hidden.length ? 1 : 0);
+  const places = Array.from({ length: count }, (_, index) => federationSkyPlace(index, count));
+  const direct = (index: number) => Boolean(bodies[index]?.connection && bodies[index]?.transport);
+  const placeStyle = (index: number): CSSProperties => ({ left: `${places[index].x}%`, top: `${places[index].y}px` });
   const describe = (text: string) => ({
     "aria-describedby": tooltip.visible ? tooltip.tooltipId : undefined,
     onMouseEnter: (event: MouseEvent<HTMLElement>) => tooltip.show(event.currentTarget, text),
@@ -66,6 +89,10 @@ export function FederationStarMapPreview(props: {
         // Empty sky opens the map for a pointer. The keyboard has the button.
         if (!(event.target as Element).closest("button")) props.onOpen();
       }}>
+      <svg aria-hidden="true" className="federation-sky__links">
+        {places.map((place, index) => <line key={index}
+          className={direct(index) ? "federation-sky__link federation-sky__link--direct" : "federation-sky__link"} x1="50%" y1={ORBIT_TOP} x2={`${place.x}%`} y2={place.y} />)}
+      </svg>
       <span aria-hidden="true" className="federation-sky__orbit federation-sky__orbit--inner" />
       <span aria-hidden="true" className="federation-sky__orbit federation-sky__orbit--outer" />
       <span aria-hidden="true" className="federation-sky__sun" />
@@ -74,31 +101,35 @@ export function FederationStarMapPreview(props: {
         // Relay is how everything a client sees arrives, so it says nothing.
         const tag = chip.connection && chip.transport ? chip.transport : undefined;
         return <button type="button" key={chip.instanceId}
-          className={`federation-sky__body${chip.online ? " federation-sky__body--online" : ""}`}
-          style={place(index)}
+          className={`federation-sky__body federation-sky__body--${places[index].side}`}
+          style={placeStyle(index)}
           aria-label={`Open ${federationChipName(chip, tag ? federationTransportShortTag(tag) : "")} on the Star Map`}
           {...describe(federationChipTooltip(chip, minute, "Click to open on the Star Map"))}
           onClick={() => { tooltip.hide(); props.onOpenInstance(chip.instanceId); }}>
-          {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
-          <span className="federation-sky__host">{chip.host}</span>{" "}
-          {chip.profileName ? <><span className="federation-sky__profile">{chip.profileName}</span>{" "}</> : null}
-          {tag ? <span className={`federation-chip__tag federation-chip__tag--${tag.toLowerCase().replace(/ /g, "-")}`}>
-            {federationTransportShortTag(tag)}</span> : null}
-          {chip.online ? null : <span aria-hidden="true" className="federation-chip__offline" />}
+          <span aria-hidden="true" className="federation-sky__planet">
+            {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
+          </span>
+          <span className="federation-sky__name">
+            <span className="federation-sky__host">{chip.host}</span>{" "}
+            {chip.profileName ? <><span className="federation-sky__profile">{chip.profileName}</span>{" "}</> : null}
+          </span>
         </button>;
       })}
-      {hidden.length ? <button type="button" className="federation-sky__body federation-sky__body--more"
-        style={place(bodies.length)}
+      {hidden.length ? <button type="button"
+        className={`federation-sky__body federation-sky__body--more federation-sky__body--${places[bodies.length].side}`}
+        style={placeStyle(bodies.length)}
         aria-label={`${hidden.length} more instances; open the Star Map`}
         {...describe(hidden.map((chip) => chip.label).join("\n"))}
         onClick={() => { tooltip.hide(); props.onOpen(); }}>
-        +{hidden.length} more
+        <span aria-hidden="true" className="federation-sky__planet" />
+        <span className="federation-sky__name">+{hidden.length} more</span>
       </button> : null}
-      {props.chips.length ? null : <span className="federation-sky__alone">No other instances yet</span>}
+      {online.length ? null : <span className="federation-sky__alone">
+        {!serving ? "Not connected" : props.chips.length ? "No other instances online" : "No other instances yet"}</span>}
       <span className="federation-sky__caption">
         <span className="federation-sky__label"><strong>Star Map</strong>
-          {` · ${total} ${total === 1 ? "instance" : "instances"}`}
-          {props.chips.length ? ` · ${online || "none"} connected` : null}</span>
+          {online.length ? ` · ${online.length} online` : null}
+          {offline ? ` · ${offline} ${serving ? "offline" : "known"}` : null}</span>
         {/* Not "Open Star Map": that is the header trigger's name, and a
             spoken or substring match on it must not land here instead. */}
         <button type="button" className="federation-sky__cta" onClick={props.onOpen}>

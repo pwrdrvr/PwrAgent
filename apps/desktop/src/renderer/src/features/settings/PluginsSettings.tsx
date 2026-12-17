@@ -70,10 +70,13 @@ import { AtlassianEndpointNotice } from "./AtlassianEndpointNotice";
 import {
   McpAddServerCard,
   connectionsAtAddress,
+  indexRemoteConnectionsByAddress,
   suggestDistinctConnectionName,
   type McpAddPrefill,
   type McpAddRequest,
 } from "./McpAddServerCard";
+import { McpConnectionAccessLine } from "./McpConnectionAccessLine";
+import { suggestDiscoveredConnectionRename } from "./mcp-connection-rename";
 import { McpServerIconBadge } from "./McpServerIconBadge";
 import { McpSignInPanel } from "./McpSignInPanel";
 import {
@@ -1674,6 +1677,27 @@ export function PluginsSettings(props: {
     setGithubInspecting(false);
   };
 
+  /**
+   * Take the name a connection's server gave itself. Only the name changes:
+   * the id, credentials, thread selections and the name agents see stay.
+   */
+  const renameConnection = async (connection: McpConnectionStatus, displayName: string) => {
+    if (connectionPending || !props.desktopApi?.updateMcpConnection) return;
+    setConnectionPending({ kind: "update", connectionId: connection.id });
+    try {
+      await props.desktopApi.updateMcpConnection({ connectionId: connection.id, displayName });
+      await loadConnections();
+      setConnectionNotice({ kind: "success", text: `${connection.displayName} is now ${displayName}.` });
+    } catch (error) {
+      setConnectionNotice({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setConnectionPending(undefined);
+    }
+  };
+
   const saveConnectionEdit = async () => {
     const draft = connectionEdit;
     if (!draft || connectionPending || !props.desktopApi?.updateMcpConnection) {
@@ -1981,6 +2005,9 @@ export function PluginsSettings(props: {
         ? `Waiting for ${pendingAction.name}.`
         : undefined;
 
+  // Built once per list so each row's rename suggestion looks up its address
+  // instead of parsing every connection's.
+  const connectionsByAddress = useMemo(() => indexRemoteConnectionsByAddress(connections), [connections]);
   const renderConnectionRow = (
     connection: McpConnectionStatus,
     options: { onSetUpStarted?: () => () => void } = {},
@@ -1993,6 +2020,7 @@ export function PluginsSettings(props: {
       authorizing={authorizing.has(connection.id)}
       busy={connectionPending?.connectionId === connection.id}
       connection={connection}
+      connectionsByAddress={connectionsByAddress}
       desktopApi={props.desktopApi}
       disabled={Boolean(connectionPending)}
       gatewayEnabled={gatewayEnabled}
@@ -2038,6 +2066,11 @@ export function PluginsSettings(props: {
           : undefined
       }
       onChanged={loadConnections}
+      onRename={
+        props.desktopApi?.updateMcpConnection
+          ? (displayName) => void renameConnection(connection, displayName)
+          : undefined
+      }
       onDisconnect={() => void disconnectConnection(connection)}
       onAddAnotherAccount={
         connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl) && props.desktopApi?.createMcpConnection
@@ -3386,6 +3419,8 @@ function useManagedConnectionTools(params: {
   inventory: ManagedMcpToolInventory | undefined;
   test: () => void;
   testResult?: ManagedConnectionTestResult;
+  /** Re-read, calling the server's access report even if approval would ask. */
+  checkAccess: () => void;
 } {
   const { connectionId, identity, listable, signIns, onFailure, autoRead = true } = params;
   const list = params.desktopApi?.listMcpConnectionTools;
@@ -3400,7 +3435,7 @@ function useManagedConnectionTools(params: {
   // read after a sign-in skips that cache; later re-reads use it again.
   const readSignIns = useRef(signIns);
 
-  const read = useCallback(async (refresh: boolean, testing = false): Promise<void> => {
+  const read = useCallback(async (refresh: boolean, testing = false, readAccess = false): Promise<void> => {
     if (!list) return;
     const sequence = latestRead.current + 1;
     latestRead.current = sequence;
@@ -3411,6 +3446,7 @@ function useManagedConnectionTools(params: {
       const response = await list({
         connectionId,
         ...(refresh ? { refresh: true } : {}),
+        ...(readAccess ? { readAccess: true } : {}),
       });
       if (latestRead.current !== sequence) return;
       setInventory({
@@ -3418,6 +3454,8 @@ function useManagedConnectionTools(params: {
         tools: response.tools,
         ...(response.skillCount ? { skillCount: response.skillCount } : {}),
         fetchedAt: response.fetchedAt,
+        ...(response.serverName ? { serverName: response.serverName } : {}),
+        ...(response.access ? { access: response.access } : {}),
       });
       if (testing) setTestResult({ status: "passed", elapsedMs: performance.now() - startedAt, toolCount: response.tools.length });
     } catch (cause) {
@@ -3451,6 +3489,9 @@ function useManagedConnectionTools(params: {
     testResult,
     test: () => {
       void read(true, true);
+    },
+    checkAccess: () => {
+      void read(true, false, true);
     },
   };
 }
@@ -3494,11 +3535,15 @@ function ManagedMcpConnectionRow(props: {
   authorizing: boolean;
   busy: boolean;
   connection: McpConnectionStatus;
+  /** Every remote connection by address, so a suggested name stays distinct there. */
+  connectionsByAddress: ReadonlyMap<string, readonly McpConnectionStatus[]>;
   desktopApi?: DesktopApi;
   disabled: boolean;
   gatewayEnabled: boolean;
   /** Completed sign-ins for this connection in this pane. */
   signIns: number;
+  /** Rename only, keeping the connection's id, credentials and selections. */
+  onRename?: (displayName: string) => void;
   /**
    * A Suggested row only: the operator started setting it up here, so the
    * pane follows the row when it moves up into Installed. Returns the undo
@@ -3575,20 +3620,45 @@ function ManagedMcpConnectionRow(props: {
   }, [searchOpensDrawer]);
   const listable = setup.state === "ready" || (setup.state === "parked" && connection.configured
     && connection.state !== "disconnected" && connection.state !== "reauthorization_required");
-  const { inventory: fetchedInventory, test: testConnection, testResult } = useManagedConnectionTools({
+  // The owner moves `discovery.revision` whenever what this connection
+  // reaches may have changed -- a sign-in or reauthorization from any window
+  // or agent, a disconnect, a new address -- even when the tool names and
+  // count stay the same. A remote row that hears it needs no sign-in count;
+  // local apps and older owners still rely on it.
+  const catalogRevision = connection.discovery?.revision;
+  const followsRevision = connection.kind === "remote" && catalogRevision !== undefined;
+  // Whether the owner reads the access report unasked follows the switch and
+  // Tool approval; it drops an old report when they change, so read again.
+  const accessSettings = [
+    connection.enabled,
+    connection.toolApproval ?? "auto",
+    ...(connection.projectToolApprovals ?? []).map((entry) => `${entry.repository}=${entry.toolApproval}`),
+  ].join("\n");
+  const {
+    inventory: fetchedInventory,
+    test: testConnection,
+    testResult,
+    checkAccess,
+  } = useManagedConnectionTools({
     connectionId: connection.id,
     desktopApi: props.desktopApi,
     // IPC token edits keep the URL and configured state, but update the
     // connection revision. Retire old tests and in-flight reads on save.
-    identity: `${connection.serverUrl}\n${connection.configured}${ipc ? `\n${connection.updatedAt}` : ""}`,
+    identity: `${connection.serverUrl}\n${connection.configured}${ipc ? `\n${connection.updatedAt}` : ""}${catalogRevision === undefined ? "" : `\n${catalogRevision}`}\n${accessSettings}`,
     listable,
     // Opening a session can consume a ticket approved in the native app.
     // Only an explicit test or a selected thread may do that for IPC.
     autoRead: !ipc,
-    signIns: props.signIns,
+    signIns: followsRevision ? 0 : props.signIns,
     onFailure: refreshStatus,
   });
   const inventory = reconcileManagedMcpInventory(fetchedInventory, connection.discovery);
+  const discoveredServerName = inventory?.status === "loaded" ? inventory.serverName : undefined;
+  const renameSuggestion = suggestDiscoveredConnectionRename(
+    connection,
+    discoveredServerName,
+    props.connectionsByAddress,
+  );
   const health = readManagedMcpConnectionHealth(setup, inventory);
   const auth = describeMcpConnectionAuth(connection);
   // An app that is missing or not running has nothing to sign in to yet: its
@@ -4157,13 +4227,37 @@ function ManagedMcpConnectionRow(props: {
           ) : linearPasteImagesItem ? (
             <div className="settings-mcp-row__policy">{linearPasteImagesItem}</div>
           ) : null}
+          {renameSuggestion && props.onRename ? (
+            <p className="settings-mcp-row__rename">
+              <span className="settings-mcp-row__policy-hint">
+                {`This server calls itself ${discoveredServerName}. Renaming keeps its sign-in and thread selections.`}
+              </span>
+              <button
+                className="button button--secondary"
+                disabled={disabled}
+                type="button"
+                onClick={() => props.onRename?.(renameSuggestion)}
+              >
+                {`Rename to ${renameSuggestion}`}
+              </button>
+            </p>
+          ) : null}
           {inventory?.status === "loaded" ? (
-            <McpInventoryLine
-              className="settings-mcp-row__tools"
-              label="Tools"
-              previewLimit={TOOL_PREVIEW_LIMIT}
-              values={inventory.tools}
-            />
+            <>
+              <McpInventoryLine
+                className="settings-mcp-row__tools"
+                label="Tools"
+                previewLimit={TOOL_PREVIEW_LIMIT}
+                values={inventory.tools}
+              />
+              {inventory.access ? (
+                <McpConnectionAccessLine
+                  access={inventory.access}
+                  disabled={disabled || !props.gatewayEnabled}
+                  onCheck={checkAccess}
+                />
+              ) : null}
+            </>
           ) : (
             <p className="settings-mcp-row__drawer-note">
               {!listable

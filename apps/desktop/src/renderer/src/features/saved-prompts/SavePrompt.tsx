@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useId, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import type { PromptVariable } from "@pwragent/shared/prompt-template";
 import {
   SAVED_PROMPT_DESCRIPTION_MAX_LENGTH,
   SAVED_PROMPT_NAME_MAX_LENGTH,
@@ -11,6 +12,8 @@ import { Select } from "../../components/Select";
 import { BookmarkIcon } from "../../icons/BookmarkIcon";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
+import { PromptPreview, PromptVariablesEditor } from "./PromptVariablesEditor";
+import { variableDrafts, variablesFromDrafts } from "./prompt-variables";
 
 export type SavePromptApi = Required<Pick<DesktopApi, "listSavedPrompts" | "saveSavedPrompt">>
   & Pick<DesktopApi, "deleteSavedPrompt">;
@@ -106,6 +109,16 @@ export function SavePromptDialog(props: {
   text: string;
   /** The prompt being edited; absent saves a new one. */
   editing?: SavedPrompt;
+  /** A new prompt's starting name, description and variables, as from a stock prompt. */
+  name?: string;
+  description?: string;
+  variables?: readonly PromptVariable[];
+  /**
+   * Saves your replacement for the stock prompt of this name: the name is
+   * fixed and it is offered in every project, the only place an override
+   * counts.
+   */
+  stockOverride?: string;
   onClose: () => void;
   onSaved?: (prompt: SavedPrompt) => void;
 }) {
@@ -115,11 +128,17 @@ export function SavePromptDialog(props: {
   const scopeId = useId();
   const bodyId = useId();
   const { editing } = props;
-  const [name, setName] = useState(() => editing?.name ?? suggestSavedPromptName(props.text));
-  const [description, setDescription] = useState(editing?.description ?? "");
+  const { stockOverride } = props;
+  const [name, setName] = useState(() =>
+    stockOverride ?? editing?.name ?? props.name ?? suggestSavedPromptName(props.text));
+  const [description, setDescription] = useState(editing?.description ?? props.description ?? "");
   const [scope, setScope] = useState<string>(() =>
-    editing ? editing.projectPath ?? EVERYWHERE : props.projects[0]?.path ?? EVERYWHERE);
+    stockOverride
+      ? EVERYWHERE
+      : editing ? editing.projectPath ?? EVERYWHERE : props.projects[0]?.path ?? EVERYWHERE);
   const [body, setBody] = useState(props.text);
+  const [drafts, setDrafts] = useState(() => variableDrafts(editing?.variables ?? props.variables));
+  const checked = useMemo(() => variablesFromDrafts(drafts), [drafts]);
   // Undefined until listed: saving earlier would skip the same-name check.
   const [existing, setExisting] = useState<SavedPrompt[]>();
   const [busy, setBusy] = useState(false);
@@ -148,23 +167,25 @@ export function SavePromptDialog(props: {
     && prompt.id !== editing?.id
     && prompt.name === slug
     && sameSavedPromptProject(prompt.projectPath, targetProject));
-  // Editing into another prompt's name deletes that one after saving.
-  const blocked = Boolean(editing && replacing && !props.desktopApi.deleteSavedPrompt);
+  const staleStock = Boolean(stockOverride && !editing && replacing);
+  const blocked = staleStock || Boolean(editing && replacing && (!editing.version || !replacing.version));
 
   const save = async () => {
-    if (!slug || !body.trim() || blocked || !existing) return;
+    if (!slug || !body.trim() || blocked || !existing || checked.error) return;
     setBusy(true);
     setError(undefined);
     try {
+      const expectedVersion = (editing ?? replacing)?.version ?? (stockOverride && !editing ? "new" : undefined);
       const saved = await props.desktopApi.saveSavedPrompt({
+        ...(expectedVersion ? { expectedVersion } : {}),
+        ...(editing && replacing?.version ? { replace: { id: replacing.id, expectedVersion: replacing.version } } : {}),
         name: slug,
-        ...(editing?.variables ? { variables: editing.variables } : {}),
+        ...(checked.variables.length ? { variables: checked.variables } : {}),
         body,
         ...(description.trim() ? { description } : {}),
         ...(targetProject ? { projectPath: targetProject } : {}),
         ...(editing ? { id: editing.id } : replacing ? { id: replacing.id } : {}),
       });
-      if (editing && replacing) await props.desktopApi.deleteSavedPrompt?.({ id: replacing.id });
       props.onSaved?.(saved);
       props.onClose();
     } catch (cause) {
@@ -184,7 +205,14 @@ export function SavePromptDialog(props: {
         aria-labelledby={headingId}
         tabIndex={-1}
       >
-        <h2 id={headingId}>{editing ? `Edit /${editing.name}` : "Save as prompt"}</h2>
+        <h2 id={headingId}>
+          {editing
+            ? `Edit /${editing.name}`
+            : stockOverride ? `Customize /${stockOverride}` : props.name ? "New prompt" : "Save as prompt"}
+        </h2>
+        {editing?.version ? (
+          <p className="settings-row__description">Editing revision {editing.version.slice(0, 10)}</p>
+        ) : null}
         <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <label className="save-prompt-dialog__field" htmlFor={nameId}>
             <span>Name</span>
@@ -194,19 +222,22 @@ export function SavePromptDialog(props: {
               className="settings-input"
               disabled={busy}
               maxLength={SAVED_PROMPT_NAME_MAX_LENGTH * 2}
+              readOnly={Boolean(stockOverride)}
               required
               value={name}
               onChange={(event) => setName(event.target.value)}
             />
           </label>
           <p className="save-prompt-dialog__hint" id={`${nameId}-hint`}>
-            {!slug
-              ? "Use at least one letter or digit."
-              : blocked
-                ? `You already have /${slug} there. Choose another name.`
-                : replacing
-                  ? `Replaces your saved /${slug}.`
-                  : `Type /${slug} in the composer, or / then → to browse your prompts.`}
+            {stockOverride
+              ? `Forge workflows run your /${stockOverride} in place of the stock prompt. Delete it to restore stock.`
+              : !slug
+                ? "Use at least one letter or digit."
+                : blocked
+                  ? `You already have /${slug} there. Choose another name.`
+                  : replacing
+                    ? `Replaces your saved /${slug}.`
+                    : `Type /${slug} in the composer, or / then → to browse your prompts.`}
           </p>
           <label className="save-prompt-dialog__field" htmlFor={descriptionId}>
             <span>Description</span>
@@ -225,7 +256,7 @@ export function SavePromptDialog(props: {
             <Select<string>
               id={scopeId}
               className="settings-select"
-              disabled={busy || projects.length === 0}
+              disabled={busy || projects.length === 0 || Boolean(stockOverride)}
               value={scope}
               options={[
                 ...projects.map((project) => ({
@@ -250,13 +281,28 @@ export function SavePromptDialog(props: {
             />
           </label>
           <p className="save-prompt-dialog__hint" id={`${bodyId}-hint`}>
-            Write {"{{name}}"} for a field to fill in. Picking the prompt selects the first; Tab moves to the next.
+            Write {"{{name}}"} for a field to fill in. Picking the prompt selects the first field. Press Tab for the next one.
           </p>
+          <PromptVariablesEditor
+            body={body}
+            disabled={busy}
+            drafts={drafts}
+            error={checked.error}
+            onChange={setDrafts}
+          />
+          {checked.error ? null : <PromptPreview body={body} variables={checked.variables} />}
+          {staleStock ? (
+            <p className="settings-row__error" role="alert">This prompt is already customized. Reopen Saved Prompts to edit the latest version.</p>
+          ) : null}
           {error ? <p className="settings-row__error" role="alert">{error}</p> : null}
           <div className="settings-confirm-dialog__actions">
             <button className="button button--secondary" disabled={busy} type="button" onClick={props.onClose}>Cancel</button>
-            <button className="button button--primary" disabled={busy || blocked || !existing || !slug || !body.trim()} type="submit">
-              {editing ? "Save changes" : replacing ? "Replace prompt" : "Save prompt"}
+            <button
+              className="button button--primary"
+              disabled={busy || blocked || !existing || !slug || !body.trim() || Boolean(checked.error)}
+              type="submit"
+            >
+              {editing ? "Save changes" : stockOverride ? "Save override" : replacing ? "Replace prompt" : "Save prompt"}
             </button>
           </div>
         </form>

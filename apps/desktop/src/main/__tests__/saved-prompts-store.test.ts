@@ -1,8 +1,10 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lock } from "proper-lockfile";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  deleteSavedPrompt,
   listSavedPrompts,
   parseSavedPromptSaveRequest,
   parseSavedPromptsListRequest,
@@ -25,6 +27,45 @@ afterEach(async () => {
 });
 
 describe("saved prompts on disk", () => {
+  it("validates the destination revision before moving either prompt", async () => {
+    const source = await saveSavedPrompt({ directory, request: { name: "src", body: "a" } });
+    const target = await saveSavedPrompt({ directory, request: { name: "dst", body: "b" } });
+    const move = (version: string) => saveSavedPrompt({ directory, request: parseSavedPromptSaveRequest({
+      id: source.id, expectedVersion: source.version, name: "dst", body: "moved",
+      replace: { id: target.id, expectedVersion: version },
+    }) });
+    const newer = await saveSavedPrompt({ directory, request: { id: target.id, name: "dst", body: "c" } });
+    await expect(move(target.version!)).rejects.toThrow(/changed/);
+    const read = async () => (await listSavedPrompts({ directory, request: {} })).prompts.map(p => p.body.trim()).sort();
+    expect(await read()).toEqual(["a", "c"]);
+    await expect(move(newer.version!)).resolves.toMatchObject({ id: target.id });
+    expect(await read()).toEqual(["moved"]);
+    expect(await readdir(directory)).toEqual(["dst.md"]);
+  });
+
+  it("keeps a guarded rename from overwriting a destination created since listing", async () => {
+    const source = await saveSavedPrompt({ directory, request: { name: "src", body: "a" } });
+    await saveSavedPrompt({ directory, request: { name: "dst", body: "b" } });
+    await expect(saveSavedPrompt({ directory, request: {
+      id: source.id, name: "dst", body: "moved", expectedVersion: source.version,
+    } })).rejects.toThrow(/changed/);
+    expect((await readdir(directory)).sort()).toEqual(["dst.md", "src.md"]);
+  });
+
+  it("does not check or publish competing changes while a peer holds the prompt directory", async () => {
+    const saved = await saveSavedPrompt({ directory, request: { name: "doc", body: "one" } });
+    const request = { id: saved.id, expectedVersion: saved.version };
+    const release = await lock(directory);
+    try {
+      await expect(saveSavedPrompt({ directory, request: { ...request, name: "doc", body: "two" } }))
+        .rejects.toThrow(/busy/);
+      await expect(deleteSavedPrompt({ directory, request })).rejects.toThrow(/busy/);
+    } finally {
+      await release();
+    }
+    await expect(deleteSavedPrompt({ directory, request })).resolves.toBeUndefined();
+  });
+
   it("lists nothing before the first save", async () => {
     expect(await listSavedPrompts({ directory, request: { projectPath: project } })).toEqual({ prompts: [] });
   });
@@ -41,6 +82,15 @@ describe("saved prompts on disk", () => {
     expect(here.prompts.map((prompt) => prompt.id)).toEqual([saved.id]);
     const elsewhere = await listSavedPrompts({ directory, request: { projectPath: path.join(testRoot, "other") } });
     expect(elsewhere.prompts).toEqual([]);
+  });
+
+  it("rejects a stale desktop edit after an external change without losing the new text", async () => {
+    const request = { name: "resolve", body: "first" };
+    const saved = await saveSavedPrompt({ directory, request });
+    await writeFile(saved.filePath, "other");
+    const edit = parseSavedPromptSaveRequest({ ...request, id: saved.id, expectedVersion: saved.version });
+    await expect(saveSavedPrompt({ directory, request: edit })).rejects.toThrow(/changed/);
+    expect(await readFile(saved.filePath, "utf8")).toBe("other");
   });
 
   it("gives a second prompt with the same name its own file", async () => {

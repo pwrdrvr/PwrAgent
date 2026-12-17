@@ -226,6 +226,7 @@ import type { CodexUpdateTarget } from "../../shared/codex-user-update";
 import path from "node:path";
 import {
   DEFAULT_BACKGROUND_PR_POLLING,
+  DEFAULT_MERGE_CONFLICT_WORKFLOW,
   DEFAULT_PR_AUTO_DISPATCH_ALLOWED,
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
@@ -2205,6 +2206,7 @@ export class DesktopSettingsService {
           config.git?.defaultPrAutoDispatchEnabled,
           DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS,
         ),
+        mergeConflictWorkflow: config.git?.mergeConflictWorkflow ?? DEFAULT_MERGE_CONFLICT_WORKFLOW,
         watchMergeBuilds: this.resolveConfigBoolean(
           config.git?.watchMergeBuilds,
           DEFAULT_WATCH_MERGE_BUILDS,
@@ -3119,6 +3121,10 @@ export class DesktopSettingsService {
       this.configStore.read("git")?.watchMergeBuilds,
       DEFAULT_WATCH_MERGE_BUILDS,
     ).value;
+  }
+
+  resolveMergeConflictWorkflow() {
+    return this.configStore.read("git")?.mergeConflictWorkflow ?? DEFAULT_MERGE_CONFLICT_WORKFLOW;
   }
 
   resolveDefaultPrAutoDispatchEnabled(): boolean {

@@ -280,6 +280,7 @@ import {
   type WorkspaceRecoveryOutcome,
 } from "../workspace-recovery/MissingWorktreeCard";
 import { ArchivedThreadCard } from "../workspace-recovery/ArchivedThreadCard";
+import { useClaudeSessionRecovery } from "../workspace-recovery/useClaudeSessionRecovery";
 import { HibernatedCheckoutCard } from "../workspace-recovery/HibernatedCheckoutCard";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 
@@ -3313,6 +3314,7 @@ export function ThreadView(props: ThreadViewProps) {
         };
   const { workspaceRecoverySlot, composerReplacedByRecovery } = useWorkspaceRecovery({
     props, selectedThread, selectedThreadKey, threadView,
+    adoptedComposer: Boolean(nextSlotLineage.adoptedThreadScope),
   });
   // ThreadView's one composer: the launchpad's centred column, or a flex item
   // of the thread's `.thread-view__primary` (the thread slot is
@@ -4551,11 +4553,12 @@ function LaunchpadConnectionTiles({ view, launchpad, onOpenSettings: openSetting
   );
 }
 
-function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, threadView }: {
+function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, threadView, adoptedComposer }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
   selectedThreadKey: string | undefined;
   threadView: boolean;
+  adoptedComposer: boolean;
 }) {
   // A thread whose worktree folder is gone gets the recovery card in the
   // composer's place. During a live turn the composer stays, so Stop is
@@ -4581,7 +4584,13 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
     ? selectedThread?.workspaceHibernated
     : undefined;
   const missingWorkspaceTurnActive = Boolean(props.activeTurnId);
-  const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace) && !missingWorkspaceTurnActive;
+  const owner = selectedThread?.federation?.ref.target ?? props.activeFederationTarget ?? readRendererFederationTarget();
+  const claudeRecovery = useClaudeSessionRecovery(
+    threadView && !adoptedComposer && selectedThread?.source === "claude" && owner?.scope !== "remote"
+      && !archivedThread && !missingWorkspace && !selectedThread.lock ? selectedThread.id : undefined,
+    props.desktopApi,
+  );
+  const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace ?? claudeRecovery) && !missingWorkspaceTurnActive;
   const workspaceRecoverySlot = archivedThread && selectedThreadKey ? (
     <ArchivedThreadCard
       key={selectedThreadKey}
@@ -4617,7 +4626,7 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
         : undefined}
       onRecovered={(outcome) => setWorkspaceRecovery({ threadKey: selectedThreadKey, outcome })}
     />
-  ) : hibernatedWorkspace && selectedThreadKey ? (
+  ) : claudeRecovery && !missingWorkspaceTurnActive ? claudeRecovery : hibernatedWorkspace && selectedThreadKey ? (
     <HibernatedCheckoutCard
       key={`${selectedThreadKey}:${hibernatedWorkspace.worktreePath}`}
       workspace={hibernatedWorkspace}

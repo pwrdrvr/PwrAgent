@@ -25,6 +25,7 @@ const graph = {
         label: { type: "string" }, description: { type: "string" }, required: { type: "boolean" },
         default: { type: ["string", "number", "boolean"] }, min: { type: "number" }, max: { type: "number" },
         choices: { type: "array", items: { type: "string" } },
+        format: { type: "string", enum: ["prompt", "selector"] },
       } } },
     nodes: { type: "array", items: node },
     edges: { type: "array", items: { type: "object", additionalProperties: false,
@@ -43,7 +44,9 @@ const operations = {
     slug, version, newSlug: slug, newId: slug,
   }, ["slug", "version", "newSlug", "newId"]],
   workflow_versions: ["List published graph version numbers, newest first.", { slug }, ["slug"]],
-  workflow_setup: ["Read schema, revision, trigger availability and effective Agent setup. Supply revision from read for other actions. Preview and validate never write. Patch values by key (null clears), reset clears setup and binding. Bind one trigger with {kind:'schedule',schedule:{kind:'interval',every:5,unit:'minutes'},enabled:true,input:{}} or {kind:'turn_completed',turnId,enabled,input} for one local completion. Disable with enabled:false. Use only opaque references, never credentials.", {
+  workflow_setup: ["Read schema, revision, trigger availability and effective Agent setup. Supply revision from read for other actions. Preview and validate never write. Patch values by key (null clears), reset clears setup and binding. Bind one trigger with {kind:'schedule',schedule:{kind:'interval',every:5,unit:'minutes'},enabled:true,input:{}} or {kind:'turn_completed',turnId,enabled,input} for one local completion. Disable with enabled:false. Use only opaque references, never credentials. "
+    + "Preview then bind {kind:'forge',enabled:true,event:'pr-review',scope:'only',projects:['/repo'],input:{}} as a Full Access Agent. Events: merge-conflict, ci-failure, pr-review, pr-merged. Use exact project paths. One profile default per event (all with [] or except with paths). Only overrides it for listed projects. Forge supplies declared number, prKey, url, headSha, baseRefName, baseSha, project, branch, kind, commentId and continuation inputs. Provide remaining inputs. Bind latestVersion with values to replace priorForge. Stock graphs bind directly, use workflow_copy to edit. "
+    + "The linked Agent needs the corresponding prompt and routing tool grants. Inspect prompts with prompt_template_list, prompt_template_get and prompt_template_preview. Use routing_rule_list for rules and stockSelectors, then routing_rule_test to preview routing.", {
     slug, version, action: { type: "string", enum: ["read", "preview", "validate", "patch", "reset", "bind"] },
     revision: { type: "integer", minimum: 0 }, values: data, binding: data,
   }, ["slug", "version", "action"]],
@@ -56,12 +59,17 @@ const operations = {
   workflow_runs: ["List this thread's recent runs. Include runId for the last 100 step checkpoints. Filter by slug.", { runId, slug,
     baseline: { type: "string", enum: ["smol", "regular", "smart", "ultra"] } }, []],
   workflow_cancel: ["Cancel this thread's active workflow and abort pending work.", { runId }, ["runId"]],
-  workflow_retry: ["Start a new run from entry using a failed or cancelled run's version and inputs. Earlier effects may repeat.", { runId }, ["runId"]],
+  workflow_retry: ["Start a new attempt using the pinned version and inputs. Default entry reruns a failed or cancelled run from the beginning and may repeat earlier effects. Use failed_step only when workflow_runs shows failedStepRetry. Unsafe effects can prevent retry.", {
+    runId, from: { type: "string", enum: ["entry", "failed_step"] },
+  }, ["runId"]],
 } as const;
 
 export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
   workflowObject(args, Object.keys(operations[name][1]));
   for (const key of operations[name][2]) if (!Object.hasOwn(args, key)) throw new Error("Missing " + key);
+  if (name === "workflow_retry" && args.from !== undefined && args.from !== "entry" && args.from !== "failed_step") {
+    throw new Error("Invalid workflow retry starting point");
+  }
   if (args.runId !== undefined && (typeof args.runId !== "string" || !/^[a-f0-9-]{36}$/.test(args.runId))) {
     throw new Error("Invalid run ID");
   }

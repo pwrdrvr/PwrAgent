@@ -1,15 +1,18 @@
+import { factoryPrompt } from "./factory-prompts";
+import { isSavedPromptName } from "./saved-prompts";
+import { parseTurnRouteContext } from "./turn-routing";
 import { validateSetupSchema, type WorkflowPin, type WorkflowSchema } from "./workflow-setup";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import { isAppServerBackendKind } from "./contracts/navigation";
 
 export type WorkflowData = Record<string, unknown>;
 export type WorkflowAction =
-  | { type: "script"; slug: string; pin?: WorkflowPin; args?: WorkflowData }
+  | { type: "script"; slug: string; pin?: WorkflowPin; inference?: "bounded"; args?: WorkflowData }
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
   | ({ type: "agent_turn"; template: string; vars?: WorkflowData; costUsd: number } & (
       | { target: { agent: string }; backend?: never; model?: never; reasoningEffort?: never; role?: never }
-      | { target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string }
+      | { target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string; selector?: string; serviceTier?: string }
     ));
 
 export type WorkflowNode = { id: string; timeoutMs: number } & (
@@ -36,7 +39,7 @@ export type WorkflowGraph = {
 // Validate again when preparing a stored graph. Older versions may have
 // admitted a tool that now needs a dedicated, metered action.
 export function checkWorkflowTool(name: string) {
-  workflowCheck(!/^(workflow_|script_run$|decisions_invoke$|assigned_agent_dispatch$)/.test(name), "recursive or metered tool");
+  workflowCheck(!/^(workflow_|script_run$|decisions_invoke$|assigned_agent_dispatch$|handoff_task$)/.test(name), "recursive or metered tool");
 }
 
 export function workflowCheck(condition: unknown, reason: string): asserts condition {
@@ -84,7 +87,7 @@ function ports(raw: unknown, actionOnly = false): string[] {
   if (n.args !== undefined) workflowObject(n.args);
   switch (n.type) {
     case "script":
-      fields("slug", "args", "pin");
+      fields("slug", "args", "pin", "inference");
       if (n.pin !== undefined) {
         const pin = workflowObject(n.pin, ["revision", "sourceHash", "version", "scope"]);
         if (pin.version !== undefined) workflowNumber(pin.version);
@@ -94,6 +97,7 @@ function ports(raw: unknown, actionOnly = false): string[] {
           workflowCheck(typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash), "script revision");
         }
       }
+      if (n.inference !== undefined) workflowCheck(n.inference === "bounded" && n.pin, "pinned inference script");
       workflowKey(n.slug);
       break;
     case "tool":
@@ -112,12 +116,19 @@ function ports(raw: unknown, actionOnly = false): string[] {
       return n.ports.map(workflowKey);
     }
     case "agent_turn":
-      label(n.template);
+      workflowCheck(typeof n.template === "string" && (isSavedPromptName(n.template) || factoryPrompt(n.template)),
+        "prompt template name");
       if (n.target !== undefined) {
         fields("template", "target", "vars", "costUsd");
         workflowKey(workflowObject(n.target, ["agent"]).agent);
       } else {
-        fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd");
+        fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd", "selector", "serviceTier");
+        // Immutable pre-selector graphs use a display label for the role.
+        // Keep those labels readable even when they aren't routing tokens.
+        if (n.selector !== undefined) {
+          parseTurnRouteContext({ backend: n.backend, role: n.role, selector: n.selector });
+        }
+        if (n.serviceTier !== undefined) label(n.serviceTier);
         workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
         for (const field of [n.model, n.reasoningEffort, n.role]) label(field);
       }

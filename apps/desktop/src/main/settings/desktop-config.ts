@@ -170,7 +170,9 @@ import type {
   DesktopUpdateSelectionSource,
   DesktopUpdateTrain,
   DesktopWorktreeStorageLocation,
+  MergeConflictWorkflowSettings,
 } from "@pwragent/shared/contracts/settings";
+import { mergeConflictWorkflowEdits, readMergeConflictWorkflow } from "./merge-conflict-config";
 import type { DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
 import type { DesktopHelperModelChoice, DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
@@ -600,6 +602,7 @@ export type DesktopSettingsConfig = {
     prAutoDispatchAllowed?: boolean;
     defaultPrAutoDispatchEnabled?: boolean;
     watchMergeBuilds?: boolean;
+    mergeConflictWorkflow?: MergeConflictWorkflowSettings;
     prAutoDispatchBudgetCapacity?: number;
     prAutoDispatchBudgetRefillPerMinute?: number;
     pausePrAutoDispatchWhenBudgetEmpty?: boolean;
@@ -2679,6 +2682,9 @@ export function desktopSettingsPatchToEdits(
       patch.git.defaultPrAutoDispatchEnabled,
     );
   }
+  if (patch.git?.mergeConflictWorkflow !== undefined) {
+    edits.push(...mergeConflictWorkflowEdits(patch.git.mergeConflictWorkflow));
+  }
   if (patch.git?.watchMergeBuilds !== undefined) {
     set(["git", "watch_merge_builds"], patch.git.watchMergeBuilds);
   }
@@ -2838,7 +2844,16 @@ function worktreeFolderEdits(
   return edits;
 }
 
-const RETAIN_UNSUPPORTED_CONFIG_VALUES = ["messaging.telegram.connections", "git.github_enterprise_hosts"];
+const RETAIN_UNSUPPORTED_CONFIG_VALUES = [
+  "messaging.telegram.connections",
+  "git.github_enterprise_hosts",
+  // Even an unsupported literal (e.g. nan) must disable an invalid cap rather than restore a default.
+  "git.merge_conflict_workflow.thresholds.max_cost_usd",
+  "git.merge_conflict_workflow.thresholds.max_fix_iterations",
+  "git.merge_conflict_workflow.thresholds.low_risk_max_files",
+  "git.merge_conflict_workflow.thresholds.low_risk_max_conflict_lines",
+  "git.merge_conflict_workflow.thresholds.high_risk_path_patterns",
+];
 
 export function parseDesktopSettingsToml(
   contents: string,
@@ -3558,6 +3573,7 @@ function normalizeDesktopConfig(
       defaultPrAutoDispatchEnabled: readBoolean(
         git?.default_pr_auto_dispatch_enabled,
       ),
+      mergeConflictWorkflow: readMergeConflictWorkflow(tables),
       watchMergeBuilds: readBoolean(git?.watch_merge_builds),
       prAutoDispatchBudgetCapacity: readNumber(
         git?.pr_auto_dispatch_budget_capacity,

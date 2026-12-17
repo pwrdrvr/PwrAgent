@@ -673,6 +673,7 @@ type SidebarProps = {
     mode: ThreadWorkspaceMode,
   ) => Promise<void>;
   onOpenAutomations?: () => void;
+  onOpenWorkflows?: (project?: string) => void;
   onOpenThreadSearch?: () => void;
   /** ⌘K's "search all": run this query in the search screen. */
   onSearchAllThreads?: (query: string) => void;
@@ -1102,6 +1103,7 @@ export function Sidebar(props: SidebarProps) {
     onCreateSubthread: useStableRowCallback(props.onCreateSubthread),
     onForkThread: useStableRowCallback(props.onForkThread),
     onOpenAutomations: useStableRowCallback(props.onOpenAutomations),
+    onOpenWorkflows: useStableRowCallback(props.onOpenWorkflows),
     onOpenThreadSearch: useStableRowCallback(props.onOpenThreadSearch),
     onSearchAllThreads: useStableRowCallback(props.onSearchAllThreads),
     onOpenLaunchpad: useEventCallback(props.onOpenLaunchpad),
@@ -6513,6 +6515,10 @@ function SidebarContent(props: SidebarProps) {
               projectLabel={formatDirectoryDisplayLabel(directory) ?? directory.label}
               returnFocus={forgeAutomationDialog.returnFocus ?? directoryContextMenuOpenerRef}
               onCancel={() => setForgeAutomationDialog(undefined)}
+              onOpenWorkflows={props.onOpenWorkflows && directory.path && !directory.localAvailability ? () => {
+                setForgeAutomationDialog(undefined);
+                props.onOpenWorkflows?.(directory.path);
+              } : undefined}
               onSubmit={async (automation) => {
                 if (directory.forgeAutomation?.paused && !automation.paused) {
                   // Saved, or handed to the Resume dialog: either way this one closes.

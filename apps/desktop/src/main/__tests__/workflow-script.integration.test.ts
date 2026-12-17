@@ -16,6 +16,7 @@ import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
+import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const actor = { backend: "codex" as const, threadId: "author", turnId: "turn" };
@@ -25,6 +26,7 @@ const tool = "get_forge_status";
 function fixture(grants?: Set<string>) {
   const { dbPath, tempDir } = createTempStateDb("workflow-script-");
   vi.stubEnv("PWRAGENT_HOME", tempDir);
+  const projects = ["one", "two", "excluded"].map(name => path.join(tempDir, name, "repo"));
   const forge = vi.fn<ForgeReadHandler>(async () => ({
     source: "cache", observations: [{ pr: { headSha: "abc" } }],
   }));
@@ -44,7 +46,7 @@ function fixture(grants?: Set<string>) {
       isLiveDynamicToolCall: () => true,
       readCausalMessagingContext: async () => ({}),
       overlayStore: { getThreadOverlayState: async () => ({ agent: { name: "Author" } }) },
-      resolveThreadFileAccessRoots: async () => [tempDir],
+      resolveThreadFileAccessRoots: async () => [tempDir, ...projects],
       resolveAgentCallerExecutionMode: async () => "full-access",
       assignedAgents: grants && { store: { tools: () => [...grants] } },
     });
@@ -78,7 +80,7 @@ function fixture(grants?: Set<string>) {
     removeTempStateDbDir(tempDir);
   });
   return {
-    forge,
+    forge, projects,
     call: (name: string, args: Record<string, unknown>) => owner.call(name, args),
     async reopen() {
       await owner.close();
@@ -192,4 +194,74 @@ it("rechecks discovered grants and durably quarantines only the revision calling
   expect(forge).not.toHaveBeenCalled();
   expect(await run("main")).toMatchObject({ status: "succeeded", revision: pin.revision, result: { source: "cache" } });
   expect(forge).toHaveBeenCalledOnce();
+});
+
+it("keeps a desktop copy and an MCP-authored graph isolated across two projects with the same basename", async () => {
+  const { call, publish, reopen, projects, forge } = fixture();
+  const [a, b, excluded] = projects as [string, string, string];
+  const pin = await publish(`export default async function(ctx) {
+    const response = await ctx.tools.list_ci_runs({ branch: ctx.input.lane });
+    const previous = await ctx.kv.get("sentinel");
+    await ctx.kv.set("sentinel", ctx.input.lane);
+    return { correct: !previous && response.observed === ctx.input.lane && ctx.input.project === ctx.input.expected };
+  }`, { kv: true, tools: ["list_ci_runs"] });
+  forge.mockImplementation(async (_name, args) => ({ observed: args.repository?.repo }));
+  const desktop = await reopen();
+  const copy = await desktop.desktop({ actor, operation: "workflow_copy", args: {
+    slug: "pr-ci-failure", version: 1, newId: "custom-copy", newSlug: "custom-copy",
+  } }) as WorkflowGraph;
+  const rule = (scope: "except" | "only", project: string) => ({
+    kind: "forge", enabled: true, scope, projects: [project], event: "ci-failure", input: {},
+  });
+  const ref = { slug: copy.slug, version: 1 };
+  const first = { ...ref, revision: 0, action: "bind", binding: rule("except", excluded) };
+  await desktop.desktop({ actor, operation: "workflow_setup", args: { ...first, action: "preview" } });
+  await desktop.desktop({ actor, operation: "workflow_setup", args: first });
+  function definition(name: string, version: number, expected: string): WorkflowGraph {
+    return {
+      id: name, slug: name, version, inputs: { project: "string", number: "number" },
+      setup: { lane: { type: "string", label: "Build lane", required: true } },
+      nodes: [
+        { id: "inspect", type: "script", slug, pin, timeoutMs: 5000, args: {
+          lane: "$setup.lane", project: "$input.project", expected,
+        } },
+        { id: "verify", type: "match", path: "nodes.inspect.correct", op: "eq", value: true, timeoutMs: 1000 },
+      ],
+      edges: [{ from: "inspect", port: "ok", to: "verify" },
+        { from: "verify", port: "true", exit: "matched" }, { from: "verify", port: "false", exit: "crossed" }],
+      limits: { maxIterations: 1, maxStepsPerRun: 2 },
+    };
+  }
+  await call("workflow_upsert", { graph: definition(copy.slug, 2, a) });
+  expect(desktop.matchForge("ci-failure", a)).toMatchObject(ref);
+  await call("workflow_setup", { ...first, revision: 1, version: 2, values: { lane: "alpha" } });
+  await call("workflow_upsert", { graph: definition("custom-second", 1, b) });
+  await call("workflow_setup", {
+    slug: "custom-second", version: 1, action: "bind", revision: 0, binding: rule("only", b), values: { lane: "beta" },
+  });
+  expect(await desktop.desktop({ actor, operation: "workflow_setup", args: { ...ref, version: 2, action: "read" } }))
+    .toMatchObject({ effective: { lane: "alpha" }, revision: 2 });
+  const workflows = await reopen();
+  expect(workflows.matchForge("ci-failure", excluded)).toBeUndefined();
+  for (const [project, repo, winner] of [[b, "beta", "custom-second"], [a, "alpha", copy.slug]] as const) {
+    const event: ForgeDelivery = {
+      context: {
+        project, event: "ci-failure", owner: { backend: "claude", threadId: "owner" },
+        repository: { provider: "github", host: "github.com", owner: "fixture", repo },
+        prKey: "github.com/fixture/" + repo + "#1",
+      },
+      match: workflows.matchForge("ci-failure", project)!, canAdmit: async () => true,
+      pr: { provider: "github.com", number: 1, org: "fixture", repo, headSha: "a".repeat(40),
+        url: "https://github.com/fixture/" + repo + "/pull/1", state: "failing", checkState: "failing", lifecycleState: "open" },
+    };
+    expect(event.match.slug).toBe(winner);
+    const run = await workflows.dispatchForge(event);
+    await vi.waitFor(async () => expect(await call("workflow_runs", { runId: run!.id })).toMatchObject({
+      runs: [{ status: "succeeded", exit: "matched", slug: winner, source: "forge" }],
+    }), { timeout: 4000 });
+    expect(await workflows.dispatchForge(event)).toEqual({ id: run!.id, duplicate: true });
+    expect(forge).toHaveBeenLastCalledWith("list_ci_runs", { branch: repo, repository: event.context.repository },
+      expect.objectContaining({ threadId: actor.threadId }));
+  }
+  expect(forge).toHaveBeenCalledTimes(2);
 });

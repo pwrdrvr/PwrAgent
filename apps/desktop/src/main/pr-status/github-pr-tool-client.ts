@@ -762,7 +762,7 @@ export class GithubPrToolClient {
           ...(gate.status?.removedReason ? { removedReason: gate.status.removedReason } : {}),
           ...(removedDetail ? { removedDetail } : {}),
         } : undefined;
-        return done({ pullRequest: { ...pr, ...(mergeQueue ? { mergeQueue } : {}) }, trust: "untrusted", warning: UNTRUSTED });
+        return done({ pullRequest: { ...pr, defaultBranch: raw.defaultBranch, ...(mergeQueue ? { mergeQueue } : {}) }, trust: "untrusted", warning: UNTRUSTED });
       }
       case "list_pull_requests": {
         const query = new URLSearchParams({ state: args.state ?? "open", sort: "updated", direction: "desc", page: String(page), per_page: String(perPage) });

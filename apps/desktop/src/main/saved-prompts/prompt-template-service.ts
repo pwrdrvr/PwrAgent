@@ -1,14 +1,19 @@
+import { factoryPrompt, factoryPrompts } from "@pwragent/shared/factory-prompts";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { previewPromptTemplate, renderPromptTemplate, type PromptValues } from "@pwragent/shared/prompt-template";
+import { previewPromptTemplate, renderPromptTemplate, type PromptTemplate, type PromptValues } from "@pwragent/shared/prompt-template";
 import { isSavedPromptName, toSavedPromptName, type SavedPromptSaveRequest } from "@pwragent/shared/saved-prompts";
 import { promptContextTokens, type PromptContext } from "./prompt-context-tokens";
 import {
   deleteSavedPrompt, listSavedPrompts, parseSavedPromptSaveRequest,
-  resolveSavedPromptsDirectory, saveSavedPrompt,
+  promptConflict, promptVersion, resolveSavedPromptsDirectory, saveSavedPrompt,
 } from "./saved-prompts-store";
 
 type RenderOptions = { vars?: PromptValues; context?: PromptContext };
+
+function builtin(prompt: typeof factoryPrompts[number]) {
+  return { ...prompt, source: "builtin" as const, version: promptVersion(JSON.stringify(prompt)) };
+}
 
 async function rejectLink(directory: string) {
   const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
@@ -35,7 +40,16 @@ export class PromptTemplateService {
     return await listSavedPrompts({ directory: this.directory, request: { projectPath, includeRepository: true } });
   }
 
+  async catalog() {
+    const { prompts, errors } = await this.list();
+    const personal = prompts.filter(p => !factoryPrompt(p.name) || (p.source === "personal" && !p.projectPath));
+    const names = new Set(personal.map(p => p.name));
+    const stock = factoryPrompts.filter(p => !names.has(p.name)).map(builtin);
+    return { prompts: [...personal, ...stock], errors };
+  }
+
   private async find(name: string, context = this.context, writing = false) {
+    if (factoryPrompt(name)) context = {};
     const { prompts, errors } = await this.list(context);
     const matches = prompts.filter((entry) => entry.name === name);
     const personal = matches.filter((entry) => entry.source === "personal");
@@ -55,32 +69,48 @@ export class PromptTemplateService {
   }
 
   async get(name: string, context = this.context) {
-    const prompt = await this.find(name, context);
+    const stock = factoryPrompt(name);
+    const prompt = await this.find(stock?.name ?? name, context);
+    if (!prompt && stock) return builtin(stock);
     if (!prompt) throw new Error("Unknown prompt: " + name);
     return prompt;
   }
 
-  async upsert(input: Pick<SavedPromptSaveRequest, "name" | "body" | "description" | "variables">) {
-    const { name, body, description, variables } = parseSavedPromptSaveRequest(input);
+  async upsert(input: Pick<SavedPromptSaveRequest, "name" | "body" | "description" | "variables" | "expectedVersion">) {
+    const { name, body, description, variables, expectedVersion } = parseSavedPromptSaveRequest(input);
     if (!isSavedPromptName(name)) throw new Error("Invalid prompt name: " + name);
     previewPromptTemplate({ body, variables });
     const current = await this.find(name, this.context, true);
+    const stock = factoryPrompt(name);
+    if (expectedVersion && !current && expectedVersion !== "new" && (!stock || builtin(stock).version !== expectedVersion)) {
+      throw new Error(promptConflict);
+    }
     return await saveSavedPrompt({
       directory: this.directory,
-      request: { name, body, description, variables, id: current?.id, projectPath: current?.projectPath },
+      request: {
+        name, body, description, variables, id: current?.id, projectPath: current?.projectPath,
+        expectedVersion: expectedVersion && !current ? "new" : expectedVersion,
+      },
       upsertByName: true,
     });
   }
 
-  async delete(name: string) {
+  async delete(name: string, expectedVersion?: string) {
     const current = await this.find(name, this.context, true);
     if (!current) throw new Error("Unknown prompt: " + name);
-    await deleteSavedPrompt({ directory: this.directory, request: { id: current.id } });
+    await deleteSavedPrompt({ directory: this.directory, request: { id: current.id, expectedVersion } });
     return { deleted: name };
   }
 
   async preview(name: string, { vars, context = this.context }: RenderOptions = {}) {
-    return previewPromptTemplate(await this.get(name, context), { ...promptContextTokens(context), ...vars });
+    const prompt = await this.get(name, context);
+    const result = previewPromptTemplate(prompt, { ...promptContextTokens(context), ...vars });
+    return { ...result, name: prompt.name, source: prompt.source, version: prompt.version };
+  }
+
+  previewDraft(template: PromptTemplate, vars?: PromptValues) {
+    const result = previewPromptTemplate(template, { ...promptContextTokens(this.context), ...vars });
+    return { ...result, source: "draft" };
   }
 
   renderBuiltin(body: string, vars: PromptValues) {

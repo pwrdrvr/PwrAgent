@@ -29,7 +29,36 @@ function clean(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value ?? null, redactField));
 }
 
+const MAX_WORKERS = 8;
 let running = 0;
+const waiting = new Set<() => void>();
+
+// Hand off a reserved slot directly to the oldest waiter. A new script must
+// not steal it before that waiter's continuation resumes.
+function waitForWorker(cancel?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const admit = () => {
+      cancel?.removeEventListener("abort", withdraw);
+      resolve();
+    };
+    const withdraw = () => {
+      waiting.delete(admit);
+      reject(new Error("Script cancelled"));
+    };
+    waiting.add(admit);
+    cancel?.addEventListener("abort", withdraw, { once: true });
+  });
+}
+
+function releaseWorker() {
+  const next = waiting.values().next().value;
+  if (!next) {
+    running--;
+    return;
+  }
+  waiting.delete(next);
+  next();
+}
 
 function startWorker(script: ScriptDefinition, input: ScriptData, remainingMs: number) {
   const source = compileScript(script);
@@ -86,7 +115,7 @@ async function executeScript(
   const start = performance.now();
   const { slug, version, capabilities } = script.manifest;
   const timeoutMs = Math.min(script.manifest.timeoutMs, runTimeoutMs ?? Infinity, 120_000);
-  const deadline = start + timeoutMs;
+  let reserved = false;
   const scope = scriptScope(caller.project, slug);
   const cursor = new ScriptCursor(scope, store);
   const record: ScriptRunRecord = {
@@ -96,18 +125,26 @@ async function executeScript(
   const controller = new AbortController();
   const { signal } = controller;
   const bridge = new ScriptBridge();
-  const dispatch = scriptDispatch(capabilities, caller, cursor, record, signal, deadline);
   let worker: Worker | undefined;
   let logBytes = 0;
   let invalid = 0;
   try {
     if (cancel?.aborted) throw new Error("Script cancelled");
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error("Invalid script timeout");
-    if (running >= 8) throw new Error("Script concurrency limit");
+    if (running >= MAX_WORKERS) {
+      if (!caller.workflow) throw new Error("Script concurrency limit");
+      // The workflow's step signal bounds queue time, including cancellation.
+      await waitForWorker(cancel);
+    } else {
+      running++;
+    }
+    reserved = true;
+    if (cancel?.aborted) throw new Error("Script cancelled");
+    const deadline = performance.now() + timeoutMs;
+    const dispatch = scriptDispatch(capabilities, caller, cursor, record, signal, deadline);
     const quarantine = fixture ? undefined : scriptQuarantine(script.manifest, record.runId);
     if (quarantine?.blocked()) throw new Error("Script revision quarantined");
     const isolate = worker = startWorker(script, input, timeoutMs);
-    running++;
     await new Promise<void>((resolve) => {
       function end(status: ScriptRunRecord["status"], error?: string) {
         if (signal.aborted) return;
@@ -204,12 +241,10 @@ async function executeScript(
     record.error = error instanceof Error ? redact(error.message).slice(0, 1024) : "Invalid script";
   } finally {
     controller.abort();
-    if (worker) {
-      try {
-        await worker.terminate();
-      } finally {
-        running--;
-      }
+    try {
+      await worker?.terminate();
+    } finally {
+      if (reserved) releaseWorker();
     }
   }
   record.durationMs = Math.round(performance.now() - start);

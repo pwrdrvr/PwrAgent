@@ -1,6 +1,8 @@
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import type { ScriptPin } from "./scripts";
+import { isSavedPromptName } from "./saved-prompts";
+import { isTurnRouteSelector } from "./turn-routing";
 import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
 
 export type WorkflowField = {
@@ -12,11 +14,49 @@ export type WorkflowField = {
   min?: number;
   max?: number;
   choices?: string[];
+  format?: "prompt" | "selector";
 };
 export type WorkflowSchema = Record<string, WorkflowField>;
 export type WorkflowValues = Record<string, unknown>;
 export type WorkflowPin = ScriptPin & { revision: string };
+export const workflowForgeEvents = ["merge-conflict", "ci-failure", "pr-review", "pr-merged"] as const;
+export type WorkflowForgeEvent = typeof workflowForgeEvents[number];
+export const workflowForgeStockEvents: Readonly<Partial<Record<string, WorkflowForgeEvent>>> = {
+  "pr-merge-conflict-resolution": "merge-conflict",
+  "pr-ci-failure": "ci-failure",
+  "pr-review-screen": "pr-review",
+  "pr-merged-continuation": "pr-merged",
+};
+
+/** Only keys declared by the graph are injected at delivery. */
+export function workflowForgeInputType(key: string): "string" | "number" | undefined {
+  switch (key) {
+    case "number": case "commentId": return "number";
+    case "prKey": case "url": case "headSha": case "baseRefName": case "baseSha":
+    case "project": case "branch": case "kind": case "continuation": return "string";
+    default: return undefined;
+  }
+}
+
+export type WorkflowForgeBinding = {
+  kind: "forge";
+  enabled: boolean;
+  event: WorkflowForgeEvent;
+  scope: "all" | "only" | "except";
+  projects: string[];
+  input: WorkflowValues;
+};
+export type WorkflowForgeMatch = {
+  actor: { backend: AppServerBackendKind; threadId: string };
+  slug: string;
+  version: number;
+  revision: number;
+  since: number;
+  values: WorkflowValues;
+  binding: WorkflowForgeBinding;
+};
 export type WorkflowBinding = { enabled: boolean; input: WorkflowValues } & (
+  | WorkflowForgeBinding
   | { kind: "schedule"; schedule: AutomationScheduleDefinition }
   | { kind: "turn_completed"; turnId: string }
 );
@@ -35,13 +75,17 @@ export type WorkflowPreview = WorkflowSetup & {
   valid: boolean;
   scope: "agent";
   activeVersion?: number;
+  latestVersion?: number;
   priorBinding?: boolean;
-  availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean };
+  priorForge?: WorkflowForgeBinding;
+  priorForgeValues?: WorkflowValues;
+  availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean; forge?: boolean };
   history: { revision: number; version: number; at: number; action: string }[];
 };
 export type WorkflowDesktopRequest = {
   operation: "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
-    | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions";
+    | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
+    | "workflow_copy" | "workflow_upsert" | "workflow_patch_node";
   actor?: { backend: AppServerBackendKind; threadId: string };
   args: WorkflowValues;
 };
@@ -59,12 +103,13 @@ export function validateSetupSchema(schema: WorkflowSchema, keyOf: (key: string)
   for (const [key, field] of Object.entries(schema)) {
     keyOf(key);
     check(field && typeof field === "object" && Object.keys(field).every(k =>
-      ["type", "label", "description", "required", "default", "min", "max", "choices"].includes(k)), key);
+      ["type", "label", "description", "required", "default", "min", "max", "choices", "format"].includes(k)), key);
     check(plainText(field.label, 100) && !isSecretFieldName(key)
       && (field.type === "apiKeyRef" || !isSecretFieldLabel(field.label))
       && (field.description === undefined || plainText(field.description, 512))
       && (field.required === undefined || typeof field.required === "boolean"), key);
-    const { min, max, type, choices } = field;
+    const { min, max, type, choices, format } = field;
+    check(format === undefined || (type === "string" && (format === "prompt" || format === "selector")), key);
     check(["string", "number", "integer", "boolean", "choice", "scriptRef", "agentRef", "apiKeyRef"].includes(type), key);
     for (const limit of [min, max]) {
       if (limit === undefined) continue;
@@ -88,7 +133,9 @@ function checkValue(key: string, field: WorkflowField, value: unknown) {
         && value >= min && value <= max, key);
     case "string":
       return check(typeof value === "string" && value.length <= 4096 && value.length >= min && value.length <= max
-        && (!field.required || value.trim()), key);
+        && (!field.required || value.trim())
+        && (field.format !== "prompt" || isSavedPromptName(value))
+        && (field.format !== "selector" || isTurnRouteSelector(value)), key);
     default:
       // References carry identifiers only. They never read a file or resolve a credential.
       return check(typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)
@@ -113,15 +160,32 @@ export function effectiveSetup(schema: WorkflowSchema, values: WorkflowValues) {
 }
 
 export type WorkflowRunInfo = {
+  completion?: string;
   slug: string; id: string; version: number; node: string; count: number; micros: number;
   exit?: string; status: string; error?: string; source?: string; setupRevision?: number; retryOf?: string;
+  retryFrom?: "entry" | "failed_step";
+  activeChild?: { slug: string; version: number; node: string };
+  failedStepRetry?: boolean;
 };
 export type WorkflowReceipt = {
+  proposal?: string;
   runs: WorkflowRunInfo[];
   spend?: { measured: number; estimated: number; saved: number; baseline: string };
   steps?: {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
-    accounting?: { turn?: { threadId: string; turnId: string }; measuredMicros: number; estimatedMicros: number }[];
+    accounting?: {
+      turn?: { threadId: string; turnId: string };
+      measuredMicros: number;
+      estimatedMicros: number;
+      requested?: {
+        template?: string;
+        selector?: string;
+        backend?: string;
+        model?: string;
+        reasoningEffort?: string;
+        effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
+      };
+    }[];
   }[];
 };

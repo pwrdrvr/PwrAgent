@@ -273,6 +273,7 @@ import {
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
   SAVED_PROMPTS_DELETE_CHANNEL,
+  FACTORY_ROUTING_CHANNEL,
   SAVED_PROMPTS_LIST_CHANNEL,
   SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
@@ -1157,6 +1158,7 @@ import {
   AGENT_PREVIEW_THREAD_REWIND_CHANNEL,
   AGENT_REWIND_THREAD_CHANNEL,
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
+  AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
   AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
@@ -2809,6 +2811,10 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  factoryRouting: async (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
+    await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
   ): Promise<SavedPromptsListResult> =>
@@ -3705,6 +3711,8 @@ const desktopApi = Object.freeze({
     request: UndoThreadRewindRequest,
   ): Promise<UndoThreadRewindResponse> =>
     await ipcRenderer.invoke(AGENT_UNDO_THREAD_REWIND_CHANNEL, request),
+  isClaudeResumeSessionMissing: async (request: { threadId: string }): Promise<boolean> =>
+    await ipcRenderer.invoke(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL, request),
   continueClaudeThreadInNewSession: async (
     request: { threadId: string },
   ): Promise<{ threadId: string }> =>

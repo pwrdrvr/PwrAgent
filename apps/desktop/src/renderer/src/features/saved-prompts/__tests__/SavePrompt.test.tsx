@@ -124,6 +124,58 @@ describe("Save as prompt", () => {
     expect(saveSavedPrompt).toHaveBeenCalledWith({ name: "use-pwragent-scaling-audit-and-model-based-bug-hunt", body: TEXT });
   });
 
+  it("declares variables from the body's fields and saves them with the prompt", async () => {
+    const { saveSavedPrompt } = renderHost();
+    await openDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Prompt" }), {
+      target: { value: "Resolve {{risk}} conflicts on {{ branch }} in {{repo.name}}." },
+    });
+    expect(screen.queryByRole("button", { name: "Declare {{repo.name}}" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Declare {{risk}}" }));
+    fireEvent.click(screen.getByRole("button", { name: "Declare {{branch}}" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "risk description" }), { target: { value: "Conflict severity" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "risk choices" }), { target: { value: "low, high" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "risk default" }));
+    fireEvent.click(screen.getByRole("option", { name: "high" }));
+    fireEvent.click(screen.getByRole("switch", { name: "branch required" }));
+
+    const rendered = screen.getByLabelText("Rendered prompt");
+    expect(rendered).toHaveTextContent("Resolve high conflicts on");
+    expect(screen.getByText("Missing required variables: repo.name")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Test value for repo.name" }), { target: { value: "demo" } });
+    expect(screen.getByText("Renders. Unset and optional: branch.")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Test value for branch" }), { target: { value: "main" } });
+    expect(rendered).toHaveTextContent("Resolve high conflicts on main in demo.");
+    expect(screen.getByText("Renders with every variable set.")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save prompt" }));
+    });
+    expect(saveSavedPrompt).toHaveBeenCalledWith({
+      name: "use-pwragent-scaling-audit-and-model-based-bug-hunt",
+      body: "Resolve {{risk}} conflicts on {{ branch }} in {{repo.name}}.",
+      projectPath: "/repo",
+      variables: [
+        { name: "risk", required: true, description: "Conflict severity", default: "high", enum: ["low", "high"] },
+        { name: "branch", required: false },
+      ],
+    });
+  });
+
+  it("refuses variables saving would refuse", async () => {
+    renderHost();
+    await openDialog();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save prompt" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Add variable" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add variable" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Variable 1 name" }), { target: { value: "tier" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Variable 2 name" }), { target: { value: "tier" } });
+    expect(screen.getByRole("button", { name: "Save prompt" })).toBeDisabled();
+    expect(screen.queryByLabelText("Rendered prompt")).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Remove tier" })[1]);
+    expect(screen.getByRole("button", { name: "Save prompt" })).toBeEnabled();
+  });
+
   it("traps Tab and closes on Escape", async () => {
     renderHost();
     const dialog = await openDialog();

@@ -25,7 +25,17 @@ export type PreparedCodexSteer = {
 export type PreparedCodexSteerPorts = Pick<PreparedCodexSteer, "submit">
   & Partial<Pick<PreparedCodexSteer, "retain" | "forget">>;
 
+/** A FIFO dispatch must restore its existing members instead of enqueueing a copy. */
+export class CompactTurnSteerDeferred extends Error {
+  constructor() {
+    super("Cannot steer a compact turn");
+  }
+}
+
 export interface ThreadSteerSubmissionHost {
+  isCodexCompacting?(request: SteerTurnRequest): boolean;
+  recordCompactTurn?(request: SteerTurnRequest): void;
+  isQueueDispatch?(request: SteerTurnRequest): boolean;
   assertUnlocked(request: SteerTurnRequest): Promise<void>;
   isRestartGateClosed(): boolean;
   isReviewAutoFixActive?(request: SteerTurnRequest): boolean;
@@ -70,6 +80,9 @@ export class ThreadSteerSubmissionLifecycle {
     if (this.host.reviewMode?.(request) === "native") {
       throw new Error("Native review steering is unsupported; queue a follow-up instead.");
     }
+    if (request.backend === "codex" && this.host.isCodexCompacting?.(request)) {
+      return this.deferCompactSteer(request, origin);
+    }
     const input = await this.host.prepareInput(request);
     if (request.backend === "claude") {
       if (!this.host.steerClaude || !this.host.retainClaude) throw new Error("This host cannot steer Claude");
@@ -107,10 +120,23 @@ export class ThreadSteerSubmissionLifecycle {
       result = await prepared.submit();
     } catch (error) {
       prepared.forget?.();
+      if (error instanceof CompactTurnSteerDeferred) return this.deferCompactSteer(request, origin);
+      // The provider can learn the turn kind before the owner sees its events.
+      if (error instanceof Error && /^(?:json-rpc error \(-32600\): )?cannot steer a compact turn(?:$|:)/i.test(error.message)) {
+        this.host.recordCompactTurn?.(request);
+        return this.deferCompactSteer(request, origin);
+      }
       throw error;
     }
     return { response: { backend: request.backend, ...result, disposition: "steered" },
       ...(prepared.retain ? { complete: () => prepared.retain!(result) } : {}) };
+  }
+
+  private async deferCompactSteer(request: SteerTurnRequest, origin?: AppServerThreadMessageOrigin): Promise<ThreadSteeringSubmission> {
+    if (this.host.isQueueDispatch?.(request) || origin?.systemReason === "app-restart") {
+      throw new CompactTurnSteerDeferred();
+    }
+    return this.defer(request, origin);
   }
 
   private async defer(request: SteerTurnRequest, origin?: AppServerThreadMessageOrigin): Promise<ThreadSteeringSubmission> {

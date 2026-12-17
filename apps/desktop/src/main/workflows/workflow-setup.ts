@@ -1,6 +1,10 @@
 import { validateAutomationScheduleDefinition, type AutomationScheduleDefinition } from "@pwragent/shared/contracts/automations";
 import { workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
-import { effectiveSetup, type WorkflowBinding, type WorkflowPreview } from "@pwragent/shared/workflow-setup";
+import {
+  effectiveSetup, workflowForgeEvents, workflowForgeInputType, workflowForgeStockEvents,
+  type WorkflowBinding, type WorkflowPreview,
+} from "@pwragent/shared/workflow-setup";
+import { posix, win32 } from "node:path";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
@@ -30,10 +34,38 @@ function bindingOf(raw: unknown, graph: WorkflowGraph): WorkflowBinding {
   workflowCheck(typeof b.enabled === "boolean", "binding status");
   checkWorkflowData(raw);
   const input = workflowObject(b.input, Object.keys(graph.inputs));
+  if (b.enabled && graph.nodes.some(node => {
+    const action = node.type === "foreach" ? node.action : node;
+    return action.type === "tool" && action.name.startsWith("merge_conflict_");
+  })) {
+    workflowCheck(b.kind === "forge" && b.event === "merge-conflict", "live merge-conflict event required for owner-only stages");
+  }
   for (const [key, type] of Object.entries(graph.inputs)) {
+    const injected = b.kind === "forge" && workflowForgeInputType(key);
+    if (injected) {
+      if (b.enabled && key === "commentId") workflowCheck(b.event === "pr-review", "only PR review supplies commentId");
+      if (b.enabled && key === "continuation") workflowCheck(b.event === "pr-merged", "only PR merged supplies continuation");
+      workflowCheck(type === injected && !Object.hasOwn(input, key), "Forge supplies " + key + " as " + injected);
+      continue;
+    }
     const value = input[key];
-    workflowCheck(Object.hasOwn(input, key) && value !== null && (Array.isArray(value) ? "array" : typeof value) === type,
+    workflowCheck(Object.hasOwn(input, key) && value !== null && (Array.isArray(value) ? "array" : typeof value) === type
+      && (typeof value !== "number" || Number.isFinite(value)),
       "trigger input " + key);
+  }
+  if (b.kind === "forge") {
+    workflowObject(b, ["kind", "enabled", "input", "event", "scope", "projects"]);
+    const event = workflowForgeEvents.find(value => value === b.event);
+    workflowCheck(event, "Forge event");
+    if (b.enabled && Object.hasOwn(workflowForgeStockEvents, graph.slug)) {
+      workflowCheck(event === workflowForgeStockEvents[graph.slug], "event for this stock workflow");
+    }
+    const { scope, projects } = b;
+    workflowCheck(scope === "only" || scope === "all" || scope === "except", "Forge scope");
+    workflowCheck(Array.isArray(projects) && (scope === "all") === (projects.length === 0)
+      && new Set(projects).size === projects.length && projects.every(key => typeof key === "string"
+        && !key.includes("\0") && (posix.isAbsolute(key) || win32.isAbsolute(key))), "Forge project paths");
+    return { kind: b.kind, enabled: b.enabled, input, event, scope, projects };
   }
   if (b.kind === "turn_completed") {
     workflowObject(b, ["kind", "enabled", "input", "turnId"]);
@@ -65,29 +97,47 @@ export function configureWorkflow(
   const graph = store.get(slug, version);
   const schema = graph.setup ?? {};
   const saved = store.setup.read(actor, slug, version);
+  const latestVersion = store.versions(slug)[0];
   const { action } = args;
   const describe = (state: typeof saved): WorkflowPreview => {
     const result = effectiveSetup(schema, state.values);
-    return { ...state, scope: "agent", schema, ...result, valid: !result.missing.length, availability };
+    return { ...state, scope: "agent", schema, ...result, valid: !result.missing.length, availability, latestVersion };
   };
   if (action === "read") return describe(saved);
   workflowCheck(args.revision === saved.revision, "setup conflict. Refresh before saving.");
   workflowCheck(!saved.priorBinding || action !== "patch", "pause the previous version’s trigger before editing");
   const next = { ...saved, values: { ...saved.values } };
+  const previewing = action === "preview" || action === "validate";
+  const proposing = action === "bind" || (previewing && args.binding !== undefined);
   if (action === "reset") {
     next.values = {};
     next.binding = undefined;
     next.nextAt = undefined;
     next.delivered = false;
-  } else if (action === "bind") {
+  } else if (proposing) {
     const binding = bindingOf(args.binding, graph);
     workflowCheck(!binding.enabled || availability[binding.kind], "trigger unavailable on this owner");
+    if (binding.kind === "forge") {
+      workflowCheck(version === latestVersion || (!binding.enabled && saved.activeVersion === version),
+        "setup conflict. Refresh before saving.");
+      if (previewing) store.setup.checkForge(actor, slug, binding);
+    }
     next.binding = binding;
     next.delivered = false;
     next.nextAt = binding.enabled && binding.kind === "schedule"
       ? computeNextAutomationRunAt(binding.schedule, Date.now()) : undefined;
-  } else {
-    workflowCheck(action === "preview" || action === "validate" || action === "patch", "setup operation");
+  } else workflowCheck(previewing || action === "patch", "setup operation");
+  // Legacy trigger binds consume the existing setup. A value-only request
+  // and a Forge bind accept a patch, identically for previews and saves.
+  if (action !== "reset" && (!proposing || next.binding?.kind === "forge")) {
+    // Publishing a successor never changes the live rule. An explicit upgrade
+    // carries only still-declared keys and revalidates after applying the patch,
+    // so an incompatible key can be replaced or cleared in the same request.
+    if (saved.priorForgeValues && saved.activeVersion !== undefined && saved.activeVersion < version && version === latestVersion) {
+      for (const [key, value] of Object.entries(saved.priorForgeValues)) {
+        if (Object.hasOwn(schema, key)) next.values[key] = value;
+      }
+    }
     const values = workflowObject(args.values ?? {}, Object.keys(schema));
     checkWorkflowData(values);
     for (const [key, value] of Object.entries(values)) {
@@ -96,7 +146,7 @@ export function configureWorkflow(
     }
   }
   const preview = describe(next);
-  if (action === "validate" || action === "preview") return preview;
+  if (previewing) return preview;
   workflowCheck(action === "reset" || !preview.missing.length || (action === "bind" && !next.binding?.enabled),
     "missing required setup: " + preview.missing.join(", "));
   const pause = action === "bind" && !next.binding?.enabled && saved.activeVersion === version;

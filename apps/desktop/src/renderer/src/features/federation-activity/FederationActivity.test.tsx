@@ -482,7 +482,7 @@ describe("Activity report controls", () => {
     await waitFor(() => expect(openFederationActivity).toHaveBeenCalledTimes(1));
   });
 
-  it("draws instances as Star Map bodies that fly the map to them, and the button or empty sky opens it", async () => {
+  it("draws online instances as Star Map bodies that fly the map to them, and the button or empty sky opens it", async () => {
     const snapshot = fixture();
     snapshot.health.instanceId = "local";
     snapshot.health.peers = [
@@ -504,12 +504,13 @@ describe("Activity report controls", () => {
     expect(buttons.map((button) => button.getAttribute("aria-label") ?? button.textContent?.replace("↗", "").trim())).toEqual([
       "Open Laptop LAN on the Star Map",
       "Open Travel laptop CF on the Star Map",
-      "Open Build VM on the Star Map",
       "Open the Star Map",
     ]);
-    // The transport rides on the body; the chip list it replaced is gone.
-    expect(buttons.slice(0, 3).map((button) => button.textContent?.trim())).toEqual(["Laptop LAN", "Travel laptop CF", "Build VM"]);
-    expect(sky).toHaveTextContent("Star Map · 4 instances · 2 connected");
+    // The transport is in the name, not on the face; the chip list it replaced is gone.
+    expect(buttons.slice(0, 2).map((button) => button.textContent?.trim())).toEqual(["Laptop", "Travel laptop"]);
+    // An offline instance is not drawn, as the Profiles menu leaves it out; the caption counts it.
+    expect(within(sky).queryByText("Build VM")).not.toBeInTheDocument();
+    expect(sky).toHaveTextContent("Star Map · 2 online · 1 offline");
     expect(screen.queryByRole("list", { name: "Federation instances" })).not.toBeInTheDocument();
     fireEvent.click(within(sky).getByRole("button", { name: "Open Travel laptop CF on the Star Map" }));
     await waitFor(() => expect(openStarMapWindow).toHaveBeenCalledWith({ instanceId: "travel" }));
@@ -520,7 +521,7 @@ describe("Activity report controls", () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the profile apart from the host, tags only direct connections, and spreads a small federation", async () => {
+  it("keeps the profile apart from the host, draws only direct connections solid, and spreads a small federation", async () => {
     const snapshot = fixture();
     snapshot.health.instanceId = "local";
     snapshot.health.role = "client";
@@ -535,20 +536,23 @@ describe("Activity report controls", () => {
     render(<FederationStatusControl desktopApi={{ readFederationActivity: async () => structuredClone(snapshot) }}
       onOpen={vi.fn()} />);
     const sky = await openSky();
-    const bodies = within(sky).getAllByRole("button").slice(0, 3);
+    const bodies = within(sky).getAllByRole("button").slice(0, 2);
     expect(bodies.map((body) => body.getAttribute("aria-label"))).toEqual([
       "Open Studio Direct on the Star Map",
       "Open Studio / dev on the Star Map",
-      "Open Build VM on the Star Map",
     ]);
     // The profile is its own element, so the host's ellipsis cannot reach it.
     expect(bodies.map((body) => body.querySelector(".federation-sky__profile")?.textContent))
-      .toEqual([undefined, "dev", undefined]);
-    // The gateway is reached directly; the relayed peer gets no "Relay" tag.
-    expect(bodies.map((body) => body.querySelector(".federation-chip__tag")?.textContent))
-      .toEqual(["Direct", undefined, undefined]);
-    expect(bodies.map((body) => [body.style.left, body.style.top]))
-      .toEqual([["72%", "22px"], ["79%", "86px"], ["21%", "86px"]]);
+      .toEqual([undefined, "dev"]);
+    // The gateway is reached directly, so its line from the sun is solid; the relayed peer's is dashed.
+    expect([...sky.querySelectorAll(".federation-sky__link")].map((line) => line.getAttribute("class")))
+      .toEqual(["federation-sky__link federation-sky__link--direct", "federation-sky__link"]);
+    // Two planets face each other across the sun, names running outward.
+    expect(bodies.map((body) => [body.style.left, body.style.top, body.className]))
+      .toEqual([
+        ["68%", "66px", "federation-sky__body federation-sky__body--right"],
+        ["32%", "66px", "federation-sky__body federation-sky__body--left"],
+      ]);
   });
 
   it("draws the federation's short name on a body, and keeps the full name in its tooltip and accessible name", async () => {
@@ -595,8 +599,39 @@ describe("Activity report controls", () => {
       onOpen={vi.fn()} />);
     const empty = await openSky();
     expect(empty).toHaveTextContent("No other instances yet");
-    expect(empty).toHaveTextContent("Star Map · 1 instance");
+    expect(empty.querySelector(".federation-sky__label")).toHaveTextContent(/^Star Map$/);
     expect(within(empty).getAllByRole("button")).toEqual([within(empty).getByRole("button", { name: "Open the Star Map" })]);
+  });
+
+  it("leaves every offline instance off the sky and says nobody is online", async () => {
+    const snapshot = fixture();
+    snapshot.health.instanceId = "local";
+    snapshot.health.peers = [
+      { id: "win", label: "Win PC", profileName: "dev", role: "client", status: "disconnected", capabilities: [] },
+      { id: "vm", label: "Build VM", role: "client", status: "disconnected", capabilities: [] },
+    ];
+    render(<FederationStatusControl desktopApi={{ readFederationActivity: async () => structuredClone(snapshot) }}
+      onOpen={vi.fn()} />);
+    const sky = await openSky();
+    expect(sky).toHaveTextContent("No other instances online");
+    expect(sky).toHaveTextContent("Star Map · 2 offline");
+    expect(within(sky).getAllByRole("button")).toEqual([within(sky).getByRole("button", { name: "Open the Star Map" })]);
+  });
+
+  it("does not call the other machines offline while this window does not serve Federation", async () => {
+    const snapshot = fixture();
+    snapshot.health.instanceId = "local";
+    snapshot.health.leaseHolder = { instanceId: "other-app", processId: 4242 };
+    snapshot.health.peers = [
+      { id: "laptop", label: "Laptop", role: "client", status: "connected", capabilities: [] },
+      { id: "vm", label: "Build VM", role: "client", status: "connected", capabilities: [] },
+    ];
+    render(<FederationStatusControl desktopApi={{ readFederationActivity: async () => structuredClone(snapshot) }}
+      onOpen={vi.fn()} />);
+    const sky = await openSky();
+    expect(sky).toHaveTextContent("Not connected");
+    expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^Star Map · 2 known$/);
+    expect(sky).not.toHaveTextContent("offline");
   });
 
   it("closes the Activity window's menu when the pointer goes down outside it", async () => {

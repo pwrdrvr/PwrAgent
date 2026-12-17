@@ -12,6 +12,8 @@ export type TurnRouteTarget = {
 };
 
 export type TurnRouteTags = {
+  selector?: string;
+  provenance?: string;
   callerKind?: string;
   role?: string;
   stepKind?: string;
@@ -30,18 +32,30 @@ export type TurnRoutingRule = {
 };
 export type StoredTurnRoutingRule = TurnRoutingRule & { version: number };
 
+type RuleContribution = { id: string; version: number; fields: string[] };
+
+export type TurnRouteSelection = Omit<TurnRouteTags, "projectKey"> & {
+  modelSource: "rule" | "catalog" | "request" | "default" | "rejected";
+  chosen: RuleContribution[];
+  skipped: (RuleContribution & { reason: "disabled" | "mismatch" | "shadowed" | "rejected" })[];
+};
+
 export type TurnRouteDecision = {
+  /** Snapshot explanation for dry runs and script inference. */
+  selection?: TurnRouteSelection;
+  /** First compatible model in catalog order, with a bounded rejection trace. */
+  fallback?: { chosen?: string; skipped: { model: string; reason: string }[]; omitted: number };
   original: TurnRouteTarget;
   effective: TurnRouteTarget;
   matchedRuleIds: string[];
   matchedRules: { id: string; version: number }[];
   changed: boolean;
-  auditReason: "no_match" | "unchanged" | "routed" | "rejected";
+  auditReason: "no_match" | "fallback" | "unchanged" | "routed" | "rejected";
   diagnostics: string[];
 };
 
 export const routeMatchFields = [
-  "backend", "model", "reasoningEffort", "serviceTier", "role", "stepKind", "projectKey", "callerKind",
+  "backend", "model", "reasoningEffort", "serviceTier", "role", "stepKind", "projectKey", "callerKind", "selector", "provenance",
 ] as const;
 export const routeActionFields = [
   "backend", "model", "reasoningEffort", "serviceTier", "apiKeyId", "authProfileId",
@@ -88,6 +102,15 @@ function parseFields(input: unknown, fields: readonly string[]): Partial<TurnRou
   return result;
 }
 
+export function isTurnRouteSelector(selector: string): boolean {
+  try {
+    parseFields({ selector }, ["selector"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function parseTurnRouteContext(input: unknown): TurnRouteContext {
   const context = parseFields(input, [...routeMatchFields, "apiKeyId", "authProfileId"]);
   if (!context.backend || (context.apiKeyId && context.authProfileId)) throw new Error("Invalid route context.");
@@ -106,3 +129,11 @@ export function parseTurnRoutingRule(input: unknown): TurnRoutingRule {
   }
   return { id: routeId(obj.id), priority, enabled, match, set };
 }
+
+export type FactoryRoutingRequest =
+  | { action: "list" }
+  | { action: "upsert"; rule: TurnRoutingRule; expectedVersion?: number }
+  | { action: "delete"; id: string; expectedVersion?: number }
+  | { action: "preview"; context: TurnRouteContext; rule?: TurnRoutingRule };
+
+export type FactoryRoutingResult = { rules: StoredTurnRoutingRule[]; decision?: TurnRouteDecision };

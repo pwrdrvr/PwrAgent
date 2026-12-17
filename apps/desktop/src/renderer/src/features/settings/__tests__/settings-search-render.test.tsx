@@ -4,6 +4,7 @@ import path from "node:path";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import { SettingsScreen, type SettingsSection } from "../SettingsScreen";
 import { SETTINGS_SEARCH_INDEX } from "../settings-search-index.generated";
 import { createSettingsSnapshot } from "../../../test/settings-snapshot";
@@ -60,6 +61,9 @@ it("finds every indexed setting on the page the index sends it to, or in the bas
     routes.set(`${entry.section}${entry.page ? `/${entry.page}` : ""}`, { section: entry.section, page: entry.page });
   }
 
+  // The local app supplies workflow navigation and routing even with no
+  // configured rules. Exercise the indexed controls in that empty state.
+  const desktopApi: Partial<DesktopApi> = { factoryRouting: async () => ({ rules: [] }) };
   const missing: Record<string, string[]> = {};
   for (const [key, route] of [...routes].sort(([left], [right]) => (left < right ? -1 : 1))) {
     const { container, unmount } = render(
@@ -67,6 +71,8 @@ it("finds every indexed setting on the page the index sends it to, or in the bas
         initialSection={route.section}
         initialSubsection={route.page}
         settings={settingsState()}
+        desktopApi={desktopApi as DesktopApi}
+        onOpenWorkflows={() => undefined}
         onClose={() => undefined}
       />,
     );

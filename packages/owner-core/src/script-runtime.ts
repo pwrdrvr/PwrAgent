@@ -6,9 +6,13 @@ import { scriptObject, type ScriptStorePort } from "./script-registry";
 export type ScriptCaller = {
   project: string;
   workflow?: boolean;
+  /** Absolute usage for this step. Reserve on admission and replace with measured spend. */
+  reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; tokens: number }): void;
+  decisionsAvailable?(): boolean | Promise<boolean>;
   toolAllowlist?: readonly string[];
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
   decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;
+  select?(spec: ScriptData, signal: AbortSignal): Promise<unknown>;
   prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number): Promise<string>;
 };
 
@@ -22,14 +26,14 @@ export function permitsScriptTool(name: string, tools?: string[], allowlist?: re
 
 export function scriptPrompt(args: ScriptData): ScriptPrompt {
   const fields = promptSchema.properties;
-  const { prompt, backend, model, reasoningEffort, cwd, maxTokens = fields.maxTokens.default } = args;
+  const { prompt, backend, model, reasoningEffort, selector, role, serviceTier, cwd, maxTokens = fields.maxTokens.default } = args;
   if (typeof prompt !== "string" || !prompt.trim() || prompt.length > fields.prompt.maxLength
     || Object.keys(args).some(key => !Object.hasOwn(fields, key))
     || typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < fields.maxTokens.minimum || maxTokens > fields.maxTokens.maximum
-    || [backend, model, reasoningEffort, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > fields.model.maxLength))) {
+    || [backend, model, reasoningEffort, selector, role, serviceTier, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > fields.model.maxLength))) {
     throw new ScriptToolError("VALIDATION_ERROR");
   }
-  return { prompt, backend, model, reasoningEffort, cwd, maxTokens } as ScriptPrompt;
+  return { prompt, backend, model, reasoningEffort, selector, role, serviceTier, cwd, maxTokens } as ScriptPrompt;
 }
 
 export function decisionArgs(name: string, args: ScriptData): ScriptData {

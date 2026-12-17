@@ -1,8 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
 import { appStyleRules } from "../../../styles/__tests__/css-style-rules";
 import {
@@ -71,6 +72,92 @@ function topPaddingZeroed(element: Element | null): boolean {
     && /padding-top:\s*0\b/.test(rule.body)
     && rule.selectors.some((selector) => element.matches(selector)));
 }
+
+describe("ThreadView with a Claude session", () => {
+  const claude = thread({ source: "claude", workspaceMissing: undefined });
+
+  it("unlocks only the recovered local Claude thread when another window continues it", async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn().mockResolvedValue(true),
+      continueClaudeThreadInNewSession: vi.fn(),
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    };
+    const view = render(<ThreadView {...baseProps} desktopApi={desktopApi} selectedThread={claude} />);
+    await screen.findByRole("button", { name: "Continue in a new session" });
+    const emit = (threadId: string, federationTarget?: AgentEvent["federationTarget"]) => {
+      act(() => listeners.forEach((listener) => listener({
+        backend: "claude", federationTarget,
+        notification: { method: "thread/claudeSession/recovered", params: { threadId } },
+      })));
+    };
+    emit("other");
+    emit(claude.id, { scope: "remote", instanceId: "peer" });
+    expect(view.container.querySelector(".composer")).toBeNull();
+    emit(claude.id);
+    await waitFor(() => expect(view.container.querySelector(".composer")).not.toBeNull());
+    expect(desktopApi.continueClaudeThreadInNewSession).not.toHaveBeenCalled();
+  });
+
+  it("rechecks after a rejected recovery and unlocks only when the session returns", async () => {
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValue(false),
+      continueClaudeThreadInNewSession: vi.fn().mockRejectedValue(new Error("Session changed")),
+    };
+    const view = render(<ThreadView {...baseProps} desktopApi={desktopApi} selectedThread={claude} />);
+    const button = await screen.findByRole("button", { name: "Continue in a new session" });
+    fireEvent.click(button);
+    await screen.findByText("Session changed");
+    expect(view.container.querySelector(".composer")).toBeNull();
+    fireEvent.click(button);
+    await waitFor(() => expect(view.container.querySelector(".composer")).not.toBeNull());
+    expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores late checks after switching threads and never checks a peer against local sessions", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const second = Promise.withResolvers<boolean>();
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise),
+      continueClaudeThreadInNewSession: vi.fn(),
+    };
+    const props = { ...baseProps, desktopApi, selectedThread: claude };
+    const view = render(<ThreadView {...props} />);
+    view.rerender(<ThreadView {...props} selectedThread={{ ...claude, id: "other" }} />);
+    await act(async () => first.resolve(false));
+    expect(view.container.querySelector(".composer")).toBeNull();
+    await act(async () => second.resolve(false));
+    expect(view.container.querySelector(".composer")).not.toBeNull();
+    view.rerender(<ThreadView {...props} activeFederationTarget={{ scope: "remote", instanceId: "peer" }} />);
+    expect(view.container.querySelector(".composer")).not.toBeNull();
+    expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledTimes(2);
+  });
+
+  it("withholds the editor until the selected session is checked and explicit recovery succeeds", async () => {
+    const check = Promise.withResolvers<boolean>();
+    const recovery = Promise.withResolvers<{ threadId: string }>();
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn(() => check.promise),
+      continueClaudeThreadInNewSession: vi.fn(() => recovery.promise),
+    };
+    const { container } = render(<ThreadView {...baseProps} desktopApi={desktopApi} selectedThread={claude} />);
+    expect(container.querySelector(".composer")).toBeNull();
+    expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledWith({ threadId: claude.id });
+    check.resolve(true);
+    const button = await screen.findByRole("button", { name: "Continue in a new session" });
+    expect(container.querySelector(".composer")).toBeNull();
+    expect(inComposerColumn(button.closest(".missing-worktree-card"))).toBe(true);
+    expect(desktopApi.continueClaudeThreadInNewSession).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(desktopApi.continueClaudeThreadInNewSession).toHaveBeenCalledWith({ threadId: claude.id });
+    expect(container.querySelector(".composer")).toBeNull();
+    recovery.resolve({ threadId: claude.id });
+    await waitFor(() => expect(container.querySelector(".composer")).not.toBeNull());
+  });
+});
 
 describe("ThreadView with a missing worktree", () => {
   it("replaces the composer with the recovery card", () => {

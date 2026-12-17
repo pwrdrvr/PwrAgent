@@ -4217,11 +4217,13 @@ describe("ThreadView", () => {
   // `strict-mode` is the dev build's own shape: StrictMode re-runs a freshly
   // mounted composer's effects, which rebuilt the editor that focus had just
   // been handed to.
-  it.each(["composer", "strict-mode", "elsewhere", "moved-after-handoff", "visit-later"])("hands off environment setup without losing or stealing focus (%s)", async (focus) => {
+  it.each(["composer", "claude", "strict-mode", "elsewhere", "moved-after-handoff", "visit-later"])("hands off environment setup without losing or stealing focus (%s)", async (focus) => {
+    const backend = focus === "claude" ? "claude" : "codex";
+    const checkSession = vi.fn().mockResolvedValue(false);
     const { result } = renderHook(useComposerDraftStore);
     const draftStore = result.current;
     const launchpad: NavigationLaunchpadDraft = {
-      backend: "codex", directoryKey: "directory:/repo", directoryKind: "directory",
+      backend, directoryKey: "directory:/repo", directoryKind: "directory",
       directoryLabel: "Example", directoryPath: "/repo", executionMode: "default",
       prompt: "First message", workMode: "worktree", createdAt: 1, updatedAt: 1,
       codexEnvironmentId: "example-env",
@@ -4232,9 +4234,10 @@ describe("ThreadView", () => {
     };
     const composerScopeKey = "launchpad:starting:1:directory:/repo";
     const props: Omit<ThreadViewProps, "terminals"> = {
+      desktopApi: { isClaudeResumeSessionMissing: checkSession },
       addOptimisticUserMessage: () => "optimistic-1",
       backends: [{
-        kind: "codex", label: "Codex", available: true,
+        kind: backend, label: backend === "claude" ? "Claude" : "Codex", available: true,
         methods: ["thread/start", "turn/start"],
         capabilities: {
           listThreads: true, createThread: true, resumeThread: true, renameThread: false,
@@ -4284,6 +4287,7 @@ describe("ThreadView", () => {
     if (focus === "elsewhere") act(() => otherInput.focus());
 
     const thread = buildTimestampTargetThread("created-thread", "First message");
+    thread.source = backend;
     act(() => handoffLaunchpadComposer(draftStore, composerScopeKey, thread));
     if (focus === "moved-after-handoff") act(() => otherInput.focus());
     if (focus === "visit-later") {
@@ -4306,13 +4310,20 @@ describe("ThreadView", () => {
     // through another thread mounts a fresh one, as any other switch does.
     if (focus === "visit-later") expect(reply).not.toBe(input);
     else expect(reply).toBe(input);
-    if (focus === "composer" || focus === "strict-mode") {
+    if (focus === "composer" || focus === "strict-mode" || focus === "claude") {
       await waitFor(() => expect(reply).toHaveFocus());
       expect(reply.selectionStart).toBe(6);
       expect(window.getSelection()?.anchorNode?.textContent).toBe("Still typing");
       expect(window.getSelection()?.anchorOffset).toBe(6);
       fireEvent.change(document.activeElement!, { target: { value: "Still typing after setup" } });
       expect(reply).toHaveValue("Still typing after setup");
+      expect(checkSession).not.toHaveBeenCalled();
+      if (focus === "claude") {
+        const selected = { selectedLaunchpad: undefined, pendingLaunchpadCreation: undefined };
+        view.rerender(element({ ...selected, selectedThread: buildTimestampTargetThread("other", "Other") }));
+        await act(async () => view.rerender(element({ ...selected, selectedThread: thread })));
+        expect(checkSession).toHaveBeenCalledWith({ threadId: thread.id });
+      }
     } else if (focus === "visit-later") {
       expect(reply).not.toHaveFocus();
     } else {

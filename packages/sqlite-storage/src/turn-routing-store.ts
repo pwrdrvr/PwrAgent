@@ -1,4 +1,4 @@
-import type { TurnRoutingStorage } from "@pwragent/owner-core/turn-routing-engine";
+import { checkRoutingVersion, type TurnRoutingStorage } from "@pwragent/owner-core/turn-routing-engine";
 import {
   parseTurnRoutingRule, type TurnRoutingRule, type TurnRouteDecision,
 } from "@pwragent/shared/turn-routing";
@@ -58,12 +58,13 @@ export class TurnRoutingStore implements TurnRoutingStorage {
     return row && decode(row);
   }
 
-  upsert(input: TurnRoutingRule) {
+  upsert(input: TurnRoutingRule, expectedVersion?: number) {
     const rule = parseTurnRoutingRule(input);
     const json = JSON.stringify(rule);
     const db = this.state.raw;
     return db.transaction(() => {
       const previous = db.prepare("SELECT version, rule FROM turn_routing_rules WHERE id = ?").get(rule.id) as Row | undefined;
+      checkRoutingVersion(previous?.version, expectedVersion);
       if (previous?.rule === json) return decode(previous);
       if (!previous && (db.prepare("SELECT COUNT(*) FROM turn_routing_rules").pluck().get() as number) >= 128) {
         throw new Error("Routing rule limit reached.");
@@ -77,10 +78,12 @@ export class TurnRoutingStore implements TurnRoutingStorage {
     }).immediate();
   }
 
-  delete(id: string) {
+  delete(id: string, expectedVersion?: number) {
     const db = this.state.raw;
     return db.transaction(() => {
-      if (!this.get(id)) return false;
+      const previous = this.get(id);
+      checkRoutingVersion(previous?.version, expectedVersion);
+      if (!previous) return false;
       db.prepare("DELETE FROM turn_routing_rules WHERE id = ?").run(id);
       return true;
     }).immediate();

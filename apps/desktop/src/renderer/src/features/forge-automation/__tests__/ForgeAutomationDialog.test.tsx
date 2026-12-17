@@ -48,6 +48,22 @@ function save() {
 }
 
 describe("ForgeAutomationDialog", () => {
+  it("keeps the operator in Forge Automation while project changes are unsaved", () => {
+    const onOpenWorkflows = vi.fn();
+    renderDialog({ onOpenWorkflows });
+    const shortcut = screen.getByRole("button", { name: "Open workflows" });
+    const toggle = screen.getByRole("checkbox", { name: "Merge conflicts" });
+    expect(shortcut).toBeEnabled();
+    fireEvent.click(toggle);
+    expect(shortcut).toBeDisabled();
+    expect(screen.getByText("Save or undo changes before opening workflows.")).toBeVisible();
+    fireEvent.click(shortcut);
+    expect(onOpenWorkflows).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    fireEvent.click(shortcut);
+    expect(onOpenWorkflows).toHaveBeenCalledOnce();
+  });
+
   it("opens Active on a project with no stored setting, every kind on", () => {
     const { dialog } = renderDialog();
     expect(dialog).toHaveAccessibleDescription(

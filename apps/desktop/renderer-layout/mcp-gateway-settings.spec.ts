@@ -25,7 +25,7 @@ async function openGateway(page: Page, query: string) {
   await page.goto(`/settings-nav.html?pane=plugins&mcp=rows&${query}`);
   await expect(page.locator(".mcp-gateway-status")).toBeVisible();
   // Rows and their tool lists fill in from the stub API.
-  await expect(page.locator("article.settings-mcp-row")).toHaveCount(7);
+  await expect(page.locator("article.settings-mcp-row")).toHaveCount(8);
   await page.waitForLoadState("networkidle");
 }
 
@@ -68,6 +68,13 @@ test("controls end their rows with no overflow, covered control or axe violation
   for (const step of PLAN) {
     await openGateway(page, `theme=${step.theme}&gateway=${step.gateway}`);
     await openDrawers(page);
+    if (step.gateway === "on") {
+      // Non-vacuity: the Console row's access report and rename offer are
+      // drawn. With the gateway off no row reads its server.
+      const consoleRow = page.locator("article.settings-mcp-row", { hasText: "console.pwrapps.example" });
+      await expect(consoleRow.locator(".settings-mcp-row__access-workspace")).toHaveCount(4);
+      await expect(consoleRow.getByRole("button", { name: "Rename to PwrApps" })).toBeVisible();
+    }
     for (const width of step.widths) {
       const label = `${step.theme}, gateway ${step.gateway}, ${width}px`;
       if (width !== WIDTHS[0]) {
@@ -76,11 +83,11 @@ test("controls end their rows with no overflow, covered control or axe violation
       }
       const result = await page.evaluate(() => window.mcpGatewayInvariants!.check());
       // Non-vacuity: the rows, their drawers and the strip were all measured.
-      expect(result.rows, label).toBe(7);
+      expect(result.rows, label).toBe(8);
       expect(result.policyRows, label).toBeGreaterThan(3);
       expect(result.endChecks, label).toBeGreaterThan(3);
       expect(result.hitTestedControls, label).toBeGreaterThan(20);
-      expect(result.namesChecked, label).toBe(7);
+      expect(result.namesChecked, label).toBe(8);
       expect(result.violations, label).toEqual([]);
     }
     if (step.axe) {

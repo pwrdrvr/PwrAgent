@@ -375,6 +375,19 @@ class ClaudeRewindSessionGoneError extends Error {
   }
 }
 
+class ClaudeStartupSessionGoneError extends Error {
+  constructor(readonly sdkSessionId: string, cause: unknown) {
+    super(CLAUDE_SESSION_GONE_MESSAGE, { cause });
+  }
+}
+
+/** The CLI resolves a relative config directory at launch. Neither the
+ * desktop SDK nor the reader worker runs in the thread's directory. */
+function claudeSessionReadEnv(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+  const dir = env.CLAUDE_CONFIG_DIR;
+  return dir && !path.isAbsolute(dir) ? { ...env, CLAUDE_CONFIG_DIR: path.resolve(cwd, dir) } : env;
+}
+
 /**
  * Whether the SDK's session reads (`getSessionInfo`, `getSessionMessages`)
  * see the sessions of a Claude launched with `env`. They read this process's
@@ -402,10 +415,10 @@ async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionRead
  * error naming the session. Only that session's error matches: another
  * resume failure keeps Claude's own message.
  */
-function claudeResumedSessionGone(message: SDKResultMessage, resumed: LiveSession["resumed"]): string | undefined {
-  if (!resumed || message.subtype !== "error_during_execution") return undefined;
+function claudeResumedSessionGone(errors: string[], resumed: LiveSession["resumed"]): string | undefined {
+  if (!resumed) return undefined;
   const expected = `No conversation found with session ID: ${resumed.sdkSessionId}`;
-  if (!message.errors.some((error) => error.trim() === expected)) return undefined;
+  if (!errors.some((error) => error.trim() === expected)) return undefined;
   return resumed.fork ? CLAUDE_FORK_SOURCE_GONE_MESSAGE : CLAUDE_SESSION_GONE_MESSAGE;
 }
 
@@ -953,7 +966,8 @@ export class ClaudeBackend {
   /** Threads a rewind is changing; a message for one waits in the queue. */
   private readonly rewinding = new Set<string>();
   /** Threads recovering into a new session after their upstream Claude session was deleted. */
-  private readonly recovering = new Set<string>();
+  private readonly recovering = new Map<string, Promise<void>>();
+  private readonly resumeChecks = new Map<string, Promise<boolean>>();
   /**
    * Control queries a rewind runs against a thread's session. A turn waits
    * for them to close, so two CLI processes never resume one session.
@@ -1782,7 +1796,7 @@ export class ClaudeBackend {
     const candidates = known && sessionIds.includes(known.sessionId)
       ? [known]
       : sessionIds.flatMap((sessionId) => [{ sessionId, dir }, { sessionId, dir: undefined }]);
-    const messages = await this.withSessionReader(async (reader) => {
+    const messages = await this.withSessionReader(session.cwd, async (reader) => {
       for (const candidate of candidates) {
         // A session written before a move sits under another project folder.
         const found = await reader.getSubagentMessages(candidate.sessionId, taskId,
@@ -1944,6 +1958,12 @@ export class ClaudeBackend {
     this.turnStarts.add(starting);
     try {
       return await starting;
+    } catch (error) {
+      // Archive only after startTurnInSession has released its admission guard.
+      if (error instanceof ClaudeStartupSessionGoneError) {
+        await this.notifyOwnSessionGone({ threadId: params.threadId, sdkSessionId: error.sdkSessionId, source: "resume" });
+      }
+      throw error;
     } finally {
       this.turnStarts.delete(starting);
       // A live session uses the thread's MCP grants, so it keeps them too.
@@ -2070,7 +2090,7 @@ export class ClaudeBackend {
       }, { contextWindow: config.contextWindow }), overlay);
       if (overlay?.hasSecrets) current.redactSecrets = (text) => overlay.redact(text);
       controller.signal.throwIfAborted();
-      current.titleEnv = env;
+      current.titleEnv = claudeSessionReadEnv(env, session.cwd);
       // Only the account the Settings sign-in can reach may affect its status.
       const configDir = env.CLAUDE_CONFIG_DIR;
       const signInConfigDir = providerEnv.CLAUDE_CONFIG_DIR;
@@ -2270,7 +2290,12 @@ export class ClaudeBackend {
       return { backend: "claude", threadId, turnId: turn.turnId };
     } catch (error) {
       const cancelled = controller.signal.aborted;
-      const failure = cancelled ? "Claude turn cancelled before sending the prompt." : claudeExceptionMessage(error, live?.stderr ?? "", live?.redactSecrets);
+      // With MCP initialization the SDK can reject before consume sees a result.
+      const detail = claudeExceptionMessage(error, live?.stderr ?? "", live?.redactSecrets);
+      const gone = !cancelled && error instanceof Error
+        ? claudeResumedSessionGone([error.message.replace(/^Claude Code returned an error result: /, "")], live?.resumed)
+        : undefined;
+      const failure = cancelled ? "Claude turn cancelled before sending the prompt." : gone ?? detail;
       if (!cancelled) claudeBackendLog.warn("Claude turn failed during startup", {
         threadId, turnId: turn.turnId, error: failure, stderr: live?.stderr.slice(-320),
       });
@@ -2286,6 +2311,13 @@ export class ClaudeBackend {
         this.runSessionClosed(live);
       }
       if (turn.started) await this.finishUnsentTurn(threadId, turn, failure, live?.usesProviderAuth, cancelled);
+      if (gone === CLAUDE_SESSION_GONE_MESSAGE && live?.resumed && shouldAutoArchiveGoneClaudeSession({
+        source: "resume", sdkSessionId: live.resumed.sdkSessionId, fork: live.resumed.fork,
+        ephemeral: live.session.ephemeral, alreadyArchived: live.session.thread.archivedAt !== undefined,
+        cancelled: turn.interrupted === true,
+      })) {
+        throw new ClaudeStartupSessionGoneError(live.resumed.sdkSessionId, error);
+      }
       throw new Error(failure, { cause: error });
     } finally {
       if (this.starting.get(threadId) === controller) this.starting.delete(threadId);
@@ -2547,10 +2579,13 @@ export class ClaudeBackend {
         } });
         return;
       }
+      const recovery = loginRejected ? "claudeSignIn"
+        : failure === CLAUDE_SESSION_GONE_MESSAGE || failure === CLAUDE_FORK_SOURCE_GONE_MESSAGE
+          ? "claudeSessionGone" : undefined;
       await this.emit({ method: "turn/failed", params: {
         threadId, turnId: turn.turnId,
         turn: { id: turn.turnId, status: "failed", startedAt: turn.startedAt, error: {
-          message: failure, ...(loginRejected ? { recovery: "claudeSignIn" } : {}),
+          message: failure, ...(recovery ? { recovery } : {}),
         } },
       } });
     } finally {
@@ -2930,7 +2965,8 @@ export class ClaudeBackend {
             await this.settleInputWrites(live);
             for (const id of message.user_message_uuids ?? []) turn.pendingSteers.delete(id);
             if (message.user_message_uuid) turn.pendingSteers.delete(message.user_message_uuid);
-            const sessionGone = claudeResumedSessionGone(message, live.resumed);
+            const sessionGone = message.subtype === "error_during_execution"
+              ? claudeResumedSessionGone(message.errors, live.resumed) : undefined;
             if (sessionGone && !turn.resultFailure) {
               claudeBackendLog.warn("Claude no longer has the session this thread resumes", {
                 threadId, sdkSessionId: live.resumed?.sdkSessionId, fork: live.resumed?.fork,
@@ -4935,7 +4971,7 @@ export class ClaudeBackend {
   private async rewindPoint(session: ClaudeSession, target: ThreadRewindTarget): Promise<ClaudeRewindPoint> {
     if (!session.sdkSessionId) throw new Error("Claude has no conversation to rewind yet.");
     const sdkSessionId = session.sdkSessionId;
-    return await this.withSessionReader(async (reader) => await this.findRewindPoint(session, sdkSessionId, target, reader));
+    return await this.withSessionReader(session.cwd, async (reader) => await this.findRewindPoint(session, sdkSessionId, target, reader));
   }
 
   /**
@@ -4943,8 +4979,8 @@ export class ClaudeBackend {
    * see this process's account, not the one turns launch with, and another
    * account's store would read as a missing prompt or a deleted session.
    */
-  private async withSessionReader<T>(work: (reader: ClaudeSessionReads) => Promise<T>): Promise<T> {
-    const env = await this.launchEnvironment();
+  private async withSessionReader<T>(cwd: string, work: (reader: ClaudeSessionReads) => Promise<T>): Promise<T> {
+    const env = claudeSessionReadEnv(await this.launchEnvironment(), cwd);
     const { getSessionMessages, getSessionInfo, getSubagentMessages } = this.options;
     const readsHere = claudeSessionReadsSee(env);
     // Injected readers need no SDK, so a fully injected reader never loads it.
@@ -4966,6 +5002,45 @@ export class ClaudeBackend {
     }
   }
 
+  /** Share concurrent selections, never a settled result. Claude can remove
+   * its session between visits without changing PwrAgent's metadata. */
+  async isResumeSessionMissing(threadId: string): Promise<boolean> {
+    const pending = this.resumeChecks.get(threadId);
+    if (pending) return await pending;
+    const check = this.checkResumeSession(threadId);
+    this.resumeChecks.set(threadId, check);
+    try {
+      return await check;
+    } finally {
+      this.resumeChecks.delete(threadId);
+    }
+  }
+
+  private async checkResumeSession(threadId: string): Promise<boolean> {
+    while (!this.closing && !this.sessions.has(threadId)) {
+      // A recovery may still fail to save. Only the committed metadata
+      // tells a returning viewer whether the old session is still needed.
+      const recovery = this.recovering.get(threadId);
+      if (recovery) {
+        await recovery;
+        continue;
+      }
+      const session = await this.store.read(threadId);
+      const target = session.sdkSessionId ?? session.forkFromSdkSessionId;
+      if (session.ephemeral || !target || this.sessions.has(threadId) || this.closing) return false;
+      if (this.recovering.has(threadId)) continue;
+      const revision = this.options.providerEnvRevision?.();
+      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader));
+      if (this.recovering.has(threadId) || revision !== this.options.providerEnvRevision?.()) continue;
+      if (!gone || this.sessions.has(threadId) || this.closing) return false;
+      const current = await this.store.read(threadId);
+      if (this.recovering.has(threadId) || current.cwd !== session.cwd
+        || (current.sdkSessionId ?? current.forkFromSdkSessionId) !== target) continue;
+      return !this.sessions.has(threadId) && !this.closing;
+    }
+    return false;
+  }
+
   /**
    * Continue a thread whose Claude session Claude Code deleted. The gone
    * session is forgotten and the next one opens with the thread's own record
@@ -4978,19 +5053,22 @@ export class ClaudeBackend {
     if (busyOther() || this.recovering.has(threadId)) {
       throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
     }
-    this.recovering.add(threadId);
+    const settled = claudeDeferred();
+    this.recovering.set(threadId, settled.promise);
     try {
       const session = await this.store.read(threadId);
       if (session.ephemeral) throw new Error("This thread has no Claude session to replace.");
       const previous = session.sdkSessionId ?? session.forkFromSdkSessionId;
       if (!previous) throw new Error("This thread has no Claude session to replace.");
-      if (!await this.withSessionReader(async (reader) => await claudeSessionGone(previous, reader))) {
+      const revision = this.options.providerEnvRevision?.();
+      if (!await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(previous, reader))) {
         throw new Error(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
       }
       await this.store.withMetadataMutation(threadId, async () => {
         if (busyOther()) throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
         const current = await this.store.read(threadId);
-        if ((current.sdkSessionId ?? current.forkFromSdkSessionId) !== previous) {
+        if (current.cwd !== session.cwd || revision !== this.options.providerEnvRevision?.()
+          || (current.sdkSessionId ?? current.forkFromSdkSessionId) !== previous) {
           throw new Error("This thread's Claude session changed. Send your message again.");
         }
         current.sessionRestarts = [...current.sessionRestarts ?? [], { at: Date.now(), previousSdkSessionId: previous }];
@@ -5005,6 +5083,7 @@ export class ClaudeBackend {
       return { threadId };
     } finally {
       this.recovering.delete(threadId);
+      settled.resolve();
     }
   }
 
@@ -5275,6 +5354,7 @@ export class ClaudeBackend {
       // Discovery has no live session entry. Drain its CLI work too, without
       // joining notification delivery that can itself request backend close.
       Promise.allSettled([...this.discoveryOperations]),
+      Promise.allSettled([...this.resumeChecks.values()]),
       Promise.allSettled([...this.turnStarts]),
       Promise.all([...this.sessions.values()].map((live) => this.closeSession(live))),
     ]);

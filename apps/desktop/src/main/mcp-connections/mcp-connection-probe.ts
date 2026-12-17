@@ -10,7 +10,11 @@ import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
 
 type ServerInfo = { title?: unknown; name?: unknown };
 
-function initializeDisplayName(info: ServerInfo | undefined): string | undefined {
+/**
+ * A server's own name for itself, from initialize's `serverInfo`: its title,
+ * else its name, cleaned for display. Absent when neither is usable.
+ */
+export function mcpServerInfoDisplayName(info: ServerInfo | undefined): string | undefined {
   return usableRemoteMcpDisplayName(info?.title) ?? usableRemoteMcpDisplayName(info?.name);
 }
 
@@ -29,7 +33,7 @@ async function probeIpc(serverUrl: string, executable?: string): Promise<ProbeMc
   try {
     await client.connect(transport, { signal, timeout: MCP_CONNECTION_PROBE_TIMEOUT_MS });
     return {
-      ok: true, serverUrl, authMode: "none", serverName: initializeDisplayName(client.getServerVersion()),
+      ok: true, serverUrl, authMode: "none", serverName: mcpServerInfoDisplayName(client.getServerVersion()),
     };
   } catch (error) {
     if (isStreamableHttpError(error) && error.code === 401) {
@@ -187,7 +191,7 @@ async function probeInitialize(
       }
       return {
         kind: "mcp",
-        serverName: initializeDisplayName(parsed.result?.serverInfo),
+        serverName: mcpServerInfoDisplayName(parsed.result?.serverInfo),
       };
     } catch {
       return { kind: "not_mcp", status: response.status };

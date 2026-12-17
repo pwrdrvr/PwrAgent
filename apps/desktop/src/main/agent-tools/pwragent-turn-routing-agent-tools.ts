@@ -1,5 +1,6 @@
-import { checkRouteScope } from "@pwragent/owner-core/turn-routing-engine";
+import { checkRouteScope, checkRoutingVersion } from "@pwragent/owner-core/turn-routing-engine";
 import { API_KEY_ID_PATTERN, validateApiKeyName } from "@pwragent/shared/api-keys";
+import { stockSelectors } from "@pwragent/shared/factory-prompts";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -25,12 +26,13 @@ const rule = object({
   match: object(fields(routeMatchFields)), set: object(fields(routeActionFields)),
 }, ["id", "match", "set"]);
 const byId = object({ id: string }, ["id"]);
+const expectedVersion = { type: "integer", minimum: 0, description: "Version from get/list, or 0 to require a new rule." };
 const operations = {
-  routing_rule_list: [true, "List profile turn routing rules and versions.", object({})],
+  routing_rule_list: [true, "List profile rules and versions plus stock selectors, prompt names and caller context for routing_rule_test. Use prompt_template_get to inspect a template.", object({})],
   routing_rule_get: [true, "Read one routing rule by id.", byId],
-  routing_rule_upsert: [false, "Replace a profile rule. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule }, ["rule"])],
-  routing_rule_delete: [false, "Delete a profile routing rule by id.", byId],
-  routing_rule_test: [true, "Simulate a turn with optional replacement rule. No dispatch or audit write.", object({
+  routing_rule_upsert: [false, "Replace a profile rule. Use match.selector to group a named model plan and match.provenance for desktop, messaging, federation, automation or forge. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule, expectedVersion }, ["rule"])],
+  routing_rule_delete: [false, "Delete a profile routing rule by id.", object({ id: string, expectedVersion }, ["id"])],
+  routing_rule_test: [true, "Test a saved or proposed selector rule without dispatch. Set context.backend, selector, role, callerKind, stepKind and provenance as at runtime. For script inference use script, prompt and workflow for those last three fields when run by a workflow. Omit model to test lightweight fallback. Inspect selection.modelSource, chosen, skipped and diagnostics.", object({
     context: object(fields([...routeMatchFields, "apiKeyId", "authProfileId"]), ["backend"]), rule,
   }, ["context"])],
 } as const;
@@ -65,15 +67,20 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
           const { service } = tools;
           const { storage } = service;
           switch (name) {
-            case "routing_rule_list": return agentToolSuccess({ rules: storage.list() });
+            case "routing_rule_list": return agentToolSuccess({ rules: storage.list(), stockSelectors });
             case "routing_rule_get": return agentToolSuccess({ rule: storage.get(routeId(args.id)) ?? null });
-            case "routing_rule_delete": return agentToolSuccess({ deleted: storage.delete(routeId(args.id)) });
+            case "routing_rule_delete": {
+              const id = routeId(args.id);
+              const version = checkRoutingVersion(storage.get(id)?.version, args.expectedVersion);
+              return agentToolSuccess({ deleted: storage.delete(id, version) });
+            }
             case "routing_rule_upsert": {
               const candidate = readRule(service, args.rule);
               if (!checkRouteScope(candidate)) {
                 return agentToolFailure({ code: "forbidden", message: "Project rules can only lower effort." });
               }
-              return agentToolSuccess({ rule: storage.upsert(candidate) });
+              const version = checkRoutingVersion(storage.get(candidate.id)?.version, args.expectedVersion);
+              return agentToolSuccess({ rule: storage.upsert(candidate, version) });
             }
             case "routing_rule_test": {
               const candidate = args.rule === undefined ? undefined : { ...readRule(service, args.rule), version: 0 };
@@ -83,7 +90,10 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
               return agentToolSuccess({ ...preview, effective: { ...preview.effective } });
             }
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith("Routing rule changed.")) {
+            return agentToolFailure({ code: "invalid_arguments", message: error.message });
+          }
           return agentToolFailure({ code: "invalid_arguments", message: "Check routing fields, scope and vault reference." });
         }
       },

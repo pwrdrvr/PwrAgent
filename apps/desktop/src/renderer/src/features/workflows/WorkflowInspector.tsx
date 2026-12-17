@@ -4,6 +4,10 @@ import type { WorkflowReceipt } from "@pwragent/shared/workflow-setup";
 
 type Edge = WorkflowGraph["edges"][number];
 
+export function workflowCount(value: number, noun: string) {
+  return value + " " + noun + (value === 1 ? "" : "s");
+}
+
 // Ports occupy separate rows. Route transitions in the gutter, outside all
 // labels and buttons. A backward transition can also be a self-loop.
 export function layoutWorkflow(graph: WorkflowGraph) {
@@ -53,7 +57,8 @@ export function layoutWorkflow(graph: WorkflowGraph) {
   return { nodes, edges, height, exitLeft, width: exitLeft + 212 };
 }
 
-export function WorkflowInspector({ graph, steps = [] }: {
+export function WorkflowInspector({ graph, steps = [], editNode }: {
+  editNode?: (id: string) => void;
   graph: WorkflowGraph; steps?: WorkflowReceipt["steps"];
 }) {
   const marker = useId();
@@ -88,7 +93,7 @@ export function WorkflowInspector({ graph, steps = [] }: {
       <button type="button" onClick={() => setZoom(Math.min(1.6, zoom + .2))} aria-label="Zoom in">+</button></>}
     </div>
     <div className="wf-split">
-      <div className="wf-viewport" ref={canvas} role="group" aria-label={graph.slug + " · " + nodes.length + " steps"}
+      <div className="wf-viewport" ref={canvas} role="group" aria-label={graph.slug + " · " + workflowCount(nodes.length, "step")}
         aria-describedby={marker + "-legend"}>
         {outline && <ol className="wf-outline">{nodes.map(({ node, index: i, ports }) =>
           <li key={node.id}>
@@ -144,6 +149,7 @@ export function WorkflowInspector({ graph, steps = [] }: {
         </div>)}
         {visits.map(step => <p key={step.seq}>#{step.seq} {step.status} · {step.port ?? "No port"}
           {step.recovered ? " · " + step.recovered + " failures collected" : ""}</p>)}
+        {editNode && <button type="button" onClick={() => editNode(selected.node.id)}>Edit {selected.node.id}</button>}
         <h4>Definition</h4>
         <dl>{Object.entries(selected.node).filter(([key]) => !["id", "type", "timeoutMs"].includes(key))
           .map(([key, value]) => <div key={key}><dt>{key}</dt>
