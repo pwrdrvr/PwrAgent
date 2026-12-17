@@ -33,6 +33,7 @@ export {
   splitTextForDelivery,
   type MessageTextMeasure,
 } from "./text-splitting";
+export { readAttachmentResponse } from "./attachment-download";
 export { evictStaleStreamAnchors } from "./stream-anchors";
 export {
   MessagingRateLimitGate,
@@ -2260,6 +2261,7 @@ export type MessagingCallbackHandleRecord = {
 };
 
 export type MessagingAttachmentDownloadRequest = {
+  signal?: AbortSignal;
   attachment: MessagingAttachmentDescriptor;
   maxBytes: number;
 };

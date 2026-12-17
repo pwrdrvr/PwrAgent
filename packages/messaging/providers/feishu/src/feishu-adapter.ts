@@ -12,7 +12,6 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { Readable } from "node:stream";
 import type {
   MessagingPrivateConversationResolveResult,
   MessagingActorIdentity,
@@ -47,6 +46,7 @@ import {
   extractMessagingPairingToken,
   MESSAGING_CALLBACK_HANDLE_TTL_MS,
   messagingInlineImageBytes,
+  readAttachmentResponse,
   splitTextForDelivery,
   notifyEachListener,
   notifyEachListenerAsync,
@@ -112,6 +112,7 @@ type FeishuMessageResourceType = "file" | "image";
 export type FeishuApi = {
   deleteMessage(params: { messageId: string }): Promise<void>;
   downloadFile(params: {
+    signal?: AbortSignal;
     fileKey: string;
     maxBytes: number;
     messageId: string;
@@ -760,6 +761,7 @@ export class FeishuAdapter implements FeishuProviderAdapter {
       throw new Error("Feishu attachment is missing message id");
     }
     const data = await this.api.downloadFile({
+      signal: request.signal,
       fileKey,
       maxBytes: request.maxBytes,
       messageId,
@@ -2084,42 +2086,24 @@ class DirectFeishuApi implements FeishuApi {
   }
 
   async downloadFile(params: {
+    signal?: AbortSignal;
     fileKey: string;
     maxBytes: number;
     messageId: string;
     resourceType: FeishuMessageResourceType;
   }): Promise<Uint8Array> {
-    const token = await this.getTenantAccessToken();
+    const token = await this.getTenantAccessToken(params.signal);
     const response = await fetch(
       `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/resources/${encodeURIComponent(params.fileKey)}?type=${params.resourceType}`,
       {
         headers: { authorization: `Bearer ${token}` },
+        signal: params.signal,
       },
     );
-    if (!response.ok) {
-      throw new Error(`Feishu file download failed: ${response.status}`);
-    }
-    const length = Number(response.headers.get("content-length"));
-    if (Number.isFinite(length) && length > params.maxBytes) {
-      throw new Error("Feishu attachment exceeds download limit");
-    }
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for await (const chunk of Readable.fromWeb(response.body as never)) {
-      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer);
-      total += bytes.byteLength;
-      if (total > params.maxBytes) {
-        throw new Error("Feishu attachment exceeds download limit");
-      }
-      chunks.push(bytes);
-    }
-    const data = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      data.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return data;
+    return readAttachmentResponse(response, params.maxBytes, {
+      http: `Feishu file download failed: ${response.status}`,
+      limit: "Feishu attachment exceeds download limit",
+    });
   }
 
   private async request<T>(path: string, init: RequestInit): Promise<T> {
@@ -2150,12 +2134,13 @@ class DirectFeishuApi implements FeishuApi {
     return (parsed.data ?? (parsed.bot ? { bot: parsed.bot } : {}) as T) as T;
   }
 
-  private async getTenantAccessToken(): Promise<string> {
+  private async getTenantAccessToken(signal?: AbortSignal): Promise<string> {
     const now = Date.now();
     if (this.tenantAccessToken && this.tenantAccessToken.expiresAt > now + 60_000) {
       return this.tenantAccessToken.value;
     }
     const response = await fetch(`${this.baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({

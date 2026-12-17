@@ -47,6 +47,7 @@ import type {
   MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
 import {
+  readAttachmentResponse,
   captureMessagingInboundReceipt,
   evictStaleStreamAnchors,
   extractMessagingPairingToken,
@@ -90,12 +91,7 @@ export const DISCORD_GLOBAL_RATE_LIMIT_BUCKET_ID = "discord:bot";
 const DISCORD_TYPING_SIGNAL_INTERVAL_MS = 4_000;
 const DISCORD_CHANNEL_TYPE_DM = 1;
 
-type FetchLike = (url: string) => Promise<{
-  arrayBuffer(): Promise<ArrayBuffer>;
-  ok: boolean;
-  status: number;
-  statusText: string;
-}>;
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 type DiscordTypingSignal = {
   interval: ReturnType<typeof setInterval>;
@@ -565,16 +561,11 @@ export class DiscordAdapter implements DiscordProviderAdapter {
     if (typeof url !== "string" || !url) {
       throw new Error("Discord attachment URL is missing.");
     }
-    const response = await this.fetch(url);
-    if (!response.ok) {
-      throw new Error(
-        `Discord attachment download failed: ${response.status} ${response.statusText}`,
-      );
-    }
-    const data = new Uint8Array(await response.arrayBuffer());
-    if (data.byteLength > request.maxBytes) {
-      throw new Error("Discord attachment exceeds the configured download limit.");
-    }
+    const response = await this.fetch(url, { signal: request.signal });
+    const data = await readAttachmentResponse(response, request.maxBytes, {
+      http: `Discord attachment download failed: ${response.status} ${response.statusText}`,
+      limit: "Discord attachment exceeds the configured download limit.",
+    });
     return {
       data,
       fileName: request.attachment.name,

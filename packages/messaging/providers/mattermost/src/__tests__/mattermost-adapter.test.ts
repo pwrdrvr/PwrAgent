@@ -10,7 +10,7 @@ import type {
 } from "@pwragent/messaging-interface";
 import type { MattermostMessageAttachment } from "../mattermost-formatting.ts";
 import type { Client4, WebSocketClient } from "@mattermost/client";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 
 const fakeStore: MessagingCallbackHandleStore = {
   resolveCallbackHandle: async () => undefined,
@@ -1791,6 +1791,27 @@ describe("MattermostAdapter — inbound-rejected listeners", () => {
       });
     }
   });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const adapter = new MattermostAdapter({
+    callbackHandleStore: fakeStore, config: baseConfig, logger: silentLogger,
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        return response;
+      });
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { fileId: "file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });
 
 describe("signed Mattermost button delivery", () => {
