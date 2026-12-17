@@ -45,6 +45,7 @@ class Source {
   private readonly candidates = new Map<number, { at: number; revision: string }>();
   private readonly accepted = new Set<string>();
   readonly threadIds = new Set<number>();
+  incomplete = false;
   ready = false;
   started = 0;
   completed = 0;
@@ -85,6 +86,7 @@ class Source {
       this.cursors.clear();
       this.candidates.clear();
       this.threadIds.clear();
+      this.incomplete = false;
     }
     let after: string | undefined;
     if (this.kind === "inline" && result.next != null) {
@@ -100,13 +102,25 @@ class Source {
       if (this.kind !== "inline") {
         this.collect(row, since, false);
       } else if (Array.isArray(row.comments)) {
-        for (const comment of row.comments.slice(0, THREAD_COMMENTS)) {
+        const comments = row.comments.slice(0, THREAD_COMMENTS);
+        const extra = Array.isArray(row.additionalCommentIds) ? row.additionalCommentIds : [];
+        for (const id of extra) {
+          if (typeof id === "number" && Number.isSafeInteger(id)) this.threadIds.add(id);
+          else this.incomplete = true;
+        }
+        if (typeof row.commentCount === "number" && row.commentCount > comments.length + extra.length) {
+          this.incomplete = true;
+        }
+        for (const comment of comments) {
           this.collect(record(comment), since, row.isResolved === true);
         }
+      } else {
+        this.incomplete = true;
       }
     }
     const more = this.kind === "inline" ? after !== undefined : result.nextPage === this.page + 1;
     this.ready = !more || this.page === PAGES;
+    if (more && this.ready) this.incomplete = true;
     this.page = this.ready ? 1 : this.page + 1;
     this.after = this.ready ? undefined : after;
   }
@@ -144,6 +158,12 @@ class Source {
       this.nextRead = this.now() + POLL_MS;
       log.warn("Forge feedback read deferred", { kind: this.kind });
     }
+  }
+
+  discardUncoveredNotes() {
+    // Retry from the next snapshot without pinning a truncated watch in
+    // the rotation or acknowledging any of these IDs as delivered.
+    if (this.ready && !this.delivering) this.candidates.clear();
   }
 
   drain(input: Observation, signal: AbortSignal, exclude?: Set<number>) {
@@ -218,26 +238,23 @@ class Watch {
     // appear in list_issue_comments, including those in resolved threads.
     // Hold a completed notes scan until discussions cover its last page.
     const covered = () => this.inline.ready && this.inline.started >= this.comments.completed;
+    const drainComments = () => {
+      // Missing IDs are not evidence of standalone comments when coverage
+      // ended at the page limit or a discussion omitted some of its IDs.
+      if (this.inline.incomplete) return this.comments.discardUncoveredNotes();
+      return this.comments.drain(input, signal, new Set(this.inline.threadIds));
+    };
     if (rotating && this.comments.ready && covered()) {
       // Drain the matched pair before replacing its discussion IDs.
-      await Promise.all([
-        this.comments.drain(input, signal, new Set(this.inline.threadIds)),
-        this.inline.drain(input, signal),
-      ]);
+      await Promise.all([drainComments(), this.inline.drain(input, signal)]);
       return;
     }
-    const notes = !this.comments.ready || covered() ? this.comments.read(input, signal, round) : undefined;
-    const discussions = this.inline.read(input, signal, round);
-    await Promise.all([
-      Promise.all([notes, discussions]).then(() => {
-        // A notes page is not finished until the discussions scan that
-        // started after it has caught up. A repeated read failure must
-        // still let other watches rotate in after the normal cooldown.
-        this.awaitingCoverage = this.comments.ready && this.inline.ready && !covered();
-        if (covered()) return this.comments.drain(input, signal, new Set(this.inline.threadIds));
-      }),
-      discussions.then(() => this.inline.drain(input, signal)),
-    ]);
+    // Start the discussion request only after this round's notes snapshot.
+    // A scan continued from an earlier round still needs a fresh first page.
+    if (!this.comments.ready || covered()) await this.comments.read(input, signal, round);
+    await this.inline.read(input, signal, round);
+    this.awaitingCoverage = this.comments.ready && this.inline.ready && !covered();
+    await Promise.all([covered() && drainComments(), this.inline.drain(input, signal)]);
   }
 }
 

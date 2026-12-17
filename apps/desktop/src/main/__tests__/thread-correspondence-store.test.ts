@@ -559,3 +559,39 @@ it("limits accepted workflow context across profile handoffs and refills after f
   now.mockReturnValue(1_300_001);
   expect(writer.pendingWorkflowNotices(owner)).toHaveLength(2);
 });
+
+it.each([8, 16, 32])("parses only appended records across %i completion and acknowledgement cycles", count => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workflow-offset-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = record().source;
+  const reader = new ThreadCorrespondenceStore(dir);
+  const writer = new ThreadCorrespondenceStore(dir);
+  const parse = vi.spyOn(JSON, "parse");
+  try {
+    for (let i = 0; i < count; i++) {
+      const id = String(i);
+      writer.workflowNotice(owner, id, "π");
+      expect(reader.pendingWorkflowNotices(owner).map(notice => notice.id)).toEqual([id]);
+      reader.workflowNotice(owner, id, undefined, 100);
+    }
+    expect(reader.pendingWorkflowNotices(owner)).toEqual([]);
+    expect(parse.mock.calls.filter(([line]) => line.startsWith('{"id":'))).toHaveLength(2 * count);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+it("reassembles a workflow notice split inside a multibyte character", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workflow-tail-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = record().source;
+  const reader = new ThreadCorrespondenceStore(dir);
+  reader.workflowNotice(owner, "one", "first");
+  const file = path.join(dir, readdirSync(dir)[0]!);
+  const line = Buffer.from('{"id":"two","text":"π"}\n');
+  const split = line.indexOf("π") + 1;
+  appendFileSync(file, line.subarray(0, split));
+  expect(reader.pendingWorkflowNotices(owner).map(n => n.id)).toEqual(["one"]);
+  appendFileSync(file, line.subarray(split));
+  expect(reader.pendingWorkflowNotices(owner)[1]?.text).toContain("π");
+});

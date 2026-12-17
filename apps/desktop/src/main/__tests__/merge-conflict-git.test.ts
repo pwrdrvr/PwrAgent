@@ -8,6 +8,7 @@ import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-stor
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { ScriptService } from "../scripts/script-service";
 import { StateDb } from "../state/state-db";
+import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { conflictGraph } from "../workflows/merge-conflict-graph";
 import { withConflictWorkerSlot, WorkflowService } from "../workflows/workflow-service";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -25,7 +26,7 @@ async function git(cwd: string, ...args: string[]) {
 
 const allowed = { canAdmit: async () => true, signal: new AbortController().signal };
 
-async function fixture(conflict: boolean, second = false) {
+async function fixture(conflict: boolean, second = false, repeated = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "conflict-oracle-"));
   const restore = isolateProcessGitEnvironment(root);
   onTestFinished(async () => {
@@ -41,10 +42,10 @@ async function fixture(conflict: boolean, second = false) {
   await git(cwd, "config", "user.email", "fixture@example.invalid");
   await git(cwd, "config", "rebase.updateRefs", "true");
   await git(cwd, "remote", "add", "origin", remote);
-  const commit = async (name: string, text: string) => {
+  const commit = async (name: string, text: string, message = text) => {
     await writeFile(path.join(cwd, name), text + "\n");
     await git(cwd, "add", name);
-    await git(cwd, "commit", "-m", text);
+    await git(cwd, "commit", "-m", message);
     return git(cwd, "rev-parse", "HEAD");
   };
   await commit("shared", "initial");
@@ -53,17 +54,46 @@ async function fixture(conflict: boolean, second = false) {
     await commit("src/auth/key.ts", "original");
   }
   await git(cwd, "branch", "topic");
+  if (repeated) await commit("shared", "topic", "independent upstream change");
   await commit("shared", "upstream");
   if (second) await commit("src/auth/key.ts", "main key");
   const baseSha = await git(cwd, "rev-parse", "HEAD");
   await git(cwd, "checkout", "topic");
   await commit(conflict ? "shared" : "local", "topic");
   if (second) await commit("src/auth/key.ts", "topic key");
+  if (repeated) await commit("unrelated", "other edit");
   const headSha = await git(cwd, "rev-parse", "HEAD");
   await git(cwd, "push", "origin", "main", "topic");
   const input = { cwd, prKey: normalizeGitOriginUrl(remote) + "#1", branch: "topic", headSha, baseRefName: "main", baseSha, isIdle: () => true };
   return { cwd, remote, input, worktrees: await git(cwd, "worktree", "list", "--porcelain") };
 }
+
+it("replays a topic patch even when upstream applied and then changed it", async () => {
+  const { cwd, input } = await fixture(true, false, true);
+  expect(await git(cwd, "merge-base", "topic", "main")).toBe(await git(cwd, "rev-parse", "topic~2"));
+  expect(await git(cwd, "show", "topic:shared")).toBe("topic");
+  expect(await git(cwd, "show", "main:shared")).toBe("upstream");
+  await withConflictWorktree(input, async run => {
+    expect(run.telemetry?.files).toEqual(["shared"]);
+  });
+});
+
+it("refuses patch skipping when selected Git only mentions reapplication in help prose", async () => {
+  const { input, remote } = await fixture(false);
+  const original = executable.runGitCommand;
+  const spy = vi.spyOn(executable, "runGitCommand").mockImplementation(async (...args) => {
+    if (args[1].join(" ") === "rebase -h") {
+      return { stdout: "usage: git rebase [--reapply-cherry-picks]\n    --other  see --reapply-cherry-picks", stderr: "" };
+    }
+    return original(...args);
+  });
+  try {
+    await expect(withConflictWorktree(input, async () => {})).rejects.toThrow(/rebase failed/);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+  } finally {
+    spy.mockRestore();
+  }
+});
 
 it("publishes a clean rebase and syncs only after verification, even with rebase.updateRefs enabled", async () => {
   const { cwd, remote, input } = await fixture(false);
@@ -154,6 +184,7 @@ it("routes an ordinary PR thread through isolated workers without requiring an A
       const role = args.routing!.role!;
       roles.push(role);
       expect(args).toMatchObject({
+        agentBackend: owner.backend, agentThreadId: owner.threadId,
         model: "catalog-mini", suppressBindingBroadcast: true, routing: { callerKind: "workflow", role, stepKind: role, provenance: "forge", selector: role === "judge" ? "merge-judge" : "merge-low" },
       });
       expect(args.cwd).not.toBe(cwd);
@@ -349,4 +380,56 @@ it("retains verified publication when worktree cleanup reports an error", async 
   });
   expect(cleanup).toHaveBeenCalledOnce();
   expect(await git(remote, "rev-parse", "topic")).toBe(result.newHeadSha);
+});
+
+it("routes bound conflict workers by the selected project while editing only the detached checkout", async () => {
+  const { input, cwd } = await fixture(true);
+  const { dbPath, tempDir } = createTempStateDb("project-routing-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const owner = { backend: "claude", threadId: "owner" } as const;
+  const project = "/canonical/repo";
+  const event: ForgeDelivery = {
+    match: { actor: owner, slug: conflictGraph.slug, version: 1, revision: 1, since: 1, values: {},
+      binding: { kind: "forge", enabled: true, event: "merge-conflict", scope: "all", projects: [], input: {} } },
+    context: { owner, project, event: "merge-conflict", prKey: input.prKey,
+      repository: { host: "github.com", provider: "github", owner: "org", repo: "repo" } },
+    pr: { ...input, number: 1, url: "https://github.com/org/repo/pull/1", provider: "github.com", org: "org", repo: "repo",
+      state: "failing", lifecycleState: "open", mergeState: "conflicting", checkState: "failing",
+      reviewState: "ready_for_review", commitShas: [] },
+    canAdmit: async () => true,
+  };
+  const handoff = vi.fn(async () => ({ backend: "codex", model: "mini" }));
+  const start = vi.fn(async (_request: Parameters<DesktopBackendRegistry["startAutomationHeadlessTurn"]>[0]) => {
+    throw new Error("stop after routing");
+  });
+  const scheduler = new ProviderConcurrencyScheduler();
+  const host = {
+    getProviderConcurrencyScheduler: () => scheduler,
+    onProviderConcurrencyAdmitted: () => () => {},
+    resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({}),
+    promptTemplateOwner: async () => ({ service: new PromptTemplateService(cwd) }),
+    isResearchDecisionsReady: async () => false,
+    readBackendModelOptions: async () => ({ models: [{ id: "mini" }] }),
+    onEvent: () => () => {},
+    turnRouting: { handoff },
+    startAutomationHeadlessTurn: start,
+  } as unknown as DesktopBackendRegistry;
+  const service = new WorkflowService(host, vi.fn(), () => false, String, store, {} as ScriptService);
+  vi.spyOn(service, "matchForge").mockReturnValue(event.match);
+  try {
+    await expect(service.runConflict({ ...input, ...owner, prNumber: 1, canAdmit: event.canAdmit },
+      DEFAULT_MERGE_CONFLICT_WORKFLOW, event)).rejects.toThrow();
+    expect(handoff).toHaveBeenCalledWith(expect.objectContaining({ projectKey: "directory:" + project }),
+      expect.anything(), expect.anything());
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex", agentBackend: owner.backend, cwd: expect.any(String),
+    }));
+    expect([cwd, project]).not.toContain(start.mock.calls[0]![0].cwd);
+  } finally {
+    service.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
 });

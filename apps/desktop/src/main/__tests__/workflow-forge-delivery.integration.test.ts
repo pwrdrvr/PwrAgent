@@ -148,3 +148,28 @@ it("retains a feedback revision when the PR changes while admitting the run", as
     time.mockRestore();
   }
 });
+
+it.each(["get_pull_request", "get_commit_checks", "get_pull_request_diff"])("binds direct %s nodes to the event repository", async name => {
+  const repository = { host: "github.com", provider: "github", owner: "org", repo: "repo" } as const;
+  const callScriptTool = vi.fn(async () => ({}));
+  const host = {
+    resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({}),
+    callScriptTool,
+  } as unknown as DesktopBackendRegistry;
+  const owner = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String,
+    {} as WorkflowGraphStore, {} as ScriptService);
+  const engine = owner["engine"](actor, {
+    event: "ci-failure", owner: actor, project: "/repo", prKey: "github.com/org/repo#8", repository,
+  });
+  const signal = new AbortController().signal;
+  const args = name === "get_commit_checks" ? { headSha: "a".repeat(40) } : { number: 8 };
+  try {
+    await engine["ports"].action({ type: "tool", name }, args, signal, vi.fn(),
+      { slug: graph.slug, node: "read" },
+      { runId: "run", slug: graph.slug, nodeId: "read" }, vi.fn());
+    expect(callScriptTool).toHaveBeenCalledWith(actor, name, { ...args, repository }, signal);
+  } finally {
+    owner.stop();
+  }
+});

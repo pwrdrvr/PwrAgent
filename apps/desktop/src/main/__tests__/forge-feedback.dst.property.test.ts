@@ -402,3 +402,41 @@ it.each(["github", "gitlab"] as const)("finishes %s paginated scans at cold rota
   }
   expect(seen.size).toBe(256 * 3);
 });
+
+it("starts GitLab discussion coverage after the notes response even in the same poll", async () => {
+  let posted = false;
+  const poll = () => observer.observe({
+    ...target, repository: { ...repository, provider: "gitlab" }, deliver,
+    call: async name => {
+      if (name === threads) return { threads: posted ? [{ comments: [inline(7)] }] : [] };
+      await Promise.resolve();
+      posted = true;
+      return { comments: [row(7)] };
+    },
+  });
+  await poll();
+  clock.advance(5 * minute);
+  await poll();
+  expect(delivered.map(item => item.kind)).toEqual(["inline"]);
+});
+
+it("withholds an unmatched GitLab note if a resolved discussion is truncated", async () => {
+  await observer.observe({
+    ...target, repository: { ...repository, provider: "gitlab" }, deliver,
+    call: async name => name === comments ? { comments: [row(21)] } : {
+      threads: [{ isResolved: true, commentCount: 21, comments: Array.from({ length: 20 }, (_, i) => inline(i + 1)) }],
+    },
+  });
+  expect(delivered).toEqual([]);
+});
+
+it("delivers standalone notes beside late replies in a resolved GitLab discussion", async () => {
+  await observer.observe({
+    ...target, repository: { ...repository, provider: "gitlab" }, deliver,
+    call: async name => name === comments ? { comments: [row(21), row(22)] } : {
+      threads: [{ isResolved: true, commentCount: 21, additionalCommentIds: [21],
+        comments: Array.from({ length: 20 }, (_, i) => inline(i + 1)) }],
+    },
+  });
+  expect(delivered.map(item => item.commentId)).toEqual([22]);
+});

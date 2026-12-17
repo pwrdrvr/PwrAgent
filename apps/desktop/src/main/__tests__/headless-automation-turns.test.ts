@@ -15,8 +15,11 @@ function fixture() {
   const bindThread = vi.fn((id: string) => { order.push(`bind:${id}`); });
   const revoke = vi.fn(() => { order.push("revoke"); });
   const routing = { route: vi.fn(async (_request: unknown, settings: unknown) => settings), accepted: vi.fn() };
+  const overlay = vi.fn(async ({ backend }: { backend: string }) => backend === "claude" ? {
+    backend: "claude" as const, threadId: "agent", executionMode: "full-access" as const, model: "source-only", extraLinkedDirectories: [],
+  } : undefined);
   const owner = new HeadlessAutomationTurns({
-    stores: { threads: { getThreadOverlayState: async () => undefined } },
+    stores: { threads: { getThreadOverlayState: overlay } },
     emit: async ({ notification }) => {
       if (notification.method === "thread/turnQueue/updated" && typeof notification.params.status === "string") {
         order.push(notification.params.status);
@@ -42,7 +45,7 @@ function fixture() {
     threadStarts: { admit: async (_identity, start) => await start() },
   }), routing as unknown as import("../turn-routing").TurnRoutingService);
   return {
-    routing, owner, startThread, startTurn, order, revoke, outcomes,
+    routing, owner, overlay, startThread, startTurn, order, revoke, outcomes,
     start: () => owner.startAutomationHeadlessTurn({
       backend: "codex", agentThreadId: "agent", automationRunId: "run",
       input: [{ type: "text", text: "Fixture prompt" }],
@@ -97,4 +100,15 @@ it.each([
     method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status, output: [] } },
   });
   expect(run.outcomes).toEqual([expected]);
+});
+
+it("looks up the source Agent even when its worker runs on a different backend", async () => {
+  const run = fixture();
+  await run.owner.startAutomationHeadlessTurn({
+    backend: "codex", agentBackend: "claude", agentThreadId: "agent", automationRunId: "run",
+    cwd: "/work", input: [{ type: "text", text: "Fixture prompt" }],
+  });
+  expect(run.startTurn.mock.calls[0]?.[0]).toMatchObject({ sandbox: "danger-full-access", approvalPolicy: "never" });
+  expect(run.startTurn.mock.calls[0]?.[0].model).toBeUndefined();
+  expect(run.overlay).toHaveBeenCalledWith({ backend: "claude", threadId: "agent" });
 });

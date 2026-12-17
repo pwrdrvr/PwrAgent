@@ -104,6 +104,7 @@ export async function resolveConflict(
   let verdict = "pending";
   let receipt = "";
   let pushIssued = false;
+  let worker: Promise<string> | undefined;
   let failure = "";
   const tried: string[] = [];
   const budget = Math.floor(Math.min(thresholds.maxCostUsd, graph.limits.maxCostUsd ?? Infinity) * 1e6);
@@ -146,11 +147,16 @@ export async function resolveConflict(
     const label = role + " requested " + model.backend + "/" + model.model;
     const index = tried.push(label) - 1;
     signal.throwIfAborted();
-    return ports.turn(model, role, guard + prompt, signal, accepted, selectorId, (target, skipped) => {
+    worker = ports.turn(model, role, guard + prompt, signal, accepted, selectorId, (target, skipped) => {
       const { backend, model, reasoningEffort } = target;
       request.effective = { backend, model, reasoningEffort, skipped };
       tried[index] = label + " routed " + backend + "/" + model + (skipped?.length ? " skipped " + skipped.join(", ") : "");
     });
+    try {
+      return await worker;
+    } finally {
+      worker = undefined;
+    }
   }
 
   const action: WorkflowPorts["action"] = async (node, args, signal, accepted, step, origin) => {
@@ -325,6 +331,9 @@ export async function resolveConflict(
     }
     return receipt;
   } finally {
+    // The engine races each step against its deadline. Its result can be
+    // final while a started resolver still owns the detached checkout.
+    await worker?.catch(() => undefined);
     active.delete(run.id);
   }
 }

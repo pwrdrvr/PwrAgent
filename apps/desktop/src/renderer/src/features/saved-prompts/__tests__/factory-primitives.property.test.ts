@@ -12,7 +12,9 @@ import {
   stockSelectors,
 } from "../model-selectors";
 import {
+  choiceText,
   newVariableDraft,
+  splitChoices,
   templateTokenNames,
   undeclaredTokenNames,
   variableDrafts,
@@ -79,7 +81,7 @@ const variableName = fc.constantFrom("branch", "base", "risk", "tier", "notes");
 const variable = fc.record({
   name: variableName,
   required: fc.boolean(),
-  choices: fc.uniqueArray(fc.constantFrom("low", "high", "auto"), { maxLength: 3 }),
+  choices: fc.uniqueArray(fc.constantFrom("low", "high", "auto", "New York, NY", "", " padded "), { maxLength: 3 }),
   useDefault: fc.boolean(),
   description: fc.constantFrom("", "What to do."),
 });
@@ -94,10 +96,22 @@ describe("prompt variable drafts", () => {
         ...(spec.choices.length ? { enum: spec.choices } : {}),
         ...(spec.useDefault ? { default: spec.choices[0] ?? "main" } : {}),
       }));
-      const checked = variablesFromDrafts(variableDrafts(declared));
+      const drafts = variableDrafts(declared);
+      for (const draft of drafts) expect(splitChoices(choiceText(draft.choices))).toEqual(draft.choices);
+      const checked = variablesFromDrafts(drafts);
       expect(checked.error).toBeUndefined();
       expect(checked.variables).toEqual(declared);
     }));
+  });
+
+  it("keeps comma-bearing choices and distinguishes an explicit empty default from no default", () => {
+    const declared = [
+      { name: "city", required: true, enum: ["New York, NY", "Paris"], default: "New York, NY" },
+      { name: "notes", required: true, default: "" },
+      { name: "other", required: true },
+      { name: "branch", required: false, enum: [" padded "] },
+    ];
+    expect(variablesFromDrafts(variableDrafts(declared))).toEqual({ variables: declared });
   });
 
   it("refuses what saving would refuse", () => {

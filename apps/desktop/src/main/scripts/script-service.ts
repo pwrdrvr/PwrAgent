@@ -21,6 +21,8 @@ import { resolveActiveProfileDir, resolvePwragentRoot } from "../profile";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
+import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
+import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { CiReadCache } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
@@ -32,14 +34,12 @@ type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetad
 type Actor = AutomationAgentAssignment & { turnId?: string };
 
 type ForgeContext = {
+  feedbackRevision?: string;
   project: string;
   repository: { host: string; provider: "github" | "gitlab"; owner: string; repo: string };
 };
 
-const forgeReads = new Set([
-  "get_pull_request", "get_commit_checks", "list_ci_runs", "get_ci_run", "read_ci_job_log",
-  "list_issue_comments", "list_pull_request_reviews", "list_pull_request_review_threads",
-]);
+export const forgeReads: ReadonlySet<string> = new Set([...FORGE_PR_READ_OPERATIONS, ...FORGE_READ_OPERATIONS]);
 
 function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
@@ -147,6 +147,11 @@ export class ScriptService {
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
     tools?.forEach(checkWorkflowTool);
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
+    // Carry the owner-observed digest through copies and retries independently
+    // of the graph's editable arguments. Manual runs have no admitted revision.
+    if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
+      input = { ...input, feedbackRevision: forge.feedbackRevision };
+    }
     const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge, reportSpend });
     if (!result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });

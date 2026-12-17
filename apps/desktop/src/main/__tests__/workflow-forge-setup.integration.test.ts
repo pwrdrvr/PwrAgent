@@ -217,3 +217,44 @@ it("admits a copied comment reader only for an event that supplies its feedback 
     }
   }
 });
+
+it("dates Forge events from activation through setup edits and advances the cutoff on reactivation", () => {
+  const { dbPath, tempDir } = createTempStateDb("forge-cutoff-");
+  const db = StateDb.open(dbPath);
+  const directory = path.join(tempDir, "graphs");
+  const store = new WorkflowGraphStore(db, directory, [stock]);
+  const author = { ...actor, turnId: "edit" };
+  const save = (revision: number, action: string, enabled: boolean, at: number) =>
+    store.setup.commit(author, stock.slug, {
+      ...store.setup.read(author, stock.slug, 1), revision, values: { greeting: String(at) }, binding: { ...rule, enabled },
+    }, action, at);
+  try {
+    save(0, "bind", true, 10);
+    save(1, "patch", true, 20);
+    save(2, "patch", true, 30);
+    const reader = new WorkflowGraphStore(db, directory, [stock]);
+    expect(reader.setup.matchForge("pr-review", "/repo")).toMatchObject({ since: 10, values: { greeting: "30" } });
+    expect(reader.setup.read(author, stock.slug, 1).history[0]?.at).toBe(30);
+    // Desktop Update workflow resubmits the unchanged binding with new values.
+    save(3, "bind", true, 35);
+    expect(reader.setup.matchForge("pr-review", "/repo")?.since).toBe(10);
+    save(4, "bind", false, 40);
+    save(5, "bind", true, 50);
+    expect(reader.setup.matchForge("pr-review", "/repo")?.since).toBe(50);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each(["workflow_validate", "workflow_upsert"])("allows every stock setup field through %s", name => {
+  const tool = workflowTools(async () => ({})).find(candidate => candidate.name === name)!;
+  const schema = tool.inputSchema as { properties: { graph: { properties: {
+    setup: { additionalProperties: { properties: Record<string, unknown> } };
+  } } } };
+  const fields = schema.properties.graph.properties.setup.additionalProperties.properties;
+  for (const field of Object.values(conflictGraph.setup!)) {
+    expect(Object.keys(field).filter(key => !Object.hasOwn(fields, key))).toEqual([]);
+  }
+  expect(fields.format).toEqual({ type: "string", enum: ["prompt", "selector"] });
+});

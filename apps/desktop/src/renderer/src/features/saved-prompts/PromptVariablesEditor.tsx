@@ -3,6 +3,7 @@ import { previewPromptTemplate, type PromptVariable } from "@pwragent/shared/pro
 import { Select } from "../../components/Select";
 import {
   newVariableDraft,
+  choiceText,
   splitChoices,
   templateTokenNames,
   undeclaredTokenNames,
@@ -38,7 +39,7 @@ export function PromptVariablesEditor(props: {
         <ul className="prompt-variables__rows">
           {drafts.map((draft, index) => {
             const label = draft.name.trim() || `variable ${index + 1}`;
-            const choices = splitChoices(draft.choices);
+            const choices = splitChoices(draft.choices) ?? [];
             return (
               <li key={draft.key} className="prompt-variables__row">
                 <input
@@ -74,8 +75,8 @@ export function PromptVariablesEditor(props: {
                   className="settings-input"
                   disabled={disabled}
                   placeholder="Choices (optional)"
-                  title="Separate choices with commas. Leave blank to allow any text."
-                  value={draft.choices}
+                  title="Separate choices with commas or use a JSON array for choices containing commas. Leave blank to allow any text."
+                  value={choiceText(draft.choices)}
                   onChange={(event) => update(draft.key, { choices: event.target.value })}
                 />
                 {choices.length ? (
@@ -85,22 +86,22 @@ export function PromptVariablesEditor(props: {
                     disabled={disabled}
                     options={[
                       { value: "", label: "No default" },
-                      ...(draft.defaultValue && !choices.includes(draft.defaultValue)
-                        ? [{ value: draft.defaultValue, label: `${draft.defaultValue} (not a choice)`, disabled: true }]
+                      ...(draft.defaultValue !== undefined && !choices.includes(draft.defaultValue)
+                        ? [{ value: JSON.stringify(draft.defaultValue), label: `${draft.defaultValue} (not a choice)`, disabled: true }]
                         : []),
-                      ...choices.map((choice) => ({ value: choice, label: choice })),
+                      ...choices.map((choice) => ({ value: JSON.stringify(choice), label: choice || "Empty text" })),
                     ]}
-                    value={draft.defaultValue}
-                    onChange={(defaultValue) => update(draft.key, { defaultValue })}
+                    value={draft.defaultValue === undefined ? "" : JSON.stringify(draft.defaultValue)}
+                    onChange={(value) => update(draft.key, { defaultValue: value ? JSON.parse(value) : undefined })}
                   />
                 ) : (
                   <input
                     aria-label={`${label} default`}
                     className="settings-input"
                     disabled={disabled}
-                    placeholder="No default"
-                    value={draft.defaultValue}
-                    onChange={(event) => update(draft.key, { defaultValue: event.target.value })}
+                    placeholder={draft.defaultValue === "" ? "Empty text" : "No default"}
+                    value={draft.defaultValue ?? ""}
+                    onChange={(event) => update(draft.key, { defaultValue: event.target.value || undefined })}
                   />
                 )}
                 <button

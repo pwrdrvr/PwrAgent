@@ -30,7 +30,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { readTurnStatus } from "../app-server/backend-registry-notifications";
 import { getMainLogger } from "../log";
 import { isProcessAlive } from "../profile";
-import { ScriptService } from "../scripts/script-service";
+import { forgeReads, ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
 import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -370,7 +370,10 @@ export class WorkflowService {
   }
 
   async dispatchForge(event: ForgeDelivery) {
-    const { match, context } = event;
+    const { match } = event;
+    const context = event.feedback
+      ? { ...event.context, feedbackRevision: event.feedback.revision }
+      : event.context;
     const actor = { ...match.actor, turnId: randomUUID() };
     const engine = this.engine(actor, context);
     const run = await deliverForge(event, {
@@ -442,16 +445,16 @@ export class WorkflowService {
       notice: (id, text) => this.host.recordWorkflowCompletion(input, id, text),
       turn: async (model, role, prompt, signal, accepted, selector, routed) => {
         const routing = { callerKind: "workflow", role, stepKind: role, selector, provenance: "forge",
-          projectKey: "directory:" + input.cwd };
+          projectKey: "directory:" + (event?.context.project ?? input.cwd) };
         const target = await this.host.turnRouting?.handoff(routing, model.backend, model) ?? model;
         const skipped = unavailable.get(model.backend + "/" + model.model);
         const automationRunId = randomUUID();
         return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async () => {
           workflowCheck(await input.canAdmit(), "worker admission");
           signal.throwIfAborted();
-          const result = await this.terminal(automationRunId, signal, async () => {
+          const result = await this.terminal(automationRunId, signal, "worker", async () => {
             const turn = await this.host.startAutomationHeadlessTurn({
-              ...target, agentThreadId: threadId, cwd: tree.cwd, input: [{ type: "text", text: prompt }],
+              ...target, agentBackend: backend, agentThreadId: threadId, cwd: tree.cwd, input: [{ type: "text", text: prompt }],
               automationRunId, automationName: "Merge conflict " + role, suppressBindingBroadcast: true,
               routing,
             });
@@ -580,6 +583,7 @@ export class WorkflowService {
               delete args.action;
             }
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
+            if (forge && forgeReads.has(node.name)) args = { ...args, repository: forge.repository };
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
             const { service } = await this.host.promptTemplateOwner({
@@ -605,9 +609,9 @@ export class WorkflowService {
             const model = selected || node;
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
-            const execute = () => this.terminal(automationRunId, signal, async () => {
+            const execute = () => this.terminal(automationRunId, signal, forge ? "worker" : "step", async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
-                backend: model.backend, agentThreadId: actor.threadId, cwd,
+                backend: model.backend, agentBackend: actor.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
                 automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
                 routing,
@@ -718,7 +722,7 @@ export class WorkflowService {
       workflowCheck(base === baseRefName || base.slice(base.indexOf("/") + 1) === baseRefName, "review base changed");
       expected = { prUrl, headSha, baseRefName };
     }
-    return this.terminal(JSON.stringify([actor.backend, actor.threadId]), signal, async () => {
+    return this.terminal(JSON.stringify([actor.backend, actor.threadId]), signal, "step", async () => {
       const review = await this.host.workflowReview(actor, base, signal, expected);
       // Managed review usage is published under the parent backend.
       accepted({ backend: actor.backend, threadId: review.reviewThreadId, turnId: review.turnId });
@@ -779,7 +783,7 @@ export class WorkflowService {
   }
 
   private async terminal(
-    key: string, signal: AbortSignal, start: () => Promise<WorkflowActor>,
+    key: string, signal: AbortSignal, lifetime: "worker" | "step", start: () => Promise<WorkflowActor>,
     result: (event: AgentEvent, turnId: string) => WorkflowData | undefined,
   ) {
     const early: AgentEvent[] = [];
@@ -797,26 +801,34 @@ export class WorkflowService {
         const value = result(event, pending.target.turnId);
         if (value) {
           settled = true;
-          terminal.resolve(value);
+          if (signal.aborted) terminal.reject(signal.reason);
+          else terminal.resolve(value);
         }
       } catch (error) {
         settled = true;
-        terminal.reject(error);
+        terminal.reject(signal.aborted ? signal.reason : error);
       }
     };
     const unsubscribe = this.listenForTerminal(key, observe);
     const stop = () => {
-      unsubscribe();
       if (pending.target && !settled) {
-        void this.host.interruptTurn(pending.target).catch(() => undefined);
-        terminal.reject(signal.reason);
+        void this.host.interruptTurn(pending.target).catch(() => {
+          log.warn("Workflow interrupt failed.");
+        });
+        // Ordinary steps report timeout to lineage immediately. A Forge
+        // worker owns a slot until its terminal event, even if interrupted.
+        if (lifetime === "step") {
+          settled = true;
+          terminal.reject(signal.reason);
+        }
       }
     };
     signal.addEventListener("abort", stop, { once: true });
     try {
+      signal.throwIfAborted();
       pending.target = await start();
+      for (const event of early) observe(event);
       if (signal.aborted) stop();
-      else for (const event of early) observe(event);
       early.length = 0;
       return await terminal.promise;
     } finally {

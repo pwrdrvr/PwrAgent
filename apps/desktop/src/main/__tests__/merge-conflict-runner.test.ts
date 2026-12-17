@@ -527,3 +527,23 @@ it("records requested and routed models separately and reports skipped candidate
   }));
   expect(f.notice).not.toHaveBeenCalled();
 });
+
+it("holds the checkout through cancellation until the resolver finishes", async () => {
+  const f = fixture();
+  const running = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<string>();
+  f.ports.turn = async (_model, _role, _prompt, _signal, accepted) => {
+    accepted({ ...actor, threadId: "child", turnId: "worker" });
+    running.resolve();
+    return stopped.promise;
+  };
+  const task = f.run();
+  await running.promise;
+  for (const engine of f.active.values()) engine.cancel();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const held = f.active.size;
+  stopped.resolve("");
+  await expect(task).resolves.toBeNull();
+  expect(held).toBe(1);
+  expect(f.tree.push).not.toHaveBeenCalled();
+});

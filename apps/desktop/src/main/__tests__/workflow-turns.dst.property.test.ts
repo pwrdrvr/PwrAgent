@@ -7,7 +7,7 @@ import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { ScriptService } from "../scripts/script-service";
-import { WorkflowService } from "../workflows/workflow-service";
+import { withConflictWorkerSlot, WorkflowService } from "../workflows/workflow-service";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const caller = { backend: "codex", threadId: "owner", turnId: "parent", transport: "mcp" } as const;
@@ -73,6 +73,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
   const step = <T>(value: T, label: string) => scheduler
     ? scheduler.schedule(Promise.resolve(value), label) : Promise.resolve(value);
   const starts: number[] = [];
+  const sources: Parameters<DesktopBackendRegistry["startAutomationHeadlessTurn"]>[0][] = [];
   const subscribers = new Set<(entries: readonly ProviderConcurrencyWaitEntry[]) => void>();
   const slots = new ProviderConcurrencyScheduler({ onAdmitted: entries => {
     for (const notify of subscribers) notify(entries);
@@ -98,8 +99,11 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    async startAutomationHeadlessTurn({ automationRunId, input }: { automationRunId: string; input: { text: string }[] }) {
-      const index = Number(input[0]!.text);
+    async startAutomationHeadlessTurn(params: Parameters<DesktopBackendRegistry["startAutomationHeadlessTurn"]>[0]) {
+      const { automationRunId, input } = params;
+      sources.push(params);
+      if (input[0]?.type !== "text") throw new Error("Expected the job index");
+      const index = Number(input[0].text);
       starts.push(index);
       if (forge) occupied.push(slots.getState().inFlightByProvider.get(provider)?.size ?? 0);
       const { outcome, noise } = jobs[index]!;
@@ -127,6 +131,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
       const engine = service["engine"](caller, context);
       await engine.drive(engine.create(graph, { jobs: indexes }, caller, {}, { source: "forge", forge: context }));
       expect(occupied).toEqual(jobs.map(() => 1));
+      for (const source of sources) expect(source).toMatchObject({ backend: provider, agentBackend: caller.backend, agentThreadId: caller.threadId });
       expect(subscribers.size).toBe(0);
       expect(slots.getState().inFlightByProvider.get(provider)?.size ?? 0).toBe(0);
     })() : service.handle("workflow_trigger", { slug: graph.slug, input: { jobs: indexes } }, caller);
@@ -211,4 +216,47 @@ it("cannot create an orphan run when owner shutdown overtakes trigger authorizat
   } finally {
     service.stop();
   }
+});
+
+it.each(["starting", "running"])("retains a %s worker slot after an interrupt fails until its terminal event", async phase => {
+  const slots = new ProviderConcurrencyScheduler();
+  slots.setCap("codex", 1);
+  const signal = new AbortController();
+  const starting = Promise.withResolvers<void>();
+  const accepted = Promise.withResolvers<typeof caller>();
+  const interrupted = Promise.withResolvers<void>();
+  let listener: ((event: AgentEvent) => void) | undefined;
+  const host = {
+    getProviderConcurrencyScheduler: () => slots,
+    onProviderConcurrencyAdmitted: () => () => {},
+    onEvent: (receive: typeof listener) => {
+      listener = receive;
+      return () => { listener = undefined; };
+    },
+    interruptTurn: async () => { interrupted.resolve(); throw Error("delayed"); },
+  } as unknown as DesktopBackendRegistry;
+  const service = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String,
+    {} as WorkflowGraphStore, {} as ScriptService);
+  const work = withConflictWorkerSlot(host, "codex", "job", signal.signal, () =>
+    service["terminal"]("job", signal.signal, "worker", () => {
+      starting.resolve();
+      return accepted.promise;
+    }, () => ({ text: "done" })));
+  const outcome = work.catch(error => error);
+  await starting.promise;
+  if (phase === "starting") signal.abort();
+  accepted.resolve(caller);
+  await Promise.resolve();
+  signal.abort();
+  await interrupted.promise;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const held = slots.getState().inFlightByProvider.get("codex")?.size ?? 0;
+  listener?.({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+    status: "terminal", automationRunId: "job", threadId: "owner", terminalStatus: "turn/cancelled",
+  } } } as AgentEvent);
+  expect(await outcome).toBe(signal.signal.reason);
+  expect(held).toBe(1);
+  expect(slots.getState().inFlightByProvider.get("codex")?.size ?? 0).toBe(0);
+  expect(listener).toBeUndefined();
+  service.stop();
 });

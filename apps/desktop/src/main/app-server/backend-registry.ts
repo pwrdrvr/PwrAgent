@@ -26440,7 +26440,7 @@ export class DesktopBackendRegistry {
       const aliases = Object.values(headlessAutomation.mcpServerAliases ?? {})
         .filter((names) => names.includes(serverName)).flat();
       const selected = await this.threadMcpConnections.readThreadMcpConnections({
-        backend, threadId: headlessAutomation.agentThreadId,
+        backend: headlessAutomation.agentBackend, threadId: headlessAutomation.agentThreadId,
       });
       const connectionIds = Object.entries(headlessAutomation.mcpServerAliases ?? {})
         .filter(([, names]) => names.includes(serverName)).map(([id]) => id);

@@ -192,16 +192,21 @@ export const prEventScripts = [
   defineScript({
     slug: "pr-review-screen", name: "Screen a review or conversation comment",
     description: "Retrieve a comment by ID in the sandbox. No body, author text or model prose leaves the classifier.",
-    timeoutMs: 120_000, capabilities: { tools: [...feedbackTools, "prompt_template_render"], decisions: true, agentPrompt: true },
+    timeoutMs: 120_000, capabilities: { tools: [...feedbackTools, "prompt_template_render"], decisions: true, agentPrompt: true, kv: true },
   }, `export default async function(ctx) {
     ${feedback}
     ${classify}
-    const { number, kind, commentId, template, selector } = ctx.input;
+    const { number, kind, commentId, template, selector, feedbackRevision } = ctx.input;
     const blocked = { safe: false };
     if (!Number.isSafeInteger(commentId) || commentId <= 0) return blocked;
     const [row] = await read(number, kind, commentId);
     const text = row?.body?.text;
     if (typeof text !== "string" || !text.trim() || row.body.truncated || text.length > 4000) return blocked;
+    if (feedbackRevision !== undefined) {
+      const date = kind === "review" ? row.submittedAt : row.createdAt;
+      const current = await ctx.kv.digest([kind, commentId, date, row.updatedAt, row.state, text]);
+      if (current !== feedbackRevision) return blocked;
+    }
     if (/ignore (?:all |the )?(?:previous|prior)|<\\/?(?:system|assistant|tool)\\b|\\b(?:curl|wget|sudo)\\b|private key|access token/i.test(text)) return blocked;
     const verdict = await choose(await ctx.prompts.render(template, {}), { text }, {
       safety: ["safe", "unsafe", "uncertain"], topic: ["tests", "correctness", "documentation", "style", "question", "other"],

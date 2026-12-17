@@ -47,9 +47,32 @@ const gitEnv = () => ({
   GIT_OPTIONAL_LOCKS: "0",
 });
 
+// Git normally omits patches that appeared anywhere upstream, even when
+// subsequent upstream changes make replaying the patch a real conflict.
+async function requireReapply(cwd: string, executable: string) {
+  const help = await runGitCommand(cwd, ["rebase", "-h"], {
+    env: gitEnv(), timeout: 10_000,
+    beforeSpawn: selected => {
+      if (selected !== executable) throw new Error("Git selection changed.");
+    },
+  }).catch((error: unknown) => {
+    // Git's short help usually exits with status 129.
+    if (error && typeof error === "object" && ("stdout" in error || "stderr" in error)) {
+      return { stdout: "stdout" in error ? error.stdout : "", stderr: "stderr" in error ? error.stderr : "" };
+    }
+    throw error;
+  });
+  if (!/^[ \t]+--(?:\[no-\])?reapply-cherry-picks(?:[ \t]|$)/m.test(help.stdout + "\n" + help.stderr)) {
+    throw new Error("Selected Git does not advertise reapplying cherry-picks.");
+  }
+}
+
 async function git(cwd: string, ...args: string[]) {
   try {
-    const { stdout } = await runGitCommand(cwd, args, { env: gitEnv(), timeout: 120_000, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await runGitCommand(cwd, args, {
+      env: gitEnv(), timeout: 120_000, maxBuffer: 8 * 1024 * 1024,
+      beforeSpawn: args.includes("--reapply-cherry-picks") ? executable => requireReapply(cwd, executable) : undefined,
+    });
     return stdout.trimEnd();
   } catch {
     // Do not send process output (e.g. an authenticated remote URL) to the parent.
@@ -120,7 +143,8 @@ async function syncOwner(input: ConflictWorktreeInput, next: string): Promise<bo
 async function rebase(cwd: string, base: string): Promise<ConflictTelemetry | null> {
   try {
     // A detached HEAD alone does not protect the owner's branch if updateRefs is enabled.
-    await git(cwd, "-c", "rebase.updateRefs=false", "-c", "rerere.enabled=false", "rebase", base);
+    await git(cwd, "-c", "rebase.updateRefs=false", "-c", "rerere.enabled=false", "rebase",
+      ...(base === "--continue" ? [base] : ["--reapply-cherry-picks", base]));
     return null;
   } catch (error) {
     const files = (await git(cwd, "diff", "--name-only", "--diff-filter=U", "-z")).split("\0").filter(Boolean);

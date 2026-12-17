@@ -21,6 +21,7 @@ import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { hash } from "node:crypto";
 import { eventReceipt, prEventWorkflows } from "../workflows/pr-event-workflows";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
@@ -130,7 +131,7 @@ function fixture() {
     await Promise.resolve();
     return result;
   }
-  return { run, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
+  return { run, terminal, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
 }
 
 it("shares a recent baseline across ten PRs on five SHAs, including cached decisions, while rechecking the head", async () => {
@@ -425,4 +426,25 @@ it("points a different PR owner to the executing Agent's scoped proposal history
   expect(receipt).toContain("pwragent://thread/author?backend=codex");
   expect(receipt).toContain(run.id);
   expect(receipt).not.toContain("release notes");
+});
+
+it.each([false, true])("screens only the admitted feedback revision (edited: %s)", async edited => {
+  const f = fixture();
+  const project = "/selected";
+  await f.service.handle("workflow_setup", {
+    slug: "pr-review-screen", version: 1, revision: 0, action: "bind",
+    binding: { kind: "forge", event: "pr-review", enabled: true, scope: "all", projects: [], input: {} },
+  }, actor);
+  const revision = hash("sha256", JSON.stringify(["comment", 8, null, null, null, f.settings.text]));
+  if (edited) f.settings.text = "New feedback";
+  await f.service.dispatchForge({
+    match: f.service.matchForge("pr-review", project)!, canAdmit: async () => true,
+    context: { event: "pr-review", owner: actor, project, prKey: "github.com/org/repo#7",
+      repository: { host: "github.com", provider: "github", owner: "org", repo: "repo" } },
+    pr: { provider: "github.com", org: "org", repo: "repo", number: 7, state: "failing",
+      url: "https://github.com/org/repo/pull/7", headSha, lifecycleState: "open" },
+    feedback: { kind: "comment", commentId: 8, revision },
+  });
+  expect(await f.terminal.promise).toMatchObject({ exit: edited ? "withheld" : "screened" });
+  expect(f.decision).toHaveBeenCalledTimes(edited ? 0 : 1);
 });

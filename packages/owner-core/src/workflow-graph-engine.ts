@@ -55,6 +55,7 @@ type Frame = {
 };
 export type WorkflowForgeContext = {
   event: import("@pwragent/shared/workflow-setup").WorkflowForgeEvent;
+  feedbackRevision?: string;
   project: string;
   repository: { host: string; provider: "github" | "gitlab"; owner: string; repo: string };
   prKey: string;

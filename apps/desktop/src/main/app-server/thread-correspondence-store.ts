@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type {
   AppServerBackendKind,
@@ -110,7 +110,7 @@ type Delivery = { time: number; bytes: number };
 
 /** PwrAgent-owned supplemental correspondence, never provider history or SQLite. */
 export class ThreadCorrespondenceStore {
-  private readonly completions = new Map<string, { size: number; entries: Map<string, string>; delivered: Delivery[] }>();
+  private readonly completions = new Map<string, { offset: number; ino?: number; entries: Map<string, string>; delivered: Delivery[] }>();
   private readonly unsavedNotices = new Map<string, Map<string, string>>();
   private readonly records = new Map<string, Map<string, StoredCorrespondence>>();
   private readonly replayIndexes = new Map<string, ReplayIndex>();
@@ -214,16 +214,29 @@ export class ThreadCorrespondenceStore {
   private workflowJournal(key: string) {
     const file = this.workflowFile(key);
     const cached = this.completions.get(key);
-    // Append-only across profile instances. Sample size before replay so an
-    // append racing the read always invalidates the snapshot on the next turn.
-    const size = file ? statSync(file, { throwIfNoEntry: false })?.size ?? 0 : 0;
-    if (cached?.size === size) return cached;
-    const entries = new Map<string, string>();
-    const delivered: Delivery[] = [];
-    const cutoff = Date.now() - 300_000;
-    if (file && size) {
+    // Read through the sampled size only. Neither our own appends nor a
+    // concurrent writer can advance this reader past unseen records.
+    const stat = file ? statSync(file, { throwIfNoEntry: false }) : undefined;
+    const size = stat?.size ?? 0;
+    const journal = cached && cached.ino === stat?.ino && cached.offset <= size
+      ? cached : { offset: 0, ino: stat?.ino, entries: new Map<string, string>(), delivered: [] as Delivery[] };
+    if (file && journal.offset < size) {
+      const { entries, delivered, offset } = journal;
+      const cutoff = Date.now() - 300_000;
+      let fd: number | undefined;
       try {
-        for (const line of readFileSync(file, "utf8").split("\n")) {
+        fd = openSync(file, "r");
+        const data = Buffer.allocUnsafe(size - offset);
+        let length = 0;
+        while (length < data.length) {
+          const bytes = readSync(fd, data, length, data.length - length, offset + length);
+          if (!bytes) break;
+          length += bytes;
+        }
+        // Leave a partial line (including a split UTF-8 character) for the
+        // next read. Writers always prefix new records with a newline.
+        const end = data.subarray(0, length).lastIndexOf(10) + 1;
+        for (const line of data.toString("utf8", 0, end).split("\n")) {
           if (!line) continue;
           // A torn tail must not block the owning thread or erase valid entries.
           let entry: unknown;
@@ -241,11 +254,13 @@ export class ThreadCorrespondenceStore {
             }
           } else if (typeof entry.text === "string" && entry.text) entries.set(entry.id, entry.text);
         }
+        journal.offset = offset + end;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      } finally {
+        if (fd !== undefined) closeSync(fd);
       }
     }
-    const journal = { size, entries, delivered };
     this.completions.set(key, journal);
     return journal;
   }
@@ -287,8 +302,8 @@ export class ThreadCorrespondenceStore {
     const cutoff = Date.now() - 300_000;
     journal.delivered = journal.delivered.filter(entry => entry.time > cutoff);
     let available = 5000 - journal.delivered.reduce((total, entry) => total + entry.bytes, 0);
-    const entries = new Map(journal.entries);
-    for (const [id, text] of this.unsavedNotices.get(key) ?? []) entries.set(id, text);
+    const pending = this.unsavedNotices.get(key);
+    const entries = pending ? new Map([...journal.entries, ...pending]) : journal.entries;
     const notices: { id: string; text: string }[] = [];
     for (const [id, body] of entries) {
       const text = completionBlock(body);

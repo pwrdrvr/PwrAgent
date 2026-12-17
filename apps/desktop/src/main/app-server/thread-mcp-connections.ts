@@ -123,6 +123,7 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
 /** A headless automation turn as the MCP gateway reads it. */
 type McpHeadlessAutomationTurn = {
+  agentBackend?: AppServerBackendKind;
   agentThreadId: string;
   backend: AppServerBackendKind;
   automationName?: string;
@@ -334,6 +335,7 @@ export class ThreadMcpConnections {
 
   async prepareAutomationMcp(params: {
     client: BackendClient;
+    agentBackend?: AppServerBackendKind;
     agentThreadId: string;
     cwd?: string;
     overlay?: ThreadOverlayState;
@@ -386,7 +388,10 @@ export class ThreadMcpConnections {
       }
       let inventory: ListThreadMcpServersResponse["servers"] = [];
       if (params.client.listMcpServers && (inheritedNames?.length || registrations.length)) {
-        inventory = await params.client.listMcpServers({ threadId: params.agentThreadId, detail: "toolsAndAuthOnly" });
+        inventory = await params.client.listMcpServers({
+          ...(params.agentBackend && params.agentBackend !== "codex" ? {} : { threadId: params.agentThreadId }),
+          detail: "toolsAndAuthOnly",
+        });
       }
       const bridgeRegistrations = registrations.map(({ registration }) => registration);
       const extraDisabledServerNames = await this.resolveCodexExtraDisabledServerNames({
@@ -404,7 +409,8 @@ export class ThreadMcpConnections {
         .filter((name) => providerEnabled && readRecord(baseServers[name])?.enabled !== false)
         .map((name) => ({ name, tools: inventory.find((server) => server.name === name)?.tools }));
       for (const { connectionId, registration } of registrations) {
-        const parentBridge = this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, params.agentThreadId);
+        const parentBridge = params.agentBackend && params.agentBackend !== "codex" ? undefined
+          : this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, params.agentThreadId);
         const parentName = parentBridge ? buildCodexConnectionMcpServerName(parentBridge) : undefined;
         const name = buildCodexConnectionMcpServerName(registration.server);
         const displayName = connectionStatuses?.find((connection) => connection.id === connectionId)?.displayName;
@@ -1085,7 +1091,7 @@ export class ThreadMcpConnections {
     }
     const automation = this.host().findHeadlessAutomationForThread(context.backend, context.threadId);
     if (automation?.mcpConnectionIds) {
-      const selected = await this.readThreadMcpConnections({ backend: context.backend, threadId: automation.agentThreadId });
+      const selected = await this.readThreadMcpConnections({ backend: automation.agentBackend ?? context.backend, threadId: automation.agentThreadId });
       return automation.mcpConnectionIds.filter((id) => selected.connectionIds.includes(id) || automation.mcpGrantedConnectionIds?.includes(id));
     }
     return (await this.readThreadMcpConnections(context)).connectionIds;
@@ -1096,7 +1102,7 @@ export class ThreadMcpConnections {
     const automation = this.host().findHeadlessAutomationForThread(context.backend, context.threadId);
     return {
       connectionIds: await this.readMcpGatewaySelection(context),
-      selectionOwner: inherited?.selectionOwner ?? { backend: context.backend, threadId: automation?.agentThreadId ?? context.threadId },
+      selectionOwner: inherited?.selectionOwner ?? { backend: automation?.agentBackend ?? context.backend, threadId: automation?.agentThreadId ?? context.threadId },
       ...(inherited?.automation || automation ? {
         automation: inherited?.automation ?? {
           grantedConnectionIds: automation?.mcpGrantedConnectionIds?.slice(),

@@ -25,6 +25,7 @@ const graph = {
         label: { type: "string" }, description: { type: "string" }, required: { type: "boolean" },
         default: { type: ["string", "number", "boolean"] }, min: { type: "number" }, max: { type: "number" },
         choices: { type: "array", items: { type: "string" } },
+        format: { type: "string", enum: ["prompt", "selector"] },
       } } },
     nodes: { type: "array", items: node },
     edges: { type: "array", items: { type: "object", additionalProperties: false,

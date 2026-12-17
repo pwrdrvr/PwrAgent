@@ -6,10 +6,10 @@ export type PromptVariableDraft = {
   key: string;
   name: string;
   required: boolean;
-  /** Empty means no default. */
-  defaultValue: string;
-  /** Comma-separated choices; empty means any text. */
-  choices: string;
+  /** Only undefined means no default. */
+  defaultValue?: string;
+  /** Keep existing declarations structured until the operator edits this field. */
+  choices: string | string[];
   description: string;
 };
 
@@ -17,7 +17,7 @@ let nextDraftKey = 0;
 
 export function newVariableDraft(name = ""): PromptVariableDraft {
   nextDraftKey += 1;
-  return { key: `variable-${nextDraftKey}`, name, required: true, defaultValue: "", choices: "", description: "" };
+  return { key: `variable-${nextDraftKey}`, name, required: true, choices: "", description: "" };
 }
 
 export function variableDrafts(variables: readonly PromptVariable[] | undefined): PromptVariableDraft[] {
@@ -26,13 +26,30 @@ export function variableDrafts(variables: readonly PromptVariable[] | undefined)
     // An undeclared `required` is required: previewPromptTemplate treats
     // only an explicit false as optional.
     required: variable.required !== false,
-    defaultValue: variable.default ?? "",
-    choices: (variable.enum ?? []).join(", "),
+    defaultValue: variable.default,
+    choices: variable.enum ?? [],
     description: variable.description ?? "",
   }));
 }
 
-export function splitChoices(choices: string): string[] {
+export function choiceText(choices: PromptVariableDraft["choices"]): string {
+  if (typeof choices === "string") return choices;
+  const plain = choices.join(", ");
+  return plain.startsWith("[") || choices.some(value => !value || value !== value.trim() || /[,\r\n]/.test(value))
+    ? JSON.stringify(choices) : plain;
+}
+
+export function splitChoices(choices: PromptVariableDraft["choices"]): string[] | undefined {
+  if (Array.isArray(choices)) return choices;
+  if (choices.trimStart().startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(choices);
+      if (Array.isArray(parsed) && parsed.every(value => typeof value === "string")) return parsed;
+    } catch {
+      // Keep incomplete input editable, but never save it as different choices.
+    }
+    return undefined;
+  }
   return choices.split(",").map((choice) => choice.trim()).filter(Boolean);
 }
 
@@ -44,14 +61,16 @@ export function variablesFromDrafts(drafts: readonly PromptVariableDraft[]): {
   variables: PromptVariable[];
   error?: string;
 } {
-  const variables = drafts.map((draft) => {
+  const variables: PromptVariable[] = [];
+  for (const draft of drafts) {
     const choices = splitChoices(draft.choices);
+    if (!choices) return { variables, error: "Enter choices as a JSON array of strings." };
     const variable: PromptVariable = { name: draft.name.trim(), required: draft.required };
-    if (draft.defaultValue) variable.default = draft.defaultValue;
+    if (draft.defaultValue !== undefined) variable.default = draft.defaultValue;
     if (draft.description.trim()) variable.description = draft.description.trim();
     if (choices.length) variable.enum = choices;
-    return variable;
-  });
+    variables.push(variable);
+  }
   try {
     return { variables: parsePromptVariables(variables) };
   } catch (error) {

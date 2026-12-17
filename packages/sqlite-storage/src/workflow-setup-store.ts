@@ -30,6 +30,8 @@ function liveBinding(binding: WorkflowForgeBinding, event: string | null | undef
   return binding.event === event ? binding : { ...binding, enabled: false };
 }
 
+type StoredSetup = Pick<WorkflowSetup, "binding" | "values"> & { activatedAt?: number };
+
 type ForgeRow = {
   scope: string;
   slug: string;
@@ -140,19 +142,29 @@ export class WorkflowSetupStore {
     }
     if (!winner) return;
     const { scope, slug, version, revision, file, since } = winner;
-    const { binding, values } = this.files.read(file) as WorkflowSetup;
+    const { binding, values, activatedAt } = this.files.read(file) as StoredSetup;
     if (binding?.kind !== "forge" || !binding.enabled || binding.event !== event
       || binding.scope !== winner.filter || JSON.stringify(binding.projects) !== winner.projects) {
       throw new Error("Forge binding does not match its saved revision");
     }
     const [backend, threadId] = JSON.parse(scope) as [WorkflowActor["backend"], string];
-    return { actor: { backend, threadId }, slug, version, revision, since, values, binding };
+    return { actor: { backend, threadId }, slug, version, revision, since: activatedAt ?? since, values, binding };
   }
 
   commit(actor: WorkflowActor, slug: string, setup: WorkflowSetup, action: string, now: number) {
     const scope = workflowScope(actor);
     const { revision, version, binding } = setup;
-    const file = this.files.write({ values: setup.values, binding });
+    // Desktop updates resubmit the binding, while MCP may patch only values.
+    // Carry the cutoff forward in the immutable payload in both cases. The
+    // revision check below fences this read against concurrent replacements.
+    let activatedAt: number | undefined;
+    if (revision && binding?.kind === "forge" && binding.enabled) {
+      const previous = this.forgeRows(binding.event).find(row =>
+        row.scope === scope && row.slug === slug && row.revision === revision && row.version === version
+        && row.filter === binding.scope && row.projects === JSON.stringify(binding.projects));
+      if (previous) activatedAt = (this.files.read(previous.file) as StoredSetup).activatedAt ?? previous.since;
+    }
+    const file = this.files.write({ values: setup.values, binding, activatedAt });
     const db = this.state.raw;
     try {
       db.transaction(() => {

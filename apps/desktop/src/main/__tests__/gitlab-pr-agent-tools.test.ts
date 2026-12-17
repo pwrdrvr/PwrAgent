@@ -171,6 +171,18 @@ describe("GitLab merge request tools", () => {
     await expect(client.execute("add_issue_comment", { number: 4, body: "x", kind: "pr" }, ctx())).rejects.toMatchObject({ code: "rejected", message: expect.stringContaining("already exists") });
   });
 
+  it("retains exclusion IDs beyond the discussion body limit", async () => {
+    const notes = Array.from({ length: 21 }, (_, i) => ({
+      id: i + 1, resolvable: true, resolved: true, body: "note " + i,
+    }));
+    const { client } = harness(() => [{ id: "d1", notes }]);
+    const response = await client.execute("list_pull_request_review_threads", { number: 2 }, ctx());
+    expect(response).toMatchObject({ threads: [{
+      commentCount: 21, additionalCommentIds: [21], comments: expect.any(Array),
+    }] });
+    expect(JSON.stringify(response)).not.toContain("note 20");
+  });
+
   it("maps resolvable discussions to review threads and replies by note id", async () => {
     const discussions = [
       { id: "d1", individual_note: false, notes: [{ id: 101, body: "Rename this.", author: { username: "rev" }, resolvable: true, resolved: false, position: { new_path: "src/a.ts", new_line: 4 } }] },
