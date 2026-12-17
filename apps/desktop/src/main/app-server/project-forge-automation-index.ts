@@ -8,7 +8,11 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import type { ProjectForgeAutomation } from "@pwragent/shared/project-forge-automation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
-import { classifyDirectory, orderByHomePreference } from "@pwragent/shared/directory-navigation";
+import {
+  classifyDirectory,
+  isRegisteredWorktreeSubdirectory,
+  orderByHomePreference,
+} from "@pwragent/shared/directory-navigation";
 import {
   handsOffLabelRepositories,
   isDefaultProjectForgeAutomation,
@@ -59,6 +63,7 @@ export class ProjectForgeAutomationIndex {
   private readonly directoryKeyByThreadKey = new Map<string, string>();
   private readonly labelByDirectoryKey = new Map<string, string>();
   private readonly directoryKeyByCaseAlias = new Map<string, string>();
+  private readonly registeredSubprojects = new Set<string>();
   /** Label → key for the scan's stable project rows; null when ambiguous. */
   private readonly directoryKeyByLabel = new Map<string, string | null>();
   private hydrated = false;
@@ -129,11 +134,15 @@ export class ProjectForgeAutomationIndex {
       this.directoryKeyByThreadKey.clear();
       this.directoryKeyByLabel.clear();
       this.directoryKeyByCaseAlias.clear();
+      this.registeredSubprojects.clear();
     }
     const labelPaths = new Map<string, Set<string>>();
     for (const directory of directories) {
       if (!isLocalProjectRow(directory)) continue;
       this.labelByDirectoryKey.set(directory.key, directory.label);
+      if (isRegisteredWorktreeSubdirectory(directory.path, directory.launchpad)) {
+        this.registeredSubprojects.add(directory.key);
+      }
       for (const alias of directory.caseAliasKeys ?? []) this.directoryKeyByCaseAlias.set(alias, directory.key);
       for (const threadKey of directory.threadKeys) {
         this.directoryKeyByThreadKey.set(threadKey, directory.key);
@@ -205,6 +214,7 @@ export class ProjectForgeAutomationIndex {
       .map((descriptor) => {
         const alias = this.directoryKeyByCaseAlias.get(descriptor.key);
         if (alias) return { ...descriptor, key: alias };
+        if (this.registeredSubprojects.has(descriptor.key)) return descriptor;
         // A tool-managed worktree folds onto the one project row with its
         // name, as the Directories lens folds it by label.
         if (!descriptor.path || !isToolManagedWorktreePath(descriptor.path)) {

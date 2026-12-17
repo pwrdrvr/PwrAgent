@@ -2844,6 +2844,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Saved prompts for the composer's `/` picker: the operator's own, from
    * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
    */
+  factoryRouting?: (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ) => Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult>;
   listSavedPrompts?: (
     request: SavedPromptsListRequest,
   ) => Promise<SavedPromptsListResult>;

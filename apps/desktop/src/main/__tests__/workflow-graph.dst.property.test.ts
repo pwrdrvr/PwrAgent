@@ -321,6 +321,7 @@ it("resumes a reserved sub-workflow before its first child step without charging
   lost.count++;
   lost.frames[0]!.count++;
   expect(await f.engine().drive(lost)).toMatchObject({ status: "failed", error: "interrupted" });
+  expect(() => f.engine().retry(lost, actor, "failed_step")).toThrow(/unsafe/i);
   expect(calls).toBe(0);
   expect(await f.engine().drive(reserved)).toMatchObject({ status: "succeeded", count: 2, exit: "done" });
   expect(calls).toBe(1);
@@ -366,4 +367,216 @@ it("propagates deadline expiry to remaining fan-out workers even before the time
   } });
   expect(await f.run({ jobs: [0, 1, 2] })).toMatchObject({ status: "failed", error: "timeout" });
   expect(reason).toBe("timeout");
+});
+
+it("replays a returned child result after a failed unwind commit without starting another child", async () => {
+  const graphs = nested(3);
+  const root = graphs[0]!;
+  root.nodes.push({ ...leaf, id: "consume", args: { answer: "$nodes.child.result.result.answer" } });
+  root.edges = [{ from: "child", port: "ok", to: "consume" }, { from: "consume", port: "ok", exit: "done" }];
+  const observed: unknown[] = [];
+  let fail = true;
+  const f = fixture(graphs, {
+    action: async (_, args, _signal, accepted) => {
+      observed.push(args);
+      if (!args.answer) accepted(actor);
+      return { answer: 42 };
+    },
+  }, run => {
+    if (fail && run.frames[0]!.node === "consume") {
+      fail = false;
+      throw new Error("transient checkpoint failure");
+    }
+  });
+  const failed = await f.run();
+  expect(failed).toMatchObject({ status: "failed", failedStepRetry: true, activeChild: { slug: "g2", version: 1, node: "work" } });
+  const engine = f.engine();
+  expect(() => engine.retry(f.latest(), actor, "entry")).toThrow(/unsafe/i);
+  engine.retry(f.latest(), actor, "failed_step");
+  // A replacement owner sees only the new attempt's checkpoint.
+  expect(await f.engine().drive(f.latest())).toMatchObject({ status: "succeeded", retryOf: failed.id, count: 4 });
+  expect(observed).toEqual([{}, { answer: 42 }]);
+});
+
+it("fences uncertain child admissions and retries only the failed wait across scheduled owner shutdown", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 2, max: 5 }), async (scheduler, depth) => {
+    const clock = createSimulatedClock();
+    try {
+      const graphs = nested(depth);
+      const child = graphs.at(-1)!;
+      child.nodes.push({ type: "wait", id: "gate", when: "turn_completed", turnId: "$nodes.work.turnId", timeoutMs: 100 });
+      child.edges = [{ from: "work", port: "ok", to: "gate" }, { from: "gate", port: "ok", exit: "done" }];
+      let starts = 0;
+      let retrying = false;
+      const turns: unknown[] = [];
+      const f = fixture(graphs, {
+        now: clock.now,
+        action: async (_, _args, _signal, admitted) => {
+          starts++;
+          admitted(actor);
+          return scheduler.schedule(Promise.resolve({ turnId: actor.turnId }), "child returns");
+        },
+        gate: async node => {
+          turns.push(node.type === "wait" && node.turnId);
+          await scheduler.schedule(Promise.resolve(), "evidence");
+          if (!retrying) throw new Error("evidence offline");
+          return "ok";
+        },
+      });
+      async function replay() {
+        const running = f.run();
+        await scheduler.schedule(Promise.resolve(), "shutdown");
+        f.first.suspend();
+        await running;
+        const stopped = f.latest();
+        const uncertain = turns.length === 0;
+        clock.jump(-1);
+        if (stopped.status !== "failed") await f.engine().drive(stopped);
+        const source = f.latest();
+        expect(source.status).toBe("failed");
+        const engine = f.engine();
+        if (uncertain) {
+          expect(source.error).toBe("interrupted");
+          for (const from of ["entry", "failed_step"] as const) {
+            expect(() => engine.retry(source, actor, from)).toThrow(/unsafe/i);
+          }
+        } else {
+          retrying = true;
+          clock.advance(500);
+          const attempt = engine.retry(source, actor, "failed_step");
+          expect(await engine.drive(attempt)).toMatchObject({
+            status: "succeeded", count: depth + 1, retryOf: source.id, retryFrom: "failed_step",
+          });
+          expect(turns.length).toBeGreaterThanOrEqual(2);
+          expect(new Set(turns)).toEqual(new Set([actor.turnId]));
+        }
+        expect(starts).toBe(1);
+      }
+      let done = false;
+      const task = Promise.allSettled([replay()]).finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      const [outcome] = await task;
+      if (outcome.status === "rejected") throw outcome.reason;
+    } finally {
+      clock.restore();
+    }
+  }), {
+    numRuns: dstRunCount(8),
+    examples: [
+      [fc.schedulerFor([2, 1]), 2], // Shutdown while the child result is unknown.
+      [fc.schedulerFor([1, 2, 3, 4, 5]), 2], // Shutdown after the durable wait.
+    ],
+  });
+});
+
+it.each(["merge_conflict_push", "merge_pull_request", "start_review"])("rejects both retry modes after an uncertain %s", async name => {
+  const f = fixture([graph({ ...leaf, name })], {
+    action: async (_, _args, _signal, accepted) => {
+      if (name === "start_review") accepted(actor);
+      throw new Error("disconnected");
+    },
+  });
+  const result = await f.run();
+  expect(result.status).toBe("failed");
+  expect(result.failedStepRetry).toBeFalsy();
+  const before = f.saves.length;
+  for (const from of ["entry", "failed_step"] as const) {
+    expect(() => f.engine().retry(f.latest(), actor, from)).toThrow(/unsafe/i);
+  }
+  expect(f.saves).toHaveLength(before);
+});
+
+it("keeps the merge fence after a completed nested graph is popped", async () => {
+  const graphs = nested(2);
+  graphs[1]!.nodes = [{ ...leaf, name: "merge_pull_request" }];
+  const root = graphs[0]!;
+  root.nodes.push({ type: "wait", id: "confirm", when: "pr_merged", timeoutMs: 100 });
+  root.edges = [{ from: "child", port: "ok", to: "confirm" }, { from: "confirm", port: "ok", exit: "done" }];
+  const f = fixture(graphs, { gate: async () => { throw new Error("offline"); } });
+  const result = await f.run();
+  expect(result.node).toBe("confirm");
+  expect(result.failedStepRetry).toBeFalsy();
+  expect(() => f.engine().retry(f.latest(), actor, "entry")).toThrow(/unsafe/i);
+});
+
+it("persists script inference admission before a timeout and replaces the estimate without double charging", async () => {
+  for (const final of [false, true]) {
+    const pending = Promise.withResolvers<void>();
+    const estimate = { estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 };
+    const measured = { estimatedMicros: 0, measuredMicros: 312, tokens: 150 };
+    const f = fixture([graph({ id: "work", timeoutMs: 1000, type: "script", slug: "infer", inference: "bounded",
+      pin: { revision: "a".repeat(64) } })], {
+      action: async (_node, _args, _signal, _accepted, _step, _origin, spend) => {
+        spend(estimate);
+        if (final) spend(measured);
+        return pending.promise;
+      },
+      sleep: async () => undefined,
+    });
+    expect(await f.run()).toMatchObject({ status: "failed", error: "timeout" });
+    const receipt = f.latest().frames[0]!.step!.accounting;
+    expect(receipt).toEqual([expect.objectContaining({ ...(final ? measured : estimate), units: 0 })]);
+    pending.resolve();
+    await pending.promise;
+    expect(f.latest().frames[0]!.step!.accounting).toEqual(receipt);
+  }
+});
+
+it.each(["entry", "failed_step"] as const)("permits %s after a failed reservation, never after an uncertain dispatch", async from => {
+  let calls = 0;
+  let fail = true;
+  const f = fixture([graph(leaf)], { action: async () => {
+    if (++calls === 1) return new Promise<never>(() => {});
+    throw new Error("duplicate");
+  } }, run => {
+    if (fail && run.count === 1) {
+      fail = false;
+      throw new Error("cannot commit reservation");
+    }
+  });
+  expect((await f.run()).status).toBe("failed");
+  expect(calls).toBe(0);
+  const engine = f.engine();
+  const attempt = engine.retry(f.latest(), actor, from);
+  const running = engine.drive(attempt);
+  engine.suspend();
+  await running;
+  expect(await f.engine().drive(f.latest())).toMatchObject({ status: "failed", error: "interrupted", count: 1 });
+  expect(calls).toBe(1);
+  expect(() => engine.retry(f.latest(), actor, from)).toThrow(/unsafe/i);
+});
+
+it("does not advertise a gate retry for a custom merge-conflict binding", async () => {
+  const custom = graph({ id: "check", type: "wait", when: "ci_passed", timeoutMs: 1000 });
+  const f = fixture([custom], { gate: async () => { throw new Error("offline"); } });
+  const run = Object.assign(f.first.create(custom, {}, actor), {
+    forge: {
+      event: "merge-conflict" as const, project: "/project", prKey: "org/repo#1", owner: actor,
+      repository: { provider: "github" as const, host: "github.com", owner: "org", repo: "repo" },
+    },
+  });
+  const result = await f.first.drive(run);
+  expect(result.status).toBe("failed");
+  expect(result.failedStepRetry).toBeFalsy();
+  expect(() => f.engine().retry(f.latest(), actor, "entry")).toThrow(/unsafe/i);
+});
+
+it("claims a retried wait exactly once per owner, including after restart", async () => {
+  const versions: number[] = [];
+  const f = fixture([graph({ id: "check", type: "wait", when: "ci_passed", timeoutMs: 1000 })], {
+    gate: async () => {
+      versions.push(f.latest().revision);
+      if (versions.length === 1) throw new Error("offline");
+      if (versions.length === 2) return new Promise<never>(() => {});
+      return "ok";
+    },
+  });
+  await f.run();
+  const fresh = f.engine();
+  const attempt = fresh.retry(f.latest(), actor, "failed_step");
+  const running = fresh.drive(attempt);
+  fresh.suspend();
+  await running;
+  expect(await f.engine().drive(f.latest())).toMatchObject({ status: "succeeded" });
+  expect(versions).toEqual([2, 1, 2]);
 });

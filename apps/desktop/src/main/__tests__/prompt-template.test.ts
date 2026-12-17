@@ -49,7 +49,7 @@ it("authors, previews with owner context, updates and deletes through MCP", asyn
   const body = "{{repo.name}} {{pr.number}} {{pr.title}} {{task}}";
   const variables = [{ name: "task", required: true, enum: ["audit", "test"] }];
   expect((await call("upsert", { name, body, variables })).structuredContent).toMatchObject({ name, body, variables });
-  expect((await call("list", {})).structuredContent).toMatchObject({ prompts: [{ name }] });
+  expect((await call("list", {})).structuredContent).toMatchObject({ prompts: expect.arrayContaining([expect.objectContaining({ name })]) });
   expect((await call("get", { name })).structuredContent).toMatchObject({ body, variables });
   expect((await call("preview", { name })).structuredContent).toMatchObject({ missing: ["task"] });
   await expect(service.render(name)).rejects.toThrow("task");
@@ -141,6 +141,60 @@ it("converges on the same suffix when a different project owns the unsuffixed fi
   const original = "---\nproject: /different\n---\nprivate";
   await writeFile(unrelated, original);
   await Promise.all(["one", "two"].map((body) => service.upsert({ name: "same", body })));
-  expect(path.basename((await service.get("same")).filePath)).toBe("same-2.md");
+  const saved = await service.get("same");
+  expect("filePath" in saved && path.basename(saved.filePath)).toBe("same-2.md");
   expect(await readFile(unrelated, "utf8")).toBe(original);
+});
+
+it("uses the same stock, personal override and reset for tool and workflow rendering", async () => {
+  const name = "merge-verify";
+  await writeFile(path.join(repo, ".agents/prompts", name + ".md"), "repository injection");
+  const vars = { verdict: "yes", checks: "lint" };
+  const stock = await service.render(name, { vars });
+  expect(stock).toContain("lint");
+  expect(stock).not.toContain("injection");
+  expect((await call("render", { name })).isError).toBe(true);
+  await call("upsert", { name, body: "Check {{checks}}" });
+  expect((await call("render", { name, vars })).structuredContent).toMatchObject({ text: "Check lint" });
+  expect(await service.render(name, { vars })).toBe("Check lint");
+  await call("delete", { name });
+  expect(await service.render(name, { vars })).toBe(stock);
+});
+
+it("previews an unsaved draft with scalar overrides, defaults and owner context without side effects", async () => {
+  const draft = {
+    body: "{{repo.name}} {{pr.number}} {{risk}} {{ready}}",
+    variables: [{ name: "risk", enum: ["low", "high"], default: "low" }],
+    vars: { "pr.number": 0, ready: false },
+  };
+  expect((await call("preview", draft)).structuredContent).toMatchObject({
+    source: "draft", text: "repo 0 low false", errors: [],
+  });
+  expect((await call("preview", { ...draft, vars: { risk: "bad" } })).structuredContent)
+    .toMatchObject({ missing: ["ready"], errors: expect.arrayContaining([expect.stringContaining("risk")]) });
+  expect((await service.list()).prompts).toEqual([]);
+});
+
+it("keeps only the first of two competing edits to one prompt revision", async () => {
+  const name = "review-screen";
+  const original = (await call("get", { name })).structuredContent;
+  expect(original).toMatchObject({ source: "builtin", version: expect.any(String) });
+  const expectedVersion = original?.version;
+  const saves = await Promise.all(["one", "two"].map(body => call("upsert", { name, body, expectedVersion })));
+  expect(saves.filter(result => !result.isError)).toHaveLength(1);
+  const saved = (await call("get", { name })).structuredContent;
+  expect(saved?.version).not.toBe(expectedVersion);
+  expect((await call("preview", { name })).structuredContent)
+    .toMatchObject({ version: saved?.version, source: "personal", text: saved?.body });
+  expect((await call("delete", { name, expectedVersion })).isError).toBe(true);
+  expect((await call("delete", { name, expectedVersion: saved?.version })).isError).toBeFalsy();
+  expect((await call("get", { name })).structuredContent).toEqual(original);
+});
+
+it("rejects an out-of-date Agent edit even after a same-size hand change on disk", async () => {
+  const saved = await service.upsert({ name: "copied", body: "one" });
+  const old = await readFile(saved.filePath, "utf8");
+  await writeFile(saved.filePath, old.replace("one", "two"));
+  expect((await call("upsert", { name: "copied", body: "three", expectedVersion: saved.version })).isError).toBe(true);
+  expect(await service.render("copied")).toBe("two");
 });

@@ -13,6 +13,8 @@ export type AgentToolCallContext = {
   callId?: string;
   turnId?: string;
   transport: AgentToolTransport;
+  /** Owner-selected Forge project. Never copied from script or MCP arguments. */
+  scriptProject?: string;
   /** Owner-only hook for script calls crossing a connector approval. */
   recheckScriptAccess?: () => Promise<void>;
   signal?: AbortSignal;

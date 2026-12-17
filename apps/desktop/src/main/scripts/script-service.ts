@@ -1,3 +1,5 @@
+import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
+import { checkWorkflowTool } from "@pwragent/shared/workflow-graph";
 import { randomUUID } from "node:crypto";
 import {
   defineScript, ScriptRegistry, scriptObject, scriptSlug, type SelectedScript,
@@ -9,7 +11,7 @@ import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt } from "@pwr
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
-import { scriptDeclared } from "./script-access";
+import { scriptDeclared, scriptRequestAllowed } from "./script-access";
 import type { ScriptHandler, ScriptOperation } from "../agent-tools/pwragent-script-agent-tools";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
@@ -19,13 +21,25 @@ import { resolveActiveProfileDir, resolvePwragentRoot } from "../profile";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
+import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
+import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
+import { CiReadCache } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
 import { runScript, runScriptFixture } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
+  | "currentTurnInputSource" | "turnRouting" | "isResearchDecisionsReady"
   | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
 type Actor = AutomationAgentAssignment & { turnId?: string };
+
+type ForgeContext = {
+  feedbackRevision?: string;
+  project: string;
+  repository: { host: string; provider: "github" | "gitlab"; owner: string; repo: string };
+};
+
+export const forgeReads: ReadonlySet<string> = new Set([...FORGE_PR_READ_OPERATIONS, ...FORGE_READ_OPERATIONS]);
 
 function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
@@ -35,6 +49,8 @@ function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller
   }
   return {
     project: "fixture",
+    decisionsAvailable: () => args.mockDecisions !== undefined,
+    select: async () => mock(args.mockTools, "routing_rule_test"),
     tool: async (name, params) => {
       if (!scriptDeclared(script.manifest.capabilities, name, params)) throw new ScriptToolError("CAPABILITY_DENIED");
       return mock(args.mockTools, name);
@@ -48,6 +64,7 @@ function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller
 }
 
 export class ScriptService {
+  private readonly ciHistory = new CiReadCache();
   readonly supportsWorkflowPins = true;
 
   constructor(
@@ -60,7 +77,8 @@ export class ScriptService {
 
   private async location(actor: Actor, operation: ScriptOperation = "script_run") {
     const { backend, threadId } = actor;
-    const [root] = await this.host.resolveThreadFileAccessRoots(backend, threadId);
+    const roots = await this.host.resolveThreadFileAccessRoots(backend, threadId);
+    const [root] = roots;
     const mode = await this.host.resolveAgentCallerExecutionMode({ backend, threadId, turnId: actor.turnId });
     if (!isThreadExecutionMode(mode) || !await this.host.getThreadAgentMetadata({ backend, threadId })) {
       throw new Error("Expected an authorized Agent thread");
@@ -73,7 +91,7 @@ export class ScriptService {
     }
     const author = buildThreadIdentityKey(backend, threadId);
     const canShare = !allowed && !checkAgentAccessRequest(mode, { executionMode: "full-access" });
-    return { root, project: root ?? JSON.stringify([backend, threadId]), access: { author, canShare } };
+    return { roots, root, project: root ?? JSON.stringify([backend, threadId]), access: { author, canShare } };
   }
 
   readonly handle: ScriptHandler = async (operation, args, context) => {
@@ -107,18 +125,37 @@ export class ScriptService {
     }
   };
 
-  async workflow(actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin) {
-    const { root, project, access } = await this.location(actor);
-    if (pin !== undefined && pin.revision === undefined && pin.version === undefined && pin.sourceHash === undefined) {
-      throw new Error("Expected a workflow script pin");
-    }
-    const script = this.registry.get(slug, root, pin, access, true);
-    const { agentPrompt, decisions, tools } = script.manifest.capabilities;
-    if (agentPrompt || decisions || tools?.some((name) => name.startsWith("workflow_"))) {
-      throw new Error("Workflow scripts must be deterministic");
-    }
+  async workflow(
+    actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin,
+    reportSpend?: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
+    forge?: ForgeContext,
+  ) {
+    const location = await this.location(actor);
     signal.throwIfAborted();
-    const result = await this.execute(script, project, actor, input, signal, undefined, true);
+    if ((pin || reportSpend) && !pin?.revision) throw new Error("Expected an exact workflow script pin");
+    if (forge) {
+      const { project, repository } = forge;
+      if (!repository || !["github", "gitlab"].includes(repository.provider)
+        || [project, repository.host, repository.owner, repository.repo].some(value => typeof value !== "string" || !value.trim())) {
+        throw new Error("Missing Forge event project or repository");
+      }
+    }
+    const project = forge?.project ?? location.project;
+    // A Forge binding identifies an event. It cannot grant file access.
+    const root = forge ? location.roots.find(path => path === project) : location.root;
+    const script = this.registry.get(slug, root, pin, location.access, true);
+    const { agentPrompt, decisions, tools } = script.manifest.capabilities;
+    tools?.forEach(checkWorkflowTool);
+    if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
+    // Carry the owner-observed digest through copies and retries independently
+    // of the graph's editable arguments. Manual runs have no admitted revision.
+    if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
+      input = { ...input, feedbackRevision: forge.feedbackRevision };
+    }
+    const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge, reportSpend });
+    if (!result.agentPromptCount && !result.decisionCallCount) {
+      reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
+    }
     if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
     return result.result;
   }
@@ -137,25 +174,89 @@ export class ScriptService {
     if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     // Keep the published manifest intact for revision quarantine.
     return this.execute(script, project, record, scriptObject(record.scriptInput ?? {}),
-      signal, record.executionProfile, false, record.runTimeoutMs);
+      signal, { profile: record.executionProfile, runTimeoutMs: record.runTimeoutMs });
   }
 
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
-    signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false, runTimeoutMs?: number,
+    signal?: AbortSignal,
+    { profile, workflow, forge, runTimeoutMs, reportSpend }: {
+      reportSpend?: ScriptCaller["reportSpend"];
+      profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
+    } = {},
   ) {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
-    const tool = (name: string, args: ScriptData, abort: AbortSignal) =>
-      this.host.callScriptTool(context, name, args, abort, { capabilities: script.manifest.capabilities, profile });
+    // Derive identity and provenance on the owner. Script input can name a
+    // selector, never impersonate the operator, a project or a transport.
+    const provenance = workflow ? "workflow" : actor.turnId
+      ? this.host.currentTurnInputSource?.(context) ?? "unknown" : "automation";
+    const route = (spec: ScriptData, stepKind: "prompt" | "handoff") => {
+      const fallback = stepKind === "handoff" || hasAcpStructuredHelper(actor.backend) ? actor.backend : "codex";
+      return parseTurnRouteContext(Object.fromEntries(Object.entries({
+        callerKind: "script", role: spec.role, stepKind, provenance, selector: spec.selector,
+        projectKey: project.startsWith("[") ? undefined : "directory:" + project,
+        backend: spec.backend ?? profile?.backend ?? fallback,
+        model: spec.model ?? profile?.model, reasoningEffort: spec.reasoningEffort ?? profile?.reasoningEffort,
+        serviceTier: spec.serviceTier ?? (stepKind === "handoff" ? profile?.serviceTier : undefined),
+      }).filter(([, value]) => value !== undefined)));
+    };
+    const select = async (spec: ScriptData, stepKind: "prompt" | "handoff") => {
+      const request = route(spec, stepKind);
+      const decision = await this.host.turnRouting?.test(request, undefined, true);
+      if (decision?.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+      const { backend, model, reasoningEffort, serviceTier, apiKeyId, authProfileId } = decision?.effective ?? request;
+      if (apiKeyId || authProfileId || (stepKind === "prompt" && serviceTier)) {
+        throw new Error("Unsupported script model credentials or service tier");
+      }
+      if (spec.selector && (!decision || (stepKind === "prompt" && !model))) {
+        throw new Error("Select an available model for this helper");
+      }
+      return { backend, model, reasoningEffort, serviceTier };
+    };
+    const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
+      if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {
+        const { selector, role, ...task } = args;
+        const selected = await select({ ...task, selector, role }, "handoff");
+        args = { ...task, ...Object.fromEntries(Object.entries(selected).filter(([, value]) => value !== undefined)) };
+      }
+      if (forge && forgeReads.has(name)) args = { ...args, repository: forge.repository };
+      abort.throwIfAborted();
+      // SelectedScript is a verified wrapper, not the original built-in object.
+      const readThrough = script.scope === "builtin" && script.manifest.slug === "pr-ci-evidence"
+        ? this.ciHistory.reader(name, args) : undefined;
+      return this.host.callScriptTool(context, name, args, abort, {
+        capabilities: script.manifest.capabilities, profile, readThrough,
+        scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
+      });
+    };
     return runScript(script, input, {
-      workflow,
+      workflow, reportSpend,
       project: cursorProject(this.registry, project, actor, script),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.
       toolAllowlist: profile?.toolAllowlist?.length ? [...profile.toolAllowlist, "call_mcp_tool"] : undefined,
       tool,
+      decisionsAvailable: async () => {
+        const mode = await this.host.resolveAgentCallerExecutionMode(context);
+        return scriptRequestAllowed(mode, "decisions_invoke", {}, profile, undefined, script.manifest.capabilities,
+          this.host.assignedAgents?.store.tools(context)) && await this.host.isResearchDecisionsReady();
+      },
       decision: (args, abort) => tool("decisions_invoke", args, abort),
-      prompt: (spec, abort, remainingMs) => this.prompt(spec, project, abort, remainingMs),
+      select: async (spec, abort) => {
+        const step = spec.stepKind ?? "prompt";
+        if (step !== "prompt" && step !== "handoff") throw new Error("Invalid script step");
+        const result = await tool("routing_rule_test", { context: route(spec, step) }, abort);
+        const preview = scriptObject(result);
+        if (!Array.isArray(preview.diagnostics) || preview.diagnostics.length) throw new Error("Script routing unavailable");
+        return { ...preview, provenance };
+      },
+      prompt: async (spec, abort, remainingMs) => {
+        const deadline = performance.now() + remainingMs;
+        const selected = await select(spec, "prompt");
+        const timeoutMs = Math.floor(deadline - performance.now());
+        if (timeoutMs <= 0) throw Error("Script deadline exceeded");
+        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs);
+      },
     }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }

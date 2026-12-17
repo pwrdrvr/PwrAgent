@@ -315,6 +315,9 @@ export class GitlabPrToolClient {
             path: str(position.new_path ?? position.old_path, 4096), line: num(position.new_line) ?? num(position.old_line) ?? null, originalLine: null, startLine: null,
             side: position.new_line !== undefined && position.new_line !== null ? "RIGHT" : position.old_line !== undefined && position.old_line !== null ? "LEFT" : undefined,
             resolvedBy: username(first.resolved_by), commentCount: all.length,
+            // The MR notes endpoint also contains discussion replies. Preserve
+            // their IDs for exclusion without expanding the comment body limit.
+            ...(all.length > 20 ? { additionalCommentIds: all.slice(20, 200).map(n => num(n.id)) } : {}),
             comments: all.slice(0, 20).map((n) => ({ commentId: num(n.id), author: username(n.author), body: untrusted(n.body, COMMENT_READ_MAX_CHARS), createdAt: str(n.created_at, 40), url: `${repositoryUrl(r)}/-/merge_requests/${args.number}#note_${n.id}` })),
           }];
         });

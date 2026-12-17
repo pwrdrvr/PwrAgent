@@ -1838,7 +1838,7 @@ export class DesktopBackendRegistry {
     return unbound;
   }
 
-  private readonly currentTurnInputSource = (context: {
+  readonly currentTurnInputSource = (context: {
     backend: AppServerBackendKind; threadId: string; turnId?: string;
   }): TurnInputSource => {
     if (!context.turnId) return "unknown";
@@ -2197,9 +2197,24 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
-  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject }, preview) => {
     const ref = { backend, threadId };
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    if (scriptProject !== undefined) {
+      const roots = await this.resolveThreadFileAccessRoots(backend, threadId);
+      if (!scriptProject || !roots.includes(scriptProject)) throw new Error("Prompt project outside worker scope");
+      // The actor's first checkout, PR and observed branch can all belong
+      // to a different repository. Only bind facts about the chosen root.
+      const live = preview ? await this.gitWorkingStateService.readWorkingState(scriptProject).catch(() => undefined) : undefined;
+      return {
+        mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
+        service: new PromptTemplateService(resolvePwragentRoot(), {
+          projectPath: scriptProject, repo: { path: scriptProject },
+          thread: { id: threadId, title: overlay?.title },
+          git: { base: live?.baseBranch },
+        }),
+      };
+    }
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
     const prs = preview ? overlay?.prs ?? [] : [];
     const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
@@ -3849,7 +3864,7 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private async isResearchDecisionsReady(): Promise<boolean> {
+  async isResearchDecisionsReady(): Promise<boolean> {
     if (!this.researchDecisionsReady) return false;
     try {
       const ready = await this.researchDecisionsReady();
@@ -4522,6 +4537,10 @@ export class DesktopBackendRegistry {
         });
       });
     }
+  }
+
+  recordWorkflowCompletion(thread: { backend: AppServerBackendKind; threadId: string }, id: string, text: string) {
+    this.correspondenceStore.workflowNotice(thread, id, text);
   }
 
   async publishStackNotice(thread: StackThreadRef, notice: StackNotice): Promise<void> {
@@ -15485,18 +15504,28 @@ export class DesktopBackendRegistry {
       // again. Add the notice at its inner, actual admission boundary.
       // Never prepend stack notices to a `/compact` command: ACP and Claude
       // agents only trigger compaction when `/compact` is the leading text.
-      const notices =
+      const admitNotices =
         params.isCompactCommand !== true
         && !acpCompactTurn
         && !this.isFactoryBuilderCall(params.backend, params)
-        && this.tokenMiserServerCapabilitiesForTurn.getStore()
-          ? this.correspondenceStore.pendingStackNotices(params)
-          : [];
-      const request = notices.length ? {
-        ...params, input: [...notices.map(({ text }) => ({ type: "text" as const, text })), ...params.input],
+        && this.tokenMiserServerCapabilitiesForTurn.getStore();
+      const completions = admitNotices ? this.correspondenceStore.pendingWorkflowNotices(params) : [];
+      const notices = admitNotices ? this.correspondenceStore.pendingStackNotices(params) : [];
+      const request = notices.length || completions.length ? {
+        ...params, input: [...[...completions, ...notices].map(({ text }) => ({ type: "text" as const, text })), ...params.input],
       } : params;
       const result = await this.startTurnWithoutHandoff(request);
       this.turnRouting?.accepted(request, result);
+      for (const { id, text } of completions) {
+        try {
+          this.correspondenceStore.workflowNotice(params, id, undefined, Buffer.byteLength(text));
+        } catch (error) {
+          // Admission already succeeded. Prefer replaying a receipt to resending the turn.
+          backendRegistryLog.warn("Could not acknowledge workflow completion", {
+            threadId: params.threadId, id, error: String(error),
+          });
+        }
+      }
       for (const { id } of notices) {
         this.updateCorrespondenceStatus(params, id, { state: "started", stackDelivered: true });
       }
@@ -26493,7 +26522,7 @@ export class DesktopBackendRegistry {
       const aliases = Object.values(headlessAutomation.mcpServerAliases ?? {})
         .filter((names) => names.includes(serverName)).flat();
       const selected = await this.threadMcpConnections.readThreadMcpConnections({
-        backend, threadId: headlessAutomation.agentThreadId,
+        backend: headlessAutomation.agentBackend, threadId: headlessAutomation.agentThreadId,
       });
       const connectionIds = Object.entries(headlessAutomation.mcpServerAliases ?? {})
         .filter(([, names]) => names.includes(serverName)).map(([id]) => id);

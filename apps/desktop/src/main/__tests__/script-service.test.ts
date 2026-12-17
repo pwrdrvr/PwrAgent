@@ -12,7 +12,7 @@ import { builtinScripts } from "../scripts/builtin-scripts";
 import { compileScript } from "../scripts/script-worker";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
-function fixture() {
+function fixture(overrides: Partial<DesktopBackendRegistry> = {}) {
   const db = openInMemoryStateDb();
   let source = "";
   const registry = new ScriptRegistry(new ScriptStore(db), {
@@ -28,6 +28,7 @@ function fixture() {
     resolveAgentCallerExecutionMode: async () => "default",
     callScriptTool: tool,
     generateStructuredObject: generate,
+    ...overrides,
   } as unknown as DesktopBackendRegistry, registry);
   return { db, registry, scripts, generate, tool };
 }
@@ -173,5 +174,130 @@ it("isolates an oversized dry-run result from the published revision", async () 
     db.close();
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("derives script provenance from the owner for helpers and child tasks and ignores spoofed input", async () => {
+  const test = vi.fn(async (context: { stepKind: string }) => ({
+    effective: context.stepKind === "handoff"
+      ? { backend: "claude", model: "strong", reasoningEffort: "high" }
+      : { backend: "codex", model: "cheap", reasoningEffort: "low" },
+    diagnostics: [],
+  }));
+  const { db, registry, scripts, tool, generate } = fixture({
+    currentTurnInputSource: () => "messaging",
+    turnRouting: { test } as unknown as DesktopBackendRegistry["turnRouting"],
+  });
+  try {
+    const slug = "dispatch";
+    registry.upsert({ slug, capabilities: { agentPrompt: true, tools: ["handoff_task"] },
+      source: `export default async function(ctx) {
+        const task = await ctx.agent.prompt({ selector:"plan", prompt:"classify", provenance:"desktop" });
+        return ctx.agent.start({ selector:"plan", task });
+      }` });
+    generate.mockResolvedValue({ status: "ok", object: { text: "work" } });
+    tool.mockResolvedValue({ backend: "claude", threadId: "child" });
+    expect(await scripts.handle("script_run", { slug }, { ...author, turnId: "live" })).toMatchObject({ status: "succeeded", result: { threadId: "child" } });
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({ model: "cheap", reasoningEffort: "low", disableExecution: true }));
+    expect(tool).toHaveBeenCalledWith(expect.anything(), "handoff_task",
+      expect.objectContaining({ backend: "claude", model: "strong", task: "work" }), expect.any(AbortSignal),
+      expect.objectContaining({ capabilities: { agentPrompt: true, tools: ["handoff_task"] } }));
+    for (const [context] of test.mock.calls) expect(context).toMatchObject({ selector: "plan", callerKind: "script", provenance: "messaging" });
+    expect(test).toHaveBeenCalledTimes(2);
+  } finally {
+    db.close();
+  }
+});
+
+it("scopes cursors to the event project without granting it repository file access", async () => {
+  const { db, registry, scripts } = fixture();
+  const repository = { provider: "github", host: "github.com", owner: "owner", repo: "repo" } as const;
+  const slug = "event-cursor";
+  const signal = new AbortController().signal;
+  try {
+    registry.upsert({
+      slug, capabilities: { kv: true },
+      source: `export default async function(ctx) {
+        const previous = await ctx.kv.get("previous");
+        await ctx.kv.set("previous", ctx.input.number);
+        return previous;
+      }`,
+    });
+    const { revision } = registry.get(slug);
+    const run = (project: string, number: number) => scripts.workflow(
+      author, slug, { number }, signal, { revision }, undefined, { project, repository },
+    );
+    expect(await run("/other", 1)).toBeNull();
+    expect(await run("/project", 2)).toBeNull();
+    expect(await run("/other", 3)).toBe(1);
+    expect(await run("/project", 4)).toBe(2);
+    await expect(scripts.workflow(author, slug, {}, signal, { scope: "repository", revision },
+      undefined, { project: "/other", repository })).rejects.toThrow();
+  } finally {
+    db.close();
+  }
+});
+
+it("loads a pinned repository script only from the selected linked project", async () => {
+  const db = openInMemoryStateDb();
+  const source = 'export default function() { return "matched"; }';
+  const repository = vi.fn((root: string) => root === "/linked" ? [{ slug: "match", source }] : []);
+  const registry = new ScriptRegistry(new ScriptStore(db), {
+    read: vi.fn(), write: vi.fn(), repository,
+  }, builtinScripts, compileScript);
+  const roots = ["/cwd", "/linked"];
+  const scripts = new ScriptService({
+    getThreadAgentMetadata: async () => ({}),
+    resolveThreadFileAccessRoots: async () => roots,
+    resolveAgentCallerExecutionMode: async () => "default",
+  } as unknown as DesktopBackendRegistry, registry);
+  try {
+    const pin = registry.get("match", "/linked", { scope: "repository" });
+    const invoke = () => scripts.workflow(author, "match", {}, new AbortController().signal,
+      { scope: "repository", revision: pin.revision }, undefined, {
+        project: "/linked", repository: { host: "github.com", owner: "org", repo: "repo", provider: "github" },
+      });
+    repository.mockClear();
+    await expect(invoke()).resolves.toBe("matched");
+    roots.pop();
+    await expect(invoke()).rejects.toThrow();
+    expect(repository.mock.calls).toEqual([["/linked", "match"]]);
+  } finally {
+    db.close();
+  }
+});
+
+it("leaves unselected handoff display names for the handoff owner to resolve", async () => {
+  const { db, registry, scripts, tool } = fixture();
+  try {
+    const slug = "display";
+    registry.upsert({
+      slug, capabilities: { tools: ["handoff_task"] },
+      source: 'export default function(ctx) { return ctx.agent.start({ task: "review", model: "Display / Model" }); }',
+    });
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ status: "succeeded" });
+    expect(tool).toHaveBeenCalledWith(expect.anything(), "handoff_task", { task: "review", model: "Display / Model" },
+      expect.any(AbortSignal), expect.anything());
+  } finally {
+    db.close();
+  }
+});
+
+it("does not advertise a globally ready provider outside the assigned role", async () => {
+  const tools = ["script_run"];
+  const { db, registry, scripts } = fixture({
+    assignedAgents: { store: { tools: () => tools } } as unknown as DesktopBackendRegistry["assignedAgents"],
+    isResearchDecisionsReady: async () => true,
+  });
+  try {
+    const slug = "availability";
+    registry.upsert({
+      slug, capabilities: { decisions: true }, source: "export default function(ctx) { return ctx.decisions.available(); }",
+    });
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ result: false });
+    tools.push("decisions_invoke");
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ result: true });
+  } finally {
+    db.close();
   }
 });

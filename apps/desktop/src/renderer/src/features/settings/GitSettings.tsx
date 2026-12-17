@@ -120,6 +120,7 @@ const MERGE_METHOD_OPTIONS: Array<{ label: string; value: ThreadTodoMergeMethod 
 ];
 
 export function GitSettings(props: {
+  onOpenWorkflows?: () => void;
   /** The ACP agent catalog Settings already read, for project rule agents. */
   acpAgents?: readonly AcpAgentSettingsEntry[];
   /** Cached provider summaries, for the model ids a project rule can name. */
@@ -414,6 +415,15 @@ export function GitSettings(props: {
         chipKind={prAutoDispatchAllowed.value ? "ok" : "default"}
       >
         <div className="settings-fields">
+          {props.onOpenWorkflows && (
+            <SettingsField
+              layout="trailing"
+              label="Pull request workflows"
+              sub="Choose templates for merge conflicts, CI failures, reviews and merged pull requests. Set the projects each workflow handles."
+              control={<button className="button button--secondary" type="button"
+                onClick={() => props.onOpenWorkflows?.()}>Open workflows</button>}
+            />
+          )}
           <ToggleField
             checked={prAutoDispatchAllowed.value}
             disabled={props.saving || !backgroundPrPolling.value}

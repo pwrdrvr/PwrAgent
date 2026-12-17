@@ -7,7 +7,12 @@ import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
 import { SCRIPT_CONNECTOR_GRANT_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 
-export type ScriptPolicy = { capabilities: ScriptCapabilities; profile?: AutomationExecutionProfile };
+export type ScriptPolicy = {
+  capabilities: ScriptCapabilities;
+  profile?: AutomationExecutionProfile;
+  scriptProject?: string;
+  readThrough?: (load: () => Promise<unknown>) => Promise<unknown>;
+};
 
 export function scriptOperationSupported(name: string): boolean {
   if (name !== "decisions_invoke" && !scriptToolName(name)) return false;

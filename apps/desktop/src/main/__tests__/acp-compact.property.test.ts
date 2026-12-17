@@ -389,6 +389,8 @@ describe("ACP /compact dispatch and wire preservation", () => {
     });
     expect(correspondenceStore.pendingStackNotices({ backend: ANTIGRAVITY, threadId: SESSION_ID })).toHaveLength(1);
 
+    const owner = { backend: ANTIGRAVITY, threadId: SESSION_ID };
+    correspondenceStore.workflowNotice(owner, "run", "PR #42 resolved");
     const startPrompt = vi.fn(() => ({ sessionId: SESSION_ID, turnId: "compact-turn-stack" }));
     const fixture = createKimiAcpRegistry({
       acpBackendId: ANTIGRAVITY,
@@ -413,6 +415,32 @@ describe("ACP /compact dispatch and wire preservation", () => {
     expect(
       correspondenceStore.pendingStackNotices({ backend: ANTIGRAVITY, threadId: SESSION_ID }),
     ).toHaveLength(1);
+    expect(new ThreadCorrespondenceStore(correspondenceDir).pendingWorkflowNotices(owner)).toHaveLength(1);
+  });
+
+  it.each([false, true])("preserves ordinary turn acceptance when receipt acknowledgement fails: %s", async (fails) => {
+    const owner = { backend: ANTIGRAVITY, threadId: SESSION_ID };
+    const correspondenceStore = new ThreadCorrespondenceStore();
+    const startPrompt = vi.fn(() => ({ sessionId: SESSION_ID, turnId: "accepted" }));
+    const fixture = createKimiAcpRegistry({
+      acpBackendId: ANTIGRAVITY, sessionId: SESSION_ID, correspondenceStore,
+      sessions: [sessionFixture({ availableCommands: [] })], startPrompt,
+    });
+    registries.push(fixture.registry);
+    correspondenceStore.workflowNotice(owner, "run", "PR #42 resolved");
+    expect(startPrompt).not.toHaveBeenCalled();
+    const submit = () => fixture.registry.startTurn({ ...owner, input: [{ type: "text", text: "Next" }] });
+    startPrompt.mockImplementationOnce(() => { throw new Error("declined"); });
+    await expect(submit()).rejects.toThrow();
+    expect(correspondenceStore.pendingWorkflowNotices(owner)).toHaveLength(1);
+    if (fails) vi.spyOn(correspondenceStore, "workflowNotice").mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    await submit();
+    expect(startPrompt).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: expect.stringMatching(/<pwragent-workflow-completion>.*PR #42 resolved.*<\/pwragent-workflow-completion>.*Next/s),
+    }));
+    expect(correspondenceStore.pendingWorkflowNotices(owner)).toHaveLength(fails ? 1 : 0);
   });
 
   it("refuses locked and busy ACP threads with empty availableCommands without spawning a probe", async () => {

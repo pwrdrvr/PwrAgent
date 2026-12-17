@@ -22,6 +22,8 @@ import {
   PR_AUTO_DISPATCH_LEASE_MS,
   PrAutoDispatchCoordinator,
   buildPrRepositoryKey,
+  buildPrAutoDispatchEvent,
+  type MergeConflictDispatch,
   pullRequestMatchesRepositoryKey,
 } from "../pr-status/pr-auto-dispatch";
 import {
@@ -109,6 +111,9 @@ function createHarness(options: {
   budget?: Partial<PrAutoDispatchBudgetConfig>;
   targetStore?: SqliteOverlayStore;
   busy?: boolean;
+  workflow?: (input: MergeConflictDispatch) => Promise<string | null>;
+  workflowEnabled?: () => boolean;
+  ciWorkflow?: ConstructorParameters<typeof PrAutoDispatchCoordinator>[0]["ciWorkflow"];
   gate?: boolean;
   isThreadEligible?: () => boolean;
   isThreadEligibleNow?: () => boolean;
@@ -144,6 +149,15 @@ function createHarness(options: {
   });
   const coordinator = new PrAutoDispatchCoordinator({
     store: options.targetStore ?? store,
+    ciWorkflow: options.ciWorkflow,
+    ...(options.workflow ? {
+      mergeConflictWorkflow: {
+        enabled: options.workflowEnabled ?? (() => true),
+        directory: async () => "/repo",
+        isIdle: () => !busy,
+        run: options.workflow,
+      },
+    } : {}),
     onActivity,
     ...(options.stackHold ? { stackHold: options.stackHold } : {}),
     registry: { submitTurnIfIdle },
@@ -1858,5 +1872,240 @@ describe("PrAutoDispatchCoordinator with Forge Automation hands-off rules", () =
     const unread = pr({ org: "pingdotgg", repo: "t3code", url: "https://github.com/pingdotgg/t3code/pull/1105" });
     harness.setCurrentPr(unread);
     expect((await observe(harness.coordinator, unread))[0]?.status).toBe("hands-off");
+  });
+});
+
+describe("merge conflict workflow", () => {
+  const conflict = pr({
+    mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40),
+  });
+
+  it("identifies conflicts by PR, head, exact base ref and base tip irrespective of CI", () => {
+    const event = (overrides: Partial<PrSummary>) => buildPrAutoDispatchEvent({ ...conflict, ...overrides }, undefined, true);
+    const original = event({});
+    expect(original?.eventKinds).toEqual(["merge-conflict"]);
+    for (const observation of [
+      { checkState: "passing" as const }, { checksStillRunning: true }, { org: "PwrDrvr" },
+      { headSha: "A".repeat(40) }, { baseSha: "B".repeat(40) }, { baseRefName: "refs/heads/main" },
+    ]) expect(event(observation)).toEqual(original);
+    for (const change of [
+      { baseRefName: "Main" }, { headSha: "c".repeat(40) }, { baseSha: "d".repeat(40) },
+      { number: 1106, url: "https://github.com/pwrdrvr/PwrAgent/pull/1106" },
+    ]) expect(event(change)?.fingerprint).not.toBe(original?.fingerprint);
+  });
+
+  it("runs once across polls and restarts, stays silent, and accepts new base tips", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const dbPath = await useFileStateDb();
+    const workflow = vi.fn(async () => "Resolved aaaaaaa → eeeeeee");
+    const first = createHarness({ currentPr: conflict, workflow });
+    await Promise.all([observe(first.coordinator, conflict), observe(first.coordinator, conflict)]);
+    const { writes } = await measureSqliteWrites(runCountdown);
+    expect(writes.commits).toBeGreaterThan(0);
+    expect(workflow).toHaveBeenCalledTimes(1);
+    expect(first.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(first.onActivity).toHaveBeenCalledWith(expect.objectContaining({ message: "Resolved aaaaaaa → eeeeeee", tone: "ok" }));
+    expectSqliteWriteBudget({
+      scenario: "merge-conflict-dispatch",
+      writes,
+      note: "Begin, reserve, claim workflow and finish one repair, excluding workflow internals.",
+    });
+    first.coordinator.close();
+    stateDb.close();
+    stateDb = StateDb.open(dbPath);
+    store = new SqliteOverlayStore(stateDb);
+    const next = createHarness({ currentPr: conflict, workflow });
+    await next.coordinator.resetForOperator({ backend: "codex", threadId: "thread-1" });
+    expect(await observe(next.coordinator, conflict)).toMatchObject([{ status: "duplicate" }]);
+    for (const tip of ["c", "d", "e"]) {
+      const changed = { ...conflict, baseSha: tip.repeat(40) };
+      next.setCurrentPr(changed);
+      await observe(next.coordinator, changed);
+      await runCountdown();
+    }
+    expect(workflow).toHaveBeenCalledTimes(4);
+    expect(next.submitTurnIfIdle).not.toHaveBeenCalled();
+    next.coordinator.close();
+  });
+
+  it("fences expired workers and escalates recovered claims without replaying the rebase", async () => {
+    const admissions: boolean[] = [];
+    const workflow = vi.fn(async ({ canAdmit }: MergeConflictDispatch) => {
+      admissions.push(await canAdmit());
+      clock += PR_AUTO_DISPATCH_LEASE_MS + 1;
+      admissions.push(await canAdmit());
+      await store.recoverOrphanedThreadPrAutoDispatches({
+        budgetConfig: first.budgetConfig, now: clock, scheduledAt: clock + PR_AUTO_DISPATCH_DELAY_MS,
+      });
+      admissions.push(await canAdmit());
+      return "stale worker";
+    });
+    const first = createHarness({ currentPr: conflict, workflow });
+    await observe(first.coordinator, conflict);
+    await runCountdown();
+    first.coordinator.close();
+    const peer = createHarness({ currentPr: conflict, workflow });
+    await peer.coordinator.resume();
+    await runCountdown();
+    peer.coordinator.close();
+    expect.soft(admissions).toEqual([true, false, false]);
+    expect(workflow).toHaveBeenCalledOnce();
+    expect(first.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(peer.submitTurnIfIdle.mock.calls[0]?.[0].input[0]).toMatchObject({
+      text: expect.stringContaining("outcome is unknown"),
+    });
+  });
+
+  it("settles cancellation without a replacement repair or another workflow", async () => {
+    const workflow = vi.fn(async () => null);
+    const harness = createHarness({ currentPr: conflict, workflow });
+    await observe(harness.coordinator, conflict);
+    await runCountdown();
+    await observe(harness.coordinator, conflict);
+    await runCountdown();
+    expect(workflow).toHaveBeenCalledOnce();
+    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("cancelled") }));
+    harness.coordinator.close();
+  });
+
+  it("retries only escalation after a busy owner, preserving the failure", async () => {
+    const workflow = vi.fn(async () => { throw new Error("lowRisk, judge uncertain, checks failed"); });
+    const harness = createHarness({ currentPr: conflict, workflow, busy: true });
+    await observe(harness.coordinator, conflict);
+    await runCountdown();
+    harness.setBusy(false);
+    await runCountdown();
+    expect(workflow).toHaveBeenCalledTimes(1);
+    expect(harness.submitTurnIfIdle.mock.calls[1]?.[0].input[0]).toMatchObject({
+      text: expect.stringContaining("lowRisk, judge uncertain, checks failed"),
+    });
+    harness.coordinator.close();
+  });
+});
+
+it("serializes competing workflow branches across connections and protects lease ownership", async () => {
+  const dbPath = await useFileStateDb();
+  const db = StateDb.open(dbPath);
+  extraDbs.push(db);
+  const peer = new SqliteOverlayStore(db);
+  await peer.setThreadPrAutoDispatchEnabled({ backend: "codex", threadId: "thread-2", enabled: true });
+  const first = { backend: "codex", threadId: "thread-1", fingerprint: "older", ownerId: "one", workspace: "repo/topic" } as const;
+  const next = { ...first, threadId: "thread-2", fingerprint: "newer", ownerId: "two" };
+  await createReadyBudgetClaim({ ...first, prKey: "repo#1", targetStore: store });
+  await createReadyBudgetClaim({ ...next, prKey: "repo#1", targetStore: peer });
+  expect(await peer.claimMergeConflictWorkflow({ ...first, ownerId: "two" })).toBe(false);
+  expect(await Promise.all([
+    store.claimMergeConflictWorkflow(first), peer.claimMergeConflictWorkflow(next),
+  ])).toEqual([true, false]);
+  const budgetConfig = { capacity: 2, refillPerMinute: 1, pauseWhenEmpty: true };
+  await store.finishThreadPrAutoDispatch({ ...first, status: "dispatched", budgetConfig, now: clock });
+  expect(await peer.claimMergeConflictWorkflow(next)).toBe(true);
+  const now = clock + PR_AUTO_DISPATCH_LEASE_MS + 1;
+  await store.recoverOrphanedThreadPrAutoDispatches({ budgetConfig, now, scheduledAt: now });
+  const recovered = await store.beginThreadPrAutoDispatch({
+    ...next, maxAttempts: 2, now, leaseExpiresAt: now + PR_AUTO_DISPATCH_LEASE_MS,
+  });
+  expect(recovered).toMatchObject({ status: "ready", record: { conflictWorkspace: next.workspace } });
+  expect(await store.claimMergeConflictWorkflow(next)).toBe(false);
+});
+
+it("does not dispatch stale CI or a workflow when the winning project blocks conflicts", async () => {
+  const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  const workflow = vi.fn(async () => "resolved");
+  const harness = createHarness({ currentPr, workflow, allowsEventKind: (kind) => kind === "ci-failure" });
+  expect(await observe(harness.coordinator, currentPr)).toMatchObject([{ status: "project-off" }]);
+  await runCountdown();
+  expect(workflow).not.toHaveBeenCalled();
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  harness.coordinator.close();
+});
+
+it("supersedes scheduled CI with a conflict and rechecks winner and hands-off before push", async () => {
+  const currentPr = pr({ headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  let winner = true;
+  let handsOff = false;
+  const results: boolean[] = [];
+  const workflow = vi.fn(async ({ canAdmit }: MergeConflictDispatch) => {
+    results.push(await canAdmit());
+    winner = false;
+    results.push(await canAdmit());
+    winner = true;
+    handsOff = true;
+    results.push(await canAdmit());
+    return "skipped";
+  });
+  const harness = createHarness({
+    currentPr, workflow, isCurrentWinner: () => winner, handsOff: () => handsOff ? "maintenance" : undefined,
+  });
+  await observe(harness.coordinator, currentPr);
+  const conflicting = { ...currentPr, mergeState: "conflicting" as const };
+  harness.setCurrentPr(conflicting);
+  await observe(harness.coordinator, conflicting);
+  await runCountdown();
+  expect(results).toEqual([true, false, false]);
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  harness.coordinator.close();
+});
+
+describe("Forge CI workflow admission", () => {
+  it("consumes a bound failure once without sending the PR owner a repair turn", async () => {
+    const calls: string[] = [];
+    const harness = createHarness({
+      ciWorkflow: (owner, value) => async canAdmit => {
+        if (!await canAdmit()) return;
+        calls.push(owner.threadId + "/" + value.headSha);
+        return "CI workflow started";
+      },
+    });
+    try {
+      for (const head of ["a", "a", "c"]) {
+        const value = pr({ headSha: head.repeat(40) });
+        harness.setCurrentPr(value);
+        await observe(harness.coordinator, value);
+        await runCountdown();
+      }
+      expect(calls).toEqual(["thread-1/" + "a".repeat(40), "thread-1/" + "c".repeat(40)]);
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
+
+  it("rechecks ownership across asynchronous authorization", async () => {
+    let winner = true;
+    const decisions: boolean[] = [];
+    const harness = createHarness({
+      isCurrentWinner: () => winner,
+      ciWorkflow: () => async canAdmit => {
+        winner = false;
+        decisions.push(await canAdmit());
+        return undefined;
+      },
+    });
+    try {
+      await observe(harness.coordinator);
+      await runCountdown();
+      expect(decisions).toEqual([false]);
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
+
+  it("never schedules stale CI ahead of conflicting Git state", async () => {
+    const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+    const workflow = vi.fn(async () => "Resolved");
+    const ciWorkflow = vi.fn(() => async () => "CI workflow started");
+    const harness = createHarness({ currentPr, workflow, ciWorkflow });
+    try {
+      await observe(harness.coordinator, currentPr);
+      await runCountdown();
+      expect(workflow).toHaveBeenCalledOnce();
+      expect(ciWorkflow).not.toHaveBeenCalled();
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
   });
 });

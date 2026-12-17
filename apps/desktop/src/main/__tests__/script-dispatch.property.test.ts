@@ -13,6 +13,8 @@ const inputs = {
   "decisions.classify": { decisionId: "id", input: "yes" },
   "decisions.invoke": { decisionId: "id", input: "yes" },
   "decisions.invokeBatch": { decisionId: "id", inputs: ["yes"] },
+  "decisions.available": {},
+  "agent.select": { selector: "demo" },
   "agent.prompt": { prompt: "yes" },
 } satisfies Record<ScriptOperation, unknown>;
 
@@ -25,21 +27,24 @@ it("dispatches only the requested operation with a matching grant and valid obje
           logs: [], toolCallCount: 0, agentPromptCount: 0, decisionCallCount: 0,
         };
         const caller = {
-          project: "test", tool: vi.fn(), decision: vi.fn(async () => ({})), prompt: vi.fn(),
+          project: "test", decisionsAvailable: vi.fn(), select: vi.fn(), tool: vi.fn(), decision: vi.fn(async () => ({})), prompt: vi.fn(),
         };
         const cursor = new ScriptCursor("test");
         const kv = vi.spyOn(cursor, "call");
         const dispatch = scriptDispatch({
-          kv: allowed, decisions: allowed, agentPrompt: allowed, tools: allowed ? ["inspect"] : [],
+          kv: allowed, decisions: allowed, agentPrompt: allowed, tools: allowed ? ["inspect", "routing_rule_test"] : [],
         }, caller, cursor, record, new AbortController().signal, Infinity);
         if (valid && allowed) await dispatch(op, inputs[op]);
         else expect(() => dispatch(op, valid ? inputs[op] : false)).toThrow(
           expect.objectContaining({ code: valid ? "CAPABILITY_DENIED" : "VALIDATION_ERROR" }),
         );
+        const method = op === "decisions.classify" ? "decisions.invoke" : op;
         for (const [prefix, spy] of [
-          ["tools.", caller.tool], ["decisions.", caller.decision], ["agent.", caller.prompt], ["kv.", kv],
+          ["tools.", caller.tool], ["decisions.available", caller.decisionsAvailable],
+          ["decisions.invoke", caller.decision], ["agent.select", caller.select],
+          ["agent.prompt", caller.prompt], ["kv.", kv],
         ] as const) {
-          expect(spy).toHaveBeenCalledTimes(Number(valid && allowed && op.startsWith(prefix)));
+          expect(spy).toHaveBeenCalledTimes(Number(valid && allowed && method.startsWith(prefix)));
         }
       }
     }
