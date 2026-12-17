@@ -5,6 +5,11 @@ import { ConnectSetup } from "../ConnectSetup";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 
+const focus = vi.hoisted(() => vi.fn());
+vi.mock("../SettingsLayout", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../SettingsLayout")>(), useFocusSettingsSection: () => focus,
+}));
+
 const off: CloudflareSetupStatus = {
   connected: false, connectorRunning: false, connectorInstalled: false, clients: [],
   connect: { linked: false, state: "off" },
@@ -43,4 +48,48 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   fireEvent.click(button);
   await screen.findByText("Access unavailable");
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
+});
+
+it("sends an older sign-in gateway to the audit instead of new setup, then pairs once it is refreshed", async () => {
+  const detail = "The saved gateway is missing the Access application audience and Access team domain.";
+  let refreshed = false;
+  // Like the main process, a status read repeats the last outcome.
+  let current = off;
+  const configure = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (action === "connect-gateway") current = refreshed ? { ...off, connect: { linked: true, state: "online" } } : { ...off, connect: {
+      linked: false, state: "failed", detail, readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] },
+    } };
+    return current;
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(screen.getByRole("button", { name: "Set up Cloudflare Access" })).toBeInTheDocument();
+  expect(screen.getByText(/computers join with setup files under Cloudflare Access/)).toBeInTheDocument();
+  const use = screen.getByRole("button", { name: "Use protected gateway" });
+  await waitFor(() => expect(use).toBeEnabled());
+  fireEvent.click(use);
+  await screen.findByText(detail);
+  const steps = screen.getByRole("list", { name: "Refresh iPhone sign-in values" });
+  expect(steps.querySelectorAll("li")).toHaveLength(3);
+  expect(steps).toHaveTextContent(/step 2.*Audit Cloudflare settings in step 5.*Pair iPhone/);
+  expect(screen.queryByRole("button", { name: "Set up Cloudflare Access" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open Cloudflare Access" }));
+  expect(focus).toHaveBeenCalledWith("cloudflare");
+  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("note")).not.toBeInTheDocument();
+  refreshed = true;
+  await waitFor(() => expect(use).toBeEnabled());
+  fireEvent.click(use);
+  await screen.findByRole("button", { name: "Pair iPhone" });
+  expect(screen.queryByRole("list", { name: "Refresh iPhone sign-in values" })).not.toBeInTheDocument();
+});
+
+it("shows build-mismatch evidence beside a working link without blocking pairing", async () => {
+  const detail = "Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...off, connect: {
+    linked: true, state: "online", hostname: "gateway.example.com", devices: [], compatibility: { observedAt: 1, detail },
+  } }));
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByRole("note")).toHaveTextContent(detail);
+  expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Open Cloudflare Access" })).not.toBeInTheDocument();
 });

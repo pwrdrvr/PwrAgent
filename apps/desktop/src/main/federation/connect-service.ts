@@ -1,9 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
-import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
+import type {
+  CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
+} from "@pwragent/shared/contracts/federation-cloudflare";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
@@ -15,6 +19,7 @@ import {
   saveConnectRegistration, type ConnectRegistration,
 } from "./cloudflare-setup-storage";
 import { PhonePairing } from "./connect-pairing";
+import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
 import { ConnectReads } from "./connect-reads";
 import { getDesktopFederationRuntime } from "./federation-runtime";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
@@ -22,27 +27,48 @@ import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Action = Extract<CloudflareSetupRequest, { action: `connect-${string}` }> | { action: "restore" };
 
-class SetupFailure extends Error {}
+/** Connect cannot use the gateway until the operator repairs something. */
+class SetupFailure extends Error {
+  constructor(message: string, readonly readiness?: ConnectGatewayReadiness) { super(message); }
+}
 
-async function protectedGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
-  if (record && !record.gateway) {
-    throw new SetupFailure("This older link has no edge authentication. Unlink it and pair again through Cloudflare Access.");
+/** Retried while linked; the readiness still tells the operator what is being waited on. */
+class GatewayPending extends Error {
+  constructor(readonly readiness: ConnectGatewayReadiness, options?: ErrorOptions) {
+    super(connectReadinessDetail(readiness), options);
   }
+}
+
+const unready = (readiness: ConnectGatewayReadiness) => new SetupFailure(connectReadinessDetail(readiness), readiness);
+
+/**
+ * Whether a closed phone session shows a build mismatch: it authenticated as a
+ * paired device, then broke protocol before the session role exchange. A
+ * network drop closes as a disconnect and says nothing about versions.
+ */
+export function connectSessionShowsMismatch(session: Pick<Session, "peer" | "peerRole" | "closeCode">): boolean {
+  return session.peer !== undefined && session.peerRole === undefined
+    && session.closeCode === WireErrorCode.ERR_PROTOCOL_VIOLATION;
+}
+async function protectedGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
+  if (record && !record.gateway) throw unready({ kind: "legacy-link" });
   const version = getCloudflareSetupStorageVersion();
   const setup = await loadCloudflareSetup();
   signal.throwIfAborted();
-  if (setup?.gate !== "oauth" || !setup.dnsId || !setup.applicationId || !setup.applicationAud || !setup.teamDomain
-    || !setup.verifier.clientId || !setup.verifier.clientSecret || setup.verifier.revoked) {
-    throw new SetupFailure("Set up a gateway with browser sign-in under Cloudflare Access on this computer first.");
+  const readiness = connectGatewayReadiness(setup);
+  // The classifier has proven these present; the guard restates it for the compiler.
+  const { clientId, clientSecret } = setup?.verifier ?? {};
+  if (readiness || !setup?.applicationId || !setup.applicationAud || !setup.teamDomain || !clientId || !clientSecret) {
+    throw unready(readiness ?? { kind: "no-gateway" });
   }
   const { hostname, applicationId, applicationAud: audience, teamDomain: team, listenPort } = setup;
   if (record && (record.hostname !== hostname || record.gateway?.applicationId !== applicationId
     || record.gateway.audience !== audience || record.gateway.team !== team)) {
-    throw new SetupFailure("The Access application changed. Unlink your phones and pair again.");
+    throw unready({ kind: "access-changed" });
   }
   const current = () => getDesktopFederationRuntime().liteGateway(listenPort);
   const gateway = current();
-  if (!gateway) throw new Error("Gateway unavailable");
+  if (!gateway) throw new GatewayPending({ kind: "gateway-unavailable" });
   // Join the running listener's lease. A timer waiting for a listener must
   // neither take ownership of Federation nor persist a lease on every retry.
   claim();
@@ -50,16 +76,22 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
   // Check the exact phone route. A policy on the root alone is insufficient.
   const checks = await validateCloudflareBoundary({
     endpoint: endpoint + litePath, gate: "oauth", probes: gateway.securityProbes, signal,
-    credentials: { accessClientId: setup.verifier.clientId, accessClientSecret: setup.verifier.clientSecret },
+    credentials: { accessClientId: clientId, accessClientSecret: clientSecret },
   });
   signal.throwIfAborted();
   if (checks.length !== 4 || !checks.every(check => check.passed)) {
     if (checks.length === 4 && checks.every(check => check.passed || check.transient)) {
-      throw new Error("Gateway temporarily unavailable");
+      throw new GatewayPending({ kind: "edge-unavailable" });
     }
-    throw new SetupFailure("Cloudflare Access could not confirm edge protection for the iPhone route. Check the Access policy and retry.");
+    const failed = checks.filter(check => !check.passed && !check.transient).map(check => check.label);
+    throw unready({ kind: "access-checks", failed: failed.length ? failed : ["incomplete validation"] });
   }
-  await getCloudflareAccessSignIn().probe(endpoint, signal);
+  try {
+    await getCloudflareAccessSignIn().probe(endpoint, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new GatewayPending({ kind: "sign-in-discovery" }, { cause: error });
+  }
   signal.throwIfAborted();
   const active = () => getCloudflareSetupStorageVersion() === version && current() === gateway;
   if (!active()) throw new Error("Gateway changed during setup");
@@ -79,11 +111,14 @@ class ManagedConnect {
   private failures = 0;
   private held = false;
   private stopped = false;
+  private mismatch?: number;
 
   get status(): Status {
     const record = this.registration;
-    if (!record) return this.state;
-    const status = { ...this.state, hostname: record.hostname, devices: record.devices };
+    const state: Status = this.mismatch === undefined ? this.state
+      : { ...this.state, compatibility: { observedAt: this.mismatch, detail: connectCompatibilityDetail } };
+    if (!record) return state;
+    const status = { ...state, hostname: record.hostname, devices: record.devices };
     const pending = this.pairing.current;
     if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
@@ -203,13 +238,15 @@ class ManagedConnect {
         this.state = { linked: false, state: "off" };
         return;
       }
+      const readiness = error instanceof SetupFailure || error instanceof GatewayPending ? error.readiness : undefined;
       if (linked && !cancelled && !(error instanceof SetupFailure) && action !== "connect-unlink" && this.failures < 5) {
-        this.state = { linked, state: "reconnecting" };
+        this.state = { linked, state: "reconnecting", ...(readiness && { readiness, detail: connectReadinessDetail(readiness) }) };
         this.retry = setTimeout(() => void this.run({ action: "connect-retry" }), 2000 * 2 ** this.failures++);
         return;
       }
-      this.state = { linked, state: "failed", detail: error instanceof SetupFailure ? error.message
-        : "Check that this gateway is online, secure storage is available and Cloudflare Access sign-in is enabled." };
+      this.state = { linked, state: "failed", ...(readiness && { readiness }),
+        detail: error instanceof SetupFailure || error instanceof GatewayPending ? error.message
+          : "Check that this gateway is online, secure storage is available and Cloudflare Access sign-in is enabled." };
     }
   }
 
@@ -227,7 +264,12 @@ class ManagedConnect {
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     const attached = target.gateway.attachPhone(record.hostname, {
-      identity, origin: "null", signal, handle: reads.handle, closed: reads.closed,
+      identity, origin: "null", signal, handle: reads.handle,
+      closed: session => {
+        reads.closed(session);
+        if (connectSessionShowsMismatch(session)) this.mismatch = Date.now();
+        else if (session.peerRole !== undefined) this.mismatch = undefined;
+      },
       local: {
         pairing: () => !!this.active?.() && !!this.pairing.current,
         observe: peer => { if (this.active?.()) this.pairing.observe(peer); },

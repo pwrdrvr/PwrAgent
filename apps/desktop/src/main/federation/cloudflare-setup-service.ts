@@ -27,6 +27,7 @@ import {
 import { createCloudflareCa, issueCloudflareClient, type CloudflareCertificate } from "./cloudflare-certificates";
 import { normalizeCloudflareTeamDomain } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
+import { missingAccessVerification } from "./connect-readiness";
 import { validateCloudflareBoundary, type CloudflareProbeCredentials } from "./cloudflare-security-validation";
 
 /**
@@ -179,6 +180,8 @@ export class CloudflareSetupService {
     return {
       connected: Boolean(this.api),
       gate: state ? cloudflareSetupGate(state) : undefined,
+      accessVerification: state && cloudflareSetupGate(state) === "oauth"
+        ? { missing: missingAccessVerification(state) } : undefined,
       accountId: state?.accountId ?? this.scope?.accountId,
       zoneId: state?.zoneId ?? this.scope?.zoneId,
       zoneName: state?.zoneName ?? this.scope?.zoneName,

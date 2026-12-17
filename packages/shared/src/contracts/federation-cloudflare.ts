@@ -143,15 +143,48 @@ export type CloudflareSecurityCheck = {
   detail: string;
 };
 
+/** Saved Access values a phone's sign-in is checked against; neither is a secret. */
+export type ConnectVerificationField = "audience" | "team-domain";
+
+/**
+ * Why PwrAgent Connect could not use this computer's gateway for phones. It
+ * names what is wrong, never a credential, so the UI can say what still works
+ * and where to repair it.
+ */
+export type ConnectGatewayReadiness =
+  | { kind: "no-gateway" }
+  | { kind: "not-sign-in"; gate: CloudflareFederationGate }
+  | { kind: "unpublished" }
+  | { kind: "validator"; revoked: boolean }
+  | { kind: "verification-metadata"; missing: ConnectVerificationField[] }
+  | { kind: "access-changed" }
+  | { kind: "legacy-link" }
+  | { kind: "gateway-unavailable" }
+  | { kind: "edge-unavailable" }
+  | { kind: "access-checks"; failed: string[] }
+  | { kind: "sign-in-discovery" };
+
 export type CloudflareSetupStatus = {
   connect?: {
     linked: boolean;
     state: "off" | "starting" | "online" | "reconnecting" | "failed";
     detail?: string;
+    /** Set while Connect cannot use the gateway; cleared once it is online. */
+    readiness?: ConnectGatewayReadiness;
+    /**
+     * A paired phone authenticated but left before the PWF3 session role
+     * exchange this computer requires: evidence of mismatched builds.
+     */
+    compatibility?: { observedAt: number; detail: string };
     hostname?: string;
     devices?: { key: string; send: boolean }[];
     invite?: { url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
   };
+  /**
+   * For a sign-in gateway: the saved Access values phones need that this
+   * setup lacks. Computer federation does not use them.
+   */
+  accessVerification?: { missing: ConnectVerificationField[] };
   connected: boolean;
   gatewayEnabled?: boolean;
   gatewayConnection?: {

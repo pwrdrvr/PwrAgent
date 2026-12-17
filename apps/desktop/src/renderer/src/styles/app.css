@@ -19792,6 +19792,23 @@ button.stack-display__thread,
   color: var(--text-primary);
 }
 
+/* A published sign-in gateway that phones cannot use yet: what is missing,
+   then the steps that refresh it, in the order the stages below run them. */
+.cloudflare-setup__phone {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cloudflare-setup__steps {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
 .cloudflare-setup .cloudflare-setup__needs {
   color: var(--text-muted);
   font-size: 12px;

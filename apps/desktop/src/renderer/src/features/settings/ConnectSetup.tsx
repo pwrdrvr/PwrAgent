@@ -67,17 +67,21 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
   );
   const invite = status?.invite;
   const candidate = invite?.candidate;
+  const readiness = status?.readiness?.kind;
+  // Only a computer with no gateway starts from scratch; every other state
+  // repairs the saved one.
+  const cloudflareLabel = !readiness || readiness === "no-gateway" ? "Set up Cloudflare Access" : "Open Cloudflare Access";
   return <SettingsSection sectionId="connect" eyebrow="Remote access" title="PwrAgent Connect"
     chip={status && states[status.state]}
     chipKind={status?.state === "online" ? "ok" : status?.state === "failed" ? "warn" : "muted"}>
     <div className="cloudflare-setup">
       {!status?.linked ? <>
         <p>Read and reply to this computer’s threads on iPhone. Use the gateway configured under Cloudflare Access with Sign-in enabled.</p>
-        <p>Cloudflare checks your sign-in before traffic enters the tunnel. You approve each phone here.</p>
+        <p>Cloudflare checks your sign-in before traffic enters the tunnel. You approve each phone here; computers join with setup files under Cloudflare Access instead.</p>
         <div className="settings-button-row">
           {button("Use protected gateway", { action: "connect-gateway" }, true)}
           {focusSection && <button type="button" className="button button--secondary"
-            onClick={() => focusSection("cloudflare")}>Set up Cloudflare Access</button>}
+            onClick={() => focusSection("cloudflare")}>{cloudflareLabel}</button>}
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.hostname}</p>
@@ -103,6 +107,8 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
         </>}
         <div className="settings-button-row">
           {status.state === "failed" && button("Retry Connect", { action: "connect-retry" }, true)}
+          {status.readiness && focusSection && <button type="button" className="button button--secondary"
+            onClick={() => focusSection("cloudflare")}>Open Cloudflare Access</button>}
           {status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"
@@ -118,6 +124,12 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
       </>}
       <SettingsPendingIndicator pending={!!busy} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
       {status?.detail && <p role="status">{status.detail}</p>}
+      {readiness === "verification-metadata" && <ol className="cloudflare-setup__steps" aria-label="Refresh iPhone sign-in values">
+        <li>Under Cloudflare Access, connect the account API token in step 2. It stays in memory only.</li>
+        <li>Run Audit Cloudflare settings in step 5 and check that it saved the values.</li>
+        <li>Choose Use protected gateway here. Pair iPhone appears once Connect is online.</li>
+      </ol>}
+      {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert">{error}</p>}
     </div>
   </SettingsSection>;

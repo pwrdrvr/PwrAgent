@@ -223,6 +223,9 @@ export function CloudflareSetup(props: Props) {
   const listenHost = props.listenHost || "127.0.0.1";
   const listenerReachable = listenHost === "127.0.0.1" || listenHost === "0.0.0.0";
   const connected = Boolean(status?.connected);
+  // A sign-in gateway saved without the Access values phones are checked
+  // against. Computer federation and the tunnel do not use them.
+  const phoneRefresh = published ? status?.accessVerification?.missing ?? [] : [];
   const installed = Boolean(status?.connectorInstalled);
   const connectorVersion = status?.connectorVersion ? ` ${status.connectorVersion}` : "";
   // Validation has run — not just the audit — and nothing failed.
@@ -533,6 +536,14 @@ export function CloudflareSetup(props: Props) {
           <p>{verified ? "Endpoint security validation passed this session."
             : "Client access still depends on the Access policy and credentials. Validate Endpoint Security checks that path."}</p>
           {!connected ? <p>No account API token is loaded. It is needed only to manage or validate the endpoint; it is not needed to run the saved gateway.</p> : null}
+          {phoneRefresh.length ? <div className="cloudflare-setup__phone" aria-label="iPhone pairing">
+            <p><strong>iPhone pairing needs a refresh.</strong> This saved gateway lacks the {phoneRefresh.map((field) => field === "audience" ? "Access application audience" : "Access team domain").join(" and ")}, which PwrAgent Connect checks each phone’s sign-in against. The tunnel and computer federation keep working without them.</p>
+            <ol className="cloudflare-setup__steps">
+              <li>{connected ? "Account API token connected in step 2." : "Connect your account API token in step 2. It stays in memory only."}</li>
+              <li>Run Audit Cloudflare settings in step 5. It reads the values back and changes nothing in Cloudflare.</li>
+              <li>Under PwrAgent Connect, choose Use protected gateway, then Pair iPhone.</li>
+            </ol>
+          </div> : null}
           <div className="settings-button-row">
             {action("Check gateway status", { action: "status", refresh: true }, "Checking gateway…", false, !gatewayEnabled, "gateway")}
             {gatewayEnabled && !gatewayConnected && !status?.connectorRunning
@@ -589,7 +600,8 @@ export function CloudflareSetup(props: Props) {
           <AutomationFlow caption="PwrAgent creates everything in your Cloudflare account through a scoped API token" />
 
           <AutomationStage verb="Connect" title="Cloudflare account" progress={published && !connected
-            ? { state: "waiting", label: "Optional · manage endpoint" } : progress("account", connected, "Connected")}>
+            ? phoneRefresh.length ? { state: "current", label: "Needed · iPhone pairing" } : { state: "waiting", label: "Optional · manage endpoint" }
+            : progress("account", connected, "Connected")}>
             {connected ? <div className="cloudflare-setup__account">
               <span>Connected · {status?.zoneName}</span>
               {action("Disconnect API token", { action: "disconnect" }, "Disconnecting…")}

@@ -16,6 +16,7 @@ import {
 } from "../../federation/cloudflare-setup-storage";
 import { cloudflareConnector } from "../../federation/cloudflare-connector";
 import { getManagedConnect } from "../../federation/connect-service";
+import { phoneVerificationMessage } from "../../federation/connect-readiness";
 import { CLOUDFLARE_LINKS, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
 import { compareCloudflaredVersions, createCloudflaredReleaseCheck } from "../../federation/cloudflared-release";
 import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
@@ -235,7 +236,13 @@ export function registerCloudflareSetupIpc(): void {
         case "set-emails":
           await setup.setEmails(request.emails);
           return describe("Sign-in allowlist updated. A removed person's PwrAgent disconnects at its next access refresh, within 15 minutes.");
-        case "audit": logFailedChecks("audit", await setup.audit()); break;
+        case "audit": {
+          const before = (await setup.status()).accessVerification?.missing ?? [];
+          logFailedChecks("audit", await setup.audit());
+          const message = phoneVerificationMessage(before, (await setup.status()).accessVerification?.missing);
+          if (message) return describe(message);
+          break;
+        }
         case "validate":
           await setup.validate();
           logFailedChecks("validation", (await setup.status()).checks);

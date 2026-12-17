@@ -89,6 +89,8 @@ it("reports missing verification metadata until an authenticated audit backfills
   const state = h.state()!;
   delete state.applicationAud;
   delete state.teamDomain;
+  // An older sign-in gateway with no account API token loaded: still connected, only phone verification is missing.
+  expect(await h.service.status()).toMatchObject({ accessVerification: { missing: ["audience", "team-domain"] } });
   const requests = h.calls.length;
   const warn = vi.fn();
   let version = 0;
@@ -101,10 +103,18 @@ it("reports missing verification metadata until an authenticated audit backfills
   expect(h.calls).toHaveLength(requests);
   const base = "/accounts/" + state.accountId + "/access";
   h.resources.get(base + "/apps/" + state.applicationId)!.aud = "fixture-aud";
-  h.resources.set(base + "/organizations", { auth_domain: "team.cloudflareaccess.com" });
   await h.connect();
+  // A token that cannot read the Access organization refreshes only the audience.
+  h.fail("GET", /\/access\/organizations$/, 403);
   await h.service.audit();
+  expect((await h.service.status()).accessVerification).toEqual({ missing: ["team-domain"] });
+  h.resources.set(base + "/organizations", { auth_domain: "team.cloudflareaccess.com" });
+  const audited = h.calls.length;
+  await h.service.audit();
+  // The audit only reads: no tunnel, DNS, application, policy or token changes.
+  expect(h.calls.slice(audited).filter((call) => call.method !== "GET")).toEqual([]);
   expect(h.state()).toMatchObject({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  expect((await h.service.status()).accessVerification).toEqual({ missing: [] });
   version++;
   expect(await cache.resolve()).toEqual({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
   expect(warn).toHaveBeenCalledOnce();

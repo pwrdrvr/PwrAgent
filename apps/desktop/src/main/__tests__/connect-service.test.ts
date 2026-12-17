@@ -8,10 +8,11 @@ import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-
 import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
 import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { Pwf3PeerRole, Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { Pwf3PeerRole, Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
-import { disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
+import { connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
 import { ConnectReads } from "../federation/connect-reads";
 
 const hostname = "gateway.example.com";
@@ -22,11 +23,11 @@ const setup = {
 const state = vi.hoisted(() => ({
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
-  version: 1, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
+  version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
-vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ liteGateway: () => gateway }) }));
+vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ liteGateway: () => (state.offline ? undefined : gateway) }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: state.subscribe }) }));
@@ -66,6 +67,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await gateway?.stop();
   state.saved = undefined;
+  state.offline = false;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -278,6 +280,8 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   // A pairing proposal authenticates the candidate but receives no SESSION_ROLE.
   await expect(connect("pair-" + params.get("nonce"))).rejects.toThrow("Connection closed");
   expect(state.saved?.devices).toEqual([]);
+  // Ending a pairing proposal is not evidence of a build mismatch.
+  expect(service.status.compatibility).toBeUndefined();
   expect(service.status.invite?.candidate?.key).toBe(key);
   await service.run({ action: "connect-approve", nonce: invitation.nonce, key, send });
   expect(service.status.invite).toBeUndefined();
@@ -291,6 +295,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   expect(admitted!.session.scopes).toBe(send ? 7n : 3n);
   await restored.run({ action: "connect-revoke", key });
   await admitted!.closed;
+  expect(restored.status.compatibility).toBeUndefined();
   await disposeManagedConnect();
   expect((await restore()).status.devices).toEqual([]);
   await expect(connect("device-" + key)).rejects.toBeDefined();
@@ -306,4 +311,103 @@ it("never restarts a tunnel with no edge authentication, even with approved phon
     expect(getManagedConnect().status.state).toBe("failed");
     expect(getManagedConnect().status.invite).toBeUndefined();
   }
+});
+
+it("explains an older sign-in gateway without Access verification values, then links once an audit saved them", async () => {
+  await prepare();
+  // Saved before PwrAgent recorded the Access audience and team domain; no account API token is loaded.
+  state.load.mockResolvedValue({ ...setup, applicationAud: undefined, teamDomain: undefined });
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({
+    linked: false, state: "failed", readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] },
+  });
+  expect(service.status.detail).toContain("computer federation keep working");
+  expect(service.status.detail).toContain("Audit Cloudflare settings");
+  expect(service.status.detail).not.toMatch(/from scratch|version|build/i);
+  expect(JSON.stringify(service.status)).not.toMatch(/private|fixture/);
+  expect(state.boundary).not.toHaveBeenCalled();
+  expect(state.saved).toBeUndefined();
+  // An audit wrote the values back into the same saved gateway; nothing else changed.
+  state.load.mockResolvedValue(setup);
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({ linked: true, state: "online" });
+  expect(service.status.readiness).toBeUndefined();
+  await service.run({ action: "connect-pair" });
+  expect(new URL(service.status.invite!.url).searchParams.get("team")).toBe(setup.teamDomain);
+});
+
+const failing = (label: string, transient = false) => [
+  { label, passed: false, transient }, ...Array.from({ length: 3 }, (_, index) => ({ label: "passing " + index, passed: true })),
+];
+it.each([
+  ["no sign-in gateway", () => state.load.mockResolvedValue(undefined), { kind: "no-gateway" }],
+  ["service-token gateway", () => state.load.mockResolvedValue({ ...setup, gate: "service-token" }),
+    { kind: "not-sign-in", gate: "service-token" }],
+  ["client-certificate gateway", () => state.load.mockResolvedValue({ ...setup, gate: undefined }), { kind: "not-sign-in", gate: "mtls" }],
+  ["unfinished endpoint", () => state.load.mockResolvedValue({ ...setup, dnsId: undefined }), { kind: "unpublished" }],
+  ["revoked validator", () => state.load.mockResolvedValue({ ...setup, verifier: { ...setup.verifier, revoked: true } }),
+    { kind: "validator", revoked: true }],
+  ["missing validator", () => state.load.mockResolvedValue({ ...setup, verifier: { clientId: "fixture" } }),
+    { kind: "validator", revoked: false }],
+  ["missing team domain", () => state.load.mockResolvedValue({ ...setup, teamDomain: undefined }),
+    { kind: "verification-metadata", missing: ["team-domain"] }],
+  ["gateway not listening", () => { state.offline = true; }, { kind: "gateway-unavailable" }],
+  ["failed Access check", () => state.boundary.mockResolvedValue(failing("WebSocket upgrade without sign-in")),
+    { kind: "access-checks", failed: ["WebSocket upgrade without sign-in"] }],
+  ["unreachable edge", () => state.boundary.mockResolvedValue(failing("HTTPS request with service token", true)),
+    { kind: "edge-unavailable" }],
+  ["sign-in discovery", () => state.probe.mockRejectedValue(new Error("private")), { kind: "sign-in-discovery" }],
+] as const)("names why a %s cannot pair phones, without exposing credentials", async (_name, arrange, readiness) => {
+  await prepare();
+  arrange();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({ linked: false, state: "failed", readiness });
+  expect(service.status.detail).toBeTruthy();
+  expect(service.status.compatibility).toBeUndefined();
+  expect(JSON.stringify(service.status)).not.toMatch(/private|fixture/);
+  if (readiness.kind !== "no-gateway") expect(service.status.detail).not.toMatch(/from scratch|version|build/i);
+  expect(state.saved).toBeUndefined();
+});
+
+it("keeps retrying a linked gateway through transient problems and says why", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  await disposeManagedConnect();
+  state.boundary.mockResolvedValueOnce(failing("HTTPS request with service token", true));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const service = getManagedConnect();
+  await service.run({ action: "restore" });
+  expect(service.status).toMatchObject({ linked: true, state: "reconnecting", readiness: { kind: "edge-unavailable" } });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(service.status).toMatchObject({ linked: true, state: "online" });
+  expect(service.status.readiness).toBeUndefined();
+});
+
+it("notes a likely build mismatch only for a paired phone that broke the session role exchange", async () => {
+  const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
+  await prepare();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  const closed = (session: Pick<Session, "peer" | "peerRole" | "closeCode">) => {
+    expect(connectSessionShowsMismatch(session)).toBe(
+      session.peer !== undefined && session.peerRole === undefined && session.closeCode === WireErrorCode.ERR_PROTOCOL_VIOLATION);
+    attach.mock.calls[0][1].closed?.(session as Session);
+  };
+  const violation = WireErrorCode.ERR_PROTOCOL_VIOLATION;
+  const dropped = WireErrorCode.ERR_PEER_DISCONNECTED;
+  closed({ peer: undefined, peerRole: undefined, closeCode: violation });
+  closed({ peer: "device-a", peerRole: undefined, closeCode: dropped });
+  closed({ peer: "device-a", peerRole: undefined, closeCode: undefined });
+  expect(service.status.compatibility).toBeUndefined();
+  closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
+  expect(service.status).toMatchObject({
+    linked: true, state: "online", compatibility: { detail: expect.stringContaining("matching PwrAgent builds") },
+  });
+  expect(service.status.readiness).toBeUndefined();
+  closed({ peer: "device-a", peerRole: undefined, closeCode: dropped });
+  expect(service.status.compatibility).toBeDefined();
+  closed({ peer: "device-a", peerRole: Pwf3PeerRole.client, closeCode: violation });
+  expect(service.status.compatibility).toBeUndefined();
 });

@@ -209,6 +209,33 @@ describe("Cloudflare setup flow", () => {
     expect(screen.getByText(/Changing how clients get in means recreating it/)).toBeInTheDocument();
   });
 
+  it.each([true, false])("explains what an older sign-in gateway needs for iPhone pairing (token loaded: %s)", async (token) => {
+    const older: CloudflareSetupStatus = { ...connected, connected: token, gate: "oauth", tunnelId: "tunnel",
+      hostname: "federation.example.com", phase: "Published", gatewayEnabled: true, gatewayListening: true,
+      gatewayConnection: { state: "connected", connector: "pwragent" },
+      accessVerification: { missing: ["audience", "team-domain"] } };
+    const call = vi.fn(async () => older);
+    render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    await screen.findByText("Gateway connected");
+    const phone = screen.getByLabelText("iPhone pairing");
+    expect(phone).toHaveTextContent("lacks the Access application audience and Access team domain");
+    expect(phone).toHaveTextContent("The tunnel and computer federation keep working without them.");
+    expect(phone).toHaveTextContent(token ? "Account API token connected in step 2." : "Connect your account API token in step 2.");
+    expect(phone).toHaveTextContent("changes nothing in Cloudflare");
+    if (!token) expect(screen.getByText("Needed · iPhone pairing")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Sign in with an identity/ })).toBeDisabled();
+  });
+
+  it("shows no iPhone refresh once the gateway has its Access values", async () => {
+    const call = vi.fn(async () => ({ ...connected, connected: false, gate: "oauth" as const, tunnelId: "tunnel",
+      hostname: "federation.example.com", phase: "Published", accessVerification: { missing: [] } }));
+    render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    await screen.findByText("Optional · manage endpoint");
+    expect(screen.queryByLabelText("iPhone pairing")).not.toBeInTheDocument();
+  });
+
   it("saves a partial draft without connecting, validating, or enabling anything", async () => {
     const events: CloudflareSetupRequest[] = [];
     const empty: CloudflareSetupStatus = { connected: false, connectorInstalled: false, connectorRunning: false, clients: [] };
