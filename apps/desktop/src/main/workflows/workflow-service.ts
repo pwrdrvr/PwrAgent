@@ -72,7 +72,7 @@ export class WorkflowService {
       const { threadId, turnId } = notification.params;
       if (!threadId || !turnId) return;
       for (const row of this.store.setup.event({ backend, threadId, turnId }, turnId)) {
-        void this.deliver(row, Date.now(), enabled).catch(() => {
+        void this.deliver(row, Date.now, enabled).catch(() => {
           log.warn("Workflow completion binding was not admitted");
         });
       }
@@ -164,24 +164,34 @@ export class WorkflowService {
 
   readonly schedules = {
     next: () => this.stopped ? undefined : this.store.setup.next(),
-    evaluate: async (now: number, available: () => boolean) => {
-      for (const row of this.store.setup.due(now)) {
-        if (!available() || this.stopped) return;
-        try {
-          await this.deliver(row, now, available);
-        } catch {
-          this.store.setup.retryAfter(row, now + AUTOMATION_EVALUATION_RETRY_MS);
-          log.warn("Workflow schedule not admitted");
-        }
-      }
+    evaluate: (now: number, available: () => boolean, clock: () => number = () => now) => {
+      const rows = this.store.setup.due(now);
+      if (rows.length) return this.deliverSchedules(rows, clock, available);
     },
   };
 
-  private async deliver(row: WorkflowDelivery, now: number, available: () => boolean) {
+  private async deliverSchedules(rows: WorkflowDelivery[], clock: () => number, available: () => boolean) {
+    for (const row of rows) {
+      if (!available() || this.stopped) return;
+      try {
+        await this.deliver(row, clock, available);
+      } catch {
+        if (this.stopped || !available()) return;
+        this.store.setup.retryAfter(row, clock() + AUTOMATION_EVALUATION_RETRY_MS);
+        log.warn("Workflow schedule not admitted");
+      }
+    }
+  }
+
+  private async deliver(row: WorkflowDelivery, clock: () => number, available: () => boolean) {
     const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
     const actor = { backend, threadId, turnId: randomUUID() };
     await this.authorize(actor);
     if (this.stopped || !available()) return;
+    // Permission checks may span sleep or a wall-clock adjustment. Coalesce
+    // on the original grid using admission time, and never claim early.
+    const now = clock();
+    if (row.next_at !== null && now < row.next_at) return;
     const engine = this.engine(actor);
     const run = this.store.setup.admitDelivery(actor, row, ({ schedule }) => computeNextAutomationRunAt(
       schedule.kind === "interval" ? { ...schedule, anchorAt: row.next_at! } : schedule, now,

@@ -1,4 +1,5 @@
 import { normalizeThreadReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CorrectionOutcome } from "@pwragent/shared/dreaming-corrections";
 import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
 import {
@@ -36,6 +37,13 @@ export const AUTOMATION_SAVINGS_SCHEMA = `
 `;
 
 export type SavingsTurn = { backend: string; threadId: string; turnId: string };
+type WorkflowReceipt = SavingsEvent & {
+  id: string;
+  tokens: number;
+  backend: AppServerBackendKind | null;
+  threadId: string | null;
+  turnId: string | null;
+};
 
 // Keep the entire oldest UTC day. Limit writer time after a long offline
 // period and let subsequent hourly sweeps drain the remaining backlog.
@@ -47,12 +55,14 @@ export const expireSavingsSql = `
 
 // Late pricing replaces a reservation, even after the workflow owner exits.
 // Look up only the completed turn, never a request snapshot or cumulative line.
-const savingsProjection = `
+const savingsFields = `
   SELECT s.id, s.at, s.kind, s.slug, s.run_id AS runId,
     CASE WHEN s.kind = 'routing' AND l.usage_line_id IS NULL THEN 0 ELSE s.units END AS units,
     s.measured + COALESCE(l.total_cost_micros, 0) AS measuredMicros,
     CASE WHEN l.usage_line_id IS NULL THEN s.estimated ELSE 0 END AS estimatedMicros,
     s.tokens + COALESCE(l.total_tokens, 0) AS tokens
+`;
+const savingsSource = `
   FROM automation_savings s
   LEFT JOIN thread_usage_lines l ON l.rowid = (
     SELECT u.line_id FROM automation_savings_usage u
@@ -61,7 +71,7 @@ const savingsProjection = `
     ORDER BY u.scope = 'monitor' DESC, u.updated_at DESC, u.line_id DESC LIMIT 1
   )
 `;
-export const savingsWindowSql = `${savingsProjection}
+export const savingsWindowSql = `${savingsFields} ${savingsSource}
   WHERE s.at BETWEEN ? AND ?
   ORDER BY s.at DESC, s.id DESC LIMIT ?
 `;
@@ -183,9 +193,10 @@ export class AutomationSavingsStore implements SavingsReader {
   // The unique receipt key bounds this lookup to a single run, including
   // nested steps, and uses the same late pricing as the profile report.
   workflowReceipts(runId: string) {
-    return this.state.raw.prepare(`${savingsProjection}
+    return this.state.raw.prepare(`${savingsFields}, s.backend, s.thread_id AS threadId, s.turn_id AS turnId
+      ${savingsSource}
       WHERE s.id >= ? AND s.id < ? ORDER BY s.id LIMIT 10000`)
-      .all("workflow:" + runId + ":", "workflow:" + runId + ";") as (SavingsEvent & { id: string })[];
+      .all("workflow:" + runId + ":", "workflow:" + runId + ";") as WorkflowReceipt[];
   }
 
   scanSource() {
