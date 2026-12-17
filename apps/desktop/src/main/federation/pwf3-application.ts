@@ -330,6 +330,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("thread_detail");
         return readPwf3DetailPage(thread, name, cursor, signal);
       },
+      authorizeNavigation: () => requireCapability("thread_navigation"),
       authorizeDetail: () => requireCapability("thread_detail"),
       queue: thread => {
         requireCapability("thread_detail");

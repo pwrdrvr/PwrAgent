@@ -35,9 +35,18 @@ export class LiveCollections {
     this.sources = bindOwnerCollections(owner);
   }
 
+  // Access may change while a rank read or an admitted pool operation waits.
+  authorizeRead(id: Id | "thread.describe") {
+    if (id !== Id.PEER_DIRECTORY) this.inventory?.authorizeNavigation?.();
+    if (id === Id.THREAD_QUEUE || id === "thread.describe") this.inventory?.authorizeDetail?.();
+  }
+
   async describe(request: DescribeRequest, signal: AbortSignal) {
     if (!this.inventory) throw Object.assign(new Error("No authorized inventory"), { code: WireErrorCode.ERR_SCOPE_DENIED });
-    return describeThread(this.inventory, request, { epoch: this.revisions.epoch, seq: ++this.revisions.sequence }, signal);
+    const result = await describeThread(this.inventory, request, { epoch: this.revisions.epoch, seq: ++this.revisions.sequence }, signal);
+    signal.throwIfAborted();
+    this.authorizeRead("thread.describe");
+    return result;
   }
 
   async forRead(request: CollectionRead, signal: AbortSignal): Promise<CollectionSources> {
@@ -45,6 +54,7 @@ export class LiveCollections {
     const key = JSON.stringify([this.origin, this.key(request.collection_id, request.scope_params)]);
     const snapshot = await ownerProjection(this.inventory, request, ++this.revisions.sequence, signal);
     signal.throwIfAborted();
+    this.authorizeRead(request.collection_id);
     if (registeredProjection(request)) snapshot.epoch = this.revisions.epoch;
     const revisions = this.revisions.entries;
     const old = revisions.get(key);

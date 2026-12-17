@@ -21,13 +21,14 @@ import { Pwf3DesktopNavigation } from "../federation/pwf3-desktop-navigation";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 
+const order = vi.hoisted(() => vi.fn(() => Promise.resolve({ members: new Map() })));
 const index = vi.hoisted(() => vi.fn());
 const queuedMode = vi.hoisted(() => vi.fn());
 const queue = vi.hoisted(() => vi.fn());
 vi.mock(import("../app-server/navigation-query-source"), async original => ({
   ...await original(), loadLocalNavigationQueryIndex: index,
 }));
-vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: () => ({ members: new Map() }) }));
+vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: order }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({ iterateQueuedTurnSummaries: queue, getQueuedExecutionModeForThread: queuedMode }),
 }));
@@ -405,5 +406,22 @@ it.each([false, true])("honors a reverse-only owner grant on native reads (gatew
   expect(await reader.read(summary, 1000, server.signal)).toMatchObject({ ok: true, value: { kind: "Page", items: [] } });
   const exact = { ...list, scope_params: tuple("exact", "full", tuple(ref.threadId, ref.backend)) };
   expect(await reader.read(exact, 1000, server.signal)).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 1 } });
+  expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
+});
+
+it.each([false, true])("withholds a sidebar page when navigation is withdrawn during ranking (gateway %s)", async routed => {
+  const { owner, read } = await topology(routed);
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  order.mockImplementationOnce(async () => {
+    started.resolve();
+    await resume.promise;
+    return { members: new Map() };
+  });
+  const pending = read({ ...list, scope_params: tuple("lens", "full", tuple("inbox")) });
+  await started.promise;
+  owner.grants.splice(0, 1);
+  resume.resolve();
+  expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });

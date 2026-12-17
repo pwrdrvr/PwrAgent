@@ -89,6 +89,7 @@ export class Pwf3NavigationBridge {
       const value = await this.pool.readPwf3(peer,
         { collection_id: Id.THREAD_LIST, scope_params: encodeValue(describe, request) }, signal,
         ({ signal: admitted }) => owner.describe(request, admitted));
+      owner.authorizeRead("thread.describe");
       return { ok: true as const, value };
     } catch (error) {
       if (error instanceof NavigationQueryError && error.code === "navigation_busy") return failure(WireErrorCode.ERR_OVERLOADED_BUSY);
@@ -135,6 +136,7 @@ export class Pwf3NavigationBridge {
           const result = this.pool.readCollection(request, sources, peer, bytes => { encodedPage = bytes; });
           return { result, encodedPage };
         });
+        (owner ?? this.owner).authorizeRead(request.collection_id);
         if (encodedPage) page(encodedPage);
         return result;
       } catch (error) {
