@@ -107,6 +107,11 @@ it("counts down after a clicked Stop, whose focus stays on Close", async () => {
   const { publish, dismissals } = await renderWindow();
   publish({});
   const stop = screen.getByRole("button", { name: "Stop" });
+  // jsdom does not track pointer versus keyboard modality for :focus-visible.
+  const matches = stop.matches.bind(stop);
+  vi.spyOn(stop, "matches").mockImplementation((selector) =>
+    selector === ":focus-visible" ? false : matches(selector),
+  );
   act(() => stop.focus());
   publish({ phase: "cancelled", message: "Stopped." });
   expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();

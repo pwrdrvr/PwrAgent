@@ -215,9 +215,9 @@ describe("star map idle performance", () => {
     const view = Object.values(
       writeStarMapWorkspace.mock.calls[0]![0].workspace.views,
     )[0]!;
-    expect(`translate(${view.x}px, ${view.y}px) scale(${view.scale})`).toBe(
-      painted,
-    );
+    const expected = document.createElement("div");
+    expected.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
+    expect(expected.style.transform).toBe(painted);
   });
 
   it("updates card layout from ResizeObserver without reading offsetHeight", async () => {

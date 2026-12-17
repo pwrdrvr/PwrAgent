@@ -456,8 +456,9 @@ describe("star map projects lens clouds", () => {
     await waitFor(() => {
       const after = cardOrigin(shellFor("pwr_local::codex:alpha0"));
       const chatAfter = chatCardOrigin(container);
-      expect(chatAfter.x - after.x).toBeCloseTo(offset.dx, 5);
-      expect(chatAfter.y - after.y).toBeCloseTo(offset.dy, 5);
+      // These positions came through jsdom's rounded CSS serialization.
+      expect(chatAfter.x - after.x).toBeCloseTo(offset.dx, 1);
+      expect(chatAfter.y - after.y).toBeCloseTo(offset.dy, 1);
     });
   });
   /**

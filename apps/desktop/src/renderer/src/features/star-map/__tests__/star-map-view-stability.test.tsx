@@ -131,12 +131,18 @@ function pan(dx: number, dy: number) {
  */
 const VIEWPORT = { width: 1280, height: 800 };
 
+// CSS values read back through jsdom can be rounded independently. A
+// twentieth of a pixel still detects a visible shift without assuming the
+// serializer preserves every digit of the original geometry.
+const CSS_POSITION_PRECISION = 1;
+const CSS_POSITION_ERROR = 0.05;
+
 function parseTransform(raw: string): { x: number; y: number; scale: number } {
-  const match = /translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+  const match = /translate\((-?[\d.]+)px(?:, (-?[\d.]+)px)?\) scale\(([\d.]+)\)/.exec(
     raw,
   );
   if (!match) throw new Error(`unparsable transform: ${raw}`);
-  return { x: Number(match[1]), y: Number(match[2]), scale: Number(match[3]) };
+  return { x: Number(match[1]), y: Number(match[2] ?? 0), scale: Number(match[3]) };
 }
 
 function readTransform(): { x: number; y: number; scale: number } {
@@ -382,8 +388,8 @@ describe("star map view stability", () => {
     expect(rebaseDistance(canvasPositionOf("PwrSnap"), laidOut)).toBeGreaterThan(0.5);
     // And the operator is still looking at the same thing.
     const onScreenAfter = screenPositionOf("PwrSnap");
-    expect(onScreenAfter.x).toBeCloseTo(onScreenBefore.x, 6);
-    expect(onScreenAfter.y).toBeCloseTo(onScreenBefore.y, 6);
+    expect(onScreenAfter.x).toBeCloseTo(onScreenBefore.x, CSS_POSITION_PRECISION);
+    expect(onScreenAfter.y).toBeCloseTo(onScreenBefore.y, CSS_POSITION_PRECISION);
   });
 
   /**
@@ -439,8 +445,8 @@ describe("star map view stability", () => {
     // Nothing here may re-zoom: the step is a translation only.
     expect(readTransform().scale).toBe(zoomed);
     const onScreenAfter = screenPositionOf("PwrSnap");
-    expect(onScreenAfter.x).toBeCloseTo(onScreenBefore.x, 6);
-    expect(onScreenAfter.y).toBeCloseTo(onScreenBefore.y, 6);
+    expect(onScreenAfter.x).toBeCloseTo(onScreenBefore.x, CSS_POSITION_PRECISION);
+    expect(onScreenAfter.y).toBeCloseTo(onScreenBefore.y, CSS_POSITION_PRECISION);
   });
 
   it("still centres when the operator switches layout", async () => {
@@ -531,8 +537,8 @@ describe("star map view stability", () => {
     // the transform has to change by exactly that shift for the map to
     // hold still. What the operator is owed is the pixels, not the number.
     const after = projectScreenPosition("PwrSnap");
-    expect(after.x).toBeCloseTo(before.x, 6);
-    expect(after.y).toBeCloseTo(before.y, 6);
+    expect(after.x).toBeCloseTo(before.x, CSS_POSITION_PRECISION);
+    expect(after.y).toBeCloseTo(before.y, CSS_POSITION_PRECISION);
   });
 
   /**
@@ -566,10 +572,10 @@ describe("star map view stability", () => {
       ).toHaveLength(12);
     });
 
-    expect(screenPositionOf("PwrSnap").x).toBeCloseTo(unfolded.x, 6);
-    expect(screenPositionOf("PwrSnap").y).toBeCloseTo(unfolded.y, 6);
-    expect(screenPositionOf("PwrAgent").x).toBeCloseTo(untouched.x, 6);
-    expect(screenPositionOf("PwrAgent").y).toBeCloseTo(untouched.y, 6);
+    expect(screenPositionOf("PwrSnap").x).toBeCloseTo(unfolded.x, CSS_POSITION_PRECISION);
+    expect(screenPositionOf("PwrSnap").y).toBeCloseTo(unfolded.y, CSS_POSITION_PRECISION);
+    expect(screenPositionOf("PwrAgent").x).toBeCloseTo(untouched.x, CSS_POSITION_PRECISION);
+    expect(screenPositionOf("PwrAgent").y).toBeCloseTo(untouched.y, CSS_POSITION_PRECISION);
   });
 
   /**
@@ -606,8 +612,8 @@ describe("star map view stability", () => {
 
     // The cloud the operator did not touch is still under the same pixels.
     const after = screenPositionOf("PwrAgent");
-    expect(after.x).toBeCloseTo(before.x, 6);
-    expect(after.y).toBeCloseTo(before.y, 6);
+    expect(after.x).toBeCloseTo(before.x, CSS_POSITION_PRECISION);
+    expect(after.y).toBeCloseTo(before.y, CSS_POSITION_PRECISION);
   });
 
   /**
@@ -646,8 +652,8 @@ describe("star map view stability", () => {
     await flushFrame();
 
     const after = readTransform();
-    expect(after.x).toBeCloseTo(held.x, 6);
-    expect(after.y).toBeCloseTo(held.y, 6);
+    expect(after.x).toBeCloseTo(held.x, CSS_POSITION_PRECISION);
+    expect(after.y).toBeCloseTo(held.y, CSS_POSITION_PRECISION);
 
     fireEvent.pointerUp(window, { clientX: 560, clientY: 460 });
   });
@@ -698,13 +704,13 @@ describe("star map view stability", () => {
     fireEvent.pointerMove(window, { clientX: 400, clientY: 300 });
     await flushFrame();
     const during = screenPositionOf("PwrAgent");
-    expect(during.x).toBeCloseTo(before.x, 6);
-    expect(during.y).toBeCloseTo(before.y, 6);
+    expect(during.x).toBeCloseTo(before.x, CSS_POSITION_PRECISION);
+    expect(during.y).toBeCloseTo(before.y, CSS_POSITION_PRECISION);
 
     fireEvent.pointerUp(window, { clientX: 400, clientY: 300 });
     const landed = screenPositionOf("PwrAgent");
-    expect(landed.x).toBeCloseTo(before.x, 6);
-    expect(landed.y).toBeCloseTo(before.y, 6);
+    expect(landed.x).toBeCloseTo(before.x, CSS_POSITION_PRECISION);
+    expect(landed.y).toBeCloseTo(before.y, CSS_POSITION_PRECISION);
   });
 
   /**
@@ -761,8 +767,8 @@ describe("star map view stability", () => {
     await settleFlight();
 
     const arrived = cardCenterOnScreen("codex:PwrAgent-2");
-    expect(arrived.x).toBeCloseTo(VIEWPORT.width / 2, 6);
-    expect(arrived.y).toBeCloseTo(VIEWPORT.height / 2, 6);
+    expect(arrived.x).toBeCloseTo(VIEWPORT.width / 2, CSS_POSITION_PRECISION);
+    expect(arrived.y).toBeCloseTo(VIEWPORT.height / 2, CSS_POSITION_PRECISION);
   });
 
   /**
@@ -827,8 +833,8 @@ describe("star map view stability", () => {
 
     expect(readTransform().scale).toBe(1);
     const arrived = cardCenterOnScreen("codex:PwrAgent-2");
-    expect(arrived.x).toBeCloseTo(VIEWPORT.width / 2, 6);
-    expect(arrived.y).toBeCloseTo(VIEWPORT.height / 2, 6);
+    expect(arrived.x).toBeCloseTo(VIEWPORT.width / 2, CSS_POSITION_PRECISION);
+    expect(arrived.y).toBeCloseTo(VIEWPORT.height / 2, CSS_POSITION_PRECISION);
   });
 });
 
@@ -937,11 +943,11 @@ describe("star map view bounds", () => {
 
     const after = readTransform();
     expect(visible(after.x, box.width, VIEWPORT.width)).toBeGreaterThanOrEqual(
-      VIEWPORT.width * MIN_VISIBLE_FRACTION,
+      VIEWPORT.width * MIN_VISIBLE_FRACTION - CSS_POSITION_ERROR,
     );
     expect(
       visible(after.y, box.height, VIEWPORT.height),
-    ).toBeGreaterThanOrEqual(VIEWPORT.height * MIN_VISIBLE_FRACTION);
+    ).toBeGreaterThanOrEqual(VIEWPORT.height * MIN_VISIBLE_FRACTION - CSS_POSITION_ERROR);
   });
 
   it("re-centres the map on Reset view", async () => {
@@ -956,11 +962,10 @@ describe("star map view bounds", () => {
 
     expect(canvas().style.transform).toBe(centred);
     const box = canvasBox();
-    expect(readTransform()).toEqual({
-      x: (VIEWPORT.width - box.width) / 2,
-      y: (VIEWPORT.height - box.height) / 2,
-      scale: 1,
-    });
+    const view = readTransform();
+    expect(view.x).toBeCloseTo((VIEWPORT.width - box.width) / 2, CSS_POSITION_PRECISION);
+    expect(view.y).toBeCloseTo((VIEWPORT.height - box.height) / 2, CSS_POSITION_PRECISION);
+    expect(view.scale).toBe(1);
   });
 
   it("resets the zoom as well as the position", async () => {
@@ -1011,11 +1016,10 @@ describe("star map view bounds", () => {
     // were still treating the view as the operator's.
     expect(canvas().style.transform).not.toBe(beforeResize);
     const box = canvasBox();
-    expect(readTransform()).toEqual({
-      x: (VIEWPORT.width - box.width) / 2,
-      y: (VIEWPORT.height - box.height) / 2,
-      scale: 1,
-    });
+    const view = readTransform();
+    expect(view.x).toBeCloseTo((VIEWPORT.width - box.width) / 2, CSS_POSITION_PRECISION);
+    expect(view.y).toBeCloseTo((VIEWPORT.height - box.height) / 2, CSS_POSITION_PRECISION);
+    expect(view.scale).toBe(1);
   });
 
   it("keeps a strip on screen when a folding cloud shrinks the canvas", async () => {
@@ -1099,8 +1103,8 @@ describe("star map view bounds", () => {
 
     const after = readTransform();
     const start = parseTransform(before);
-    expect(after.x).toBe(start.x - 200);
-    expect(after.y).toBe(start.y - 150);
+    expect(after.x).toBeCloseTo(start.x - 200, CSS_POSITION_PRECISION);
+    expect(after.y).toBeCloseTo(start.y - 150, CSS_POSITION_PRECISION);
   });
 
   it("gives lanes a view of its own, opened at the top of the columns", async () => {
