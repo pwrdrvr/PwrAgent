@@ -168,6 +168,18 @@ export type WorkflowReceipt = {
   steps?: {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
-    accounting?: { turn?: { threadId: string; turnId: string }; measuredMicros: number; estimatedMicros: number }[];
+    accounting?: {
+      turn?: { threadId: string; turnId: string };
+      measuredMicros: number;
+      estimatedMicros: number;
+      requested?: {
+        template?: string;
+        selector?: string;
+        backend?: string;
+        model?: string;
+        reasoningEffort?: string;
+        effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
+      };
+    }[];
   }[];
 };

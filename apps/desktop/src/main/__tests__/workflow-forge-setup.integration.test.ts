@@ -57,6 +57,13 @@ it("selects one profile-wide winner across backend scopes after restart, includi
   const desktop = (args: Record<string, unknown>, as: WorkflowDesktopRequest["actor"] = actor) =>
     owner.desktop({ operation: "workflow_setup", args, actor: as });
   try {
+    // The desktop fixes the event on stock templates. MCP and typed
+    // setup must agree even when the other event supplies the same fields.
+    for (const action of ["preview", "validate", "bind"]) {
+      const wrong = { ...bind, action, binding: { ...rule, event: "ci-failure" } };
+      expect((await mcp(wrong)).isError).toBe(true);
+      await expect(desktop(wrong)).rejects.toThrow(/event/i);
+    }
     const preview = await mcp({ ...bind, action: "preview" });
     expect(preview.structuredContent).toMatchObject({
       revision: 0, latestVersion: 1, binding: rule, availability: { forge: true }, effective: bind.values,

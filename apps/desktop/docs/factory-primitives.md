@@ -27,16 +27,47 @@ Use `ctx.decisions.available()`, `invoke`, `invokeBatch` or `classify` with the 
 
 ## Forge event adapters
 
-These are opt-in Agent workflows. A full-access Agent can invoke `workflow_trigger` with the following slugs and inputs. For scheduled detection, bind `pr-event-watch` in Automations with a PR number and one event per binding. Disable overlapping CI Auto-fix or post-merge continuation routes when using the starters alone.
+The desktop and MCP use the same owner for definitions, setup, validation and run history. In Automations → Workflows, select a local Full Access Agent and use a stock template directly or copy it to edit the graph. Copies begin at version 1 with no inherited activation. Setup belongs to the selected Agent. An Agent needs its own grants for each referenced tool, connector and project.
 
-| Event | Graph | Inputs | Outcome |
+| Forge event | Template | Inputs supplied by the owner | Outcome |
 | --- | --- | --- | --- |
-| ci | pr-ci-failure | number, headSha | Current failures, risk and recent base match |
-| comment, review, inline | pr-review-screen | number, kind, commentId | Safe category or withheld |
-| merged | pr-merged-continuation | number, continuation | Advisory proposal after a verified merge, or no action |
+| merge-conflict | pr-merge-conflict-resolution | prKey, headSha, baseRefName, baseSha | Lease-protected rebase or escalation |
+| ci-failure | pr-ci-failure | number, headSha | Current failures, repair risk and comparison with recent base builds |
+| pr-review | pr-review-screen | number, kind, commentId | Screened category or withheld |
+| pr-merged | pr-merged-continuation | number, continuation from setup | Advisory proposal after a verified merge, or no action |
 
-The watcher reads bounded Forge pages. Feedback is screened one changed item per invocation. All authors receive the same safety check. The starter accepts only identifiers at the graph boundary and emits a closed set of categories. It never sends comment text to an executing worker. CI comparison samples twelve runs per branch and up to three failed runs with two jobs each. A five-minute owner cache shares branch history and job details across worktrees. The verdict cache keys on project, repository, signatures, baseline, prompt and inference settings. CI evidence is advisory. A base match cannot clear a check, trigger a retry, or authorize a push.
+For chat-driven setup, inspect `workflow_list`, `workflow_get`, `workflow_setup` with `action: "read"` and `routing_rule_list`. To edit the graph, use `workflow_copy` with a fresh ID and slug, then `workflow_patch_node` for a single node or `workflow_upsert` for structural changes. Publishing a version leaves the prior binding active until explicitly replaced. Preview the new graph with the revision returned by setup and then send the same arguments with `action: "bind"`. Read back the saved revision. This example assumes a new copy whose setup revision is zero.
 
-To adapt CI, copy the graph under a fresh ID and slug and replace its evidence node. An adapter can use an authorized Jenkins MCP tool through `ctx.tools.call_mcp_tool`. Return `{active:false}` for stale evidence. Otherwise supply `{active:true, repository, branch, current, baseline}`. Each sample has `sampled`, `failed` and bounded `signatures` with job, step and message. Do not embed credentials or raw logs in definitions. Pin each replacement to the revision from `script_get`. Republish with `workflow_upsert` or `workflow_patch_node` and point a copy of the watcher at the new slug.
+```json
+{
+  "slug": "team-ci",
+  "version": 1,
+  "action": "preview",
+  "revision": 0,
+  "values": { "template": "team.review", "selector": "team/ci" },
+  "binding": {
+    "kind": "forge",
+    "enabled": true,
+    "event": "ci-failure",
+    "scope": "except",
+    "projects": ["/work/archive"],
+    "input": {}
+  }
+}
+```
 
-A graph script defaults to deterministic execution. An explicit `inference: "bounded"` requires a pinned revision and reserves $0.10 for at most one data-only helper or single decision. Use native graph actions for agent turns or batched decisions. `workflow_runs` returns recent summaries. A specific run ID adds step history and, for merged PRs, the advisory proposal. Successful stock event summaries queue up to two receipts per accepted non-compact turn within a rolling 5,000-byte budget per thread per five minutes. A failed workflow or withheld comment never launches an automatic follow-up.
+Use the exact directory paths reported by the project list. A profile can have one default per event, either `all` with an empty project list or `except` with exclusions. An `only` binding wins on the listed projects. Competing bindings at the same priority are rejected. A binding supplies static input only. The owner supplies declared event fields and rechecks the selection at admission. To pause a binding, read its current revision and bind with `enabled: false`. For a new version, setup carries matching saved keys forward on explicit upgrade. Supply a patch to change values or `null` to restore a field default.
+
+Background polling and a primary PR attachment are required. CI and merge repair also require Auto-fix PR on the owning thread and project eligibility. A bound CI triage replaces the automatic repair wake for that head. A base match cannot clear a check, trigger a retry or authorize a push. The merge workflow runs only on a live incident. It defers CI from the conflicting head and keeps checkout, lease checks and publication in the owner. If the rebase fails the owner can escalate to the PR thread. A verified push queues a receipt without waking it.
+
+`pr-event-watch` is a separate scheduled script for an individual PR. Avoid overlapping scheduled and native triggers. Native feedback collection reads bounded pages and passes identifiers to the screen. The script fetches the comment in its own scope. Every author goes through screening. Only closed categories can reach a thread. The lookup window covers ten pages per source, up to 200 conversation comments or reviews and 100 discussions with the first 20 comments per discussion. GitLab approvals without a stable ID are excluded.
+
+CI comparison samples twelve runs per branch and up to three failed runs with two jobs each. The owner shares recent branch history and job details across worktrees. To use another build system, replace the evidence node on a copy. An adapter can use an authorized Jenkins connector through `ctx.tools.call_mcp_tool`. Return `{active:false}` for stale evidence. Otherwise supply `{active:true, repository, branch, current, baseline}`. Each sample has `sampled`, `failed` and bounded `signatures` with job, step and message. Keep credentials and raw logs out of definitions. Pin each replacement to the revision from `script_get`.
+
+## Execution and recovery
+
+A graph script defaults to deterministic execution. An explicit `inference: "bounded"` requires a pinned revision and reserves $0.10 for at most one data-only helper or single decision. Use native graph actions for agent turns or batched decisions. Reservations limit admission. The ledger reports measured usage when available. The run inspector distinguishes the requested selector and model from the actual routed model.
+
+`workflow_runs` returns recent summaries. A specific run ID adds step history and, for merged PRs, the advisory proposal. The owner can queue up to two receipts per accepted non-compact turn within a rolling 5,000-byte budget per thread per five minutes. Withheld feedback stays silent.
+
+`workflow_retry` defaults to `from: "entry"` and can repeat prior effects. When `failedStepRetry` is available, use `from: "failed_step"` to preserve completed steps, the original graph versions, setup, and the remaining run budget. The owner rejects uncertain effects and retries of owner-only merge stages. Inspect the run and live PR state before taking manual action.

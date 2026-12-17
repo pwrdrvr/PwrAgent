@@ -1,7 +1,7 @@
 import { validateAutomationScheduleDefinition, type AutomationScheduleDefinition } from "@pwragent/shared/contracts/automations";
 import { workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import {
-  effectiveSetup, workflowForgeEvents, workflowForgeInputType,
+  effectiveSetup, workflowForgeEvents, workflowForgeInputType, workflowForgeStockEvents,
   type WorkflowBinding, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
 import { posix, win32 } from "node:path";
@@ -49,6 +49,12 @@ function bindingOf(raw: unknown, graph: WorkflowGraph): WorkflowBinding {
     workflowObject(b, ["kind", "enabled", "input", "event", "scope", "projects"]);
     const event = workflowForgeEvents.find(value => value === b.event);
     workflowCheck(event, "Forge event");
+    if (b.enabled && Object.hasOwn(workflowForgeStockEvents, graph.slug)) {
+      workflowCheck(event === workflowForgeStockEvents[graph.slug], "event for this stock workflow");
+    }
+    if (b.enabled && graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_"))) {
+      workflowCheck(event === "merge-conflict", "event for owner-only merge stages");
+    }
     const { scope, projects } = b;
     workflowCheck(scope === "only" || scope === "all" || scope === "except", "Forge scope");
     workflowCheck(Array.isArray(projects) && (scope === "all") === (projects.length === 0)
