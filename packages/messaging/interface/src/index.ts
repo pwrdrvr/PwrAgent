@@ -2240,6 +2240,8 @@ export type MessagingBrowseSessionRecord = {
 };
 
 export type MessagingCallbackHandleRecord = {
+  /** Present only while a single-use callback remains unclaimed. */
+  nonce?: string;
   id: string;
   actionId: string;
   allowedActorIds: string[];
@@ -2521,6 +2523,8 @@ export function truncateActionsByPriority<T extends MessagingSurfaceAction>(
 }
 
 export type MessagingCallbackHandleStore = {
+  /** Atomically remove a matching nonce, retaining the handle for controller lookups. */
+  consumeCallbackNonce?(id: string, nonce: string): Promise<boolean>;
   resolveCallbackHandle(params: {
     actorId: string;
     channel: MessagingChannelRef;

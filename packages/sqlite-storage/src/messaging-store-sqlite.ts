@@ -1204,6 +1204,17 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
     return matches[0];
   }
 
+  async consumeCallbackNonce(id: string, nonce: string): Promise<boolean> {
+    // A single conditional write arbitrates concurrent clicks across owners.
+    const result = this.stateDb.raw
+      .prepare(
+        `UPDATE callback_handles SET payload = json_remove(payload, '$.nonce')
+         WHERE handle_id = ? AND json_extract(payload, '$.nonce') = ?`,
+      )
+      .run(id, nonce);
+    return result.changes === 1;
+  }
+
   async deleteCallbackHandle(id: string): Promise<void> {
     this.stateDb.raw
       .prepare("DELETE FROM callback_handles WHERE handle_id = ?")

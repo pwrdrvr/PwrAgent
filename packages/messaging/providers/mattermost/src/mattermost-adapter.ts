@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   Client4,
   ClientError,
@@ -48,6 +48,7 @@ import type {
   MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
 import {
+  MESSAGING_CALLBACK_HANDLE_TTL_MS,
   captureMessagingInboundReceipt,
   evictStaleStreamAnchors,
   extractMessagingPairingToken,
@@ -61,6 +62,7 @@ import {
 import type { MattermostMessagingConfig } from "./mattermost-config.ts";
 import {
   createMattermostCallbackServer,
+  isRepeatableCallback,
   generateMattermostHmacSecret,
   type MattermostCallbackHandlerResult,
   type MattermostCallbackServer,
@@ -546,6 +548,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
         port: bindPortFromCallbackUrl(options.config.callbackBaseUrl),
         hmacSecret:
           options.config.callbackHmacSecret ?? generateMattermostHmacSecret(),
+        handlerConsumesNonce: true,
         handler: (body, rawBody, receivedAt) =>
           this.handleInteractiveCallback(body, rawBody, receivedAt),
         slashCommandHandler: (body, rawBody, receivedAt) =>
@@ -1451,7 +1454,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
     // `channel:kind:parentId:id`, so guessing wrong here causes a silent
     // resolve miss.
     //
-    // We sign `(intentId, actionId, issuedAt)` in the HMAC; everything
+    // We sign the intent, action, render time and one-shot nonce. Everything
     // else in `integration.context` is opaque routing metadata that
     // travels back to us untouched. Stash the conversation kind there at
     // delivery time and read it back here. Tampering can't change the
@@ -1512,6 +1515,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
       });
       return;
     }
+    const nonce = stringField(body.context?.nonce);
     let resolvedHandle: MessagingCallbackHandleRecord | undefined;
     try {
       resolvedHandle = await this.callbackHandleStore.resolveCallbackHandle({
@@ -1520,15 +1524,28 @@ export class MattermostAdapter implements MattermostProviderAdapter {
         handle,
         now: this.now(),
       });
+      if (
+        resolvedHandle?.actionId !== body.context?.actionId
+        || resolvedHandle?.pendingIntentId !== body.context?.intentId
+      ) {
+        resolvedHandle = undefined;
+      }
+      if (resolvedHandle && !isRepeatableCallback(resolvedHandle.actionId)) {
+        // Claim after authorization and before any listener side effects.
+        // A missing nonce (including pre-upgrade buttons) fails closed.
+        const claimed = nonce && resolvedHandle.nonce === nonce
+          && await this.callbackHandleStore.consumeCallbackNonce?.(resolvedHandle.id, nonce);
+        if (!claimed) resolvedHandle = undefined;
+      }
     } catch (error) {
-      this.logger.error("mattermost callback handle resolve failed", {
+      this.logger.error("mattermost callback handle resolution or claim failed", {
         error: error instanceof Error ? error.message : String(error),
         handle,
       });
       return;
     }
     if (!resolvedHandle) {
-      this.logger.warn("mattermost callback handle unknown or expired", {});
+      this.logger.warn("mattermost callback handle unavailable", {});
       this.emitInboundRejected({
         kind: "validation",
         reason: "callback-handle-unavailable",
@@ -1538,7 +1555,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
     }
     await this.listener({
       kind: "callback",
-      id: this.newEventId("callback"),
+      id: nonce ? `mattermost-callback-${nonce}` : this.newEventId("callback"),
       ...receipt,
       actor,
       channel: channelRef,
@@ -1546,7 +1563,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
       value: resolvedHandle.value,
       interaction: {
         channel: this.channel,
-        id: body.trigger_id ?? body.post_id ?? handle,
+        id: handle,
         state: {
           opaque: {
             postId: body.post_id ?? null,
@@ -2747,7 +2764,9 @@ export class MattermostAdapter implements MattermostProviderAdapter {
         )
         .digest("base64url")
         .slice(0, 18)}`;
+      const nonce = isRepeatableCallback(action.id) ? undefined : randomBytes(16).toString("hex");
       const { hmac, issuedAt } = this.callbackServer.signContext({
+        nonce,
         intentId: params.intent.id,
         actionId: action.id,
       });
@@ -2761,15 +2780,10 @@ export class MattermostAdapter implements MattermostProviderAdapter {
           channel: params.channelRef,
           createdAt: now,
           updatedAt: now,
-          // 30-day handle TTL: Mattermost posts and their buttons live
-          // indefinitely server-side, so the handle store needs to match
-          // user expectations (click a button from days ago, it works).
-          // Old short TTLs were copy-pasted from Telegram/Discord
-          // patterns where the *platform* enforces short token lifetimes;
-          // Mattermost has no such constraint. DB growth at this TTL is
-          // bounded at single-digit MB for typical use; the existing
-          // `cleanupExpiredCallbackHandles` reaper trims older entries.
-          expiresAt: now + 30 * 24 * 60 * 60 * 1000,
+          // The server enforces the shorter signed one-shot window. Keep
+          // handle identity available for pending intent correlation.
+          expiresAt: now + MESSAGING_CALLBACK_HANDLE_TTL_MS,
+          ...(nonce ? { nonce } : {}),
           handle,
           pendingIntentId: params.intent.id,
           ...(action.value !== undefined ? { value: action.value } : {}),
@@ -2790,6 +2804,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
         intentId: params.intent.id,
         actionId: action.id,
         issuedAt,
+        ...(nonce ? { nonce } : {}),
         hmac,
         channelKind: params.channelRef.conversation.kind,
         ...(params.channelRef.conversation.parentId

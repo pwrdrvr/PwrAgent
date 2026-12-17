@@ -1,4 +1,5 @@
 {
+  "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "workflow-child-cancelled": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
   "workflow-child-failed": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
   "workflow-setup-reset": {"commits": 1, "note": "Remove overrides and binding", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},

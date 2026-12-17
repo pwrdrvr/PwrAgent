@@ -831,6 +831,15 @@ export class MessagingStore {
     );
   }
 
+  async consumeCallbackNonce(id: string, nonce: string): Promise<boolean> {
+    return await this.withData((data) => {
+      const record = data.callbackHandles[id];
+      if (!record || record.nonce !== nonce) return false;
+      delete record.nonce;
+      return true;
+    });
+  }
+
   async deleteCallbackHandle(id: string): Promise<void> {
     await this.withData((data) => {
       delete data.callbackHandles[id];

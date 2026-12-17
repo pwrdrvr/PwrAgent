@@ -102,6 +102,32 @@ describe("MattermostCallbackServer", () => {
     expect(outcome).not.toBe("still pending");
   });
 
+  it("acknowledges a signed one-shot retry even when the first handler throws", async () => {
+    const port = nextPort++;
+    const handler = vi.fn(async () => { throw new Error("after dispatch"); });
+    const server = createMattermostCallbackServer({
+      port, handler, hmacSecret: "test-secret", logger: silentLogger,
+    });
+    await server.start();
+    try {
+      const button = { intentId: "intent", actionId: "approval:mcp:accept" };
+      const body = JSON.stringify({
+        user_id: TEST_USER_ID, channel_id: TEST_CHANNEL_ID,
+        context: { ...button, ...server.signContext(button) },
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await fetch(`http://127.0.0.1:${port}/`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body,
+        });
+        expect(response.status).toBe(200);
+        await response.text();
+      }
+      expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("dispatches valid callbacks to the handler", async () => {
     const port = nextPort++;
     const handler = vi.fn();
@@ -114,7 +140,7 @@ describe("MattermostCallbackServer", () => {
     });
     await server.start();
     try {
-      const issuedAt = 1234;
+      const issuedAt = Date.now();
       const hmac = computeMattermostContextHmac({
         hmacSecret,
         intentId: "intent-1",

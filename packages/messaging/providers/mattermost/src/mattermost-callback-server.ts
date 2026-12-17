@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { MessagingAdapterValidationRejection } from "@pwragent/messaging-interface";
+import { MESSAGING_CALLBACK_HANDLE_TTL_MS, type MessagingAdapterValidationRejection } from "@pwragent/messaging-interface";
 import {
   logMattermostInvalidIdentifier,
   validateMattermostId,
@@ -135,6 +135,8 @@ export type MattermostCallbackServerConfig = {
    */
   hmacSecret: string;
   handler: MattermostCallbackHandler;
+  /** Adapter handlers claim the signed nonce durably after authorization. */
+  handlerConsumesNonce?: boolean;
   now?: () => number;
   onValidationRejected?: (event: MessagingAdapterValidationRejection) => void;
   /**
@@ -168,7 +170,7 @@ export type MattermostCallbackServer = {
    * `integration.context`. The HMAC field is verified at click time —
    * tampering rejects with no information leak.
    */
-  signContext(payload: { intentId: string; actionId: string }): {
+  signContext(payload: { intentId: string; actionId: string; nonce?: string }): {
     hmac: string;
     issuedAt: number;
   };
@@ -183,8 +185,28 @@ export function generateMattermostHmacSecret(): string {
   return randomBytes(32).toString("hex");
 }
 
+// issuedAt is the render time. Long-lived status cards need navigation
+// after idle periods, but new or unrecognized operations default to one use.
+const repeatableActions = new Set([
+  "status:refresh", "status:todos", "status:skills",
+  "browse:page:next", "browse:page:prev",
+  "browse:new:branches:next", "browse:new:branches:previous",
+  "skills:next", "skills:previous",
+  "help:page:next", "help:page:prev",
+  "todo:refresh", "todo:back", "todo:config:back", "todo:prev", "todo:next",
+  "handoff:back-to-status", "handoff:branches:next", "handoff:branches:previous",
+]);
+
+export function isRepeatableCallback(actionId: string): boolean {
+  return repeatableActions.has(actionId);
+}
+
+function callbackLifetimeMs(actionId: string): number {
+  return isRepeatableCallback(actionId) ? MESSAGING_CALLBACK_HANDLE_TTL_MS : 15 * 60_000;
+}
+
 /**
- * Compute the HMAC for a given (intentId, actionId, issuedAt) tuple.
+ * Sign one-shot controls with a distinct nonce per rendered button.
  * Exposed so the adapter can compute the value at render time matching
  * what the server expects at verify time.
  */
@@ -193,9 +215,13 @@ export function computeMattermostContextHmac(params: {
   intentId: string;
   actionId: string;
   issuedAt: number;
+  nonce?: string;
 }): string {
   const mac = createHmac("sha256", params.hmacSecret);
-  mac.update(`${params.intentId}|${params.actionId}|${params.issuedAt}`);
+  // Keep existing refresh/navigation signatures valid across upgrades.
+  mac.update(params.nonce
+    ? JSON.stringify([params.intentId, params.actionId, params.issuedAt, params.nonce])
+    : `${params.intentId}|${params.actionId}|${params.issuedAt}`);
   return mac.digest("hex");
 }
 
@@ -206,7 +232,7 @@ export function computeMattermostContextHmac(params: {
  * - Binds to `127.0.0.1:port` only (no public interface).
  * - Accepts only `POST` to any path (Mattermost includes the URL it
  *   was given verbatim, so we don't pin a specific path).
- * - Verifies HMAC on `context.hmac` against `(intentId|actionId|issuedAt)`.
+ * - Verifies HMAC on `context.hmac` and checks the signed render time.
  * - Always responds `200` with `{"update": null}` to avoid leaking
  *   verification status. Verification failures are logged.
  * - Hands valid callbacks to the supplied handler. The handler is
@@ -217,6 +243,10 @@ export function createMattermostCallbackServer(
   config: MattermostCallbackServerConfig,
 ): MattermostCallbackServer {
   let server: Server | undefined;
+  // Standalone callers have no handle store. Reserve the verified signature
+  // synchronously before dispatch, even if the handler subsequently throws.
+  const usedSignatures = new Map<string, number>();
+  let nextCleanup = 0;
 
   const handleRequest = async (
     request: IncomingMessage,
@@ -347,11 +377,20 @@ export function createMattermostCallbackServer(
       return;
     }
 
+    const nonce = stringField(context["nonce"]);
+    const age = receivedAt - issuedAtRaw;
+    if (!Number.isSafeInteger(issuedAtRaw) || age < -60_000 || age >= callbackLifetimeMs(actionId)) {
+      config.logger.warn("mattermost callback outside validity window", {});
+      respondInteractiveAck();
+      return;
+    }
+
     if (!providedHmac || !safeEqual(providedHmac, computeMattermostContextHmac({
       hmacSecret: config.hmacSecret,
       intentId,
       actionId,
       issuedAt: issuedAtRaw,
+      nonce,
     }))) {
       // Always respond 200 — never reveal verification status to attackers.
       config.logger.warn("mattermost callback HMAC verification failed", {});
@@ -362,6 +401,20 @@ export function createMattermostCallbackServer(
         receivedAt,
       });
       return;
+    }
+
+    if (!isRepeatableCallback(actionId) && !config.handlerConsumesNonce) {
+      if (receivedAt >= nextCleanup) {
+        for (const [signature, expiry] of usedSignatures) {
+          if (expiry <= receivedAt) usedSignatures.delete(signature);
+        }
+        nextCleanup = receivedAt + 60_000;
+      }
+      if (usedSignatures.has(providedHmac)) {
+        respondInteractiveAck();
+        return;
+      }
+      usedSignatures.set(providedHmac, issuedAtRaw + callbackLifetimeMs(actionId));
     }
 
     let handlerResult: MattermostCallbackHandlerResult | void = undefined;
@@ -503,11 +556,12 @@ export function createMattermostCallbackServer(
       });
     },
     signContext(payload) {
-      const issuedAt = Date.now();
+      const issuedAt = (config.now ?? Date.now)();
       const hmac = computeMattermostContextHmac({
         hmacSecret: config.hmacSecret,
         intentId: payload.intentId,
         actionId: payload.actionId,
+        nonce: payload.nonce,
         issuedAt,
       });
       return { hmac, issuedAt };
