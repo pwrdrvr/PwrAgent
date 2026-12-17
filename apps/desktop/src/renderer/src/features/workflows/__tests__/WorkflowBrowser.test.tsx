@@ -287,6 +287,8 @@ it("displays the selected receipt and retries at a failed step only with owner e
   fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   fireEvent.click(await screen.findByRole("button", { name: "Runs" }));
   await screen.findByText("Prepare release notes");
+  expect(screen.getByText(/1 node · 2 edges · 1 iteration · 1 step$/)).toBeTruthy();
+  expect(screen.getByText(/approve · 1 step ·/)).toBeTruthy();
   expect(screen.getByText("Merge acknowledged")).toBeTruthy();
   fireEvent.click(button("Retry approve"));
   expect(request).toHaveBeenCalledWith({ operation: "workflow_retry", actor: { backend: "codex", threadId: "agent-1" },

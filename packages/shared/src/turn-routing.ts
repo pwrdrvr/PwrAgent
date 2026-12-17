@@ -102,6 +102,15 @@ function parseFields(input: unknown, fields: readonly string[]): Partial<TurnRou
   return result;
 }
 
+export function isTurnRouteSelector(selector: string): boolean {
+  try {
+    parseFields({ selector }, ["selector"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function parseTurnRouteContext(input: unknown): TurnRouteContext {
   const context = parseFields(input, [...routeMatchFields, "apiKeyId", "authProfileId"]);
   if (!context.backend || (context.apiKeyId && context.authProfileId)) throw new Error("Invalid route context.");

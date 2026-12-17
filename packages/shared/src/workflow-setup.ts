@@ -1,6 +1,8 @@
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import type { ScriptPin } from "./scripts";
+import { isSavedPromptName } from "./saved-prompts";
+import { isTurnRouteSelector } from "./turn-routing";
 import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
 
 export type WorkflowField = {
@@ -12,6 +14,7 @@ export type WorkflowField = {
   min?: number;
   max?: number;
   choices?: string[];
+  format?: "prompt" | "selector";
 };
 export type WorkflowSchema = Record<string, WorkflowField>;
 export type WorkflowValues = Record<string, unknown>;
@@ -100,12 +103,13 @@ export function validateSetupSchema(schema: WorkflowSchema, keyOf: (key: string)
   for (const [key, field] of Object.entries(schema)) {
     keyOf(key);
     check(field && typeof field === "object" && Object.keys(field).every(k =>
-      ["type", "label", "description", "required", "default", "min", "max", "choices"].includes(k)), key);
+      ["type", "label", "description", "required", "default", "min", "max", "choices", "format"].includes(k)), key);
     check(plainText(field.label, 100) && !isSecretFieldName(key)
       && (field.type === "apiKeyRef" || !isSecretFieldLabel(field.label))
       && (field.description === undefined || plainText(field.description, 512))
       && (field.required === undefined || typeof field.required === "boolean"), key);
-    const { min, max, type, choices } = field;
+    const { min, max, type, choices, format } = field;
+    check(format === undefined || (type === "string" && (format === "prompt" || format === "selector")), key);
     check(["string", "number", "integer", "boolean", "choice", "scriptRef", "agentRef", "apiKeyRef"].includes(type), key);
     for (const limit of [min, max]) {
       if (limit === undefined) continue;
@@ -129,7 +133,9 @@ function checkValue(key: string, field: WorkflowField, value: unknown) {
         && value >= min && value <= max, key);
     case "string":
       return check(typeof value === "string" && value.length <= 4096 && value.length >= min && value.length <= max
-        && (!field.required || value.trim()), key);
+        && (!field.required || value.trim())
+        && (field.format !== "prompt" || isSavedPromptName(value))
+        && (field.format !== "selector" || isTurnRouteSelector(value)), key);
     default:
       // References carry identifiers only. They never read a file or resolve a credential.
       return check(typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)

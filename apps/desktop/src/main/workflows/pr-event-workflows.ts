@@ -1,6 +1,7 @@
 import { scriptRevision } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStore } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowData, WorkflowGraph, WorkflowNode } from "@pwragent/shared/workflow-graph";
+import { SAVED_PROMPT_NAME_MAX_LENGTH } from "@pwragent/shared/saved-prompts";
 import type { WorkflowSchema } from "@pwragent/shared/workflow-setup";
 import { prEventScripts } from "../scripts/pr-event-scripts";
 
@@ -20,11 +21,12 @@ function match(id: string, path: string): WorkflowNode {
 function setup(template: string, selector: string): WorkflowSchema {
   return {
     template: {
-      type: "string", label: "Prompt template", required: true, max: 128, default: template,
+      type: "string", format: "prompt", label: "Prompt template", required: true,
+      max: SAVED_PROMPT_NAME_MAX_LENGTH, default: template,
       description: "Name of the saved prompt to render for this step.",
     },
     selector: {
-      type: "string", label: "Model selector", required: true, max: 160, default: selector,
+      type: "string", format: "selector", label: "Model selector", required: true, max: 160, default: selector,
       description: "Selector matched by routing rules for the data-only helper.",
     },
   };

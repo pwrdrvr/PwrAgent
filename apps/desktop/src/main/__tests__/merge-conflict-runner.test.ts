@@ -383,7 +383,7 @@ it("runs the pinned QuickJS revision and supplies fresh evidence for each Decisi
   }
 });
 
-it.each(["unpinned", "inference", "oversize", "shadow", "literal", "selector", "skip"] as const)(
+it.each(["unpinned", "inference", "oversize", "shadow", "literal", "selector", "literal selector", "skip"] as const)(
   "escalates %s without a push or a success notice", async edit => {
     const f = copyFixture();
     const script = f.graph.nodes.find(n => n.id === "reviewChanges")!;
@@ -396,6 +396,12 @@ it.each(["unpinned", "inference", "oversize", "shadow", "literal", "selector", "
       case "shadow": policy.pin!.scope = "profile"; break;
       case "literal": policy.args = { decision: { correct: "yes", checked: true } }; break;
       case "selector": f.match.values = { lowRiskSelector: "invalid selector" }; break;
+      case "literal selector": {
+        const resolve = f.graph.nodes.find(node => node.id === "resolve")!;
+        if (resolve.type !== "tool") throw new Error("Expected merge resolver");
+        resolve.args = { ...resolve.args, low: "invalid selector" };
+        break;
+      }
       case "skip":
         f.match.values = { verificationPolicy: "always" };
         f.graph.nodes = f.graph.nodes.filter(n => n.id !== "verify");
@@ -404,7 +410,9 @@ it.each(["unpinned", "inference", "oversize", "shadow", "literal", "selector", "
         break;
     }
     validateWorkflowGraph(f.graph);
-    await expect(f.runCopy()).rejects.toThrow(edit === "selector" ? /failed/ : /Invalid workflow/);
+    const reason = edit === "literal selector" ? /failed/
+      : edit === "selector" ? /Invalid workflow setup field lowRiskSelector/ : /Invalid workflow/;
+    await expect(f.runCopy()).rejects.toThrow(reason);
     expect(f.tree.push).not.toHaveBeenCalled();
     expect(f.notice).not.toHaveBeenCalled();
     expect(f.active.size).toBe(0);

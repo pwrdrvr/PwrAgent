@@ -10,7 +10,7 @@ import { Select } from "../../components/Select";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SetupForm, TriggerForm } from "./WorkflowForms";
-import { WorkflowInspector } from "./WorkflowInspector";
+import { WorkflowInspector, workflowCount } from "./WorkflowInspector";
 import { WorkflowCatalog, WorkflowCopy, stockEvent, type WorkflowEntry, type WorkflowTarget } from "./WorkflowCatalog";
 import { WorkflowRead } from "./workflow-draft";
 import type { WorkflowProjects } from "./WorkflowProjects";
@@ -254,8 +254,9 @@ function WorkflowView({
   if (!graph) return <p role="status">{error || "Loading workflow…"}</p>;
   return <>
     <header><h2>{slug}</h2>
-      <small>v{graph.version} · {entry.builtin ? "Built-in · read-only" : "Custom"} · {graph.nodes.length} nodes · {graph.edges.length} edges
-        {" · "}{graph.limits.maxIterations} iterations · {graph.limits.maxStepsPerRun} steps
+      <small>v{graph.version} · {entry.builtin ? "Built-in · read-only" : "Custom"}
+        {" · "}{workflowCount(graph.nodes.length, "node")} · {workflowCount(graph.edges.length, "edge")}
+        {" · "}{workflowCount(graph.limits.maxIterations, "iteration")} · {workflowCount(graph.limits.maxStepsPerRun, "step")}
         {graph.limits.maxCostUsd !== undefined && " · $" + graph.limits.maxCostUsd + " limit"}</small>
     </header>
     {!actor && <p>Choose a local full-access Agent above to copy, edit or set up a workflow.</p>}
@@ -342,7 +343,7 @@ function WorkflowView({
           onClick={() => void control("workflow_cancel", { runId: id })}>Cancel run</button>}
       </div>}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
-        {" · "}{run.node} · {run.count} steps · {money(run.micros)} reserved
+        {" · "}{run.node} · {workflowCount(run.count, "step")} · {money(run.micros)} reserved
         {run.exit && " · " + run.exit} {run.error} {run.retryOf && " · Retry of " + run.retryOf}
         {run.retryFrom && (run.retryFrom === "entry" ? " · From entry" : " · From failed step")}</p>}
       {run?.completion && <><h3>Completion</h3><pre>{run.completion}</pre></>}

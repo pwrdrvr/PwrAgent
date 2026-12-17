@@ -4,6 +4,9 @@ import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import { buildOpenAIDecisionsRequestBody, parseOpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-decisions";
 import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { isSavedPromptName, SAVED_PROMPT_NAME_MAX_LENGTH } from "@pwragent/shared/saved-prompts";
+import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
+import { effectiveSetup } from "@pwragent/shared/workflow-setup";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -316,10 +319,42 @@ it("uses the trusted Forge repository on every page and meters only an admitted 
   expect(report).toHaveBeenLastCalledWith({ measuredMicros: 0, estimatedMicros: 100_000, tokens: 0 });
 });
 
+it("uses the prompt and routing parsers for every template's setup references", () => {
+  const graphs = builtinWorkflows.filter(graph => graph.slug === "pr-merge-conflict-resolution" || prEventWorkflows.includes(graph));
+  expect(graphs).toHaveLength(4);
+  for (const graph of graphs) {
+    const schema = graph.setup!;
+    for (const [key, field] of Object.entries(schema)) {
+      const prompt = /template$/i.test(key);
+      if (!prompt && !/selector$/i.test(key)) continue;
+      const accepts = (value: string) => () => effectiveSetup(schema, { [key]: value });
+      if (prompt) {
+        expect(field.max).toBe(SAVED_PROMPT_NAME_MAX_LENGTH);
+        for (const name of ["release.notes", "a".repeat(64), "a".repeat(65), ".bad", "two words", ""]) {
+          if (isSavedPromptName(name)) expect(accepts(name)).not.toThrow();
+          else expect(accepts(name)).toThrow(key);
+        }
+      } else {
+        for (const selector of ["team.review", "@team/ci:fast", "a".repeat(160), "a".repeat(161), "bad value", ""]) {
+          let valid = true;
+          try { parseTurnRouteContext({ backend: "codex", selector }); } catch { valid = false; }
+          if (valid) expect(accepts(selector)).not.toThrow();
+          else expect(accepts(selector)).toThrow(key);
+        }
+      }
+    }
+  }
+});
+
 it("routes a configured copy and projects only closed receipts from its outputs", async () => {
   const f = fixture();
   const slug = "custom-screen";
   await f.service.handle("workflow_copy", { slug: "pr-review-screen", version: 1, newId: slug, newSlug: slug }, actor);
+  for (const action of ["preview", "patch"]) {
+    await expect(f.service.handle("workflow_setup", {
+      slug, version: 1, action, revision: 0, values: { template: "bad name" },
+    }, actor)).rejects.toThrow(/template/);
+  }
   await f.service.handle("workflow_setup", {
     slug, version: 1, action: "patch", revision: 0, values: { selector: "custom-helper", template: "review-screen" },
   }, actor);

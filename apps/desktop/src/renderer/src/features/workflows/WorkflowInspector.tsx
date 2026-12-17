@@ -4,6 +4,10 @@ import type { WorkflowReceipt } from "@pwragent/shared/workflow-setup";
 
 type Edge = WorkflowGraph["edges"][number];
 
+export function workflowCount(value: number, noun: string) {
+  return value + " " + noun + (value === 1 ? "" : "s");
+}
+
 // Ports occupy separate rows. Route transitions in the gutter, outside all
 // labels and buttons. A backward transition can also be a self-loop.
 export function layoutWorkflow(graph: WorkflowGraph) {
@@ -89,7 +93,7 @@ export function WorkflowInspector({ graph, steps = [], editNode }: {
       <button type="button" onClick={() => setZoom(Math.min(1.6, zoom + .2))} aria-label="Zoom in">+</button></>}
     </div>
     <div className="wf-split">
-      <div className="wf-viewport" ref={canvas} role="group" aria-label={graph.slug + " · " + nodes.length + " steps"}
+      <div className="wf-viewport" ref={canvas} role="group" aria-label={graph.slug + " · " + workflowCount(nodes.length, "step")}
         aria-describedby={marker + "-legend"}>
         {outline && <ol className="wf-outline">{nodes.map(({ node, index: i, ports }) =>
           <li key={node.id}>

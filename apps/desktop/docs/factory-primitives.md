@@ -56,6 +56,8 @@ For chat-driven setup, inspect `workflow_list`, `workflow_get`, `workflow_setup`
 }
 ```
 
+When declaring setup fields in a custom graph, use a string with `format: "prompt"` for a saved prompt name or `format: "selector"` for a routing selector. Preview and bind validate the same name syntax as the runtime. To check availability and routing for a particular Agent and project, use `prompt_template_preview` and `routing_rule_test`.
+
 Use the exact directory paths reported by the project list. A profile can have one default per event, either `all` with an empty project list or `except` with exclusions. An `only` binding wins on the listed projects. Competing bindings at the same priority are rejected. A binding supplies static input only. The owner supplies declared event fields and rechecks the selection at admission. To pause a binding, read its current revision and bind with `enabled: false`. For a new version, setup carries matching saved keys forward on explicit upgrade. Supply a patch to change values or `null` to restore a field default.
 
 Background polling and a primary PR attachment are required. CI and merge repair also require Auto-fix PR on the owning thread and project eligibility. A bound CI triage replaces the automatic repair wake for that head. A base match cannot clear a check, trigger a retry or authorize a push. The merge workflow runs only on a live incident. It defers CI from the conflicting head and keeps checkout, lease checks and publication in the owner. If the rebase fails the owner can escalate to the PR thread. A verified push queues a receipt without waking it.
