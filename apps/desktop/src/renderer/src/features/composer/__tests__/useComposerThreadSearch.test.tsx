@@ -50,18 +50,41 @@ function fixture() {
   return { desktopApi, finish, queries, readFederationHealth };
 }
 
-it("keeps a compact viewer query alive without a fleet search callback", async () => {
-  const { desktopApi, finish } = fixture();
-  finish();
-  const { result, unmount } = renderHook(() => {
+function renderCompactViewer(desktopApi: DesktopApi) {
+  return renderHook(() => {
     const navigation = useComposerMentionSources({ desktopApi, federationTarget: target });
     return useComposerMentions({ sources: {
       viewerSearch: navigation.viewerSearch,
       ensureNavigationLoaded: navigation.ensureLoaded,
+      releaseNavigationLoaded: navigation.release,
       navigationLoading: navigation.loading,
       navigationSettledQuery: navigation.settledQuery,
     } });
   });
+}
+
+it("keeps a long query alive when the viewer page beats an identity retry", async () => {
+  const { desktopApi, finish, queries, readFederationHealth } = fixture();
+  readFederationHealth.mockRejectedValueOnce(new Error("Temporarily unavailable"));
+  const { result, unmount } = renderCompactViewer(desktopApi);
+  await act(async () => { result.current.handleChange("#first"); });
+  await tick();
+  await act(async () => { result.current.handleChange(""); });
+  await act(async () => { result.current.handleChange("#transfer"); });
+  await tick();
+  expect(readFederationHealth).toHaveBeenCalledTimes(2);
+  expect(queries).toEqual(["first", "transfer"]);
+  expect(result.current.popover).toBeNull();
+  await act(async () => { finish(); });
+  expect(result.current.popover).toBeTruthy();
+  expect(queries).toEqual(["first", "transfer"]);
+  unmount();
+});
+
+it("keeps a compact viewer query alive without a fleet search callback", async () => {
+  const { desktopApi, finish } = fixture();
+  finish();
+  const { result, unmount } = renderCompactViewer(desktopApi);
   await act(async () => { result.current.handleChange("#transfer"); });
   await tick();
   expect(result.current.popover).toBeTruthy();

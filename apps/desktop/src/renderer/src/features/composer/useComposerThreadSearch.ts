@@ -11,7 +11,7 @@ import {
 
 export type ViewerThreadSearch = {
   desktopApi: DesktopApi;
-  initialReadPending: boolean;
+  identityReadPending: boolean;
   health?: Pick<FederationHealthStatus, "instanceId" | "localLabel" | "localCelestialIcon">;
 };
 
@@ -86,6 +86,6 @@ export function useComposerThreadSearch(params: {
 
   if (!viewer) return peers;
   const loading = available && (page.settledQuery !== query
-    || (page.results.length > 0 && Boolean(params.viewerSearch?.initialReadPending)));
+    || (page.results.length > 0 && Boolean(params.viewerSearch?.identityReadPending)));
   return { results, available, loading, settledQuery: loading ? "" : page.settledQuery };
 }

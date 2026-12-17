@@ -69,7 +69,7 @@ export function useComposerMentionSources(params: {
   ]);
   const consumerId = useId();
   const [demand, setDemand] = useState<string>();
-  const { health, initialReadPending } = useFederationHealth({
+  const { health, identityReadPending } = useFederationHealth({
     desktopApi,
     enabled: demand !== undefined,
     suspended: demand === undefined,
@@ -78,9 +78,9 @@ export function useComposerMentionSources(params: {
   const { instanceId, localLabel, localCelestialIcon } = health ?? {};
   const viewerSearch = useMemo(() => viewerTarget && desktopApi ? {
     desktopApi,
-    initialReadPending,
+    identityReadPending,
     health: instanceId ? { instanceId, localLabel, localCelestialIcon } : undefined,
-  } : undefined, [desktopApi, initialReadPending, instanceId, localCelestialIcon, localLabel, viewerTarget]);
+  } : undefined, [desktopApi, identityReadPending, instanceId, localCelestialIcon, localLabel, viewerTarget]);
   const instances = useMemo(() => listInstanceReferences(health), [health]);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [state, setState] = useState<{
