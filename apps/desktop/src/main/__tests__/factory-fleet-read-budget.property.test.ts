@@ -141,7 +141,7 @@ function makeFleetFixture(count: number, initialSharedTokens: number) {
  * Rule:
  *   Opening or refreshing a Factory fleet of up to 64 tracked GitHub projects
  *   must observe every repository (including the last one in the list) without
- *   exhausting the 20-token shared PR polling bucket, and a subsequent
+ *   exhausting the shared PR polling bucket, and a subsequent
  *   non-refresh read of the same fleet must hit FactoryForgeCache for every
  *   repository with zero extra GitHub requests (no LRU thrashing).
  */

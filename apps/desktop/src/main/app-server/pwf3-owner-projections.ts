@@ -4,8 +4,8 @@ import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-pro
 import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
+import { Pwf3CollectionId as Id, WireErrorCode, unsupportedInventoryScope, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { threadListAnchor, type PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { type NavigationDirectorySummary, buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse, type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
@@ -72,6 +72,7 @@ type Projection = Pwf3CollectionProjection;
 // several viewers share an immutable owner index.
 type Observation = {
   list?: Projection;
+  pendingList?: { controller: AbortController; result: Promise<Projection>; readers: number };
   threads?: Map<string, NavigationThreadSummary>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
@@ -121,9 +122,39 @@ function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: b
   return { ...projection };
 }
 
+// Share the paged rank walk and encoding only within this viewer and index.
+// A cancelled reader must not abort work still needed by another request.
+function readThreadList(observation: Observation, signal: AbortSignal, build: (signal: AbortSignal) => Promise<Projection>) {
+  if (!observation.pendingList) {
+    const controller = new AbortController();
+    observation.pendingList = { controller, result: build(controller.signal), readers: 0 };
+  }
+  const pending = observation.pendingList;
+  pending.readers++;
+  return new Promise<Projection>((resolve, reject) => {
+    const cancel = () => {
+      if (--pending.readers === 0) {
+        observation.pendingList = undefined;
+        pending.controller.abort();
+      }
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    const finish = () => {
+      signal.removeEventListener("abort", cancel);
+      if (observation.pendingList === pending) observation.pendingList = undefined;
+    };
+    pending.result.then(
+      projection => { finish(); resolve(projection); },
+      error => { finish(); reject(error); },
+    );
+  });
+}
+
 export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
   const { collection_id: id, scope_params: scope } = request;
   signal.throwIfAborted();
+  if (unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
   const index = await owner.index(signal);
   signal.throwIfAborted();
@@ -132,8 +163,15 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     const observation = observationFor(owner, index);
     const prior = observation.list;
     if (prior) return { ...prior, seq };
-    const order = await owner.attentionOrder?.(index, signal);
+    const projection = await readThreadList(observation, signal, buildList);
     signal.throwIfAborted();
+    return { ...projection, seq };
+  }
+
+  async function buildList(sharedSignal: AbortSignal) {
+    const observation = observationFor(owner, index);
+    const order = await owner.attentionOrder?.(index, sharedSignal);
+    sharedSignal.throwIfAborted();
     const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
     const roots = new Map<NavigationThreadSummary, string>();
     function root(thread: NavigationThreadSummary) {
@@ -160,13 +198,15 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
         Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
       const origin = owner.origin?.(thread.source, thread.id);
       if (origin) row.set(15, origin);
+      row.set(17, thread.source);
       row.set(16, revision(encodeCbor(row)).subarray(0, 16));
       return row;
     });
-    const projection = projectCollection(rows, seq, new Map(threads.map((t, i) => [t.id, i])));
+    const projection = projectCollection(rows, seq, new Map(threads.map((t, i) => [threadListAnchor(t.source, t.id), i])));
     observation.list = projection;
-    return { ...projection };
+    return projection;
   }
+
   if (id === Id.PROJECT_DIRS) {
     const prior = projectLists.get(index);
     if (prior) return { ...prior, seq };
@@ -176,11 +216,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     return { ...projection };
   }
   // Thread scopes use {1: thread_id, 2: backend}, Git scopes {1: dir_id}.
-  const key = scope instanceof Map ? scope.get(1) : undefined;
+  if (!(scope instanceof Map)) return unavailable();
+  const key = scope.get(1);
   if (id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS) {
+    if (scope.size !== 1) return unavailable();
     return gitProjection(index, key, id, seq);
   }
-  const backend = scope instanceof Map ? scope.get(2) : undefined;
+  if (scope.size !== 2) return unavailable();
+  const backend = scope.get(2);
   if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof key !== "string") return unavailable();
   const observation = observationFor(owner, index);
   const byId = observation.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));

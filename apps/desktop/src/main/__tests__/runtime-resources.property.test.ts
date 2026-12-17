@@ -71,6 +71,7 @@ it("resolves sibling main entry files from out/main even when the caller is code
     fc.boolean(),
     fc.constantFrom(
       "mcp-connection-bridge.js",
+      "script-executor.js",
       "automation-savings-worker.js",
       "storage-maintenance-worker.js",
       "claude-session-reader-worker.js",

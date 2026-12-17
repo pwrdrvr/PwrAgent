@@ -1,6 +1,6 @@
 {
   "name": "pwragent",
-  "version": "1.6.25",
+  "version": "1.6.27",
   "private": false,
   "type": "module",
   "description": "PwrAgent owner services under Node, with a foreground Outpost daemon and local CLI.",
@@ -70,7 +70,7 @@
   },
   "dependencies": {
     "better-sqlite3": "13.0.3",
-    "node-pty": "1.2.0-beta.15",
+    "node-pty": "1.2.0-beta.19",
     "@napi-rs/canvas": "1.2.1",
     "electron-log": "5.4.4",
     "pdfjs-dist": "6.5.438"

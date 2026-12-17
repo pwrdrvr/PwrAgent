@@ -237,7 +237,9 @@ export function ThreadHeader(props: ThreadHeaderProps) {
             <DaybreakIndicator
               program={props.thread.cyberAccessProgram}
               model={props.thread.model}
-              models={props.backends?.find((backend) => backend.kind === "codex")?.launchpadOptions?.models}
+              models={props.thread.source === "codex" ? props.backends?.find(
+                (backend) => backend.kind === "codex" && backend.available,
+              )?.launchpadOptions?.models : undefined}
             />
             {props.machine ? (
               <span className="thread-header__machine">

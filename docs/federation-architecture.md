@@ -15,6 +15,20 @@ Tunnel presence is independent of peer identity and running work. Federation
 does not replicate its owner-local transcript onto the gateway for recovery
 after loss of the outpost disk.
 
+## PwrAgent Connect
+
+[Connect for iPhone](../apps/ios/README.md) attaches `/v3/fed/lite` to
+the owner's existing Federation gateway after testing Access enforcement.
+The phone signs in with Managed OAuth before opening its WebSocket. The
+gateway independently verifies the Access JWT on every upgrade. The signed
+app pins the computer from a QR code. The owner approves the phone's
+signed key on a matching code. Only the endpoints
+hold PWF3 traffic keys. An approved phone can list local threads and read
+pages. A separate grant enables durable text replies and receipt lookups.
+No request can be forwarded to another owner. This path needs no hosted
+account directory. The [workerd experiment](../packages/federation/relay/README.md)
+tests a separate, read-only alternative.
+
 ## Trust Model
 
 - Cloudflare Tunnel is a reachability and edge-filtering layer. It can restrict

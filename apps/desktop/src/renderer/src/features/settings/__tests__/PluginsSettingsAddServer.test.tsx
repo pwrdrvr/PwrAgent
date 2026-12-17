@@ -19,6 +19,7 @@ import { PluginsSettings } from "../PluginsSettings";
 import {
   cleanMcpErrorMessage,
   isProbeableMcpUrl,
+  McpAddServerCard,
   suggestDistinctConnectionName,
 } from "../McpAddServerCard";
 
@@ -166,6 +167,100 @@ describe("Add server card", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Add & sign in" }));
     await waitFor(() => expect(within(card).getByLabelText("Client ID")).toHaveFocus());
     expect(api.createMcpConnection).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { edit: undefined, expected: "Project Atlas" },
+    { edit: "Work account", expected: "Work account" },
+  ])("replaces only an untouched hostname before OAuth sign-in ($expected)", async ({ edit, expected }) => {
+    const serverUrl = "https://console.example.com/mcp";
+    let resolveProbe!: (value: ProbeMcpConnectionResponse) => void;
+    const probe = new Promise<ProbeMcpConnectionResponse>((resolve) => { resolveProbe = resolve; });
+    const api = createApi([], { probeMcpConnection: vi.fn(() => probe) });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+
+    pasteInto(frontDoor(), serverUrl);
+    const card = within(addCard());
+    const name = card.getByLabelText("Name");
+    expect(name).toHaveValue("Console");
+    if (edit) fireEvent.change(name, { target: { value: edit } });
+    resolveProbe({ ok: true, serverUrl, authMode: "oauth", serverName: "Project Atlas" });
+    await card.findByText(/Project Atlas · signs in with your browser/);
+    expect(name).toHaveValue(expected);
+    expect(api.createMcpConnection).not.toHaveBeenCalled();
+    expect(api.authorizeMcpConnection).not.toHaveBeenCalled();
+
+    fireEvent.click(card.getByRole("button", { name: "Add & sign in" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledWith({ displayName: expected, serverUrl }));
+  });
+
+  it("reuses the address index across pastes and probe answers", async () => {
+    const api = createApi([]);
+    const readUrl = vi.fn(() => ATLASSIAN);
+    const unrelated = { ...remote(), get serverUrl() { return readUrl(); } };
+    render(<McpAddServerCard
+      desktopApi={api}
+      connections={[unrelated]}
+      busy={false}
+      githubAvailable={false}
+      request={{ seq: 0 }}
+      onAdded={vi.fn()}
+      onBatchAdded={vi.fn()}
+      onOpenGithub={vi.fn()}
+      onShowConnection={vi.fn()}
+    />);
+    pasteInto(frontDoor(), "https://console.example.com/mcp");
+    const card = within(addCard());
+    await waitFor(() => expect(card.getByLabelText("Name")).toHaveValue("Atlassian Rovo"));
+    expect(readUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the discovered name when the same URL is pasted again", async () => {
+    const api = createApi([]);
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    pasteInto(frontDoor(), ATLASSIAN);
+    const card = within(addCard());
+    const name = card.getByLabelText("Name");
+    await waitFor(() => expect(name).toHaveValue("Atlassian Rovo"));
+    const source = card.getByLabelText<HTMLTextAreaElement>("Server");
+    source.select();
+    pasteInto(source, ATLASSIAN);
+    expect(name).toHaveValue("Atlassian Rovo");
+    expect(api.probeMcpConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it("restarts discovery after clearing and restoring a URL during a probe", async () => {
+    let finishFirst!: (value: ProbeMcpConnectionResponse) => void;
+    const first = new Promise<ProbeMcpConnectionResponse>((resolve) => { finishFirst = resolve; });
+    const probeMcpConnection = vi.fn<NonNullable<DesktopApi["probeMcpConnection"]>>()
+      .mockReturnValueOnce(first)
+      .mockResolvedValue({ ok: true, authMode: "oauth", serverUrl: ATLASSIAN, serverName: "Current" });
+    const api = createApi([], { probeMcpConnection });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    pasteInto(frontDoor(), ATLASSIAN);
+    const card = within(addCard());
+    await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(1));
+    const source = card.getByLabelText("Server");
+    fireEvent.change(source, { target: { value: "" } });
+    pasteInto(source, ATLASSIAN);
+    finishFirst({ ok: true, authMode: "oauth", serverUrl: ATLASSIAN, serverName: "Stale" });
+    await waitFor(() => expect(card.getByLabelText("Name")).toHaveValue("Current"));
+    expect(probeMcpConnection).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears the old suggestion with its URL but can reuse a completed answer", async () => {
+    const api = createApi([]);
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    pasteInto(frontDoor(), ATLASSIAN);
+    const card = within(addCard());
+    const source = card.getByLabelText("Server");
+    const name = card.getByLabelText("Name");
+    await waitFor(() => expect(name).toHaveValue("Atlassian Rovo"));
+    fireEvent.change(source, { target: { value: "" } });
+    expect(name).toHaveValue("");
+    pasteInto(source, ATLASSIAN);
+    expect(name).toHaveValue("Atlassian Rovo");
+    expect(api.probeMcpConnection).toHaveBeenCalledTimes(1);
   });
 
   it("adds a second account at an address that already has one", async () => {
@@ -733,6 +828,12 @@ describe("Add server card helpers", () => {
     ["https://mcp.example.com/mcp extra", false],
   ])("probes %j: %s", (value, probeable) => {
     expect(isProbeableMcpUrl(value)).toBe(probeable);
+  });
+
+  it("keeps whole Unicode characters when making room for an account suffix", () => {
+    const prefix = "a".repeat(77);
+    const displayName = prefix + "🚀";
+    expect(suggestDistinctConnectionName(displayName, [remote({ displayName })])).toBe(prefix + " 2");
   });
 
   it("suggests the next free name at an address", () => {

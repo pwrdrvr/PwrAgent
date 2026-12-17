@@ -18,9 +18,20 @@ export class McpToolReauthorized extends Error {
   }
 }
 
-type RpcResponse =
+// Only the gateway owner can mark this error. Upstream MCP error data is
+// opaque and cannot set the broker's top-level staleTool flag.
+const staleTools = new WeakSet<Error>();
+export function staleGatewayTool<T extends Error>(error: T): T {
+  staleTools.add(error);
+  return error;
+}
+export function isStaleGatewayTool(error: unknown): boolean {
+  return error instanceof Error && staleTools.has(error);
+}
+
+export type RpcResponse =
   | { ok: true; result: unknown }
-  | { ok: false; error: string; code?: number; data?: unknown; reauthorizedRevision?: string };
+  | { ok: false; error: string; code?: number; data?: unknown; reauthorizedRevision?: string; staleTool?: true };
 
 export type McpBridgeEvent = { method: string; params?: Record<string, unknown> };
 
@@ -229,9 +240,10 @@ export class ConnectionRpcClient {
             finish(new McpToolReauthorized(message.reauthorizedRevision));
             return;
           }
-          finish(typeof message.code === "number"
+          const error = typeof message.code === "number"
             ? new McpError(message.code, message.error, message.data)
-            : new Error(message.error));
+            : new Error(message.error);
+          finish(message.staleTool ? staleGatewayTool(error) : error);
           return;
         }
         finish(undefined, message.result);

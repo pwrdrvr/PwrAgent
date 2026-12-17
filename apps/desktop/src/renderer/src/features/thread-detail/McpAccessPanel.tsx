@@ -78,6 +78,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   const [connections, setConnections] = useState<McpConnectionStatus[]>();
   const [error, setError] = useState<string>();
   const [busyId, setBusyId] = useState<string>();
+  const [reconnect, setReconnect] = useState<{ id: string; error?: string }>();
   const verification = useThreadMcpVerification(props);
   const bodyId = useId();
   const backendSupported = backendLoadsMcpConnections(props.backend);
@@ -124,13 +125,16 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   ): Promise<void> => {
     if (busy) return;
     setBusyId(busyKey);
+    setReconnect(reconnectConnectionId === undefined ? undefined : { id: reconnectConnectionId });
     setError(undefined);
     try {
       const next = update(props.selection);
       if (reconnectConnectionId === undefined) await props.onSelectionChange(next);
       else await props.onSelectionChange(next, reconnectConnectionId);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (reconnectConnectionId === undefined) setError(message);
+      else setReconnect({ id: reconnectConnectionId, error: message });
     } finally {
       setBusyId(undefined);
     }
@@ -139,6 +143,8 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   // The same order as Settings: PwrSnap and PwrGit, then GitHub, then the rest.
   const ordered = connections && orderManagedMcpConnections(connections);
   const available = ordered?.filter((connection) => connection.enabled);
+  const byId = new Map(connections?.map((connection) => [connection.id, connection]));
+  const selectedIds = new Set(props.selection.connectionIds);
   const parked = ordered?.filter((connection) => !connection.enabled);
   // A selected connection that has since been parked or removed keeps riding
   // along on every write. Nothing prunes it from the thread, and the bridge
@@ -147,19 +153,19 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   const stranded = connections === undefined
     ? []
     : props.selection.connectionIds.filter(
-        (id) => !available?.some((connection) => connection.id === id),
+        (id) => !byId.get(id)?.enabled,
       );
   // A connection the operator set up and then turned off is worth a line: it
   // explains a missing row. One that was never set up is only a suggestion in
   // Settings, and its absence here needs no explaining.
   const parkedOnly = parked?.filter(
-    (connection) => !stranded.includes(connection.id) && !isSuggestedMcpConnection(connection),
+    (connection) => !selectedIds.has(connection.id) && !isSuggestedMcpConnection(connection),
   );
   // What the check below will report on, so its rows hold their place while
   // the agent is asked.
   const selected = props.selection.connectionIds.map((id) => ({
     connectionId: id,
-    displayName: connections?.find((connection) => connection.id === id)?.displayName ?? id,
+    displayName: byId.get(id)?.displayName ?? id,
   }));
 
   return (
@@ -224,9 +230,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
               const healthy =
                 !needsSignIn
                 && connection.state !== "temporarily_unavailable";
-              const checked = props.selection.connectionIds.includes(
-                connection.id,
-              );
+              const checked = selectedIds.has(connection.id);
               // A signed-in connection can be selected while its server is
               // away, just as it can on the PwrSuite tile. An expired selected
               // connection keeps its switch so it can still be dropped.
@@ -275,6 +279,18 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                           : "Local command · runs on this computer"}
                       </span>
                     ) : null}
+                    {reconnect?.id === connection.id && checked ? (
+                      <span
+                        className="mcp-access-panel__detail"
+                        role={reconnect.error === undefined ? "status" : "alert"}
+                      >
+                        {reconnect.error !== undefined
+                          ? `Reconnect failed. ${reconnect.error}`
+                          : busyId === connection.id
+                            ? "Resetting thread session…"
+                            : "Session reset. Ask the agent to search for tools again to reconnect."}
+                      </span>
+                    ) : null}
                   </div>
                   {showSwitch ? (
                     <div className="mcp-access-panel__row-actions">
@@ -319,7 +335,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
               );
             })}
             {stranded.map((id) => {
-              const known = parked?.find((connection) => connection.id === id);
+              const known = byId.get(id);
               const name = known?.displayName ?? id;
               return (
                 <li className="mcp-access-panel__row" key={id}>
@@ -513,9 +529,9 @@ function useThreadMcpVerification(props: Pick<McpAccessPanelProps, "backend" | "
   const [failed, setFailed] = useState(false);
   const { backend, desktopApi, federationTarget, threadId, verifyToken } = props;
   const describe = desktopApi?.describeThreadMcpConnections;
-  const key = JSON.stringify([backend, federationTarget?.instanceId, threadId]);
-  // Another thread's answer is never shown. This thread's last answer stays
-  // while it is read again after a change, so the section does not blink.
+  // The selection can stay identical across a reset. Never show session
+  // evidence from before the write while its replacement is pending.
+  const key = JSON.stringify([backend, federationTarget?.instanceId, threadId, verifyToken]);
   const report = answer?.key === key ? answer.report : undefined;
 
   useEffect(() => {
@@ -654,6 +670,11 @@ type ThreadMcpAccessPanelProps = {
  * put it on every row of every lens.
  */
 export function ThreadMcpAccessPanel(props: ThreadMcpAccessPanelProps) {
+  const key = JSON.stringify([props.backend, props.federationTarget?.instanceId, props.threadId]);
+  return <OwnedThreadMcpAccessPanel key={key} {...props} />;
+}
+
+function OwnedThreadMcpAccessPanel(props: ThreadMcpAccessPanelProps) {
   const [selection, setSelection] = useState<McpAccessSelection>();
   const [error, setError] = useState<string>();
   const [verifyToken, setVerifyToken] = useState(0);

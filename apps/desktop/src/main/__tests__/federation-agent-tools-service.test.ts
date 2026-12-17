@@ -1,3 +1,4 @@
+import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -139,6 +140,170 @@ it("admission checks the actual project mode and deduplicates accepted creation 
     instanceId: "pwr_local", executionMode: "full-access", model: "gpt-6.2-sol", reasoningEffort: "high",
   }), { kind: "agent", sourceThread: { backend: "codex", threadId: context.threadId } });
   expect(launch).toHaveBeenCalledOnce();
+});
+
+it("reads shared backend menus once per capability group during discovery", async () => {
+  let reads = 0;
+  const tiers = ["flex", "priority", "ultrafast"];
+  const catalog = new Proxy(tiers, {
+    get(target, key) {
+      if (/^\d+$/.test(String(key))) reads++;
+      return Reflect.get(target, key);
+    },
+  });
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        serviceTiers: catalog,
+        reasoningEfforts: catalog,
+        models: [true, false, true, false].map((supportsFast, i) => ({
+          id: String(i), supportsFast, supportsReasoning: true, defaultReasoningEffort: "priority",
+        })),
+      } }] }),
+    })) as never }),
+  });
+  const list = async () => {
+    reads = 0;
+    const result = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    if (!result.ok) throw new Error(result.error.message);
+    // One effort menu and separate tier menus with and without Fast.
+    expect(reads).toBeLessThanOrEqual(3 * tiers.length);
+    return (result.data as ListInstanceProjectsResult).backends?.[0]?.modelOptions?.map((model) => model.serviceTiers);
+  };
+  expect(await list()).toEqual([["flex", "priority"], ["flex"], ["flex", "priority"], ["flex"]]);
+  tiers[0] = "standard";
+  expect(await list()).toEqual([["standard", "priority"], ["standard"], ["standard", "priority"], ["standard"]]);
+});
+
+it("withdraws unavailable access programs from discovery when the account loses permission", async () => {
+  const access = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        models: [
+          { id: "sample", availableAccessPrograms: access },
+          { id: "@other/sample", providerId: "other", availableAccessPrograms: access },
+        ],
+      } }] }),
+    })) as never }),
+  });
+  const list = async () => {
+    const result = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    if (!result.ok) throw new Error(result.error.message);
+    return (result.data as ListInstanceProjectsResult).backends?.[0]?.modelOptions
+      ?.map((model) => model.availableAccessPrograms?.cyber ?? []);
+  };
+  expect.soft(await list()).toEqual([["standard", "daybreakBlue"], []]);
+  access.daybreakAvailability = "enrollmentRequired";
+  expect.soft(await list()).toEqual([["standard"], []]);
+  access.daybreakAvailability = "unavailableForModel";
+  expect(await list()).toEqual([["standard"], []]);
+  expect(access.cyber).toEqual(["standard", "daybreakBlue"]);
+});
+
+it("honors owner Fast policy in discovery and before materialization", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
+  }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, codexFastAllowed: false,
+        launchpadOptions: { serviceTiers: ["flex"], models: [
+          { id: "sample", supportsFast: true, serviceTiers: ["priority"], supportsReasoning: true, reasoningEfforts: ["low"] },
+          { id: "fallback", supportsFast: true },
+        ] },
+      }] }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const instanceId = "pwr_local";
+  const listed = await handler({ operation: "list_instance_projects", context, args: { instanceId } });
+  expect.soft(listed).toMatchObject({ ok: true, data: { backends: [{ modelOptions: [
+    { id: "sample", supportsFast: false, serviceTiers: [], options: [{ id: "reasoningEffort" }] },
+    { id: "fallback", supportsFast: false, serviceTiers: [] },
+  ] }] } });
+  const disallowed: Pick<CreateInstanceThreadToolArgs, "model" | "modelOptions" | "fastMode">[] = [
+    { model: "sample", modelOptions: { fastMode: true } },
+    { model: "sample", modelOptions: { serviceTier: "priority" } },
+    { model: "fallback", modelOptions: { serviceTier: "flex" } },
+    { model: "sample", fastMode: true },
+    { fastMode: true },
+  ];
+  for (const choice of disallowed) {
+    const response = await handler({ operation: "create_instance_thread", context,
+      args: { instanceId, projectKey: directory.key, ...choice } });
+    expect.soft(response).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  }
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+});
+
+it("preserves explicit service tiers through the create tool contract", () => {
+  const tool = buildPwrAgentFederationToolDefinitions(undefined).find(({ name }) => name === "create_instance_thread");
+  expect.soft(tool?.inputSchema).toMatchObject({ properties: { serviceTier: { type: "string" } } });
+  const args = { instanceId: "pwr_local", projectKey: "dir:/repo", model: "sample", modelOptions: { serviceTier: "priority" } };
+  const normalize = (serviceTier: string) => normalizePwrAgentFederationRequest({
+    operation: "create_instance_thread", context, args: { ...args, serviceTier },
+  });
+  expect(normalize(" flex ")).toMatchObject({ ok: true, request: { args: { ...args, serviceTier: "flex" } } });
+  expect(normalize(" ")).toMatchObject({ ok: false });
+});
+
+it("uses the project catalog and replaces saved speed before creating the thread", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
+  }));
+  let unrelatedReads = 0;
+  const other = {
+    id: "other",
+    get serviceTiers() {
+      unrelatedReads++;
+      return ["priority"];
+    },
+  };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+        backend: "codex", executionMode: "default", workMode: "worktree", fastMode: true, serviceTier: "priority", reasoningEffort: "high",
+      } }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        serviceTiers: ["flex"], reasoningEfforts: ["low"],
+        models: [other, { id: "sample", label: "Sample model", supportsFast: true, supportsReasoning: true }],
+      } }] }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const create = (serviceTier: string) => handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, model: "Sample model", modelOptions: { serviceTier } } });
+  const direct = (serviceTier: string, modelOptions?: { serviceTier: string }) => handler({
+    operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, model: "sample", serviceTier, modelOptions },
+  });
+  expect(await direct("priority", { serviceTier: "flex" })).toMatchObject({ ok: false });
+  expect(await direct("unknown")).toMatchObject({ ok: false });
+  expect(await create("unknown")).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  expect(await direct("flex")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ serviceTier: "flex", fastMode: undefined }),
+  }), expect.anything());
+  expect(await create("flex")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ model: "sample", serviceTier: "flex", fastMode: undefined, reasoningEffort: undefined }),
+  }), expect.anything());
+  expect(unrelatedReads).toBe(0);
 });
 
 it.each(["native mode", "steer", "lowered ceiling"] as const)("refuses placement after checking %s at admission", async (scenario) => {
@@ -840,7 +1005,11 @@ describe("federation agent tools service", () => {
     expect(response).toMatchObject({ ok: true, data: { backends: [{
       backend: "claude", label: "Claude", defaultModel: "opus[1m]",
       models: ["opus[200k]", "opus[1m]", "claude-opus-5[200k]", "claude-opus-5[1m]", "deployment-id"],
-      modelOptions: models,
+      modelOptions: models.map((model) => model.id === "opus[200k]" ? {
+        ...model, options: expect.arrayContaining([expect.objectContaining({
+          id: "reasoningEffort", kind: "select", choices: expect.arrayContaining([{ value: "high", label: "high" }]),
+        })]),
+      } : model),
     }] } });
     expect(models.find((model) => model.label === "Opus 5.5")?.id).toBe("opus[200k]");
     expect(models.find((model) => model.label === "Opus 5.5 1M")?.id).toBe("opus[1m]");

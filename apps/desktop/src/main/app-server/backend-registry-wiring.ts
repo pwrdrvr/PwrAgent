@@ -34,6 +34,7 @@ import { getMainLogger } from "../log";
 import { applicationHost as app, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 import { agentToolPermissionDeniedMessage } from "../agent-tools/app-management-authorization";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { buildPwrAgentTaskMonitorToolDefinitions } from "../agent-tools/pwragent-task-monitor-agent-tools";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { ManagedReviewCandidateLedger } from "./managed-review-candidate-ledger";
@@ -1368,12 +1369,23 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     mcpGatewayTools = new McpGatewayToolService({
       connections: { requestGatewayToolOperation: (params) => gatewayConnections.requestGatewayToolOperation!(params) },
       selectedConnections: async (context) => {
-        if (!ports.isLiveDynamicToolCall(context.backend, context)) throw new Error("MCP gateway tools require an active turn on the owning thread.");
+        if (!ports.isLiveDynamicToolCall(context.backend, context)) {
+          if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+          throw new Error("MCP gateway tools require an active turn on the owning thread.");
+        }
         const denied = await ports.dynamicToolPermissionDenied(context.backend, "mcp_connections", {
           ...context, tool: "call_mcp_tool",
         });
-        if (denied) throw new Error(agentToolPermissionDeniedMessage("call_mcp_tool", denied));
-        return await ports.readMcpGatewaySelection(context);
+        if (denied) {
+          if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+          throw new Error(agentToolPermissionDeniedMessage("call_mcp_tool", denied));
+        }
+        const selected = await ports.readMcpGatewaySelection(context);
+        // The turn may have ended during the permission or selection read.
+        if (context.recheckScriptAccess && !ports.isLiveDynamicToolCall(context.backend, context)) {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        return selected;
       },
       scopeKey: (context) => {
         const access = ports.taskMonitorForThread(context)?.mcpAccess;
@@ -1453,6 +1465,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               assignedAgentHandler: ports.assignedAgentHandler,
               workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,
+              scriptSdk: ports.scriptSdk,
               federationHandler: ports.federationHandler,
               mcpGatewayTools: ports.mcpGatewayTools,
               mcpConnectionHandler: async (request) =>
@@ -1504,6 +1517,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             }),
           authorizeToolCall: (params) =>
             ports.authorizeAgentToolMcpCall(params),
+          discoverScriptTools: (context, entries) => ports.discoverScriptTools(context, entries),
           onCodexToolResult: (call) => ports.publishNativeVoiceMcpToolCall(call),
           isToolAdvertised: async (name, context) => isAgentToolAdvertisedLocally(name)
             && (name !== "capture_token_miser_command" || !context.threadId

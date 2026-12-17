@@ -24,8 +24,8 @@ async function replay(
     ...identity, model: "source", cyberAccessProgram: initial, extraLinkedDirectories: [],
   };
   const catalog: BackendLaunchpadOptions = { models: [
-    { id: "source", availableAccessPrograms: { cyber: [...programs] } },
-    { id: "target", availableAccessPrograms: { cyber: supported } },
+    { id: "source", availableAccessPrograms: { daybreakAvailability: "available" as const, cyber: [...programs] } },
+    { id: "target", availableAccessPrograms: { daybreakAvailability: "available" as const, cyber: supported } },
   ] };
   const step = (label: string) => scheduler.schedule(Promise.resolve(), label);
   const events: string[] = [];

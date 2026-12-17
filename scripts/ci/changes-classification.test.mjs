@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { expect, it } from "vitest";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -10,11 +11,27 @@ const step = workflow.split("      - name: Classify changed files\n")[1].split("
 const source = step.split("          script: |\n")[1].split("\n").map((line) => line.slice(12)).join("\n");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
+const prBase = "3".repeat(40);
+const prHead = "4".repeat(40);
+const prMerge = "5".repeat(40);
+function mergeGit(paths, parents = [prBase, prHead]) {
+  return (_program, [command, ...args]) => {
+    if (command === "show" && args.at(-1) === prMerge) {
+      return Buffer.from(parents.join(" ") + "\n");
+    }
+    if (command === "diff" && args.includes("--no-renames")
+      && args.slice(-3).join(" ") === `${prBase} ${prMerge} --`) {
+      return Buffer.from([...new Set(paths)].map((path) => `${ordinaryEdit}\0${path}\0`).join(""));
+    }
+    throw new Error(`unexpected Git command: ${command} ${args.join(" ")}`);
+  };
+}
+
 async function classify(files, {
   event = "pull_request", ref, reportedCount = files.length, lookupError, labels = [], labelError,
   before = "1111111111111111111111111111111111111111",
   after = "2222222222222222222222222222222222222222",
-  compareError, forced, git = () => { throw new Error("unexpected Git lookup"); },
+  compareError, forced, git = mergeGit(files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean))),
 } = {}) {
   const outputs = {};
   let lookupCalls = 0;
@@ -33,7 +50,8 @@ async function classify(files, {
   };
   await new AsyncFunction("core", "context", "github", "require", source)(
     { setOutput: (name, value) => { outputs[name] = value; }, notice() {}, summary },
-    { eventName: event, ref, payload: { pull_request: { changed_files: reportedCount }, before, after, forced },
+    { eventName: event, ref, sha: prMerge,
+      payload: { pull_request: { changed_files: reportedCount, head: { sha: prHead } }, before, after, forced },
       repo: { owner: "fixture", repo: "fixture" }, issue: { number: 1 } },
     { rest: { pulls: { listFiles }, issues: { listLabelsOnIssue }, repos: { compareCommitsWithBasehead } }, paginate: async (method) => {
       lookupCalls++;
@@ -51,13 +69,14 @@ async function classify(files, {
     },
   );
   for (const name of [
-    "code_impacting", "plan_tests", "docs_only", "full_platforms",
+    "ios", "code_impacting", "plan_tests", "docs_only", "full_platforms",
     "macos_native", "windows_native", "deps_changed", "e2e_needs_plan", "main_push",
     "a11y", "windows_e2e", "e2e_only",
   ]) {
     expect(outputs[name], `${name} output`).toMatch(/^(true|false)$/);
   }
   return {
+    ios: outputs.ios === "true",
     fullCi: outputs.code_impacting === "true",
     planTests: outputs.plan_tests === "true",
     fullPlatforms: outputs.full_platforms === "true",
@@ -86,7 +105,20 @@ const paths = [
   { path: ".agents/skills-other/tool.py", product: true },
   { path: ".agents/scripts/tool.py", product: true },
   { path: "scripts/tool.test.mjs", product: true },
-  { path: ".github/workflows/ci.yml", product: true },
+  { path: "apps/ios/Assets.xcassets/AppIcon.appiconset/Contents.json", product: false, ios: true },
+  { path: "apps/ios/PwrAgent.xcodeproj/project.pbxproj", product: false, ios: true },
+  { path: "apps/ios/Signing.xcconfig", product: false, ios: true },
+  { path: "apps/ios/client.ts", product: false, ios: true },
+  { path: "apps/ios/PwrAgent.swift", product: false, ios: true },
+  { path: "apps/ios/Web/style.css", product: false, ios: true },
+  { path: "scripts/connect-iphone.test.ts", product: false, ios: true },
+  { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
+  { path: "apps/ios/README.md", product: false },
+  { path: "apps/ios/package.json", product: true, ios: true },
+  { path: "apps/ios-other/AppIcon.png", product: true },
+  { path: "apps/desktop/build/icon.icon/Assets/glyph.png", product: true, ios: true },
+  { path: ".github/actions/select-xcode-for-actool/action.yml", product: true, ios: true },
+  { path: ".github/workflows/ci.yml", product: true, ios: true },
   { path: "apps/desktop/src/main/index.ts", product: true },
   { path: "package.json", product: true },
 ];
@@ -94,15 +126,15 @@ const paths = [
 it("matches the policy model for additions, modifications, deletions, renames and mixed changes", async () => {
   for (const current of paths) {
     for (const status of ["added", "modified", "removed"]) {
-      expect((await classify([{ filename: current.path, status }])).fullCi,
-        `${status}: ${current.path}`).toBe(current.product);
+      expect(await classify([{ filename: current.path, status }]), `${status}: ${current.path}`)
+        .toMatchObject({ fullCi: current.product, ios: !!current.ios });
     }
     for (const previous of paths) {
-      const expected = current.product || previous.product;
-      expect((await classify([{ filename: current.path, previous_filename: previous.path, status: "renamed" }])).fullCi,
-        `${previous.path} -> ${current.path}`).toBe(expected);
-      expect((await classify([{ filename: current.path }, { filename: previous.path }])).fullCi,
-        `${previous.path} + ${current.path}`).toBe(expected);
+      const expected = { fullCi: current.product || previous.product, ios: !!(current.ios || previous.ios) };
+      expect(await classify([{ filename: current.path, previous_filename: previous.path, status: "renamed" }]),
+        `${previous.path} -> ${current.path}`).toMatchObject(expected);
+      expect(await classify([{ filename: current.path }, { filename: previous.path }]),
+        `${previous.path} + ${current.path}`).toMatchObject(expected);
     }
   }
 });
@@ -112,12 +144,14 @@ it("fails closed for missing or incomplete provider data", async () => {
   expect((await classify([])).fullCi).toBe(true);
   expect((await classify(files, { reportedCount: 2 })).fullCi).toBe(true);
   expect((await classify(files, { lookupError: new Error("provider unavailable") })).fullCi).toBe(true);
+  expect(await classify([{ filename: "apps/ios/client.ts", status: "renamed" }]))
+    .toMatchObject({ fullPlatforms: true, ios: true });
 });
 
 it("always runs full CI for non-PR events without a changed-file lookup", async () => {
   for (const event of ["push", "schedule", "workflow_dispatch"]) {
     expect(await classify([], { event })).toEqual({
-      fullCi: true, planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true,
+      ios: true, fullCi: true, planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true,
       depsChanged: true, e2eNeedsPlan: false, mainPush: false, a11y: true, windowsE2e: true,
       e2eOnly: false, summaryRaw: "", lookupCalls: 0,
     });
@@ -125,21 +159,20 @@ it("always runs full CI for non-PR events without a changed-file lookup", async 
 });
 
 it("plans main pushes with native platform scoping and keeps release pushes full", async () => {
-  const mainPortable = await classify([{ filename: "apps/desktop/src/main/index.ts" }], { event: "push", ref: "refs/heads/main" });
+  const mainPortable = await classify([{ filename: "apps/desktop/src/main/index.ts" }], { event: "push", ref: "refs/heads/main", forced: false });
   expect(mainPortable).toMatchObject({
-    planTests: true, fullCi: true, fullPlatforms: false, macosNative: true, windowsNative: true,
+    ios: false, planTests: true, fullCi: true, fullPlatforms: false, macosNative: true, windowsNative: true,
     depsChanged: false, e2eNeedsPlan: true, mainPush: true, a11y: true, windowsE2e: false,
   });
   const mainDeps = await classify([{ filename: "pnpm-lock.yaml" }], { event: "push", ref: "refs/heads/main" });
   expect(mainDeps.depsChanged).toBe(true);
   const mainCompareFailed = await classify([], { event: "push", ref: "refs/heads/main", compareError: new Error("rate limited") });
-  expect(mainCompareFailed.depsChanged).toBe(true);
+  expect(mainCompareFailed).toMatchObject({ ios: true, fullCi: true, depsChanged: true });
   const release = await classify([], { event: "push", ref: "refs/heads/releases/next" });
   expect(release).toMatchObject({ planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true, a11y: true, windowsE2e: true });
 });
 
-// A main push can skip product CI only when every changed path is an
-// ordinary changelog edit or a release manifest with only its version edited.
+// Main push skips require an independent check against the Git trees.
 const releasePaths = ["CHANGELOG.md", "apps/desktop/package.json", "packages/pwragent/package.json"];
 const oldBlob = "a".repeat(40);
 const newBlob = "b".repeat(40);
@@ -168,6 +201,81 @@ function classifyReleasePush(paths, options = {}) {
     event: "push", ref, forced, git,
   });
 }
+
+// The icon PR reuses an existing desktop asset without modifying it.
+const iconPr = ["apps/ios/PwrAgent.xcodeproj/project.pbxproj", "apps/ios/README.md", "scripts/connect-iphone.test.ts"];
+const iosOnly = {
+  ios: true, fullCi: false, planTests: false, fullPlatforms: false, depsChanged: false, e2eNeedsPlan: false,
+  macosNative: false, windowsNative: false, windowsE2e: false, a11y: false,
+};
+
+it("runs only iOS for the icon PR unless a shared input or a full-suite override requires more", async () => {
+  const files = iconPr.map((filename) => ({ filename, status: "modified" }));
+  expect(await classify(files)).toMatchObject({ ...iosOnly, summaryRaw: expect.stringContaining("iOS only") });
+  expect(await classify([...files, { filename: "apps/desktop/build/icon.icon/icon.json" }]))
+    .toMatchObject({ ios: true, fullCi: true, macosNative: true });
+  for (const options of [{ labels: ["ci:full"] }, { reportedCount: 4 }, { lookupError: new Error("offline") }]) {
+    expect(await classify(files, options)).toMatchObject({ ios: true, fullCi: true, fullPlatforms: true });
+  }
+});
+
+it("rejects an iOS-only exemption when the tested merge disagrees with an equal-sized live PR", async () => {
+  const files = iconPr.map((filename) => ({ filename }));
+  for (const git of [
+    mergeGit(["apps/desktop/src/main/index.ts", ...iconPr.slice(1)]),
+    mergeGit(["apps/ios/client.ts", ...iconPr.slice(1)]),
+    mergeGit(iconPr, [prBase]),
+    mergeGit(iconPr, [prBase, prMerge]),
+    () => { throw new Error("missing merge"); },
+  ]) {
+    expect(await classify(files, { git })).toMatchObject({ ios: true, fullCi: true, fullPlatforms: true });
+  }
+  expect(jobSection("changes")).toContain("fetch-depth: 2");
+});
+
+it("keeps explicit desktop checks and their planner enabled on iOS-only PRs", async () => {
+  for (const labels of [["ci:a11y"], ["ci:windows-e2e"], ["ci:a11y", "ci:windows-e2e"], ["ci:windows-shutdown-diagnostics"]]) {
+    expect(await classify(iconPr.map((filename) => ({ filename })), { labels }), labels.join("+")).toMatchObject({
+      ios: true, fullCi: true, planTests: true, fullPlatforms: false, macosNative: false,
+      a11y: labels.includes("ci:a11y"), windowsE2e: labels.includes("ci:windows-e2e"),
+    });
+  }
+});
+
+it("runs both job groups for every shared input to the actual Safari bundle on PRs and main", async () => {
+  const { metafile } = await build({
+    absWorkingDir: root, entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser",
+    target: "safari18", write: false, metafile: true,
+  });
+  const shared = Object.keys(metafile.inputs).filter((path) => path.startsWith("packages/"));
+  expect(shared).toContain("packages/shared/src/contracts/pwf3.ts");
+  for (const filename of shared) {
+    const expected = { ios: true, fullCi: true };
+    expect(await classify([{ filename }]), filename).toMatchObject(expected);
+    expect(await classifyReleasePush([filename], { forced: false }), filename).toMatchObject(expected);
+  }
+});
+
+it("keeps syntax and script lint in the required iPhone job when the workspace skips Lint", () => {
+  const job = jobSection("ios");
+  expect(job).toContain("if: needs.changes.outputs.code_impacting == 'false'");
+  for (const check of ["oxlint", "property-budget", "codex-storage"]) {
+    expect(job).toContain(`pnpm lint:${check}`);
+  }
+});
+
+it("requires a complete verified iOS-only diff before skipping product jobs on main", async () => {
+  const push = (paths, options) => classifyReleasePush(paths, { forced: false, ...options });
+  expect(await push(iconPr)).toMatchObject({ ...iosOnly, mainPush: true });
+  for (const options of [{ forced: true }, { gitError: new Error("unavailable") },
+    { ref: "refs/heads/releases/test" }, { reportedPaths: Array(300).fill(iconPr[0]) }]) {
+    expect(await push(iconPr, options)).toMatchObject({ ios: true, fullCi: true });
+  }
+  const mixed = [...iconPr, "packages/shared/src/index.ts"];
+  expect(await push(mixed)).toMatchObject({ ios: true, fullCi: true });
+  expect(await push(mixed, { reportedPaths: iconPr })).toMatchObject({ ios: true, fullCi: true });
+  expect(await push(["apps/desktop/src/main/index.ts"])).toMatchObject({ ios: false, fullCi: true });
+});
 
 it("skips product jobs for every nonempty combination of main release metadata edits", async () => {
   for (const mask of [1, 2, 3, 4, 5, 6, 7]) {
@@ -396,20 +504,44 @@ it("gates every cross-platform job on the classifier and nothing else on it", ()
   expect(windows).toContain("needs.pr-test-impact-plan.outputs.e2e_windows_mode == 'selected'");
 });
 
-// Oracle: the required Test check needs a successful renderer layout check.
-// Unit lanes may skip when the test plan explicitly selected none.
-it("requires renderer layout even when the Test gate has no selected unit lanes", () => {
+// Run the actual required check. Workspace CI requires renderer layout and
+// every selected unit lane. iOS adds its own independent requirement.
+function testGate(env) {
   const gate = jobSection("test-result");
   const script = gate.split("        run: |\n")[1].split("\n").map((line) => line.slice(10)).join("\n");
+  return spawnSync("bash", ["-c", script], {
+    env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null", ...env }, encoding: "utf8",
+  }).status === 0;
+}
+
+it("requires the iPhone job for iOS-only and mixed changes even if the job skipped", () => {
+  expect(jobSection("ios")).toContain("if: needs.changes.outputs.ios == 'true'");
+  const gate = jobSection("test-result");
+  expect(gate).toContain("needs.changes.outputs.code_impacting == 'true' || needs.changes.outputs.ios == 'true'");
+  expect(gate).toContain("IOS_RESULT: ${{ needs.ios.result }}");
+  for (const iosResult of ["success", "failure", "cancelled", "skipped"]) {
+    for (const workspace of ["true", "false"]) {
+      for (const result of ["skipped", "success", "failure"]) {
+        const passed = testGate({
+          IOS_REQUIRED: "true", IOS_RESULT: iosResult, WORKSPACE_REQUIRED: workspace,
+          LAYOUT_RESULT: result, TEST_RESULT: result,
+        });
+        expect(passed).toBe(iosResult === "success" && (workspace === "false" || result === "success"));
+      }
+    }
+  }
+});
+
+it("requires renderer layout even when the Test gate has no selected unit lanes", () => {
   const results = ["success", "failure", "cancelled", "skipped"];
   for (const layoutResult of results) {
     for (const testResult of results) {
       for (const lanes of [undefined, "", "[]", "[1]", "[1,2,3,4]"]) {
-        const env = { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null", LAYOUT_RESULT: layoutResult, TEST_RESULT: testResult };
+        const env = { IOS_REQUIRED: "false", IOS_RESULT: "skipped", WORKSPACE_REQUIRED: "true",
+          LAYOUT_RESULT: layoutResult, TEST_RESULT: testResult };
         if (lanes !== undefined) env.UNIT_LINUX_LANES = lanes;
-        const run = spawnSync("bash", ["-c", script], { env, encoding: "utf8" });
         const unitPassed = testResult === "success" || (lanes === "[]" && testResult === "skipped");
-        expect(run.status === 0, `layout=${layoutResult} test=${testResult} lanes=${lanes}`).toBe(layoutResult === "success" && unitPassed);
+        expect(testGate(env), `layout=${layoutResult} test=${testResult} lanes=${lanes}`).toBe(layoutResult === "success" && unitPassed);
       }
     }
   }

@@ -4393,6 +4393,11 @@ class DesktopAppServerService {
 
   private workflows?: WorkflowService;
 
+  async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
+    if (!this.workflows) throw new Error("Workflows require an active profile.");
+    return this.workflows.desktop(request);
+  }
+
   async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
     if (!this.workflows) throw new Error("Dreaming requires an active profile.");
     return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
@@ -4417,7 +4422,14 @@ class DesktopAppServerService {
         && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
         && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
     }, canonicalize);
-    this.workflows.start();
+    const automations = getDesktopAutomationService();
+    const schedules = this.workflows.schedules;
+    this.workflows.start({
+      available: () => automations.getSchedulingStatus().state === "active",
+      eventsEnabled: () => automations.workflowEventsEnabled(),
+      changed: () => automations.setWorkflowSchedules(schedules),
+    });
+    automations.setWorkflowSchedules(schedules);
   }
 
   async startOwnerNavigation(): Promise<void> {
@@ -8513,6 +8525,15 @@ class DesktopAppServerService {
     this.forgeCiClient ??= new ForgeCiClient({
       gitlab: this.getPrFetcher().gitlab,
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
+      refundToken: (key) => {
+        const bucket = this.prStatusTokenBuckets.forKey(key);
+        bucket.refund();
+        this.prActivity.record({
+          category: "budget", budget: "polling", source: "Forge request", prKeys: [], threadKeys: [],
+          delta: 1, availableTokens: bucket.availableTokens,
+          message: "Request budget returned after cache validation or skipped dispatch",
+        });
+      },
       takeToken: (source, bucketKey) => {
         if (source === "merge_offer") return this.takePrPollingToken("Review offer stack check", [], [], 4, bucketKey);
         const label = source === "operator_merge_preflight"

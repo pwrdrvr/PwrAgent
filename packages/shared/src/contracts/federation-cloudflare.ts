@@ -68,6 +68,10 @@ export type CloudflareSignInStatus = {
 };
 
 export type CloudflareSetupRequest =
+  | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
+  | { action: "connect-gateway" }
+  | { action: "connect-approve"; nonce: string; key: string; send: boolean }
+  | { action: "connect-revoke"; key: string }
   /** `refresh` re-reads the installed connector, for the pane's "Check again". */
   | { action: "status"; refresh?: boolean }
   /** The form's IDs, when entered, scope the token template to them. */
@@ -140,6 +144,14 @@ export type CloudflareSecurityCheck = {
 };
 
 export type CloudflareSetupStatus = {
+  connect?: {
+    linked: boolean;
+    state: "off" | "starting" | "online" | "reconnecting" | "failed";
+    detail?: string;
+    hostname?: string;
+    devices?: { key: string; send: boolean }[];
+    invite?: { url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
+  };
   connected: boolean;
   gatewayEnabled?: boolean;
   gatewayConnection?: {

@@ -30,7 +30,13 @@ import type { AutomationRecord, AutomationStorage } from "@pwragent/owner-core/a
 
 const automationSchedulerLog = getMainLogger("pwragent:automation-scheduler");
 
+export type WorkflowSchedules = {
+  next(): number | undefined;
+  evaluate(now: number, available: () => boolean, clock: () => number): Promise<void> | undefined;
+};
+
 export type AutomationSchedulerOptions = {
+  workflows?: () => WorkflowSchedules | undefined;
   store: AutomationStorage;
   runner: AutomationRunner;
   scripts?: Pick<ScriptService, "automate">;
@@ -147,6 +153,8 @@ export class AutomationScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private stopped = false;
+  private workflowScan?: symbol;
+  private workflowRetryAt?: number;
   private readonly scriptControllers = new Set<AbortController>();
   private dispatchPauseCount = 0;
   private readonly pausedDispatchWaiters = new Set<(proceed: boolean) => void>();
@@ -182,6 +190,8 @@ export class AutomationScheduler {
 
   stop(): void {
     this.stopped = true;
+    this.workflowScan = undefined;
+    this.workflowRetryAt = undefined;
     for (const controller of this.scriptControllers) controller.abort();
     this.running = false;
     this.options.gateRunner?.stopAll?.();
@@ -214,6 +224,7 @@ export class AutomationScheduler {
    */
   quiesceDispatch(): () => Promise<void> {
     this.dispatchPauseCount += 1;
+    this.workflowScan = undefined;
     if (this.timer) {
       this.clearTimer(this.timer);
       this.timer = null;
@@ -243,6 +254,7 @@ export class AutomationScheduler {
         error: error instanceof Error ? error.message : String(error),
       });
     };
+    const workflow = this.options.workflows && !this.workflowScan ? this.evaluateWorkflows(now) : undefined;
     try {
       try {
         // A run whose instance died would otherwise hold its lane until a
@@ -272,7 +284,13 @@ export class AutomationScheduler {
     } catch (error) {
       logFailure("automation schedule evaluation failed", error);
     } finally {
-      this.scheduleNextTimer(failed ? AUTOMATION_EVALUATION_RETRY_MS : 0);
+      const delay = failed ? AUTOMATION_EVALUATION_RETRY_MS : 0;
+      // Agent authorization can outlast the next regular deadline.
+      if (workflow && this.workflowScan) {
+        this.scheduleNextTimer(delay);
+        await workflow;
+      }
+      this.scheduleNextTimer(delay);
     }
   }
 
@@ -1285,13 +1303,50 @@ export class AutomationScheduler {
     }
   }
 
+  // Re-arming a timer can race a permission lookup. Share the active scan
+  // across callbacks, and fence it across a pause or loss of ownership.
+  private async evaluateWorkflows(now: number) {
+    if (!this.running || this.stopped || this.dispatchPauseCount
+      || (this.workflowRetryAt !== undefined && now < this.workflowRetryAt)) return;
+    const scan = Symbol();
+    this.workflowScan = scan;
+    this.workflowRetryAt = undefined;
+    const available = () => this.workflowScan === scan;
+    try {
+      const pending = this.options.workflows?.()?.evaluate(now, available, () => this.now());
+      if (pending) await pending;
+    } catch (error) {
+      if (available()) this.deferWorkflows(error);
+    } finally {
+      if (available()) this.workflowScan = undefined;
+    }
+  }
+
+  private deferWorkflows(error: unknown) {
+    this.workflowRetryAt = this.now() + AUTOMATION_EVALUATION_RETRY_MS;
+    automationSchedulerLog.warn("workflow schedule evaluation failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return this.workflowRetryAt;
+  }
+
+  private nextWorkflowAt() {
+    if (this.dispatchPauseCount || this.workflowScan) return;
+    if (this.workflowRetryAt !== undefined) return this.workflowRetryAt;
+    try {
+      return this.options.workflows?.()?.next();
+    } catch (error) {
+      return this.deferWorkflows(error);
+    }
+  }
+
   private scheduleNextTimer(minDelayMs = 0): void {
     if (!this.running) return;
     if (this.timer) {
       this.clearTimer(this.timer);
       this.timer = null;
     }
-    const nextRunAt = this.options.store
+    const automationAt = this.options.store
       .listAutomations()
       .filter((automation) =>
         automation.status === "enabled"
@@ -1299,8 +1354,10 @@ export class AutomationScheduler {
       .map((automation) => automation.nextRunAt)
       .filter((value): value is number => value !== undefined)
       .sort((left, right) => left - right)[0];
-    if (nextRunAt === undefined) return;
-    const delayMs = Math.max(minDelayMs, nextRunAt - this.now());
+    const workflowAt = this.nextWorkflowAt();
+    const nextRunAt = Math.min(automationAt ?? Infinity, workflowAt ?? Infinity);
+    if (!Number.isFinite(nextRunAt)) return;
+    const delayMs = Math.min(2_147_483_647, Math.max(minDelayMs, nextRunAt - this.now()));
     this.timer = this.setTimer(() => {
       void this.evaluateDueAutomations();
     }, delayMs);

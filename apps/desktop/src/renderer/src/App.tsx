@@ -5122,7 +5122,6 @@ function DesktopAppShell(props: {
                   searchFocusRequest={findFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
-                  onOpenMessagingActivity={openMessagingActivityWindow}
                   onPendingGuidedSetupConsumed={settingsDeepLink.clearPendingGuidedSetup}
                   onProfileCreateRequestHandled={clearProfileCreateRequest}
                   onOpenThread={(target) => {

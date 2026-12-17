@@ -1,0 +1,285 @@
+import { createHash, randomUUID } from "node:crypto";
+import { expect, it, vi } from "vitest";
+import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
+import { allowedPins, startConnectHost } from "@pwragent/federation/pwf3-transport/connect-host";
+import { dial } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { fields } from "@pwragent/federation/pwf3-transport/session";
+import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { durableFederationCallerScope, type DurableTurnReceipt, type SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
+import type { AppServerThreadMessageOriginKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { ConnectReads } from "../federation/connect-reads";
+import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
+import { StateDb } from "../state/state-db";
+import { SqliteDurableTurnRequestStore } from "../storage/durable-turn-request-store";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+
+const owner = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
+const pin = { ...owner, scopes: 8191n };
+const device = Pwf3IdentityKeyStore.fromPem("viewer", generateFederationIdentityKeyPair().privateKeyPem);
+const key = Buffer.from(device.key).toString("base64url");
+const viewer = { ...device, id: "device-" + key };
+const local = { source: "codex", id: "a", title: "Local", updatedAt: 17 } as NavigationThreadSummary;
+const foreign = { ...local, id: "b", federation: {} } as NavigationThreadSummary;
+const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
+
+async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
+  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false) {
+  const lifetime = new AbortController();
+  let index = { threads: [local, foreign] };
+  let granted = true;
+  const handler = new ConnectReads({ index: async () => index, read, replies: delivery });
+  let refresh = () => {};
+  const port = await startConnectHost({
+    identity: owner, origin: "https://connect.example", signal: lifetime.signal,
+    grants: async () => granted ? [{ key, until: Date.now() + 120000 }] : [],
+    local: delivery ? {
+      pins: () => granted ? [{ ...viewer, scopes: send ? 7n : 3n }] : [],
+      pairing: () => false, observe: () => {},
+      subscribe: callback => { refresh = callback; return () => {}; },
+    } : undefined,
+    refreshMs: 100, handle: handler.handle, closed: handler.closed,
+  });
+  const replies = new Map<number, (reply: Pwf3Frame) => void>();
+  let next = 0;
+  const dialOptions = {
+    identity: viewer, endpoint: "ws://127.0.0.1:" + port, securePairing: false,
+    pin, pins: () => [pin], subscribePins: () => () => {}, now: () => performance.now(),
+    features: 32n, profiles: new Map([[1, 1], [2, 1]]), scopes: 8191n,
+    handle: async (frame: Pwf3Frame) => { replies.get(frame.streamId)?.(frame); },
+  };
+  const peer = await dial(dialOptions, lifetime.signal);
+  if (!peer) throw new Error("PWF3 required");
+  return {
+    close: () => lifetime.abort(),
+    revoke: () => { granted = false; refresh(); },
+    remove: () => { index = { threads: [] }; },
+    nextEvent: () => new Promise<Pwf3Frame>(resolve => { replies.set(0, resolve); }),
+    invalidate: (keys: string[]) => handler.invalidate(new Set(keys)),
+    peer,
+    call(method: string, params: DetCbor, deadline = 2000) {
+      return new Promise<Pwf3Frame>(resolve => {
+        const id = ++next;
+        replies.set(id, resolve);
+        peer.session.request(id, method, deadline, params, lifetime.signal);
+      });
+    },
+  };
+}
+
+function code(reply: Pwf3Frame) {
+  expect(reply.frameType).toBe(3);
+  const result = decodeWireError(reply.payload);
+  if (!result.ok) throw new Error("Invalid error");
+  return result.value.code;
+}
+
+it("grants only local ownership and read scopes even to a native viewer requesting all scopes", async () => {
+  const read = vi.fn(async () => empty);
+  const f = await fixture(read);
+  try {
+    expect(f.peer.session.scopes).toBe(3n);
+    const rows = record(body((await f.call("collection.read", tuple(Id.THREAD_LIST, null))).payload).get(1)).get(6);
+    expect(rows).toHaveLength(1);
+    for (const id of Object.values(Id)) {
+      if (id !== Id.THREAD_LIST) expect(code(await f.call("collection.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
+    }
+    for (const method of [
+      "thread.interrupt", "thread.send", "thread.reply", "thread.receipt", "pty.open", "workspace.transfer", "navigation.read",
+      "federation.envelope", "backend.readThread",
+    ]) {
+      expect(code(await f.call(method, tuple("a", "codex")))).toBe(E.ERR_SCOPE_DENIED);
+    }
+    for (const id of ["a", "b", "c"]) {
+      for (const backend of ["codex", "claude"]) {
+        const result = await f.call("thread.readPage", tuple(id, backend, "cursor"));
+        if (id === local.id && backend === local.source) expect(result.frameType).toBe(2);
+        else expect(code(result)).toBe(E.ERR_SCOPE_DENIED);
+      }
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith({
+      threadId: "a", backend: "codex", before: "cursor", limit: 10, viewOnly: true, includeTurns: true,
+      includeAccounting: false, countsAsActivity: false, preserveAutomaticArchive: true,
+    });
+  } finally { f.close(); }
+});
+
+it("refreshes only the open backend and thread, then resumes all list updates on return", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const subscribed = f.nextEvent();
+    f.peer.session.send({ lane: 3, streamId: 0, frameType: 2, flags: 0, payload: fields(1, Id.THREAD_LIST, null) });
+    expect((await subscribed).frameType).toBe(3);
+    await f.call("thread.readPage", tuple("a", "codex"));
+    const update = f.nextEvent();
+    f.invalidate([]);
+    f.invalidate([JSON.stringify(["claude", "a"]), JSON.stringify(["codex", "b"])]);
+    f.invalidate([JSON.stringify(["codex", "a"])]);
+    expect(Number(body((await update).payload).get(3))).toBe(4);
+    await f.call("collection.read", tuple(Id.THREAD_LIST, null));
+    const list = f.nextEvent();
+    f.invalidate([]);
+    expect(Number(body((await list).payload).get(3))).toBe(5);
+  } finally { f.close(); }
+});
+
+it("projects only the origin kind of each message and the current title", async () => {
+  const kinds: AppServerThreadMessageOriginKind[] = ["automation", "agent", "sub-agent", "messaging", "pwragent"];
+  const messages = kinds.map(kind => ({ id: kind, role: "user" as const, text: "Instruction",
+    origin: { kind, dependencyId: "owner-private" } }));
+  const f = await fixture(async () => ({ replay: { ...empty.replay, messages } }));
+  try {
+    const page = record(body((await f.call("thread.readPage", tuple("a", "codex"))).payload).get(1));
+    expect(page.get(1)).toEqual(kinds.map(kind => tuple(kind, "user", "Instruction", kind)));
+    expect(page.get(4)).toBe("Local");
+  } finally { f.close(); }
+});
+
+it("recovers a pre-Lite receipt and deduplicates the same reply after reconnect", async () => {
+  const { dbPath, tempDir } = createTempStateDb("connect-upgrade-");
+  const db = StateDb.open(dbPath);
+  const dispatch = vi.fn(async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }));
+  const ledger = () => new DurableTurnRequestService({
+    storage: new SqliteDurableTurnRequestStore(db), ownerInstanceId: owner.id, authorize: async () => {}, dispatch,
+  });
+  const id = randomUUID(), createdAt = Date.now();
+  const submission: SubmitDurableTurnRequest = {
+    clientRequest: { version: 1, id, createdAt, payloadHash: "" },
+    request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
+  };
+  submission.clientRequest.payloadHash = createHash("sha256")
+    .update(canonicalDurableTurnRequest(owner.id, submission)).digest("hex");
+  try {
+    // Freeze the old persisted identity independently of the current route.
+    const prior = JSON.stringify(["federation", owner.id, "phone:device-" + key]);
+    expect((await ledger().submit(prior, submission)).state).toBe("dispatched");
+    const current = ledger();
+    const f = await fixture(async () => empty, {
+      ownerId: () => owner.id,
+      submit: (scope, value) => current.submit(durableFederationCallerScope(owner.id, scope), value),
+      get: (scope, lookup) => current.get(durableFederationCallerScope(owner.id, scope), lookup),
+    }, true);
+    try {
+      const receipt = await f.call("thread.receipt", tuple("a", "codex", id));
+      const retry = await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello"));
+      expect({
+        receipt: record(body(receipt.payload).get(1)).get(1),
+        retry: record(body(retry.payload).get(1)).get(1),
+        dispatches: dispatch.mock.calls.length,
+      }).toEqual({ receipt: "dispatched", retry: "dispatched", dispatches: 1 });
+    } finally { f.close(); }
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("projects a confirmed queue entry only after the owner's queue result, on submit and lookup", async () => {
+  const id = randomUUID();
+  const base = { version: 1, id, payloadHash: "hash", ownerInstanceId: owner.id, backend: "codex",
+    threadId: "a", queueEntryId: id, acceptedAt: 1, updatedAt: 1, expiresAt: 2 } as const;
+  let receipt: DurableTurnReceipt = { ...base, state: "accepted" };
+  const f = await fixture(async () => empty, { ownerId: () => owner.id,
+    submit: async () => receipt, get: async () => receipt }, true);
+  try {
+    for (const [state, queued] of [["accepted", false], ["dispatching", false], ["accepted", true],
+      ["dispatched", false], ["uncertain", false]] as const) {
+      receipt = { ...base, state, result: queued
+        ? { backend: "codex", threadId: "a", turnId: "", queueStatus: "queued" } : undefined };
+      for (const method of ["thread.reply", "thread.receipt"]) {
+        const params = method === "thread.reply" ? tuple("a", "codex", id, Date.now(), "Hello") : tuple("a", "codex", id);
+        const result = record(body((await f.call(method, params)).payload).get(1));
+        expect(result).toEqual(tuple(state, undefined, id, queued ? "queued" : undefined));
+      }
+    }
+  } finally { f.close(); }
+});
+
+it.each([false, true])("only permits exact text turns from a locally approved sender (send=%s)", async send => {
+  const id = randomUUID(), createdAt = Date.now();
+  const submit = vi.fn(async () => { throw new Error("fixture refuses dispatch"); });
+  const get = vi.fn(async () => null);
+  const f = await fixture(async () => empty, { ownerId: () => owner.id, submit, get }, send);
+  try {
+    for (const localThread of ["a", "b"]) {
+      for (const backend of ["codex", "other"]) {
+        for (const text of ["Hello", "", "x".repeat(16385)]) {
+          const before = submit.mock.calls.length;
+          const response = await f.call("thread.reply", tuple(localThread, backend, id, createdAt, text));
+          const allowed = send && localThread === "a" && backend === "codex" && text === "Hello";
+          expect(submit.mock.calls.length - before).toBe(Number(allowed));
+          if (!send) expect(code(response)).toBe(E.ERR_SCOPE_DENIED);
+        }
+      }
+    }
+    await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello", "extra"));
+    expect(submit).toHaveBeenCalledTimes(Number(send));
+    if (send) expect(submit).toHaveBeenCalledWith("phone:device-" + key, {
+      clientRequest: { id, createdAt, version: 1, payloadHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
+    });
+    await f.call("thread.receipt", tuple("a", "codex", id));
+    expect(get).toHaveBeenCalledTimes(Number(send));
+    for (const method of ["thread.interrupt", "pty.open", "workspace.transfer", "federation.envelope"]) {
+      expect(code(await f.call(method, tuple("a", "codex")))).toBe(E.ERR_SCOPE_DENIED);
+    }
+    f.revoke();
+    await f.peer.closed;
+  } finally { f.close(); }
+});
+
+it.each(["deadline", "ownership", "revocation"])("fences an in-flight read across %s", async mode => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const f = await fixture(async () => {
+    started.resolve();
+    await release.promise;
+    return empty;
+  });
+  try {
+    const reply = f.call("thread.readPage", tuple("a", "codex"), mode === "deadline" ? 150 : 2000);
+    await started.promise;
+    if (mode === "deadline") expect(code(await reply)).toBe(E.ERR_DEADLINE_EXCEEDED);
+    if (mode === "ownership") {
+      f.remove();
+      release.resolve();
+      expect(code(await reply)).toBe(E.ERR_SCOPE_DENIED);
+    }
+    if (mode === "revocation") {
+      f.revoke();
+      await f.peer.closed;
+      expect(code(await reply)).toBe(E.ERR_PEER_DISCONNECTED);
+      await expect(f.call("thread.readPage", tuple("a", "codex"))).rejects.toBeDefined();
+    }
+  } finally {
+    release.resolve();
+    f.close();
+  }
+});
+
+it("never admits a stale, malformed or unbounded grant", () => {
+  const now = Date.now();
+  for (const until of [now - 1, now, NaN, Infinity, now + 180001]) {
+    expect(allowedPins([{ key, until }], now)).toEqual([]);
+  }
+  expect(allowedPins([{ key: "other", until: now + 1 }], now)).toEqual([]);
+  expect(allowedPins([{ key, until: now + 1 }], now)).toEqual([
+    { id: viewer.id, key: device.key, scopes: 3n },
+  ]);
+  expect(() => allowedPins(Array(65).fill({ key, until: now + 1 }), now)).toThrow();
+});
+
+it("refuses an oversized transcript page and continues serving bounded pages", async () => {
+  const f = await fixture(async request => request.before ? empty : {
+    replay: { ...empty.replay, messages: [{ id: "m", role: "user", text: "x".repeat(262145) }] },
+  });
+  try {
+    expect(code(await f.call("thread.readPage", tuple("a", "codex")))).toBe(E.ERR_ITEM_TOO_LARGE);
+    expect((await f.call("thread.readPage", tuple("a", "codex", "earlier"))).frameType).toBe(2);
+  } finally { f.close(); }
+});

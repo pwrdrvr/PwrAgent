@@ -3427,6 +3427,39 @@ describe("StarMapChatCard settings menu", () => {
     });
   });
 
+  it("picks a model with Daybreak on from its badge, as the composer does", async () => {
+    const desktopApi = settingsApi({
+      listBackends: vi.fn(async () => ({
+        fetchedAt: 1,
+        backends: [{
+          kind: "codex",
+          label: "Codex",
+          available: true,
+          methods: [],
+          capabilities: {},
+          executionModes: [],
+          launchpadOptions: {
+            models: [
+              { id: "gpt-5-codex", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+              { id: "gpt-5-blue", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+            ],
+          },
+        }],
+      })),
+    } as unknown as Partial<DesktopApi>);
+    renderCard({ desktopApi, thread: remoteThread({ model: "gpt-5-codex" }) });
+    await screen.findByRole("button", { name: /^Model settings/ });
+    const panel = openModelSettings();
+    const option = await within(panel).findByRole("option", { name: /gpt-5-blue/ });
+    expect(within(panel).queryByRole("button", { name: "Daybreak Blue" })).toBeNull();
+    fireEvent.click(option.querySelector('[data-trailing-pick="daybreakBlue"]')!);
+    await waitFor(() => {
+      expect(desktopApi.setThreadModelSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ model: "gpt-5-blue", cyberAccessProgram: "daybreakBlue", threadId: "t-remote" }),
+      );
+    });
+  });
+
   it("lists models the way the composer does: current first, superseded under Other", async () => {
     const desktopApi = settingsApi({
       listBackends: vi.fn(async () => ({

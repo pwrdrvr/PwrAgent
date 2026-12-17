@@ -15922,6 +15922,13 @@ button.stack-display__thread,
   padding-top: 8px;
 }
 
+/* macOS widens the nav to 216px only to fit the masthead's brand past the
+   stoplights. The sheet drops that masthead, so its nav keeps the 188px
+   column the other platforms use. */
+:root[data-platform="darwin"] .settings-sheet .settings-screen {
+  grid-template-columns: 188px minmax(0, 1fr);
+}
+
 @media (max-width: 1199px) {
   .app-shell__settings-layer.app-shell__settings-layer--sheet {
     padding: 12px;
@@ -18025,7 +18032,16 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-/* The sheet's close button, right of the messaging status. Geometry and
+/* In the sheet the title bar sits mid-window, below the app's own chrome
+   band: it is the dialog's header, not the window's, so a press on its
+   breadcrumb must not grab the window. The sheet's top band
+   (`.settings-sheet__band`) stays the drag region. */
+.settings-sheet .settings-titlebar,
+.settings-sheet .settings-titlebar * {
+  -webkit-app-region: no-drag;
+}
+
+/* The sheet's close button, at the title bar's right end. Geometry and
    states match the sidebar's toolbar buttons. */
 .settings-titlebar__close {
   display: inline-flex;
@@ -65451,6 +65467,14 @@ button.composer__subthread-source-parent:hover {
   font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
+}
+/* A badge picks its model with that program on; each name picks its own. */
+.model-settings__access-tag[data-trailing-pick]:hover {
+  border-color: currentColor;
+  background: var(--info-soft);
+}
+.model-settings__access-pick:hover {
+  text-decoration: underline;
 }
 .model-settings__access-tag[data-program="warning"] {
   border-color: var(--warning-border);

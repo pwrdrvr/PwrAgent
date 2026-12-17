@@ -368,7 +368,9 @@ it("names Turn cost presets, labels savings as modeled and separates Dreaming's 
   expect(within(turnCost).getAllByRole("button").map((button) => button.textContent))
     .toEqual(["Smol", "Regular", "Smart", "Ultra"]);
   expect(within(turnCost).getByRole("button", { name: "Regular" })).toHaveAttribute("aria-pressed", "true");
-  fireEvent.click(within(turnCost).getByRole("button", { name: "Smart" }));
+  // The report mounts Dreaming, which starts a separate Agent inventory read.
+  await act(async () => { fireEvent.click(within(turnCost).getByRole("button", { name: "Smart" })); });
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Agent" })).toBeEnabled());
   expect(await screen.findByText("10 min per avoided turn")).toBeVisible();
   expect(screen.getByText("Modeled savings (30d)")).toBeVisible();
   expect(screen.getByText("Includes $0.0060 Dreaming")).toBeVisible();

@@ -1,3 +1,6 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -13,7 +16,7 @@ function fixture() {
   const db = openInMemoryStateDb();
   let source = "";
   const registry = new ScriptRegistry(new ScriptStore(db), {
-    read: () => source, write: (_, value) => { source = value; }, remove: vi.fn(), repository: () => [],
+    read: () => source, write: (_, value) => { source = value; }, repository: () => [],
   }, builtinScripts, compileScript);
   const generate = vi.fn();
   const tool = vi.fn(async ({ threadId }: { threadId: string }): Promise<unknown> => ({
@@ -120,5 +123,55 @@ it("runs each CI decision once per attempt even when classifiers share the proje
     expect(tool).toHaveBeenCalledTimes(2);
   } finally {
     db.close();
+  }
+});
+
+it("mocks only an exact declared connector and never invokes a grant as a tool", async () => {
+  const { db, scripts, tool } = fixture();
+  const target = "mcp__selected__issues.get";
+  const gateway = "call_mcp_tool";
+  try {
+    for (const [name, tools, status] of [
+      [gateway, [gateway], "failed"],
+      [gateway, [gateway, "mcp__other__issues.get"], "failed"],
+      [target, [target], "failed"],
+      [gateway, [gateway, target], "succeeded"],
+    ] as const) {
+      const result = await scripts.handle("script_test", {
+        source: `export default async function(ctx) { return ctx.tools.call("${name}", {
+          connectionId: "selected", toolName: "issues.get", schemaRevision: "current", arguments: {}
+        }); }`,
+        capabilities: { tools }, mockTools: { [name]: { ok: true } },
+      }, author);
+      expect(result).toMatchObject({ status });
+    }
+    expect(tool).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});
+
+it("isolates an oversized dry-run result from the published revision", async () => {
+  const home = mkdtempSync(path.join(tmpdir(), "script-dry-run-"));
+  vi.stubEnv("PWRAGENT_HOME", home);
+  const { db, scripts, tool } = fixture();
+  try {
+    const slug = "fixture-test";
+    await scripts.handle("script_upsert", {
+      slug, capabilities: { tools: ["get_forge_status"] },
+      source: "export default function(ctx) { return ctx.tools.get_forge_status({}); }",
+    }, author);
+    const before = readdirSync(home, { recursive: true });
+    const mockTools = { get_forge_status: { value: "x".repeat(65536) } };
+    expect(await scripts.handle("script_test", { slug, mockTools }, author))
+      .toMatchObject({ status: "failed", error: expect.stringContaining("INVALID_FRAME") });
+    expect(tool).not.toHaveBeenCalled();
+    expect(readdirSync(home, { recursive: true })).toEqual(before);
+    expect(await scripts.handle("script_run", { slug }, author)).toMatchObject({ status: "succeeded" });
+    expect(tool).toHaveBeenCalledOnce();
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
   }
 });

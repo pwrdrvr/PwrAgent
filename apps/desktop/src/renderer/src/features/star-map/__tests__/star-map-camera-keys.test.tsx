@@ -183,7 +183,7 @@ describe("star map keyboard camera", () => {
     fireEvent.pointerDown(viewport, { button: 0, clientX: 500, clientY: 400 });
     fireEvent.pointerMove(window, { clientX: 460, clientY: 400 });
     fireEvent.pointerUp(window, { clientX: 460, clientY: 400 });
-    expect(readTransform().x).toBeCloseTo(landed.x - 40, 6);
+    expect(readTransform().x).toBeCloseTo(landed.x - 40, 1);
   });
 
   it("zooms about the centre of the window on the minus and equals keys", async () => {
@@ -195,7 +195,7 @@ describe("star map keyboard camera", () => {
     const zoomed = readTransform();
     expect(zoomed.scale).toBeGreaterThan(before.scale);
     // Same canvas point stays under the middle of the window.
-    expect((640 - zoomed.x) / zoomed.scale).toBeCloseTo((640 - before.x) / before.scale, 4);
+    expect((640 - zoomed.x) / zoomed.scale).toBeCloseTo((640 - before.x) / before.scale, 1);
 
     fireEvent.keyUp(window, { key: "=", code: "Equal" });
     await flushFrame();
@@ -245,7 +245,7 @@ describe("star map keyboard camera", () => {
       const afterReset = readTransform();
       expect(afterReset.x).toBeCloseTo(
         opened.x - STAR_MAP_PAN_SPEED / 60,
-        6,
+        1,
       );
 
       fireEvent.keyUp(window, { key: "d", code: "KeyD" });

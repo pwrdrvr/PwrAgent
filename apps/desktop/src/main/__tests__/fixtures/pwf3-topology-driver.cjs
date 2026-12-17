@@ -25,6 +25,18 @@ http.Server.prototype.emit = function (event, ...args) {
 
 const app = require(path.join(process.argv[2], "dist/index.js"));
 
+// Observe decrypted inbound frames before application dispatch. Keep only
+// counters so the probe cannot retain sessions, frames or shell contents.
+const frames = {};
+const dispatch = app.Session.prototype.dispatch;
+app.Session.prototype.dispatch = function (frame) {
+  const { lane, frameType, streamId, payload } = frame;
+  const method = lane === 2 && frameType === 1 ? app.body(payload).get(1) : frameType;
+  const key = [this.peer, lane, method, lane === 4 && streamId >= 0x40000000 ? "relay" : "plain"].join("/");
+  frames[key] = (frames[key] ?? 0) + 1;
+  return dispatch.call(this, frame);
+};
+
 async function run() {
   await app.prepareOutpostProfile("t");
   const services = await app.startHeadlessHost(undefined, { manageSignals: false });
@@ -43,7 +55,49 @@ async function run() {
     return receiveEnvelope(envelope, from);
   };
   const target = instanceId => ({ scope: "remote", instanceId });
+  let readAbort;
+  let blocked = "idle";
+  const stored = runtime.safeGetStoredPeer.bind(runtime);
+  const navigation = runtime.navigationPeer.bind(runtime);
+  let reads = 0;
   const calls = {
+    measureCapabilities: ({ source, advertised, granted }) => {
+      reads = 0;
+      const peer = navigation(source);
+      const capabilities = new Proxy(granted, {
+        get(array, key) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return array[key];
+        },
+      });
+      runtime.navigationPeer = id => id !== source ? navigation(id) :
+        { ...peer, remembered: { ...peer.remembered, capabilities: advertised } };
+      runtime.safeGetStoredPeer = id => id !== source ? stored(id) : { ...peer.remembered, capabilities };
+    },
+    capabilityReads: () => {
+      runtime.safeGetStoredPeer = stored;
+      runtime.navigationPeer = navigation;
+      return reads;
+    },
+    holdRead: source => {
+      const pool = app.getDesktopNavigationQueryPool();
+      const original = pool.readPwf3;
+      pool.readPwf3 = function (peer, request, signal, load) {
+        if (source !== peer) return original.call(this, peer, request, signal, load);
+        pool.readPwf3 = original;
+        blocked = "started";
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
+          blocked = "cancelled";
+          reject(signal.reason);
+        }, { once: true }));
+      };
+    },
+    blocked: () => blocked,
+    cancel: () => readAbort.abort(),
+    cancellableRead: ({ id, request }) => {
+      readAbort = new AbortController();
+      return runtime.application.reader(id).read(request, 5000, readAbort.signal);
+    },
     async state() {
       const { instanceId, listenUrl, status, peers } = await runtime.health();
       const direct = Object.fromEntries(peers.flatMap(peer => {
@@ -56,6 +110,13 @@ async function run() {
         upstream: runtime.gatewayInstanceId, pwf3: runtime.pwf3Session?.peer,
         paths, migrations, outbound, directoryFrames, peerStatusListeners: runtime.peerStatusListeners.size };
     },
+    frames: () => frames,
+    usage: () => {
+      global.gc();
+      return { heap: process.memoryUsage().heapUsed, listeners: runtime.peerStatusListeners.size,
+        abort: require("node:events").getEventListeners(runtime.pwf3Session.signal, "abort").length };
+    },
+    denyWorkspace: () => runtime.pwf3Session.narrow(runtime.pwf3Session.scopes & ~16n),
     invite: () => runtime.generateInvite({}),
     pair: invite => runtime.importInvite(invite),
     upgrade: async () => {
@@ -92,17 +153,9 @@ async function run() {
       return runtime.threadServices().advertise(ref, { name: "fixture-echo", protocol: "tcp", port: server.address().port });
     },
     service: params => runtime.threadServiceAction(111, params),
-    async rawTcp({ id, ref, service }) {
-      const { leaseId } = await runtime.rpcFor(target(id)).request({ method: "services.v1.lease", params: { ...ref, serviceId: service.serviceId } });
-      let response;
-      const result = new Promise(resolve => { response = resolve; });
-      const stream = await runtime.application.connectTcp(id, leaseId, service.port, response);
-      try {
-        await stream.write(Buffer.from([0, 1, 0x80, 0xff]));
-        return (await result).toString("hex");
-      } finally {
-        await stream.close();
-      }
+    resetTerminal: ({ id, sessionId }) => {
+      runtime.application.terminalExited(id, sessionId, "owner");
+      return Boolean(runtime.ptyService.sessionsById.get(sessionId)?.rawOutput);
     },
     async push({ id, source, name, disconnectAtCheckpoint }) {
       let dropped = false;
@@ -122,8 +175,10 @@ async function run() {
     pull: ({ id, params }) => runtime.pullMarkdownFile(target(id), params),
     readCollection: async ({ id, request, ref }) => {
       const scoped = ref ? { ...request, scope_params: new Map([[1, ref.threadId], [2, ref.backend]]) } : request;
-      const result = await runtime.readPwf3Collection(target(id), scoped);
-      return result.ok ? { ok: true, count: result.value.items?.length } : result;
+      const ipc = await app.readRemoteCollectionIpc(app.encodeCbor(app.requestMap(scoped)),
+        read => runtime.readPwf3Collection(target(id), read));
+      const result = ipc.ok ? app.decodeCollectionResponse(ipc.value) : ipc;
+      return result.ok ? { ok: true, count: result.value.items?.length, seq: Number(result.value.resume_seq) } : result;
     },
   };
   process.on("message", async request => {

@@ -1,7 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import { defineScript, scriptRevision, ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { ScriptFileStore } from "../scripts/script-file-store";
 import { compileScript } from "../scripts/script-worker";
@@ -25,10 +25,12 @@ it("discovers read-only modules, refuses unmanaged files and verifies hashes bef
     expect(readFileSync(repoFile, "utf8")).toBe(full);
     expect(() => registry.upsert({ slug: "broken", source: "export default function(" })).toThrow();
     expect(() => registry.upsert({ slug: "nested", source, capabilities: { tools: ["script_run"] } })).toThrow();
-    expect(registry.upsert({ slug: "profile", source }).version).toBe(1);
-    const dest = path.join(tempDir, "scripts", "profile.mjs");
+    const profile = registry.upsert({ slug: "profile", source });
+    expect(profile.version).toBe(1);
+    const dest = path.join(tempDir, "script-revisions", profile.sourceHash + ".mjs");
     expect(readFileSync(dest, "utf8")).toBe(source);
     const other = path.join(tempDir, "scripts", "other.mjs");
+    mkdirSync(path.dirname(other));
     writeFileSync(other, "belongs to a different profile");
     expect(() => registry.upsert({ slug: "other", source })).toThrow();
     expect(readFileSync(other, "utf8")).toBe("belongs to a different profile");
@@ -91,6 +93,79 @@ it.each(["create", "update", "delete", "commit"])("restores the prior disk gener
     expect(registry.upsert(second).version).toBe(operation === "create" ? 1 : 2);
   } finally {
     db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("retains the legacy manifest digest and archives verified flat files on first edit", () => {
+  const { tempDir } = createTempStateDb("script-legacy-");
+  const db = openInMemoryStateDb();
+  try {
+    const slug = "legacy";
+    const source = "export default function() { return 11 }";
+    const { manifest } = defineScript({ slug }, source, 7);
+    const dir = path.join(tempDir, "scripts");
+    mkdirSync(dir);
+    const file = path.join(dir, slug + ".mjs");
+    writeFileSync(file, source);
+    db.raw.prepare("INSERT INTO script_versions(slug, version, manifest, active) VALUES (?, ?, ?, 1)")
+      .run(slug, manifest.version, JSON.stringify(manifest));
+    const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+    expect(scriptRevision(registry.get(slug).manifest)).toBe(scriptRevision(manifest));
+    const replacement = "export default function() { return 12 }";
+    expect(registry.upsert({ slug, source: replacement }).version).toBe(8);
+    expect(readFileSync(file, "utf8")).toBe(source);
+    writeFileSync(file, "external edit");
+    expect(registry.get(slug, undefined, { version: 7 })).toMatchObject({ source, manifest });
+    expect(registry.get(slug, undefined, { revision: scriptRevision(manifest) }).source).toBe(source);
+    expect(registry.get(slug)).toMatchObject({ source: replacement });
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("a workspace added after publication cannot silently change resolution or be overwritten", () => {
+  const { tempDir } = createTempStateDb("script-overlap-");
+  const db = openInMemoryStateDb();
+  try {
+    const slug = "collision";
+    const source = "export default function() { return 1 }";
+    const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+    registry.upsert({ slug, source });
+    const dir = path.join(tempDir, ".pwragent", "scripts");
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, slug + ".mjs");
+    const repository = "export default function() { return 2 }";
+    writeFileSync(file, repository);
+    expect(() => registry.get(slug, tempDir)).toThrow(/ambiguous/i);
+    expect(registry.get(slug, tempDir, { scope: "repository" }).source).toBe(repository);
+    expect(registry.get(slug, tempDir, { scope: "profile" }).source).toBe(source);
+    expect(() => registry.upsert({ slug, source }, tempDir)).toThrow(/read-only/i);
+    expect(readFileSync(file, "utf8")).toBe(repository);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("never reads linked, oversized or invalid UTF-8 repository bytes as script code", () => {
+  const { tempDir } = createTempStateDb("script-bounds-");
+  try {
+    const dir = path.join(tempDir, ".pwragent", "scripts");
+    mkdirSync(dir, { recursive: true });
+    const files = new ScriptFileStore(tempDir);
+    const source = "export default function() {}";
+    const outside = path.join(tempDir, "outside");
+    writeFileSync(outside, source);
+    linkSync(outside, path.join(dir, "hard.mjs"));
+    if (process.platform !== "win32") symlinkSync(outside, path.join(dir, "soft.mjs"));
+    writeFileSync(path.join(dir, "broken.mjs"), Buffer.from([0xff]));
+    writeFileSync(path.join(dir, "huge.mjs"), source.padEnd(128 * 1024 + 1));
+    writeFileSync(path.join(dir, "limit.mjs"), source.padEnd(128 * 1024));
+    expect(files.repository(tempDir).map((entry) => entry.slug)).toEqual(["limit"]);
+    expect(() => files.repository(tempDir, "../outside")).toThrow();
+  } finally {
     removeTempStateDbDir(tempDir);
   }
 });

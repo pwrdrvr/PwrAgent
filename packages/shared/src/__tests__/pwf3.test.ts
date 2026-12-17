@@ -5,7 +5,8 @@ import {
 } from "../contracts/pwf3";
 
 it("keeps assigned bits, collection ids and error codes closed and unique", () => {
-  expect(Object.values(Pwf3CoreFeature)).toEqual(Array.from({ length: 7 }, (_, i) => 1n << BigInt(i)));
+  expect(Object.values(Pwf3CoreFeature)).toEqual(Array.from({ length: 8 }, (_, i) => 1n << BigInt(i)));
+  expect(Pwf3CoreFeature.CORE_STREAM_RELAY).toBe(1n << 7n);
   expect(Object.values(Pwf3GrantScope)).toEqual(Array.from({ length: 13 }, (_, i) => 1n << BigInt(i)));
   expect(Object.values(Pwf3CollectionId)).toEqual(Array.from({ length: 13 }, (_, i) => i + 1));
   expect(Object.values(WireErrorCode)).toEqual([6, 5, 4, 6, 4].flatMap((count, i) =>

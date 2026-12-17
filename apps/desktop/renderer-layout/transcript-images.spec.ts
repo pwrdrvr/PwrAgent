@@ -117,17 +117,24 @@ test("dragging the pane narrower keeps the reading line on its image while galle
   await openGallery(page, "dark");
   await page.setViewportSize({ width: 1000, height: 900 });
   await page.evaluate(() => window.transcriptImages.render({ width: 860, height: 700 }));
-  const worst = await page.evaluate(async () => {
-    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => {
-        channel.port1.close();
-        channel.port2.close();
-        resolve();
-      };
-      channel.port2.postMessage(null);
-    }));
+  const tolerance = 1;
+  const report = await page.evaluate(async (tolerance) => {
+    const frame = async (update?: () => void) => {
+      await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+      update?.();
+      // Sample in a task after the frame's resize observers have run.
+      await new Promise<void>((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          channel.port1.close();
+          channel.port2.close();
+          resolve();
+        };
+        channel.port2.postMessage(null);
+      });
+    };
     // Let the list finish its own resize pass before the reader scrolls.
+    await document.fonts.ready;
     await frame();
     await frame();
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
@@ -141,18 +148,31 @@ test("dragging the pane narrower keeps the reading line on its image while galle
     await frame();
     await frame();
     const start = top();
-    let drift = 0;
-    // One width step per frame, as a drag does. Every step rescales the
-    // images above by a fractional amount, and every correction lands on a
-    // whole pixel.
+    const startScroll = scroller.scrollTop;
+    const sample = (width: number) => ({ width, drift: Math.abs(top() - start) });
+    let previous = sample(860);
+    const consecutiveDrifts = [];
+    // Apply a new width on every frame. Chromium can expose the new layout
+    // one frame before its scroll correction. The next resize still happens
+    // on schedule, so a correction that keeps getting superseded fails here.
     for (let width = 852; width >= 380; width -= 8) {
-      window.transcriptImages.render({ width, height: 700 });
-      await frame();
-      drift = Math.max(drift, Math.abs(top() - start));
+      await frame(() => window.transcriptImages.render({ width, height: 700 }));
+      const current = sample(width);
+      if (previous.drift >= tolerance && current.drift >= tolerance) {
+        consecutiveDrifts.push({ previous, current });
+      }
+      previous = current;
     }
-    return drift;
-  });
-  expect(worst).toBeLessThan(1);
+    await frame();
+    return {
+      consecutiveDrifts,
+      finalDrift: sample(380).drift,
+      scrollChange: Math.abs(scroller.scrollTop - startScroll),
+    };
+  }, tolerance);
+  expect(report.scrollChange, "The resize should require a scroll correction").toBeGreaterThan(tolerance);
+  expect(report.consecutiveDrifts, "Image drift across consecutive resize frames").toEqual([]);
+  expect(report.finalDrift, "Image drift after the drag ends").toBeLessThan(tolerance);
 });
 
 test("a failed or unavailable image keeps its mosaic tile and stays inside the gallery", async ({ page }) => {

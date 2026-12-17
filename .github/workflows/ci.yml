@@ -36,13 +36,16 @@ permissions:
 
 jobs:
   # Keep the pull_request trigger path-unfiltered so the required check jobs
-  # exist on every PR. Docs and agent-skill-only PRs and release metadata-only
-  # pushes to main skip expensive jobs below.
+  # exist on every PR. iOS-only changes run the iPhone check without
+  # scheduling the desktop and workspace jobs.
   changes:
     name: Classify Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      # Independent requests. Mixed changes need both jobs, while an
+      # iOS-only change leaves the workspace matrices and planner off.
+      ios: ${{ steps.classify.outputs.ios }}
       code_impacting: ${{ steps.classify.outputs.code_impacting }}
       plan_tests: ${{ steps.classify.outputs.plan_tests }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
@@ -80,6 +83,8 @@ jobs:
         uses: actions/checkout@v7.0.1
         timeout-minutes: 5
         with:
+          # Include the tested PR merge's parents for the iOS-only check.
+          fetch-depth: 2
           # Non-cone patterns match at any depth, so this checks out every
           # nested AGENTS.md and AGENTS.override.md the size guard reads.
           sparse-checkout: |
@@ -97,6 +102,7 @@ jobs:
         with:
           script: |
             const fullCi = (reason, planTests = false) => {
+              core.setOutput("ios", "true");
               core.setOutput("code_impacting", "true");
               core.setOutput("docs_only", "false");
               core.setOutput("full_platforms", "true");
@@ -119,6 +125,30 @@ jobs:
               || path.startsWith("patches/")
               || /(?:^|\/)package\.json$/.test(path);
 
+            const pathsOf = (file) => [file.filename, file.previous_filename].filter(Boolean);
+            const isNonProductPath = (path) =>
+              (path.startsWith("docs/") && path !== "docs/desktop-e2e-shard-durations.json")
+              || path.toLowerCase().endsWith(".md")
+              || path.startsWith(".agents/skills/");
+            const isIosOnlyPath = (path) =>
+              path.startsWith("apps/ios/") || path === "scripts/connect-ios.test.mjs"
+              || path === "scripts/connect-iphone.test.ts";
+            // Keep in sync with the Safari bundle via the esbuild metafile test.
+            const iosClientInputs = new Set([
+              "packages/federation/relay/viewer.ts",
+              "packages/federation/src/connect.ts",
+              "packages/federation/src/pwf3/cbor-values.ts",
+              "packages/shared/src/contracts/pwf3.ts",
+            ]);
+            const isIosInput = (path) => !isNonProductPath(path) && (
+              isIosOnlyPath(path) || iosClientInputs.has(path) || path.startsWith("apps/desktop/build/icon.icon/")
+              || path === ".github/workflows/ci.yml" || path.startsWith(".github/actions/select-xcode-for-actool/")
+            );
+            // A new workspace manifest can change dependencies outside iOS.
+            const needsWorkspace = (path) =>
+              !isNonProductPath(path) && (!isIosOnlyPath(path) || isDepsPath(path));
+            const incompletePath = (file) => !file.filename || (file.status === "renamed" && !file.previous_filename);
+
             // pnpm release:prepare versions these two manifests. Only a
             // top-level version replacement is exempt from product CI.
             const releaseManifests = new Set(["apps/desktop/package.json", "packages/pwragent/package.json"]);
@@ -129,19 +159,37 @@ jobs:
               if (!match || JSON.parse(text)?.version !== match[2]) return undefined;
               return text.replace(releaseVersionLine, '$1""');
             };
-            const isReleaseMetadataOnly = (before, after) => {
+            const verifySkip = (iosPaths) => {
               const sha = /^[a-f0-9]{40}$/;
-              if (!sha.test(before) || !sha.test(after)) return false;
               const { execFileSync } = require("node:child_process");
               const git = (...args) => execFileSync("git", args);
-              // The API comparison is a cheap path filter. Prove the skip
-              // against the exact endpoint trees and complete manifest blobs.
-              git("fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", before);
-              const fields = git("diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none",
-                "-z", before, after, "--")
-                .toString("utf8").split("\0");
-              if (fields.pop() !== "" || fields.length === 0 || fields.length % 2 !== 0) return false;
+              const pr = context.eventName === "pull_request";
+              const after = pr ? context.sha : context.payload.after;
+              if (!sha.test(after)) return false;
+              let before = context.payload.before;
+              if (pr) {
+                // A rerun tests the original merge even if listFiles now
+                // describes a newer push. Use the merge's actual first parent.
+                const parents = git("show", "-s", "--format=%P", after).toString().trim().split(" ");
+                if (parents.length !== 2 || parents[1] !== context.payload.pull_request.head.sha) return false;
+                before = parents[0];
+              }
+              if (!sha.test(before)) return false;
+              if (!pr) git("fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", before);
               const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+              const fields = utf8.decode(git("diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none",
+                "-z", before, after, "--")).split("\0");
+              if (fields.pop() !== "" || fields.length === 0 || fields.length % 2 !== 0) return false;
+              if (iosPaths) {
+                // --no-renames exposes both sides of a move. Require exactly
+                // the paths classified as iOS-only, regardless of API order.
+                const ordinaryFile = /^:(?:100644 100644|000000 100644|100644 000000) [a-f0-9]{40} [a-f0-9]{40} [AMD]$/;
+                const remaining = new Set(iosPaths);
+                for (let i = 0; i < fields.length; i += 2) {
+                  if (!ordinaryFile.test(fields[i]) || !remaining.delete(fields[i + 1])) return false;
+                }
+                return remaining.size === 0;
+              }
               for (let i = 0; i < fields.length; i += 2) {
                 const path = fields[i + 1];
                 const edit = fields[i].match(/^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/);
@@ -162,6 +210,7 @@ jobs:
               if (main) {
                 let depsChanged = true;
                 let skipProduct = false;
+                let ios = true;
                 const before = context.payload.before;
                 const after = context.payload.after;
                 if (before && after && !/^0+$/.test(before)) {
@@ -172,21 +221,27 @@ jobs:
                       basehead: `${before}...${after}`,
                     });
                     const comparedFiles = comparison.data.files ?? [];
-                    if (comparedFiles.length > 0 && comparedFiles.length < 300) {
-                      depsChanged = comparedFiles.some((file) =>
-                        [file.filename, file.previous_filename].filter(Boolean).some(isDepsPath));
-                      if (!context.payload.forced && comparedFiles.every((file) =>
-                        file.status === "modified" && !file.previous_filename && isReleasePath(file.filename))) {
-                        skipProduct = isReleaseMetadataOnly(before, after);
+                    if (comparedFiles.length > 0 && comparedFiles.length < 300 && !comparedFiles.some(incompletePath)) {
+                      const paths = comparedFiles.flatMap(pathsOf);
+                      ios = context.payload.forced !== false || paths.some(isIosInput);
+                      depsChanged = paths.some(isDepsPath);
+                      const iosOnly = context.payload.forced === false && ios && !paths.some(needsWorkspace);
+                      const releaseOnly = !context.payload.forced && comparedFiles.every((file) =>
+                        file.status === "modified" && !file.previous_filename && isReleasePath(file.filename));
+                      if (iosOnly || releaseOnly) {
+                        skipProduct = verifySkip(iosOnly ? paths : undefined);
+                        ios = iosOnly || !skipProduct;
                         depsChanged = !skipProduct;
                       }
                     }
                   } catch {
                     depsChanged = true;
+                    ios = true;
                   }
                 }
+                core.setOutput("ios", String(ios));
                 core.setOutput("code_impacting", String(!skipProduct));
-                core.setOutput("docs_only", String(skipProduct));
+                core.setOutput("docs_only", String(skipProduct && !ios));
                 core.setOutput("full_platforms", "false");
                 core.setOutput("macos_native", String(!skipProduct));
                 core.setOutput("windows_native", String(!skipProduct));
@@ -197,9 +252,9 @@ jobs:
                 core.setOutput("a11y", String(!skipProduct));
                 core.setOutput("windows_e2e", "false");
                 core.setOutput("e2e_only", "false");
-                core.notice(skipProduct
-                  ? "Skipping product CI for a changelog or release version-only main push"
-                  : "Plan tests with native platform scoping for this main push");
+                core.notice(!skipProduct ? "Plan tests with native platform scoping for this main push"
+                  : ios ? "Verified iOS only. Running the iPhone check."
+                  : "Skipping product CI for a changelog or release version-only main push");
                 return;
               }
               fullCi(`Running full CI for ${context.eventName}`, false);
@@ -241,17 +296,13 @@ jobs:
             }
 
             const reportedCount = context.payload.pull_request.changed_files;
-            if (files.length === 0 || files.length !== reportedCount) {
+            if (files.length === 0 || files.length !== reportedCount || files.some(incompletePath)) {
               fullCi(
                 `changed-file list was incomplete (received ${files.length} of ${reportedCount})`,
               );
               return;
             }
 
-            const isNonProductPath = (path) =>
-              (path.startsWith("docs/") && path !== "docs/desktop-e2e-shard-durations.json")
-              || path.toLowerCase().endsWith(".md")
-              || path.startsWith(".agents/skills/");
             // Split macOS-only and Windows-only native paths so Windows-only
             // changes do not trigger macOS runners and vice versa. Shared
             // native paths (lockfile, mcp-ipc-relay, onboarding) trigger both.
@@ -288,10 +339,19 @@ jobs:
               || path.startsWith("apps/desktop/scripts/build-windows-job-launcher")
               || path.startsWith("scripts/ci/windows-");
             const testSidePath = /(?:^|\/)(?:__tests__|test-setup)\/|\.test\.[cm]?[jt]sx?$/;
-            const pathsOf = (file) => [file.filename, file.previous_filename].filter(Boolean);
-            const codeImpactingFile = files.find((file) =>
-              pathsOf(file).some((path) => !isNonProductPath(path)));
-            const skipFullCi = codeImpactingFile === undefined;
+            const ios = files.some((file) => pathsOf(file).some(isIosInput));
+            const codeImpactingFile = files.find((file) => pathsOf(file).some(needsWorkspace));
+            if (ios && !codeImpactingFile) {
+              try {
+                if (!verifySkip(files.flatMap(pathsOf))) {
+                  fullCi("The iOS-only file list does not match the tested PR merge.");
+                  return;
+                }
+              } catch {
+                fullCi("Could not verify the iOS-only diff against the tested PR merge.");
+                return;
+              }
+            }
 
             const macosPlatformFile = files.find((file) =>
               pathsOf(file).some((path) => !isNonProductPath(path) && isMacosPlatformPath(path)));
@@ -313,6 +373,8 @@ jobs:
             core.setOutput("windows_e2e", String(windowsE2e));
             core.setOutput("windows_native", String(windowsPlatformFile !== undefined || windowsE2e));
 
+            const desktopRequested = a11y || windowsE2e || labels.some((label) => label.name === "ci:windows-shutdown-diagnostics");
+            const skipFullCi = !codeImpactingFile && !(ios && desktopRequested);
             const e2eOnly = !skipFullCi && files.every((file) => pathsOf(file).every((path) =>
               isNonProductPath(path) || path.startsWith("apps/desktop/e2e/")));
             core.setOutput("e2e_only", String(e2eOnly));
@@ -321,19 +383,24 @@ jobs:
               || path.startsWith("apps/desktop/renderer-layout/") || testSidePath.test(path)));
             core.setOutput("e2e_needs_plan", String(e2eNeedsPlan));
 
+            core.setOutput("ios", String(ios));
             core.setOutput("plan_tests", String(!skipFullCi));
             core.setOutput("code_impacting", String(!skipFullCi));
-            core.setOutput("docs_only", String(skipFullCi));
+            core.setOutput("docs_only", String(skipFullCi && !ios));
             await core.summary
               .addHeading("Changed-file classification")
               .addTable([
                 [{data: "Classification", header: true}, {data: "Files", header: true}],
-                [skipFullCi ? "Documentation or agent skills only" : "Code impacting", String(files.length)],
+                [skipFullCi ? (ios ? "iOS only" : "Documentation or agent skills only") : "Code impacting", String(files.length)],
               ])
               .addRaw(
                 skipFullCi
-                  ? "Only `docs/**`, Markdown, or `.agents/skills/**` changed; expensive CI jobs are skipped."
-                  : `Product CI runs because \`${codeImpactingFile.filename}\` requires it. `
+                  ? (ios
+                    ? "iOS only. Running the iPhone check and skipping workspace jobs."
+                    : "Only documentation or agent skills changed. Product jobs are skipped.")
+                  : (codeImpactingFile
+                    ? `Product CI runs because \`${codeImpactingFile.filename}\` requires it. `
+                    : "A desktop CI label requested workspace checks alongside the iPhone check. ")
                     + (macosPlatformFile
                       ? `Native macOS checks run because \`${macosPlatformFile.filename}\` requires macOS coverage. `
                       : "")
@@ -380,6 +447,42 @@ jobs:
           node-version: "^24.22.1"
           cache-electron: "true"
           lookup-only: "true"
+
+  ios:
+    name: iPhone build and client tests
+    runs-on: macos-26
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+      - name: Lint the app and test scripts when workspace Lint is skipped
+        if: needs.changes.outputs.code_impacting == 'false'
+        run: |
+          pnpm lint:oxlint
+          pnpm lint:property-budget
+          pnpm lint:codex-storage
+      - name: Test the iOS client and signing settings
+        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs
+      - name: Bundle the standalone simulator fixture
+        run: >-
+          pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node
+          --format=cjs --outfile="$RUNNER_TEMP/connect-iphone.cjs"
+      - name: Select an Xcode with actool 26
+        id: xcode
+        uses: ./.github/actions/select-xcode-for-actool
+      - name: Build the unsigned iPhone app
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+        run: >-
+          xcodebuild -quiet -project apps/ios/PwrAgent.xcodeproj -scheme PwrAgent
+          -configuration Release -destination 'generic/platform=iOS'
+          -derivedDataPath "$RUNNER_TEMP/ios" CODE_SIGNING_ALLOWED=NO build
 
   lint:
     name: Lint
@@ -789,19 +892,30 @@ jobs:
     # in the step below rather than gating entry to the job.
     name: Test
     runs-on: ubuntu-latest
-    needs: [changes, pr-test-impact-plan, test, renderer-layout]
+    needs: [changes, pr-test-impact-plan, test, renderer-layout, ios]
     if: >-
       always() &&
-      needs.changes.outputs.code_impacting == 'true'
+      (needs.changes.outputs.code_impacting == 'true' || needs.changes.outputs.ios == 'true')
     timeout-minutes: 5
     steps:
-      - name: Require the renderer layout check and every selected Test lane
+      - name: Require every selected iPhone, renderer layout and unit check
         env:
+          IOS_REQUIRED: ${{ needs.changes.outputs.ios }}
+          IOS_RESULT: ${{ needs.ios.result }}
+          WORKSPACE_REQUIRED: ${{ needs.changes.outputs.code_impacting }}
           LAYOUT_RESULT: ${{ needs.renderer-layout.result }}
           UNIT_LINUX_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '' }}
           TEST_RESULT: ${{ needs.test.result }}
         run: |
           set -euo pipefail
+          if [[ "$IOS_REQUIRED" == "true" && "$IOS_RESULT" != "success" ]]; then
+            echo "::error::iPhone build and client tests did not succeed ($IOS_RESULT)."
+            exit 1
+          fi
+          if [[ "$WORKSPACE_REQUIRED" == "false" ]]; then
+            echo "iOS only. The iPhone build and client tests passed."
+            exit 0
+          fi
           # Mirror results into the summary so the checks page names the failure.
           status=0
           if [[ "$LAYOUT_RESULT" == "success" ]]; then

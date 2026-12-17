@@ -31,6 +31,10 @@ import { AutomationStore } from "../storage/automation-store";
 import { AutomationScheduler } from "../automations/automation-scheduler";
 import { DesktopAutomationService } from "../automations/desktop-automation-service";
 import { RuntimeLeaseManager } from "../runtime-lease-manager";
+import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import { SqliteDurableTurnRequestStore } from "../storage/durable-turn-request-store";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { createHash, randomUUID } from "node:crypto";
 import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
@@ -4999,6 +5003,85 @@ describe("sqlite write metrics", () => {
       scenario: "federated-child-archive-ungroup",
       writes,
     });
+  });
+
+  it("Connect dispatches a durable phone reply only once across retries and receipt reads", async () => {
+    const dispatch = vi.fn(async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }));
+    const service = new DurableTurnRequestService({
+      storage: new SqliteDurableTurnRequestStore(stateDb), ownerInstanceId: "owner", authorize: async () => {}, dispatch,
+    });
+    const request = { backend: "codex" as const, threadId: "a", input: [{ type: "text" as const, text: "hello" }] };
+    const clientRequest = { version: 1 as const, id: randomUUID(), createdAt: Date.now(), payloadHash: "" };
+    clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", { clientRequest, request })).digest("hex");
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let i = 0; i < 2; i++) {
+        expect((await service.submit("phone:device", { request, clientRequest })).state).toBe("dispatched");
+        expect((await service.get("phone:device", { backend: "codex", threadId: "a", id: clientRequest.id }))?.state).toBe("dispatched");
+      }
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expectSqliteWriteBudget({ scenario: "connect-phone-reply", note: "one text turn, one retry and two receipt reads", writes });
+  });
+
+  it("Connect budgets real restoration retries with a missing listener and a shared gateway", async () => {
+    const storage = await import("../federation/cloudflare-setup-storage");
+    const federation = await import("../federation/federation-runtime");
+    const validation = await import("../federation/cloudflare-security-validation");
+    const runtime = await import("../runtime-lease-manager");
+    const { getManagedConnect, disposeManagedConnect } = await import("../federation/connect-service");
+    const leases = new RuntimeLeaseManager({
+      instanceId: "connect-owner", processId: 1234, profileName: "default",
+      store: new AppRuntimeInstanceStore(stateDb),
+    });
+    leases.acquire("messaging");
+    const hostname = "test.example.com";
+    const gateway = { team: "team.cloudflareaccess.com", applicationId: "app", audience: "aud" };
+    const liteGateway = vi.fn<() => object | undefined>();
+    const mocks = [
+      vi.spyOn(runtime, "getRuntimeLeaseManager").mockReturnValue(leases),
+      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ liteGateway } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
+      vi.spyOn(storage, "requireSecureStorage").mockImplementation(() => {}),
+      vi.spyOn(storage, "loadConnectRegistration").mockResolvedValue({
+        host: randomUUID(), hostname, gateway, devices: [], privateKeyPem: "unused",
+      }),
+      vi.spyOn(storage, "saveConnectRegistration").mockResolvedValue(undefined),
+      vi.spyOn(storage, "loadCloudflareSetup").mockResolvedValue({
+        version: 1, hostname, accountId: "a", zoneId: "z", zoneName: "example.com", name: "test", listenPort: 1,
+        gate: "oauth", teamDomain: gateway.team, applicationId: "app", applicationAud: "aud", dnsId: "dns",
+        clients: [], verifier: { id: "id", label: "test", expiresAt: "", revoked: false, clientId: "id", clientSecret: "test" },
+      }),
+      vi.spyOn(validation, "validateCloudflareBoundary").mockRejectedValue(new Error("Tunnel starting")),
+    ];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const restore = async () => {
+      liteGateway.mockClear();
+      const service = getManagedConnect();
+      await service.run({ action: "restore" });
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(liteGateway).toHaveBeenCalledTimes(6);
+      expect(service.status.state).toBe("failed");
+      await disposeManagedConnect();
+    };
+    try {
+      const missing = await measureSqliteWrites(restore);
+      expectSqliteWriteBudget({
+        scenario: "connect-missing-gateway", note: "restore and five retries before the listener starts", writes: missing.writes,
+      });
+      const { writes } = await measureSqliteWrites(async () => {
+        leases.acquire("federation");
+        liteGateway.mockReturnValue({ securityProbes: {} });
+        await restore();
+        expect(leases.snapshot("federation").leaseHeld).toBe(true);
+        leases.release("federation");
+      });
+      expectSqliteWriteBudget({
+        scenario: "connect-profile-lease", note: "gateway start, Connect restore and five tunnel retries, gateway stop", writes,
+      });
+    } finally {
+      await disposeManagedConnect();
+      vi.useRealTimers();
+      for (const mock of mocks) mock.mockRestore();
+    }
   });
 
   it("holds runtime lease acquisition and release to its budget", async () => {

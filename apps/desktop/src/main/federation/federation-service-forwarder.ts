@@ -21,6 +21,9 @@ import {
   ServiceStreamBudget, ServiceStreamEndpoint, ServiceStreamScheduler, SERVICE_STREAM_FRAME_BYTES,
 } from "./federation-service-stream";
 
+type OpenTcp = (leaseId: string, port: number, receive: (bytes: Buffer) => Promise<void>, closed: () => void) =>
+  Promise<{ write(bytes: Uint8Array): Promise<void>; close(): Promise<void> } | undefined>;
+
 export type ServiceRpc = {
   request<T>(params: {
     method: string;
@@ -95,7 +98,7 @@ export class FederationServiceForwarder {
   }
 
   /** `streams: 2` asks the owner for windowed streams and falls back to v1 when refused. */
-  async connect(windowId: number, service: ThreadService, rpc: ServiceRpc, options: { streams?: 1 | 2 } = {}): Promise<ServiceForward> {
+  async connect(windowId: number, service: ThreadService, rpc: ServiceRpc, options: { streams?: 1 | 2; openTcp?: OpenTcp } = {}): Promise<ServiceForward> {
     const existing = this.list(windowId, service.ownerInstanceId, service).find((entry) => entry.service.serviceId === service.serviceId);
     if (existing?.localPort === 0) throw new Error("Service connection is already pending.");
     if (existing) return existing;
@@ -113,7 +116,7 @@ export class FederationServiceForwarder {
       socket.on("error", () => { /* pump owns the surfaced error and cleanup */ });
       if (forward.abort.signal.aborted || forward.sockets.size >= SERVICE_MAX_PEER_STREAMS) { socket.destroy(); return; }
       forward.sockets.add(socket);
-      void (forward.version === 2 ? this.pumpWindowed(forward, socket) : this.pump(forward, socket));
+      void this.startStream(forward, socket, options.openTcp);
     });
     try {
       // Do not abort this request locally: a late lease result must be explicitly
@@ -207,6 +210,45 @@ export class FederationServiceForwarder {
         signal: forward.abort.signal, singleFlightKey: `${METHODS.renew}:${forward.leaseId}` });
     } catch { this.cleanup(forward); }
     finally { forward.renewing = false; }
+  }
+
+  private async startStream(forward: Forward, socket: Socket, openTcp?: OpenTcp) {
+    const { leaseId, view } = forward;
+    if (openTcp && leaseId) {
+      try {
+        const stream = await openTcp(leaseId, view.service.port, async bytes => {
+          await writeServiceData(socket, bytes, false);
+          view.receivedBytes += bytes.length;
+          view.error = undefined;
+        }, () => socket.destroy());
+        if (stream) {
+          try {
+            if (socket.destroyed || forward.abort.signal.aborted) return;
+            for await (const chunk of socket) {
+              await stream.write(chunk);
+              view.sentBytes += chunk.length;
+            }
+          } finally {
+            forward.sockets.delete(socket);
+            socket.destroy();
+            await stream.close();
+          }
+          return;
+        }
+      } catch (error) {
+        if (!forward.abort.signal.aborted) view.error = error instanceof Error ? error.message : "Service connection failed.";
+        forward.sockets.delete(socket);
+        socket.destroy();
+        return;
+      }
+    }
+    // Only an unsupported carrier can hand the still-paused socket to v2/v1.
+    if (forward.abort.signal.aborted || socket.destroyed) {
+      forward.sockets.delete(socket);
+      return;
+    }
+    if (forward.version === 2) await this.pumpWindowed(forward, socket);
+    else await this.pump(forward, socket);
   }
 
   /** Windowed stream: frames flow as credit allows, with no exchange per chunk. */

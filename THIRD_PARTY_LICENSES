@@ -1170,6 +1170,7 @@ ISC
 - once@1.4.0 | https://github.com/isaacs/once
 - pixelmatch@8.0.0 | https://github.com/mapbox/pixelmatch
 - proc-log@7.0.0 | https://github.com/npm/proc-log
+- qrcode.react@4.2.0 | https://github.com/zpao/qrcode.react
 - semver@7.7.4 | https://github.com/npm/node-semver
 - semver@7.8.5 | https://github.com/npm/node-semver
 - setprototypeof@1.2.0 | https://github.com/wesleytodd/setprototypeof
@@ -1201,6 +1202,8 @@ MIT
 - @hono/node-server@2.1.7 | https://github.com/honojs/node-server
 - @iconify/types@2.0.0 | https://github.com/iconify/iconify
 - @iconify/utils@3.1.7 | https://github.com/iconify/iconify
+- @jitl/quickjs-ffi-types@0.32.0 | https://github.com/justjake/quickjs-emscripten
+- @jitl/quickjs-singlefile-mjs-release-sync@0.32.0 | https://github.com/justjake/quickjs-emscripten
 - @larksuiteoapi/node-sdk@1.77.0 | https://github.com/larksuite/node-sdk
 - @lezer/common@1.5.7 | https://code.haverbeke.berlin/lezer/common
 - @lezer/go@1.0.2 | https://code.haverbeke.berlin/lezer/go
@@ -1265,7 +1268,7 @@ MIT
 - @slack/logger@5.0.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/socket-mode@3.2.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/types@3.3.1 | https://github.com/slackapi/node-slack-sdk
-- @slack/web-api@8.6.0 | https://github.com/slackapi/node-slack-sdk
+- @slack/web-api@8.7.0 | https://github.com/slackapi/node-slack-sdk
 - @stablelib/base64@1.0.1 | https://github.com/StableLib/stablelib
 - @tiptap/core@3.35.2 | https://github.com/ueberdosis/tiptap
 - @tiptap/extension-blockquote@3.35.2 | https://github.com/ueberdosis/tiptap
@@ -1351,8 +1354,8 @@ MIT
 - @types/ws@8.18.2 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @upsetjs/venn.js@2.0.0 | https://github.com/upsetjs/venn.js
 - @vladfrangu/async_event_emitter@2.4.7 | https://github.com/vladfrangu/async_event_emitter
-- @xterm/addon-fit@0.12.0-beta.333 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
-- @xterm/addon-search@0.17.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
+- @xterm/addon-fit@0.12.0-beta.336 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
+- @xterm/addon-search@0.17.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
 - @xterm/addon-serialize@0.15.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
 - @xterm/addon-unicode11@0.10.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-unicode11
 - @xterm/addon-web-links@0.13.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links
@@ -1361,6 +1364,7 @@ MIT
 - @xterm/xterm@6.1.0-beta.340 | https://github.com/xtermjs/xterm.js
 - abort-controller@3.0.0 | https://github.com/mysticatea/abort-controller
 - accepts@2.0.0 | jshttp/accepts
+- acorn@8.19.0 | https://github.com/acornjs/acorn
 - agent-base@6.0.2 | https://github.com/TooTallNate/node-agent-base
 - agent-base@9.0.0 | https://github.com/TooTallNate/proxy-agents
 - aggregate-error@3.1.0 | sindresorhus/aggregate-error
@@ -1609,7 +1613,7 @@ MIT
 - node-addon-api@8.9.2 | https://github.com/nodejs/node-addon-api
 - node-emoji@2.2.0 | https://github.com/omnidan/node-emoji
 - node-fetch@2.7.0 | https://github.com/bitinn/node-fetch
-- node-pty@1.2.0-beta.15 | https://github.com/microsoft/node-pty
+- node-pty@1.2.0-beta.19 | https://github.com/microsoft/node-pty
 - object-assign@4.1.1 | sindresorhus/object-assign
 - object-inspect@1.13.4 | https://github.com/inspect-js/object-inspect
 - on-finished@2.4.1 | jshttp/on-finished
@@ -1656,6 +1660,7 @@ MIT
 - proxy-from-env@2.1.0 | https://github.com/Rob--W/proxy-from-env
 - pvtsutils@1.3.6 | https://github.com/PeculiarVentures/pvtsutils
 - pvutils@1.2.0 | https://github.com/PeculiarVentures/pvutils
+- quickjs-emscripten-core@0.32.0 | https://github.com/justjake/quickjs-emscripten
 - range-parser@1.3.0 | jshttp/range-parser
 - raw-body@3.0.2 | stream-utils/raw-body
 - react@19.3.1 | https://github.com/react/react
@@ -4145,6 +4150,93 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 
+@jitl/quickjs-ffi-types@0.32.0 (MIT)
+------------------------------------
+
+Applies to:
+- @jitl/quickjs-ffi-types@0.32.0 (MIT)
+- quickjs-emscripten-core@0.32.0 (MIT)
+
+Representative file: @jitl/quickjs-ffi-types@0.32.0/LICENSE
+
+The MIT License
+
+quickjs-emscripten copyright (c) 2019-2024 Jake Teton-Landis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@jitl/quickjs-singlefile-mjs-release-sync@0.32.0 (MIT)
+------------------------------------------------------
+
+Applies to:
+- @jitl/quickjs-singlefile-mjs-release-sync@0.32.0 (MIT)
+
+Representative file: @jitl/quickjs-singlefile-mjs-release-sync@0.32.0/LICENSE
+
+quickjs-emscripten:
+The MIT License
+
+quickjs-emscripten copyright (c) 2019-2024 Jake Teton-Landis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+quickjs:
+QuickJS Javascript Engine
+
+Copyright (c) 2017-2021 Fabrice Bellard
+Copyright (c) 2017-2021 Charlie Gordon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
 @larksuiteoapi/node-sdk@1.77.0 (MIT)
 ------------------------------------
 
@@ -5455,7 +5547,7 @@ Applies to:
 - @slack/logger@5.0.0 (MIT)
 - @slack/socket-mode@3.2.0 (MIT)
 - @slack/types@3.3.1 (MIT)
-- @slack/web-api@8.6.0 (MIT)
+- @slack/web-api@8.7.0 (MIT)
 
 Representative file: @slack/logger@5.0.0/LICENSE
 
@@ -5800,14 +5892,14 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
-@xterm/addon-fit@0.12.0-beta.333 (MIT)
+@xterm/addon-fit@0.12.0-beta.336 (MIT)
 --------------------------------------
 
 Applies to:
-- @xterm/addon-fit@0.12.0-beta.333 (MIT)
+- @xterm/addon-fit@0.12.0-beta.336 (MIT)
 - @xterm/addon-unicode11@0.10.0-beta.334 (MIT)
 
-Representative file: @xterm/addon-fit@0.12.0-beta.333/LICENSE
+Representative file: @xterm/addon-fit@0.12.0-beta.336/LICENSE
 
 Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -5829,14 +5921,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-@xterm/addon-search@0.17.0-beta.331 (MIT)
+@xterm/addon-search@0.17.0-beta.334 (MIT)
 -----------------------------------------
 
 Applies to:
-- @xterm/addon-search@0.17.0-beta.331 (MIT)
+- @xterm/addon-search@0.17.0-beta.334 (MIT)
 - @xterm/addon-web-links@0.13.0-beta.331 (MIT)
 
-Representative file: @xterm/addon-search@0.17.0-beta.331/LICENSE
+Representative file: @xterm/addon-search@0.17.0-beta.334/LICENSE
 
 Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -6043,6 +6135,36 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+acorn@8.19.0 (MIT)
+------------------
+
+Applies to:
+- acorn@8.19.0 (MIT)
+
+Representative file: acorn@8.19.0/LICENSE
+
+MIT License
+
+Copyright (C) 2012-2022 by various contributors (see AUTHORS)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 agent-base@6.0.2 (MIT)
 ----------------------
@@ -11526,13 +11648,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-node-pty@1.2.0-beta.15 (MIT)
+node-pty@1.2.0-beta.19 (MIT)
 ----------------------------
 
 Applies to:
-- node-pty@1.2.0-beta.15 (MIT)
+- node-pty@1.2.0-beta.19 (MIT)
 
-Representative file: node-pty@1.2.0-beta.15/LICENSE
+Representative file: node-pty@1.2.0-beta.19/LICENSE
 
 Copyright (c) 2012-2015, Christopher Jeffrey (https://github.com/chjj/)
 
@@ -12585,6 +12707,33 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+qrcode.react@4.2.0 (ISC)
+------------------------
+
+Applies to:
+- qrcode.react@4.2.0 (ISC)
+
+Representative file: qrcode.react@4.2.0/LICENSE
+
+ISC License
+
+Copyright (c) 2015, Paul O’Shannessy
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+This product bundles QR Code Generator, which is available under a
+"MIT" license. For details, see src/third-party/qrcodegen.
 
 qs@6.16.1 (BSD-3-Clause)
 ------------------------

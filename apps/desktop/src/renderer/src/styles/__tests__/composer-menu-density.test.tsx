@@ -35,9 +35,13 @@ function rowMetrics(row: HTMLElement) {
   return Object.fromEntries(DENSITY_PROPERTIES.map((property) => [property, style.getPropertyValue(property)]));
 }
 
-function threadOptionsRowMetrics() {
+function threadOptionsRowMetrics(offsets?: { row: string; text: string }) {
   const menu = document.createElement("div");
   menu.className = THREAD_OPTIONS_MENU;
+  if (offsets) {
+    menu.style.setProperty("--menu-row-offset", offsets.row);
+    menu.style.setProperty("--menu-text-offset", offsets.text);
+  }
   const row = document.createElement("button");
   row.className = "composer-dropdown__option";
   row.textContent = "Agent thread";
@@ -63,12 +67,16 @@ afterEach(() => {
 describe("composer menu density", () => {
   it("gives the ⋮ menu 28px rows with an inset ring", () => {
     expect(threadOptionsRowMetrics()).toMatchObject({
-      // The operator's menu text size moves these by its offsets; at the
-      // default size the offsets are 0px and the rows are 28px, 13px, 16px.
-      "min-height": "calc(28px + var(--menu-row-offset))",
-      "font-size": "calc(13px + var(--menu-text-offset))",
-      "line-height": "calc(16px + var(--menu-text-offset))",
+      "min-height": "28px",
+      "font-size": "13px",
+      "line-height": "16px",
       "outline-offset": "-2px",
+    });
+    // Operator-controlled offsets must still change each computed metric.
+    expect(threadOptionsRowMetrics({ row: "4px", text: "2px" })).toMatchObject({
+      "min-height": "32px",
+      "font-size": "15px",
+      "line-height": "18px",
     });
   });
 

@@ -1,0 +1,782 @@
+{
+  "positive": [
+    {
+      "name": "ClientInit",
+      "hex": "a60103025820000000000000000000000000000000000000000000000000000000000000000003582000000000000000000000000000000000000000000000000000000000000000000419010005a4010102020a010b01061840",
+      "expected": {
+        "version": 3,
+        "ephemeral": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "nonce": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "offeredFeatures": {
+          "uint64": "256"
+        },
+        "offeredProfiles": {
+          "map": [
+            [
+              1,
+              1
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              10,
+              1
+            ],
+            [
+              11,
+              1
+            ]
+          ]
+        },
+        "requestedScopes": {
+          "uint64": "64"
+        }
+      }
+    },
+    {
+      "name": "SESSION_ROLE.client",
+      "hex": "a201010200",
+      "expected": {
+        "role": 1,
+        "receiveScopes": {
+          "uint64": "0"
+        }
+      }
+    },
+    {
+      "name": "collection.read.codex",
+      "hex": "a3010102a3016565786163740267636f6d7061637403a20161740265636f64657805a20161740265636f646578",
+      "expected": {
+        "collectionId": 1,
+        "scope": {
+          "kind": "exact",
+          "projection": "compact",
+          "selector": {
+            "threadId": "t",
+            "backend": "codex"
+          }
+        },
+        "anchor": {
+          "threadId": "t",
+          "backend": "codex"
+        }
+      }
+    },
+    {
+      "name": "collection.read.claude",
+      "hex": "a3010102a3016565786163740267636f6d7061637403a20161740266636c6175646505a20161740266636c61756465",
+      "expected": {
+        "collectionId": 1,
+        "scope": {
+          "kind": "exact",
+          "projection": "compact",
+          "selector": {
+            "threadId": "t",
+            "backend": "claude"
+          }
+        },
+        "anchor": {
+          "threadId": "t",
+          "backend": "claude"
+        }
+      }
+    },
+    {
+      "name": "collection.Delta",
+      "hex": "a70104025820000000000000000000000000000000000000000000000000000000000000000003a20107020104582000000000000000000000000000000000000000000000000000000000000000000550000000000000000000000000000000000681820100081affffffff",
+      "expected": {
+        "kind": 4,
+        "collectionRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "1"
+          }
+        },
+        "rangeRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "baselineToken": {
+          "bytes": "00000000000000000000000000000000"
+        },
+        "ops": [
+          [
+            1,
+            0
+          ]
+        ],
+        "totalHint": 4294967295
+      }
+    },
+    {
+      "name": "collection.Delta.zero",
+      "hex": "a70104025820000000000000000000000000000000000000000000000000000000000000000003a201070201045820000000000000000000000000000000000000000000000000000000000000000005500000000000000000000000000000000006818201000800",
+      "expected": {
+        "kind": 4,
+        "collectionRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "1"
+          }
+        },
+        "rangeRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "baselineToken": {
+          "bytes": "00000000000000000000000000000000"
+        },
+        "ops": [
+          [
+            1,
+            0
+          ]
+        ],
+        "totalHint": 0
+      }
+    },
+    {
+      "name": "collection.RangeUnchanged",
+      "hex": "a50102025820000000000000000000000000000000000000000000000000000000000000000003a2010702090458200000000000000000000000000000000000000000000000000000000000000000074109",
+      "expected": {
+        "kind": 2,
+        "collectionRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        },
+        "rangeRev": {
+          "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "nextCursor": {
+          "bytes": "09"
+        }
+      }
+    },
+    {
+      "name": "thread.describe",
+      "hex": "a201a20161740265636f64657802f5",
+      "expected": {
+        "thread": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "viewOnly": true
+      }
+    },
+    {
+      "name": "thread.detail",
+      "hex": "a301a20161740265636f64657802a40161740600078008a003a201070209",
+      "expected": {
+        "thread": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "header": {
+          "threadId": "t",
+          "workspaceCount": 0,
+          "inline": [],
+          "manifest": {
+            "map": []
+          }
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        }
+      }
+    },
+    {
+      "name": "thread.history",
+      "hex": "a301a20161740265636f646578020a03617a",
+      "expected": {
+        "thread": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "limit": 10,
+        "beforeTurnId": "z"
+      }
+    },
+    {
+      "name": "thread.history.interiorGap",
+      "hex": "a30181a301647475726e0282a50161690269617373697374616e740361610465636f6465780500a50161690269617373697374616e740361610465636f646578050a030103410304a201070209",
+      "expected": {
+        "turns": [
+          {
+            "turnId": "turn",
+            "items": [
+              {
+                "itemId": "i",
+                "role": "assistant",
+                "content": "a",
+                "origin": "codex",
+                "offset": 0
+              },
+              {
+                "itemId": "i",
+                "role": "assistant",
+                "content": "a",
+                "origin": "codex",
+                "offset": 10
+              }
+            ],
+            "gapAfterOffset": 1
+          }
+        ],
+        "gapCursor": {
+          "bytes": "03"
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        }
+      }
+    },
+    {
+      "name": "thread.history.gapRequest",
+      "hex": "a301a20161740265636f6465780201044103",
+      "expected": {
+        "thread": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "limit": 1,
+        "gapCursor": {
+          "bytes": "03"
+        }
+      }
+    },
+    {
+      "name": "command.dispatch.turn.start",
+      "hex": "a8016a7475726e2e737461727402616f0361720401055820fc8c1bbf9afa8e49631d60cd91d8c8122837af8ca6f69985e16772482eee30ed06a20161740265636f64657807a30162476f0281a8016166025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06616f07190384086a74687265616446696c6503657175657565086e70686f6e653a6465766963652d6b",
+      "expected": {
+        "owner": "o",
+        "requestId": "r",
+        "createdAtMs": {
+          "uint64": "1"
+        },
+        "payloadHash": {
+          "bytes": "fc8c1bbf9afa8e49631d60cd91d8c8122837af8ca6f69985e16772482eee30ed"
+        },
+        "callerScope": "phone:device-k",
+        "tag": "turn.start",
+        "target": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "typedInput": {
+          "input": "Go",
+          "resources": [
+            {
+              "length": {
+                "uint64": "0"
+              },
+              "name": "notes.txt",
+              "mediaType": "text/plain",
+              "purpose": "threadFile",
+              "digest": {
+                "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              "transferId": "f",
+              "owner": "o",
+              "lifetime": {
+                "uint64": "900"
+              }
+            }
+          ],
+          "queuePolicy": "queue"
+        }
+      }
+    },
+    {
+      "name": "command.receipt",
+      "hex": "a5016a7475726e2e737461727402616f03617204a20161740265636f646578056e70686f6e653a6465766963652d6b",
+      "expected": {
+        "tag": "turn.start",
+        "owner": "o",
+        "requestId": "r",
+        "target": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "callerScope": "phone:device-k"
+      }
+    },
+    {
+      "name": "command.receipt.uncertain",
+      "hex": "ab01617202616f035820fc8c1bbf9afa8e49631d60cd91d8c8122837af8ca6f69985e16772482eee30ed0469756e6365727461696e05020603071a240c84020861710b6a7475726e2e73746172740ca20161740265636f6465780da201070209",
+      "expected": {
+        "requestId": "r",
+        "owner": "o",
+        "payloadHash": {
+          "bytes": "fc8c1bbf9afa8e49631d60cd91d8c8122837af8ca6f69985e16772482eee30ed"
+        },
+        "state": "uncertain",
+        "acceptedAtMs": {
+          "uint64": "2"
+        },
+        "updatedAtMs": {
+          "uint64": "3"
+        },
+        "expiresAtMs": {
+          "uint64": "604800002"
+        },
+        "queueEntryId": "q",
+        "tag": "turn.start",
+        "target": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        }
+      }
+    },
+    {
+      "name": "command.dispatch.turn.steer",
+      "hex": "a8016a7475726e2e737465657202616f036172040105582069313bf9d275448de8bd97bb52388e883dedf78c1687110ef3eb045c8e2e95a306a20161740265636f64657807a3016453746f7003647475726e04646e6f6e65086e70686f6e653a6465766963652d6b",
+      "expected": {
+        "owner": "o",
+        "requestId": "r",
+        "createdAtMs": {
+          "uint64": "1"
+        },
+        "payloadHash": {
+          "bytes": "69313bf9d275448de8bd97bb52388e883dedf78c1687110ef3eb045c8e2e95a3"
+        },
+        "callerScope": "phone:device-k",
+        "tag": "turn.steer",
+        "target": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "typedInput": {
+          "input": "Stop",
+          "expectedTurnId": "turn",
+          "fallback": "none"
+        }
+      }
+    },
+    {
+      "name": "command.dispatch.git.squashMerge",
+      "hex": "a8016f6769742e7371756173684d6572676502616f036172040105582083df13ef1d975c7d514cc4e751ccaa975c15b9dd7d40bbe778836ab904ff981e06a20163702f72020707a30161680261620366737175617368086e70686f6e653a6465766963652d6b",
+      "expected": {
+        "owner": "o",
+        "requestId": "r",
+        "createdAtMs": {
+          "uint64": "1"
+        },
+        "payloadHash": {
+          "bytes": "83df13ef1d975c7d514cc4e751ccaa975c15b9dd7d40bbe778836ab904ff981e"
+        },
+        "callerScope": "phone:device-k",
+        "tag": "git.squashMerge",
+        "target": {
+          "repository": "p/r",
+          "pr": 7
+        },
+        "typedInput": {
+          "expectedHead": "h",
+          "expectedBase": "b",
+          "strategy": "squash"
+        }
+      }
+    },
+    {
+      "name": "command.dispatch.pty.open",
+      "hex": "a801687074792e6f70656e02616f03617204010558206c8c6f2ccbf8aa45e559a6e499a2383d9dc70d7ea14fe0cc4aaa23682da35ece06a101616f07a2011850021818086e70686f6e653a6465766963652d6b",
+      "expected": {
+        "owner": "o",
+        "requestId": "r",
+        "createdAtMs": {
+          "uint64": "1"
+        },
+        "payloadHash": {
+          "bytes": "6c8c6f2ccbf8aa45e559a6e499a2383d9dc70d7ea14fe0cc4aaa23682da35ece"
+        },
+        "callerScope": "phone:device-k",
+        "tag": "pty.open",
+        "target": {
+          "owner": "o"
+        },
+        "typedInput": {
+          "columns": 80,
+          "rows": 24
+        }
+      }
+    },
+    {
+      "name": "resource.prepare",
+      "hex": "a8016675706c6f6164025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06190384076a74687265616446696c6508a2016674687265616402a20161740265636f646578",
+      "expected": {
+        "direction": "upload",
+        "length": {
+          "uint64": "0"
+        },
+        "name": "notes.txt",
+        "mediaType": "text/plain",
+        "purpose": "threadFile",
+        "digest": {
+          "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "requestedLifetime": {
+          "uint64": "900"
+        },
+        "target": {
+          "kind": "thread",
+          "thread": {
+            "threadId": "t",
+            "backend": "codex"
+          }
+        }
+      }
+    },
+    {
+      "name": "resource.prepare.project",
+      "hex": "a40168646f776e6c6f6164026866696c6550756c6c03a2016770726f6a65637402617004a101696e6f7465732e747874",
+      "expected": {
+        "direction": "download",
+        "purpose": "filePull",
+        "target": {
+          "kind": "project",
+          "projectKey": "p"
+        },
+        "selector": {
+          "path": "notes.txt"
+        }
+      }
+    },
+    {
+      "name": "search.content.project",
+      "hex": "a301a2016770726f6a6563740261700261710301",
+      "expected": {
+        "scope": {
+          "kind": "project",
+          "projectKey": "p"
+        },
+        "query": "q",
+        "limit": 1
+      }
+    },
+    {
+      "name": "search.content.thread",
+      "hex": "a301a2016674687265616402a2016770726f6a6563740261700261710301",
+      "expected": {
+        "scope": {
+          "kind": "thread",
+          "thread": {
+            "threadId": "project",
+            "backend": "p"
+          }
+        },
+        "query": "q",
+        "limit": 1
+      }
+    },
+    {
+      "name": "resource.commit",
+      "hex": "a101a8016166025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06616f07190384086a74687265616446696c65",
+      "expected": {
+        "ref": {
+          "length": {
+            "uint64": "0"
+          },
+          "name": "notes.txt",
+          "mediaType": "text/plain",
+          "purpose": "threadFile",
+          "digest": {
+            "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "transferId": "f",
+          "owner": "o",
+          "lifetime": {
+            "uint64": "900"
+          }
+        }
+      }
+    },
+    {
+      "name": "ResourceRef",
+      "hex": "a8016166025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06616f07190384086a74687265616446696c65",
+      "expected": {
+        "length": {
+          "uint64": "0"
+        },
+        "name": "notes.txt",
+        "mediaType": "text/plain",
+        "purpose": "threadFile",
+        "digest": {
+          "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "transferId": "f",
+        "owner": "o",
+        "lifetime": {
+          "uint64": "900"
+        }
+      }
+    },
+    {
+      "name": "events.subscribe",
+      "hex": "a40101026367697403a101616404a201070209",
+      "expected": {
+        "subId": 1,
+        "topic": "git",
+        "scope": {
+          "dirId": "d"
+        },
+        "resume": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        }
+      }
+    },
+    {
+      "name": "events.subscribe.resume",
+      "hex": "a40101026367697403a101616404a20107020a",
+      "expected": {
+        "subId": 1,
+        "topic": "git",
+        "scope": {
+          "dirId": "d"
+        },
+        "resume": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "10"
+          }
+        }
+      }
+    },
+    {
+      "name": "events.subscribe.ack",
+      "hex": "a2010102a20107020a",
+      "expected": {
+        "subId": 1,
+        "current": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "10"
+          }
+        }
+      }
+    },
+    {
+      "name": "events.subscribe.snapshot",
+      "hex": "a201a801616402622f6406000700080009010a020b500000000000000000000000000000000002a201070209",
+      "expected": {
+        "typedState": {
+          "dirId": "d",
+          "path": "/d",
+          "gitFlags": 0,
+          "ahead": 0,
+          "behind": 0,
+          "branchCount": 1,
+          "commitCount": 2,
+          "gitRev": {
+            "bytes": "00000000000000000000000000000000"
+          }
+        },
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        }
+      }
+    },
+    {
+      "name": "events.subscribe.update",
+      "hex": "a501010209030a0481a801616402622f6406000700080009010a020b50000000000000000000000000000000000607",
+      "expected": {
+        "subId": 1,
+        "epoch": {
+          "uint64": "7"
+        },
+        "baseSeq": {
+          "uint64": "9"
+        },
+        "newSeq": {
+          "uint64": "10"
+        },
+        "events": [
+          {
+            "dirId": "d",
+            "path": "/d",
+            "gitFlags": 0,
+            "ahead": 0,
+            "behind": 0,
+            "branchCount": 1,
+            "commitCount": 2,
+            "gitRev": {
+              "bytes": "00000000000000000000000000000000"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "events.subscribe.gap",
+      "hex": "a50101020b030c0481a801616402622f6406000700080009010a020b50000000000000000000000000000000000607",
+      "expected": {
+        "subId": 1,
+        "epoch": {
+          "uint64": "7"
+        },
+        "baseSeq": {
+          "uint64": "11"
+        },
+        "newSeq": {
+          "uint64": "12"
+        },
+        "events": [
+          {
+            "dirId": "d",
+            "path": "/d",
+            "gitFlags": 0,
+            "ahead": 0,
+            "behind": 0,
+            "branchCount": 1,
+            "commitCount": 2,
+            "gitRev": {
+              "bytes": "00000000000000000000000000000000"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "events.subscribe.reset",
+      "hex": "a3010102a20108020a03190401",
+      "expected": {
+        "subId": 1,
+        "current": {
+          "epoch": {
+            "uint64": "8"
+          },
+          "seq": {
+            "uint64": "10"
+          }
+        },
+        "reasonCode": 1025
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "missingNative",
+      "schema": "ClientInit",
+      "hex": "a60103025820000000000000000000000000000000000000000000000000000000000000000003582000000000000000000000000000000000000000000000000000000000000000000418a805a4010102020a010b01061840",
+      "error": 258
+    },
+    {
+      "name": "unknownKey",
+      "schema": "SESSION_ROLE.client",
+      "hex": "a3010102000300",
+      "error": 1028
+    },
+    {
+      "name": "duplicateKey",
+      "schema": "SESSION_ROLE.client",
+      "hex": "a3010101010200",
+      "error": 257
+    },
+    {
+      "name": "unsupportedScope",
+      "schema": "collection.read.codex",
+      "hex": "a3010102a30165626f6775730267636f6d7061637403a20161740265636f64657805a20161740265636f646578",
+      "error": 1028
+    },
+    {
+      "name": "scalarCursor",
+      "schema": "events.subscribe.ack",
+      "hex": "a20101020a",
+      "error": 1028
+    },
+    {
+      "name": "overflow",
+      "schema": "collection.Delta",
+      "hex": "a70104025820000000000000000000000000000000000000000000000000000000000000000003a20107020104582000000000000000000000000000000000000000000000000000000000000000000550000000000000000000000000000000000681820100081b0000000100000000",
+      "error": 1028
+    },
+    {
+      "name": "clientReceive",
+      "schema": "SESSION_ROLE.client",
+      "hex": "a201010201",
+      "error": 514
+    },
+    {
+      "name": "forbiddenDirection",
+      "method": "thread.describe",
+      "role": 3,
+      "grants": 1,
+      "profiles": [
+        [
+          2,
+          1
+        ]
+      ],
+      "features": 256,
+      "hex": "a201a20161740265636f64657802f5",
+      "error": 514
+    },
+    {
+      "name": "missingGrant",
+      "method": "thread.describe",
+      "role": 1,
+      "grants": 0,
+      "profiles": [
+        [
+          2,
+          1
+        ]
+      ],
+      "features": 256,
+      "hex": "a201a20161740265636f64657802f5",
+      "error": 514
+    }
+  ]
+}

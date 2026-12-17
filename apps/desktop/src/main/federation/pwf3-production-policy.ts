@@ -10,6 +10,7 @@ import { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
+const applicationLanes = [2, 3, 4, 5];
 const ceiling = 1n | 2n | 16n | 64n | 128n | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
@@ -43,13 +44,18 @@ export class ProductionPolicy {
   approval?: Pick<PairingPolicy, "approve" | "consumeCode">;
 
   get gatewayReady() {
-    return !!this.approval && [2, 3, 4, 5].every(lane => this.handlers.has(lane));
+    return !!this.approval && applicationLanes.every(lane => this.handlers.has(lane));
   }
 
-  attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0]) {
+  assertApplicationLanesAvailable() {
+    if (applicationLanes.some(lane => this.handlers.has(lane))) throw new Error("Lane already registered");
+  }
+
+  attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0],
+    forward?: Parameters<typeof realtimeBridge>[1]) {
     if (this.handlers.has(4) || this.handlers.has(5)) throw new Error("Streams already attached");
     const blobs = new BlobBridge(open);
-    const removeIo = this.registerPwf3LaneHandler(4, realtimeBridge(deliver));
+    const removeIo = this.registerPwf3LaneHandler(4, realtimeBridge(deliver, forward));
     const removeBlob = this.registerPwf3LaneHandler(5, blobs.handle);
     return { blobs, dispose() { removeIo(); removeBlob(); } };
   }
@@ -153,7 +159,7 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 40n, profiles: new Map([[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
+      features: 168n, profiles: new Map([[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
       now: () => performance.now(),
       pins,
       subscribePins: listener => {

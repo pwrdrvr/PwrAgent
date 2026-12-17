@@ -1,3 +1,4 @@
+import { SidebarModelCatalog } from "../DaybreakIndicator";
 import type { ThreadPlacementActionOptions, ThreadPlacementUndoEntry, ThreadPlacementUndoKind } from "../../lib/useThreadActionUndo";
 import {
   getSubthreadProjectIdentity,
@@ -2457,12 +2458,15 @@ function SidebarContent(props: SidebarProps) {
     return () => window.clearTimeout(timeoutId);
   }, [copiedRuntimeValue]);
 
-  const threadBackends = (thread: NavigationThreadSummary): readonly BackendSummary[] => {
+  const threadBackends = useCallback((thread: NavigationThreadSummary): readonly BackendSummary[] => {
     const target = thread.federation?.ref.target;
     return target?.scope === "remote" && target.instanceId !== federationTarget?.instanceId
       ? props.remoteBackends?.get(target.instanceId) ?? []
       : props.backends;
-  };
+  }, [props.backends, props.remoteBackends, federationTarget?.instanceId]);
+  const sidebarModels = useCallback((thread: NavigationThreadSummary) =>
+    threadBackends(thread).find((backend) => backend.kind === "codex" && backend.available)?.launchpadOptions?.models,
+  [threadBackends]);
 
   const canRenameThread = (thread: NavigationThreadSummary): boolean =>
     threadBackends(thread).some(
@@ -4645,6 +4649,7 @@ function SidebarContent(props: SidebarProps) {
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderSidebarLayout() {
     return (
+      <SidebarModelCatalog.Provider value={sidebarModels}>
       <ListLeavingContext.Provider value={leavingStore}>
       <aside
         ref={sidebarRef}
@@ -6549,6 +6554,7 @@ function SidebarContent(props: SidebarProps) {
 
       </aside>
       </ListLeavingContext.Provider>
+      </SidebarModelCatalog.Provider>
     );
   }
 

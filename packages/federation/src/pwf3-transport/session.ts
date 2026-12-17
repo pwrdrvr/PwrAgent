@@ -1,7 +1,7 @@
-import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_REKEY_RECORDS, Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
-import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { collectionRule } from "../pwf3-navigation/policy";
 import { Credit, flow, Mux, protocol, unwrap } from "./mux";
 
@@ -13,9 +13,20 @@ export interface Port {
   close(code: E): void;
 }
 
+// Only transport metadata crosses this boundary. No payload or endpoint identifiers.
+export interface FrameObserver {
+  selected(method: string): void;
+  sent(lane: number, frameType: number, bytes: number, method?: string): void;
+  received(lane: number, frameType: number, bytes: number, error?: E): void;
+}
+
 export interface Options extends crypto.Negotiation {
   identity: crypto.Identity;
+  /** Enable only on a dedicated reader endpoint with an owner-side handler. */
+  transcriptPages?: boolean;
+  liteReplies?: boolean;
   pins(): readonly crypto.Pin[];
+  observePairing?: (peer: crypto.Peer) => void;
   now(): number;
   ready?(session: Session): void;
   handle(frame: Pwf3Frame, signal: AbortSignal, session: Session): Promise<void>;
@@ -41,17 +52,23 @@ function uint(value: DetCbor | undefined) {
 }
 
 const methods = new Map<string, readonly [bigint, number, number]>([
+  ["relay.pty", [64n, 1, 1]],
+  ["relay.tcp", [128n, 1, 1]],
+  ["relay.collection.read", [1n, 1, 1]],
   ["collection.read", [1n, 1, 1]],
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
+  ["thread.readPage", [2n, 2, 1]],
+  ["thread.reply", [7n, 2, 1]],
+  ["thread.receipt", [7n, 2, 1]],
   ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
 ]);
 
 function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   const base = typeof method === "string" ? methods.get(method) : undefined;
-  if (!base || !(params instanceof Map) || (method !== "collection.read" && method !== "collection.subscribe")) return base;
+  if (!base || !(params instanceof Map) || (method !== "relay.collection.read" && method !== "collection.read" && method !== "collection.subscribe")) return base;
   const collection = collectionRule(params.get(1));
   return collection ? [collection[0], collection[1], 1] as const : base;
 }
@@ -59,7 +76,7 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
 const blobScope = 512n;
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
-  if (lane === 4) return frameType <= 2 ? 64n : 128n;
+  if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
   if (lane === 5) return blobScope;
   return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
 }
@@ -68,7 +85,7 @@ function budget(frame: Pwf3Frame, elapsed: number) {
   const map = body(frame);
   const left = uint(map.get(2)) - Math.ceil(elapsed);
   map.set(2, Math.max(left, 0));
-  return { left, frame: { ...frame, payload: encodeCbor(map) } };
+  return { left, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
 }
 
 export class Session {
@@ -81,11 +98,16 @@ export class Session {
   private txEpoch = 0;
   private rxEpoch = 0;
   private expected = 0n;
-  private partial = Buffer.alloc(0);
+  private partial?: { parts: Buffer[]; remaining: number };
   private readonly codec = { zstd: false };
   private mux = new Mux(this.codec);
   private lastRequestId = 0;
   private allocatedId = 0;
+  private observer?: FrameObserver;
+
+  observeFrames(observer: FrameObserver) {
+    this.observer = observer;
+  }
 
   allocateRpcId() {
     const next = Math.max(this.lastRequestId, this.allocatedId) + 1;
@@ -96,6 +118,7 @@ export class Session {
   private deliveries = new Map<string, Promise<void>>();
   private inbound = new Credit();
   private writing = false;
+  private flushScheduled = false;
   private pending = 0;
   private paused = false;
   private closed?: E;
@@ -130,6 +153,11 @@ export class Session {
   get blobSignal(): AbortSignal {
     if (this.closed || !(this.scopes & blobScope)) return AbortSignal.abort();
     return this.dataSignal(blobScope);
+  }
+
+  streamSignal(scope: bigint) {
+    if (this.closed || !(this.scopes & scope)) return AbortSignal.abort();
+    return this.dataSignal(scope);
   }
 
   private dataSignal(scope: bigint) {
@@ -193,6 +221,7 @@ export class Session {
       rpc.remove();
       this.dispatchError(id, code);
     }
+    this.partial = undefined;
     this.deliveries.clear();
     this.port.close(code);
   }
@@ -209,6 +238,7 @@ export class Session {
     } else if (this.server) {
       const result = this.server.complete({
         finish: crypto.decodeClientFinish(bytes).auth, pins: this.options.pins(),
+        observePairing: this.options.observePairing,
       });
       this.keys = result;
       if (result.grantRenewRequired) this.mux.push(control(10, result.scopes), this.options.now());
@@ -242,11 +272,16 @@ export class Session {
     signal.throwIfAborted();
     if (this.closed || !this.tx || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
+    this.observer?.selected(methods.has(method) ? method : "other");
     const payload = fields(method, remaining, params);
     this.lastRequestId = streamId;
     const cancel = () => {
       this.pendingRpc.get(streamId)?.remove();
-      if (this.mux.cancelQueued(streamId)) return;
+      if (this.mux.cancelQueued(streamId)) {
+        // Removing a blocked request can expose a smaller same-ID reply.
+        this.scheduleFlush();
+        return;
+      }
       this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
     };
     const timer = setTimeout(() => {
@@ -321,7 +356,11 @@ export class Session {
   }
 
   private scheduleFlush() {
+    // A burst of cancellations and the writer completion share one mux check.
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
     queueMicrotask(() => {
+      this.flushScheduled = false;
       try {
         this.flush();
       } catch (error) {
@@ -336,6 +375,7 @@ export class Session {
     if (!item) return;
     const { frame } = item;
     let bytes = item.bytes;
+    let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
       const updated = budget(frame, this.options.now() - item.queued);
       if (updated.left <= 0) {
@@ -345,6 +385,7 @@ export class Session {
         return;
       }
       bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
+      method = typeof updated.method === "string" && methods.has(updated.method) ? updated.method : "other";
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
     this.writing = true;
@@ -357,12 +398,14 @@ export class Session {
       if (sealed.length === 2) this.txEpoch = next;
       records.push(...sealed);
     }
+    const size = bytes.length;
     const write = () => {
       if (this.closed) return;
       const record = records.shift();
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
+        this.observer?.sent(frame.lane, frame.frameType, size, method);
         item.complete?.(true);
         this.scheduleFlush();
       }
@@ -379,22 +422,42 @@ export class Session {
       const part = this.rx.receive(bytes);
       this.expected++;
       // The count-based rotation can land between consecutive fragments.
-      if (this.partial.length && this.expected === (1n << 24n) + 1n) {
+      if (this.partial && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
         const update = unwrap(Pwf3Codec.decode(part, this.codec));
         if (update.lane !== 1 || update.frameType !== 7) throw protocol;
         return this.onControl(update);
       }
-      const data = this.partial.length ? Buffer.concat([this.partial, part]) : part;
-      const header = unwrap(Pwf3Codec.decodeHeader(data, this.codec));
-      if (data.length < header.payloadLen + 16) {
-        if (part.length !== 65535) throw protocol;
-        this.partial = Buffer.from(data);
-        return;
+      // Retain the decrypted records and copy each byte once at completion.
+      let data = part;
+      if (this.partial) {
+        this.partial.remaining -= part.length;
+        if (this.partial.remaining < 0) throw protocol;
+        this.partial.parts.push(part);
+        if (this.partial.remaining > 0) {
+          if (part.length !== 65535) throw protocol;
+          return;
+        }
+        data = Buffer.concat(this.partial.parts);
+        this.partial = undefined;
+      } else {
+        const header = unwrap(Pwf3Codec.decodeHeader(part, this.codec));
+        const remaining = header.payloadLen + 16 - part.length;
+        if (remaining > 0) {
+          if (part.length !== 65535) throw protocol;
+          this.partial = { parts: [part], remaining };
+          return;
+        }
       }
-      this.partial = Buffer.alloc(0);
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (frame.lane === 1) this.onControl(frame);
-      else this.deliver(frame, data.length);
+      else {
+        if (this.observer) {
+          const error = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
+          this.observer.received(frame.lane, frame.frameType, data.length,
+            error && (error.ok ? error.value.code : E.ERR_PROTOCOL_VIOLATION));
+        }
+        this.deliver(frame, data.length);
+      }
     } catch (error) {
       this.close(error === flow ? flow : protocol);
     }
@@ -428,6 +491,8 @@ export class Session {
       case 10:
         if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
         this.narrow(BigInt(first));
+        // Dropping a blocked request can expose a reply on the same stream ID.
+        this.scheduleFlush();
         break;
       case 9:
         this.close();
@@ -461,8 +526,11 @@ export class Session {
       this.paused = true;
       this.port.pause();
     }
+    // Each peer allocates its own RPC IDs. A request can wait for an ACK
+    // on our same-numbered call. Keep its handler off the reply queue,
+    // where stream items and the terminal response must stay ordered.
+    const key = lane === 2 && frame.frameType === 1 ? "request/" + streamId : lane + "/" + streamId;
     // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
-    const key = lane + "/" + streamId;
     const cancel = lane === 2 && frame.frameType === 4;
     const previous = cancel ? undefined : this.deliveries.get(key);
     const run = () => this.closed ? undefined : this.dispatch(frame);
@@ -504,7 +572,9 @@ export class Session {
     const envelope = body(frame);
     const method = envelope.get(1);
     const rule = rpcRule(method, envelope.get(3));
-    if (!rule || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
+    if (!rule || (method === "thread.readPage" && !this.options.transcriptPages)
+      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.liteReplies)
+      || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }
     if (rule[0] & 1n && !this.profiles?.get(1)) {

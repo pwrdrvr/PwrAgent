@@ -146,7 +146,7 @@ it("preserves four foreground tokens when a queued merge offer reaches admission
   const hold = Promise.withResolvers<void>();
   const saturated = Promise.withResolvers<void>();
   const now = Date.parse("2026-11-27T13:00:00Z");
-  const budget = new PrStatusTokenBucket();
+  const budget = new PrStatusTokenBucket({ capacity: 20 });
   for (let spent = 0; spent < 12; spent++) budget.tryTake(now);
   const sent: string[] = [];
   const ci = new ForgeCiClient({

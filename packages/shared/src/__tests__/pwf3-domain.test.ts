@@ -10,7 +10,7 @@ it("fixes flag positions and bounds lazy collections", () => {
   expectTypeOf<keyof ThreadIndexRow>().toEqualTypeOf<
     "threadId" | "parentThreadId" | "rootThreadId" | "title" | "statusFlags" | "providerKind"
     | "attentionRank" | "updatedAtMs" | "primaryRepoKey" | "linkedRepoCount" | "unreadCount"
-    | "pendingRequestCount" | "prBadge" | "queueDepth" | "linkOriginId" | "rowRev"
+    | "pendingRequestCount" | "prBadge" | "queueDepth" | "linkOriginId" | "rowRev" | "backendId"
   >();
   expectTypeOf<keyof WorkspaceGitSummary>().toEqualTypeOf<
     "dirId" | "path" | "repoKey" | "headBranch" | "headShaShort" | "gitFlags"

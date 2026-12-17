@@ -148,18 +148,84 @@ it("recovers accepted work after shutdown before terminal delivery without re-di
         await driving;
       });
       expect(store.savings().read(0, Date.now(), 1)[0]).toMatchObject({ units: 0, runId: run.id });
+      const pending = store.runs(actor, run.id);
       const [recovered] = store.recover(() => false);
       const dispatch = vi.fn();
       await engine(store, dispatch).drive(recovered!);
       expect(dispatch).not.toHaveBeenCalled();
       const cost = await live(new SqliteOverlayStore(db));
       expect(store.savings().read(0, Date.now(), 1)[0]).toMatchObject({ units: 0, measuredMicros: cost });
+      expect(pending.steps).toMatchObject([{ status: "running", accounting: [{ turn: target, units: 0 }] }]);
+      const recoveredReceipt = store.runs(actor, run.id);
+      expect(recoveredReceipt.spend?.measured).toBe(cost);
+      expect(recoveredReceipt.steps).toMatchObject([{
+        status: "failed", accounting: [{ turn: target, units: 0, measuredMicros: cost, tokens: 500100 }],
+      }]);
       expectSqliteWriteBudget({ scenario: "savings-accepted", note: "One workflow dispatch and durable turn admission before shutdown", writes });
     });
   } finally {
     vi.unstubAllEnvs();
   }
 });
+
+it("reads a run and its steps at one revision while another owner closes the run", () =>
+  fixture(async (db, store) => {
+    store.publish(graph);
+    const owner = engine(store, async () => { owner.suspend(); });
+    const run = owner.create(graph, {}, actor);
+    await owner.drive(run);
+    const other = StateDb.open(db.raw.name);
+    const peer = new WorkflowGraphStore(other, path.join(path.dirname(db.raw.name), "graphs"), []);
+    const prepare = db.raw.prepare.bind(db.raw);
+    let closed = false;
+    const queries = vi.spyOn(db.raw, "prepare").mockImplementation(sql => {
+      if (!closed && sql.includes("FROM workflow_graph_steps")) {
+        closed = peer.failActive(run.id, run.revision, "persistence_failed");
+      }
+      return prepare(sql);
+    });
+    try {
+      const snapshot = store.runs(actor, run.id);
+      expect(closed).toBe(true);
+      expect(snapshot.runs[0]?.status).toBe("running");
+      expect(snapshot.steps?.[0]?.status).toBe(snapshot.runs[0]?.status);
+      expect(store.runs(actor, run.id).steps?.[0]?.status).toBe("failed");
+    } finally {
+      queries.mockRestore();
+      other.close();
+    }
+  }));
+
+it("bounds run and pinned definition reads independently of unrelated history", () =>
+  fixture(async (db, store) => {
+    store.publish(graph);
+    const run = engine(store, async () => ({})).create(graph, {}, actor);
+    const addRun = db.raw.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
+      SELECT ?, scope, owner, revision, active, json_set(summary, '$.slug', 'other'), checkpoint
+      FROM workflow_graph_runs WHERE id = ?`);
+    const addVersion = db.raw.prepare(`INSERT INTO workflow_graph_versions (slug, version, id, file)
+      SELECT slug, ?, id, file FROM workflow_graph_versions WHERE slug = ? AND version = 1`);
+    let visits = 0;
+    db.raw.function("visit", () => ++visits);
+    const prepare = db.raw.prepare.bind(db.raw);
+    const queries = vi.spyOn(db.raw, "prepare").mockImplementation(sql =>
+      prepare(/^\s*SELECT[\s\S]*FROM workflow_graph_(runs|versions)\b/.test(sql)
+        ? sql.replace("WHERE ", "WHERE visit() AND ") : sql));
+    try {
+      for (let i = 0; i < 16; i++) {
+        addRun.run("other-" + i, run.id);
+        addVersion.run(i + 2, graph.slug);
+      }
+      expect(store.runs(actor, run.id, graph.slug).runs[0]?.id).toBe(run.id);
+      expect(store.runs(actor, undefined, graph.slug).runs.map(r => r.id)).toEqual([run.id]);
+      expect(store.get(graph.slug, graph.version)).toEqual(graph);
+      expect(visits).toBe(3);
+      expect(store.runs(actor, run.id, "other").runs).toEqual([]);
+      expect(store.runs({ ...actor, threadId: "other" }, run.id).runs).toEqual([]);
+    } finally {
+      queries.mockRestore();
+    }
+  }));
 
 it("ignores late price revisions for work completed outside the seven-day window", () => fixture(async (db, store) => {
   db.raw.prepare(`INSERT INTO automations
@@ -249,4 +315,22 @@ it("uses a median of completed priced live turns for the local calibration refer
   } finally {
     worker.mockRestore();
   }
+}));
+
+it("shows just the admitted turns of an interrupted fan-out in numeric order", () => fixture(async (_, store) => {
+  const batch: WorkflowGraph = {
+    ...graph, inputs: { items: "array" }, limits: { ...graph.limits, maxStepsPerRun: 12 },
+    nodes: [{ id: "review", type: "foreach", timeoutMs: 30000, items: "input.items", concurrency: 1, failure: "fail",
+      action: { type: "tool", name: "start_review", args: { position: "$item" } } }],
+  };
+  store.publish(batch);
+  const owner = engine(store, async (_, args, __, accept) => {
+    if (args.position === 2 || args.position === 10) accept({ ...target, turnId: String(args.position) });
+    if (args.position === 10) owner.suspend();
+    return {};
+  });
+  const run = owner.create(batch, { items: Array.from({ length: 11 }, (_, i) => i) }, actor);
+  await owner.drive(run);
+  const receipt = store.runs(actor, run.id);
+  expect(receipt.steps?.[0]?.accounting?.map(r => r.turn?.turnId)).toEqual(["2", "10"]);
 }));

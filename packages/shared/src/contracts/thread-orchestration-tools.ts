@@ -107,6 +107,7 @@ export const HANDOFF_TASK_MESSAGING_ATTACHMENT_MODES = [
 ] as const;
 
 export type HandoffTaskToolArgs = {
+  modelOptions?: import("./backend").ModelOptionSelections;
   task: string;
   title?: string;
   context?: string;

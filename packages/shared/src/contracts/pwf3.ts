@@ -2,6 +2,7 @@ export const PWF3_MAGIC = 0x50574633;
 export const PWF3_VERSION = 3;
 export const PWF3_HEADER_BYTES = 16;
 export const PWF3_PRE_AUTH_BYTES = 4096;
+export const PWF3_REKEY_RECORDS = 2 ** 24;
 
 export const Pwf3Lane = {
   Control: 1,
@@ -52,6 +53,7 @@ export const Pwf3FrameType = {
     TCP_OPEN: 0x03,
     TCP_DATA: 0x04,
     TCP_CLOSE: 0x05,
+    PTY_RESET: 0x06,
   },
   BulkBlob: {
     BLOB_OPEN: 0x01,
@@ -70,6 +72,7 @@ export const Pwf3CoreFeature = {
   CORE_PQ_MLKEM768: 16n,
   CORE_RPC_CANCEL: 32n,
   CORE_BULK_RESUME: 64n,
+  CORE_STREAM_RELAY: 128n,
 } as const;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
@@ -190,6 +193,11 @@ export interface CollectionRead {
   resume_seq?: bigint;
 }
 
+export function unsupportedInventoryScope({ collection_id: id, scope_params }: CollectionRead) {
+  return scope_params !== null && (id === Pwf3CollectionId.THREAD_LIST
+    || id === Pwf3CollectionId.PROJECT_DIRS || id === Pwf3CollectionId.PEER_DIRECTORY);
+}
+
 export type DeltaOp<T> =
   | { kind: "Keep"; prior_idx: number }
   | { kind: "Insert"; item: T };
@@ -200,6 +208,7 @@ interface WindowMetadata {
 }
 
 interface PageMetadata extends WindowMetadata {
+  total_hint?: number;
   baseline_token: Uint8Array;
   string_table?: readonly string[];
 }
@@ -210,6 +219,6 @@ export type CollectionResponse<T = DetCbor> = {
 } & (
   | { kind: "Unchanged" }
   | ({ kind: "RangeUnchanged" } & WindowMetadata)
-  | ({ kind: "Page"; items: readonly T[]; total_hint?: number } & PageMetadata)
+  | ({ kind: "Page"; items: readonly T[] } & PageMetadata)
   | ({ kind: "Delta"; ops: readonly DeltaOp<T>[] } & PageMetadata)
 );

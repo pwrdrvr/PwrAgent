@@ -1,4 +1,4 @@
-import { dial as dialPwf3 } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "./pwf3-application";
@@ -754,6 +754,13 @@ import { FederationConnectionFailureLog } from "./federation-connection-failure-
 import { federationLocalNetworkFailureHint, federationLocalNetworkNotice } from "./federation-local-network";
 
 const log = getMainLogger("pwragent:federation-runtime");
+
+// Unlike an expired grant, a rejected access token can refresh on the next dial.
+class CloudflareAccessTokenRejectedError extends Error {
+  constructor(readonly statusCode: 401 | 403, cause: unknown) {
+    super(`Cloudflare rejected the sign-in access token (HTTP ${statusCode})`, { cause });
+  }
+}
 
 export class FederationNavigationUpgradeRequiredError extends Error {
   readonly code = "navigation_upgrade_required";
@@ -1965,6 +1972,9 @@ export class DesktopFederationRuntime {
   private gatewayCapabilities?: FederationCapability[];
   private gatewayCheckoutV2 = false;
   private readonly legacyLinks = new Map<string, FederationGatewayConnection>();
+  // A signed legacy offer permits one trial. Only a verified PWF3 session
+  // makes its proof durable and prohibits future legacy reconnects.
+  private pendingGatewayMigration?: string;
   private migrationFailed = false;
   private carrierStartupFailed = false;
 
@@ -1996,6 +2006,8 @@ export class DesktopFederationRuntime {
     options: Parameters<typeof connectFederationClient>[0],
     epoch: number,
     generation: number,
+    securePairing: boolean,
+    onVerified?: () => void,
   ) {
     const carrier = this.activeCarrier();
     if (!carrier?.adaptClient) return;
@@ -2010,7 +2022,13 @@ export class DesktopFederationRuntime {
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
       ...carrier, endpoint: options.url, pin, identity, ready: undefined,
-      securePairing: this.configuredEndpoints.some(url => /^(https|wss):/i.test(url)),
+      headers: options.headers,
+      clientCertificate: options.clientCertificate,
+      clientPrivateKey: options.clientPrivateKey,
+      createSocket: options.createSocket,
+      securePairing: securePairing
+        || !this.configuredEndpointUrls.has(options.url)
+        || !/^(http|ws):/i.test(options.url),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
     }, controller.signal);
@@ -2021,6 +2039,7 @@ export class DesktopFederationRuntime {
       return;
     }
     try {
+      onVerified?.();
       const client = carrier.adaptClient(session, {
         onEnvelope: options.onEnvelope, onEnvelopeTransfer: options.onEnvelopeTransfer,
       });
@@ -2047,7 +2066,20 @@ export class DesktopFederationRuntime {
   private listenUrl?: string;
   private gatewayUrl?: string;
   private gatewayInstanceId?: FederationInstanceId;
-  private configuredEndpoints: string[] = [];
+  private endpointList: readonly string[] = [];
+  private configuredEndpointUrls = new Set<string>();
+
+  private get configuredEndpoints() {
+    return this.endpointList;
+  }
+
+  private set configuredEndpoints(endpoints: readonly string[]) {
+    // Keep exact membership independent of attempt ordering. A full failed
+    // walk must not rescan the list to check every plain route.
+    this.endpointList = endpoints;
+    this.configuredEndpointUrls = new Set(endpoints);
+  }
+
   private readonly endpointStatuses = new Map<
     string,
     Omit<FederationEndpointStatus, "url">
@@ -2283,7 +2315,7 @@ export class DesktopFederationRuntime {
   private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
   private readonly cloudflareJwtVerifier = new CloudflareAccessJwtVerifier();
   private readonly cloudflareVerificationTargetCache =
-    new CloudflareAccessVerificationTargetCache();
+    new CloudflareAccessVerificationTargetCache({ warn: message => log.warn(message) });
   private pairingSessions?: FederationPairingSessions;
   private cloudflareSignInRequiredEndpoint?: string;
   private cloudflareSignInPending = false;
@@ -2754,6 +2786,7 @@ export class DesktopFederationRuntime {
     this.pwf3Session = undefined;
     this.legacyLinks.clear();
     this.gatewayCheckoutV2 = false;
+    this.pendingGatewayMigration = undefined;
     this.migrationFailed = false;
     this.application?.dispose();
     this.application = undefined;
@@ -2918,6 +2951,12 @@ export class DesktopFederationRuntime {
     } else if ((await loadCloudflareSetup())?.dnsId) {
       await this.cloudflareGateway.start();
     }
+  }
+
+  liteGateway(listenPort: number) {
+    if (this.stopping || this.loopbackListenPort() !== listenPort
+      || getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) return undefined;
+    return this.server;
   }
 
   cloudflareSecurityProbes(listenPort: number) {
@@ -3450,6 +3489,7 @@ export class DesktopFederationRuntime {
     );
     // The gateway's assignment belongs to the pairing being forgotten.
     clearGatewayAssignedMemberRole();
+    this.pendingGatewayMigration = undefined;
     state.write("gatewayPwf3Migration", "");
     state.write("gatewayInstanceId", "");
     state.write("gatewayPublicKey", "");
@@ -3983,6 +4023,7 @@ export class DesktopFederationRuntime {
     const state = desktopFederationState;
     // A new pairing starts with no assignment; the gateway states its own.
     clearGatewayAssignedMemberRole();
+    this.pendingGatewayMigration = undefined;
     state.write("gatewayPwf3Migration", "");
     state.write("gatewayInstanceId", payload.gatewayInstanceId);
     state.write("gatewayPublicKey", payload.gatewayPublicKeyPem);
@@ -4640,7 +4681,11 @@ export class DesktopFederationRuntime {
       // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
       const streams = this.viewerCapabilitiesFor(instanceId, remotePeer)
         .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
-      const forward = await this.serviceForwarder.connect(windowId, service, rpc, { streams });
+      const forward = await this.serviceForwarder.connect(windowId, service, rpc, {
+        streams,
+        openTcp: streams === 2 ? async (lease, port, receive, closed) =>
+          this.application?.tryTcp(instanceId, lease, port, receive, closed) : undefined,
+      });
       try { assertViewing(); }
       catch (error) { this.serviceForwarder.disconnect(windowId, forward.forwardId); throw error; }
     }
@@ -4849,7 +4894,7 @@ export class DesktopFederationRuntime {
   }
 
   async readPwf3Collection(target: FederationRemoteTarget, request: CollectionRead) {
-    const navigation = this.application?.navigation(target.instanceId);
+    const navigation = this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
     if (!navigation) {
       const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
         ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
@@ -6208,6 +6253,14 @@ export class DesktopFederationRuntime {
     this.releaseWorktreeTerminalOwner = registerWorktreeTerminalOwner(this.ptyService);
     registerFederationPtyHandlers({
       router, service: this.ptyService,
+      snapshotRaw: async (via, peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal session");
+        return this.application.openRaw(peer, request, via);
+      },
+      openRelayed: async (via, peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal relay");
+        return this.application.openRaw(peer, request, via);
+      },
       openRaw: async (peer, request) => {
         if (!this.application) throw new Error("No PWF3 terminal session");
         return this.application.openRaw(peer, request);
@@ -6313,6 +6366,29 @@ export class DesktopFederationRuntime {
             },
           };
           this.application = bindApplication(this.pwf3Policy, carrier, {
+            routing: {
+              local: localInstanceId,
+              revoked: id => this.isPeerLocallyRevoked(id),
+              next: id => {
+                if (this.navigationPeer(id)?.status !== "connected") return;
+                return router.getConnection(id) ? id : this.nextHopPeerId(id);
+              },
+              source: (id, via, required) => {
+                if (!router.getConnection(via)?.capabilities.includes("gateway_relay")) return;
+                if (id !== via && !this.authenticatesRelayedOrigin(id, via)) return;
+                const peer = this.navigationPeer(id);
+                if (peer?.status !== "connected") return;
+                const stored = this.safeGetStoredPeer(id);
+                if (stored?.status === "disabled" || stored?.status === "rejected") return;
+                const advertised = peer.remembered.capabilities;
+                if (required) {
+                  return advertised.includes(required) && (!stored || stored.capabilities.includes(required))
+                    ? [required] : undefined;
+                }
+                const granted = stored && new Set(stored.capabilities);
+                return advertised.filter(cap => !granted || granted.has(cap));
+              },
+            },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
             resourceCheckoutProtocol: (id, upstream) => {
               if (upstream) return this.gatewayCheckoutV2 ? 2 : undefined;
@@ -6327,8 +6403,8 @@ export class DesktopFederationRuntime {
               }
               return undefined;
             },
-            commit: async (sourcePeerId, envelope) => {
-              const result = await router.routeEnvelope({ sourcePeerId, envelope });
+            commit: async (sourcePeerId, envelope, forwardBlob) => {
+              const result = await router.routeEnvelope({ sourcePeerId, envelope, forwardBlob });
               if (result.status === "rejected") throw new Error(result.message);
             },
             connected: connection => this.registerGatewayConnection(connection),
@@ -6400,14 +6476,15 @@ export class DesktopFederationRuntime {
           const cfg = getDesktopSettingsService().readFederationConfig();
           if (cfg.cloudflareGatewayEnabled === false) return false;
           const target = await this.cloudflareVerificationTargetCache.resolve();
-          if (!target) {
-            return false;
-          }
-          return await this.cloudflareJwtVerifier.verify({
+          if (!target) return undefined;
+          const verified = await this.cloudflareJwtVerifier.verify({
             token,
             expectedAud: target.applicationAud,
             teamDomain: target.teamDomain,
           });
+          // JWKS resolution can overlap a setup change. A stale verdict
+          // cannot authorize ingress or invalidate the client's OAuth grant.
+          return this.cloudflareVerificationTargetCache.isCurrent(target) ? verified : undefined;
         },
         store: this.store(),
         noiseStatic,
@@ -6575,6 +6652,7 @@ export class DesktopFederationRuntime {
         if (
           error instanceof CloudflareSignInRequiredError
           || error instanceof CloudflareAccessRefusedError
+          || error instanceof CloudflareAccessTokenRejectedError
         ) {
           cloudflareRefusal = error;
           continue;
@@ -6625,9 +6703,9 @@ export class DesktopFederationRuntime {
     const keyPair = await getDesktopSettingsService()
       .getOrCreateFederationIdentityKeyPair();
     const settingsService = getDesktopSettingsService();
-    const config = this.readRuntimeConfig();
-    const cloudflareCredentials =
-      await settingsService.resolveFederationCloudflareCredentials();
+    // Read current scalar settings per attempt. The walker already owns
+    // the normalized endpoints, so avoid projecting both lists again.
+    const config = settingsService.readFederationConfig();
     const sshEndpoint = isFederationSshEndpointUrl(gatewayUrl)
       ? parseFederationSshEndpoint(gatewayUrl)
       : undefined;
@@ -6661,6 +6739,10 @@ export class DesktopFederationRuntime {
         withheldCredentials: true,
       });
     }
+    const cloudflareCredentials: Awaited<ReturnType<typeof settingsService.resolveFederationCloudflareCredentials>> =
+      cloudflareMtlsEnabled || cloudflareAccessEnabled
+        ? await settingsService.resolveFederationCloudflareCredentials()
+        : {};
     if (
       cloudflareMtlsEnabled &&
       (!cloudflareCredentials.clientCertificate ||
@@ -6725,20 +6807,20 @@ export class DesktopFederationRuntime {
       publicKeyPem: keyPair.publicKeyPem,
       capabilities: DEFAULT_CAPABILITIES.filter(
         (capability) =>
-          (config.compressionEnabled || capability !== "transport_brotli")
+          (config.compressionEnabled !== false || capability !== "transport_brotli")
           && (!this.localHostInfo?.outpost || this.localHostInfo.outpost.selfUpdateSupported === true || capability !== OUTPOST_SELF_UPDATE_CAPABILITY),
       ),
       inviteToken: pendingInviteToken || undefined,
       label:
         this.instanceLabel ||
-        config.instanceLabel ||
+        config.instanceLabel?.trim() ||
         defaultInstanceLabel(),
       // Advertise which profile this instance runs so peers can tell
       // several enrollments of the same machine apart in their UI.
       profileName: desktopFederationState.read("profileName") || undefined,
       // Always a string: present-but-empty clears the gateway's stored
       // notes when the operator erases theirs (absent means "old client").
-      notes: this.instanceNotes ?? config.instanceNotes,
+      notes: this.instanceNotes ?? config.instanceNotes?.trim() ?? "",
       host: this.localHostInfo,
       receiverPermissions: this.receiverPermissions(),
       // All client traffic rides this one socket, so the counters land
@@ -6873,22 +6955,72 @@ export class DesktopFederationRuntime {
         void this.receiveEnvelope(envelope, gatewayInstanceId);
       },
     };
-    const eligible = !pendingInviteToken && !sshEndpoint && !cloudflareMtlsEnabled
-      && !cloudflareAccessEnabled && !cloudflareSignInEnabled;
+    const eligible = !pendingInviteToken;
     const production = this.productionCarrier;
     const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
-    const protocolMode = this.protocolMode();
+    const { protocolMode = DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT, gatewayUrl: pairingUrl } =
+      settingsService.readFederationConfig();
     const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
       ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
-    const migrated = savedMigration ? restoreGatewayMigration(savedMigration,
+    const trial = canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
+    const proof = savedMigration || trial;
+    const migrated = proof ? restoreGatewayMigration(proof,
       gatewayPin(gatewayInstanceId, gatewayPublicKeyPem), gatewayPublicKeyPem, options.peerInstanceId) : undefined;
+    // Use the invite's primary URL, never its auto-discovered LAN hints.
+    // Older proofs lack this flag. Without a scalar, use their primary route.
+    // For a new migration without an invite URL, record the authenticated
+    // legacy link that actually offered the proof, not a failed candidate.
+    const pairingRoute = pairingUrl?.trim() || (migrated ? this.configuredEndpoints[0] : undefined);
+    const securePairing = migrated?.securePairing ?? /^(https|wss):/i.test(pairingRoute || gatewayUrl);
+    if (securePairing && !sshEndpoint && /^(http|ws):/i.test(gatewayUrl)) {
+      throw new Error("Secure federation pairing requires TLS or SSH");
+    }
     if (production && this.migrationFailed) throw new Error("Unexpected federation auth response (migration failed)");
-    if (canMigrate) options.capabilities = [...options.capabilities, "pwf3_ready_v1"];
+    if (canMigrate && !trial) options.capabilities = [...options.capabilities, "pwf3_ready_v1"];
     this.gatewayCapabilities = migrated?.capabilities;
     this.gatewayCheckoutV2 = migrated?.checkoutV2 ?? false;
-    const preferred = eligible && (!production || migrated)
-      ? await this.connectPwf3(options, noticeEpoch, connectionGeneration)
-      : undefined;
+    const handleDialFailure = async (error: unknown): Promise<never> => {
+      // PWF3 exposes the HTTP status. Legacy ws reports it in the message.
+      const status = error instanceof Error && "statusCode" in error ? error.statusCode
+        : error instanceof Error ? Number(/^Unexpected server response: (40[13])$/.exec(error.message)?.[1]) : undefined;
+      // Origin setup failures cannot be repaired by refreshing the user's grant.
+      if (status === 503) throw error;
+      const tokenRejected = cloudflareSignIn && (status === 401 || status === 403);
+      if (tokenRejected) {
+        await cloudflareSignIn.invalidateAccessToken(gatewayUrl).catch(() => undefined);
+      }
+      if ((cloudflareAccessEnabled || cloudflareMtlsEnabled) && status === 403) {
+        throw new CloudflareAccessRefusedError(new URL(gatewayUrl).host);
+      }
+      if (tokenRejected) throw new CloudflareAccessTokenRejectedError(status, error);
+      throw sshFailure.error ?? (error instanceof Error ? error : new Error(String(error)));
+    };
+    let verified = false;
+    const confirmMigration = () => {
+      if (!trial) return;
+      verified = true;
+      if (this.pendingGatewayMigration !== trial) throw new Error("PWF3 migration superseded");
+      try {
+        desktopFederationState.write("gatewayPwf3Migration", trial);
+        this.pendingGatewayMigration = undefined;
+      } catch (error) {
+        // Never take the fallback path after a successful handshake.
+        this.migrationFailed = true;
+        throw error;
+      }
+    };
+    let preferred;
+    try {
+      if (eligible && (!production || migrated)) {
+        preferred = await this.connectPwf3(options, noticeEpoch, connectionGeneration, securePairing, confirmMigration);
+      }
+    } catch (error) {
+      // Only an explicit carrier outage permits legacy during a trial.
+      // Propagate TLS, pin and authentication errors, including unknown ones.
+      if (!trial || verified || !(error instanceof Pwf3CarrierUnavailableError)) {
+        return handleDialFailure(error);
+      }
+    }
     if (this.stopping || this.walkEpoch !== noticeEpoch || connectionGeneration !== this.connectionGeneration) {
       preferred?.session.close();
       return;
@@ -6901,45 +7033,30 @@ export class DesktopFederationRuntime {
         options.onClose?.();
       });
     }
-    if (eligible && migrated && !preferred) {
+    if (trial && !preferred) {
+      if (this.pendingGatewayMigration !== trial) return;
+      this.gatewayCapabilities = undefined;
+      this.gatewayCheckoutV2 = false;
+      log.warn("First PWF3 handshake unavailable. Reconnecting over pinned legacy federation.");
+    }
+    if (eligible && savedMigration && !preferred) {
       // An absent v3 route cannot downgrade this endpoint. The endpoint
       // walker can still try another configured route under the same pin.
       throw new Error("PWF3 carrier unavailable on this endpoint");
     }
-    const client = preferred?.client ?? await connectFederationClient(options).catch(async (error: unknown) => {
-      // Access refused a token that looked fresh here — revoked, or cut short
-      // by a policy change. Drop it so the next attempt refreshes, and let the
-      // refresh decide whether this person still gets in.
-      if (
-        cloudflareSignIn
-        && error instanceof Error
-        && /Unexpected server response: 40[13]/.test(error.message)
-      ) {
-        await cloudflareSignIn.invalidateAccessToken(gatewayUrl).catch(() => undefined);
-      }
-      // The edge answered and refused the service token or certificate this
-      // client presented. "Unreachable" would send the operator after the
-      // network; the credential is what a new setup file has to replace.
-      if (
-        (cloudflareAccessEnabled || cloudflareMtlsEnabled)
-        && error instanceof Error
-        && /Unexpected server response: 403/.test(error.message)
-      ) {
-        throw new CloudflareAccessRefusedError(new URL(gatewayUrl).host);
-      }
-      throw (
-        sshFailure.error
-        ?? (error instanceof Error ? error : new Error(String(error)))
-      );
-    });
+    const client = preferred?.client ?? await connectFederationClient(options).catch(handleDialFailure);
     clientSession.id = client.sessionId;
     if (
       this.stopping ||
       connectionGeneration !== this.connectionGeneration
+      || (trial && !preferred && this.pendingGatewayMigration !== trial)
     ) {
       client.close();
       return;
     }
+    // A failed legacy fallback must leave the trial for the next endpoint
+    // in this walk, including the gateway that originally offered it.
+    if (trial && !preferred) this.pendingGatewayMigration = undefined;
     this.installEgressPolicy(client);
     const replacingGateway = this.router?.getConnection(gatewayInstanceId) !== undefined;
     this.client = client;
@@ -7001,7 +7118,7 @@ export class DesktopFederationRuntime {
     // Replayed subscriptions require the authenticated router connection and
     // restored local subscription state before any queued envelope is handled.
     client.startReceiving();
-    if (!preferred && canMigrate && client.capabilities.includes("pwf3_ready_v1")) {
+    if (!preferred && !trial && canMigrate && client.capabilities.includes("pwf3_ready_v1")) {
       const current = () => this.client === client && !this.stopping && connectionGeneration === this.connectionGeneration
         && desktopFederationState.read("gatewayInstanceId") === gatewayInstanceId
         && desktopFederationState.read("gatewayPublicKey") === gatewayPublicKeyPem
@@ -7019,8 +7136,9 @@ export class DesktopFederationRuntime {
         const migration: GatewayMigration = {
           sessionId: client.sessionId, proof: result, capabilities: client.capabilities,
           checkoutV2: client.resourceCheckoutProtocol === 2,
+          securePairing,
         };
-        desktopFederationState.write("gatewayPwf3Migration", JSON.stringify(migration));
+        this.pendingGatewayMigration = JSON.stringify(migration);
         replacingLegacyWithPwf3 = true;
       } catch {
         if (!current()) return;
@@ -7122,7 +7240,9 @@ export class DesktopFederationRuntime {
           this.accessRefreshTimer = undefined;
           if (!current()) return;
           void signIn.accessToken(gatewayUrl).then(
-            () => this.scheduleAccessRefresh(signIn, gatewayUrl, client, connectionGeneration),
+            () => {
+              if (current()) this.scheduleAccessRefresh(signIn, gatewayUrl, client, connectionGeneration);
+            },
             (error: unknown) => {
               if (!current()) return;
               if (error instanceof CloudflareSignInRequiredError) {

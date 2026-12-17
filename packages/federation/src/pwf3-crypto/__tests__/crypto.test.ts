@@ -441,3 +441,37 @@ it("rejects out-of-range profiles even when the server selects none", () => {
   }
   client.cancel();
 });
+
+it("binds both native KEM flights within the pre-auth budget and rejects any downgrade", () => {
+  for (const change of ["none", "replace key", "strip key", "alter ciphertext", "strip ciphertext"]) {
+    const client = crypto.initiate(viewer, offer, host);
+    expect(client.init.pq).toHaveLength(1184);
+    const wire = crypto.encodeClientInit(client.init);
+    expect(wire.length).toBeLessThan(4096);
+    const init = crypto.decodeClientInit(wire);
+    if (change === "strip key") delete init.pq;
+    if (change === "replace key") {
+      const other = crypto.initiate(viewer, offer, host);
+      init.pq = other.init.pq;
+      other.cancel();
+    }
+    const server = crypto.respond(host, init, selection);
+    const bytes = crypto.encodeServerAccept(server.reply);
+    expect(bytes.length).toBeLessThan(4096);
+    const reply = crypto.decodeServerAccept(bytes);
+    if (change !== "strip key") expect(reply.pq).toHaveLength(1088);
+    if (change === "strip ciphertext") delete reply.pq;
+    if (change === "alter ciphertext") reply.pq![0] ^= 1;
+    if (change === "none") {
+      const { finish, session } = client.accept(reply);
+      const remote = server.complete({ finish, pins: [viewer] });
+      expect(remote.c2s).toEqual(session.c2s);
+      expect(remote.s2c).toEqual(session.s2c);
+      remote.zeroize();
+      session.zeroize();
+    } else {
+      expect(() => client.accept(reply)).toThrow();
+      server.cancel();
+    }
+  }
+});

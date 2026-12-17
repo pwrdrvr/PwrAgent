@@ -54,3 +54,11 @@ describe("PR status token bucket", () => {
     expect(bucket.tryTake(START - 60_000)).toBe(false);
   });
 });
+
+it("refused probes cannot delay the first whole token", () => {
+  const bucket = new PrStatusTokenBucket({ capacity: 1, refillPerMinute: 20 });
+  const start = Date.now();
+  expect(bucket.tryTake(start)).toBe(true);
+  for (let step = 1; step < 6; step++) expect(bucket.tryTake(start + step * 500)).toBe(false);
+  expect(bucket.tryTake(start + 3000)).toBe(true);
+});

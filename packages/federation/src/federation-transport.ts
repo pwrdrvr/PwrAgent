@@ -1,3 +1,5 @@
+import { outerSocketAgent } from "./outer-socket-agent";
+import { createConnectRoute, litePath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
   FederationConnectionVia,
@@ -22,6 +24,7 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import { getMainLogger } from "./observability";
 import {
+  FEDERATION_CAPABILITIES,
   FEDERATION_PROTOCOL_VERSION,
   FEDERATION_TRANSPORT_VERSION,
   filterKnownFederationCapabilities,
@@ -402,14 +405,14 @@ export type FederationGatewayWebSocketServerOptions = {
   cloudflareEnabled?: () => boolean;
   /**
    * Cryptographic verifier for `cf-access-jwt-assertion` headers on
-   * Cloudflare-proxied short-code pairing requests. When unset or returning
-   * false, every Cloudflare-proxied pairing request receives 404 so plain
+   * Cloudflare-proxied pairing and PWF3 upgrades. When unset or returning
+   * false (invalid) or undefined (verifier unavailable), pairing returns 404 so plain
    * Cloudflare Tunnels without verified Access JWTs never expose pairing.
    */
   verifyCloudflareAccessAssertion?: (params: {
     token: string;
     request: http.IncomingMessage;
-  }) => Promise<boolean> | boolean;
+  }) => Promise<boolean | undefined> | boolean | undefined;
   /**
    * Gateway's Noise static keypair. When set, every connection runs a Noise_IK
    * handshake (responder role) before auth, and all frames are encrypted. When
@@ -612,7 +615,29 @@ export async function assertNoWildcardListener(host: string, port: number): Prom
 export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
   private readonly envelopeDiagnostics = new FederationEnvelopeDiagnostics();
+  private readonly cloudflareCarriers = new Set<Duplex>();
+  private cloudflareEpoch = 0;
   private pwf3?: ReturnType<typeof createRoutes>;
+  private phone?: ReturnType<typeof createConnectRoute>;
+
+  attachPhone(hostname: string, options: ConnectHostOptions) {
+    const verify = this.options.verifyCloudflareAccessAssertion;
+    if (!verify || !this.httpServer || this.stopping || this.phone || this.options.cloudflareEnabled?.() === false) {
+      throw new Error("Protected gateway unavailable");
+    }
+    const route = createConnectRoute(options, {
+      hostname,
+      verify: async (request, token) => isLoopbackAddress(request.socket.remoteAddress)
+        && await verify({ token, request }) === true && this.phone === route && !this.cloudflareDisabled(request)
+        && this.options.cloudflareEnabled?.() !== false,
+    });
+    this.phone = route;
+    options.signal.addEventListener("abort", () => {
+      if (this.phone === route) this.phone = undefined;
+    }, { once: true });
+    return () => this.phone === route;
+  }
+
   private httpServer?: http.Server;
   private wsServer?: WebSocketServer;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -651,7 +676,7 @@ export class FederationGatewayWebSocketServer {
         return;
       }
       if (this.pwf3 && request.url?.startsWith("/v3/fed/pair/")) {
-        void this.pwf3.handle(request, response);
+        void this.handleCarrierPairing(request, response);
         return;
       }
       const pairingAction = matchPairingHttpRoute(request.url);
@@ -682,15 +707,23 @@ export class FederationGatewayWebSocketServer {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
-      if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
-        .some(value => value.trim() === "pwragent-fed.v3")) {
-        if (this.pwf3) this.pwf3.upgrade(request, socket, head);
-        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
-        return;
-      }
       const proof = this.securityProbes.observe(request);
       if (proof) {
         socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
+        return;
+      }
+      // Never let a phone upgrade reach desktop pairing, peer RPC or a legacy handler.
+      if (request.url === litePath) {
+        if (this.phone) this.phone.upgrade(request, socket, head);
+        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        return;
+      }
+      if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
+        .some(value => value.trim() === "pwragent-fed.v3")) {
+        if (this.pwf3 && hasCloudflareIngressHeaders(request)) {
+          void this.upgradeCloudflareCarrier(request, socket, head);
+        } else if (this.pwf3) this.pwf3.upgrade(request, socket, head);
+        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
       this.wsServer?.handleUpgrade(request, socket, head, (client) => {
@@ -756,6 +789,9 @@ export class FederationGatewayWebSocketServer {
     const httpServer = this.httpServer;
     this.wsServer = undefined;
     this.httpServer = undefined;
+    this.phone?.close();
+    this.phone = undefined;
+    this.closeCloudflareCarriers();
     this.pwf3?.stop();
     this.pwf3 = undefined;
     this.connections.clear();
@@ -790,6 +826,55 @@ export class FederationGatewayWebSocketServer {
       && (typeof request.headers["cf-ray"] === "string" || typeof request.headers["cf-connecting-ip"] === "string");
   }
 
+  private async verifyIngress(request: http.IncomingMessage): Promise<boolean | undefined> {
+    const verify = this.options.verifyCloudflareAccessAssertion;
+    const assertion = request.headers["cf-access-jwt-assertion"];
+    const token = typeof assertion === "string" ? assertion.trim() : "";
+    if (!isLoopbackAddress(request.socket.remoteAddress) || this.options.cloudflareEnabled?.() === false) return false;
+    if (!verify) return undefined;
+    if (!token) return false;
+    const epoch = this.cloudflareEpoch;
+    try {
+      const verified = await verify({ token, request });
+      if (epoch !== this.cloudflareEpoch || this.options.cloudflareEnabled?.() === false) return false;
+      return verified === undefined ? undefined : verified === true;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async handleCarrierPairing(request: http.IncomingMessage, response: http.ServerResponse) {
+    const routes = this.pwf3;
+    if (hasCloudflareIngressHeaders(request) && !await this.verifyIngress(request)) {
+      if (!response.destroyed) writePairingHttpResponse(response, { status: 404 });
+      return;
+    }
+    if (!response.destroyed && routes === this.pwf3) await routes?.handle(request, response);
+  }
+
+  private async upgradeCloudflareCarrier(request: http.IncomingMessage, socket: Duplex, head: Buffer) {
+    // Include pending upgrades so disabling the tunnel also cancels a slow verifier.
+    this.cloudflareCarriers.add(socket);
+    socket.once("close", () => this.cloudflareCarriers.delete(socket));
+    socket.once("error", () => socket.destroy());
+    const verified = await this.verifyIngress(request);
+    if (socket.destroyed) return;
+    if (verified !== true || !this.pwf3) {
+      const refusal = verified === undefined
+        ? "503 Service Unavailable\r\nX-PwrAgent-Error: cloudflare-verifier-unavailable"
+        : "403 Forbidden";
+      socket.end(`HTTP/1.1 ${refusal}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n`, () => socket.destroy());
+      return;
+    }
+    this.pwf3.upgrade(request, socket, head);
+  }
+
+  private closeCloudflareCarriers() {
+    this.cloudflareEpoch++;
+    for (const socket of this.cloudflareCarriers) socket.destroy();
+    this.cloudflareCarriers.clear();
+  }
+
   private async handlePairingHttpRequest(
     request: http.IncomingMessage,
     response: http.ServerResponse,
@@ -797,22 +882,7 @@ export class FederationGatewayWebSocketServer {
   ): Promise<void> {
     const cloudflareIngress = hasCloudflareIngressHeaders(request);
     if (cloudflareIngress) {
-      const verifier = this.options.verifyCloudflareAccessAssertion;
-      const rawAssertion = request.headers["cf-access-jwt-assertion"];
-      const token = typeof rawAssertion === "string" ? rawAssertion.trim() : "";
-      let verified = false;
-      if (
-        this.options.cloudflareEnabled?.() !== false
-        && typeof verifier === "function"
-        && isLoopbackAddress(request.socket.remoteAddress)
-        && token.length > 0
-      ) {
-        try {
-          verified = (await verifier({ token, request })) === true;
-        } catch {
-          verified = false;
-        }
-      }
+      const verified = await this.verifyIngress(request);
       if (response.writableEnded || response.destroyed) return;
       if (!verified) {
         writePairingHttpResponse(response, { status: 404 });
@@ -882,6 +952,9 @@ export class FederationGatewayWebSocketServer {
   }
 
   closeCloudflareConnections(): void {
+    this.closeCloudflareCarriers();
+    this.phone?.close();
+    this.phone = undefined;
     for (const connection of this.connections.values()) {
       if (connection.via === "cloudflare-tunnel") (connection.terminate ?? connection.close)();
     }
@@ -1050,7 +1123,16 @@ export class FederationGatewayWebSocketServer {
       socket.close();
       return;
     }
-    const decision = this.authenticate(message, channelBinding);
+    // Keep the signed advertisement intact. Limit the grant for this
+    // connection only, so direct routes remain independently upgradeable.
+    let supported = this.options.supportedCapabilities ?? FEDERATION_CAPABILITIES;
+    if (hasCloudflareIngressHeaders(request) && supported.includes("pwf3_ready_v1")
+      && Array.isArray(message.capabilities) && message.capabilities.includes("pwf3_ready_v1")) {
+      const verified = await this.verifyIngress(request);
+      if (socket.readyState !== WebSocket.OPEN || this.stopping) return;
+      if (verified !== true) supported = supported.filter(name => name !== "pwf3_ready_v1");
+    }
+    const decision = this.authenticate(message, channelBinding, supported);
     if (!decision.accepted) {
       this.options.store.appendAudit({
         peerId: isFederationInstanceId(message.peerInstanceId)
@@ -1344,7 +1426,11 @@ export class FederationGatewayWebSocketServer {
     }
   }
 
-  private authenticate(message: FederationSocketAuthMessage, channelBinding: string) {
+  private authenticate(
+    message: FederationSocketAuthMessage,
+    channelBinding: string,
+    supportedCapabilities: readonly FederationCapability[],
+  ) {
     if (message.gatewayInstanceId !== this.options.gatewayInstanceId) {
       return {
         accepted: false as const,
@@ -1360,7 +1446,7 @@ export class FederationGatewayWebSocketServer {
       }
       return completeFederationEnrollment({
         store: this.options.store,
-        supportedCapabilities: this.options.supportedCapabilities,
+        supportedCapabilities,
         gatewayInstanceId: this.options.gatewayInstanceId,
         inviteToken: message.inviteToken,
         now: Date.now(),
@@ -1384,7 +1470,7 @@ export class FederationGatewayWebSocketServer {
     }
     return authenticateFederationReconnect({
       store: this.options.store,
-      supportedCapabilities: this.options.supportedCapabilities,
+      supportedCapabilities,
       gatewayInstanceId: this.options.gatewayInstanceId,
       peerInstanceId: message.peerInstanceId,
       protocolVersion: message.protocolVersion,
@@ -1888,16 +1974,6 @@ class FederationFrameReader {
       this.pending = { resolve, reject };
     });
   }
-}
-
-// One-shot http.Agent that hands the WebSocket upgrade an externally created
-// stream (e.g. an SSH stdio forward) instead of dialing TCP itself.
-function outerSocketAgent(createSocket: () => Duplex): http.Agent {
-  const agent = new http.Agent({ keepAlive: false });
-  (
-    agent as http.Agent & { createConnection: () => Duplex }
-  ).createConnection = () => createSocket();
-  return agent;
 }
 
 function rawDataToBuffer(raw: WebSocket.RawData): Buffer {

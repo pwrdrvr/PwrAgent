@@ -133,7 +133,7 @@ describe("PR status token bucket (model)", () => {
     // admitted takes must still be admitted, and each refused one must still
     // find no whole token, so a refusal neither spent nor earned anything.
     // The two buckets add refill in different steps, so the clock moves in
-    // 750 ms steps (a quarter token): every balance is then exact in binary,
+    // quarter-token steps: every balance is then exact in binary,
     // and float rounding cannot put one bucket a hair under a whole token
     // while the other is on it.
     const deltaMs = fc.integer({ min: 0, max: 8 }).map((quarters) => quarters * (MS_PER_TOKEN / 4));

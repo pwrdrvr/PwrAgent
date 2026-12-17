@@ -18,6 +18,7 @@ import {
 import { formatCoarsePairingRemaining } from "./guided-setup/federation-pair-flow";
 import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
 import { CloudflareSetup } from "./CloudflareSetup";
+import { ConnectSetup } from "./ConnectSetup";
 import { FederationConnections } from "../federation-activity/FederationConnections";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import type {
@@ -764,6 +765,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         <p className="settings-row__error">{actionError}</p>
       ) : null}
 
+      <ConnectSetup api={props.desktopApi} />
       <SettingsSection
         sectionId="pairing"
         eyebrow="Connect computers"

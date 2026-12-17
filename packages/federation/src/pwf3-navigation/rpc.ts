@@ -1,12 +1,12 @@
 import {
-  Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  Pwf3CoreFeature, unsupportedInventoryScope, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
-import { decodeCollectionResponse } from "../pwf3/budget-encoder";
+import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
 import { denied } from "./policy";
-import { body, readRequest, requestMap, responseMap, uint } from "./wire";
+import { body, readRequest, record, requestMap, responseMap, uint } from "./wire";
 
 function negotiated(session: Session, request: CollectionRead): CollectionRead {
   if (!request.known_baseline || (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) return request;
@@ -15,6 +15,13 @@ function negotiated(session: Session, request: CollectionRead): CollectionRead {
 
 type Result = Pwf3IpcResult<CollectionResponse>;
 export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: Uint8Array) => void) => Result | Promise<Result>;
+
+export interface CollectionRoute {
+  target: string;
+  path: string[];
+}
+
+export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
 
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {
@@ -29,7 +36,7 @@ export class CollectionRpc {
     for (const finish of this.pending.values()) finish(failure(code));
   }
 
-  read(session: Session, request: CollectionRead, budget: number, signal: AbortSignal): Promise<Result> {
+  read(session: Session, request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<Result> {
     if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
@@ -44,14 +51,19 @@ export class CollectionRpc {
       this.pending.set(id, finish);
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        session.request(id, "collection.read", budget, requestMap(negotiated(session, request)), signal);
+        const params = requestMap(negotiated(session, request));
+        if (route) {
+          params.set(9, route.target);
+          params.set(10, route.path);
+        }
+        session.request(id, route ? "relay.collection.read" : "collection.read", budget, params, signal);
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
     });
   }
 
-  async handle(session: Session, frame: Pwf3Frame, signal: AbortSignal, read: Read) {
+  async handle(session: Session, frame: Pwf3Frame, signal: AbortSignal, read: Read, relay?: RelayRead) {
     const { streamId, frameType, payload } = frame;
     if (frame.lane !== 2) return false;
     if (frameType !== 1) {
@@ -70,31 +82,35 @@ export class CollectionRpc {
           finish(failure());
           return true;
         }
-        // The shared decoder predates optional total_hint on Delta (§8.2).
-        if (result.ok && result.value.kind === "Delta") {
-          const total = body(bytes).get(8);
-          if (total !== undefined) {
-            try {
-              Object.assign(result.value, { total_hint: uint(total) });
-            } catch {
-              finish(failure());
-              return true;
-            }
-          }
-        }
         finish(result);
       }
       return true;
     }
     const envelope = body(payload);
-    if (envelope.get(1) !== "collection.read") return false;
+    const routed = envelope.get(1) === "relay.collection.read";
+    if (!routed && envelope.get(1) !== "collection.read") return false;
     let result: Result;
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;
     try {
       request = negotiated(session, readRequest(envelope.get(3)));
       const code = denied(session, request.collection_id);
-      result = code ? failure(code) : await read(request, signal, bytes => { page = bytes; });
+      const capture = (bytes: Uint8Array) => { page = bytes; };
+      if (code) result = failure(code);
+      else if (unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
+      else if (routed) {
+        const params = record(envelope.get(3));
+        const target = params.get(9);
+        const path = params.get(10);
+        if (!relay || typeof target !== "string" || !target || !Array.isArray(path)
+          || !path.length || path.length > 8 || !path.every(id => typeof id === "string" && id)) {
+          result = failure(E.ERR_INVALID_REQUEST);
+        } else {
+          result = await relay({ target, path }, uint(envelope.get(2)), request, signal, capture);
+        }
+      } else result = await read(request, signal, capture);
+      if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
+        && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
       const revoked = denied(session, request.collection_id);
       if (revoked) result = failure(revoked);
     } catch (error) {

@@ -57,7 +57,7 @@ import {
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../../../shared/ipc";
 import { readAutomationSavings } from "../../automation-savings/summary";
 import { readDreamingSchedule } from "../../storage/desktop-automation-savings";
-import { AUTOMATION_SAVINGS_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL } from "../../../shared/ipc";
+import { AUTOMATION_SAVINGS_CHANNEL, WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL } from "../../../shared/ipc";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../../../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -772,6 +772,8 @@ export function registerAppServerIpcHandlers(
       });
     }
   );
+  ipcMain.removeHandler(WORKFLOW_CHANNEL);
+  ipcMain.handle(WORKFLOW_CHANNEL, (_event, request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => appServerService.workflow(request));
   ipcMain.removeHandler(DREAMING_CHANNEL);
   ipcMain.handle(DREAMING_CHANNEL, (_event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     appServerService.dreaming(request));

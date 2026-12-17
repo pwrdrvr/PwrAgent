@@ -1222,6 +1222,36 @@ describe("sidebar thread card", () => {
     expect(facts).toContain(fact);
   });
 
+  it.each([
+    ["even with its base", { baseAheadCommitCount: 0, baseBehindCommitCount: 0 }, "Even with main"],
+    ["behind its base", { baseAheadCommitCount: 0, baseBehindCommitCount: 4 }, "4 behind main"],
+  ])("names a fresh detached HEAD's base drift in the card: %s", (_name, counts, fact) => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: "HEAD",
+        gitWorkingState: {
+          dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+          baseBranch: "main", ...counts,
+        },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((row) => row.textContent);
+    expect(facts).toContain(fact);
+  });
+
+  it("says nothing about drift when the base's counts never arrived", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: "HEAD",
+        gitWorkingState: {
+          dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+          baseBranch: "main",
+        },
+      })],
+    });
+    expect(hoverOpen("a")).not.toHaveTextContent("Even with main");
+  });
+
   it("opens no tooltip beside the card from the unpushed and uncommitted chips", () => {
     renderSidebar({
       threads: [thread("a", {

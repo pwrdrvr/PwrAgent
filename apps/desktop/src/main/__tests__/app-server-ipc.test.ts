@@ -11625,7 +11625,7 @@ describe("app server ipc", () => {
         message: "Merge conflict, checks passing",
       })]),
       monitoring: {
-        pollingBudget: { capacity: 20, refillPerMinute: 20 },
+        pollingBudget: { capacity: 120, refillPerMinute: 40 },
         repairBudget: expect.objectContaining({ capacity: expect.any(Number) }),
       },
     });

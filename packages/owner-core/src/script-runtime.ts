@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { ScriptData, ScriptPrompt } from "@pwragent/shared/scripts";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import { promptSchema, type ScriptData, type ScriptPrompt } from "@pwragent/shared/scripts";
 import { scriptObject, type ScriptStorePort } from "./script-registry";
 
 export type ScriptCaller = {
@@ -20,11 +21,13 @@ export function permitsScriptTool(name: string, tools?: string[], allowlist?: re
 }
 
 export function scriptPrompt(args: ScriptData): ScriptPrompt {
-  const { prompt, backend, model, reasoningEffort, cwd, maxTokens = 1024 } = args;
-  if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 16_384
-    || typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 4096
-    || [backend, model, reasoningEffort, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > 1024))) {
-    throw new Error("Invalid bounded agent prompt");
+  const fields = promptSchema.properties;
+  const { prompt, backend, model, reasoningEffort, cwd, maxTokens = fields.maxTokens.default } = args;
+  if (typeof prompt !== "string" || !prompt.trim() || prompt.length > fields.prompt.maxLength
+    || Object.keys(args).some(key => !Object.hasOwn(fields, key))
+    || typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < fields.maxTokens.minimum || maxTokens > fields.maxTokens.maximum
+    || [backend, model, reasoningEffort, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > fields.model.maxLength))) {
+    throw new ScriptToolError("VALIDATION_ERROR");
   }
   return { prompt, backend, model, reasoningEffort, cwd, maxTokens } as ScriptPrompt;
 }
@@ -32,14 +35,19 @@ export function scriptPrompt(args: ScriptData): ScriptPrompt {
 export function decisionArgs(name: string, args: ScriptData): ScriptData {
   const { decisionId, inputs, input, definition, version } = args;
   if (name === "classify") {
+    if (Object.keys(args).some(key => !["decisionId", "definition", "input", "inputs", "version", "outputFile", "background"].includes(key))
+      || (decisionId === undefined) === (definition === undefined) || (inputs === undefined) === (input === undefined)
+      || (definition !== undefined && (version !== undefined || !definition || typeof definition !== "object" || Array.isArray(definition)))) {
+      throw new ScriptToolError("VALIDATION_ERROR");
+    }
     // Only inline classification. In particular, no file, background or research options.
     return { ...(definition ? { definition: scriptObject(definition) } : { decisionId, version }),
-      ...(inputs ? { inputs } : { input }) };
+      ...(inputs !== undefined ? { inputs } : { input }) };
   }
-  if (typeof decisionId !== "string" || !decisionId) throw new Error("Expected a decision ID");
+  if (typeof decisionId !== "string" || !decisionId) throw new ScriptToolError("VALIDATION_ERROR");
   if (name === "invoke" && input !== undefined) return { decisionId, input };
   if (name === "invokeBatch" && Array.isArray(inputs) && inputs.length) return { decisionId, inputs };
-  throw new Error("Invalid decision arguments");
+  throw new ScriptToolError("VALIDATION_ERROR");
 }
 
 export class ScriptCursor {
@@ -51,17 +59,26 @@ export class ScriptCursor {
     if (name === "digest" && value !== undefined) {
       return createHash("sha256").update(JSON.stringify(value)).digest("hex");
     }
-    if (typeof key !== "string" || !key || key.length > 128 || key.includes("\0")) throw new Error("Invalid KV key");
+    if (typeof key !== "string" || !key || key.length > 128 || key.includes("\0")) {
+      throw Object.assign(new Error("Invalid KV key"), { code: "VALIDATION_ERROR" });
+    }
     if (name === "get") {
-      const raw = this.changes.has(key) ? this.changes.get(key) : this.store?.read(this.scope, key);
-      return raw ? JSON.parse(raw) : null;
+      try {
+        const raw = this.changes.has(key) ? this.changes.get(key) : this.store?.read(this.scope, key);
+        return raw == null ? null : JSON.parse(raw);
+      } catch (cause) {
+        // Storage errors must never be interpreted as guest protocol errors.
+        throw new Error("Script cursor read failed", { cause });
+      }
     }
     if (name === "delete") {
       this.changes.set(key, null);
       return;
     }
     const encoded = JSON.stringify(value);
-    if (name !== "set" || !encoded || Buffer.byteLength(encoded) > 8192) throw new Error("Invalid KV value");
+    if (name !== "set" || !encoded || Buffer.byteLength(encoded) > 8192) {
+      throw Object.assign(new Error("Invalid KV value"), { code: "VALIDATION_ERROR" });
+    }
     this.changes.set(key, encoded);
   }
 }

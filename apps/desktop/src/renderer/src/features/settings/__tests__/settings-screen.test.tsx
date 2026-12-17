@@ -10553,6 +10553,7 @@ describe("SettingsScreen", () => {
         (label) => label.textContent,
       ),
     ).toEqual([
+      "PwrAgent Connect",
       "Pairing",
       "Configuration",
       "Tailscale",
@@ -10566,6 +10567,10 @@ describe("SettingsScreen", () => {
       "Cloudflare Access",
     ]);
 
+    fireEvent.click(within(nav).getByRole("button", { name: "PwrAgent Connect" }));
+    expect(document.activeElement).toBe(
+      document.querySelector('[aria-controls="settings-section-federation-connect-body"]'),
+    );
     fireEvent.click(
       within(nav).getByRole("button", { name: "Cloudflare Access" }),
     );

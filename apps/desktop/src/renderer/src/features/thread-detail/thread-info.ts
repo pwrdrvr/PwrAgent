@@ -222,6 +222,8 @@ export type ThreadInfoRowFacts = {
     name?: string;
     ahead: number;
     behind: number;
+    /** Git measured both counts and both are 0: the card says "Even with" the base. */
+    even?: true;
     diff?: { additions: number; deletions: number };
     /** A fork's parent branch, when it has commits this one lacks. */
     upstream?: { name: string; behind: number };
@@ -316,6 +318,11 @@ export function threadInfoRowFacts(
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;
   const behind = git?.baseBehindCommitCount ?? 0;
+  // A resolved base with no drift still gets the row ("Even with main"):
+  // an empty card reads the same as counts that never arrived.
+  const baseResolved = Boolean(git?.baseBranch)
+    && git?.baseAheadCommitCount !== undefined
+    && git?.baseBehindCommitCount !== undefined;
   // Files, not lines: a branch of only binary changes still has a diff.
   const baseDiff = git && ahead > 0 && (git.baseDiffFiles ?? 0) > 0
     ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
@@ -340,12 +347,13 @@ export function threadInfoRowFacts(
     ...(folderListTruncated(thread) ? { foldersTruncated: true as const } : {}),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
-    ...(ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
+    ...(baseResolved || ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
       ? {
           base: {
             ...(git?.baseBranch ? { name: git.baseBranch } : {}),
             ahead,
             behind,
+            ...(baseResolved && ahead === 0 && behind === 0 ? { even: true as const } : {}),
             ...(baseDiff ? { diff: baseDiff } : {}),
             ...(git?.upstreamBranch && upstreamBehind > 0
               ? { upstream: { name: git.upstreamBranch, behind: upstreamBehind } }
@@ -386,6 +394,34 @@ export function threadInfoRowFacts(
     ...(options.draft ? { draft: true } : {}),
     ...(options.commandRunning ? { commandRunning: true } : {}),
   };
+}
+
+/**
+ * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", then a
+ * fork's parent ("4 behind upstream/main") and commits on no remote
+ * ("1 not pushed", or "1 unpublished on a detached HEAD"). A base measured
+ * with no drift either way reads "Even with main".
+ */
+export function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string {
+  let drift: string | undefined;
+  if (base.ahead > 0) {
+    const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
+    drift = base.behind > 0 ? `${ahead} · ${base.behind.toLocaleString()} behind` : ahead;
+  } else if (base.behind > 0) {
+    drift = `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
+  } else if (base.even && base.name) {
+    // Only when Git measured both ways: missing counts read as 0 above.
+    drift = `Even with ${base.name}`;
+  }
+  const upstream = base.upstream
+    ? `${base.upstream.behind.toLocaleString()} behind ${base.upstream.name}`
+    : undefined;
+  const unpushed = base.unpushed
+    ? base.unpushed.detached
+      ? `${base.unpushed.count.toLocaleString()} unpublished on a detached HEAD`
+      : `${base.unpushed.count.toLocaleString()} not pushed`
+    : undefined;
+  return [drift, upstream, unpushed].filter(Boolean).join(" · ");
 }
 
 /**

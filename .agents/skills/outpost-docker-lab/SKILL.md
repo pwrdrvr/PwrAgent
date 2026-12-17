@@ -86,6 +86,36 @@ add `--build-arg OPENCODE_VERSION=1.19.6`, then opt in at runtime with
 `-e PWRAGENT_OUTPOST_OPENCODE=on` and `--opencode-bin /opt/outpost-tools/node_modules/.bin/opencode`
 (or `-e PWRAGENT_OPENCODE_COMMAND=/opt/outpost-tools/node_modules/.bin/opencode`).
 
+### Check the Image's Developer Tools
+
+Use the Dockerfile's Debian-based `node:24-bookworm` as the baseline. On the
+final image, check that the service user's `PATH` includes `bash`, `git`,
+`rg` (ripgrep), `awk`, `sed`, `grep`, `find`, `xargs`, `sort`, `diff`,
+`curl`, and `tar`. Add `jq` to the image when the workload needs to process
+JSON. The seccomp recipe below uses `jq` on the Docker host.
+
+Check the candidate before touching a running Outpost. Set `OUTPOST_IMAGE` to
+the image tag you built:
+
+```sh
+docker run --rm --network none --entrypoint sh "$OUTPOST_IMAGE" -ec '
+  missing=0
+  for tool in bash git rg awk sed grep find xargs sort diff curl tar; do
+    if ! command -v "$tool" >/dev/null; then
+      printf "Missing from PATH: %s\n" "$tool" >&2
+      missing=1
+    fi
+  done
+  test "$missing" -eq 0
+  printf "outpost-tool-check\n" | rg -q "^outpost-tool-check$"
+'
+```
+
+The Codex package may have a private `rg` that shell commands and other
+harnesses cannot find. Add missing system packages at image build time so
+recreating the container preserves the toolset, including on an internal
+network.
+
 ## Make the Seccomp Profile
 
 Without it, bubblewrap fails with `bwrap: No permissions to create a new

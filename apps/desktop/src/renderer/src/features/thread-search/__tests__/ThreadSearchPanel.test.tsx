@@ -132,6 +132,8 @@ describe("ThreadSearchPanel result times", () => {
   it("keeps the age label true while the results stay open", async () => {
     const now = Date.UTC(2026, 10, 20, 12);
     vi.useFakeTimers({ now, toFake: ["Date", "setInterval", "clearInterval"] });
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    const clearIntervalSpy = vi.spyOn(window, "clearInterval");
     const searchThreads = vi.fn(async () => searchResponse([
       searchResult({ threadId: "one", updatedAt: now - 14 * 60_000 }),
     ]));
@@ -147,9 +149,13 @@ describe("ThreadSearchPanel result times", () => {
     expect(document.querySelector(".thread-search-result__time")).toHaveTextContent("17m");
     // Only the label rendered, not the card or the title bar.
     expect(providerChipNeeded).not.toHaveBeenCalled();
-    // The timer stops with the last label.
+    // The label's own timer stops on unmount. jsdom can schedule its own
+    // focus-fixup interval, which is unrelated to this subscription.
+    const minuteCall = setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 60_000);
+    expect(minuteCall).toBeGreaterThanOrEqual(0);
+    const minuteTimer = setIntervalSpy.mock.results[minuteCall]!.value;
     view.unmount();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(clearIntervalSpy).toHaveBeenCalledWith(minuteTimer);
   });
 });
 

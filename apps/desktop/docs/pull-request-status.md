@@ -3,6 +3,19 @@
 Moved from [apps/desktop/AGENTS.md](../AGENTS.md), which keeps a summary and
 says when to read this document. Relative links were updated for this location.
 
+## Shared request budget
+
+Each forge host starts with 120 requests and refills continuously at 40 per
+minute (one every 1.5 seconds). A five-PR investigation can use 25 requests
+before opening job logs. This leaves room for concurrent threads and polling.
+Local exhaustion is distinct from a provider cooldown.
+
+GitHub PR detail and CI JSON reads revalidate cached responses when GitHub
+supplies an ETag. Each revalidation reserves a token and counts as a provider
+request. A validated 304 returns the token to the bucket that paid for it.
+Failed authentication and cancelled dispatch checks also return the token.
+Dispatched failures still cost a token. Cache-only status reads skip admission.
+
 ## GitHub merge preflight budget
 
 When the operator runs a merge from a PR card or a to-do card, its stack checks

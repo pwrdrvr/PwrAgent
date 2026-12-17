@@ -4,8 +4,15 @@ import type { ProbeMcpConnectionResponse } from "@pwragent/shared/contracts/mcp-
 import { MCP_CONNECTION_PROBE_TIMEOUT_MS } from "./mcp-connection-timeouts";
 import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "@pwragent/shared/github-mcp";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
+import { usableRemoteMcpDisplayName } from "@pwragent/shared/mcp-paste-parser";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
 import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
+
+type ServerInfo = { title?: unknown; name?: unknown };
+
+function initializeDisplayName(info: ServerInfo | undefined): string | undefined {
+  return usableRemoteMcpDisplayName(info?.title) ?? usableRemoteMcpDisplayName(info?.name);
+}
 
 async function probeIpc(serverUrl: string, executable?: string): Promise<ProbeMcpConnectionResponse> {
   const { Client } = await mcpClient.load();
@@ -22,7 +29,7 @@ async function probeIpc(serverUrl: string, executable?: string): Promise<ProbeMc
   try {
     await client.connect(transport, { signal, timeout: MCP_CONNECTION_PROBE_TIMEOUT_MS });
     return {
-      ok: true, serverUrl, authMode: "none", serverName: client.getServerVersion()?.name,
+      ok: true, serverUrl, authMode: "none", serverName: initializeDisplayName(client.getServerVersion()),
     };
   } catch (error) {
     if (isStreamableHttpError(error) && error.code === 401) {
@@ -173,15 +180,14 @@ async function probeInitialize(
     try {
       const parsed = JSON.parse(payload) as {
         jsonrpc?: unknown;
-        result?: { serverInfo?: { name?: unknown } };
+        result?: { serverInfo?: ServerInfo };
       };
       if (parsed.jsonrpc !== "2.0") {
         return { kind: "not_mcp", status: response.status };
       }
-      const serverName = parsed.result?.serverInfo?.name;
       return {
         kind: "mcp",
-        serverName: typeof serverName === "string" ? serverName : undefined,
+        serverName: initializeDisplayName(parsed.result?.serverInfo),
       };
     } catch {
       return { kind: "not_mcp", status: response.status };
@@ -280,6 +286,7 @@ export async function probeMcpConnectionUrl(
   try {
     const { discoverOAuthServerInfo } = await mcpClientAuth.load();
     const discovered = await discoverOAuthServerInfo(url, { fetchFn });
+    const serverName = usableRemoteMcpDisplayName(discovered.resourceMetadata?.resource_name);
     const hasRegistrationEndpoint = Boolean(
       discovered.authorizationServerMetadata?.registration_endpoint,
     );
@@ -291,6 +298,7 @@ export async function probeMcpConnectionUrl(
       ok: true,
       serverUrl: url.href,
       authMode: "oauth",
+      ...(serverName ? { serverName } : {}),
       ...(issuer ? { issuer } : {}),
       ...(!hasRegistrationEndpoint ? { requiresCustomOAuthClient: true } : {}),
     };

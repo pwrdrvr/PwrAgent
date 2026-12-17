@@ -164,11 +164,18 @@ function threads(
 }
 
 function parseTransform(raw: string): { x: number; y: number; scale: number } {
-  const match = /translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+  const match = /translate\((-?[\d.]+)px(?:, (-?[\d.]+)px)?\) scale\(([\d.]+)\)/.exec(
     raw,
   );
   if (!match) throw new Error(`unparsable transform: ${raw}`);
-  return { x: Number(match[1]), y: Number(match[2]), scale: Number(match[3]) };
+  return { x: Number(match[1]), y: Number(match[2] ?? 0), scale: Number(match[3]) };
+}
+
+// jsdom rounds CSS numbers during serialization; keep the observed drift
+// below one twentieth of a pixel rather than comparing floating point text.
+function expectSameScreenPosition(actual: { x: number; y: number }, expected: { x: number; y: number }) {
+  expect(actual.x).toBeCloseTo(expected.x, 1);
+  expect(actual.y).toBeCloseTo(expected.y, 1);
 }
 
 /**
@@ -340,7 +347,7 @@ describe("star map load drift", () => {
     // Peers enrol one at a time, each answering with its own thread feed.
     for (const peerId of ["pwr_a", "pwr_b", "pwr_c"]) {
       await fleet.announce(peerId);
-      expect(homeBodyScreenPosition()).toEqual(opened);
+      expectSameScreenPosition(homeBodyScreenPosition(), opened);
     }
 
     // Then this machine's own threads land, which grows its cloud and
@@ -358,7 +365,7 @@ describe("star map load drift", () => {
     });
     await settle();
 
-    expect(homeBodyScreenPosition()).toEqual(opened);
+    expectSameScreenPosition(homeBodyScreenPosition(), opened);
   });
 
   it("opens on the heaviest project", async () => {
@@ -388,7 +395,7 @@ describe("star map load drift", () => {
     // canvas resize on each snapshot, from a different bounding box.
     for (const peerId of ["pwr_a", "pwr_b"]) {
       await fleet.announce(peerId);
-      expect(projectCloudScreenPosition("PwrSnap")).toEqual(opened);
+      expectSameScreenPosition(projectCloudScreenPosition("PwrSnap"), opened);
     }
   });
 
@@ -406,7 +413,7 @@ describe("star map load drift", () => {
     // PwrSnap outward and drag the whole map after it.
     await fleet.announce("pwr_c");
 
-    expect(projectCloudScreenPosition("Gamma")).toEqual(seat);
+    expectSameScreenPosition(projectCloudScreenPosition("Gamma"), seat);
   });
 
   it("holds the home cluster still while the fleet loads (lanes)", async () => {
@@ -419,7 +426,7 @@ describe("star map load drift", () => {
     // peer shifts every body's canvas position by half a lane.
     for (const peerId of ["pwr_a", "pwr_b", "pwr_c"]) {
       await fleet.announce(peerId);
-      expect(homeBodyScreenPosition()).toEqual(opened);
+      expectSameScreenPosition(homeBodyScreenPosition(), opened);
     }
   });
 });

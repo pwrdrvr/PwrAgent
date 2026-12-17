@@ -2,6 +2,7 @@ import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { decodeClientInit, decodeServerAccept } from "../../pwf3-crypto/index";
 import { decodeWireError } from "../../pwf3/codec";
 import { Mux, Credit, unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
@@ -24,9 +25,11 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
   const pause = vi.fn();
   const resume = vi.fn();
   let time = 0;
+  const flights: Buffer[] = [];
   const queue: (() => void)[] = [];
   function port(target: () => Session) {
     return { pause, resume, close, write(bytes: Buffer, done: () => void) {
+      if (flights.length < 2) flights.push(bytes);
       queue.push(() => target().receive(bytes));
       void Promise.resolve().then(done);
     } };
@@ -42,7 +45,7 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
       await Promise.resolve();
     }
   }
-  return { server, client, queue, drain, close, pin, pause, resume, advance: (ms: number) => { time += ms; } };
+  return { server, client, flights, queue, drain, close, pin, pause, resume, advance: (ms: number) => { time += ms; } };
 }
 
 const bulk = (streamId: number) => ({
@@ -70,6 +73,8 @@ it("rejects over-credit and forged replenishment", () => {
 it("renews the narrowed grant first, rekeys, then wipes binding on revocation", async () => {
   const p = pair(undefined, 1n);
   await p.drain();
+  expect(decodeClientInit(p.flights[0]).pq).toHaveLength(1184);
+  expect(decodeServerAccept(p.flights[1]).pq).toHaveLength(1088);
   expect(p.client.scopes).toBe(1n);
   expect(p.server.features).toBe(1n);
   expect(p.server.profiles?.get(1)).toBe(1);
@@ -320,6 +325,33 @@ it("serializes PTY handlers per stream without blocking other streams", async ()
   expect(completed).toEqual([3, 1, 2]);
 });
 
+it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", async () => {
+  let acknowledge!: () => void;
+  const ack = new Promise<void>(resolve => { acknowledge = resolve; });
+  const received: number[] = [];
+  const p = pair(async ({ frameType, streamId }, _, session) => {
+    if (frameType === 1) {
+      if (session.peer === viewer.id) {
+        // The owner's outbound envelope queue waits for its previous ACK
+        // before it can stream the response to the viewer's read.
+        await ack;
+        await session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(0, Buffer.of(1)) });
+      }
+      session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(true) });
+    } else if (session.peer === viewer.id && frameType === 2) {
+      acknowledge();
+    } else {
+      received.push(frameType);
+    }
+  });
+  await p.drain();
+  // Each endpoint allocates its own first ID before either message arrives.
+  p.server.request(1, "federation.envelope", 1000, null, p.server.signal);
+  p.client.request(1, "backend.readThread", 1000, null, p.client.signal);
+  await p.drain();
+  expect(received).toEqual([5, 2]);
+});
+
 it("delivers a terminal RPC reply only after earlier stream items settle", async () => {
   const completed: number[] = [];
   let release!: () => void;
@@ -373,4 +405,115 @@ it("allocates increasing RPC IDs even across explicit callers", async () => {
     p.client.close();
     p.server.close();
   }
+});
+
+it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a credit-blocked request", async mode => {
+  const received: number[] = [];
+  const p = pair(async ({ frameType }, _, session) => {
+    if (session.peer === viewer.id) received.push(frameType);
+  });
+  await p.drain();
+  p.server.request(1, "collection.read", 1000, null, p.server.signal);
+  await p.drain();
+  // Hold delivery to the server. Two stream items leave room for the
+  // terminal reply, but not a new request in the opposite direction.
+  const frame = { lane: 2 as const, streamId: 1, flags: 0 };
+  for (let i = 0; i < 2; i++) {
+    await p.client.sendStream({ ...frame, frameType: 5, payload: fields(i, Buffer.alloc(262000)) });
+  }
+  const caller = new AbortController();
+  await Promise.resolve();
+  p.client.request(1, "relay.pty", 1000, Buffer.alloc(512), caller.signal);
+  p.client.send({ ...frame, frameType: 2, payload: fields(true) });
+  const before = p.queue.length;
+  if (mode === "renewal") {
+    p.pin.scopes = 1n;
+    p.server.refresh();
+    // Deliver just the reverse-direction renewal, keeping window updates on hold.
+    p.queue.pop()!();
+    expect(p.client.scopes).toBe(1n);
+  } else {
+    caller.abort();
+  }
+  await Promise.resolve();
+  // No WINDOW_UPDATE or heartbeat should be needed to start this write.
+  expect(p.queue.length).toBe(before + 1);
+  await p.drain();
+  expect(received).toEqual([5, 5, 2]);
+});
+
+it.each([1, 2, 4])("assembles %i full records plus a tail without recopying prefixes", async count => {
+  const payload = Buffer.alloc(count * 65535, 42);
+  const received: Uint8Array[] = [];
+  const p = pair(async frame => { received.push(frame.payload); });
+  await p.drain();
+  p.client.send({ ...bulk(1), payload });
+  const concat = vi.spyOn(Buffer, "concat");
+  try {
+    await p.drain();
+    const assembled = concat.mock.results.reduce((sum, result) =>
+      sum + (result.value.length > 65535 ? result.value.length : 0), 0);
+    expect(assembled).toBeLessThanOrEqual(payload.length + 16);
+  } finally {
+    concat.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
+  expect(received).toHaveLength(1);
+  expect(payload.equals(received[0])).toBe(true);
+});
+
+it.each(["resolve", "reject"] as const)("ignores a stopped dial settling after restart (%s)", async outcome => {
+  const retry = new RetrySupervisor(() => 0);
+  let settle!: () => void;
+  const previous = vi.fn(() => new Promise<void>((resolve, reject) => {
+    settle = outcome === "resolve" ? resolve : reject;
+  }));
+  const current = vi.fn(async () => {});
+  retry.start("peer", previous);
+  retry.stop("peer");
+  retry.start("peer", current);
+  settle();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(previous).toHaveBeenCalledTimes(1);
+  expect(current).toHaveBeenCalledTimes(2);
+  retry.stop("peer");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+async function cancelBurst(cancelled: boolean[]) {
+  const received: number[] = [];
+  const p = pair(async frame => {
+    if (frame.lane === 2) received.push(frame.streamId);
+  });
+  await p.drain();
+  p.client.send({ ...bulk(7), payload: Buffer.alloc(16) });
+  const callers = cancelled.map((_, i) => {
+    const caller = new AbortController();
+    p.client.request(i + 1, "collection.read", 500, null, caller.signal);
+    return caller;
+  });
+  const take = vi.spyOn(Mux.prototype, "take");
+  try {
+    callers.forEach((caller, i) => { if (cancelled[i]) caller.abort(); });
+    // Allow the writer to finish without delivering any traffic to the peer.
+    await vi.advanceTimersByTimeAsync(0);
+    const expected = callers.map((_, i) => i + 1).filter(id => !cancelled[id - 1]);
+    expect(take.mock.calls.length).toBeLessThanOrEqual(expected.length + 1);
+    await p.drain();
+    expect(received).toEqual(expected);
+  } finally {
+    take.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
+}
+
+it.each([1, 8, 16, 32])("coalesces %i queued cancellations into one mux check", count =>
+  cancelBurst(Array.from({ length: count }, () => true)));
+
+it("drains only surviving queued requests in order", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 20 }), cancelBurst), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
 });

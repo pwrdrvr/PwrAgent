@@ -532,6 +532,10 @@ describe("App", () => {
     } finally {
       selection.removeAllRanges();
       cleanup();
+      // jsdom's focus fixup shares its animation-frame interval. Unmounting
+      // can schedule a fixup on the fake clock; let it finish before the
+      // clock is restored so later animation frames can be scheduled.
+      vi.advanceTimersByTime(20);
       vi.useRealTimers();
     }
   });

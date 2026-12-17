@@ -9,6 +9,7 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 import {
   folderAside,
   folderCountLabel,
+  formatBaseDrift,
   formatCompactTokens,
   readThreadInfoRow,
   threadInfoFacts,
@@ -351,4 +352,83 @@ it("rounds a count up into the next unit instead of writing 1000k", () => {
   fc.assert(fc.property(fc.integer({ min: 0, max: 5_000_000 }), (value) => {
     expect(formatCompactTokens(value)).toMatch(/^(\d{1,3}|\d{1,3}k|\d+(\.\d)?M)$/);
   }), { examples: [[999_600]] });
+});
+
+// The card's base line restates what Git measured, and says "Even with" only
+// when it measured both directions. The oracle is written from that promise,
+// not from `formatBaseDrift`.
+type BaseDriftInput = {
+  branch: "HEAD" | "feat/x";
+  baseBranch?: string;
+  ahead?: number;
+  behind?: number;
+  upstreamBehind?: number;
+  unpushed: number;
+};
+
+function expectedBaseDrift(input: BaseDriftInput): string | undefined {
+  const base = input.baseBranch;
+  const ahead = input.ahead ?? 0;
+  const behind = input.behind ?? 0;
+  const parts: string[] = [];
+  if (ahead > 0) {
+    parts.push(`${ahead} ahead${base ? ` of ${base}` : ""}${behind > 0 ? ` · ${behind} behind` : ""}`);
+  } else if (behind > 0) {
+    parts.push(`${behind} behind ${base ?? "its base"}`);
+  } else if (base && input.ahead !== undefined && input.behind !== undefined) {
+    parts.push(`Even with ${base}`);
+  }
+  if ((input.upstreamBehind ?? 0) > 0) parts.push(`${input.upstreamBehind} behind upstream/main`);
+  if (input.unpushed > 0) {
+    parts.push(input.branch === "HEAD"
+      ? `${input.unpushed} unpublished on a detached HEAD`
+      : `${input.unpushed} not pushed`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+const baseDriftInput: fc.Arbitrary<BaseDriftInput> = fc.record({
+  branch: fc.constantFrom("HEAD" as const, "feat/x" as const),
+  baseBranch: fc.option(fc.constantFrom("main", "release/2"), { nil: undefined }),
+  ahead: fc.option(fc.nat(3), { nil: undefined }),
+  behind: fc.option(fc.nat(3), { nil: undefined }),
+  upstreamBehind: fc.option(fc.nat(2), { nil: undefined }),
+  unpushed: fc.nat(2),
+}, { requiredKeys: ["branch", "unpushed"] });
+
+function baseDriftText(input: BaseDriftInput): string | undefined {
+  const thread = {
+    id: "base-drift",
+    title: "Base drift",
+    source: "codex",
+    linkedDirectories: [],
+    inbox: { unread: false },
+    updatedAt: 0,
+    observedGitBranch: input.branch,
+    gitWorkingState: {
+      dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0,
+      unpushedCommits: input.unpushed,
+      ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
+      ...(input.ahead !== undefined ? { baseAheadCommitCount: input.ahead } : {}),
+      ...(input.behind !== undefined ? { baseBehindCommitCount: input.behind } : {}),
+      ...(input.upstreamBehind !== undefined
+        ? { upstreamBranch: "upstream/main", upstreamBehindCommitCount: input.upstreamBehind }
+        : {}),
+    },
+  } as unknown as NavigationThreadSummary;
+  const row = threadInfoRowFacts(thread, { backendLabel: "Codex", machine: { label: "This machine", local: true } });
+  return row.base ? formatBaseDrift(row.base) : undefined;
+}
+
+it("states the base drift Git measured, and says even only when it measured both ways", () => {
+  fc.assert(fc.property(baseDriftInput, (input) => {
+    expect({ input, text: baseDriftText(input) }).toEqual({ input, text: expectedBaseDrift(input) });
+  }));
+});
+
+// Shrunk counterexample: a base with no counts, shown only for its unpushed
+// commit, read "Even with main · 1 unpublished on a detached HEAD".
+it("does not call a base even when Git never measured the drift", () => {
+  expect(baseDriftText({ branch: "HEAD", baseBranch: "main", unpushed: 1 }))
+    .toBe("1 unpublished on a detached HEAD");
 });

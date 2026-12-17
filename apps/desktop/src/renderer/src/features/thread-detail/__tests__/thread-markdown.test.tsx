@@ -2926,7 +2926,8 @@ describe("ThreadMarkdown", () => {
     const originalHas = Set.prototype.has;
     let hasCalls = 0;
     Set.prototype.has = function (value: unknown) {
-      hasCalls += 1;
+      // Count slug lookups, not Set.has calls inside the DOM selector engine.
+      if (typeof value === "string" && /^details(?:-\d+)?$/.test(value)) hasCalls += 1;
       return originalHas.call(this, value);
     };
     try {
