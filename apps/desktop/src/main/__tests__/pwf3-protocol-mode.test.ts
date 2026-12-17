@@ -357,17 +357,37 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
             refresh();
             await vi.waitFor(() => expect(mocks.accessToken).toHaveBeenCalledWith(edge));
             expect(client.pwf3Session).toBe(session);
-            fallbackDial.mockRejectedValueOnce(Object.assign(new Error("refused"), { statusCode: 401 }));
-            await expect(client.connectClient(fallback)).rejects.toThrow("refused");
-            expect(mocks.invalidateAccessToken).toHaveBeenCalledWith(edge);
-            mocks.invalidateAccessToken.mockClear();
+            // Re-enter through the endpoint walker with the migration already pinned.
+            const ssh = `ssh://fixture?forward=127.0.0.1:${new URL(gateway.listenUrl).port}`;
+            for (const statusCode of [401, 403, undefined]) {
+              await client.stop();
+              client = runtime("client_one", new FederationStore(viewer));
+              mocks.invalidateAccessToken.mockClear();
+              vi.mocked(dialFederationSshEndpoint).mockClear();
+              fallbackDial.mockClear();
+              const failure = statusCode === undefined
+                ? new Error("Unexpected federation auth response (untrusted PWF3 peer)")
+                : Object.assign(new Error("Unexpected federation auth response (PWF3 upgrade refused)"), { statusCode });
+              fallbackDial.mockRejectedValueOnce(failure);
+              await client.startAfterLeaseAcquired("client", configure(false, "auto", [edge, ssh], edge));
+              expect(fallbackDial.mock.calls[0][0].endpoint).toBe(edge);
+              if (statusCode === undefined) {
+                expect(mocks.invalidateAccessToken).not.toHaveBeenCalled();
+                expect(dialFederationSshEndpoint).not.toHaveBeenCalled();
+                expect(client.pwf3Session).toBeUndefined();
+                expect(client.lastConnectionError).toContain("untrusted PWF3 peer");
+              } else {
+                expect(mocks.invalidateAccessToken).toHaveBeenCalledExactlyOnceWith(edge);
+                expect(dialFederationSshEndpoint).toHaveBeenCalledOnce();
+                expect(fallbackDial.mock.calls[1][0].headers).toBeUndefined();
+                expect(client.pwf3Session?.peer).toBe("gateway_one");
+              }
+              expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBe(saved);
+            }
+          } else {
+            fallbackDial.mockRejectedValueOnce(Object.assign(new Error("refused"), { statusCode: 403 }));
+            await expect(client.connectClient(fallback)).rejects.toBeInstanceOf(CloudflareAccessRefusedError);
           }
-          fallbackDial.mockRejectedValueOnce(Object.assign(new Error("refused"), { statusCode: 403 }));
-          const refusal = client.connectClient(fallback);
-          if (first === "OAuth") {
-            await expect(refusal).rejects.toThrow("refused");
-            expect(mocks.invalidateAccessToken).toHaveBeenCalledWith(fallback);
-          } else await expect(refusal).rejects.toBeInstanceOf(CloudflareAccessRefusedError);
           expect(connectFederationClient).not.toHaveBeenCalled();
         }
         return;

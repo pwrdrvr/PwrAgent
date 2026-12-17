@@ -755,6 +755,13 @@ import { federationLocalNetworkFailureHint, federationLocalNetworkNotice } from 
 
 const log = getMainLogger("pwragent:federation-runtime");
 
+// Unlike an expired grant, a rejected access token can refresh on the next dial.
+class CloudflareAccessTokenRejectedError extends Error {
+  constructor(readonly statusCode: 401 | 403, cause: unknown) {
+    super(`Cloudflare rejected the sign-in access token (HTTP ${statusCode})`, { cause });
+  }
+}
+
 export class FederationNavigationUpgradeRequiredError extends Error {
   readonly code = "navigation_upgrade_required";
 
@@ -6620,6 +6627,7 @@ export class DesktopFederationRuntime {
         if (
           error instanceof CloudflareSignInRequiredError
           || error instanceof CloudflareAccessRefusedError
+          || error instanceof CloudflareAccessTokenRejectedError
         ) {
           cloudflareRefusal = error;
           continue;
@@ -6934,12 +6942,14 @@ export class DesktopFederationRuntime {
       // PWF3 exposes the HTTP status. Legacy ws reports it in the message.
       const status = error instanceof Error && "statusCode" in error ? error.statusCode
         : error instanceof Error ? Number(/^Unexpected server response: (40[13])$/.exec(error.message)?.[1]) : undefined;
-      if (cloudflareSignIn && (status === 401 || status === 403)) {
+      const tokenRejected = cloudflareSignIn && (status === 401 || status === 403);
+      if (tokenRejected) {
         await cloudflareSignIn.invalidateAccessToken(gatewayUrl).catch(() => undefined);
       }
       if ((cloudflareAccessEnabled || cloudflareMtlsEnabled) && status === 403) {
         throw new CloudflareAccessRefusedError(new URL(gatewayUrl).host);
       }
+      if (tokenRejected) throw new CloudflareAccessTokenRejectedError(status, error);
       throw sshFailure.error ?? (error instanceof Error ? error : new Error(String(error)));
     };
     const preferred = eligible && (!production || migrated)
