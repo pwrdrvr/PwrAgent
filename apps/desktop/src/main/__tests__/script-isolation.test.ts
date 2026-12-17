@@ -141,8 +141,7 @@ it("cannot hide a declared unknown operation behind an early return", async () =
 });
 
 it("never resolves reserved properties as host tools, including through tools.call", async () => {
-  const capabilities = { tools: ["constructor", "then", "prototype", "call"] };
-  const lookup = defineScript({ slug: "lookup", capabilities }, `
+  const lookup = defineScript({ slug: "lookup" }, `
     export default function({tools}) {
       return [typeof tools.constructor, typeof tools.then, typeof tools.prototype, typeof tools.call];
     }
@@ -150,10 +149,11 @@ it("never resolves reserved properties as host tools, including through tools.ca
   const tool = vi.fn();
   expect((await runScript(lookup, {}, { ...caller, tool })).result)
     .toEqual(["undefined", "undefined", "undefined", "function"]);
-  for (const name of capabilities.tools) {
-    const call = defineScript({ slug: "reserved", capabilities },
+  for (const name of ["constructor", "then", "prototype", "call"]) {
+    const call = defineScript({ slug: "reserved" },
       `export default function({tools}) { return tools.call("${name}", {}); }`);
     expect((await runScript(call, {}, { ...caller, tool })).error).toContain("UNKNOWN_OPERATION");
+    expect((await runScript(call, {}, { ...caller, tool })).error).toBe("Script revision quarantined");
   }
   expect(tool).not.toHaveBeenCalled();
 });
