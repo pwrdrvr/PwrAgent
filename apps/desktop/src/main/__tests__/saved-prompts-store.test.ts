@@ -43,6 +43,15 @@ describe("saved prompts on disk", () => {
     expect(elsewhere.prompts).toEqual([]);
   });
 
+  it("rejects a stale desktop edit after an external change without losing the new text", async () => {
+    const request = { name: "resolve", body: "first" };
+    const saved = await saveSavedPrompt({ directory, request });
+    await writeFile(saved.filePath, "other");
+    const edit = parseSavedPromptSaveRequest({ ...request, id: saved.id, expectedVersion: saved.version });
+    await expect(saveSavedPrompt({ directory, request: edit })).rejects.toThrow(/changed/);
+    expect(await readFile(saved.filePath, "utf8")).toBe("other");
+  });
+
   it("gives a second prompt with the same name its own file", async () => {
     const first = await saveSavedPrompt({ directory, request: { name: "review", body: "one" } });
     const second = await saveSavedPrompt({ directory, request: { name: "review", body: "two", projectPath: project } });

@@ -160,3 +160,33 @@ it("uses the same stock, personal override and reset for tool and workflow rende
   await call("delete", { name });
   expect(await service.render(name, { vars })).toBe(stock);
 });
+
+it("previews an unsaved draft with scalar overrides, defaults and owner context without side effects", async () => {
+  const draft = {
+    body: "{{repo.name}} {{pr.number}} {{risk}} {{ready}}",
+    variables: [{ name: "risk", enum: ["low", "high"], default: "low" }],
+    vars: { "pr.number": 0, ready: false },
+  };
+  expect((await call("preview", draft)).structuredContent).toMatchObject({
+    source: "draft", text: "repo 0 low false", errors: [],
+  });
+  expect((await call("preview", { ...draft, vars: { risk: "bad" } })).structuredContent)
+    .toMatchObject({ missing: ["ready"], errors: expect.arrayContaining([expect.stringContaining("risk")]) });
+  expect((await service.list()).prompts).toEqual([]);
+});
+
+it("keeps only the first of two competing edits to one prompt revision", async () => {
+  const name = "review-screen";
+  const original = (await call("get", { name })).structuredContent;
+  expect(original).toMatchObject({ source: "builtin", version: expect.any(String) });
+  const expectedVersion = original?.version;
+  const saves = await Promise.all(["one", "two"].map(body => call("upsert", { name, body, expectedVersion })));
+  expect(saves.filter(result => !result.isError)).toHaveLength(1);
+  const saved = (await call("get", { name })).structuredContent;
+  expect(saved?.version).not.toBe(expectedVersion);
+  expect((await call("preview", { name })).structuredContent)
+    .toMatchObject({ version: saved?.version, source: "personal", text: saved?.body });
+  expect((await call("delete", { name, expectedVersion })).isError).toBe(true);
+  expect((await call("delete", { name, expectedVersion: saved?.version })).isError).toBeFalsy();
+  expect((await call("get", { name })).structuredContent).toEqual(original);
+});

@@ -1,7 +1,7 @@
 import type { PromptValues } from "@pwragent/shared/prompt-template";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
-import { parseSavedPromptSaveRequest } from "../saved-prompts/saved-prompts-store";
+import { expectedPromptVersion, parseSavedPromptSaveRequest } from "../saved-prompts/saved-prompts-store";
 import type { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 import { checkAgentAccessRequest } from "./agent-access-ceiling";
 import {
@@ -22,6 +22,15 @@ function objectSchema(properties: Record<string, unknown>, required: string[]) {
 }
 
 const named = objectSchema({ name: nameField }, ["name"]);
+const expectedVersion = { type: "string", description: "Revision from get or list. Use new for create-only." };
+const variables = {
+  type: "array",
+  items: objectSchema({
+    name: nameField, required: { type: "boolean" }, description: stringField,
+    default: stringField, enum: { type: "array", items: stringField },
+  }, ["name"]),
+};
+const vars = { type: "object", additionalProperties: { anyOf: [stringField, { type: "number" }, { type: "boolean" }] } };
 const inputs = {
   list: objectSchema({}, []),
   get: named,
@@ -29,20 +38,11 @@ const inputs = {
     name: nameField,
     body: stringField,
     description: stringField,
-    variables: {
-      type: "array",
-      items: objectSchema({
-        name: nameField, required: { type: "boolean" }, description: stringField,
-        default: stringField, enum: { type: "array", items: stringField },
-      }, ["name"]),
-    },
+    variables, expectedVersion,
   }, ["name", "body"]),
-  render: objectSchema({ name: nameField, vars: { type: "object" } }, ["name"]),
-  preview: objectSchema({
-    name: nameField,
-    vars: { type: "object", additionalProperties: { anyOf: [stringField, { type: "number" }, { type: "boolean" }] } },
-  }, ["name"]),
-  delete: named,
+  render: objectSchema({ name: nameField, vars }, ["name"]),
+  preview: objectSchema({ name: nameField, body: stringField, variables, vars }, []),
+  delete: objectSchema({ name: nameField, expectedVersion }, ["name"]),
 };
 
 function isPromptValues(value: unknown): value is PromptValues {
@@ -54,9 +54,9 @@ function isPromptValues(value: unknown): value is PromptValues {
 const descriptions = {
   list: "List effective built-in, personal and current repository prompt templates.",
   render: "Render a named template with scalar vars and live context. Fail on missing or invalid required values.",
-  get: "Read a saved prompt and its variable declarations by name.",
-  upsert: "Create or replace a personal Markdown prompt. Use {{name}}, {{repo.name}}, or {{name | default: \"main\"}}. Requires Full Access.",
-  preview: "Preview a saved prompt using current thread, repo, git, PR, issue and date context. Flat vars such as pr.number override context. Check errors before use.",
+  get: "Read a prompt by name, including body, variables, source and version for guarded edits.",
+  upsert: "Create or replace a personal Markdown prompt. Pass expectedVersion from get to reject stale edits. A global stock override applies to all projects. Use {{name}}, {{repo.name}}, or {{name | default: \"main\"}}. Requires Full Access.",
+  preview: "Preview a saved name or an unsaved body with optional variable declarations in variables. Test values in vars override owner context, including dotted keys like pr.number. Check missing and errors before using the text.",
   delete: "Delete a personal prompt by name. Requires Full Access.",
 };
 
@@ -86,11 +86,17 @@ export function buildPromptTemplateToolDefinitions(owner: PromptTemplateOwner): 
         if (action === "list") {
           const { prompts, errors } = await service.catalog();
           return agentToolSuccess({
-            prompts: prompts.map(({ name, source, description }) => ({ name, source, description })),
+            prompts: prompts.map(({ name, source, description, version }) => ({ name, source, description, version })),
             errors,
           });
         }
         const { name, vars } = args;
+        if (action === "preview" && (args.body !== undefined || args.variables !== undefined)) {
+          if (name !== undefined) throw new Error("Preview either a saved name or a draft body.");
+          if (vars !== undefined && !isPromptValues(vars)) throw new Error("Expected scalar values in vars.");
+          const draft = parseSavedPromptSaveRequest({ name: "draft", body: args.body, variables: args.variables });
+          return agentToolSuccess(service.previewDraft(draft, vars));
+        }
         if (typeof name !== "string" || !name) throw new Error("A prompt name is required.");
         switch (action) {
           case "get":
@@ -104,7 +110,7 @@ export function buildPromptTemplateToolDefinitions(owner: PromptTemplateOwner): 
             return agentToolSuccess(await service.preview(name, { vars }));
           }
           case "delete":
-            return agentToolSuccess(await service.delete(name));
+            return agentToolSuccess(await service.delete(name, expectedPromptVersion(args.expectedVersion).expectedVersion));
         }
       } catch (error) {
         return agentToolFailure({ code: "invalid_arguments", message: error instanceof Error ? error.message : String(error) });

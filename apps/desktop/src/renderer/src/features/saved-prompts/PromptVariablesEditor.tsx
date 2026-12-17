@@ -112,6 +112,15 @@ export function PromptVariablesEditor(props: {
                 >
                   Remove
                 </button>
+                <input
+                  aria-label={`${label} description`}
+                  className="settings-input"
+                  disabled={disabled}
+                  placeholder="Description (optional)"
+                  style={{ gridColumn: "1 / -1" }}
+                  value={draft.description}
+                  onChange={event => update(draft.key, { description: event.target.value })}
+                />
               </li>
             );
           })}
@@ -146,38 +155,40 @@ export function PromptVariablesEditor(props: {
 
 /**
  * Fills the prompt with test values, the way a workflow or script renders
- * it, and says which variables are still missing or invalid. Dotted context
- * tokens (`{{repo.name}}`) are filled in by PwrAgent when the prompt runs.
+ * it, and says which variables are still missing or invalid. Test values are local
+ * to this preview. The owner supplies live context when the prompt runs.
  */
 export function PromptPreview(props: { body: string; variables: readonly PromptVariable[]; label?: string }) {
   const headingId = useId();
   const [values, setValues] = useState<Record<string, string>>({});
+  const fields = useMemo(() => {
+    const declared = new Set(props.variables.map(variable => variable.name));
+    const implicit = templateTokenNames(props.body).filter(name => !declared.has(name));
+    return [...props.variables, ...implicit.map((name): PromptVariable => ({ name }))];
+  }, [props.body, props.variables]);
   const result = useMemo(() => {
-    const filled: Record<string, string> = Object.fromEntries(
-      Object.entries(values).filter(([, value]) => value !== ""),
-    );
-    // Context PwrAgent fills in at run time reads as its own name here.
-    for (const name of templateTokenNames(props.body)) {
-      if (name.includes(".") && !props.variables.some((variable) => variable.name === name)) {
-        filled[name] = `‹${name}›`;
-      }
-    }
+    const filled = Object.fromEntries(fields
+      .filter(({ name }) => Object.hasOwn(values, name) && values[name] !== "")
+      .map(({ name }) => [name, values[name]]));
     try {
       return previewPromptTemplate({ body: props.body, variables: [...props.variables] }, filled);
     } catch (error) {
       return { text: "", missing: [], resolved: [], errors: [error instanceof Error ? error.message : String(error)] };
     }
-  }, [props.body, props.variables, values]);
+  }, [fields, props.body, props.variables, values]);
   return (
     <section className="prompt-preview" aria-labelledby={headingId}>
       <h3 className="prompt-preview__heading" id={headingId}>{props.label ?? "Preview"}</h3>
-      {props.variables.length ? (
+      {fields.length > props.variables.length ? (
+        <p className="settings-row__description">Try sample values for tokens in the text. Live thread context is available when the prompt runs.</p>
+      ) : null}
+      {fields.length ? (
         <div className="prompt-preview__values">
-          {props.variables.map((variable) => (
+          {fields.map((variable) => (
             <label key={variable.name} className="prompt-preview__value">
               <span>
                 {variable.name}
-                {variable.required === false ? null : <span className="prompt-preview__mark"> required</span>}
+                {variable.required === false || !props.variables.includes(variable) ? null : <span className="prompt-preview__mark"> required</span>}
               </span>
               {variable.enum?.length ? (
                 <Select<string>
@@ -187,7 +198,7 @@ export function PromptPreview(props: { body: string; variables: readonly PromptV
                     { value: "", label: variable.default ? `Default (${variable.default})` : "Not set" },
                     ...variable.enum.map((choice) => ({ value: choice, label: choice })),
                   ]}
-                  value={values[variable.name] ?? ""}
+                  value={Object.hasOwn(values, variable.name) ? values[variable.name] : ""}
                   onChange={(value) => setValues((current) => ({ ...current, [variable.name]: value }))}
                 />
               ) : (
@@ -195,7 +206,7 @@ export function PromptPreview(props: { body: string; variables: readonly PromptV
                   aria-label={`Test value for ${variable.name}`}
                   className="settings-input"
                   placeholder={variable.default ? `Default: ${variable.default}` : "Not set"}
-                  value={values[variable.name] ?? ""}
+                  value={Object.hasOwn(values, variable.name) ? values[variable.name] : ""}
                   onChange={(event) => {
                     const value = event.target.value;
                     setValues((current) => ({ ...current, [variable.name]: value }));

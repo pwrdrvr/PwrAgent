@@ -294,7 +294,7 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi; backends?
           returnFocus={returnFocus}
           onCancel={() => setRestoring(undefined)}
           onDelete={async () => {
-            await deleteSavedPrompt({ id: restoring.id });
+            await deleteSavedPrompt({ id: restoring.id, expectedVersion: restoring.version });
             focusAfterLoad.current = { id: `stock:${restoring.name}`, fallback: paneOf(returnFocus.current) };
             setRestoring(undefined);
             await load();
@@ -307,7 +307,7 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi; backends?
           returnFocus={returnFocus}
           onCancel={() => setDeleting(undefined)}
           onDelete={async () => {
-            await deleteSavedPrompt({ id: deleting.id });
+            await deleteSavedPrompt({ id: deleting.id, expectedVersion: deleting.version });
             focusAfterLoad.current = { id: neighborOf(deleting), fallback: paneOf(returnFocus.current) };
             setDeleting(undefined);
             await load();

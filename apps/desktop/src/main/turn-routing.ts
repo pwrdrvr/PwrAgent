@@ -1,6 +1,6 @@
 import { canonicalServiceTier } from "@pwragent/shared/model-option-selections";
 import {
-  isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
+  explainTurnRoute, isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
 } from "@pwragent/owner-core/turn-routing-engine";
 import { evaluateApiKeyEligibility, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
@@ -9,6 +9,7 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type TurnRouteTarget, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
+import { hasAcpStructuredHelper } from "./app-server/acp-structured-generation";
 import { getMainLogger } from "./log";
 
 export type RoutingVault = {
@@ -104,17 +105,34 @@ export class TurnRoutingService {
     return decision.effective;
   }
 
-  test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
-    return this.evaluate(context, this.matches(context, rules), allowBackendChange);
+  assertVersion(id: string, expected: unknown) {
+    if (expected === undefined) return;
+    if (!Number.isSafeInteger(expected) || expected !== (this.storage.get(id)?.version ?? 0)) {
+      throw new Error("Routing rule changed. Reload it before editing.");
+    }
+  }
+
+  async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
+    const decision = await this.evaluate(context, this.matches(context, rules), allowBackendChange);
+    return { ...decision, selection: explainTurnRoute(context, rules, decision) };
   }
 
   private async evaluate(context: TurnRouteContext, matches: StoredTurnRoutingRule[], allowBackendChange = false) {
     const decision = context.callerKind === "decision";
-    if (!matches.length) return resolveTurnRoute(context, matches, {});
+    const prompt = context.callerKind === "script" && context.stepKind === "prompt";
+    if (!matches.length && !prompt) return resolveTurnRoute(context, matches, {});
     const destination = turnRouteDestination(context, matches);
     const backend = allowBackendChange ? destination.backend : context.backend;
+    if (prompt && backend !== "codex" && !hasAcpStructuredHelper(backend)) {
+      const result = resolveTurnRoute(context, matches, {});
+      return {
+        ...result, auditReason: "rejected" as const, diagnostics: ["Backend does not support data-only script prompts."],
+      };
+    }
+    if (!matches.length && !context.selector) return resolveTurnRoute(context, matches, {});
     const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend);
-    const key = destination.apiKeyId && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
+    const key = context.callerKind !== "script" && destination.apiKeyId
+      && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
     return resolveTurnRoute(context, matches, {
       ...options, allowBackendChange, fastAllowed: this.fastAllowed(),
       eligibleKeyIds: key && eligible(key, backend, decision) ? new Set([key.id]) : undefined,

@@ -198,6 +198,7 @@ describe("Settings › Saved Prompts", () => {
     expect(saveSavedPrompt).toHaveBeenCalledWith({
       name: "merge-resolve",
       body: stockPrompt.body,
+      expectedVersion: "new",
       ...(stockPrompt.variables.length ? { variables: stockPrompt.variables } : {}),
       ...(stockPrompt.description ? { description: stockPrompt.description } : {}),
     });

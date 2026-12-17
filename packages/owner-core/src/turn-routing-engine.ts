@@ -1,12 +1,14 @@
+import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { estimateTokenUsageCost } from "@pwragent/shared/token-usage-pricing";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
 import { findOfferedModelOption, modelMenuEntryProviderId } from "@pwragent/shared/model-menu";
 import {
-  routeActionFields,
+  routeActionFields, routeMatchFields,
   type StoredTurnRoutingRule,
   type TurnRouteContext,
   type TurnRouteDecision,
   type TurnRouteTarget,
+  type TurnRouteSelection,
   type TurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
 
@@ -142,8 +144,16 @@ export function resolveTurnRoute(
     matchedRules: matched.map(({ id, version }) => ({ id, version })),
     changed: false, auditReason: "no_match", diagnostics: [],
   };
-  if (!matched.length) return result;
   const reject = (reason: string): TurnRouteDecision => ({ ...result, auditReason: "rejected", diagnostics: [reason] });
+  const script = context.callerKind === "script";
+  const prompt = script && context.stepKind === "prompt";
+  if (script && (original.apiKeyId || original.authProfileId || matched.some(r => r.set.apiKeyId || r.set.authProfileId))) {
+    return reject("Script calls cannot select credentials.");
+  }
+  if (prompt && (original.serviceTier || matched.some(r => r.set.serviceTier))) {
+    return reject("Script prompts cannot select a service tier.");
+  }
+  if (!matched.length && !(prompt && context.selector)) return result;
   if (!matched.every(checkRouteScope)) return reject("Project rules can only lower effort.");
   const effortWinner = matched.find((rule) => rule.set.reasoningEffort);
   if (effortWinner?.match.projectKey) {
@@ -159,8 +169,60 @@ export function resolveTurnRoute(
     const value = matched.find((rule) => rule.set[field] !== undefined)?.set[field] ?? original[field];
     if (value !== undefined) target[field] = value;
   }
+  // Only an omitted model can fall back. Never silently route around a
+  // rejected explicit target or retry a failed provider call.
+  if (prompt && context.selector && !target.model) {
+    const model = caps.models?.find(({ id }) => isLightweightHelperModel(id)
+      && !invalidTarget(original, { ...target, model: id }, caps));
+    if (!model) return reject("No eligible lightweight model for this script prompt. Choose a model or change the rule.");
+    return { ...result, effective: { ...target, model: model.id }, changed: true, auditReason: "fallback" };
+  }
   const reason = invalidTarget(original, target, caps);
   if (reason) return reject(reason);
+  if (!matched.length) return result;
   const changed = routeActionFields.some((field) => original[field] !== target[field]);
   return { ...result, effective: target, changed, auditReason: changed ? "routed" : "unchanged" };
+}
+
+// Explain only the named plan and rules that actually matched. Never expose
+// credential values, other projects' paths, or unrelated selectors here.
+export function explainTurnRoute(
+  context: TurnRouteContext,
+  rules: readonly StoredTurnRoutingRule[],
+  decision: TurnRouteDecision,
+): TurnRouteSelection {
+  const { selector, provenance, callerKind, role, stepKind } = context;
+  const byId = new Map(rules.map(rule => [rule.id, rule]));
+  const chosen: TurnRouteSelection["chosen"] = [];
+  const skipped: TurnRouteSelection["skipped"] = [];
+  const taken = new Set<string>();
+  for (const { id, version } of decision.matchedRules) {
+    const rule = byId.get(id)!;
+    const fields = routeActionFields.filter(field => rule.set[field] !== undefined);
+    if (decision.auditReason === "rejected") {
+      skipped.push({ id, version, fields, reason: "rejected" });
+      continue;
+    }
+    const wins: string[] = [];
+    const loses: string[] = [];
+    for (const field of fields) {
+      const key = field === "apiKeyId" || field === "authProfileId" ? "credential" : field;
+      (taken.has(key) ? loses : wins).push(field);
+      taken.add(key);
+    }
+    if (wins.length) chosen.push({ id, version, fields: wins });
+    if (loses.length) skipped.push({ id, version, fields: loses, reason: "shadowed" });
+  }
+  for (const { id, version, enabled, match } of rules) {
+    if (!selector || match.selector !== selector) continue;
+    if (!enabled) skipped.push({ id, version, fields: [], reason: "disabled" });
+    else {
+      const fields = routeMatchFields.filter(key => match[key] !== undefined && match[key] !== context[key]);
+      if (fields.length) skipped.push({ id, version, fields, reason: "mismatch" });
+    }
+  }
+  const modelSource = decision.auditReason === "rejected" ? "rejected"
+    : decision.auditReason === "fallback" ? "catalog"
+    : taken.has("model") ? "rule" : context.model ? "request" : "default";
+  return { selector, provenance, callerKind, role, stepKind, modelSource, chosen, skipped };
 }

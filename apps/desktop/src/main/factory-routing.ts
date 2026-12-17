@@ -7,7 +7,7 @@ import type { TurnRoutingService } from "./turn-routing";
 // The settings editor manages named selectors only. Leave unrelated profile
 // rules and credential routing to the existing full-access routing tools.
 export async function factoryRouting(service: TurnRoutingService, request: unknown): Promise<FactoryRoutingResult> {
-  const input = routeObject(request, ["action", "rule", "id", "context"]);
+  const input = routeObject(request, ["action", "rule", "id", "context", "expectedVersion"]);
   const store = service.storage;
   const editable = (id: string) => {
     const previous = store.get(id);
@@ -29,12 +29,16 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
     case "delete": {
       const id = routeId(input.id);
       editable(id);
+      service.assertVersion(id, input.expectedVersion);
       store.delete(id);
       break;
     }
-    case "upsert":
-      store.upsert(candidate());
+    case "upsert": {
+      const rule = candidate();
+      service.assertVersion(rule.id, input.expectedVersion);
+      store.upsert(rule);
       break;
+    }
     case "preview":
       decision = await service.preview(parseTurnRouteContext(input.context),
         input.rule === undefined ? undefined : { ...candidate(), version: 0 });

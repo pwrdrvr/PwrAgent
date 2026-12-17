@@ -12,6 +12,7 @@ export type SelectorCaller = "workflow" | "script";
 
 export type StockSelector = {
   selector: string;
+  role: string;
   description: string;
   callerKind: SelectorCaller;
   provenance: string;
@@ -19,13 +20,13 @@ export type StockSelector = {
 
 /** The selectors the stock Forge workflows ask for. */
 export const stockSelectors: readonly StockSelector[] = [
-  { selector: "merge-low", description: "Resolves low-risk, mechanical conflicts.", callerKind: "workflow", provenance: "forge" },
-  { selector: "merge-high", description: "Resolves high-risk or semantic conflicts.", callerKind: "workflow", provenance: "forge" },
-  { selector: "merge-judge", description: "Checks the result for dropped changes.", callerKind: "workflow", provenance: "forge" },
-  { selector: "merge-verify", description: "Runs targeted checks and repairs fallout.", callerKind: "workflow", provenance: "forge" },
-  { selector: "ci-classifier", description: "Compares failed CI with recent base builds.", callerKind: "script", provenance: "workflow" },
-  { selector: "review-safety", description: "Screens review feedback before sharing a category.", callerKind: "script", provenance: "workflow" },
-  { selector: "merged-plan", description: "Drafts a next step after a confirmed merge.", callerKind: "script", provenance: "workflow" },
+  { selector: "merge-low", role: "low-risk-resolver", description: "Resolves low-risk, mechanical conflicts.", callerKind: "workflow", provenance: "forge" },
+  { selector: "merge-high", role: "high-risk-resolver", description: "Resolves high-risk or semantic conflicts.", callerKind: "workflow", provenance: "forge" },
+  { selector: "merge-judge", role: "judge", description: "Checks the result for dropped changes.", callerKind: "workflow", provenance: "forge" },
+  { selector: "merge-verify", role: "verify", description: "Runs targeted checks and repairs fallout.", callerKind: "workflow", provenance: "forge" },
+  { selector: "ci-classifier", role: "classifier", description: "Compares failed CI with recent base builds.", callerKind: "script", provenance: "workflow" },
+  { selector: "review-safety", role: "classifier", description: "Screens review feedback before sharing a category.", callerKind: "script", provenance: "workflow" },
+  { selector: "merged-plan", role: "continuation", description: "Drafts a next step after a confirmed merge.", callerKind: "script", provenance: "workflow" },
 ];
 
 export type SelectorGroup = {
@@ -95,6 +96,9 @@ export function checkSelectorRule(rule: TurnRoutingRule): string | undefined {
   if (!rule.match.selector) return "Choose a selector.";
   if (!isSelectorName(rule.match.selector)) return "Use letters, digits and - . _ : / @ in the selector.";
   if (!Object.keys(rule.set).length) return "Choose a model or a reasoning effort.";
+  if (rule.match.projectKey && Object.keys(rule.set).some(field => field !== "reasoningEffort")) {
+    return "Project rules can only lower reasoning effort.";
+  }
   if (rule.set.apiKeyId || rule.set.authProfileId) return "Credentials are routed in the routing tools, not here.";
   try {
     parseTurnRoutingRule(rule);

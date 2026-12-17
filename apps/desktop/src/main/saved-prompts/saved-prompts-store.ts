@@ -8,7 +8,7 @@
  * Reads happen when the composer's `/` picker opens, so there is no watcher:
  * a hand edit shows the next time the picker opens.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parsePromptVariables } from "@pwragent/shared/prompt-template";
@@ -21,6 +21,7 @@ import {
   parseSavedPromptFile,
   savedPromptsForProject,
   serializeSavedPromptFile,
+  sameSavedPromptProject,
   toSavedPromptName,
   type SavedPrompt,
   type SavedPromptDeleteRequest,
@@ -39,6 +40,18 @@ const MAX_NAME_SUFFIX = 100;
 
 export function resolveSavedPromptsDirectory(pwragentRoot: string): string {
   return path.join(pwragentRoot, SAVED_PROMPTS_DIRECTORY_NAME);
+}
+
+export function promptVersion(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+export function expectedPromptVersion(value: unknown) {
+  if (value === undefined) return {};
+  if (typeof value !== "string" || !/^(?:new|[a-f0-9]{64})$/.test(value)) {
+    throw new Error("Invalid prompt version. Use the version returned by get or list.");
+  }
+  return { expectedVersion: value };
 }
 
 function errorMessage(error: unknown): string {
@@ -87,7 +100,7 @@ async function readPromptDirectory(params: {
       });
       // Nothing to insert. This is also a new prompt's file between being
       // claimed and being written.
-      if (prompt.body.trim()) prompts.push(prompt);
+      if (prompt.body.trim()) prompts.push({ ...prompt, version: promptVersion(text) });
     } catch (error) {
       // Deleted between the listing and the read: not an error.
       if (!isMissing(error)) errors.push({ filePath, message: errorMessage(error) });
@@ -188,6 +201,7 @@ export function parseSavedPromptSaveRequest(payload: unknown): SavedPromptSaveRe
   return {
     name: request.name,
     body: request.body,
+    ...expectedPromptVersion(request.expectedVersion),
     ...(request.variables !== undefined ? { variables: parsePromptVariables(request.variables) } : {}),
     ...(description ? { description } : {}),
     ...(projectPath ? { projectPath } : {}),
@@ -258,6 +272,34 @@ function fileFitsName(filePath: string, name: string): boolean {
   return /^[2-9]\d*$/.test(suffix) || /^[1-9]\d+$/.test(suffix);
 }
 
+// Agent and desktop writes share a directory. Serialize the read/check and
+// publication in this owner, including a first override of a stock template.
+const writes = new Map<string, Promise<void>>();
+
+async function writePrompt<T>(directory: string, write: () => Promise<T>): Promise<T> {
+  const key = path.resolve(directory);
+  const result = (writes.get(key) ?? Promise.resolve()).then(write);
+  const tail = result.then(() => {}, () => {});
+  writes.set(key, tail);
+  try {
+    return await result;
+  } finally {
+    if (writes.get(key) === tail) writes.delete(key);
+  }
+}
+
+export const promptConflict = "Prompt changed. Reopen it to review the latest version before saving.";
+
+async function checkFileVersion(filePath: string, expected: string | undefined) {
+  if (!expected) return;
+  const info = await lstat(filePath).catch((error: unknown) => {
+    if (!isMissing(error)) throw error;
+  });
+  if (!info?.isFile() || info.size > MAX_FILE_BYTES || promptVersion(await readFile(filePath, "utf8")) !== expected) {
+    throw new Error(promptConflict);
+  }
+}
+
 /**
  * Write a prompt atomically and return it as the picker will list it.
  * Replacing a prompt under a new name moves it to a file named for the new
@@ -268,6 +310,10 @@ export async function saveSavedPrompt(params: {
   request: SavedPromptSaveRequest;
   upsertByName?: boolean;
 }): Promise<SavedPrompt> {
+  return writePrompt(params.directory, () => saveFile(params));
+}
+
+async function saveFile(params: Parameters<typeof saveSavedPrompt>[0]): Promise<SavedPrompt> {
   const { directory, request } = params;
   const name = toSavedPromptName(request.name);
   const body = request.body.replace(/\r\n?/g, "\n");
@@ -280,6 +326,15 @@ export async function saveSavedPrompt(params: {
   });
   if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Prompt metadata is too large.");
   const replacing = request.id ? personalPromptFile(directory, request.id) : undefined;
+  if (replacing) {
+    await checkFileVersion(replacing, request.expectedVersion);
+  } else if (request.expectedVersion) {
+    const { prompts, errors } = await readPromptDirectory({ directory, source: "personal" });
+    if (request.expectedVersion !== "new" || errors?.some(error => fileFitsName(error.filePath, name))
+      || prompts.some(prompt => prompt.name === name && sameSavedPromptProject(prompt.projectPath, request.projectPath))) {
+      throw new Error(promptConflict);
+    }
+  }
   await mkdir(directory, { recursive: true });
   const moving = replacing !== undefined && !params.upsertByName && !fileFitsName(replacing, name);
   const temporary = path.join(directory, randomUUID() + ".tmp");
@@ -305,13 +360,14 @@ export async function saveSavedPrompt(params: {
   // The new file holds the prompt now; a prompt deleted meanwhile stays gone.
   if (moving) await unlink(replacing).catch((error: unknown) => { if (!isMissing(error)) throw error; });
   const info = await stat(filePath);
-  return parseSavedPromptFile({ text, filePath, source: "personal", updatedAt: info.mtimeMs });
+  const prompt = parseSavedPromptFile({ text, filePath, source: "personal", updatedAt: info.mtimeMs });
+  return { ...prompt, version: promptVersion(text) };
 }
 
 export function parseSavedPromptDeleteRequest(payload: unknown): SavedPromptDeleteRequest {
   const id = payload && typeof payload === "object" ? (payload as Record<string, unknown>).id : undefined;
   if (typeof id !== "string" || !id) throw new Error("Deleting a prompt needs its id.");
-  return { id };
+  return { id, ...expectedPromptVersion((payload as Record<string, unknown>).expectedVersion) };
 }
 
 /**
@@ -324,7 +380,10 @@ export async function deleteSavedPrompt(params: {
   request: SavedPromptDeleteRequest;
 }): Promise<void> {
   const filePath = personalPromptFile(params.directory, params.request.id);
-  await unlink(filePath).catch((error: unknown) => {
-    if (!isMissing(error)) throw error;
+  await writePrompt(params.directory, async () => {
+    await checkFileVersion(filePath, params.request.expectedVersion);
+    await unlink(filePath).catch((error: unknown) => {
+      if (!isMissing(error)) throw error;
+    });
   });
 }

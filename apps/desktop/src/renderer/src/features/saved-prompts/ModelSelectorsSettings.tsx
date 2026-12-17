@@ -23,6 +23,7 @@ import {
   nextSelectorRuleId,
   selectorMatchDefaults,
   selectorModelOptions,
+  stockSelectors,
   type SelectorCaller,
   type SelectorGroup,
   type SelectorModelOption,
@@ -96,7 +97,7 @@ export function ModelSelectorsSettings(props: {
         title="Model selectors"
         sectionId="model-selectors"
         chip={rules ? `${rules.length}` : undefined}
-        description="Rules choose the model and reasoning effort for workflow steps and script helpers. If no rule matches, the caller keeps its original choice."
+        description="Rules choose the model and reasoning effort for workflow steps and script helpers. Unmatched requests keep their model. Script prompts without a model use a lightweight fallback. An invalid target stops the step."
       >
         {loadError ? (
           <p className="settings-row__error model-selectors__notice" role="alert">Selectors could not be read. {loadError}</p>
@@ -161,7 +162,7 @@ export function ModelSelectorsSettings(props: {
           rule={deleting}
           onCancel={() => setDeleting(undefined)}
           onDelete={async () => {
-            const result = await factoryRouting({ action: "delete", id: deleting.id });
+            const result = await factoryRouting({ action: "delete", id: deleting.id, expectedVersion: deleting.version });
             setRules(result.rules);
             setDeleting(undefined);
           }}
@@ -185,10 +186,10 @@ function SelectorGroupRows(props: {
         <span className="saved-prompts-settings__text">
           <span className="saved-prompts-settings__name" id={headingId}>
             {group.selector}
-            <span className="saved-prompts-settings__badge">{group.stock ? "Stock" : "Script"}</span>
+            <span className="saved-prompts-settings__badge">{group.stock ? "Stock" : "Custom"}</span>
           </span>
           <span className="saved-prompts-settings__summary">
-            {group.stock?.description ?? "Asked for by scripts that name it."}
+            {group.stock ? `${group.stock.description} Role ${group.stock.role}.` : "Available to workflows and scripts by name."}
           </span>
         </span>
         <button
@@ -202,7 +203,7 @@ function SelectorGroupRows(props: {
         </button>
       </div>
       {group.rules.length === 0 ? (
-        <p className="model-selectors__empty">No rule. The caller&apos;s own model runs.</p>
+        <p className="model-selectors__empty">No selector rules.</p>
       ) : (
         <ul className="model-selectors__rules" aria-label={`${group.selector} rules`}>
           {group.rules.map((rule) => (
@@ -213,7 +214,7 @@ function SelectorGroupRows(props: {
                   {rule.enabled ? null : <span className="saved-prompts-settings__badge">Off</span>}
                 </span>
                 <span className="saved-prompts-settings__summary">
-                  {[describeMatch(rule), `priority ${rule.priority}`, rule.id].filter(Boolean).join(" · ")}
+                  {[describeMatch(rule), `priority ${rule.priority}`, `${rule.id} (v${rule.version})`].filter(Boolean).join(" · ")}
                 </span>
               </span>
               <span className="saved-prompts-settings__actions">
@@ -245,6 +246,7 @@ function SelectorGroupRows(props: {
 }
 
 const routeVerdicts: Record<TurnRouteDecision["auditReason"], { label: string; tone: SettingsChipTone }> = {
+  fallback: { label: "Lightweight fallback", tone: "ok" },
   routed: { label: "Routed", tone: "ok" },
   unchanged: { label: "Matched, no change", tone: "muted" },
   no_match: { label: "No rule matched", tone: "muted" },
@@ -255,6 +257,12 @@ const routeVerdicts: Record<TurnRouteDecision["auditReason"], { label: string; t
 export function RouteDecisionView(props: { decision: TurnRouteDecision }) {
   const { decision } = props;
   const verdict = routeVerdicts[decision.auditReason];
+  const { selection } = decision;
+  const reasons = {
+    disabled: "Off", mismatch: "Request differs", shadowed: "Overridden by a higher-ranked rule",
+    rejected: "Combined target rejected",
+  };
+  const ruleName = ({ id, version }: { id: string; version: number }) => version ? `${id} (v${version})` : `${id} (draft)`;
   return (
     <div className="model-selectors__decision">
       <span className={settingsChipClassName(verdict.tone)}>{verdict.label}</span>
@@ -262,14 +270,40 @@ export function RouteDecisionView(props: { decision: TurnRouteDecision }) {
         <dt>Caller asked for</dt>
         <dd>{describeTarget(decision.original) || "Backend default"}</dd>
         <dt>Runs on</dt>
-        <dd>{describeTarget(decision.effective) || "Backend default"}</dd>
-        <dt>Rules matched</dt>
-        <dd>
-          {decision.matchedRules.length
-            ? decision.matchedRules.map((rule) => `${rule.id} (v${rule.version})`).join(", ")
-            : "None"}
-        </dd>
+        <dd>{decision.auditReason === "rejected" ? "Blocked" : describeTarget(decision.effective) || "Backend default"}</dd>
+        {selection ? (
+          <>
+            <dt>Request</dt>
+            <dd>{[selection.selector, selection.callerKind, selection.provenance, selection.role, selection.stepKind === selection.role ? undefined : selection.stepKind]
+              .filter(Boolean).join(" · ")}</dd>
+            <dt>Model source</dt>
+            <dd>{{ catalog: "Lightweight catalog fallback", request: "Caller", default: "Backend default",
+              rule: "Routing rule", rejected: "No valid target" }[selection.modelSource]}</dd>
+            <dt>Chosen</dt>
+            <dd>{selection.chosen.length ? selection.chosen.map(rule => (
+              <div key={rule.id}>{ruleName(rule)} · {rule.fields.join(", ")}</div>
+            )) : "No rule"}</dd>
+            {selection.skipped.length ? (
+              <>
+                <dt>Skipped</dt>
+                <dd>{selection.skipped.map(rule => (
+                  <div key={rule.id}>
+                    {ruleName(rule)} · {reasons[rule.reason]}{rule.fields.length ? ` (${rule.fields.join(", ")})` : ""}
+                  </div>
+                ))}</dd>
+              </>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <dt>Rules matched</dt>
+            <dd>{decision.matchedRules.map(ruleName).join(", ") || "None"}</dd>
+          </>
+        )}
       </dl>
+      {decision.auditReason === "fallback" ? (
+        <p className="settings-row__description">No model was specified. The first compatible lightweight model in the catalog runs.</p>
+      ) : null}
       {decision.diagnostics.length ? (
         <ul className="model-selectors__diagnostics">
           {decision.diagnostics.map((diagnostic) => <li key={diagnostic}>{diagnostic}</li>)}
@@ -315,25 +349,40 @@ function SelectorDryRun(props: {
   const [selector, setSelector] = useState(firstSelector);
   const [caller, setCaller] = useState<SelectorCaller>(() => selectorMatchDefaults(firstSelector).callerKind);
   const [provenance, setProvenance] = useState(() => selectorMatchDefaults(firstSelector).provenance ?? "");
+  const [role, setRole] = useState(props.groups[0]?.stock?.role ?? "");
+  const [step, setStep] = useState("prompt");
   const [model, setModel] = useState(options[0]?.value ?? "");
   const [effort, setEffort] = useState("");
   const [busy, setBusy] = useState(false);
   const [decision, setDecision] = useState<TurnRouteDecision>();
   const [error, setError] = useState<string>();
-  const current = options.find((option) => option.value === model);
+  const automatic = caller === "script" && step === "prompt";
+  const models = automatic ? [
+    ...[...new Set(options.map(option => option.backend))].map(backend => ({
+      backend, model: "", efforts: [], value: modelOptionKey(backend, ""), label: backend + " · Automatic",
+    })),
+    ...options,
+  ] : options;
+  const current = models.find((option) => option.value === model);
+  const requestKey = JSON.stringify([caller, selector, provenance, role, step, model, effort, props.groups]);
+  const [resultKey, setResultKey] = useState("");
 
   useEffect(() => {
-    if (!model && options[0]) setModel(options[0].value);
-  }, [model, options]);
+    if (!current && options[0]) setModel(options[0].value);
+  }, [current, options]);
 
   const run = async () => {
     if (!current) return;
+    setDecision(undefined);
+    setResultKey(requestKey);
     setBusy(true);
     setError(undefined);
     try {
       const context: TurnRouteContext = {
         backend: current.backend,
-        model: current.model,
+        ...(current.model ? { model: current.model } : {}),
+        ...(role.trim() ? { role: role.trim() } : {}),
+        ...(caller === "script" ? { stepKind: step } : role.trim() ? { stepKind: role.trim() } : {}),
         ...(effort ? { reasoningEffort: effort } : {}),
         selector,
         callerKind: caller,
@@ -375,6 +424,12 @@ function SelectorDryRun(props: {
               const defaults = selectorMatchDefaults(next);
               setCaller(defaults.callerKind);
               setProvenance(defaults.provenance ?? "");
+              setRole(props.groups.find(group => group.selector === next)?.stock?.role ?? "");
+              setStep("prompt");
+              if (defaults.callerKind === "script" && current) {
+                setModel(modelOptionKey(current.backend, ""));
+                setEffort("");
+              }
             }}
           />
         </label>
@@ -400,8 +455,23 @@ function SelectorDryRun(props: {
           />
         </label>
         <label className="model-selectors__field">
+          <span>Role</span>
+          <input aria-label="Dry run role" className="settings-input" value={role} placeholder="None"
+            onChange={event => setRole(event.target.value)} />
+        </label>
+        {caller === "script" ? (
+          <label className="model-selectors__field">
+            <span>Step</span>
+            <Select<string> aria-label="Dry run step" className="settings-select" value={step} onChange={setStep}
+              options={[{ value: "prompt", label: "Prompt" }, { value: "handoff", label: "Handoff" }]} />
+          </label>
+        ) : null}
+        <label className="model-selectors__field">
           <span>Caller&apos;s model</span>
-          <ModelPicker label="Caller's model" options={options} value={model} onChange={setModel} />
+          <ModelPicker label="Caller's model" options={models} value={model} onChange={next => {
+            setModel(next);
+            setEffort("");
+          }} />
         </label>
         <label className="model-selectors__field">
           <span>Caller&apos;s effort</span>
@@ -426,8 +496,8 @@ function SelectorDryRun(props: {
         </div>
       </form>
       <div className="model-selectors__result model-selectors__result--section" role="status">
-        {error ? <p className="settings-row__error">{error}</p> : null}
-        {decision ? <RouteDecisionView decision={decision} /> : null}
+        {requestKey === resultKey && error ? <p className="settings-row__error">{error}</p> : null}
+        {requestKey === resultKey && decision ? <RouteDecisionView decision={decision} /> : null}
       </div>
     </SettingsSection>
   );
@@ -446,10 +516,11 @@ function SelectorRuleDialog(props: {
 }) {
   const { rule: original, options } = props;
   const headingId = useId();
-  const { selector: originalSelector, callerKind, provenance: originalProvenance, ...otherMatch } = original.match;
+  const { selector: originalSelector, callerKind, role: originalRole, provenance: originalProvenance, ...otherMatch } = original.match;
   const { backend: originalBackend, model: originalModel, reasoningEffort: originalEffort, ...otherSet } = original.set;
   const [selector, setSelector] = useState(originalSelector ?? "");
-  const [caller, setCaller] = useState<SelectorCaller>(callerKind === "workflow" ? "workflow" : "script");
+  const [caller, setCaller] = useState(callerKind ?? "");
+  const [role, setRole] = useState(originalRole ?? "");
   const [provenance, setProvenance] = useState(originalProvenance ?? "");
   const originalKey = originalBackend || originalModel ? modelOptionKey(originalBackend ?? "", originalModel ?? "") : "";
   const [model, setModel] = useState(originalKey);
@@ -477,7 +548,8 @@ function SelectorRuleDialog(props: {
     match: {
       ...otherMatch,
       selector: selector.trim(),
-      callerKind: caller,
+      ...(caller ? { callerKind: caller } : {}),
+      ...(role.trim() ? { role: role.trim() } : {}),
       ...(provenance.trim() ? { provenance: provenance.trim() } : {}),
     },
     set: {
@@ -491,6 +563,9 @@ function SelectorRuleDialog(props: {
     },
   };
   const problem = priorityValue === undefined ? "Priority is a whole number." : checkSelectorRule(candidate);
+  const version = props.isNew ? 0 : props.rules.find(rule => rule.id === id)?.version;
+  const draftKey = JSON.stringify(candidate);
+  const [testedKey, setTestedKey] = useState("");
   const preserved = describeMatch({ ...candidate, match: otherMatch });
 
   const save = async () => {
@@ -498,7 +573,7 @@ function SelectorRuleDialog(props: {
     setBusy(true);
     setError(undefined);
     try {
-      const result = await props.factoryRouting({ action: "upsert", rule: candidate });
+      const result = await props.factoryRouting({ action: "upsert", rule: candidate, expectedVersion: version });
       props.onSaved(result.rules);
     } catch (cause) {
       setError(errorMessage(cause));
@@ -516,7 +591,16 @@ function SelectorRuleDialog(props: {
     setBusy(true);
     setError(undefined);
     try {
-      const context: TurnRouteContext = { ...match, backend: asked.backend, model: asked.model };
+      setTestedKey(draftKey);
+      setDecision(undefined);
+      const sampleRole = match.role ?? stockSelectors.find(item => item.selector === match.selector)?.role;
+      const sampleStep = match.stepKind ?? (caller === "script" ? "prompt" : sampleRole);
+      const context: TurnRouteContext = {
+        ...match, backend: match.backend ?? asked.backend,
+        ...(sampleRole ? { role: sampleRole } : {}),
+        ...(sampleStep ? { stepKind: sampleStep } : {}),
+        ...(caller === "script" && sampleStep === "prompt" && !match.model ? {} : { model: match.model ?? asked.model }),
+      };
       const result = await props.factoryRouting({ action: "preview", context, rule: candidate });
       setDecision(result.decision);
     } catch (cause) {
@@ -561,11 +645,16 @@ function SelectorRuleDialog(props: {
           <div className="model-selectors__dialog-grid">
             <label className="save-prompt-dialog__field">
               <span>Caller</span>
-              <Select<SelectorCaller>
+              <Select<string>
                 aria-label="Caller"
                 className="settings-select"
                 disabled={busy}
-                options={callerOptions}
+                options={[
+                  { value: "", label: "Any caller" },
+                  ...callerOptions,
+                  ...(callerKind && !callerOptions.some(option => option.value === callerKind)
+                    ? [{ value: callerKind, label: callerKind }] : []),
+                ]}
                 value={caller}
                 onChange={setCaller}
               />
@@ -581,6 +670,11 @@ function SelectorRuleDialog(props: {
                 value={provenance}
                 onChange={(event) => setProvenance(event.target.value)}
               />
+            </label>
+            <label className="save-prompt-dialog__field">
+              <span>Role</span>
+              <input aria-label="Role" className="settings-input" disabled={busy} placeholder="Any"
+                value={role} onChange={event => setRole(event.target.value)} />
             </label>
             <label className="save-prompt-dialog__field">
               <span>Model</span>
@@ -633,11 +727,11 @@ function SelectorRuleDialog(props: {
             <p className="save-prompt-dialog__hint">This rule still matches {preserved}.</p>
           ) : null}
           <p className="save-prompt-dialog__hint">
-            {problem ?? `Rule ID ${id}. Higher priority wins when rules disagree.`}
+            {problem ?? `Rule ID ${id}${version ? ` (v${version})` : ""}. Higher priority wins per field.`}
           </p>
           {error ? <p className="settings-row__error" role="alert">{error}</p> : null}
           <div className="model-selectors__result" role="status">
-            {decision ? <RouteDecisionView decision={decision} /> : null}
+            {decision && testedKey === draftKey ? <RouteDecisionView decision={decision} /> : null}
           </div>
           <div className="settings-confirm-dialog__actions">
             <button className="button button--secondary" disabled={busy} type="button" onClick={props.onClose}>Cancel</button>

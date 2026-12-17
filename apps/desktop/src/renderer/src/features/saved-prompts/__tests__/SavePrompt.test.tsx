@@ -133,6 +133,7 @@ describe("Save as prompt", () => {
     expect(screen.queryByRole("button", { name: "Declare {{repo.name}}" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Declare {{risk}}" }));
     fireEvent.click(screen.getByRole("button", { name: "Declare {{branch}}" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "risk description" }), { target: { value: "Conflict severity" } });
     fireEvent.change(screen.getByRole("textbox", { name: "risk choices" }), { target: { value: "low, high" } });
     fireEvent.click(screen.getByRole("combobox", { name: "risk default" }));
     fireEvent.click(screen.getByRole("option", { name: "high" }));
@@ -140,9 +141,11 @@ describe("Save as prompt", () => {
 
     const rendered = screen.getByLabelText("Rendered prompt");
     expect(rendered).toHaveTextContent("Resolve high conflicts on");
+    expect(screen.getByText("Missing required variables: repo.name")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Test value for repo.name" }), { target: { value: "demo" } });
     expect(screen.getByText("Renders. Unset and optional: branch.")).toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox", { name: "Test value for branch" }), { target: { value: "main" } });
-    expect(rendered).toHaveTextContent("Resolve high conflicts on main in ‹repo.name›.");
+    expect(rendered).toHaveTextContent("Resolve high conflicts on main in demo.");
     expect(screen.getByText("Renders with every variable set.")).toBeInTheDocument();
 
     await act(async () => {
@@ -153,7 +156,7 @@ describe("Save as prompt", () => {
       body: "Resolve {{risk}} conflicts on {{ branch }} in {{repo.name}}.",
       projectPath: "/repo",
       variables: [
-        { name: "risk", required: true, default: "high", enum: ["low", "high"] },
+        { name: "risk", required: true, description: "Conflict severity", default: "high", enum: ["low", "high"] },
         { name: "branch", required: false },
       ],
     });

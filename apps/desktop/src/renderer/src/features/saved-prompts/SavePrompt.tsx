@@ -175,7 +175,9 @@ export function SavePromptDialog(props: {
     setBusy(true);
     setError(undefined);
     try {
+      const expectedVersion = (editing ?? replacing)?.version ?? (stockOverride && !editing ? "new" : undefined);
       const saved = await props.desktopApi.saveSavedPrompt({
+        ...(expectedVersion ? { expectedVersion } : {}),
         name: slug,
         ...(checked.variables.length ? { variables: checked.variables } : {}),
         body,
@@ -183,7 +185,7 @@ export function SavePromptDialog(props: {
         ...(targetProject ? { projectPath: targetProject } : {}),
         ...(editing ? { id: editing.id } : replacing ? { id: replacing.id } : {}),
       });
-      if (editing && replacing) await props.desktopApi.deleteSavedPrompt?.({ id: replacing.id });
+      if (editing && replacing) await props.desktopApi.deleteSavedPrompt?.({ id: replacing.id, expectedVersion: replacing.version });
       props.onSaved?.(saved);
       props.onClose();
     } catch (cause) {
@@ -208,6 +210,9 @@ export function SavePromptDialog(props: {
             ? `Edit /${editing.name}`
             : stockOverride ? `Customize /${stockOverride}` : props.name ? "New prompt" : "Save as prompt"}
         </h2>
+        {editing?.version ? (
+          <p className="settings-row__description">Editing revision {editing.version.slice(0, 10)}</p>
+        ) : null}
         <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <label className="save-prompt-dialog__field" htmlFor={nameId}>
             <span>Name</span>

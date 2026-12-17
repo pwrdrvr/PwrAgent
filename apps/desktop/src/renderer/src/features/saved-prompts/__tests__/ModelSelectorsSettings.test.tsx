@@ -71,7 +71,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     for (const selector of ["merge-low", "merge-high", "merge-judge", "merge-verify", "ci-classifier", "review-safety", "merged-plan"]) {
       expect(screen.getByRole("button", { name: `Add rule to ${selector}` })).toBeInTheDocument();
     }
-    expect(screen.getAllByText("No rule. The caller's own model runs.")).toHaveLength(6);
+    expect(screen.getAllByText("No selector rules.")).toHaveLength(6);
   });
 
   it("adds a rule to a merge selector that matches Forge workflows only", async () => {
@@ -90,6 +90,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     });
     expect(requests.at(-1)).toEqual({
       action: "upsert",
+      expectedVersion: 0,
       rule: {
         id: "selector.merge-high.1",
         priority: 10,
@@ -119,6 +120,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     });
     expect(requests.at(-1)).toEqual({
       action: "upsert",
+      expectedVersion: 0,
       rule: {
         id: "selector.lint-fix.1",
         priority: 0,
@@ -141,13 +143,14 @@ describe("Settings › Saved Prompts › Model selectors", () => {
       fireEvent.click(opener);
     });
     const dialog = screen.getByRole("dialog", { name: "Edit rule team.merge-low" });
-    expect(within(dialog).getByText("This rule still matches role resolver.")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("Role")).toHaveValue("resolver");
     fireEvent.click(within(dialog).getByRole("switch", { name: "Enabled" }));
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save rule" }));
     });
     expect(requests.at(-1)).toEqual({
       action: "upsert",
+      expectedVersion: 1,
       rule: {
         id: "team.merge-low",
         priority: 3,
@@ -165,7 +168,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Delete Rule" }));
     });
-    expect(requests.at(-1)).toEqual({ action: "delete", id: "selector.merge-low.2" });
+    expect(requests.at(-1)).toEqual({ action: "delete", id: "selector.merge-low.2", expectedVersion: 1 });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Delete rule selector.merge-low.2" })).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Delete rule selector.merge-low.1" })).toBeInTheDocument();
   });
@@ -187,7 +190,7 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     });
     expect(requests.at(-1)).toEqual({
       action: "preview",
-      context: { backend: "codex", model: "gpt-5.5", selector: "merge-low", callerKind: "workflow", provenance: "forge" },
+      context: { backend: "codex", model: "gpt-5.5", role: "low-risk-resolver", stepKind: "low-risk-resolver", selector: "merge-low", callerKind: "workflow", provenance: "forge" },
     });
     const result = (await screen.findByText("Routed")).closest<HTMLElement>(".model-selectors__decision")!;
     expect(within(result).getByText("codex · gpt-5.5")).toBeInTheDocument();
@@ -221,8 +224,44 @@ describe("Settings › Saved Prompts › Model selectors", () => {
       context: { selector: "merge-judge", callerKind: "workflow", provenance: "forge", backend: "codex" },
       rule: { id: "selector.merge-judge.1", set: { reasoningEffort: "low" } },
     });
-    expect(within(dialog).getByText("selector.merge-judge.1 (v0)")).toBeInTheDocument();
+    expect(within(dialog).getByText("selector.merge-judge.1 (draft)")).toBeInTheDocument();
     expect(current()).toEqual([]);
+  });
+
+  it("keeps an Agent rule's unrestricted caller when editing its role", async () => {
+    const { requests } = renderSelectors([stored("common", { match: { selector: "review", role: "writer" } })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rule common" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Role" }), { target: { value: "reader" } });
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Save rule" })); });
+    const last = requests.at(-1);
+    expect(last).toMatchObject({ action: "upsert", expectedVersion: 1 });
+    expect(last?.action === "upsert" && last.rule.match).toEqual({ selector: "review", role: "reader" });
+  });
+
+  it("previews a workflow script with no model and clears the explanation on input change", async () => {
+    const { requests } = renderSelectors([], {
+      original: { backend: "codex" }, effective: { backend: "codex", model: "gpt-5.5-mini" },
+      matchedRuleIds: [], matchedRules: [], diagnostics: [], changed: true, auditReason: "fallback",
+      selection: {
+        selector: "merged-plan", modelSource: "catalog", chosen: [],
+        skipped: [{ id: "other", version: 3, fields: ["role"], reason: "mismatch" }],
+      },
+    });
+    const run = await screen.findByRole("button", { name: "Dry run" });
+    choose(document.body, "Dry run selector", "merged-plan");
+    await act(async () => { fireEvent.click(run); });
+    expect(requests.at(-1)).toEqual({
+      action: "preview",
+      context: {
+        selector: "merged-plan", backend: "codex", callerKind: "script", provenance: "workflow",
+        role: "continuation", stepKind: "prompt",
+      },
+    });
+    expect(screen.getByText("Lightweight catalog fallback")).toBeInTheDocument();
+    expect(screen.getByText(/other .*role/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Dry run role"), { target: { value: "classifier" } });
+    expect(screen.queryByText("Lightweight catalog fallback")).not.toBeInTheDocument();
   });
 
   it("is absent without the routing API", () => {

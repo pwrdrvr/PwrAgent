@@ -32,13 +32,23 @@ export type TurnRoutingRule = {
 };
 export type StoredTurnRoutingRule = TurnRoutingRule & { version: number };
 
+type RuleContribution = { id: string; version: number; fields: string[] };
+
+export type TurnRouteSelection = Omit<TurnRouteTags, "projectKey"> & {
+  modelSource: "rule" | "catalog" | "request" | "default" | "rejected";
+  chosen: RuleContribution[];
+  skipped: (RuleContribution & { reason: "disabled" | "mismatch" | "shadowed" | "rejected" })[];
+};
+
 export type TurnRouteDecision = {
+  /** Snapshot explanation for dry runs and script inference. */
+  selection?: TurnRouteSelection;
   original: TurnRouteTarget;
   effective: TurnRouteTarget;
   matchedRuleIds: string[];
   matchedRules: { id: string; version: number }[];
   changed: boolean;
-  auditReason: "no_match" | "unchanged" | "routed" | "rejected";
+  auditReason: "no_match" | "fallback" | "unchanged" | "routed" | "rejected";
   diagnostics: string[];
 };
 
@@ -111,8 +121,8 @@ export function parseTurnRoutingRule(input: unknown): TurnRoutingRule {
 
 export type FactoryRoutingRequest =
   | { action: "list" }
-  | { action: "upsert"; rule: TurnRoutingRule }
-  | { action: "delete"; id: string }
+  | { action: "upsert"; rule: TurnRoutingRule; expectedVersion?: number }
+  | { action: "delete"; id: string; expectedVersion?: number }
   | { action: "preview"; context: TurnRouteContext; rule?: TurnRoutingRule };
 
 export type FactoryRoutingResult = { rules: StoredTurnRoutingRule[]; decision?: TurnRouteDecision };
