@@ -1,6 +1,6 @@
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -9,6 +9,9 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { expect, test as base } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { createOutpostDaemonStarter, OUTPOST_VIEWER_CAPABILITIES } from "../src/main/__tests__/helpers/outpost-daemon";
+import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
+import { StateDb } from "../src/main/state/state-db";
+import { recordModelSettingsRecent } from "../src/main/state/model-settings-recents-store";
 
 const specDir = path.dirname(fileURLToPath(import.meta.url));
 type StartOutpostDaemon = ReturnType<typeof createOutpostDaemonStarter>;
@@ -99,7 +102,7 @@ test("the mounted Node owner keeps one native turn and distinct immutable queued
   } finally { await app?.close(); await outpost.close(); }
 });
 
-async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: string) {
+async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: string, withDestination = false) {
   const outpost = await startOutpostDaemon({ packageRoot: path.resolve(specDir, "../../../packages/pwragent"), capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "turn_queue_pause"] });
   let app: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
   try {
@@ -109,7 +112,32 @@ async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: strin
     const file = path.join(outpost.env.PWRAGENT_TEST_DATA!, `invite-${randomUUID()}.json`);
     await writeFile(file, "{}");
     const invite = JSON.parse((await promisify(execFile)(process.execPath, [outpost.cli, "federation-invite", "--params-file", file], { env: outpost.env })).stdout);
-    app = await launchElectronApp({ secretStorage: "memory", fixturePath: path.join(specDir, "fixtures/smoke/replay.fixture.json") });
+    let fixturePath = path.join(specDir, "fixtures/smoke/replay.fixture.json");
+    if (withDestination) {
+      // The viewer has its own checkout with the same folder name as the Outpost.
+      const data = outpost.env.PWRAGENT_TEST_DATA!;
+      const repo = path.join(data, "viewer", path.basename(outpost.workspace));
+      await mkdir(repo, { recursive: true });
+      const fixture = JSON.parse(await readFile(fixturePath, "utf8"));
+      fixture.steps[0].result.methods.push("thread/start", "turn/start");
+      fixture.steps[1].result[0].linkedDirectories = [{ id: `directory:${repo}`, label: "w", path: repo, kind: "local" }];
+      fixture.steps.push(
+        { id: "start", kind: "response", method: "thread/start", result: { threadId: "review-worker" } },
+        { id: "turn", kind: "response", method: "turn/start", result: { threadId: "review-worker", turnId: "review-turn" } },
+      );
+      fixturePath = path.join(data, "viewer.fixture.json");
+      await writeFile(fixturePath, JSON.stringify(fixture));
+    }
+    app = await launchElectronApp({
+      secretStorage: "memory", fixturePath,
+      preLaunchHook: async (homeRoot) => {
+        if (!withDestination) return;
+        const db = StateDb.open(stateDbPathForHomeRoot(homeRoot));
+        try {
+          recordModelSettingsRecent(db, "todo-dispatch", { backend: "codex", model: "gpt-5.5", reasoningEffort: "xhigh" });
+        } finally { db.close(); }
+      },
+    });
     await app.window.evaluate(async encoded => {
       await (window as unknown as { pwragent: DesktopApi }).pwragent.importFederationInvite!({ invite: encoded });
     }, invite.invite);
@@ -218,7 +246,7 @@ test("viewer pause, order and held Retry controls act on the mounted owner's que
 test("an operator reviews mounted Outpost cards and starts the proposal from To-dos", async ({ startOutpostDaemon }) => {
   test.skip(process.platform === "win32", "The executable Outpost supports Linux and macOS");
   test.setTimeout(120_000);
-  const { outpost, app, identity } = await mountOutpost(startOutpostDaemon, "Outpost planning");
+  const { outpost, app, identity } = await mountOutpost(startOutpostDaemon, "Outpost planning", true);
   const data = outpost.env.PWRAGENT_TEST_DATA!;
   const calls = async () => (await readFile(path.join(data, "calls.jsonl"), "utf8"))
     .trim().split("\n").map((line) => JSON.parse(line));
@@ -248,15 +276,23 @@ test("an operator reviews mounted Outpost cards and starts the proposal from To-
     const proposal = panel.locator(".thread-todo-card").filter({ hasText: "Review proposal" });
     await proposal.getByRole("button", { name: "Show the whole proposed prompt" }).click();
     await expect(proposal.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
+    const machine = "Machine for the new thread";
+    await proposal.getByRole("button", { name: /^Machine for the new thread:/ }).click();
+    await app.window.getByRole("menu", { name: machine }).getByRole("menuitemradio", { checked: false }).click();
     const model = proposal.getByRole("button", { name: /^Model for the new thread:/ });
     await model.click();
     const picker = app.window.getByRole("dialog", { name: "Model for the new thread", exact: true });
-    await picker.getByRole("listbox", { name: "Ready settings" }).getByRole("option").first().click();
+    await picker.getByRole("option", { name: /GPT-5.5, xhigh effort/ }).click();
+    await expect(model).toHaveAccessibleName(/OpenAI, GPT-5.5, xhigh effort/);
+    expect(await app.getLastStartTurn()).toBeUndefined();
     await expect(starts()).resolves.toHaveLength(1);
     await proposal.getByRole("button", { name: "Start thread", exact: true }).click();
-    await expect.poll(async () => (await calls()).filter((call) => call.method === "turn/start").at(-1)?.params.input[0].text)
-      .toBe(prompt);
-    expect(await starts()).toHaveLength(2);
+    await expect.poll(() => app.getLastStartTurn()).toMatchObject({
+      model: "gpt-5.5", reasoningEffort: "xhigh", input: [{ type: "text", text: prompt }],
+    });
+    expect(await starts()).toHaveLength(1);
+    await expect.poll(() => outpost.rpc.request({ method: "threadTodos.list", params: { ...identity, status: "done" } }))
+      .toMatchObject({ todos: [{ title: "Review proposal", startedThread: { backend: "codex", threadId: "review-worker" } }] });
   } finally {
     await app.close();
     await outpost.close();
