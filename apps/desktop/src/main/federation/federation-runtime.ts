@@ -1,3 +1,5 @@
+import type { DescribeRequest } from "../../shared/pwf3-navigation";
+import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
@@ -4897,14 +4899,27 @@ export class DesktopFederationRuntime {
     return this.application?.remotePty(target.instanceId, client) ?? client();
   }
 
+  private nativeReader(target: FederationRemoteTarget) {
+    return this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
+  }
+
+  private desktopNavigation(target: FederationRemoteTarget, options?: FederationRpcRequestOptions) {
+    const reader = this.nativeReader(target);
+    return reader && new Pwf3DesktopNavigation(reader, target.instanceId, options);
+  }
+
+  private missingNativeReader(target: FederationRemoteTarget) {
+    const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
+      ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
+    return { ok: false as const, error: { code, retryable: wireRetryable[code] } };
+  }
+
   async readPwf3Collection(target: FederationRemoteTarget, request: CollectionRead) {
-    const navigation = this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
-    if (!navigation) {
-      const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
-        ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
-      return { ok: false as const, error: { code, retryable: wireRetryable[code] } };
-    }
-    return navigation.read(request, 5000, AbortSignal.timeout(5000));
+    return this.nativeReader(target)?.read(request, 5000, AbortSignal.timeout(5000)) ?? this.missingNativeReader(target);
+  }
+
+  async describePwf3Thread(target: FederationRemoteTarget, request: DescribeRequest) {
+    return this.nativeReader(target)?.describe(request, 5000, AbortSignal.timeout(5000)) ?? this.missingNativeReader(target);
   }
 
   onRemotePtyEvent(
@@ -4951,6 +4966,10 @@ export class DesktopFederationRuntime {
     request: FederationNavigationPageRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationNavigationPageResult> {
+    if (request.consumer === "main-sidebar" && request.query.kind === "lens") {
+      const native = this.desktopNavigation(target, rpcOptions);
+      if (native) return native.page(navigationRequestForOwner(request, target));
+    }
     this.assertRemoteNavigationQueryProtocol(target);
     if (request.inventory === "viewer") throw new Error("Viewer navigation inventory is available only on its local machine.");
     // The viewer resolves owners itself. The flag never travels to an owner.
@@ -5091,11 +5110,12 @@ export class DesktopFederationRuntime {
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
-    this.assertRemoteNavigationQueryProtocol(target);
-    const backend = this.remoteBackend(target);
-    if (!backend.getNavigationSelectedDetail) {
-      throw this.navigationUpgradeRequired(target.instanceId);
+    const native = this.desktopNavigation(target, rpcOptions);
+    if (!native) {
+      this.assertRemoteNavigationQueryProtocol(target);
     }
+    const backend = native ? undefined : this.remoteBackend(target);
+    if (!native && !backend?.getNavigationSelectedDetail) throw this.navigationUpgradeRequired(target.instanceId);
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
       backend: ownerRequest.ref.backend,
@@ -5103,10 +5123,9 @@ export class DesktopFederationRuntime {
     };
     let response: NavigationSelectedDetailResponse;
     try {
-      response = await backend.getNavigationSelectedDetail(
-        { ...ownerRequest, ref: ownerRef },
-        rpcOptions,
-      );
+      response = native
+        ? await native.selected({ ...ownerRequest, ref: ownerRef })
+        : await backend!.getNavigationSelectedDetail!({ ...ownerRequest, ref: ownerRef }, rpcOptions);
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
         throw this.navigationUpgradeRequired(target.instanceId);
@@ -5151,21 +5170,21 @@ export class DesktopFederationRuntime {
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    this.assertRemoteNavigationQueryProtocol(target);
-    const backend = this.remoteBackend(target);
-    if (!backend.getNavigationQueueProjection) {
-      throw this.navigationUpgradeRequired(target.instanceId);
+    const native = this.desktopNavigation(target, rpcOptions);
+    if (!native) {
+      this.assertRemoteNavigationQueryProtocol(target);
     }
+    const backend = native ? undefined : this.remoteBackend(target);
+    if (!native && !backend?.getNavigationQueueProjection) throw this.navigationUpgradeRequired(target.instanceId);
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
       backend: ownerRequest.ref.backend,
       threadId: ownerRequest.ref.threadId,
     };
     try {
-      const response = await backend.getNavigationQueueProjection(
-        { ...ownerRequest, ref: ownerRef },
-        rpcOptions,
-      );
+      const response = native
+        ? await native.queue({ ...ownerRequest, ref: ownerRef })
+        : await backend!.getNavigationQueueProjection!({ ...ownerRequest, ref: ownerRef }, rpcOptions);
       if (Buffer.byteLength(JSON.stringify(response), "utf8") > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }

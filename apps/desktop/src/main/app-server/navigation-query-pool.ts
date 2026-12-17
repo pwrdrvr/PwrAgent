@@ -1,3 +1,4 @@
+import type { DescribeResult } from "../../shared/pwf3-navigation";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { CollectionRead, CollectionResponse, Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -57,7 +58,7 @@ export type NavigationQueryPoolOptions = {
   onDiagnosticWarning?: (message: string, fields: Record<string, unknown>) => void;
 };
 
-type Pwf3ReadResult = { result: Pwf3IpcResult<CollectionResponse>; encodedPage?: Uint8Array } | bigint;
+type Pwf3ReadResult = DescribeResult | { result: Pwf3IpcResult<CollectionResponse>; encodedPage?: Uint8Array } | bigint;
 type ExactResources = {
   detail: NavigationSelectedDetailResponse;
   launchpad: NavigationLaunchpadConfigResponse;

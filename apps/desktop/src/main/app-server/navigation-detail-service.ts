@@ -58,7 +58,7 @@ const PENDING_WAKES_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(",\"pendingWakesIn
 const WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(",\"workspaceDirectoriesIncomplete\":true", "utf8");
 
 /** Primary directory (plus exact `projectKey` match and `linkedDirectories[0]` when distinct) for O(1) detail refreshes. */
-function selectPrimaryWorkspaceDirectories(
+export function selectPrimaryWorkspaceDirectories(
   thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
 ): AppServerThreadSummary["linkedDirectories"] {
   const directories = thread.linkedDirectories;
@@ -74,7 +74,7 @@ function selectPrimaryWorkspaceDirectories(
 }
 
 /** Put the thread's primary workspace(s) first so inline and page-1 reads prioritize them. */
-function orderWorkspaceDirectories(
+export function orderWorkspaceDirectories(
   thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
 ): AppServerThreadSummary["linkedDirectories"] {
   const directories = thread.linkedDirectories;

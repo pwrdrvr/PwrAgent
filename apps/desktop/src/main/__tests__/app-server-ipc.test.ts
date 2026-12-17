@@ -1,7 +1,7 @@
 import { Pwf3CollectionId, WireErrorCode, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
-import { requestMap } from "@pwragent/federation/pwf3-navigation/wire";
+import { requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { unwrapNavigationRead } from "../../shared/navigation-ipc-result";
 import fc from "fast-check";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -1367,6 +1367,7 @@ vi.mock("../app-server/backend-registry", () => {
     getQueuedExecutionModesSnapshot: () => ({}),
     getQueuedTurnsSnapshot: () => ({}),
     getQueuedTurnsForThread: () => [],
+    iterateQueuedTurnSummaries: () => [],
     getQueuedExecutionModeForThread: () => undefined,
     getStartupProviderRefreshStatus,
     readStartupNavigationThreads,
@@ -1494,6 +1495,42 @@ describe("app server ipc", () => {
       ok: false, error: { code: WireErrorCode.ERR_INVALID_REQUEST },
     });
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("includes mode-only queue changes in local PWF3 pages and describe manifests", async () => {
+    const source = await import("../app-server/navigation-query-source");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const { detail, describe: describeRequest } = await import("@pwragent/shared/contracts/pwf3-registry");
+    const { decodeValue, encodeValue } = await import("@pwragent/shared/contracts/pwf3-schema");
+    const { body } = await import("@pwragent/federation/pwf3-navigation/wire");
+    const thread = { backend: "codex", threadId: "local-mode" };
+    const index = vi.spyOn(source, "loadLocalNavigationQueryIndex").mockResolvedValue({
+      directories: [], threads: [{ source: "codex", id: thread.threadId, title: "Local", titleSource: "derived",
+        linkedDirectories: [], inbox: { inInbox: false } }],
+    });
+    const mode = vi.spyOn(getDesktopBackendRegistry(), "getQueuedExecutionModeForThread");
+    onTestFinished(() => { mode.mockRestore(); index.mockRestore(); });
+    registerAppServerIpcHandlers();
+    const sender = { sender: { id: 44 } };
+    const request = { collection_id: Pwf3CollectionId.THREAD_QUEUE, scope_params: tuple(tuple(thread.threadId, thread.backend), "summary") };
+    const read = async (known_rev?: Uint8Array) => {
+      const ipc = await handlers.get("pwf3:collection.read")!(sender,
+        encodeCbor(requestMap({ ...request, known_rev }))) as Pwf3IpcResult<Uint8Array>;
+      if (!ipc.ok) throw new Error("Expected local collection");
+      const page = decodeCollectionResponse(ipc.value);
+      if (!page.ok || page.value.kind !== "Page") throw new Error("Expected a fresh queue page");
+      const header = await handlers.get("pwf3:thread.describe")!(sender,
+        encodeCbor(encodeValue(describeRequest, { thread, viewOnly: true }))) as Pwf3IpcResult<Uint8Array>;
+      if (!header.ok) throw new Error("Expected local description");
+      const queue = decodeValue(detail, body(header.value)).header.manifest.get(Pwf3CollectionId.THREAD_QUEUE);
+      expect(queue?.rev).toEqual(page.value.collection_rev);
+      return page.value;
+    };
+    const before = await read();
+    mode.mockReturnValue({ mode: "auto", queuedAt: 4, nativeMode: "plan" });
+    const after = await read(before.collection_rev);
+    expect(after.metadata).toEqual(tuple("auto", "plan"));
+    expect(after.collection_rev).not.toEqual(before.collection_rev);
   });
 
   it("allows Factory commands only from the local main frame", async () => {
