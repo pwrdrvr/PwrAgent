@@ -54,7 +54,7 @@ it("serializes competing authorizations as single-owner assignments, even with s
         read: key => files.get(key),
         remove: key => files.delete(key),
       });
-      const store = { setup, get: () => ({ inputs: {} }), versions: () => [1] } as unknown as WorkflowGraphStore;
+      const store = { setup, get: () => ({ slug: "review", inputs: {}, nodes: [] }), versions: () => [1] } as unknown as WorkflowGraphStore;
       const host = {
         resolveAgentCallerExecutionMode: ({ threadId }: { threadId: string }) =>
           scheduler.schedule(Promise.resolve("full-access"), "mode " + threadId),
