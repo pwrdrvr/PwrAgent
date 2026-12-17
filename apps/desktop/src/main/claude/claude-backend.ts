@@ -959,7 +959,8 @@ export class ClaudeBackend {
   /** Threads a rewind is changing; a message for one waits in the queue. */
   private readonly rewinding = new Set<string>();
   /** Threads recovering into a new session after their upstream Claude session was deleted. */
-  private readonly recovering = new Set<string>();
+  private readonly recovering = new Map<string, Promise<void>>();
+  private readonly resumeChecks = new Map<string, Promise<boolean>>();
   /**
    * Control queries a rewind runs against a thread's session. A turn waits
    * for them to close, so two CLI processes never resume one session.
@@ -4994,17 +4995,42 @@ export class ClaudeBackend {
     }
   }
 
-  /** Read-only selection check. A live query needs no resume, and a check
-   * that raced a restart or recovery cannot speak for the new session. */
+  /** Share concurrent selections, never a settled result. Claude can remove
+   * its session between visits without changing PwrAgent's metadata. */
   async isResumeSessionMissing(threadId: string): Promise<boolean> {
-    const busy = () => this.sessions.has(threadId) || this.hasActiveOperation(threadId);
-    if (busy()) return false;
-    const session = await this.store.read(threadId);
-    const target = session.sdkSessionId ?? session.forkFromSdkSessionId;
-    if (session.ephemeral || !target || busy()) return false;
-    if (!await this.withSessionReader((reader) => claudeSessionGone(target, reader))) return false;
-    const current = await this.store.read(threadId);
-    return !busy() && (current.sdkSessionId ?? current.forkFromSdkSessionId) === target;
+    const pending = this.resumeChecks.get(threadId);
+    if (pending) return await pending;
+    const check = this.checkResumeSession(threadId);
+    this.resumeChecks.set(threadId, check);
+    try {
+      return await check;
+    } finally {
+      this.resumeChecks.delete(threadId);
+    }
+  }
+
+  private async checkResumeSession(threadId: string): Promise<boolean> {
+    while (!this.closing && !this.sessions.has(threadId)) {
+      // A recovery may still fail to save. Only the committed metadata
+      // tells a returning viewer whether the old session is still needed.
+      const recovery = this.recovering.get(threadId);
+      if (recovery) {
+        await recovery;
+        continue;
+      }
+      const session = await this.store.read(threadId);
+      const target = session.sdkSessionId ?? session.forkFromSdkSessionId;
+      if (session.ephemeral || !target || this.sessions.has(threadId) || this.closing) return false;
+      if (this.recovering.has(threadId)) continue;
+      const revision = this.options.providerEnvRevision?.();
+      const gone = await this.withSessionReader((reader) => claudeSessionGone(target, reader));
+      if (this.recovering.has(threadId) || revision !== this.options.providerEnvRevision?.()) continue;
+      if (!gone || this.sessions.has(threadId) || this.closing) return false;
+      const current = await this.store.read(threadId);
+      if (this.recovering.has(threadId) || (current.sdkSessionId ?? current.forkFromSdkSessionId) !== target) continue;
+      return !this.sessions.has(threadId) && !this.closing;
+    }
+    return false;
   }
 
   /**
@@ -5019,7 +5045,8 @@ export class ClaudeBackend {
     if (busyOther() || this.recovering.has(threadId)) {
       throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
     }
-    this.recovering.add(threadId);
+    const settled = claudeDeferred();
+    this.recovering.set(threadId, settled.promise);
     try {
       const session = await this.store.read(threadId);
       if (session.ephemeral) throw new Error("This thread has no Claude session to replace.");
@@ -5046,6 +5073,7 @@ export class ClaudeBackend {
       return { threadId };
     } finally {
       this.recovering.delete(threadId);
+      settled.resolve();
     }
   }
 
@@ -5316,6 +5344,7 @@ export class ClaudeBackend {
       // Discovery has no live session entry. Drain its CLI work too, without
       // joining notification delivery that can itself request backend close.
       Promise.allSettled([...this.discoveryOperations]),
+      Promise.allSettled([...this.resumeChecks.values()]),
       Promise.allSettled([...this.turnStarts]),
       Promise.all([...this.sessions.values()].map((live) => this.closeSession(live))),
     ]);
