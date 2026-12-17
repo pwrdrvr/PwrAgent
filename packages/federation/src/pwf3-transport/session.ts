@@ -1,4 +1,4 @@
-import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_REKEY_RECORDS, Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
@@ -17,7 +17,7 @@ export interface Options extends crypto.Negotiation {
   identity: crypto.Identity;
   /** Enable only on a dedicated reader endpoint with an owner-side handler. */
   transcriptPages?: boolean;
-  phoneReplies?: boolean;
+  liteReplies?: boolean;
   pins(): readonly crypto.Pin[];
   observePairing?: (peer: crypto.Peer) => void;
   now(): number;
@@ -399,7 +399,7 @@ export class Session {
       const part = this.rx.receive(bytes);
       this.expected++;
       // The count-based rotation can land between consecutive fragments.
-      if (this.partial.length && this.expected === (1n << 24n) + 1n) {
+      if (this.partial.length && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
         const update = unwrap(Pwf3Codec.decode(part, this.codec));
         if (update.lane !== 1 || update.frameType !== 7) throw protocol;
         return this.onControl(update);
@@ -528,7 +528,7 @@ export class Session {
     const method = envelope.get(1);
     const rule = rpcRule(method, envelope.get(3));
     if (!rule || (method === "thread.readPage" && !this.options.transcriptPages)
-      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.phoneReplies)
+      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.liteReplies)
       || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }

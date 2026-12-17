@@ -160,6 +160,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
         Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
       const origin = owner.origin?.(thread.source, thread.id);
       if (origin) row.set(15, origin);
+      row.set(17, thread.source);
       row.set(16, revision(encodeCbor(row)).subarray(0, 16));
       return row;
     });

@@ -5,7 +5,7 @@ import WebSocket from "ws";
 import { afterEach, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
-import { phonePath } from "@pwragent/federation/pwf3-transport/connect-host";
+import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
 import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
@@ -26,7 +26,7 @@ const state = vi.hoisted(() => ({
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
-vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ phoneGateway: () => gateway }) }));
+vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ liteGateway: () => gateway }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: state.subscribe }) }));
@@ -54,7 +54,7 @@ async function prepare(verify: (token: string) => boolean | Promise<boolean> = t
     },
     verifyCloudflareAccessAssertion: ({ token }) => verify(token),
   });
-  endpoint = (await gateway.start()).url + phonePath;
+  endpoint = (await gateway.start()).url + litePath;
   state.load.mockResolvedValue(setup);
   state.boundary.mockResolvedValue(Array.from({ length: 4 }, () => ({ passed: true })));
   state.probe.mockResolvedValue(hostname);
@@ -75,14 +75,14 @@ it("binds only to the existing verified gateway and unlinks without stopping it"
   const service = getManagedConnect();
   await service.run({ action: "connect-gateway" });
   expect(service.status).toMatchObject({ linked: true, state: "online", hostname, devices: [] });
-  expect(state.boundary).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://" + hostname + phonePath }));
+  expect(state.boundary).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://" + hostname + litePath }));
   expect(JSON.stringify(service.status)).not.toContain("private");
   expect(JSON.stringify(state.saved)).not.toContain("fixture");
   expect(state.saved).not.toHaveProperty("credentials");
   await service.run({ action: "connect-unlink" });
   expect(state.saved).toBeUndefined();
   expect(state.release).toHaveBeenCalledWith("federation", "connect");
-  expect((await gateway.start()).url + phonePath).toBe(endpoint);
+  expect((await gateway.start()).url + litePath).toBe(endpoint);
 });
 
 it("requires both authenticated and anonymous controls for HTTP and upgrade, including after restart", async () => {

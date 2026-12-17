@@ -1,3 +1,4 @@
+import { createNodeHybridKem } from "./node-kem";
 import { createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes, verify } from "node:crypto";
 import { CborReader, cborBytes, cborProfileMap, cborText, cborUint, cborUintMap } from "./cbor-mini";
 import { type Bytes, check, equalSecret, fixed, hash, join, lp, once, u64 } from "./errors";
@@ -367,7 +368,7 @@ function schedule(secret: Bytes, remote: Bytes, th: Bytes, kem?: Bytes) {
 
 const zero = Buffer.alloc(12);
 
-export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, kem?: HybridKem) {
+export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, kem: HybridKem | undefined = createNodeHybridKem()) {
   const secret = randomBytes(32);
   let hybrid: ReturnType<HybridKem["generate"]> | undefined;
   let active = true;
@@ -420,12 +421,12 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
   return { init, accept, cancel };
 }
 
-export function respond(identity: Identity, init: ClientInit, selection: Negotiation, kem?: HybridKem) {
+export function respond(identity: Identity, init: ClientInit, selection: Negotiation, kem: HybridKem | undefined = createNodeHybridKem()) {
   validateInit(init);
   const selected = snapshotNegotiation(selection);
   validateSelection(init, selected);
-  check(!!init.pq === !!kem, "hybrid mismatch");
-  const hybrid = kem?.encapsulate(fixed(init.pq!, 1184));
+  check(!init.pq || kem, "hybrid mismatch");
+  const hybrid = init.pq ? kem!.encapsulate(fixed(init.pq, 1184)) : undefined;
   const secret = randomBytes(32);
   let keys: ReturnType<typeof schedule> | undefined;
   try {

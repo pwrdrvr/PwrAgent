@@ -1,4 +1,4 @@
-import { PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 
@@ -49,7 +49,7 @@ function binary(value: DetCbor | undefined, length?: number) {
 
 function u64(n: number) {
   const data = new Uint8Array(8);
-  new DataView(data.buffer).setBigUint64(0, BigInt(n));
+  dataView(data).setBigUint64(0, BigInt(n));
   return data;
 }
 
@@ -111,11 +111,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         profiles, u64(scopes), remote, serverNonce, u64(32)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
-      const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+      const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
       new Uint8Array(secret).fill(0);
       const derive = (label: string, usage: KeyUsage) => subtle.deriveKey({
         name: "HKDF", hash: "SHA-256", salt: th, info: join("PWF3-", label, "\0", th),
       }, ikm, { name: "AES-GCM", length: 256 }, false, [usage]);
+      const application = async (label: string, usage: KeyUsage) => trafficKey(await subtle.deriveBits({
+        name: "HKDF", hash: "SHA-256", salt: th, info: join("PWF3-", label, "\0", th),
+      }, ikm, 256), usage, 0);
       const algorithm = { name: "AES-GCM", iv: new Uint8Array(12), additionalData: th };
       const auth = unpack(new Uint8Array(await subtle.decrypt(algorithm, await derive("hs-s2c", "decrypt"), sealed)));
       const key = binary(auth.get(2), 32);
@@ -136,14 +139,38 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        tx: await derive("app-c2s", "encrypt"), rx: await derive("app-s2c", "decrypt"),
+        scopes,
+        tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
   };
 }
 
-function cipher(counter: Uint8Array) {
-  return { name: "AES-GCM", iv: join(new Uint8Array(4), counter), additionalData: join(Uint8Array.of(0), counter) };
+function dataView(bytes: Uint8Array) {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+// Retain only non-extractable handles, wiping raw material immediately.
+async function trafficKey(raw: ArrayBuffer, usage: KeyUsage, epoch: number) {
+  try {
+    const aes = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, [usage]);
+    const mac = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return { aes, mac, epoch, usage, count: 0, started: Date.now() };
+  } finally {
+    new Uint8Array(raw).fill(0);
+  }
+}
+
+type TrafficKey = Awaited<ReturnType<typeof trafficKey>>;
+
+async function rotate(key: TrafficKey) {
+  const epoch = (key.epoch + 1) & 255;
+  const raw = await crypto.subtle.sign("HMAC", key.mac, join("PWF3-rekey-v3\0", Uint8Array.of(epoch, 1)));
+  return trafficKey(raw, key.usage, epoch);
+}
+
+function cipher(counter: Uint8Array, epoch: number) {
+  return { name: "AES-GCM", iv: join(new Uint8Array(4), counter), additionalData: join(Uint8Array.of(epoch), counter) };
 }
 
 export class ReadError extends Error {
@@ -169,15 +196,16 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
-  let tx = 0, rx = 0, stream = 0, waiting = 0, outbound = 0;
+  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0;
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
   const ready = Promise.withResolvers<void>();
-  let timer = setTimeout(close, 15000);
+  const timer = setTimeout(close, 15000);
   function close() {
     if (stopped) return;
     stopped = true;
+    keys = undefined;
     signal.removeEventListener("abort", close);
     clearTimeout(timer);
     ws.close();
@@ -186,50 +214,83 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     else if (!signal.aborted) disconnected();
   }
 
-  function send(lane: number, type: number, id: number, body: Fields) {
+  function encode(lane: number, type: number, id: number, body: Fields) {
     const payload = encodeBytes(body);
-    check(keys && !stopped && payload.length <= 65535 - 16 && ++outbound <= 32);
+    check(payload.length <= 65535 - 16);
     const header = new Uint8Array(16);
-    const view = new DataView(header.buffer);
+    const view = dataView(header);
     view.setUint32(0, PWF3_MAGIC);
     header.set([3, lane, 0, type], 4);
     view.setUint32(8, id);
     view.setUint32(12, payload.length);
+    return join(header, payload);
+  }
+
+  async function write(key: TrafficKey, bytes: Uint8Array<ArrayBuffer>) {
+    const counter = u64(key.count++);
+    const data = await crypto.subtle.encrypt(cipher(counter, key.epoch), key.aes, bytes);
+    check(!stopped && ws.bufferedAmount < 262144);
+    ws.send(join(counter, new Uint8Array(data)));
+  }
+
+  function send(lane: number, type: number, id: number, body: Fields) {
+    check(keys && !stopped && ++outbound <= 32);
+    const bytes = encode(lane, type, id, body);
     sending = sending.then(async () => {
-      check(!stopped && tx < 2 ** 24);
-      const counter = u64(tx++);
-      const data = await crypto.subtle.encrypt(cipher(counter), keys!.tx, join(header, payload));
-      check(!stopped && ws.bufferedAmount < 262144);
-      ws.send(join(counter, new Uint8Array(data)));
+      check(keys && !stopped);
+      const tx = keys.tx;
+      if (tx.count >= PWF3_REKEY_RECORDS || Date.now() - tx.started >= 3600000) {
+        await write(tx, encode(1, 7, 0, tuple((tx.epoch + 1) & 255)));
+        keys.tx = await rotate(tx);
+        check(!stopped);
+      }
+      await write(keys.tx, bytes);
       outbound--;
     }).catch(close);
   }
 
   async function receive(bytes: Uint8Array<ArrayBuffer>) {
     if (!keys) {
-      keys = await handshake.accept(bytes);
+      const accepted = await handshake.accept(bytes);
       check(!stopped);
+      keys = accepted;
       ws.send(keys.finish);
       send(3, 2, 0, tuple(1, 1, null));
       return;
     }
-    check(rx < 2 ** 24 && new DataView(bytes.buffer).getBigUint64(0) === BigInt(rx++));
-    const plain = await crypto.subtle.decrypt(cipher(bytes.subarray(0, 8)), keys.rx, bytes.subarray(8));
-    const frame = join(partial, new Uint8Array(plain));
-    const header = new DataView(frame.buffer);
+    const rx = keys.rx;
+    check(bytes.length >= 25 && dataView(bytes).getBigUint64(0) === BigInt(rx.count));
+    const plain = await crypto.subtle.decrypt(cipher(bytes.subarray(0, 8), rx.epoch), rx.aes, bytes.subarray(8));
+    // Only a count boundary can interrupt a fragmented frame. Never sniff
+    // ordinary continuation bytes for a control header.
+    const required = rx.count++ === PWF3_REKEY_RECORDS;
+    const frame = required ? new Uint8Array(plain) : join(partial, new Uint8Array(plain));
+    const header = dataView(frame);
     check(!stopped && header.getUint32(0) === PWF3_MAGIC && frame[4] === 3 && frame[6] === 0);
     const length = header.getUint32(12) + 16;
     check(length <= 262144 + 16 && frame.length <= length);
+    const lane = frame[5], type = frame[7], id = header.getUint32(8);
+    if (required || (lane === 1 && type === 7)) {
+      check(lane === 1 && type === 7 && id === 0 && length === frame.length);
+      check(unpack(frame.subarray(16)).get(1) === ((rx.epoch + 1) & 255));
+      keys.rx = await rotate(rx);
+      return;
+    }
     if (frame.length < length) {
       check(plain.byteLength === 65535);
       partial = frame;
       return;
     }
     partial = new Uint8Array();
-    const lane = frame[5], type = frame[7], id = header.getUint32(8);
     const body = unpack(frame.subarray(16));
     if (lane === 1) {
-      check(id === 0 && (type === 3 || type === 6 || (type === 10 && "sign" in pair && body.get(1) === 3)));
+      check(id === 0 && (type === 3 || type === 6 || type === 10));
+      if (type === 10) {
+        const next = body.get(1);
+        check(typeof next === "number" && Number.isInteger(next) && next >= 0
+          && next <= keys.scopes && (next & ~keys.scopes) === 0);
+        keys.scopes = next;
+      }
       if (type === 3) send(1, 4, 0, body);
       return;
     }
@@ -239,7 +300,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(type === 3);
         established = true;
         clearTimeout(timer);
-        timer = setTimeout(close, 50 * 60000);
         ready.resolve();
       } else {
         check(type === 1);
@@ -251,7 +311,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       if (type === 2) finish(fields(body.get(1)));
       else finish(undefined, new ReadError(Number(body.get(1))));
     }
-    send(1, 6, 0, tuple(lane, id, length));
+    // Only lane 3 stream 0 persists. Even a maximum frame fits the
+    // 512 KiB stream window with <32 KiB outstanding. RPC IDs are one-shot.
+    if (lane === 3) {
+      feedCredit += length;
+      if (feedCredit < 32768) return;
+      send(1, 6, 0, tuple(lane, id, feedCredit));
+      feedCredit = 0;
+    } else send(1, 6, 0, tuple(lane, id, length));
   }
 
   signal.addEventListener("abort", close, { once: true });

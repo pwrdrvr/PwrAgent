@@ -5036,10 +5036,10 @@ describe("sqlite write metrics", () => {
     leases.acquire("messaging");
     const hostname = "test.example.com";
     const gateway = { team: "team.cloudflareaccess.com", applicationId: "app", audience: "aud" };
-    const phoneGateway = vi.fn<() => object | undefined>();
+    const liteGateway = vi.fn<() => object | undefined>();
     const mocks = [
       vi.spyOn(runtime, "getRuntimeLeaseManager").mockReturnValue(leases),
-      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ phoneGateway } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
+      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ liteGateway } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
       vi.spyOn(storage, "requireSecureStorage").mockImplementation(() => {}),
       vi.spyOn(storage, "loadConnectRegistration").mockResolvedValue({
         host: randomUUID(), hostname, gateway, devices: [], privateKeyPem: "unused",
@@ -5054,11 +5054,11 @@ describe("sqlite write metrics", () => {
     ];
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const restore = async () => {
-      phoneGateway.mockClear();
+      liteGateway.mockClear();
       const service = getManagedConnect();
       await service.run({ action: "restore" });
       await vi.advanceTimersByTimeAsync(62_000);
-      expect(phoneGateway).toHaveBeenCalledTimes(6);
+      expect(liteGateway).toHaveBeenCalledTimes(6);
       expect(service.status.state).toBe("failed");
       await disposeManagedConnect();
     };
@@ -5069,7 +5069,7 @@ describe("sqlite write metrics", () => {
       });
       const { writes } = await measureSqliteWrites(async () => {
         leases.acquire("federation");
-        phoneGateway.mockReturnValue({ securityProbes: {} });
+        liteGateway.mockReturnValue({ securityProbes: {} });
         await restore();
         expect(leases.snapshot("federation").leaseHeld).toBe(true);
         leases.release("federation");

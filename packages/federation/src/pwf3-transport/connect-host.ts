@@ -52,7 +52,7 @@ export function allowedPins(devices: ConnectDevice[], now: number): Pin[] {
   }));
 }
 
-export const phonePath = "/v3/fed/phone";
+export const litePath = "/v3/fed/lite";
 
 export type ConnectHostOptions = {
   origin: string;
@@ -116,7 +116,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
     socket.setTimeout(7000, () => socket.destroy());
     socket.once("close", () => upgrading.delete(socket));
     socket.on("error", () => socket.destroy());
-    if (request.method !== "GET" || request.url !== (access ? phonePath : "/v3/fed/ws") || request.headers["sec-websocket-protocol"] !== subprotocol
+    if (request.method !== "GET" || request.url !== (access ? litePath : "/v3/fed/ws") || request.headers["sec-websocket-protocol"] !== subprotocol
       || (request.headers.origin !== undefined && request.headers.origin !== origin
         && !(options.local && request.headers.origin === "file://")) || sessions.size >= 16) {
       socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");
@@ -137,7 +137,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       sockets.handleUpgrade(request, socket, head, ws => {
         const session = bindSocket(ws, {
           identity, features: 32n, profiles: new Map([[1, 1], [2, 1]]), scopes: options.local ? 7n : 3n,
-          pins, transcriptPages: true, phoneReplies: !!options.local,
+          pins, transcriptPages: true, liteReplies: !!options.local,
           observePairing: options.local?.observe,
           now: () => performance.now(),
           async handle(frame, abort, active) {

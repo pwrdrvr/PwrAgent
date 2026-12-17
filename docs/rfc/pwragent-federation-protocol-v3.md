@@ -129,6 +129,7 @@ Carrier A runs over RFC 6455 WebSocket (binary frames only) or any reliable byte
 
 #### 3.2.1 WebSocket Upgrade Binding
 - **Canonical Endpoint:** `GET /v3/fed/ws` (exact path; legacy paths removed in 1.7.0).
+- **Lite endpoint (PwrAgent Connect):** `GET /v3/fed/lite` is a separate thin-client upgrade. The gateway MUST verify Cloudflare Access before upgrading and use a separate device pin set. Lite exposes only local reads, invalidations and explicitly authorized replies. It MUST NOT relay, forward TCP, open shells, push files or inherit desktop peer trust.
 - **Mandatory Subprotocol:** Client MUST send `Sec-WebSocket-Protocol: pwragent-fed.v3`. Server MUST echo `Sec-WebSocket-Protocol: pwragent-fed.v3` or reject with HTTP `426 Upgrade Required` / `400 Bad Request`.
 - **Binary Frames Only:** Text WebSocket frames (`opcode 0x01`) MUST cause immediate close (`1003 Unsupported Data`).
 - **Pre-Auth Size Ceiling:** Before SIGMA-I handshake completes, each WebSocket message MUST NOT exceed **`4,096` bytes** (`4 KiB`).
@@ -143,6 +144,8 @@ Legacy PwrAgent implemented a custom `Noise_IK_25519_AESGCM_SHA256` (`federation
 - **Full transcript authentication:** Protocol version, ephemeral keys, nonces, offered/selected capabilities, profiles, and grant scopes are all covered by the canonical transcript hash signed by BOTH peers.
 
 #### 3.2.3 SIGMA-I 1-RTT Handshake Wire Flow
+
+Desktop and Outpost initiate with fresh X25519 and native ML-KEM-768 (FIPS 203) when available. An initiator without native support, including a WebCrypto Lite client, can omit `pq_ek`. In that case even a hybrid responder MUST use X25519 alone and omit `pq_ct`. When offered a key, the responder MUST encapsulate or abort. The initiator MUST reject a missing or invalid ciphertext and MUST NOT automatically retry classically. Experimental 1.6.26 responders reject hybrid offers. Upgrade responders before deploying hybrid initiators, or coordinate upgrades for bidirectional peers.
 
 ```text
 Initiator (Client)                                     Responder (Server / Gateway)
@@ -160,7 +163,7 @@ Flight 1 (plaintext binary):
                                                        Generate e_s = X25519_KeyGen(), n_s = Rand(32)
                                                        dh = X25519(e_s, e_c)
                                                        MUST reject if dh == 0x00^32 (all-zero check!)
-                                                       [Optional: (kem_ct, kem_ss) = MLKEM768_Encap(pq_ek)]
+                                                       [If offered: (pq_ct, kem_ss) = MLKEM768_Encap(pq_ek)]
                                                        ikm = dh [|| kem_ss]
                                                        th_12 = SHA-256(CanonicalTranscript_1_2)
                                                        (k_hs_s2c, k_hs_c2s, k_app_s2c, k_app_c2s, session_id)
@@ -209,6 +212,8 @@ Flight 3 (AEAD encrypted client auth; 1st app frames MAY follow immediately):
 ```
 
 #### 3.2.4 Canonical Binary Transcript, Interoperable Handshake CBOR & HKDF Key Schedule
+The hybrid fields are present as a pair or both absent. Both endpoints bind the original encapsulation key and ciphertext into `th_12` and append the 32-byte KEM secret to the X25519 secret only for that pair. Removing or replacing either field fails the presence check or transcript authentication.
+
 All handshake transcript inputs MUST use canonical big-endian binary encoding (NEVER JSON). Every offered and selected capability, profile, and scope is cryptographically authenticated against active narrowing or downgrade:
 ```text
 CanonicalProfiles(map) =
@@ -275,7 +280,7 @@ After handshake completion, every byte on Carrier A travels inside directional *
 - **Replay Protection:** Receiver maintains a 128-counter sliding window (or strict monotonic `counter == expected` on ordered TCP/WS); authentication failures MUST NOT advance the window.
 - **Automatic Key Update (`KEY_UPDATE`):** Senders MUST initiate a directional `KEY_UPDATE` (Lane 1 `0x07`) after **`2^24` records** or **1 hour** (whichever comes first):
   `k_next = HKDF-Expand(k_current, "PWF3-rekey-v3\0" || u8(next_epoch), 32)`, resetting `counter = 0`.
-  Connections MUST fail closed at **`2^32` records** without rekey.
+  For SHA-256 this single expand block is HMAC-SHA-256 over the indicated info followed by `0x01`. Node and WebCrypto peers MUST support repeated updates without a session lifetime limit. Send the update under the old key before the next data record. Authenticate it and require `next_epoch = (epoch + 1) mod 256` before switching. Preserve partial frames across count-based updates. Evaluate elapsed time only between frames. Wipe superseded raw keys and fail closed at **`2^32` records** without rekey.
 - **Key Zeroization:** Ephemeral secrets, DH shared secrets, and superseded epoch keys MUST be overwritten (`Buffer.fill(0)`) immediately after derivation/rotation.
 
 ### 3.3 Carrier B — Native QUIC v1 + TLS 1.3 (`pwragent-fed/3`, v3.1+ Transport Upgrade)
@@ -373,6 +378,8 @@ Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer ma
 | `EventStream 0x04 SUB_CLOSE` | `{ 1: sub_id (u32), 2?: reason_code (u16) }` |
 | `EventStream 0x05 SUB_RESET` | `{ 1: sub_id (u32), 2: current_seq (u64), 3: reason_code (u16) }` |
 
+Lite uses Lane 2 profile `2` version 1 for `thread.readPage` (transport mask 2, Lite owner mask 3), `thread.reply` and `thread.receipt` (both require mask 7 and local reply support). The latter two MUST use the same durable caller identity across upgrades. Connect retains the original `phone:device-<key>` storage namespace independently of the Lite route so retries recover the original receipt. A grant renewal may retain or clear any granted bits, never restore them. Return credit per terminal RPC stream. On the persistent invalidation stream, aggregate consumed frame bytes up to a 32 KiB threshold before returning credit.
+
 ---
 
 ## 5. Pairing, Enrollment & Peer Trust Hygiene
@@ -463,6 +470,10 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
    - **6-digit numeric code:** `String(u32_be(sas_digest[0..4]) % 1_000_000).padStart(6, "0")` (~19.93 bits), AND
    - **4-word phonetic mnemonic:** Extract the 12 nibbles of `sas_digest[4..10]` (high nibble first per byte), partition into 4 consecutive 3-nibble groups `(n0, n1, n2)`, and map each group to `SAS_SYLLABLES[n0] + SAS_SYLLABLES[n1] + SAS_SYLLABLES[n2]` (48 bits; **~67.9 bits combined** across disjoint digest bytes) alongside the exact requested authority summary (e.g., *"Read threads & run turns"* vs *"Watch-only"*).
 6. **Operator Approval & Signed Pin:** Only after the host operator compares codes and clicks Approve does the host sign and return the approved `grant_scopes` (narrowed to operator selection) and persist the pinned peer.
+
+### 5.3a Mode 3 — QR-pinned in-band approval on Lite
+
+Reserve `pair-` and `device-` for Lite enrollment and approved devices. The QR pins the host key and supplies a five-minute nonce. After verifying the signed ClientFinish for `pair-<nonce>`, the responder calls `observePairing` and ends the handshake without granting a session. Only the first candidate for a live nonce is eligible. Compare the first eight uppercase hexadecimal characters of SHA-256 over the UTF-8 string `PwrAgent pairing v3/<nonce>/<key>`, where key is the unpadded base64url device Ed25519 public key. Explicit approval consumes the nonce and pins the device. A fresh handshake as `device-<key>` is required.
 
 ### 5.4 Mandatory Credential & Authorization Hygiene (Dormer PWR-544 + `t3code`)
 1. **OS Credential Store Protection:** Stable `Ed25519` private keys MUST be stored in macOS Keychain, Windows DPAPI/CNG, or Linux Secret Service where available. If headless/container environments fall back to file storage, enforce `0700` dir / `0600` file, verify owner/mode on every load, and surface an explicit degraded-storage indicator. The 1.6.x `Pwf3IdentityKeyStore` requires an available, encrypted backend. Desktop uses Electron `safeStorage`. Headless Outposts may use `file-key`. An unavailable or plaintext backend MUST NOT enable the carrier.
@@ -602,7 +613,7 @@ export type Pwf3IpcResult<T> =
 `PWF3` splits the 107-field `NavigationThreadSummary` and 79-field `NavigationRow` into **4 strict, non-overlapping wire projections** (encoded with integer CBOR keys + optional per-frame `string_table`):
 
 1. **`ThreadIndexRow` (Sidebar / Attention / Lens Rows — Target ≤ 250 B/row in CBOR):**
-   Contains ONLY index-list fields (`thread_id`, `parent_thread_id?`, `root_thread_id`, `title`, `status_flags: u32`, `provider_kind: u8`, `attention_rank: u64`, `updated_at_ms: u64`, `primary_repo_key?`, `linked_repo_count: u16`, `unread_count: u16`, `pending_request_count: u16`, `pr_badge?`, `queue_depth: u16`, `link_origin_id?`, `row_rev: bstr[16]`).
+   Contains ONLY index-list fields (`thread_id`, `parent_thread_id?`, `root_thread_id`, `title`, `status_flags: u32`, `provider_kind: u8`, `attention_rank: u64`, `updated_at_ms: u64`, `primary_repo_key?`, `linked_repo_count: u16`, `unread_count: u16`, `pending_request_count: u16`, `pr_badge?`, `queue_depth: u16`, `link_origin_id?`, `row_rev: bstr[16]`, `backend_id: tstr`). Desktop and Lite both send field 17 verbatim from the thread source (for example `acp:antigravity`). Field 6 groups providers as Codex (1), Claude (2) or ACP (3). Use field 17 with the thread ID for exact lookup. Desktop computes field 16 over the row including field 17 and excluding field 16.
    - **Prohibited in `ThreadIndexRow`:** Peer capability arrays, viewer-local UI state (collapse maps, local drafts), full `workspaceDirectories`, branch arrays, recent commits, audit logs, sub-agent transcripts, or full PR payloads.
    - **Result:** 100 sidebar rows occupy **~20–28 KiB** in CBOR (vs. 180–252+ KiB in legacy JSON), leaving > 8× headroom inside the 256 KiB frame cap!
 
