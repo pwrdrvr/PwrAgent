@@ -387,8 +387,8 @@ importers:
         specifier: 0.12.0-beta.333
         version: 0.12.0-beta.333(@xterm/xterm@6.1.0-beta.340)
       '@xterm/addon-search':
-        specifier: 0.17.0-beta.331
-        version: 0.17.0-beta.331(@xterm/xterm@6.1.0-beta.340)
+        specifier: 0.17.0-beta.334
+        version: 0.17.0-beta.334(@xterm/xterm@6.1.0-beta.340)
       '@xterm/addon-serialize':
         specifier: 0.15.0-beta.331
         version: 0.15.0-beta.331(@xterm/xterm@6.1.0-beta.340)
@@ -447,8 +447,8 @@ importers:
         specifier: 2.7.0
         version: 2.7.0(encoding@0.1.13)
       node-pty:
-        specifier: 1.2.0-beta.15
-        version: 1.2.0-beta.15
+        specifier: 1.2.0-beta.19
+        version: 1.2.0-beta.19
       pdfjs-dist:
         specifier: 6.5.438
         version: 6.5.438
@@ -717,7 +717,7 @@ importers:
         version: 3.3.1
       '@slack/web-api':
         specifier: ^8.1.0
-        version: 8.6.0
+        version: 8.7.0
       undici:
         specifier: ^8.10.0
         version: 8.14.1
@@ -769,8 +769,8 @@ importers:
         specifier: 5.4.4
         version: 5.4.4
       node-pty:
-        specifier: 1.2.0-beta.15
-        version: 1.2.0-beta.15
+        specifier: 1.2.0-beta.19
+        version: 1.2.0-beta.19
       pdfjs-dist:
         specifier: 6.5.438
         version: 6.5.438
@@ -2255,8 +2255,8 @@ packages:
     resolution: {integrity: sha512-F4JJd1SY5Nro1O6O4izMrBv0/IOpr+a8GGewr23tnP8zO1t9mWFLBjpNPv6nxuxhhw4JVRM9CPltBnLkZj7Ucw==}
     engines: {node: '>= 20', npm: '>=9.6.4'}
 
-  '@slack/web-api@8.6.0':
-    resolution: {integrity: sha512-D4s7vNgU2bT28+GM64cYkDIAWYxsArxQlZZVhQr38fuzVPBCFIc0XhjkH3qcakOnpj+fjtDKGcMMDoIUOIiNJQ==}
+  '@slack/web-api@8.7.0':
+    resolution: {integrity: sha512-4hEPkzPsErKsr5XC4iJW2OURhSDLCvyGrONHk0C4559j4m7ar9a69IZLLgmAHA7SB1NOFQkXKarjMoaE4JA7rw==}
     engines: {node: '>= 20', npm: '>=9.6.4'}
 
   '@stablelib/base64@1.0.1':
@@ -2894,10 +2894,10 @@ packages:
     peerDependencies:
       '@xterm/xterm': ^6.1.0-beta.337
 
-  '@xterm/addon-search@0.17.0-beta.331':
-    resolution: {integrity: sha512-oYdFS2BXVXzwosRJ9kf9niHABDaLBBk2YgAmCyYz3gQgqXb5omgQH2NcBESc1qqf0G5SzJRWTcFaNWE7aakd6A==}
+  '@xterm/addon-search@0.17.0-beta.334':
+    resolution: {integrity: sha512-EWfEkYY5Dx7/NxPkjsd/11s81TXgdnPa2fSpDmI9dEzqrk3OTdNqFArmDlunmKs6WSsawwjGpacxfkihDfRvTA==}
     peerDependencies:
-      '@xterm/xterm': ^6.1.0-beta.337
+      '@xterm/xterm': ^6.1.0-beta.340
 
   '@xterm/addon-serialize@0.15.0-beta.331':
     resolution: {integrity: sha512-UQL26TFwWulbhrvdLE21hx32hju5B6B9tTihqvd1XwfB7Fbje459/gC2Eha2Dane7YU+SZ+PIcsloA5zd4AwnQ==}
@@ -4944,8 +4944,8 @@ packages:
   node-int64@0.4.0:
     resolution: {integrity: sha512-O5lz91xSOeoXP6DulyHfllpq+Eg00MWitZIbtPfoSEvqIHdl5gfcY6hYzDWnj0qD5tz52PI08u9qUvSVeUBeHw==}
 
-  node-pty@1.2.0-beta.15:
-    resolution: {integrity: sha512-vORSzHXi4Ofl7HemVWpuudLqCPdaQb4LfpRCUpE5HPxhp4JYscl8zZwxh11p26v2wvW24WMwnMfLjhRLixrfxA==}
+  node-pty@1.2.0-beta.19:
+    resolution: {integrity: sha512-0+5A9oLX4GYEaPTNAxhVKe8AF4yCnJWdR7V5l4LO9crYafPtJyU73pLDxNxpYvXVuT+4JxxRXZmq4fPTI6630A==}
 
   node-releases@2.0.54:
     resolution: {integrity: sha512-YHs7BmmcsdAI5Ozuf8JZo6PT0mv2GIWC9vMfvUC3dp65M8hn7Ux8CPL+2oBI7juNuj9d0ndhTcznq2ODBps9cQ==}
@@ -7516,14 +7516,14 @@ snapshots:
   '@slack/socket-mode@3.2.0(undici@8.14.1)':
     dependencies:
       '@slack/logger': 5.0.0
-      '@slack/web-api': 8.6.0
+      '@slack/web-api': 8.7.0
       '@types/node': 24.19.4
       eventemitter3: 5.0.4
       undici: 8.14.1
 
   '@slack/types@3.3.1': {}
 
-  '@slack/web-api@8.6.0':
+  '@slack/web-api@8.7.0':
     dependencies:
       '@slack/logger': 5.0.0
       '@slack/types': 3.3.1
@@ -8171,7 +8171,7 @@ snapshots:
     dependencies:
       '@xterm/xterm': 6.1.0-beta.340
 
-  '@xterm/addon-search@0.17.0-beta.331(@xterm/xterm@6.1.0-beta.340)':
+  '@xterm/addon-search@0.17.0-beta.334(@xterm/xterm@6.1.0-beta.340)':
     dependencies:
       '@xterm/xterm': 6.1.0-beta.340
 
@@ -10789,7 +10789,7 @@ snapshots:
 
   node-int64@0.4.0: {}
 
-  node-pty@1.2.0-beta.15:
+  node-pty@1.2.0-beta.19:
     dependencies:
       node-addon-api: 7.1.1
 

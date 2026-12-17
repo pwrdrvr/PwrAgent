@@ -4953,6 +4953,10 @@ export class MessagingController {
     );
   }
 
+  discoverTools(...args: Parameters<MessagingAccessControl["discoverTools"]>) {
+    return this.accessControl.discoverTools(...args);
+  }
+
   async authorizeRetainedTool(
     context: PwrAgentMessagingRequest["context"],
     check: Parameters<MessagingController["checkDynamicToolPermission"]>[0],

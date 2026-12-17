@@ -114,3 +114,52 @@ tracks the source in memory for a running turn. Queued prompts keep admission
 source in their queue entry and any existing restart checkpoint.
 Codex threads with a fixed older catalog receive the tool when the runtime can
 refresh their catalog or when a new thread receives the current catalog.
+
+## Script tools
+
+`script_sdk({})` lists live operations for the calling Agent. The owner checks
+advertisement and authorization again for each invocation. A detail lookup
+such as `script_sdk({tool: "get_ci_job"})` returns the registered input schema,
+required capability, output information and effective caller mode. Unknown
+and denied lookups both return `available: false`. Looking up a name never
+executes that operation.
+
+Discovery resolves a read-only permission snapshot for one request. A retained
+actor on a peer requires one bounded projection from the messaging owner.
+After the reply, the SDK checks the active turn, Agent designation, current
+mode and messaging actor before returning definitions. If the owner cannot
+provide a projection, the SDK omits those tools. Catalog queries do
+not record denials for tools the caller did not invoke. A real call checks
+the current grants again, including argument-specific restrictions.
+
+Pass `tools` to request a standalone TypeScript declaration for up to 16
+exact names. For example, request `["get_forge_status", "prompt_template_preview",
+"decisions_invoke", "handoff_task", "get_thread_status"]`. The returned
+`definitions` text exports `ScriptContext` for author tooling. Input bounds and
+patterns remain runtime checks. The script worker takes JavaScript with no
+imports. Use `script_test` with mocks, then `script_upsert` to publish source
+and its capabilities without editing the checkout.
+
+- Declare owner operations by exact name in `capabilities.tools`. Use
+  `ctx.tools.NAME(args)` or `ctx.tools.call(name, args)`. The prompt preview
+  result includes `text`, `missing` and `errors`.
+- `decisions_list` is a discovery operation. Use a returned `decisionId`
+  with `ctx.decisions.invoke` or `invokeBatch`. For inline definitions use
+  `ctx.decisions.classify({definition, inputs})`. All three invoke through
+  `decisions_invoke` with the separate `decisions: true` capability.
+- `routing_rule_test` previews a route. `agentPrompt: true` allows one bounded
+  `ctx.agent.prompt` text answer. Only `handoff_task` starts a child among
+  these operations. Check for `redirectedToTodo` before using its returned
+  `backend`, `threadId` and optional `turnId` for status or Continue After.
+  A fresh handoff call can start another child. This bridge supplies no
+  replay or idempotency guarantee across runs.
+- Discover a connected tool as the Agent with `search_mcp_tools`. Declare
+  both `call_mcp_tool` and `mcp__<connectionId>__<toolName>` in the manifest.
+  The second entry is a grant only. Pass the exact connection, tool,
+  current schema revision and arguments to `ctx.tools.call_mcp_tool`.
+  Script calls require a live gateway turn. Any restricted role must grant
+  both entries. Discovery checks for a selected connection permitted by the
+  role without opening it. The call checks the exact tool and revision.
+  Automation connection and tool filters apply independently.
+  Fixture calls enforce the same declaration without contacting the connector.
+  Existing scripts with only the transport grant require an explicit target.

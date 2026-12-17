@@ -1266,7 +1266,7 @@ MIT
 - @slack/logger@5.0.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/socket-mode@3.2.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/types@3.3.1 | https://github.com/slackapi/node-slack-sdk
-- @slack/web-api@8.6.0 | https://github.com/slackapi/node-slack-sdk
+- @slack/web-api@8.7.0 | https://github.com/slackapi/node-slack-sdk
 - @stablelib/base64@1.0.1 | https://github.com/StableLib/stablelib
 - @tiptap/core@3.35.2 | https://github.com/ueberdosis/tiptap
 - @tiptap/extension-blockquote@3.35.2 | https://github.com/ueberdosis/tiptap
@@ -1353,7 +1353,7 @@ MIT
 - @upsetjs/venn.js@2.0.0 | https://github.com/upsetjs/venn.js
 - @vladfrangu/async_event_emitter@2.4.7 | https://github.com/vladfrangu/async_event_emitter
 - @xterm/addon-fit@0.12.0-beta.333 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
-- @xterm/addon-search@0.17.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
+- @xterm/addon-search@0.17.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
 - @xterm/addon-serialize@0.15.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
 - @xterm/addon-unicode11@0.10.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-unicode11
 - @xterm/addon-web-links@0.13.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links
@@ -1610,7 +1610,7 @@ MIT
 - node-addon-api@8.9.2 | https://github.com/nodejs/node-addon-api
 - node-emoji@2.2.0 | https://github.com/omnidan/node-emoji
 - node-fetch@2.7.0 | https://github.com/bitinn/node-fetch
-- node-pty@1.2.0-beta.15 | https://github.com/microsoft/node-pty
+- node-pty@1.2.0-beta.19 | https://github.com/microsoft/node-pty
 - object-assign@4.1.1 | sindresorhus/object-assign
 - object-inspect@1.13.4 | https://github.com/inspect-js/object-inspect
 - on-finished@2.4.1 | jshttp/on-finished
@@ -5456,7 +5456,7 @@ Applies to:
 - @slack/logger@5.0.0 (MIT)
 - @slack/socket-mode@3.2.0 (MIT)
 - @slack/types@3.3.1 (MIT)
-- @slack/web-api@8.6.0 (MIT)
+- @slack/web-api@8.7.0 (MIT)
 
 Representative file: @slack/logger@5.0.0/LICENSE
 
@@ -5830,14 +5830,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-@xterm/addon-search@0.17.0-beta.331 (MIT)
+@xterm/addon-search@0.17.0-beta.334 (MIT)
 -----------------------------------------
 
 Applies to:
-- @xterm/addon-search@0.17.0-beta.331 (MIT)
+- @xterm/addon-search@0.17.0-beta.334 (MIT)
 - @xterm/addon-web-links@0.13.0-beta.331 (MIT)
 
-Representative file: @xterm/addon-search@0.17.0-beta.331/LICENSE
+Representative file: @xterm/addon-search@0.17.0-beta.334/LICENSE
 
 Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -11527,13 +11527,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-node-pty@1.2.0-beta.15 (MIT)
+node-pty@1.2.0-beta.19 (MIT)
 ----------------------------
 
 Applies to:
-- node-pty@1.2.0-beta.15 (MIT)
+- node-pty@1.2.0-beta.19 (MIT)
 
-Representative file: node-pty@1.2.0-beta.15/LICENSE
+Representative file: node-pty@1.2.0-beta.19/LICENSE
 
 Copyright (c) 2012-2015, Christopher Jeffrey (https://github.com/chjj/)
 

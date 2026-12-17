@@ -13,6 +13,8 @@ export type AgentToolCallContext = {
   callId?: string;
   turnId?: string;
   transport: AgentToolTransport;
+  /** Owner-only hook for script calls crossing a connector approval. */
+  recheckScriptAccess?: () => Promise<void>;
   signal?: AbortSignal;
   /** Local transport response flush; never supplied by tool arguments. */
   responseFlushed?: Promise<void>;
@@ -70,6 +72,8 @@ export type AgentToolDefinition<TName extends string = string> = {
    * advertised to Codex threads created with PwrAgent dynamic tools.
    */
   advertiseMcp?: boolean;
+  /** Compatibility declarations with no backing service are unavailable to scripts. */
+  scriptAvailable?: boolean;
   deferLoading?: boolean;
   dispatch: (
     args: Record<string, unknown>,

@@ -328,6 +328,21 @@ const DEFINITION_PROPERTIES = {
   },
 };
 
+const decisionEvidence = {
+  anyOf: [
+    { type: "string" },
+    { type: "object" },
+    {
+      type: "array", minItems: 1,
+      items: {
+        type: "object", required: ["type"],
+        properties: { type: { enum: ["input_text", "input_json", "input_image"] } },
+      },
+      contains: { type: "object", required: ["type"], properties: { type: { const: "input_image" } } },
+    },
+  ],
+};
+
 const INPUT_SCHEMAS: Record<OpenAIDecisionsToolName, Record<string, unknown>> = {
   decisions_register: {
     type: "object",
@@ -380,6 +395,7 @@ const INPUT_SCHEMAS: Record<OpenAIDecisionsToolName, Record<string, unknown>> = 
         },
       },
       input: {
+        ...decisionEvidence,
         description: "One string or JSON object, or an array with optional input_text or input_json followed by input_image data URL parts.",
       },
       inputs: {
@@ -387,7 +403,7 @@ const INPUT_SCHEMAS: Record<OpenAIDecisionsToolName, Record<string, unknown>> = 
         minItems: 1,
         maxItems: OPENAI_DECISION_BOUNDS.bulkMaxItems,
         description: "A batch of inputs instead of input or inputsFile. Results come back by index.",
-        items: { description: "Same evidence shape as input, including optional image parts." },
+        items: { ...decisionEvidence, description: "Same evidence shape as input, including optional image parts." },
       },
       inputsFile: {
         type: "string",

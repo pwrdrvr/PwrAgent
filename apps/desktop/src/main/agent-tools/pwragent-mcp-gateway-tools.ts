@@ -1,9 +1,11 @@
+import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { GetPromptResult, ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH, type McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import { agentToolFailure, type AgentToolCallContentItems, type AgentToolDefinition, type AgentToolMcpContentItem } from "./agent-tool-definition";
-import { isMcpError } from "../mcp-connections/mcp-sdk";
+import { isMcpError, loadedMcpTypes } from "../mcp-connections/mcp-sdk";
+import { isStaleGatewayTool } from "../mcp-connections/mcp-connection-rpc-client";
 import { MCP_CONTEXT_METHODS, parseMcpContextRequest, READ_MCP_CONTEXT, type McpContextMethod } from "../mcp-connections/mcp-gateway-context";
 
 export function buildMcpContextToolDefinition(service: McpGatewayToolService): AgentToolDefinition {
@@ -158,6 +160,13 @@ export function buildMcpGatewayToolDefinitions(service?: McpGatewayToolService, 
           ? { ok: false, code: "upstream_tool_error", message: "The source MCP tool returned an error.", data: response, contentItems, mcpResult }
           : { ok: true, data: response, contentItems, mcpResult };
       } catch (error) {
+        // The gateway owner can invalidate the approved identity or revision
+        // during its final check, after local argument validation succeeded.
+        if (context.recheckScriptAccess && (error instanceof ScriptToolError
+          || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.InvalidParams))) {
+          const invalid = error instanceof ScriptToolError ? error.code === "VALIDATION_ERROR" : !isStaleGatewayTool(error);
+          return agentToolFailure({ code: invalid ? "invalid_arguments" : "forbidden", message: "Script connector call refused." });
+        }
         return gatewayFailure(error);
       }
     },

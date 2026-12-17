@@ -24,7 +24,11 @@ export type DynamicToolPermissionCheck = {
   arguments?: Record<string, unknown> | null;
 };
 
+export type DiscoveryTool = Pick<DynamicToolPermissionCheck, "category" | "tool">;
+
 export type DynamicToolPermissionResult = {
+  /** A discovery reply has allowed=false and cannot authorize a call. */
+  visibleTools?: string[];
   /** True when the messaging policy allows this tool call. */
   allowed: boolean;
   /** The permission that was checked and found missing. */
@@ -38,6 +42,7 @@ export type DynamicToolPermissionResult = {
 };
 
 export type MessagingAgentToolService = {
+  discoverTools?(context: PwrAgentMessagingContext, tools: DiscoveryTool[]): Promise<string[]>;
   authorizeRetainedTool?(
     context: PwrAgentMessagingContext,
     check: DynamicToolPermissionCheck,

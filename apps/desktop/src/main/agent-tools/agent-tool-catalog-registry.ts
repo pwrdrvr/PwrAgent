@@ -1,3 +1,4 @@
+import { scriptSdkTool, type ScriptSdkHandler } from "./pwragent-script-sdk-tool";
 import { assignedAgentTools, type AssignedAgentHandler } from "./pwragent-assigned-agent-tools";
 import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
 import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
@@ -77,6 +78,7 @@ import type { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-
 export type ResolvedAgentToolCatalog = {
   id: AgentToolCatalogId;
   summary: AgentToolCatalogSummary;
+  scriptEnabled?: boolean;
   dynamicTools: DynamicToolSpec[];
   router: AgentToolRouter;
 };
@@ -123,6 +125,7 @@ export function resolveAgentToolCatalogs(params: {
   assignedAgentHandler?: AssignedAgentHandler;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
+  scriptSdk?: ScriptSdkHandler;
   federationHandler?: PwrAgentFederationHandler;
   mcpConnectionHandler?: PwrAgentMcpConnectionHandler;
   mcpGatewayTools?: McpGatewayToolService;
@@ -155,25 +158,32 @@ export function resolveAgentToolCatalogs(params: {
   jobMonitorCreationEnabled?: boolean;
   antigravityMcpContext?: boolean;
 }): ResolvedAgentToolCatalog[] {
+  // Keep compatibility definitions in the native catalog even when the
+  // backing service is absent. They cannot fulfill a programmatic call.
+  function bound<T extends import("./agent-tool-definition").AgentToolDefinition>(handler: unknown, tools: T[]) {
+    return handler ? tools : tools.map(tool => ({ ...tool, scriptAvailable: false }));
+  }
+
   const automationRouter = new AgentToolRouter([
-    ...buildAutomationInspectionToolDefinitions(params.automationInspectionHandler),
+    ...bound(params.automationInspectionHandler, buildAutomationInspectionToolDefinitions(params.automationInspectionHandler)),
     ...assignedAgentTools(params.assignedAgentHandler),
     ...workflowTools(params.workflowHandler),
     ...scriptTools(params.scriptHandler),
+    ...(params.scriptSdk ? [scriptSdkTool(params.scriptSdk)] : []),
   ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
-    ...buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true }),
+    ...bound(params.appManagementHandler, buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true })),
     ...(params.routingTools ? buildTurnRoutingTools(params.routingTools) : []),
     buildPwrAgentToolGuideDefinition(),
     ...(params.currentTurnInputSource ? [buildCurrentTurnInputSourceTool(params.currentTurnInputSource)] : []),
   ]);
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
   const threadRouter = new AgentToolRouter([
-    ...buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler),
+    ...bound(params.threadInspectionHandler, buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler)),
     ...(params.promptTemplateOwner ? buildPromptTemplateToolDefinitions(params.promptTemplateOwner) : []),
     ...(params.fileOutlineTool ? [params.fileOutlineTool] : []),
-    ...buildTerminalOutputToolDefinitions(params.terminalOutputHandler),
+    ...bound(params.terminalOutputHandler, buildTerminalOutputToolDefinitions(params.terminalOutputHandler)),
   ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });
   const threadDynamicTools = threadRouter.buildDynamicToolSpecs();
   const forgeRouter = new AgentToolRouter(buildForgeToolDefinitions({
@@ -183,15 +193,15 @@ export function resolveAgentToolCatalogs(params: {
   }));
   const forgeDynamicTools = forgeRouter.buildDynamicToolSpecs();
   const messagingRouter = new AgentToolRouter([
-    ...buildPwrAgentMessagingToolDefinitions(params.messagingHandler),
+    ...bound(params.messagingHandler, buildPwrAgentMessagingToolDefinitions(params.messagingHandler)),
     ...buildMessagingWorkingUpdatesToolDefinitions(params.messagingWorkingUpdatesHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent messaging tool." });
   const messagingDynamicTools = messagingRouter.buildDynamicToolSpecs();
   const threadOrchestrationRouter = new AgentToolRouter(
     [
-      ...buildPwrAgentThreadOrchestrationToolDefinitions(
+      ...bound(params.threadOrchestrationHandler, buildPwrAgentThreadOrchestrationToolDefinitions(
         params.threadOrchestrationHandler,
-      ),
+      )),
       ...buildResourceCheckoutToolDefinitions(
         options?.taskMonitorRole === "monitor" ? undefined : params.checkoutHandler,
         params.checkoutMode,
@@ -200,11 +210,11 @@ export function resolveAgentToolCatalogs(params: {
         options?.taskMonitorRole === "monitor" ? undefined : params.researchHandler,
         { decisionsReady: params.researchDecisionsReady === true },
       ),
-      ...buildPwrAgentTaskMonitorToolDefinitions(
+      ...bound(params.taskMonitorHandler, buildPwrAgentTaskMonitorToolDefinitions(
         params.taskMonitorHandler,
         options?.taskMonitorRole,
         options?.jobMonitorCreationEnabled,
-      ),
+      )),
     ],
   );
   const threadOrchestrationDynamicTools =
@@ -215,7 +225,7 @@ export function resolveAgentToolCatalogs(params: {
   const federationDynamicTools = federationRouter.buildDynamicToolSpecs();
   const mcpConnectionRouter = new AgentToolRouter([
     ...buildPwrAgentMcpConnectionToolDefinitions(params.mcpConnectionHandler),
-    ...buildMcpGatewayToolDefinitions(params.mcpGatewayTools, params.tokenMiserStore),
+    ...bound(params.mcpGatewayTools, buildMcpGatewayToolDefinitions(params.mcpGatewayTools, params.tokenMiserStore)),
     ...(options?.antigravityMcpContext && params.mcpGatewayTools ? [buildMcpContextToolDefinition(params.mcpGatewayTools)] : []),
   ]);
   const mcpConnectionDynamicTools = mcpConnectionRouter.buildDynamicToolSpecs();
@@ -346,6 +356,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "star_map",
+      scriptEnabled: Boolean(params.starMapHandler),
       dynamicTools: starMapDynamicTools,
       router: starMapRouter,
       summary: {
@@ -362,6 +373,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "thread_todos",
+      scriptEnabled: Boolean(params.threadTodoHandler),
       dynamicTools: threadTodoDynamicTools,
       router: threadTodoRouter,
       summary: {
@@ -378,6 +390,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "openai_decisions",
+      scriptEnabled: Boolean(params.openAIDecisionsHandler),
       dynamicTools: openAIDecisionsDynamicTools,
       router: openAIDecisionsRouter,
       summary: {
@@ -397,6 +410,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "factory",
+      scriptEnabled: Boolean(params.factoryHandler),
       dynamicTools: factoryDynamicTools,
       router: factoryRouter,
       summary: {
@@ -416,6 +430,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "federation",
+      scriptEnabled: Boolean(params.federationHandler),
       dynamicTools: federationDynamicTools,
       router: federationRouter,
       summary: {
