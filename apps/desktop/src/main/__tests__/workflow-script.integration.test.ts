@@ -181,11 +181,13 @@ it("rechecks discovered grants and durably quarantines only the revision calling
     return ctx.tools.get_forge_status({});
   }`, { tools: ["invented", tool] });
   expect(await call("script_run", { slug })).toMatchObject({
-    status: "failed", revision: bad.revision, error: expect.stringContaining("UNKNOWN_OPERATION"),
+    status: "failed", revision: bad.revision, toolCallCount: 1,
+    error: "UNKNOWN_OPERATION: script revision quarantined",
   });
   await reopen();
   expect(await call("script_run", { slug })).toMatchObject({
-    status: "failed", revision: bad.revision, error: expect.stringContaining("quarantined"),
+    status: "failed", revision: bad.revision, toolCallCount: 0,
+    error: "Script revision quarantined",
   });
   expect(forge).not.toHaveBeenCalled();
   expect(await run("main")).toMatchObject({ status: "succeeded", revision: pin.revision, result: { source: "cache" } });
