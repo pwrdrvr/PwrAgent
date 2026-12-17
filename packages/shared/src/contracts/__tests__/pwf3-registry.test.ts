@@ -122,13 +122,40 @@ it("pins identical JSON for Swift and TypeScript, including the RFC byte example
     if ("method" in v && v.method) {
       const decoded = codec.decodeCbor(fromHex(v.hex));
       if (!decoded.ok) throw Error(v.name);
-      expect(authorizePwf3Operation(v.role === 3 ? PeerRole.gateway : client, support,
+      const negotiated = {
+        coreFeatureBits: BigInt(v.features!),
+        profiles: new Map(v.profiles!.map(([profile, version]) => [profile, version])),
+      };
+      expect(authorizePwf3Operation(v.role === 3 ? PeerRole.gateway : client, negotiated,
         BigInt(v.grants!), v.method, decoded.value)).toBe(v.error);
     } else {
       const schema = examples.find(example => example.name === v.schema)!.schema;
       expect(() => decodeCanonical(codec, schema, fromHex(v.hex)), v.name).toThrow(SchemaError);
     }
   }
+});
+
+it("binds the dispatch to the same receipt, including the hash and the exact target", () => {
+  function wire(name: string) {
+    const sample = examples.find(v => v.name === name)!;
+    const result = encodeValue(sample.schema, sample.expected);
+    if (!(result instanceof Map)) throw Error(name);
+    return result;
+  }
+  const dispatch = wire("command.dispatch.turn.start");
+  const receipt = wire("command.receipt.uncertain");
+  const decoded = validatePwf3Request("command.dispatch", dispatch);
+  if (decoded.tag !== "turn.start") throw Error(decoded.tag);
+  expect(decoded.typedInput.queuePolicy).toBe("queue");
+  const read = () => validatePwf3Response("command.dispatch", dispatch, receipt);
+  expect(read().state).toBe("uncertain");
+  expect(authorizePwf3Operation(client, support, 7n, "command.dispatch", dispatch)).toBe(E.ERR_SCOPE_DENIED);
+  expect(authorizePwf3Operation(client, support, 519n, "command.dispatch", dispatch)).toBeUndefined();
+  for (const [key, value] of [[1, "other"], [3, new Uint8Array(32)], [10, "failed"]] as const) {
+    expect(() => validatePwf3Response("command.dispatch", dispatch, new Map(receipt).set(key, value))).toThrow(SchemaError);
+  }
+  receipt.set(12, new Map([[1, "t"], [2, "claude"]]));
+  expect(read).toThrow(SchemaError);
 });
 
 it("round trips exact u64 values, UTF-8, arrays and optional bytes independent of insertion order", () => {

@@ -365,10 +365,31 @@ export const queries = {
   "checkout.status": query(12, 1024n)(allocation, state),
 };
 
+type QueryTag = keyof typeof queries;
+function queryRequest<K extends QueryTag>(tag: K) {
+  const selector: (typeof queries)[K]["selector"] = queries[tag].selector;
+  return row({ tag: lit(tag), selector });
+}
+export type DomainRead = {
+  [K in QueryTag]: Infer<ReturnType<typeof queryRequest<K>>>
+}[QueryTag];
+
 const changed = row({ revision });
+interface CommandSpec<T, I, R> {
+  profileId: ProfileId;
+  mask: bigint;
+  target: Schema<T>;
+  input: Schema<I>;
+  result: Schema<R>;
+}
+
 function command(profileId: ProfileId, mask: bigint) {
-  return <T, I, R = Infer<typeof changed>>(target: Schema<T>, input: Schema<I>, result?: Schema<R>) =>
-    ({ profileId, mask, target, input, result: result ?? changed });
+  function define<T, I>(target: Schema<T>, input: Schema<I>): CommandSpec<T, I, Infer<typeof changed>>;
+  function define<T, I, R>(target: Schema<T>, input: Schema<I>, result: Schema<R>): CommandSpec<T, I, R>;
+  function define(target: Schema, input: Schema, result: Schema = changed) {
+    return { profileId, mask, target, input, result };
+  }
+  return define;
 }
 const place = command(1, 8n);
 const manage = command(2, 8n);
@@ -570,12 +591,12 @@ export const commands = {
 
 type Command = typeof commands;
 export type CommandTag = keyof Command;
-export type Dispatch = {
-  [K in CommandTag]: {
-    tag: K; owner: string; requestId: string; createdAtMs: bigint; payloadHash: Uint8Array;
-    target: Infer<Command[K]["target"]>; typedInput: Infer<Command[K]["input"]>; callerScope?: string;
-  }
+type CommandValue<S extends "dispatch" | "lookup" | "receipt"> = {
+  [K in CommandTag]: Infer<ReturnType<typeof commandSchemas<K>>[S]>
 }[CommandTag];
+export type Dispatch = CommandValue<"dispatch">;
+export type Lookup = CommandValue<"lookup">;
+export type Receipt = CommandValue<"receipt">;
 
 export function dispatchHashInput(dispatch: Dispatch): DetCbor {
   const spec = commands[dispatch.tag];
@@ -720,8 +741,9 @@ register("search.content", 1, 3n,
     streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
     streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
   });
-for (const [tag, q] of Object.entries(queries)) {
-  register("domain.read", q.profileId, q.mask, row({ tag: lit(tag), selector: q.selector }), q.result, { variant: tag });
+for (const tag of Object.keys(queries) as QueryTag[]) {
+  const q = queries[tag];
+  register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
 }
 
 function attached(input: unknown): boolean {
@@ -837,17 +859,27 @@ export function getPwf3Operation(method: string, variant?: string | number) {
   };
 }
 
-function resolveOperation(method: string, request: DetCbor) {
+function operationFor(method: string, request: DetCbor) {
   const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
   const tag = request instanceof Map ? request.get(key) : undefined;
   const op = variants.get(method)?.get(undefined) ?? (typeof tag === "string" || typeof tag === "number"
     ? getPwf3Operation(method, tag) : undefined);
   if (!op) throw new SchemaError("tag", [method, key], "registered method and variant");
-  return op.resolve(request);
+  return op;
 }
 
+function resolveOperation(method: string, request: DetCbor) {
+  return operationFor(method, request).resolve(request);
+}
+
+export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
+export function validatePwf3Request(method: "command.receipt", request: DetCbor): Lookup;
+export function validatePwf3Request(method: "domain.read", request: DetCbor): DomainRead;
+export function validatePwf3Request(method: "thread.describe", request: DetCbor): Infer<typeof describe>;
+export function validatePwf3Request(method: "thread.history", request: DetCbor): Infer<typeof history>;
+export function validatePwf3Request(method: string, request: DetCbor): unknown;
 export function validatePwf3Request(method: string, request: DetCbor) {
-  return decodeValue(resolveOperation(method, request).requestSchema, request);
+  return decodeValue(operationFor(method, request).requestSchema, request);
 }
 
 // Only compared after the registered request and response have validated.
@@ -863,6 +895,10 @@ function sameValue(a: DetCbor, b: DetCbor): boolean {
   return a === b;
 }
 
+export function validatePwf3Response(
+  method: "command.dispatch" | "command.receipt", request: DetCbor, response: DetCbor, features?: bigint,
+): Receipt;
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint): unknown;
 export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE) {
   const op = resolveOperation(method, request);
   const result = decodeValue(op.responseSchema, response);
