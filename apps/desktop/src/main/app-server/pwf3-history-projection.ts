@@ -44,6 +44,9 @@ export function historySegments(items: readonly HistorySegment[]): IndexedSegmen
     result.push(segment);
   }
   for (const item of items) {
+    // Reject a replay before splitting. Its generated sub-offsets must
+    // never extend or replace the first delivery of this source segment.
+    if (seen.get(item.itemId)?.has(item.offset)) continue;
     const { content } = item;
     if (typeof content !== "string" || Buffer.byteLength(content) <= 32768) {
       append(item);
@@ -69,11 +72,15 @@ export function historySegments(items: readonly HistorySegment[]): IndexedSegmen
   return Object.freeze(result) as IndexedSegments;
 }
 
-interface Gap {
+interface Position {
   thread: ThreadKey;
-  turnId: string;
   snapshotId: string;
   snapshot: ReplayCursor;
+  index: number;
+}
+
+interface Gap extends Position {
+  turnId: string;
   start: number;
   end: number;
   expires: number;
@@ -90,6 +97,9 @@ function cost(item: HistorySegment) {
 // Retain only interval metadata. Retrying a cursor reads the same interval.
 export class HistoryProjection {
   private readonly gaps = new Map<string, Gap>();
+  // A backing indexOf may walk the entire prefix. Remember only positions
+  // actually advertised as anchors, never transcript items or owner views.
+  private readonly anchors = new Map<string, Position>();
 
   constructor(private readonly capture: CaptureHistory, private readonly now = () => performance.now(),
     private readonly segmentLimit = 512) {
@@ -112,17 +122,26 @@ export class HistoryProjection {
     if (!view) return failure(gap ? E.ERR_CURSOR_EXPIRED : E.ERR_RESOURCE_NOT_FOUND);
     const snapshot = { ...view.snapshot };
     const window: HistoryWindow = { turns: [], snapshot };
-    const anchor = gap?.turnId ?? beforeTurnId;
-    let index = anchor === undefined ? view.length : view.indexOf(anchor);
+    const matches = (position: Position) => position.thread.threadId === thread.threadId
+      && position.thread.backend === thread.backend && position.snapshotId === view.snapshotId
+      && position.snapshot.epoch === snapshot.epoch && position.snapshot.seq === snapshot.seq
+      && position.index < view.length;
+    let index = view.length;
     if (gap) {
-      if (index < 0 || gap.snapshotId !== view.snapshotId || gap.snapshot.epoch !== snapshot.epoch
-        || gap.snapshot.seq !== snapshot.seq || gap.expires <= this.now()) return failure(E.ERR_CURSOR_EXPIRED);
-      index++;
-    } else if (index < 0) return failure(E.ERR_ANCHOR_NOT_FOUND);
+      if (!matches(gap) || gap.expires <= this.now()) return failure(E.ERR_CURSOR_EXPIRED);
+      index = gap.index + 1;
+    } else if (beforeTurnId !== undefined) {
+      const hint = this.anchors.get(beforeTurnId);
+      index = hint && matches(hint) && view.at(hint.index).turnId === beforeTurnId
+        ? hint.index : view.indexOf(beforeTurnId);
+      if (index < 0) return failure(E.ERR_ANCHOR_NOT_FOUND);
+    }
 
     let remaining = 252 * 1024;
     while (index > 0 && window.turns.length < limit) {
       const { turnId, items } = view.at(index - 1);
+      if (gap && gap.turnId !== turnId) return failure(E.ERR_CURSOR_EXPIRED);
+      if (window.turns.length && items.length > this.segmentLimit) break;
       remaining -= 24 + Buffer.byteLength(turnId);
       if (remaining < 0) break;
       const start = gap?.start ?? 0;
@@ -152,7 +171,7 @@ export class HistoryProjection {
         const token = randomBytes(24);
         if (this.gaps.size >= 256) this.gaps.delete(this.gaps.keys().next().value!);
         this.gaps.set(token.toString("hex"), {
-          thread: { ...thread }, turnId, snapshotId: view.snapshotId, snapshot: { ...snapshot },
+          thread: { ...thread }, turnId, index, snapshotId: view.snapshotId, snapshot: { ...snapshot },
           start: left, end: right, expires: this.now() + 300_000,
         });
         window.gapCursor = token;
@@ -161,7 +180,13 @@ export class HistoryProjection {
       if (gap) break;
     }
     window.turns.reverse();
-    if (!gap && index > 0) window.earlierTurnId = window.turns[0]!.turnId;
+    if (!gap && index > 0) {
+      const anchor = window.turns[0]!.turnId;
+      window.earlierTurnId = anchor;
+      this.anchors.delete(anchor);
+      if (this.anchors.size >= 256) this.anchors.delete(this.anchors.keys().next().value!);
+      this.anchors.set(anchor, { thread: { ...thread }, index, snapshotId: view.snapshotId, snapshot: { ...snapshot } });
+    }
     return { ok: true, value: window };
   }
 

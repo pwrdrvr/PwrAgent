@@ -55,3 +55,31 @@ it("reconstructs owner order exactly once across anchors, duplicate events and i
     },
   ), { numRuns: dstRunCount(25) });
 });
+
+it("never rescans preceding turns for a continuation of the same snapshot", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 50 }), fc.integer({ min: 1, max: 12 }), fc.integer({ min: 2, max: 8 }),
+    async (length, fills, cap) => {
+      const items = historySegments(Array.from({ length: (fills + 1) * cap }, (_, index) => ({
+        itemId: "reply", role: "assistant" as const, content: "a", offset: index, origin: "owner",
+      })));
+      let lookups = 0;
+      const projection = new HistoryProjection(async () => ({
+        snapshotId: "s", snapshot: { epoch: 1n, seq: 2n }, length,
+        indexOf: id => { lookups++; return Number(id); },
+        at: i => ({ turnId: String(i), items }),
+      }), () => 0, cap);
+      const first = await projection.read({ thread, limit: 1 }, signal);
+      if (!first.ok) throw new Error("Missing first page");
+      let gapCursor = first.value.gapCursor;
+      for (let i = 0; i < fills; i++) {
+        if (!gapCursor) throw new Error("Gap closed too soon");
+        const fill = await projection.read({ thread, limit: 1, gapCursor }, signal);
+        if (!fill.ok) throw new Error("Missing interior");
+        gapCursor = fill.value.gapCursor;
+      }
+      expect(gapCursor).toBeUndefined();
+      expect(lookups).toBe(0);
+    },
+  ), { numRuns: dstRunCount(10) });
+});

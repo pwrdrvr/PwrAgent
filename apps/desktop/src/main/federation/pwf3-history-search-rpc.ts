@@ -10,7 +10,8 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import {
-  assistantReply, type HistoryProjection, type HistoryRequest, type HistorySegment, type HistoryWindow, type ReplyRequest,
+  assistantReply, historySegments, type HistoryProjection, type HistoryRequest,
+  type HistorySegment, type HistoryWindow, type ReplyRequest,
 } from "../app-server/pwf3-history-projection";
 import {
   matchesScope, type ConsumeHit, type SearchHit, type SearchRequest, type SearchResult, type searchProjection,
@@ -86,24 +87,36 @@ export class HistorySearchRpc {
     if (!page.ok) return page;
     const epoch = page.value.snapshot.epoch;
     let turn = page.value.turns.find(t => t.turnId === turnId);
+    const anchors = new Set<string>();
+    if (beforeTurnId !== undefined) anchors.add(beforeTurnId);
     while (!turn) {
       const anchor = page.value.earlierTurnId;
-      if (!anchor) return failure(E.ERR_ANCHOR_NOT_FOUND);
-      if (anchor !== page.value.turns[0]?.turnId) return failure(E.ERR_INVALID_REQUEST);
+      // The owner returns null for an absent reply. A missing paging
+      // anchor is a distinct error already propagated by read().
+      if (!anchor) return { ok: true, value: null };
+      if (anchor !== page.value.turns[0]?.turnId || anchors.has(anchor)) return failure(E.ERR_INVALID_REQUEST);
+      anchors.add(anchor);
       page = await this.read({ thread, limit: 20, beforeTurnId: anchor }, remainingBudget(started, budget), signal, route);
       if (!page.ok) return page;
       if (page.value.snapshot.epoch !== epoch) return failure(E.ERR_CURSOR_EXPIRED);
-      if (page.value.turns.some(t => t.turnId === anchor)) return failure(E.ERR_INVALID_REQUEST);
+      if (page.value.turns.some(t => anchors.has(t.turnId))) return failure(E.ERR_INVALID_REQUEST);
       turn = page.value.turns.find(t => t.turnId === turnId);
     }
     let cursor = page.value.gapCursor;
-    if (!cursor) return { ok: true, value: assistantReply(turn.items, request) };
+    if (!cursor) {
+      if (turn.gapAfterOffset !== undefined) return failure(E.ERR_INVALID_REQUEST);
+      return { ok: true, value: assistantReply(historySegments(turn.items), request) };
+    }
     const { snapshot } = page.value;
     if (turn.gapAfterOffset === undefined || turn.gapAfterOffset < 1 || turn.gapAfterOffset >= turn.items.length) {
       return failure(E.ERR_INVALID_REQUEST);
     }
     const items = turn.items.slice(0, turn.gapAfterOffset);
+    const cursors = new Set<string>();
     while (cursor) {
+      const key = Buffer.from(cursor).toString("hex");
+      if (cursors.has(key)) return failure(E.ERR_INVALID_REQUEST);
+      cursors.add(key);
       const fill = await this.read({ thread, limit: 1, gapCursor: cursor }, remainingBudget(started, budget), signal, route);
       if (!fill.ok) return fill;
       const { turns, snapshot: current } = fill.value;
@@ -114,7 +127,7 @@ export class HistorySearchRpc {
       cursor = fill.value.gapCursor;
     }
     items.push(...turn.items.slice(turn.gapAfterOffset));
-    return { ok: true, value: assistantReply(items, request) };
+    return { ok: true, value: assistantReply(historySegments(items), request) };
   }
 
   callStream(request: SearchRequest, budget: number, signal: AbortSignal, consume: ConsumeHit,

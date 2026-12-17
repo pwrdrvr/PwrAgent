@@ -424,3 +424,128 @@ it("returns all consumed credit on abort without waiting for the blocked consume
   expect(returned).toBe(link.bytes.reduce((sum, size) => sum + size, 0));
   expect(consume).toHaveBeenCalledOnce();
 });
+
+async function walkHistory(length: number, fills: number) {
+  const turns = Array.from({ length }, (_, i) => ({
+    turnId: String(i), items: historySegments(Array.from(
+      { length: i === length - 1 ? 4 * (fills + 1) : 1 }, (_, j) => item(String(j)))),
+  }));
+  let visits = 0;
+  const history = new HistoryProjection(async () => ({
+    snapshotId: "stable", snapshot, length,
+    indexOf: id => turns.findIndex(t => { visits++; return t.turnId === id; }),
+    at: i => { visits++; return turns[i]!; },
+  }), () => 0, 4);
+  const { rpc, links } = await network(false, matches, 3n, history);
+  const reply = (i: number) => rpc.readTurnAssistantReply({ thread, turnId: String(i), text: "0" }, 5000, signal);
+  expect(value(await reply(length - 1))).toEqual([item("0")]);
+  expect(value(await reply(0))).toEqual([item("0")]);
+  return { visits, requests: links[0]!.requests.mock.calls.length };
+}
+
+it("resumes the only turn's single gap without looking up the turn again", async () => {
+  const { history, view, turns } = fixture([item("a"), item("b"), item("c"), item("d")], 2);
+  turns.shift();
+  view.length--;
+  const lookup = vi.spyOn(view, "indexOf");
+  const page = value(await history.read({ thread, limit: 1 }, signal));
+  const fill = value(await history.read({ thread, limit: 1, gapCursor: page.gapCursor! }, signal));
+  expect(fill.turns[0]!.items).toEqual([item("b"), item("c")]);
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+it("visits history in linear work across earlier pages and repeated gap fills", async () => {
+  const { visits, requests } = await walkHistory(42, 4);
+  expect(requests).toBe(9);
+  // Includes the two latest-window reads and the lookahead at page boundaries.
+  expect(visits).toBeLessThanOrEqual(42 + 4 + 4);
+});
+
+it("does not resplit the payload of an already indexed segment", () => {
+  const first = item("a", "a".repeat(32769));
+  let reads = 0;
+  const replay = { ...first, get content() { reads++; return first.content; } };
+  expect(historySegments([first, replay])).toEqual(historySegments([first]));
+  expect(reads).toBe(0);
+});
+
+it("does not splice the suffix of a replay into a different first delivery", () => {
+  const first = item("a");
+  expect(historySegments([first, item("a", "b".repeat(32769))])).toEqual([first]);
+});
+
+it("invalidates remembered anchors when owner order or thread changes", async () => {
+  const { turns, history, view } = fixture();
+  const read = () => history.read({ thread, limit: 1 }, signal);
+  expect(value(await read()).earlierTurnId).toBe("new");
+  turns.unshift({ turnId: "older", items: historySegments([]) });
+  view.length++;
+  view.snapshot.seq++;
+  const before = { thread, beforeTurnId: "new", limit: 1 };
+  expect(value(await history.read(before, signal)).turns[0]?.turnId).toBe("old");
+  await read();
+  turns.shift();
+  view.length--;
+  expect(value(await history.read({ ...before, thread: { ...thread, backend: "claude" } }, signal))
+    .turns[0]?.turnId).toBe("old");
+});
+
+it("stops a two-page anchor cycle before requesting a repeated page", async () => {
+  const { history } = fixture();
+  const { rpc } = await network(false, matches, 3n, history);
+  const reads = vi.spyOn(history, "read").mockResolvedValue({ ok: true, value: { turns: [], snapshot } });
+  for (const turnId of ["a", "b", "a"]) {
+    reads.mockResolvedValueOnce({ ok: true, value: {
+      turns: [{ turnId, items: [] }], earlierTurnId: turnId, snapshot,
+    } });
+  }
+  const result = await rpc.readTurnAssistantReply({ thread, turnId: "target", text: "" }, 5000, signal);
+  expect(reads).toHaveBeenCalledTimes(3);
+  expect(result).toMatchObject(denied(E.ERR_INVALID_REQUEST));
+});
+
+it("stops a non-advancing interior cursor without requesting it twice", async () => {
+  const { history } = fixture();
+  const { rpc, route } = await network(true, matches, 3n, history);
+  const gapCursor = Uint8Array.of(7);
+  const reads = vi.spyOn(history, "read").mockResolvedValue({ ok: true, value: { turns: [], snapshot } })
+    .mockResolvedValueOnce({ ok: true, value: {
+      turns: [{ turnId: "t", items: [item("a"), item("c")], gapAfterOffset: 1 }], snapshot, gapCursor,
+    } })
+    .mockResolvedValueOnce({ ok: true, value: { turns: [{ turnId: "t", items: [item("b")] }], gapCursor, snapshot } });
+  const result = await rpc.readTurnAssistantReply({ thread, turnId: "t", text: "b" }, 5000, signal, route);
+  expect(reads).toHaveBeenCalledTimes(2);
+  expect(result).toMatchObject(denied(E.ERR_INVALID_REQUEST));
+});
+
+it("deduplicates overlapping offsets in the received reply before text selection", async () => {
+  const { history } = fixture();
+  const { rpc, route } = await network(true, matches, 3n, history);
+  const a = item("i", "a");
+  const b = { ...item("i", "b"), offset: 1 };
+  const c = { ...item("i", "c"), offset: 2 };
+  vi.spyOn(history, "read")
+    .mockResolvedValueOnce({ ok: true, value: {
+      turns: [{ turnId: "t", items: [a, c], gapAfterOffset: 1 }], snapshot, gapCursor: Uint8Array.of(1),
+    } })
+    .mockResolvedValueOnce({ ok: true, value: { turns: [{ turnId: "t", items: [a, b, c] }], snapshot } });
+  expect(value(await rpc.readTurnAssistantReply({ thread, turnId: "t", text: "abc" }, 5000, signal, route))).toEqual([a, b, c]);
+});
+
+it("agrees with the owner when exhaustive paging finds no named turn", async () => {
+  const { history } = fixture(undefined, 2);
+  const { rpc, route } = await network(true, matches, 3n, history);
+  const request = { thread, turnId: "absent", text: "a" };
+  expect(await rpc.readTurnAssistantReply(request, 5000, signal, route))
+    .toEqual(await history.readTurnAssistantReply(request, signal));
+});
+
+it("never returns a partial assistant reply for a gap without a cursor", async () => {
+  const { history } = fixture();
+  const { rpc } = await network(false, matches, 3n, history);
+  vi.spyOn(history, "read").mockResolvedValueOnce({ ok: true, value: {
+    turns: [{ turnId: "t", items: [item("a"), item("c")], gapAfterOffset: 1 }], snapshot,
+  } });
+  const request = { thread, turnId: "t", itemId: "a", text: "" };
+  expect(await rpc.readTurnAssistantReply(request, 5000, signal)).toMatchObject(denied(E.ERR_INVALID_REQUEST));
+});
