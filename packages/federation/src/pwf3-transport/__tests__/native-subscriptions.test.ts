@@ -335,3 +335,73 @@ it("moves a warm transcript to a replacement session using its applied cursor", 
   expect(view.current).toEqual(source.snapshot());
   expect(read).toHaveBeenCalledTimes(1);
 });
+
+it("tears down the surviving legs when an intermediate grant narrows", async () => {
+  const owner = router("A");
+  const source = log();
+  owner.register("phone:C", target, source);
+  const last = link("G2", "A", owner, router("G2"));
+  const middle = link("G1", "G2", router("G2", last.client), router("G1"));
+  const first = link("C", "G1", router("G1", middle.client));
+  const { view, failed } = transcript(source);
+  await tick();
+  await view.resume(first.client);
+  await tick();
+  middle.narrow(1n);
+  await tick();
+  expect(last.sent.at(-1)?.frameType).toBe(SUB_CLOSE);
+  expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+  const before = last.bytes();
+  source.append(turn("after loss"));
+  await tick();
+  expect(last.bytes()).toBe(before);
+});
+
+it("ignores a superseded snapshot and never commits a failed reducer's partial state", async () => {
+  const owner = router("A");
+  const source = log();
+  owner.register("phone:C", target, source);
+  const hop = link("C", "A", owner);
+  const stale = source.snapshot();
+  function pendingRead() {
+    let resolve!: (snapshot: typeof stale) => void;
+    const promise = new Promise<typeof stale>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const first = pendingRead();
+  const recovery = pendingRead();
+  const read = vi.fn(() => recovery.promise)
+    .mockReturnValueOnce(first.promise)
+    .mockImplementationOnce(async () => source.snapshot());
+  const view = new NativeSubscriptionClient<string[], Turn>({
+    ...target, caller: "C", read, failed: vi.fn(),
+    apply(state) {
+      state.push("partial");
+      throw new Error("failed apply");
+    },
+  });
+  await tick();
+  const obsolete = view.resume(hop.client);
+  source.append(turn("one"));
+  await view.resume(hop.client);
+  first.resolve(stale);
+  await obsolete;
+  await tick();
+  expect(hop.sent).toHaveLength(1);
+  const committed = view.current;
+  source.append(turn("two"));
+  await tick();
+  expect(view.current).toEqual(committed);
+  expect(read).toHaveBeenCalledTimes(3);
+  recovery.resolve(source.snapshot());
+  await tick();
+  expect(view.current).toEqual(source.snapshot());
+});
+
+it("leaves inventory closes with the existing numeric EventStream handler", async () => {
+  const owner = router("A");
+  const { server } = link("C", "A", owner);
+  await tick();
+  const close = eventFrame(SUB_CLOSE, new Map([[1, 123]]));
+  expect(await owner.handle(close, server.streamSignal(1n), server)).toBe(false);
+});

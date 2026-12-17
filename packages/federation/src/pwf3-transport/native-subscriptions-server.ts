@@ -63,7 +63,10 @@ export class NativeSubscriptionServer {
     if (frame.lane !== 3 || signal.aborted) return false;
     if (frame.frameType !== SUB_OPEN) {
       // Session aborts the matching publisher's signal before SUB_CLOSE.
-      return frame.frameType === SUB_CLOSE || handleSubscriptionReply(frame, session);
+      // Its terminal frame carries the lifetime signal. Inventory frames
+      // instead carry the data-scope signal and must fall through.
+      if (frame.frameType === SUB_CLOSE) return signal === session.signal;
+      return handleSubscriptionReply(frame, session);
     }
     const params = eventFields(frame);
     const topic = params.get(2);
@@ -81,12 +84,14 @@ export class NativeSubscriptionServer {
       session.send(subscriptionReset(subId, code));
       return true;
     };
+    const wireScope = params.get(3);
+    if (owner === localId && !op.allowedResponderRoles.includes(session.role)) return reject(E.ERR_SCOPE_DENIED);
     if (path.at(-1) !== session.peer || path.includes(localId)
       || (path.length === 1 && route?.delegatedCaller !== undefined)
       || (path.length > 1 && session.peerRole !== PeerRole.gateway && session.peerRole !== PeerRole.dual)
       || (owner !== localId && (path.length >= 8 || (session.role !== PeerRole.gateway && session.role !== PeerRole.dual)))
-      || ((topic === "shutdown" || topic === "update") && params.get(3) instanceof Map
-        && (params.get(3) as Map<number, DetCbor>).get(1) !== owner)) return reject(E.ERR_SCOPE_DENIED);
+      || ((topic === "shutdown" || topic === "update") && wireScope instanceof Map
+        && wireScope.get(1) !== owner)) return reject(E.ERR_SCOPE_DENIED);
 
     const access = () => this.policy.authorize(session, path, target);
     const identity = access();
@@ -95,7 +100,7 @@ export class NativeSubscriptionServer {
     const allowed = mask(identity.grants);
     if ((allowed & required) !== required) return reject(E.ERR_SCOPE_DENIED);
 
-    const key = projection(identity.caller, target, params.get(3)!);
+    const key = projection(identity.caller, target, wireScope!);
     const source = owner === localId ? this.sources.get(key) : undefined;
     const upstream = () => {
       let error: E = E.ERR_PEER_OFFLINE;
