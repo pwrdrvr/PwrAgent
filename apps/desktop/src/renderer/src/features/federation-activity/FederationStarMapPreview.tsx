@@ -44,8 +44,12 @@ export function federationSkyPlace(index: number, count: number): { x: number; y
  * online: this instance as the sun, every connected instance as a planet on
  * its orbit that opens the Star Map there. Offline instances are left out,
  * as they are from the Profiles menu; the caption counts them and the Star
- * Map itself shows them. It is a doorway, not a render of the map: the real layout needs
- * the thread feed, which the popover does not load. No motion.
+ * Map itself shows them. It is a doorway, not a render of the map: the real
+ * layout needs the thread feed, which the popover does not load. No motion.
+ *
+ * While this window does not serve Federation (it is off, or another window
+ * holds the lease) nobody reads as online, but that says nothing about the
+ * other machines: the sky says it is not connected and counts them as known.
  *
  * A body this instance reaches directly hangs on a solid line from the sun,
  * a relayed one on a dashed line; the transport itself is in the body's
@@ -53,6 +57,8 @@ export function federationSkyPlace(index: number, count: number): { x: number; y
  */
 export function FederationStarMapPreview(props: {
   chips: FederationInstanceChipModel[];
+  /** False while this window does not serve Federation; every chip then reads offline. */
+  serving?: boolean;
   /** Per-peer physical series, for each body's minute of traffic. */
   peerSeries?: Array<{ peerId: string; series: FederationActivitySeries }>;
   onOpen: () => void;
@@ -60,6 +66,7 @@ export function FederationStarMapPreview(props: {
 }) {
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const online = props.chips.filter((chip) => chip.online);
+  const serving = props.serving ?? true;
   const offline = props.chips.length - online.length;
   const bodies = online.length > MAX_BODIES ? online.slice(0, MAX_BODIES - 1) : online;
   const hidden = online.slice(bodies.length);
@@ -118,11 +125,11 @@ export function FederationStarMapPreview(props: {
         <span className="federation-sky__name">+{hidden.length} more</span>
       </button> : null}
       {online.length ? null : <span className="federation-sky__alone">
-        {props.chips.length ? "No other instances online" : "No other instances yet"}</span>}
+        {!serving ? "Not connected" : props.chips.length ? "No other instances online" : "No other instances yet"}</span>}
       <span className="federation-sky__caption">
         <span className="federation-sky__label"><strong>Star Map</strong>
           {online.length ? ` · ${online.length} online` : null}
-          {offline ? ` · ${offline} offline` : null}</span>
+          {offline ? ` · ${offline} ${serving ? "offline" : "known"}` : null}</span>
         {/* Not "Open Star Map": that is the header trigger's name, and a
             spoken or substring match on it must not land here instead. */}
         <button type="button" className="federation-sky__cta" onClick={props.onOpen}>

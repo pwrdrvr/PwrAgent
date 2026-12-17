@@ -599,7 +599,7 @@ describe("Activity report controls", () => {
       onOpen={vi.fn()} />);
     const empty = await openSky();
     expect(empty).toHaveTextContent("No other instances yet");
-    expect(empty).not.toHaveTextContent("online");
+    expect(empty.querySelector(".federation-sky__label")).toHaveTextContent(/^Star Map$/);
     expect(within(empty).getAllByRole("button")).toEqual([within(empty).getByRole("button", { name: "Open the Star Map" })]);
   });
 
@@ -616,6 +616,22 @@ describe("Activity report controls", () => {
     expect(sky).toHaveTextContent("No other instances online");
     expect(sky).toHaveTextContent("Star Map · 2 offline");
     expect(within(sky).getAllByRole("button")).toEqual([within(sky).getByRole("button", { name: "Open the Star Map" })]);
+  });
+
+  it("does not call the other machines offline while this window does not serve Federation", async () => {
+    const snapshot = fixture();
+    snapshot.health.instanceId = "local";
+    snapshot.health.leaseHolder = { instanceId: "other-app", processId: 4242 };
+    snapshot.health.peers = [
+      { id: "laptop", label: "Laptop", role: "client", status: "connected", capabilities: [] },
+      { id: "vm", label: "Build VM", role: "client", status: "connected", capabilities: [] },
+    ];
+    render(<FederationStatusControl desktopApi={{ readFederationActivity: async () => structuredClone(snapshot) }}
+      onOpen={vi.fn()} />);
+    const sky = await openSky();
+    expect(sky).toHaveTextContent("Not connected");
+    expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^Star Map · 2 known$/);
+    expect(sky).not.toHaveTextContent("offline");
   });
 
   it("closes the Activity window's menu when the pointer goes down outside it", async () => {

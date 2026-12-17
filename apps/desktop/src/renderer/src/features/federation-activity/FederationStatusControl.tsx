@@ -162,7 +162,8 @@ export function FederationStatusControl(props: {
             </div>
             {snapshot ? (
               <div className="federation-status-control__body">
-                <FederationStarMapPreview chips={chips} peerSeries={snapshot.activity.peers}
+                <FederationStarMapPreview chips={chips}
+                  serving={Boolean(snapshot.health.enabled && !snapshot.health.leaseHolder)} peerSeries={snapshot.activity.peers}
                   onOpen={openStarMap} onOpenInstance={openInstance} />
                 {leaseHolder ? <p className="federation-status-control__note">
                   Federation for this profile runs in another PwrAgent window{leaseWhere ? ` (${leaseWhere})` : ""}.
