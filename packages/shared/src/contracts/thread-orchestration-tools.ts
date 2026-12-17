@@ -622,6 +622,8 @@ export type SteerThreadResult = QueueReceipt & {
   disposition: "steered" | "started" | "queued";
   /** Why inline steering fell back to follow-up delivery. */
   fallbackReason?: "no_active_turn" | "stale_target";
+  /** The follow-up failed before its start acknowledgement arrived. */
+  turnError?: import("../turn-error").ThreadTurnError;
   queueStatus?: "queued";
   guidance?: string;
   promptPreview: string;

@@ -285,7 +285,7 @@ import {
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { isGoalActivationEntry, ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
+import { ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
 import { AcpSessionTransferBusyError, type AcpMcpRegistrationSource, type AcpMcpServerRegistration } from "../acp/acp-client";
 import {
@@ -840,6 +840,7 @@ import {
   CodexEnvironmentStartupError,
 } from "./codex-environment-runtime";
 import {
+  isGoalActivationEntry,
   isSteerableAgentTraffic,
   ThreadTurnQueue,
   ThreadTurnQueueDispatchBusy,
@@ -19001,7 +19002,7 @@ export class DesktopBackendRegistry {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
-      const concurrencyWait = this.providerConcurrencyScheduler.waitStateForEntry(entry.id);
+      const concurrencyWait = this.providerConcurrencyScheduler?.waitStateForEntry(entry.id);
       yield {
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -19044,7 +19045,7 @@ export class DesktopBackendRegistry {
       if (isGoalActivationEntry(entry.id)) continue;
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
-      const concurrencyWait = this.providerConcurrencyScheduler.waitStateForEntry(entry.id);
+      const concurrencyWait = this.providerConcurrencyScheduler?.waitStateForEntry(entry.id);
       queue.push({
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -28194,6 +28195,7 @@ export class DesktopBackendRegistry {
         turnId: fallback.turnId,
         disposition: fallback.queueStatus === "queued" ? "queued" : "started",
         fallbackReason: controlled.error.code,
+        ...(fallback.turnError ? { turnError: fallback.turnError } : {}),
         ...(fallback.queueStatus === "queued" ? queuedMessageReceipt(fallback) : {}),
         promptPreview: fallback.promptPreview,
         threadUrl: fallback.threadUrl,

@@ -2418,7 +2418,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("preserves a stale remote steer through the federated follow-up path", async () => {
+  it("preserves the immediate failure of a federated steer follow-up", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },
       threads: [{
@@ -2440,10 +2440,12 @@ describe("DesktopBackendRegistry", () => {
         "Remote thread has no active turn.",
       );
     });
+    const turnError = { turnId: "remote-follow-up", category: "error" as const, message: "Worker refused the turn" };
     const federatedSend = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "remote-thread",
       turnId: "remote-follow-up",
+      turnError,
       title: "Remote target",
       instanceId: "pwr_studio",
       instanceLabel: "Studio Mac",
@@ -2483,6 +2485,7 @@ describe("DesktopBackendRegistry", () => {
         instanceId: "pwr_studio",
         requestId: "steer-remote-stale",
         turnId: "remote-follow-up",
+        turnError,
         disposition: "started",
         fallbackReason: "no_active_turn",
       },

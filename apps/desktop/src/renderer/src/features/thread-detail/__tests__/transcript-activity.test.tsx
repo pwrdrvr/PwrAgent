@@ -414,6 +414,19 @@ describe("TranscriptActivity", () => {
       expect(screen.getByText(note)).toHaveClass("transcript-thread-tool__queue");
     });
 
+    it("does not claim delivery when the accepted steer follow-up already failed", () => {
+      renderReceipt({
+        tool: "steer_thread", status: "completed",
+        output: {
+          backend: "codex", threadId: "worker", turnId: "turn", disposition: "started",
+          turnError: { turnId: "turn", message: "Worker failed", category: "error" },
+        },
+      });
+      expect(claim()).toEqual([]);
+      expect(screen.queryByText("Success")).not.toBeInTheDocument();
+      expect(screen.getByText("Failed")).toBeInTheDocument();
+    });
+
     it("keeps the queued message one click away", () => {
       renderReceipt({
         tool: "steer_thread", status: "completed",

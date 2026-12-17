@@ -711,6 +711,19 @@ describe("federated thread message service", () => {
       operation: "steer", backend: "codex", threadId: request.threadId, requestId: "pending", input,
     })).resolves.toMatchObject(queued);
 
+    // Older owners put the pending key in turnId alone. A real turn ID
+    // must never be advertised as a replacement handle.
+    for (const disposition of ["steered", "queued"] as const) {
+      const requestId = `legacy-${disposition}`;
+      const turnId = `owner-${disposition}`;
+      backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
+        ok: true, backend: "codex", threadId: request.threadId, requestId, turnId, disposition,
+      });
+      const receipt = await handler({ operation: "steer", backend: "codex", threadId: request.threadId, requestId, input });
+      expect(receipt).toMatchObject({ disposition, turnId });
+      expect(receipt?.queueEntryId).toBe(disposition === "queued" ? turnId : undefined);
+    }
+
     backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
       ok: false,
       backend: "codex",

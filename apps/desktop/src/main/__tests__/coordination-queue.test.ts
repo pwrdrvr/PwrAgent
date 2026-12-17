@@ -10,6 +10,7 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { RestartContinuationStore } from "../state/restart-continuation-store";
 import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
 import {
+  createDeferred,
   createOverlayStoreMock,
   discoverCodexBackendForTest,
   emitCompletedTurn,
@@ -27,13 +28,14 @@ vi.mock("../state/app-state", async (importOriginal) => ({
 const target = { backend: "codex" as const, threadId: "worker" };
 const text = (value: string) => [{ type: "text" as const, text: value }];
 
-async function fixture(restartContinuationStore?: RestartContinuationStore, runtimeInstanceId?: string) {
+async function fixture(restartContinuationStore?: RestartContinuationStore, runtimeInstanceId?: string, startTurnDelay?: Promise<void>) {
   const correspondenceStore = new ThreadCorrespondenceStore();
   const codexClient = new MockBackendClient({
     initializeResult: { methods: ["thread/resume", "turn/start", "turn/steer", "review/start"] },
     threads: ["worker", "coordinator", "peer"].map(id => ({
       id, title: id, titleSource: "explicit" as const, source: "codex" as const, linkedDirectories: [],
     })),
+    startTurnDelay,
     startTurnResults: ["fix", "operator", "guidance"].map(turnId => ({ threadId: "worker", turnId })),
   });
   const registry = createDesktopBackendRegistry({
@@ -211,6 +213,29 @@ it("reports backend acceptance with a message link for immediate delivery", asyn
   expect(delivered).toMatchObject({ disposition: "started", messageId: expect.any(String), messageLink: expect.any(String) });
   expect(delivered).not.toHaveProperty("queueEntryId");
   expect(delivered).not.toHaveProperty("queueBlocker");
+});
+
+it("reports a failed steer follow-up even when the failure beats the start response", async () => {
+  db = StateDb.open(":memory:");
+  onTestFinished(() => db.close());
+  const start = createDeferred<void>();
+  const { registry, codexClient, actor } = await fixture(undefined, undefined, start.promise);
+  const steer = actor("coordinator", "coordinator")("steer_thread", { requestId: "idle", prompt: "Check the build" });
+  const message = "Cannot start the worker";
+  try {
+    await waitForCondition(() => codexClient.startTurnCallCount === 1);
+    await codexClient.emit({
+      method: "turn/failed", params: {
+        threadId: target.threadId, turnId: "fix",
+        turn: { id: "fix", status: "failed", error: { message } },
+      },
+    });
+  } finally {
+    start.resolve();
+  }
+  const turnError = registry.getTurnError(target.backend, target.threadId, "fix");
+  expect(turnError).toMatchObject({ message, turnId: "fix" });
+  expect(await steer).toMatchObject({ disposition: "started", fallbackReason: "no_active_turn", turnError });
 });
 
 it("excludes paused operator work from the send position without moving its FIFO slot", async () => {

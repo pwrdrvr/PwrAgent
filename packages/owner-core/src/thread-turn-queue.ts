@@ -583,6 +583,21 @@ function combineQueuedDelivery(members: readonly ThreadTurnQueueEntry[]): Thread
   };
 }
 
+// Goal activations occupy a FIFO slot but appear only on the goal, never in the composer.
+const GOAL_ACTIVATION_PREFIX = "codex-goal:";
+
+export function createGoalActivationEntryId(): string {
+  return `${GOAL_ACTIVATION_PREFIX}${randomUUID()}`;
+}
+
+export function isGoalActivationEntry(entryId?: string): boolean {
+  return entryId?.startsWith(GOAL_ACTIVATION_PREFIX) === true;
+}
+
+function skipsComposerPosition(entry: ThreadTurnQueueEntry): boolean {
+  return Boolean(entry.paused) || isGoalActivationEntry(entry.id);
+}
+
 /** Whether the FIFO holds an entry that dispatch would start. */
 function hasWaitingEntry(queue: readonly ThreadTurnQueueEntry[]): boolean {
   return queue.some((entry) => !entry.paused);
@@ -596,18 +611,18 @@ function nextWaitingIndex(queue: readonly ThreadTurnQueueEntry[]): number {
 class ThreadTurnFifo {
   readonly entries: ThreadTurnQueueEntry[] = [];
   private readonly idCounts = new Map<string, number>();
-  private pausedCount = 0;
+  private skippedCount = 0;
 
   /** Tail admissions need no scan of the messages ahead of them. */
-  pausedBefore(index: number): number {
-    if (!this.pausedCount || index === this.entries.length - 1) return this.pausedCount;
+  skippedBefore(index: number): number {
+    if (!this.skippedCount || index === this.entries.length - 1) return this.skippedCount;
     let count = 0;
-    for (let i = 0; i < index; i++) if (this.entries[i]!.paused) count++;
+    for (let i = 0; i < index; i++) if (skipsComposerPosition(this.entries[i]!)) count++;
     return count;
   }
 
   updatePause(index: number, entry: ThreadTurnQueueEntry): void {
-    this.pausedCount += Number(Boolean(entry.paused)) - Number(Boolean(this.entries[index]!.paused));
+    this.skippedCount += Number(skipsComposerPosition(entry)) - Number(skipsComposerPosition(this.entries[index]!));
     this.entries[index] = entry;
   }
 
@@ -617,14 +632,14 @@ class ThreadTurnFifo {
 
   insert(entry: ThreadTurnQueueEntry, index = this.entries.length): void {
     this.entries.splice(index, 0, entry);
-    if (entry.paused) this.pausedCount++;
+    if (skipsComposerPosition(entry)) this.skippedCount++;
     this.idCounts.set(entry.id, (this.idCounts.get(entry.id) ?? 0) + 1);
   }
 
   remove(index: number, count: number): ThreadTurnQueueEntry[] {
     const removed = this.entries.splice(index, count);
     for (const entry of removed) {
-      if (entry.paused) this.pausedCount--;
+      if (skipsComposerPosition(entry)) this.skippedCount--;
       const remaining = this.idCounts.get(entry.id)! - 1;
       if (remaining === 0) this.idCounts.delete(entry.id);
       else this.idCounts.set(entry.id, remaining);
@@ -1229,6 +1244,19 @@ export class ThreadTurnQueue {
     });
   }
 
+  /** A monitor that needs a new reservation must start a delivery of its own. */
+  private firstDeliverySize(queue: readonly ThreadTurnQueueEntry[], index: number): number {
+    const window = queue.slice(index, index + COMBINED_DELIVERY_MAX_MESSAGES);
+    const plannedSize = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 1;
+    const needsSlot = this.options.needsFreshDispatchSlot;
+    if (needsSlot && plannedSize > 1) {
+      for (let i = 0; i < plannedSize; i++) {
+        if (needsSlot(window[i]!)) return Math.max(1, i);
+      }
+    }
+    return plannedSize;
+  }
+
   /** Project the same first delivery as startNext. All sender rows share
    * its gates, even when an operator task separates two agent messages. */
   private queueBlockers(queue: readonly ThreadTurnQueueEntry[]) {
@@ -1247,8 +1275,7 @@ export class ThreadTurnQueue {
       return undefined;
     };
     const blocker = gate();
-    const window = queue.slice(first, first + COMBINED_DELIVERY_MAX_MESSAGES);
-    const count = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 0;
+    const count = head ? this.firstDeliverySize(queue, first) : 0;
     return (entry: ThreadTurnQueueEntry, index: number): QueueReceipt["queueBlocker"] => {
       if (entry.paused) return "paused";
       if (entry.manualReleaseRequired) return "held";
@@ -1269,7 +1296,7 @@ export class ThreadTurnQueue {
     const current = queue[index];
     if (!current) return { queueEntryId: entry.id };
     const queueBlocker = this.queueBlockers(queue)(current, index);
-    const skipped = current.paused ? 0 : fifo.pausedBefore(index);
+    const skipped = skipsComposerPosition(current) ? 0 : fifo.skippedBefore(index);
     return {
       queueEntryId: entry.id, position: index + 1,
       ...(skipped ? { sendPosition: index + 1 - skipped } : {}),
@@ -1286,7 +1313,7 @@ export class ThreadTurnQueue {
     const blockerFor = this.queueBlockers(queue);
     let skipped = 0;
     return queue.flatMap((entry, index) => {
-      if (entry.paused) skipped++;
+      if (skipsComposerPosition(entry)) skipped++;
       if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)
         || entry.messageOrigin.operatorApproved || entry.operatorEdited || entry.agentMessageOrigins || entry.agentMessages) return [];
       const queueBlocker = blockerFor(entry, index);
@@ -2118,13 +2145,7 @@ export class ThreadTurnQueue {
     // The head and the agent messages waiting right behind it that can share
     // its delivery. The head starts its own group: everything before it is
     // paused, and a paused row ends a run.
-    const window = queue.slice(index, index + COMBINED_DELIVERY_MAX_MESSAGES);
-    const plannedSize = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 1;
-    const freshSlotIndex = this.options.needsFreshDispatchSlot
-      ? window.slice(0, plannedSize).findIndex(this.options.needsFreshDispatchSlot)
-      : -1;
-    const size = freshSlotIndex < 0 ? plannedSize : Math.max(1, freshSlotIndex);
-    const removed = fifo.remove(index, size);
+    const removed = fifo.remove(index, this.firstDeliverySize(queue, index));
     for (const entry of removed) {
       this.options.providerConcurrency?.cancelWait(entry.id);
     }

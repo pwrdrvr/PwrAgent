@@ -95,6 +95,55 @@ it("reports the operator between two agents even when the first agent can steer"
   } finally { queue.close(); }
 });
 
+it("counts a hidden activation only in the FIFO even when it is also paused", async () => {
+  const queue = new ThreadTurnQueue({
+    isThreadActive: () => true,
+    startTurn: async () => { throw new Error("Still busy"); },
+  });
+  try {
+    const id = "codex-goal:activate";
+    await queue.submit({ ...target, id, origin: "manual", input: [] });
+    const first = await queue.submitSteer(message("first"));
+    const check = () => {
+      expect(queue.queueReceipt(first.entry)).toMatchObject({ position: 2, sendPosition: 1 });
+      expect(queue.pendingAgentMessages(target, sender)[0]).toMatchObject({ position: 2, sendPosition: 1 });
+    };
+    check();
+    await queue.submitSteer(message("second"));
+    await queue.setEntryPaused(id, true);
+    check();
+    await queue.setEntryPaused(id, false);
+    check();
+    queue.cancelEntry(id);
+    expect(queue.queueReceipt(first.entry)).toEqual({ queueEntryId: "first", position: 1 });
+  } finally { queue.close(); }
+});
+
+it.each([false, true])("a fresh monitor slot separates guidance from the first delivery (monitor first=%s)", async (monitorFirst) => {
+  let busy = true;
+  const sent: string[] = [];
+  const queue = new ThreadTurnQueue({
+    isThreadActive: () => busy, hasActiveTurn: () => busy,
+    needsFreshDispatchSlot: entry => entry.id === "monitor",
+    startTurn: async entry => {
+      sent.push(...(entry.deliveredEntryIds ?? [entry.id]));
+      return { ...target, turnId: "next" };
+    },
+  });
+  try {
+    if (!monitorFirst) await queue.submitSteer(message("first"));
+    await queue.submitSteer({ ...message("monitor"), messageOrigin: { kind: "pwragent" } });
+    const last = await queue.submitSteer(message("last"));
+    const receipt = queue.queueReceipt(last.entry);
+    const pending = queue.pendingAgentMessages(target, sender);
+    busy = false;
+    await queue.releaseThread({ ...target, status: "turn/completed" });
+    expect(sent).toEqual([monitorFirst ? "monitor" : "first"]);
+    expect(receipt.queueBlocker).toBe("earlier_turn");
+    expect(pending.at(-1)?.queueBlocker).toBe("earlier_turn");
+  } finally { queue.close(); }
+});
+
 it("evaluates the active turn once per pending-message read, including a shared delivery", async () => {
   let checks = 0;
   const queue = new ThreadTurnQueue({

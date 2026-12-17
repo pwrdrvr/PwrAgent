@@ -391,7 +391,9 @@ async function controlRemoteThread(
       threadId: controlled.threadId,
       turnId: controlled.turnId,
       disposition: controlled.disposition,
-      ...(controlled.queueEntryId ? { queueEntryId: controlled.queueEntryId } : {}),
+      ...(controlled.disposition === "queued"
+        ? { queueEntryId: controlled.queueEntryId ?? controlled.turnId }
+        : {}),
       ...(controlled.position === undefined ? {} : { position: controlled.position }),
       ...(controlled.sendPosition === undefined ? {} : { sendPosition: controlled.sendPosition }),
       ...(controlled.queueBlocker ? { queueBlocker: controlled.queueBlocker } : {}),

@@ -345,7 +345,7 @@ export type QueueReceipt = {
   queueEntryId?: string;
   /** One-based FIFO slot, including paused entries. */
   position?: number;
-  /** Composer place when paused predecessors make it differ from the FIFO slot. */
+  /** Composer place when paused or hidden predecessors make it differ from the FIFO slot. */
   sendPosition?: number;
   queueBlocker?: "review_auto_fix" | "earlier_turn" | "active_turn" | "held" | "paused"
     | "provider_capacity" | "dispatch_in_flight" | "dispatch_suspended";

@@ -709,9 +709,9 @@ Cancel, replace and pause by id therefore touch exactly one message.
 **Coordination receipts.** A queued `send_message_to_thread` or `steer_thread`
 result reports admission. The legacy `turnId` then names the queue entry.
 `queueEntryId`, one-based `position` and any known `queueBlocker` describe
-that admission. When paused rows sit ahead of a message, `sendPosition`
-excludes them to match the composer. A protected review Auto-fix blocks
-even explicit steers.
+that admission. When paused rows or internal goal activations sit ahead of a
+message, `sendPosition` excludes them to match the composer. A protected review
+Auto-fix blocks even explicit steers.
 For current state, `get_thread_status` on the local recipient returns
 `thread.pendingMessages` in FIFO order for the calling thread. This lookup
 survives a new coordinator turn and uses the restored queue after a quiet

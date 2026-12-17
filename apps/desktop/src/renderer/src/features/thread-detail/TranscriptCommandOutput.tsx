@@ -8,6 +8,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
 import { providerAutomationDisplayName } from "@pwragent/shared/provider-automation-policy";
+import { inlineThreadToolKind } from "@pwragent/shared/thread-tool-display";
 import {
   type DesktopApplicationsSnapshot,
   type MarkdownFileViewerContext,
@@ -95,7 +96,7 @@ type ThreadToolPresentation = {
 export function isThreadReferenceToolDetail(
   detail: AppServerThreadActivityDetail,
 ): boolean {
-  return isNamedTool(detail, /(?:^|[/.]|__)(?:read_thread|send_message_to_thread|steer_thread)$/i);
+  return detail.command?.source === "tool" && inlineThreadToolKind(detail.command.rawCommand) === "thread";
 }
 
 export function TranscriptThreadToolActivity(props: {
@@ -119,6 +120,9 @@ export function TranscriptThreadToolActivity(props: {
     ),
     [props.detail, props.threadLinkSource, threadLinks],
   );
+  if (presentation === "failed") {
+    return <TranscriptCommandOutput {...props} detail={{ ...props.detail, status: "failed" }} />;
+  }
   if (!presentation) {
     return <TranscriptCommandOutput {...props} />;
   }
@@ -239,11 +243,7 @@ export function TranscriptThreadToolActivity(props: {
 export function isPullRequestWatchToolDetail(
   detail: AppServerThreadActivityDetail,
 ): boolean {
-  return isNamedTool(detail, /(?:^|[/.]|__)watch_thread_pull_request$/i);
-}
-
-function isNamedTool(detail: AppServerThreadActivityDetail, name: RegExp): boolean {
-  return detail.command?.source === "tool" && name.test(detail.command.rawCommand?.trim() ?? "");
+  return detail.command?.source === "tool" && inlineThreadToolKind(detail.command.rawCommand) === "watch";
 }
 
 /** What a `watch_thread_pull_request` row says, read from the tool's result. */
@@ -452,7 +452,7 @@ function buildThreadToolPresentation(
   detail: AppServerThreadActivityDetail,
   threadLinks: ReturnType<typeof useThreadLinks>,
   threadLinkSource?: ThreadLinkSource,
-): ThreadToolPresentation | undefined {
+): ThreadToolPresentation | "failed" | undefined {
   const command = detail.command;
   if (!command || !isThreadReferenceToolDetail(detail)) {
     return undefined;
@@ -468,8 +468,10 @@ function buildThreadToolPresentation(
   // Refusals, to-do redirects and cancelled calls stay in the generic command
   // view, where the actual tool output remains available.
   const sending = tool !== "read_thread" && commandStatusTone(detail) === "running";
+  // The tool call completed, but its accepted follow-up already failed.
+  if (tool !== "read_thread" && !sending && result?.turnError) return "failed";
   if (tool !== "read_thread" && !sending && (commandStatusTone(detail) !== "success" || !result
-    || result.error || result.ok === false || result.redirectedToTodo || result.turnError)) return undefined;
+    || result.error || result.ok === false || result.redirectedToTodo)) return undefined;
   const queued = !sending && (result?.queueStatus === "queued" || result?.disposition === "queued");
   const backendValue = readString(result, "backend") ?? readString(args, "backend");
   const threadId = readString(result, "threadId") ?? readString(args, "threadId");
