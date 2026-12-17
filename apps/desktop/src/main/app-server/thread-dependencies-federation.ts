@@ -151,10 +151,11 @@ export const PEER_ACTIVE_TIMEOUT_MS = 3_000;
 /** Share a burst of window reads without retaining a peer's snapshot for long. */
 export const PEER_ACTIVE_CACHE_MS = 1_000;
 
-function withinPeerTimeout<T>(request: Promise<T>, message = "The peer did not list its waits in time."): Promise<T> {
+function withinPeerTimeout<T>(request: Promise<T>, message: string, { ref = true } = {}): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(message)), PEER_ACTIVE_TIMEOUT_MS);
+    if (!ref) timer.unref();
   });
   return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 }
@@ -239,9 +240,14 @@ export function createPeerActiveDependencyCollector(
           const next: NonNullable<typeof entry> = {
             promise: Promise.resolve().then(async () => {
               const remote = runtime.remoteBackend(target);
-              const response = remote.manageThreadDependencies
-                ? await withinPeerTimeout(remote.manageThreadDependencies({ action: "active" }))
-                : { dependencies: [] };
+              if (!remote.manageThreadDependencies) return [];
+              // A background snapshot can outlive its transport during shutdown.
+              // Keep the deadline while the owner runs, but let an idle owner exit.
+              const response = await withinPeerTimeout(
+                remote.manageThreadDependencies({ action: "active" }),
+                "The peer did not list its waits in time.",
+                { ref: false },
+              );
               return response.dependencies;
             }).catch(() => []).then((dependencies) => {
               // An invalidation detaches this entry. Its late reply cannot

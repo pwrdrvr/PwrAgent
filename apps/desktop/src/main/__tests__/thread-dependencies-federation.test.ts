@@ -196,6 +196,28 @@ describe("Continue After across machines", () => {
     expect(response.peerDependents?.map((entry) => [entry.dependency.id, entry.owner])).toEqual([["on-us", lab]]);
   });
 
+  it("does not keep a stopping owner alive for an unanswered peer snapshot", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const { value } = runtime([
+      { target: lab, capabilities: ["thread_dependencies_v1", "turn_control"], answer: async () => {
+        await pending;
+        return { dependencies: [] };
+      } },
+    ]);
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const listed = collectPeerActiveDependencies(value);
+    try {
+      await Promise.resolve();
+      const deadlines = timers.mock.results.filter((_, i) => timers.mock.calls[i][1] === PEER_ACTIVE_TIMEOUT_MS);
+      expect(deadlines.map(result => result.value.hasRef())).toEqual([false]);
+    } finally {
+      timers.mockRestore();
+      finish();
+      await listed;
+    }
+  });
+
   it("leaves out a peer that does not answer in time instead of holding up the rest", async () => {
     vi.useFakeTimers();
     try {
