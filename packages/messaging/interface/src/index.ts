@@ -2529,6 +2529,7 @@ export type MessagingCallbackHandleStore = {
     actorId: string;
     channel: MessagingChannelRef;
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<MessagingCallbackHandleRecord | undefined>;
   upsertCallbackHandle(

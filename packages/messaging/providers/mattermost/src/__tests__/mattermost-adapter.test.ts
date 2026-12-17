@@ -1801,14 +1801,16 @@ describe("signed Mattermost button delivery", () => {
     const records = new Map<string, MessagingCallbackHandleRecord>();
     const store = {
       async upsertCallbackHandle(record: MessagingCallbackHandleRecord) {
-        records.set(record.handle, record);
+        records.set(record.id, record);
         return record;
       },
-      async resolveCallbackHandle({ handle }: { handle: string }) {
-        return records.get(handle);
+      async resolveCallbackHandle({ handle, nonce }: { handle: string; nonce?: string }) {
+        return [...records.values()].reverse().find((item) =>
+          item.handle === handle && (nonce === undefined || item.nonce === nonce),
+        );
       },
       async consumeCallbackNonce(id: string, nonce: string) {
-        const record = [...records.values()].find((item) => item.id === id);
+        const record = records.get(id);
         if (!record || record.nonce !== nonce) return false;
         delete record.nonce;
         return true;
@@ -1836,15 +1838,20 @@ describe("signed Mattermost button delivery", () => {
       ];
       const navigation = ["status:refresh", "browse:page:next", "help:page:prev", "todo:refresh"];
       const actions = [...mutations, ...navigation, "status:permissions", "status:stop"];
-      await adapter.deliver({
+      const deliver = async (bindingId: string) => adapter.deliver({
         id: "signed-buttons", kind: "confirmation", createdAt: issued,
         title: "Choose", body: "Pick one", allowedActorIds: [actor],
         actions: actions.map((id) => ({ id, label: id })),
         audit: {
+          bindingId,
           channel: { channel: "mattermost", conversation: { id: channel, kind: "dm" } },
           actor: { platformUserId: actor },
         },
       } as MessagingSurfaceIntent);
+      // A second binding receives the same intent and opaque handles, with
+      // independent signed nonces. Click the first delivery after the second.
+      await deliver("first");
+      await deliver("second");
       const attachments = spies.createdPosts[0]?.props?.attachments as MattermostMessageAttachment[];
       const contexts = attachments.flatMap((item) => item.actions?.map((button) => button.integration.context) ?? []);
       expect(contexts).toHaveLength(actions.length);

@@ -1522,6 +1522,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
         actorId: body.user_id,
         channel: channelRef,
         handle,
+        nonce,
         now: this.now(),
       });
       if (

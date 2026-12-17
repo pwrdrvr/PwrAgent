@@ -264,6 +264,7 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
     actorId: string;
     channel: Records["channel"];
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<Records["callbackHandle"] | undefined>;
 

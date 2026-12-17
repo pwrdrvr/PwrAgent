@@ -812,6 +812,7 @@ export class MessagingStore {
     actorId: string;
     channel: MessagingChannelRef;
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<MessagingCallbackHandleRecord | undefined> {
     const channelKey = buildMessagingConversationKey(params.channel);
@@ -822,6 +823,7 @@ export class MessagingStore {
           .filter(
             (handle) =>
               handle.handle === params.handle &&
+              (params.nonce === undefined || handle.nonce === params.nonce) &&
               handle.expiresAt > now &&
               (handle.audience === "conversation" || handle.allowedActorIds.includes(params.actorId)) &&
               buildMessagingConversationKey(handle.channel) === channelKey,
