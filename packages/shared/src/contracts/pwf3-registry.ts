@@ -8,6 +8,8 @@ import {
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
+import { desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
 export type PeerRole = typeof PeerRole[keyof typeof PeerRole];
@@ -137,7 +139,7 @@ export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
   linkedRepoCount: u16, unreadCount: u16, pendingCount: u16, prBadgeCount: opt(u16),
-  queueDepth: u16, linkOrigin: opt(id), rowRev: revision, backend: id,
+  queueDepth: u16, linkOrigin: opt(id), rowRev: revision, backend: id, navigation: opt(desktopEntry),
 });
 const gitSummary = row({
   dirId: id, path: text(4096, 1), repoKey: opt(id), headBranch: opt(id), headShaShort: opt(text(64, 1)),
@@ -148,7 +150,7 @@ const commit = row({ sha: id, summary: label, author: id, time: u64 });
 const queueFields = {
   queueEntryId: id, origin: id, displayText: label, createdAtMs: u64, position: u32, paused: bool, revision,
 };
-const queueSummary = row(queueFields);
+const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
 const queueEntry = row({ ...queueFields, input: body, resources });
 const todo = row({ id, title: label, status: id, thread: threadKey });
 const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
@@ -162,7 +164,7 @@ function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
   return [kind, row({ kind: lit(kind), projection, selector })] as const;
 }
 const listScope = tagged("kind", 1, [
-  listSelector("lens", row({ lensId: id, filter: opt(id), attentionLease: opt(id) })),
+  listSelector("lens", lensSelector),
   listSelector("project", row({ projectKey: id, group: opt(id) })),
   listSelector("exact", threadKey),
   listSelector("archive", array(threadKey, 200, 1)),
@@ -214,22 +216,24 @@ export function collectionRequest<K extends Id, S, A>(collectionId: K, scope: Sc
 
 export function collectionResponse<T>(item: Schema<T>) {
   const base = { collectionRev: digest, snapshot: replayCursor };
+  const metadata = opt(union(lensMetadata, queueMetadata));
   const window = { ...base, rangeRev: digest };
   const meta = { nextCursor: opt(cursor), totalHint: opt(u32), stringTable: opt(array(text(4096), 4096)) };
   const ops = array(union(pair(lit(1), u16), pair(lit(2), item)), 200);
   return tagged("kind", 1, [
-    [1, row({ kind: lit(1), ...base })],
-    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor }, {
-      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7,
+    [1, row({ kind: lit(1), ...base, metadata }, { kind: 1, collectionRev: 2, snapshot: 3, metadata: 10 })],
+    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor, metadata }, {
+      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7, metadata: 10,
     })],
-    [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta })],
-    [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta })],
+    [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta, metadata })],
+    [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta, metadata })],
   ]);
 }
 
 const header = refine(row({
   threadId: id, model: opt(id), executionMode: opt(id), providerState: opt(id), lease: opt(id),
   workspaceCount: u16, inline: array(gitSummary, 16), manifest: dictionary(row({ count: u32, rev: digest }), 13),
+  selected: opt(selectedSummary),
 }), "inline subset", h => h.inline.length <= h.workspaceCount);
 export const describe = row({ thread: threadKey, viewOnly: bool });
 export const detail = refine(row({ thread: threadKey, header, snapshot: replayCursor }),
