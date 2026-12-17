@@ -9,12 +9,12 @@ import { WireErrorCode as E, type DetCbor } from "../pwf3";
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
-  type Descriptor, type Infer, type Schema,
+  type Descriptor, type Infer,
 } from "../pwf3-schema";
 import {
   authorizePwf3Operation, checkNegotiation, collections, commands, compactRow, CORE_NATIVE,
   getPwf3Operation, history, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
-  sessionRole, validatePwf3Request, validatePwf3Response, wireError,
+  selectTranscript, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, wireError,
 } from "../pwf3-registry";
 import { goldenJson, hex, vectors } from "../pwf3-vectors";
 import fixture from "../pwf3-golden-vectors.json";
@@ -99,7 +99,6 @@ const support = {
   coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, 2])),
 };
 const client = PeerRole.client;
-const owner = PeerRole.owner;
 
 it("pins identical JSON for Swift and TypeScript, including the RFC byte examples", () => {
   expect(JSON.parse(goldenJson(codec, sha256))).toEqual(fixture);
@@ -112,9 +111,13 @@ it("pins identical JSON for Swift and TypeScript, including the RFC byte example
   const bytesFor = (name: string) => fixture.positive.find(v => v.name === name)!.hex;
   expect(bytesFor("SESSION_ROLE.client")).toBe("a201010200");
   expect(bytesFor("collection.Delta")).toBe("a70104025820" + "00".repeat(32)
-    + "0301045820" + "00".repeat(32) + "0550" + "00".repeat(16) + "0681820100081affffffff");
+    + "03a201070201045820" + "00".repeat(32) + "0550" + "00".repeat(16) + "0681820100081affffffff");
   expect(bytesFor("collection.read.codex")).toContain("05a20161740265636f646578");
   expect(bytesFor("collection.read.claude")).toContain("05a20161740266636c61756465");
+  expect(bytesFor("command.receipt.uncertain")).toContain("0da201070209");
+  expect(bytesFor("events.subscribe")).toContain("04a201070209");
+  expect(bytesFor("events.subscribe.ack")).toBe("a2010102a20107020a");
+  expect(bytesFor("events.subscribe.reset")).toBe("a3010102a20108020a03190401");
   for (const v of fixture.negative) {
     if ("method" in v && v.method) {
       const decoded = codec.decodeCbor(fromHex(v.hex));
@@ -177,7 +180,7 @@ it("enforces numeric, text, size, recursion and projection boundaries", () => {
   })).toThrow(SchemaError);
 });
 
-// RFC §8.9 at 0cdb0280d. Test data only. Never expose a legacy dispatch path.
+// RFC §8.9 at 57b75d928. Test data only. Never expose a legacy dispatch path.
 type Disposition = ["domain.read", keyof typeof queries]
   | ["command.dispatch" | "command.receipt", keyof typeof commands]
   | ["collection.read", keyof typeof collections]
@@ -477,9 +480,50 @@ it("gates Delta and refuses full fields in a compact page", () => {
 
 it("applies only contiguous replay after the snapshot, without advancing on duplicate or gap", () => {
   fc.assert(fc.property(fc.nat(100), fc.nat(100), fc.integer({ min: 1, max: 100 }), (seq, base, length) => {
-    const batch = { baseSeq: BigInt(base), newSeq: BigInt(base + length) };
+    const batch = { epoch: 7n, baseSeq: BigInt(base), newSeq: BigInt(base + length) };
     const expected = base + length <= seq ? "duplicate" : base === seq ? "apply" : "reset";
-    expect(replayDecision(BigInt(seq), batch)).toBe(expected);
+    expect(replayDecision({ epoch: 7n, seq: BigInt(seq) }, batch)).toBe(expected);
+    expect(replayDecision({ epoch: 8n, seq: BigInt(seq) }, batch)).toBe("reset");
     expect(replayDecision(undefined, batch)).toBe("snapshot");
   }));
+});
+
+it("rejects a malformed batch as a whole and never accepts a scalar cursor", () => {
+  const input = (name: string) => {
+    const example = examples.find(e => e.name === name)!;
+    const map = encodeValue(example.schema, example.expected);
+    if (!(map instanceof Map)) throw Error(name);
+    return map;
+  };
+  const request = input("events.subscribe");
+  const batch = input("events.subscribe.update");
+  const parse = () => validatePwf3StreamItem("events.subscribe", request, batch, CORE_NATIVE);
+  expect(parse()).toMatchObject({ epoch: 7n });
+  const events = batch.get(4);
+  batch.set(3, 11);
+  for (const invalid of [new Map([[1, "unknown"]]), new Map([[1, "d"], [2, "bad"]])]) {
+    batch.set(4, [...events, invalid]);
+    expect(parse).toThrow(SchemaError);
+  }
+  batch.set(4, events);
+  batch.delete(6);
+  expect(parse).toThrow(SchemaError);
+  request.set(4, 9);
+  expect(() => validatePwf3Request("events.subscribe", request)).toThrow(SchemaError);
+});
+
+it("keeps explicit interest scoped to owner and exact backend at the LRU cap", () => {
+  const policy = {
+    maxLiveTranscripts: 1 as const, watchedWorkspaces: new Set<string>(), attachedTerminals: new Set<string>(),
+    liveTranscriptsLru: [],
+  };
+  const first = selectTranscript(policy, "a", { threadId: "t", backend: "codex" });
+  const next = selectTranscript(first.policy, "a", { threadId: "t", backend: "claude" });
+  expect(next.evicted).toEqual(first.policy.liveTranscriptsLru);
+  const sub = examples.find(e => e.name === "events.subscribe")!;
+  const req = encodeValue(sub.schema, sub.expected);
+  const gate = () => authorizePwf3Operation(client, support, 17n, "events.subscribe", req, PeerRole.owner, policy);
+  expect(gate()).toBe(E.ERR_SCOPE_DENIED);
+  policy.watchedWorkspaces.add("d");
+  expect(gate()).toBeUndefined();
 });

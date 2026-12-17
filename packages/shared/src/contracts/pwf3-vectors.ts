@@ -22,8 +22,9 @@ const init = {
   version: 3, ephemeral: zero, nonce: zero, offeredFeatures: CORE_NATIVE,
   offeredProfiles: new Map([[1, 1], [2, 2], [10, 1], [11, 1]]), requestedScopes: 64n,
 };
+const snapshot = { epoch: 7n, seq: 9n };
 const delta = {
-  kind: 4, collectionRev: zero, resumeSeq: 1n, rangeRev: zero, baselineToken: token,
+  kind: 4, collectionRev: zero, snapshot: { epoch: 7n, seq: 1n }, rangeRev: zero, baselineToken: token,
   ops: [[1, 0]], totalHint: 0xffffffff,
 };
 const metadata = { length: 0n, name: "notes.txt", mediaType: "text/plain", purpose: "threadFile" } as const;
@@ -61,13 +62,13 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
   add("collection.Delta.zero", collectionResponse(compactRow), { ...delta, totalHint: 0 });
   add("thread.describe", describe, { thread, viewOnly: true });
   add("thread.detail", detail, {
-    thread, header: { threadId: "t", workspaceCount: 0, inline: [], manifest: new Map() }, snapshotSeq: 1n,
+    thread, header: { threadId: "t", workspaceCount: 0, inline: [], manifest: new Map() }, snapshot,
   });
   add("thread.history", history, { thread, limit: 10, beforeTurnId: "z" });
   const item = { itemId: "i", role: "assistant", content: "a", origin: "codex", offset: 0 };
   add("thread.history.interiorGap", historyWindow, {
     turns: [{ turnId: "turn", items: [item, { ...item, offset: 10 }], gapAfterOffset: 1 }],
-    gapCursor: new Uint8Array([3]), snapshotSeq: 2n,
+    gapCursor: new Uint8Array([3]), snapshot,
   });
   add("thread.history.gapRequest", history, { thread, limit: 1, gapCursor: new Uint8Array([3]) });
   const common = { owner, requestId: "r", createdAtMs: 1n, payloadHash: zero, callerScope };
@@ -86,7 +87,7 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
       add("command.receipt", request("command.receipt", tag), { tag, owner, requestId: "r", target, callerScope });
       add("command.receipt.uncertain", getPwf3Operation("command.receipt", tag)!.responseSchema, {
         requestId: "r", owner, payloadHash, state: "uncertain", acceptedAtMs: 2n, updatedAtMs: 3n,
-        expiresAtMs: 604800002n, queueEntryId: "q", tag, target,
+        expiresAtMs: 604800002n, queueEntryId: "q", tag, target, snapshot,
       });
     }
   }
@@ -96,13 +97,13 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
   add("resource.commit", request("resource.commit"), { ref });
   add("ResourceRef", resourceRef, ref);
   const subscription = { subId: 1, topic: "git", scope: { dirId: "d" } };
-  add("events.subscribe", git.requestSchema, subscription);
-  add("events.subscribe.resume", git.requestSchema, { ...subscription, resumeSeq: 1n });
-  add("events.subscribe.ack", git.responseSchema, { subId: 1, currentSeq: 1n });
-  add("events.subscribe.snapshot", getPwf3Operation("domain.read", "git.status")!.responseSchema, summary);
-  add("events.subscribe.update", git.streamItemSchema!, { subId: 1, baseSeq: 1n, newSeq: 2n, events: [summary] });
-  add("events.subscribe.gap", git.streamItemSchema!, { subId: 1, baseSeq: 3n, newSeq: 4n, events: [summary] });
-  add("events.subscribe.reset", reset, { subId: 1, currentSeq: 4n, reasonCode: E.ERR_CURSOR_EXPIRED });
+  add("events.subscribe", git.requestSchema, { ...subscription, resume: snapshot });
+  add("events.subscribe.resume", git.requestSchema, { ...subscription, resume: { epoch: 7n, seq: 10n } });
+  add("events.subscribe.ack", git.responseSchema, { subId: 1, current: { epoch: 7n, seq: 10n } });
+  add("events.subscribe.snapshot", getPwf3Operation("domain.read", "git.status")!.responseSchema, { typedState: summary, snapshot });
+  add("events.subscribe.update", git.streamItemSchema!, { subId: 1, epoch: 7n, baseSeq: 9n, newSeq: 10n, events: [summary] });
+  add("events.subscribe.gap", git.streamItemSchema!, { subId: 1, epoch: 7n, baseSeq: 11n, newSeq: 12n, events: [summary] });
+  add("events.subscribe.reset", reset, { subId: 1, current: { epoch: 8n, seq: 10n }, reasonCode: E.ERR_CURSOR_EXPIRED });
   return out;
 }
 
