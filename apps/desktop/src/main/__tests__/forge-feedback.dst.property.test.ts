@@ -277,6 +277,59 @@ it("resumes later pages within the script's ten-page window and drains newest fi
   expect(delivered.map(item => item.commentId)).toEqual([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
 });
 
+it.each(["github", "gitlab"] as const)("drains each %s snapshot once even when new feedback fills every poll", async provider => {
+  const ids = [1, 2, 3];
+  const reads: string[] = [];
+  const poll = () => observer.observe({
+    ...target, repository: { ...repository, provider }, deliver,
+    call: async name => {
+      reads.push(name);
+      if (name === threads) return { threads: [{ comments: ids.map(id => inline(id + 10)) }] };
+      if (name === reviews) return { reviews: ids.map(id => ({ ...row(id), submittedAt: row(id).createdAt })) };
+      const notes = ids.map(id => row(id, "comment", since + 1));
+      // The oldest overlapping note still needs its original discussion IDs in batch two.
+      if (provider === "gitlab") notes.push(row(11));
+      return { comments: notes };
+    },
+  });
+  const expectIds = (expected: number[]) => {
+    const seen = (kind: Item["kind"]) => delivered.filter(item => item.kind === kind).map(item => item.commentId);
+    expect(seen("comment")).toEqual(expected);
+    expect(seen("review")).toEqual(provider === "github" ? expected : []);
+    expect(seen("inline")).toEqual(expected.map(id => id + 10));
+  };
+  await poll();
+  expectIds([3, 2]);
+  ids.push(4, 5);
+  clock.advance(5 * minute);
+  await poll();
+  await poll();
+  expectIds([3, 2, 1]);
+  expect(reads).toEqual(provider === "github" ? [comments, reviews, threads] : [comments, threads]);
+  clock.advance(5 * minute);
+  await poll();
+  expectIds([3, 2, 1, 5, 4]);
+});
+
+it("refreshes a rejected snapshot after cooldown when its newest discussion is resolved", async () => {
+  let resolved = false;
+  const poll = () => observer.observe({
+    ...target, repository: { ...repository, provider: "gitlab" },
+    call: async name => name === comments ? { comments: [row(3)] } : {
+      threads: [{ comments: [inline(1), inline(2)] }, { isResolved: resolved, comments: [inline(3)] }],
+    },
+    deliver: async item => {
+      if (item.commentId === 3) throw new Error("busy");
+      await deliver(item);
+    },
+  });
+  await poll();
+  resolved = true;
+  clock.advance(5 * minute);
+  await poll();
+  expect(delivered.map(item => item.commentId)).toEqual([2, 1]);
+});
+
 it("isolates read failures and rejected deliveries, retries the failed cursor and logs no forge content", async () => {
   const offsets: unknown[] = [];
   const call: Input["call"] = async (name, args) => {

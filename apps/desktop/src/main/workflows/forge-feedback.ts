@@ -12,6 +12,7 @@ const THREAD_COMMENTS = 20;
 
 type Kind = "comment" | "review" | "inline";
 type Feedback = { kind: Kind; commentId: number; revision: string };
+type Candidate = Omit<Feedback, "kind"> & { at: number };
 type Observation = {
   key: string;
   since: number;
@@ -42,9 +43,10 @@ class Source {
   private nextDelivery = 0;
   private retrying = false;
   private deliveryFailed = false;
-  private readonly candidates = new Map<number, { at: number; revision: string }>();
+  private readonly candidates = new Map<number, Candidate>();
+  private pending: Candidate[] = [];
   private readonly accepted = new Set<string>();
-  readonly threadIds = new Set<number>();
+  threadIds = new Set<number>();
   incomplete = false;
   ready = false;
   started = 0;
@@ -52,10 +54,13 @@ class Source {
 
   constructor(readonly kind: Kind, private readonly now: () => number) {}
 
+  get draining() {
+    // A failed batch may refresh its evidence and must yield to other watches.
+    return this.ready && this.pending.length > 0 && !this.deliveryFailed;
+  }
+
   get unfinished() {
-    // Keep a successful batch's remaining candidates until they drain.
-    // A permanently failing delivery must still yield to other watches.
-    return this.page > 1 || (this.ready && this.candidates.size > 0 && !this.deliveryFailed);
+    return this.page > 1 || this.draining;
   }
 
   get idle() {
@@ -76,7 +81,7 @@ class Source {
     const revision = createHash("sha256").update(JSON.stringify([
       this.kind, id, date, row.updatedAt, row.state, text,
     ])).digest("hex");
-    if (!this.accepted.has(revision)) this.candidates.set(id, { at, revision });
+    if (!this.accepted.has(revision)) this.candidates.set(id, { commentId: id, at, revision });
   }
 
   private parse(result: Record<string, unknown>, since: number, perPage: number) {
@@ -85,7 +90,8 @@ class Source {
     if (this.page === 1) {
       this.cursors.clear();
       this.candidates.clear();
-      this.threadIds.clear();
+      // A concurrent notes delivery may still be using the preceding snapshot.
+      this.threadIds = new Set<number>();
       this.incomplete = false;
     }
     let after: string | undefined;
@@ -121,13 +127,18 @@ class Source {
     const more = this.kind === "inline" ? after !== undefined : result.nextPage === this.page + 1;
     this.ready = !more || this.page === PAGES;
     if (more && this.ready) this.incomplete = true;
+    if (this.ready) {
+      // Sort once, then pop the newest from the end across bounded batches.
+      this.pending = [...this.candidates.values()].sort((a, b) => a.at - b.at || a.commentId - b.commentId);
+      this.candidates.clear();
+    }
     this.page = this.ready ? 1 : this.page + 1;
     this.after = this.ready ? undefined : after;
   }
 
   read(input: Observation, signal: AbortSignal, round: number) {
     if (this.reading) return this.reading;
-    if (this.delivering || this.now() < this.nextRead || signal.aborted) return Promise.resolve();
+    if (!this.idle || this.draining || signal.aborted) return Promise.resolve();
     this.reading = this.readPage(input, signal, round).finally(() => { this.reading = undefined; });
     return this.reading;
   }
@@ -163,21 +174,20 @@ class Source {
   discardUncoveredNotes() {
     // Retry from the next snapshot without pinning a truncated watch in
     // the rotation or acknowledging any of these IDs as delivered.
-    if (this.ready && !this.delivering) this.candidates.clear();
+    if (this.ready && !this.delivering) this.pending.length = 0;
   }
 
-  drain(input: Observation, signal: AbortSignal, exclude?: Set<number>) {
+  drain(input: Observation, signal: AbortSignal, exclude?: ReadonlySet<number>) {
     if (this.delivering) return this.delivering;
-    if (this.reading || !this.ready || !this.candidates.size || this.now() < this.nextDelivery) return;
+    if (this.reading || !this.ready || !this.pending.length || this.now() < this.nextDelivery) return;
     this.delivering = this.deliverBatch(input, signal, exclude).finally(() => { this.delivering = undefined; });
     return this.delivering;
   }
 
-  private async deliverBatch(input: Observation, signal: AbortSignal, exclude?: Set<number>) {
-    const newest = [...this.candidates].sort(([a, x], [b, y]) => y.at - x.at || b - a);
+  private async deliverBatch(input: Observation, signal: AbortSignal, exclude?: ReadonlySet<number>) {
     let count = 0;
-    for (const [commentId, { revision }] of newest) {
-      if (signal.aborted || count === BATCH) return;
+    while (this.pending.length && count < BATCH && !signal.aborted) {
+      const { commentId, revision } = this.pending.at(-1)!;
       if (!exclude?.has(commentId)) {
         try {
           await input.deliver({ kind: this.kind, commentId, revision });
@@ -195,7 +205,7 @@ class Source {
         count++;
         this.nextDelivery = this.now() + CATCH_UP_MS;
       }
-      this.candidates.delete(commentId);
+      this.pending.pop();
     }
   }
 }
@@ -242,9 +252,9 @@ class Watch {
       // Missing IDs are not evidence of standalone comments when coverage
       // ended at the page limit or a discussion omitted some of its IDs.
       if (this.inline.incomplete) return this.comments.discardUncoveredNotes();
-      return this.comments.drain(input, signal, new Set(this.inline.threadIds));
+      return this.comments.drain(input, signal, this.inline.threadIds);
     };
-    if (rotating && this.comments.ready && covered()) {
+    if (this.comments.ready && covered() && (rotating || this.comments.draining || this.inline.draining)) {
       // Drain the matched pair before replacing its discussion IDs.
       await Promise.all([drainComments(), this.inline.drain(input, signal)]);
       return;
