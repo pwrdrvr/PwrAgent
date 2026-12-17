@@ -41,6 +41,7 @@ import {
   folderAside,
   folderCountLabel,
   folderTooltipText,
+  formatBaseDrift,
   formatCompactTokens,
   readThreadInfoCost,
   readThreadInfoRow,
@@ -346,30 +347,6 @@ const QUEUE_FACT: Record<NonNullable<ThreadInfoRowFacts["queue"]>, string> = {
   scheduled: "Message scheduled to send",
   queued: "Message queued to send",
 };
-
-/**
- * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", then a
- * fork's parent ("4 behind upstream/main") and commits on no remote
- * ("1 not pushed", or "1 unpublished on a detached HEAD").
- */
-function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string {
-  let drift: string | undefined;
-  if (base.ahead > 0) {
-    const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
-    drift = base.behind > 0 ? `${ahead} · ${base.behind.toLocaleString()} behind` : ahead;
-  } else if (base.behind > 0) {
-    drift = `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
-  }
-  const upstream = base.upstream
-    ? `${base.upstream.behind.toLocaleString()} behind ${base.upstream.name}`
-    : undefined;
-  const unpushed = base.unpushed
-    ? base.unpushed.detached
-      ? `${base.unpushed.count.toLocaleString()} unpublished on a detached HEAD`
-      : `${base.unpushed.count.toLocaleString()} not pushed`
-    : undefined;
-  return [drift, upstream, unpushed].filter(Boolean).join(" · ");
-}
 
 /** "Uncommitted: 3 files", "Uncommitted: 3 files (2 new)". */
 function formatUncommitted(dirty: NonNullable<ThreadInfoRowFacts["dirty"]>): string {
