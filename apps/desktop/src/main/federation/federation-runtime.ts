@@ -11592,6 +11592,7 @@ function localBackendOperations(
             queueStatus: "queued",
             queueEntryId: submitted.entry.id,
             position: submitted.position,
+            ...(submitted.sendPosition === undefined ? {} : { sendPosition: submitted.sendPosition }),
             ...(submitted.queueBlocker ? { queueBlocker: submitted.queueBlocker } : {}),
           };
     },

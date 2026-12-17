@@ -357,6 +357,7 @@ describe("federated thread message service", () => {
       queueStatus: "queued",
       queueEntryId: "thread-turn:queued-1",
       position: 2,
+      sendPosition: 1,
       queueBlocker: "review_auto_fix",
     });
     const handler = createFederatedThreadMessageHandler({
@@ -368,6 +369,7 @@ describe("federated thread message service", () => {
       queueStatus: "queued",
       queueEntryId: "thread-turn:queued-1",
       position: 2,
+      sendPosition: 1,
       queueBlocker: "review_auto_fix",
     });
   });
@@ -700,7 +702,7 @@ describe("federated thread message service", () => {
 
     const queued = {
       turnId: "thread-turn:waiting", disposition: "queued" as const,
-      queueEntryId: "thread-turn:waiting", position: 3, queueBlocker: "earlier_turn" as const,
+      queueEntryId: "thread-turn:waiting", position: 3, sendPosition: 2, queueBlocker: "earlier_turn" as const,
     };
     backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
       ok: true, backend: "codex", threadId: request.threadId, requestId: "pending", ...queued,

@@ -395,6 +395,7 @@ describe("TranscriptActivity", () => {
 
     it.each([
       [{ position: 1 }, "Next in queue"],
+      [{ position: 2, sendPosition: 1 }, "Next in queue"],
       [{ position: 3, queueBlocker: "review_auto_fix" }, "#3 in queue · Waiting for Auto-fix"],
       [{ position: 1, queueBlocker: "active_turn" }, "Next in queue · Waiting for the current turn"],
       [{ position: 2, queueBlocker: "earlier_turn" }, "#2 in queue · Behind an earlier message"],

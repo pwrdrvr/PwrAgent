@@ -131,6 +131,7 @@ export type ThreadTurnQueueSubmissionResult =
     }
   | {
       status: "queued";
+      sendPosition?: number;
       queueBlocker?: QueueReceipt["queueBlocker"];
       entry: ThreadTurnQueueEntry;
       position: number;
@@ -595,6 +596,20 @@ function nextWaitingIndex(queue: readonly ThreadTurnQueueEntry[]): number {
 class ThreadTurnFifo {
   readonly entries: ThreadTurnQueueEntry[] = [];
   private readonly idCounts = new Map<string, number>();
+  private pausedCount = 0;
+
+  /** Tail admissions need no scan of the messages ahead of them. */
+  pausedBefore(index: number): number {
+    if (!this.pausedCount || index === this.entries.length - 1) return this.pausedCount;
+    let count = 0;
+    for (let i = 0; i < index; i++) if (this.entries[i]!.paused) count++;
+    return count;
+  }
+
+  updatePause(index: number, entry: ThreadTurnQueueEntry): void {
+    this.pausedCount += Number(Boolean(entry.paused)) - Number(Boolean(this.entries[index]!.paused));
+    this.entries[index] = entry;
+  }
 
   has(id: string): boolean {
     return this.idCounts.has(id);
@@ -602,12 +617,14 @@ class ThreadTurnFifo {
 
   insert(entry: ThreadTurnQueueEntry, index = this.entries.length): void {
     this.entries.splice(index, 0, entry);
+    if (entry.paused) this.pausedCount++;
     this.idCounts.set(entry.id, (this.idCounts.get(entry.id) ?? 0) + 1);
   }
 
   remove(index: number, count: number): ThreadTurnQueueEntry[] {
     const removed = this.entries.splice(index, count);
     for (const entry of removed) {
+      if (entry.paused) this.pausedCount--;
       const remaining = this.idCounts.get(entry.id)! - 1;
       if (remaining === 0) this.idCounts.delete(entry.id);
       else this.idCounts.set(entry.id, remaining);
@@ -1243,14 +1260,21 @@ export class ThreadTurnQueue {
   }
 
   queueReceipt(entry: ThreadTurnQueueEntry, admittedPosition?: number): QueueReceipt {
-    const queue = this.queuedEntries.get(this.keyFor(entry))?.entries;
-    const index = admittedPosition && queue?.[admittedPosition - 1]?.id === entry.id
+    const fifo = this.queuedEntries.get(this.keyFor(entry));
+    if (!fifo) return { queueEntryId: entry.id };
+    const queue = fifo.entries;
+    const index = admittedPosition && queue[admittedPosition - 1]?.id === entry.id
       ? admittedPosition - 1
-      : queue?.findIndex(row => row.id === entry.id) ?? -1;
-    const current = queue?.[index];
-    if (!current || !queue) return { queueEntryId: entry.id };
+      : queue.findIndex(row => row.id === entry.id);
+    const current = queue[index];
+    if (!current) return { queueEntryId: entry.id };
     const queueBlocker = this.queueBlockers(queue)(current, index);
-    return { queueEntryId: entry.id, position: index + 1, ...(queueBlocker ? { queueBlocker } : {}) };
+    const skipped = current.paused ? 0 : fifo.pausedBefore(index);
+    return {
+      queueEntryId: entry.id, position: index + 1,
+      ...(skipped ? { sendPosition: index + 1 - skipped } : {}),
+      ...(queueBlocker ? { queueBlocker } : {}),
+    };
   }
 
   /** Recovery is keyed by the sending thread, never its transient turn or tool call. */
@@ -1260,11 +1284,17 @@ export class ThreadTurnQueue {
   ) {
     const queue = this.queuedEntries.get(this.keyFor(target))?.entries ?? [];
     const blockerFor = this.queueBlockers(queue);
+    let skipped = 0;
     return queue.flatMap((entry, index) => {
+      if (entry.paused) skipped++;
       if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)
         || entry.messageOrigin.operatorApproved || entry.operatorEdited || entry.agentMessageOrigins || entry.agentMessages) return [];
       const queueBlocker = blockerFor(entry, index);
-      return [{ entry, position: index + 1, ...(queueBlocker ? { queueBlocker } : {}) }];
+      return [{
+        entry, position: index + 1,
+        ...(skipped && !entry.paused ? { sendPosition: index + 1 - skipped } : {}),
+        ...(queueBlocker ? { queueBlocker } : {}),
+      }];
     });
   }
 
@@ -1408,7 +1438,9 @@ export class ThreadTurnQueue {
     return await this.withDispatchSuspended(found.entry, () => {
       // The suspension waited for earlier edits; any of them can have
       // started or cancelled this entry.
-      const queue = this.queuedEntries.get(found.key)?.entries ?? [];
+      const fifo = this.queuedEntries.get(found.key);
+      if (!fifo) return { disposition: "not_found", entryId };
+      const queue = fifo.entries;
       const index = queue.findIndex((entry) => entry.id === entryId);
       const entry = queue[index];
       if (!entry) return { disposition: "not_found", entryId };
@@ -1439,7 +1471,7 @@ export class ThreadTurnQueue {
           ? this.heldByQueue(found.key, { ...released, pauseRevision })
           : { ...rest, pauseRevision };
       const next = this.holdForQuota(found.key, updated);
-      queue[index] = next;
+      fifo.updatePause(index, next);
       return { disposition: "updated", entryId, entry: next };
     });
   }

@@ -1255,6 +1255,7 @@ function queuedMessageReceipt(receipt: QueueReceipt) {
     queueStatus: "queued" as const,
     queueEntryId: receipt.queueEntryId,
     ...(receipt.position === undefined ? {} : { position: receipt.position }),
+    ...(receipt.sendPosition === undefined ? {} : { sendPosition: receipt.sendPosition }),
     ...(receipt.queueBlocker ? { queueBlocker: receipt.queueBlocker } : {}),
     guidance: "Queued for delivery. To revise this message, use send_message_to_thread with its queueEntryId as replaceQueueEntryId and a complete prompt. Recover your local pending IDs with get_thread_status on the target. A stale ID fails without adding a message.",
   };
@@ -13163,8 +13164,8 @@ export class DesktopBackendRegistry {
         await this.unsnoozeThreadAndAncestorsOnOperatorReply(entry.backend, entry.threadId);
       }
       if (result.status === "queued" && entry.messageOrigin?.kind === "agent") {
-        const { queueBlocker } = this.threadTurnQueue.queueReceipt(result.entry, result.position);
-        if (queueBlocker) return { ...result, queueBlocker };
+        const { position, sendPosition, queueBlocker } = this.threadTurnQueue.queueReceipt(result.entry, result.position);
+        return { ...result, position: position ?? result.position, sendPosition, queueBlocker };
       }
       return result;
     });
@@ -19000,9 +19001,7 @@ export class DesktopBackendRegistry {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
-      const concurrencyWait =
-        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
-        ?? entry.concurrencyWait;
+      const concurrencyWait = this.providerConcurrencyScheduler.waitStateForEntry(entry.id);
       yield {
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -19045,9 +19044,7 @@ export class DesktopBackendRegistry {
       if (isGoalActivationEntry(entry.id)) continue;
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
-      const concurrencyWait =
-        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
-        ?? entry.concurrencyWait;
+      const concurrencyWait = this.providerConcurrencyScheduler.waitStateForEntry(entry.id);
       queue.push({
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -27909,6 +27906,7 @@ export class DesktopBackendRegistry {
                   queueStatus: "queued",
                   queueEntryId: submitted.entry.id,
                   position: submitted.position,
+                  sendPosition: submitted.sendPosition,
                   queueBlocker: submitted.queueBlocker,
                 };
           }

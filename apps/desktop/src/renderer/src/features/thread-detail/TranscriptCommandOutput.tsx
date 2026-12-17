@@ -424,7 +424,7 @@ function describeQueueReceipt(
   if (blocker === "paused") {
     return "Paused";
   }
-  const position = readNumber(result, "position");
+  const position = readNumber(result, "sendPosition") ?? readNumber(result, "position");
   const place = position === undefined || position < 1
     ? "Queued"
     : position === 1 ? "Next in queue" : `#${position} in queue`;

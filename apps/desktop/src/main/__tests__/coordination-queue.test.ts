@@ -212,3 +212,42 @@ it("reports backend acceptance with a message link for immediate delivery", asyn
   expect(delivered).not.toHaveProperty("queueEntryId");
   expect(delivered).not.toHaveProperty("queueBlocker");
 });
+
+it("excludes paused operator work from the send position without moving its FIFO slot", async () => {
+  db = StateDb.open(":memory:");
+  onTestFinished(() => db.close());
+  const { registry, actor } = await fixture();
+  await emitStartedTurn(registry, "codex", "worker", "working");
+  const operator = await registry.submitTurn({ ...target, input: text("Operator task") }, "desktop");
+  await registry.setQueuedTurnPaused({ ...target, queueEntryId: operator.entry.id, paused: true });
+  const caller = actor("coordinator", "coordinator");
+  const first = await caller("send_message_to_thread", { prompt: "First" });
+  const steer = await caller("steer_thread", { prompt: "Second", requestId: "adjust" });
+  const replaced = await caller("send_message_to_thread", { prompt: "Revised", replaceQueueEntryId: first.queueEntryId });
+  expect([first, steer, replaced]).toMatchObject([
+    { position: 2, sendPosition: 1 }, { position: 3, sendPosition: 2 }, { position: 2, sendPosition: 1 },
+  ]);
+  expect((await caller("get_thread_status")).thread.pendingMessages).toMatchObject([
+    { queueEntryId: replaced.queueEntryId, position: 2, sendPosition: 1 },
+    { queueEntryId: steer.queueEntryId, position: 3, sendPosition: 2 },
+  ]);
+  expect(registry.getQueuedTurnsForThread(target)[0]).toMatchObject({ queueEntryId: operator.entry.id, paused: true });
+});
+
+it("clears the receiving queue's capacity label at admission, even before the drain runs", async () => {
+  db = StateDb.open(":memory:");
+  onTestFinished(() => db.close());
+  const { registry, actor } = await fixture();
+  const scheduler = registry.getProviderConcurrencyScheduler();
+  scheduler.setCap("codex", 1);
+  scheduler.markInFlight("codex", "busy");
+  const queued = await actor("coordinator", "coordinator")("send_message_to_thread", { prompt: "Waiting" });
+  expect(queued.queueBlocker).toBe("provider_capacity");
+  expect(registry.getQueuedTurnsForThread(target)[0]!.concurrencyWait).toBeDefined();
+  scheduler.setCap("codex", null);
+  expect(registry.getQueuedTurnsForThread(target)[0]!.concurrencyWait).toBeUndefined();
+  const snapshotRow = Object.values(registry.getQueuedTurnsSnapshot()).flat()
+    .find(row => row.queueEntryId === queued.queueEntryId);
+  expect(snapshotRow).toBeDefined();
+  expect(snapshotRow!.concurrencyWait).toBeUndefined();
+});
