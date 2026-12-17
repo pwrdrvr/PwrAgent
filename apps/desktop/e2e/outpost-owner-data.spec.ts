@@ -9,9 +9,6 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { expect, test as base } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { createOutpostDaemonStarter, OUTPOST_VIEWER_CAPABILITIES } from "../src/main/__tests__/helpers/outpost-daemon";
-import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
-import { StateDb } from "../src/main/state/state-db";
-import { recordModelSettingsRecent } from "../src/main/state/model-settings-recents-store";
 
 const specDir = path.dirname(fileURLToPath(import.meta.url));
 type StartOutpostDaemon = ReturnType<typeof createOutpostDaemonStarter>;
@@ -128,16 +125,7 @@ async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: strin
       fixturePath = path.join(data, "viewer.fixture.json");
       await writeFile(fixturePath, JSON.stringify(fixture));
     }
-    app = await launchElectronApp({
-      secretStorage: "memory", fixturePath,
-      preLaunchHook: async (homeRoot) => {
-        if (!withDestination) return;
-        const db = StateDb.open(stateDbPathForHomeRoot(homeRoot));
-        try {
-          recordModelSettingsRecent(db, "todo-dispatch", { backend: "codex", model: "gpt-5.5", reasoningEffort: "xhigh" });
-        } finally { db.close(); }
-      },
-    });
+    app = await launchElectronApp({ secretStorage: "memory", fixturePath });
     await app.window.evaluate(async encoded => {
       await (window as unknown as { pwragent: DesktopApi }).pwragent.importFederationInvite!({ invite: encoded });
     }, invite.invite);
@@ -282,7 +270,10 @@ test("an operator reviews mounted Outpost cards and starts the proposal from To-
     const model = proposal.getByRole("button", { name: /^Model for the new thread:/ });
     await model.click();
     const picker = app.window.getByRole("dialog", { name: "Model for the new thread", exact: true });
-    await picker.getByRole("option", { name: /GPT-5.5, xhigh effort/ }).click();
+    await picker.getByRole("listbox", { name: "Provider" }).getByRole("option", { name: "OpenAI" }).click();
+    await picker.getByRole("listbox", { name: "Model", exact: true }).getByRole("option", { name: "GPT-5.5", exact: true }).click();
+    await picker.locator('[data-effort="xhigh"]').click();
+    await app.window.keyboard.press("Escape");
     await expect(model).toHaveAccessibleName(/OpenAI, GPT-5.5, xhigh effort/);
     expect(await app.getLastStartTurn()).toBeUndefined();
     await expect(starts()).resolves.toHaveLength(1);
@@ -293,6 +284,10 @@ test("an operator reviews mounted Outpost cards and starts the proposal from To-
     expect(await starts()).toHaveLength(1);
     await expect.poll(() => outpost.rpc.request({ method: "threadTodos.list", params: { ...identity, status: "done" } }))
       .toMatchObject({ todos: [{ title: "Review proposal", startedThread: { backend: "codex", threadId: "review-worker" } }] });
+  } catch (error) {
+    console.error(await app.window.getByRole("tabpanel", { name: /^To-dos/ }).ariaSnapshot().catch(() => "Panel closed"));
+    console.error(await app.window.getByRole("dialog", { name: "Model for the new thread" }).allTextContents());
+    throw error;
   } finally {
     await app.close();
     await outpost.close();
