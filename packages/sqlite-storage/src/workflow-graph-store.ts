@@ -24,6 +24,12 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS workflow_due ON workflow_bindings(next_at) WHERE next_at IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_events ON workflow_bindings(scope, turn_id) WHERE turn_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS workflow_forge_bindings (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    event TEXT NOT NULL, filter TEXT NOT NULL, projects TEXT NOT NULL,
+    PRIMARY KEY (scope, slug)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS workflow_forge_events ON workflow_forge_bindings(event);
   CREATE TABLE IF NOT EXISTS workflow_graph_versions (
     slug TEXT NOT NULL, version INTEGER NOT NULL, id TEXT NOT NULL, file TEXT NOT NULL,
     PRIMARY KEY (slug, version), UNIQUE (id, version)

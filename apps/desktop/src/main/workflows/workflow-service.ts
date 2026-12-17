@@ -286,6 +286,7 @@ export class WorkflowService {
       case "workflow_setup":
         return configureWorkflow(this.store, actor, args, {
           schedule: this.scheduling?.available() ?? false,
+          forge: this.scheduling?.eventsEnabled?.() ?? true,
           turn_completed: !!this.unsubscribeEvents && (this.scheduling?.eventsEnabled?.() ?? true),
           scriptPins: this.pinsAvailable,
         }, () => this.scheduling?.changed());

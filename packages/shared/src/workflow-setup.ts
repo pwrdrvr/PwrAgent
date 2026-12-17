@@ -48,6 +48,7 @@ export type WorkflowForgeMatch = {
   slug: string;
   version: number;
   revision: number;
+  since: number;
   values: WorkflowValues;
   binding: WorkflowForgeBinding;
 };

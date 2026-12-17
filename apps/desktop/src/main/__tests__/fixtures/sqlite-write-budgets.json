@@ -1,7 +1,9 @@
 {
-  "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "workflow-forge-read": {"commits": 0, "note": "Inspect, match and reject conflicting Forge rules", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "workflow-forge-bind": {"commits": 1, "note": "Bind a Forge trigger and index its scope", "observedWalBytes": 16512, "rowsChanged": 3, "statements": 3},
   "workflow-child-cancelled": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
   "workflow-child-failed": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
+  "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "workflow-setup-reset": {"commits": 1, "note": "Remove overrides and binding", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "workflow-completion-match": {"commits": 3, "note": "Consume one completion with initial checkpoint", "observedWalBytes": 61800, "rowsChanged": 6, "statements": 6},
   "workflow-scheduled-match": {"commits": 3, "note": "Claim one window with initial run checkpoint", "observedWalBytes": 61832, "rowsChanged": 6, "statements": 6},
