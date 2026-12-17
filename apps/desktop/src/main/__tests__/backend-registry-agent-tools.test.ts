@@ -1562,6 +1562,7 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.lastSteerTurnParams).toEqual({
       threadId: "target-thread",
       expectedTurnId: "target-turn",
+      admitSteer: expect.any(Function),
       onInputTextPrepared: expect.any(Function),
       input: [{
         type: "text",

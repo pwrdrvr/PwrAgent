@@ -87,7 +87,7 @@ import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreati
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
 import { ThreadSteeringLifecycle, type ThreadSteeringSubmission } from "@pwragent/owner-core/thread-steering-lifecycle";
-import { ThreadSteerSubmissionLifecycle, type PreparedAcpSteer, type PreparedCodexSteer } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
+import { CompactTurnSteerDeferred, ThreadSteerSubmissionLifecycle, type PreparedAcpSteer, type PreparedCodexSteer } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { ThreadTitleLifecycle, extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-title-lifecycle";
 import {
   ThreadNamingLifecycle,
@@ -1600,6 +1600,7 @@ export class DesktopBackendRegistry {
   });
   private readonly pendingClaudeCompactions = new Set<string>();
   private readonly inFlightClaudeCompactionStarts = new Map<string, Set<string>>();
+  private readonly rejectedCodexCompactTurns = new Map<string, string>();
   private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
@@ -14783,6 +14784,7 @@ export class DesktopBackendRegistry {
       params.backend === "codex"
       && (
         this.context.turnState.retryOperation(params.threadId)?.kind === "compact"
+        || this.rejectedCodexCompactTurns.get(params.threadId) === active.turnId
         || active.turnId.startsWith("compact:")
         || active.turnId.startsWith("pending:compact:")
       )
@@ -17117,8 +17119,8 @@ export class DesktopBackendRegistry {
     return params;
   }
 
-  private assertExpectedAcpSteerTurn(params: {
-    backend: AcpBackendId;
+  private assertExpectedSteerTurn(params: {
+    backend: AppServerBackendKind;
     threadId: string;
     expectedTurnId: string;
   }): void {
@@ -18202,6 +18204,13 @@ export class DesktopBackendRegistry {
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
 
+  private isCodexSteerTargetCompacting(request: SteerTurnRequest): boolean {
+    if (!this.isActiveTurnCompacting(request)) return false;
+    // A different turn's compact must take the stale-target fallback.
+    this.assertExpectedSteerTurn(request);
+    return true;
+  }
+
   private readonly threadSteerSubmission = new ThreadSteerSubmissionLifecycle({
     assertUnlocked: async (request) => {
       if (this.compactionRecoveryAdmissions.has(request.requestId)) {
@@ -18211,6 +18220,12 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
+    isCodexCompacting: (request) => this.isCodexSteerTargetCompacting(request),
+    isQueueDispatch: (request) => this.threadTurnQueue.isAdmittedEntry(request.requestId),
+    recordCompactTurn: (request) => {
+      this.assertExpectedSteerTurn(request);
+      this.rejectedCodexCompactTurns.set(request.threadId, request.expectedTurnId);
+    },
     canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
     isQuotaHeld: (request) => isAcpBackendId(request.backend)
       && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
@@ -18219,6 +18234,8 @@ export class DesktopBackendRegistry {
     queue: async (params, messageOrigin, origin) => {
       // Recovery belongs only to the compacted assignment, never a later turn.
       if (messageOrigin?.systemReason === "compaction-recovery") throw new CompactionRecoveryRevoked();
+      // Only take composer settings. The steer owns its input and origin.
+      const settings = params.backend === "codex" ? params.fallback?.turn : undefined;
       const queued = await this.admitThreadAttachments(
         { backend: params.backend, threadId: params.threadId, input: params.input },
         (input, onAdmission) => this.threadTurnQueue.submitSteer({
@@ -18227,7 +18244,15 @@ export class DesktopBackendRegistry {
           input,
           messageOrigin,
           origin,
-        }, { onAdmission }),
+          ...(settings ? {
+            executionMode: settings.executionMode,
+            collaborationMode: settings.collaborationMode,
+            model: settings.model,
+            reasoningEffort: settings.reasoningEffort,
+            serviceTier: settings.serviceTier,
+            fastMode: settings.fastMode,
+          } : {}),
+        }, { onAdmission, deferStart: params.backend === "codex" }),
       );
       return queued.entry;
     },
@@ -18286,7 +18311,7 @@ export class DesktopBackendRegistry {
       submit: () => this.acpSessionPromptLocks.run(
         executionModeQueueKey(acpBackend, params.threadId),
         async () => {
-          this.assertExpectedAcpSteerTurn({
+          this.assertExpectedSteerTurn({
             backend: acpBackend,
             threadId: params.threadId,
             expectedTurnId: params.expectedTurnId,
@@ -18346,6 +18371,10 @@ export class DesktopBackendRegistry {
         if (!client.steerTurn) {
           throw new Error("Selected backend does not support turn/steer");
         }
+        const checkCompaction = () => {
+          if (this.isCodexSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
+        };
+        if (messageOrigin?.systemReason !== "compaction-recovery") checkCompaction();
         return await client.steerTurn({
           threadId: params.threadId,
           input,
@@ -18362,7 +18391,12 @@ export class DesktopBackendRegistry {
               // No await between the current owner/SQLite checks and RPC admission.
               return submit();
             },
-          } : {}),
+          } : {
+            admitSteer: (submit: () => Promise<unknown>) => {
+              checkCompaction();
+              return submit();
+            },
+          }),
         });
       }),
       forget: () => this.forgetPendingThreadMessageContext(pendingMessageContextId),
@@ -21293,6 +21327,7 @@ export class DesktopBackendRegistry {
     const liveThreadUsageEmitBarrier =
       this.threadUsageLedger.waitForLiveThreadUsageEmitWork();
     this.threadSteering.clear();
+    this.rejectedCodexCompactTurns.clear();
     this.pendingClaudeCompactions.clear();
     this.inFlightClaudeCompactionStarts.clear();
     this.activeClaudeCompactionTurns.clear();
@@ -30186,6 +30221,9 @@ export class DesktopBackendRegistry {
         );
       }
       this.clearAcceptedToolCallsForEndedTurn(event.backend, notification.params.threadId, turnId);
+      if (event.backend === "codex" && this.rejectedCodexCompactTurns.get(notification.params.threadId) === turnId) {
+        this.rejectedCodexCompactTurns.delete(notification.params.threadId);
+      }
       this.threadSteering.retireTurn({
         backend: event.backend,
         threadId: notification.params.threadId,
