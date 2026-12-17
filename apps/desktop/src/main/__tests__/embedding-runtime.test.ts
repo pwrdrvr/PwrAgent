@@ -272,7 +272,7 @@ describe("embedding provider boundary", () => {
     const args = { purpose: "query", inputs: ["test one", "test two"] };
     try {
       await expect(server.callFromScript(mcpCaller, "embeddings_embed", args, new AbortController().signal))
-        .rejects.toThrow("Script tool failed");
+        .rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
       expect(f.request).not.toHaveBeenCalled();
       f.setSettings({ provider: "local", model: "fixture", dimensions: 2, endpoint: "http://127.0.0.1:8080", mcpAccess: "local" });
       await expect(server.callFromScript(mcpCaller, "embeddings_embed", args, new AbortController().signal))
