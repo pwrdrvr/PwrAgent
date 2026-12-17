@@ -73,6 +73,10 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
         reject(Object.assign(new Error("Unexpected federation auth response (PWF3 upgrade refused)"), {
           statusCode: response.statusCode,
         }));
+      } else if (response.statusCode === 503 && response.headers["x-pwragent-error"] === "cloudflare-verifier-unavailable") {
+        reject(Object.assign(new Error(
+          "PWF3 gateway Cloudflare Access verification unavailable (HTTP 503). Run Audit Cloudflare settings on the gateway.",
+        ), { statusCode: 503 }));
       } else reject(new Error("PWF3 upgrade failed (HTTP " + response.statusCode + ")"));
       response.destroy();
       abort();

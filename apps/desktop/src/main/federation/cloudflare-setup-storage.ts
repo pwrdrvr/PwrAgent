@@ -70,13 +70,16 @@ export class CloudflareAccessVerificationTargetCache {
   private readonly getVersion: () => number;
   private readonly now: () => number;
   private readonly ttlMs: number;
+  private readonly warn?: (message: string) => void;
 
   constructor(options?: {
     loadSetup?: () => Promise<CloudflareSetupState | undefined>;
     getVersion?: () => number;
     now?: () => number;
     ttlMs?: number;
+    warn?: (message: string) => void;
   }) {
+    this.warn = options?.warn;
     this.loadSetup = options?.loadSetup ?? loadCloudflareSetup;
     this.getVersion = options?.getVersion ?? getCloudflareSetupStorageVersion;
     this.now = options?.now ?? (() => Date.now());
@@ -113,6 +116,11 @@ export class CloudflareAccessVerificationTargetCache {
             }
           : undefined;
       if (this.getVersion() === startVersion) {
+        // The management API token only lives in the setup service's memory.
+        // Its authenticated audit can repair pre-Access-verification records.
+        if (!target && setup?.dnsId) {
+          this.warn?.("Cloudflare Access JWT verification is unavailable. Connect a Cloudflare API token and run Audit Cloudflare settings on this gateway.");
+        }
         this.cached = {
           version: startVersion,
           fetchedAt: this.now(),

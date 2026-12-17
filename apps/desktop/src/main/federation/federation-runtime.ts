@@ -2296,7 +2296,7 @@ export class DesktopFederationRuntime {
   private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
   private readonly cloudflareJwtVerifier = new CloudflareAccessJwtVerifier();
   private readonly cloudflareVerificationTargetCache =
-    new CloudflareAccessVerificationTargetCache();
+    new CloudflareAccessVerificationTargetCache({ warn: message => log.warn(message) });
   private pairingSessions?: FederationPairingSessions;
   private cloudflareSignInRequiredEndpoint?: string;
   private cloudflareSignInPending = false;
@@ -6454,9 +6454,7 @@ export class DesktopFederationRuntime {
           const cfg = getDesktopSettingsService().readFederationConfig();
           if (cfg.cloudflareGatewayEnabled === false) return false;
           const target = await this.cloudflareVerificationTargetCache.resolve();
-          if (!target) {
-            return false;
-          }
+          if (!target) return undefined;
           return await this.cloudflareJwtVerifier.verify({
             token,
             expectedAud: target.applicationAud,
@@ -6944,6 +6942,8 @@ export class DesktopFederationRuntime {
       // PWF3 exposes the HTTP status. Legacy ws reports it in the message.
       const status = error instanceof Error && "statusCode" in error ? error.statusCode
         : error instanceof Error ? Number(/^Unexpected server response: (40[13])$/.exec(error.message)?.[1]) : undefined;
+      // Origin setup failures cannot be repaired by refreshing the user's grant.
+      if (status === 503) throw error;
       const tokenRejected = cloudflareSignIn && (status === 401 || status === 403);
       if (tokenRejected) {
         await cloudflareSignIn.invalidateAccessToken(gatewayUrl).catch(() => undefined);

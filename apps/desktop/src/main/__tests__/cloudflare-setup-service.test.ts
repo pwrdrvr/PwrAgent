@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CloudflareSetupService, type CloudflareSetupState } from "../federation/cloudflare-setup-service";
+import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
 import { CloudflareApi } from "../federation/cloudflare-api";
 import { CloudflareOriginProbes } from "../federation/cloudflare-origin-probes";
 
@@ -89,8 +90,14 @@ it("reports missing verification metadata until an authenticated audit backfills
   delete state.applicationAud;
   delete state.teamDomain;
   const requests = h.calls.length;
-  const check = async () => (await h.service.status()).checks?.find(entry => entry.label === "Cloudflare Access JWT verification");
-  expect(await check()).toMatchObject({ passed: false, detail: expect.stringContaining("Audit Cloudflare settings") });
+  const warn = vi.fn();
+  let version = 0;
+  const cache = new CloudflareAccessVerificationTargetCache({
+    loadSetup: async () => h.state(), getVersion: () => version, warn,
+  });
+  expect(await Promise.all([cache.resolve(), cache.resolve()])).toEqual([undefined, undefined]);
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Audit Cloudflare settings"));
+  expect(JSON.stringify(warn.mock.calls)).not.toContain("connector-secret");
   expect(h.calls).toHaveLength(requests);
   const base = "/accounts/" + state.accountId + "/access";
   h.resources.get(base + "/apps/" + state.applicationId)!.aud = "fixture-aud";
@@ -98,7 +105,9 @@ it("reports missing verification metadata until an authenticated audit backfills
   await h.connect();
   await h.service.audit();
   expect(h.state()).toMatchObject({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
-  expect(await check()).toBeUndefined();
+  version++;
+  expect(await cache.resolve()).toEqual({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  expect(warn).toHaveBeenCalledOnce();
 });
 
 // Both gates ride the same provisioning order, audit, and revocation flow, so
