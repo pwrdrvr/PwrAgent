@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { classifyFederationClientFailure } from "../../federation-redaction";
-import { carrierUrl, dial } from "../client-dialer";
+import { carrierUrl, dial, Pwf3CarrierUnavailableError } from "../client-dialer";
 import { createRoutes } from "../gateway";
 
 function identity(id: string) {
@@ -66,6 +66,7 @@ it.each([101, 404, 426, 401, 403, 500, 502, 503, -1, -2, -3, -4])("classifies up
     else {
       const failure = await result.catch((error: Error) => error);
       expect(failure).toBeInstanceOf(Error);
+      expect(failure instanceof Pwf3CarrierUnavailableError).toBe(status === -4);
       if (status === 401 || status === 403) expect(failure).toMatchObject({ statusCode: status });
       if (failure instanceof Error && status !== -3) {
         expect(classifyFederationClientFailure(failure.message)).toBe(status >= 500 || status === -4 ? "transport" : "auth");

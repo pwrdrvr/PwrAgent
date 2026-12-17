@@ -1,4 +1,4 @@
-import { dial as dialPwf3 } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "./pwf3-application";
@@ -2006,6 +2006,7 @@ export class DesktopFederationRuntime {
     options: Parameters<typeof connectFederationClient>[0],
     epoch: number,
     generation: number,
+    securePairing: boolean,
     onVerified?: () => void,
   ) {
     const carrier = this.activeCarrier();
@@ -2025,9 +2026,9 @@ export class DesktopFederationRuntime {
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
       createSocket: options.createSocket,
-      // Only an explicit plain route can opt out of TLS. The dialer still
-      // checks this peer's pin before opening a socket and never redirects.
-      securePairing: !this.configuredEndpoints.includes(options.url) || !/^(http|ws):/i.test(options.url),
+      securePairing: securePairing
+        || !this.configuredEndpoints.includes(options.url)
+        || !/^(http|ws):/i.test(options.url),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
     }, controller.signal);
@@ -6937,13 +6938,23 @@ export class DesktopFederationRuntime {
     const eligible = !pendingInviteToken;
     const production = this.productionCarrier;
     const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
-    const protocolMode = this.protocolMode();
+    const { protocolMode = DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT, gatewayUrl: pairingUrl } =
+      settingsService.readFederationConfig();
     const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
       ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
     const trial = canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
     const proof = savedMigration || trial;
     const migrated = proof ? restoreGatewayMigration(proof,
       gatewayPin(gatewayInstanceId, gatewayPublicKeyPem), gatewayPublicKeyPem, options.peerInstanceId) : undefined;
+    // Use the invite's primary URL, never its auto-discovered LAN hints.
+    // Older proofs lack this flag. Without a scalar, use their primary route.
+    // For a new migration without an invite URL, record the authenticated
+    // legacy link that actually offered the proof, not a failed candidate.
+    const pairingRoute = pairingUrl?.trim() || (migrated ? this.configuredEndpoints[0] : undefined);
+    const securePairing = migrated?.securePairing ?? /^(https|wss):/i.test(pairingRoute || gatewayUrl);
+    if (securePairing && !sshEndpoint && /^(http|ws):/i.test(gatewayUrl)) {
+      throw new Error("Secure federation pairing requires TLS or SSH");
+    }
     if (production && this.migrationFailed) throw new Error("Unexpected federation auth response (migration failed)");
     if (canMigrate && !trial) options.capabilities = [...options.capabilities, "pwf3_ready_v1"];
     this.gatewayCapabilities = migrated?.capabilities;
@@ -6981,13 +6992,12 @@ export class DesktopFederationRuntime {
     let preferred;
     try {
       if (eligible && (!production || migrated)) {
-        preferred = await this.connectPwf3(options, noticeEpoch, connectionGeneration, confirmMigration);
+        preferred = await this.connectPwf3(options, noticeEpoch, connectionGeneration, securePairing, confirmMigration);
       }
     } catch (error) {
-      // An unavailable route can interrupt the first trial. A bad pin,
-      // rejected proof or refused credential must still fail closed.
-      if (!trial || verified || !(error instanceof Error)
-        || classifyFederationClientFailure(error.message) === "auth") {
+      // Only an explicit carrier outage permits legacy during a trial.
+      // Propagate TLS, pin and authentication errors, including unknown ones.
+      if (!trial || verified || !(error instanceof Pwf3CarrierUnavailableError)) {
         return handleDialFailure(error);
       }
     }
@@ -7005,7 +7015,6 @@ export class DesktopFederationRuntime {
     }
     if (trial && !preferred) {
       if (this.pendingGatewayMigration !== trial) return;
-      this.pendingGatewayMigration = undefined;
       this.gatewayCapabilities = undefined;
       this.gatewayCheckoutV2 = false;
       log.warn("First PWF3 handshake unavailable. Reconnecting over pinned legacy federation.");
@@ -7020,10 +7029,14 @@ export class DesktopFederationRuntime {
     if (
       this.stopping ||
       connectionGeneration !== this.connectionGeneration
+      || (trial && !preferred && this.pendingGatewayMigration !== trial)
     ) {
       client.close();
       return;
     }
+    // A failed legacy fallback must leave the trial for the next endpoint
+    // in this walk, including the gateway that originally offered it.
+    if (trial && !preferred) this.pendingGatewayMigration = undefined;
     this.installEgressPolicy(client);
     const replacingGateway = this.router?.getConnection(gatewayInstanceId) !== undefined;
     this.client = client;
@@ -7103,6 +7116,7 @@ export class DesktopFederationRuntime {
         const migration: GatewayMigration = {
           sessionId: client.sessionId, proof: result, capabilities: client.capabilities,
           checkoutV2: client.resourceCheckoutProtocol === 2,
+          securePairing,
         };
         this.pendingGatewayMigration = JSON.stringify(migration);
         replacingLegacyWithPwf3 = true;

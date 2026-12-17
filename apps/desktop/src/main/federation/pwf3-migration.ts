@@ -34,19 +34,24 @@ export type GatewayMigration = {
   proof: unknown;
   capabilities: FederationCapability[];
   checkoutV2: boolean;
+  securePairing: boolean;
 };
 
 export function restoreGatewayMigration(value: string, pin: Pin, pem: string, recipient: string) {
   try {
     const saved = JSON.parse(value) as Partial<GatewayMigration>;
     if (typeof saved.sessionId !== "string" || !Array.isArray(saved.capabilities)
-      || typeof saved.checkoutV2 !== "boolean") throw new Error("Invalid migration state");
+      || typeof saved.checkoutV2 !== "boolean"
+      || (saved.securePairing !== undefined && typeof saved.securePairing !== "boolean")) {
+      throw new Error("Invalid migration state");
+    }
     // The signed proof selects the carrier. The next handshake negotiates
     // grants with the gateway under its current receiver policy.
     verifyMigration(saved.proof, pin, pem, recipient, saved.sessionId);
     return {
       capabilities: saved.capabilities.filter(isFederationCapability),
       checkoutV2: saved.checkoutV2,
+      securePairing: saved.securePairing,
     };
   } catch {
     throw new Error("Unexpected federation auth response (invalid saved PWF3 migration)");
