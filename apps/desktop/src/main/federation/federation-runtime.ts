@@ -2771,6 +2771,11 @@ export class DesktopFederationRuntime {
   }
 
   async stop(): Promise<void> {
+    this.pendingGatewayMigration = undefined;
+    await this.stopTransport();
+  }
+
+  private async stopTransport(): Promise<void> {
     this.stopping = true;
     const cloneDrain = this.remoteProjectService?.drainClones();
     this.localEventStream.flush();
@@ -2786,7 +2791,6 @@ export class DesktopFederationRuntime {
     this.pwf3Session = undefined;
     this.legacyLinks.clear();
     this.gatewayCheckoutV2 = false;
-    this.pendingGatewayMigration = undefined;
     this.migrationFailed = false;
     this.application?.dispose();
     this.application = undefined;
@@ -5831,7 +5835,9 @@ export class DesktopFederationRuntime {
 
   private async restartNow(): Promise<void> {
     try {
-      await this.stop();
+      // A queued restart can replace the reconnect timer after migration.
+      // Keep its verified trial until the dial, a new invite, reset or shutdown.
+      await this.stopTransport();
       this.shortNames.revive();
       const config = this.readRuntimeConfig();
       this.instanceLabel =
@@ -6957,12 +6963,14 @@ export class DesktopFederationRuntime {
     };
     const eligible = !pendingInviteToken;
     const production = this.productionCarrier;
-    const canMigrate = eligible && production?.adaptClient && production === this.activeCarrier();
+    // Enrollment can negotiate migration on the authenticated legacy link.
+    // Only dialing PWF3 requires enrollment to have already completed.
+    const canMigrate = production?.adaptClient !== undefined && production === this.activeCarrier();
     const { protocolMode = DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT, gatewayUrl: pairingUrl } =
       settingsService.readFederationConfig();
     const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
       ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
-    const trial = canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
+    const trial = eligible && canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
     const proof = savedMigration || trial;
     const migrated = proof ? restoreGatewayMigration(proof,
       gatewayPin(gatewayInstanceId, gatewayPublicKeyPem), gatewayPublicKeyPem, options.peerInstanceId) : undefined;

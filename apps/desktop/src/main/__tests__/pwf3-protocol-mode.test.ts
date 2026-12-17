@@ -18,6 +18,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createFederationEnrollmentInvite } from "../federation/federation-enrollment";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair, generateNoiseStaticKeyPair } from "../federation/federation-noise";
+import { migrationMethod } from "../federation/pwf3-migration";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
 import { dialFederationSshEndpoint } from "../federation/federation-ssh";
@@ -232,7 +233,8 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
   },
 );
 
-const upgradeCases = ["gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
+const upgradeCases = ["enroll once", "restart during enroll", "restart during migration", "restart after close",
+  "gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
   "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
   "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
@@ -247,7 +249,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
   const noise = generateFederationNoiseStaticKeyPair();
   const viewerNoise = generateFederationNoiseStaticKeyPair();
   const store = new FederationStore(db);
-  store.upsertPeer({ peer: {
+  const enrolling = first === "enroll once" || first.startsWith("restart ");
+  if (!enrolling) store.upsertPeer({ peer: {
     id: "client_one", label: "Viewer", role: "client", status: "disconnected",
     pinnedPublicKeyPem: viewerKeys.publicKeyPem, protocolVersion: 1, capabilities: ["remote_window"],
   }, updatedAt: Date.now() });
@@ -264,6 +267,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       rpcFor(target: object): { request(input: object): Promise<unknown> };
       connectClient(endpoint: string): Promise<void>;
       connectToGateway(): Promise<void>;
+      restart(): Promise<void>;
       scheduleReconnect(migration?: boolean): number | undefined;
       migrationFailed: boolean;
       client: FederationClientWebSocketClient;
@@ -319,6 +323,49 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       : carrier.dial(options, signal));
   }
   try {
+    if (enrolling) {
+      await gateway.startAfterLeaseAcquired("gateway", configure(true));
+      configure(false);
+      const invite = createFederationEnrollmentInvite({ store, token: "fixture-token", gatewayInstanceId: "gateway_one",
+        generatedAt: Date.now(), expiresAt: Date.now() + 60000 });
+      viewer.setMeta("federation_pending_invite_token", invite.token);
+      const legacy = await vi.importActual<typeof import("../federation/federation-transport")>("../federation/federation-transport");
+      let restart: Promise<void> | undefined;
+      let migrationStart: { token: unknown; dials: number } | undefined;
+      vi.mocked(dial).mockClear();
+      vi.mocked(connectFederationClient).mockClear().mockImplementationOnce(async options => {
+        const connecting = legacy.connectFederationClient(options);
+        if (first === "restart during enroll") restart = client.restart();
+        const link = await connecting;
+        const send = link.sendEnvelope.bind(link);
+        link.sendEnvelope = (envelope, callbacks) => {
+          send(envelope, callbacks);
+          if ("method" in envelope && envelope.method === migrationMethod) {
+            migrationStart = { token: viewer.getMeta("federation_pending_invite_token"), dials: vi.mocked(dial).mock.calls.length };
+            if (first === "restart during migration") restart = client.restart();
+          }
+        };
+        const close = link.close.bind(link);
+        link.close = () => {
+          close();
+          if (migrationStart && first === "restart after close") restart ??= client.restart();
+        };
+        return link;
+      });
+      // The enrolling link itself must negotiate migration, even if another
+      // startup pass would otherwise hide a missed offer on reconnect.
+      await client.restart();
+      await restart;
+      expect(vi.mocked(connectFederationClient).mock.calls[0]?.[0].mode).toBe("enroll");
+      expect(viewer.getMeta("federation_pending_invite_token")).toBeFalsy();
+      expect(migrationStart).toEqual({ token: "", dials: 0 });
+      expect(Boolean(restart)).toBe(first !== "enroll once");
+      expect(client.migrationFailed).toBe(false);
+      await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"));
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeTruthy();
+      expect(connectFederationClient).toHaveBeenCalledOnce();
+      return;
+    }
     await gateway.startAfterLeaseAcquired("gateway", configure(true, first === "gateway first" || first === "Cloudflare fallback" ? "auto" : "legacy"));
     await client.startAfterLeaseAcquired("client", configure(false, first === "client first" || first === "OAuth" ? "auto" : "legacy", [endpoint()], edge));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
