@@ -715,9 +715,18 @@ export class Session {
     }
   }
 
+  /** Fail one active incoming RPC without cancelling a crossed call on the same ID. */
+  abortReply(streamId: number, code: E) {
+    const rpc = this.running.get(streamId);
+    if (!rpc || rpc.task.signal.aborted) return;
+    this.cancelReply(streamId);
+    this.dispatchError(streamId, code, true);
+  }
+
   private cancelReply(streamId: number) {
-    this.running.get(streamId)?.task.abort();
+    // Unlink queued data before synchronous abort listeners can trigger a flush.
     this.mux.cancelReply(streamId);
+    this.running.get(streamId)?.task.abort();
     this.scheduleFlush();
   }
 

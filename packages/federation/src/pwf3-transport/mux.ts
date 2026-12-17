@@ -286,7 +286,7 @@ export class Mux {
     for (let link = stream.items.first; link; link = link.next) {
       // A crossed request and its cancellation belong to the opposite caller.
       const type = link.value.frame.frameType;
-      if (type === 2 || type === 5) this.remove(stream, link).complete?.(false);
+      if (type === 2 || type === 3 || type === 5) this.remove(stream, link).complete?.(false);
     }
   }
 
