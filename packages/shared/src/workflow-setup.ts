@@ -155,6 +155,9 @@ export function effectiveSetup(schema: WorkflowSchema, values: WorkflowValues) {
 export type WorkflowRunInfo = {
   slug: string; id: string; version: number; node: string; count: number; micros: number;
   exit?: string; status: string; error?: string; source?: string; setupRevision?: number; retryOf?: string;
+  retryFrom?: "entry" | "failed_step";
+  activeChild?: { slug: string; version: number; node: string };
+  failedStepRetry?: boolean;
 };
 export type WorkflowReceipt = {
   runs: WorkflowRunInfo[];

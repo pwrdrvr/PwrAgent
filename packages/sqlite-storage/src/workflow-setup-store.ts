@@ -65,7 +65,7 @@ export class WorkflowSetupStore {
     const priorForge = prior?.kind === "forge" ? prior : undefined;
     const saved = row ? this.files.read(row.file) as WorkflowSetup : undefined;
     return {
-      history, activeVersion, priorForge,
+      history, activeVersion, ...(priorForge && { priorForge }),
       priorBinding: !!active && (active.next_at !== null || active.turn_id !== null || !!priorForge?.enabled),
       version, revision: history[0]?.revision ?? 0,
       values: saved?.values ?? {}, binding: row?.revision ? saved?.binding : undefined,

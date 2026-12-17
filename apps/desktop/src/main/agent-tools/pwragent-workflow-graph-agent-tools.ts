@@ -57,12 +57,17 @@ const operations = {
   workflow_runs: ["List this thread's recent runs. Include runId for the last 100 step checkpoints. Filter by slug.", { runId, slug,
     baseline: { type: "string", enum: ["smol", "regular", "smart", "ultra"] } }, []],
   workflow_cancel: ["Cancel this thread's active workflow and abort pending work.", { runId }, ["runId"]],
-  workflow_retry: ["Start a new run from entry using a failed or cancelled run's version and inputs. Earlier effects may repeat.", { runId }, ["runId"]],
+  workflow_retry: ["Start a new attempt using the pinned version and inputs. Default entry reruns a failed or cancelled run from the beginning and may repeat earlier effects. Use failed_step only when workflow_runs shows failedStepRetry. Unsafe effects can prevent retry.", {
+    runId, from: { type: "string", enum: ["entry", "failed_step"] },
+  }, ["runId"]],
 } as const;
 
 export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
   workflowObject(args, Object.keys(operations[name][1]));
   for (const key of operations[name][2]) if (!Object.hasOwn(args, key)) throw new Error("Missing " + key);
+  if (name === "workflow_retry" && args.from !== undefined && args.from !== "entry" && args.from !== "failed_step") {
+    throw new Error("Invalid workflow retry starting point");
+  }
   if (args.runId !== undefined && (typeof args.runId !== "string" || !/^[a-f0-9-]{36}$/.test(args.runId))) {
     throw new Error("Invalid run ID");
   }
