@@ -167,9 +167,8 @@ export function SavePromptDialog(props: {
     && prompt.id !== editing?.id
     && prompt.name === slug
     && sameSavedPromptProject(prompt.projectPath, targetProject));
-  // Editing into another prompt's name deletes that one after saving.
   const staleStock = Boolean(stockOverride && !editing && replacing);
-  const blocked = staleStock || Boolean(editing && replacing && !props.desktopApi.deleteSavedPrompt);
+  const blocked = staleStock || Boolean(editing && replacing && (!editing.version || !replacing.version));
 
   const save = async () => {
     if (!slug || !body.trim() || blocked || !existing || checked.error) return;
@@ -179,6 +178,7 @@ export function SavePromptDialog(props: {
       const expectedVersion = (editing ?? replacing)?.version ?? (stockOverride && !editing ? "new" : undefined);
       const saved = await props.desktopApi.saveSavedPrompt({
         ...(expectedVersion ? { expectedVersion } : {}),
+        ...(editing && replacing?.version ? { replace: { id: replacing.id, expectedVersion: replacing.version } } : {}),
         name: slug,
         ...(checked.variables.length ? { variables: checked.variables } : {}),
         body,
@@ -186,7 +186,6 @@ export function SavePromptDialog(props: {
         ...(targetProject ? { projectPath: targetProject } : {}),
         ...(editing ? { id: editing.id } : replacing ? { id: replacing.id } : {}),
       });
-      if (editing && replacing) await props.desktopApi.deleteSavedPrompt?.({ id: replacing.id, expectedVersion: replacing.version });
       props.onSaved?.(saved);
       props.onClose();
     } catch (cause) {

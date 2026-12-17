@@ -23,6 +23,7 @@ import { setProviderConcurrencyStatusResolver } from "../settings/provider-autom
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import { getTurnRoutingStorage } from "../storage/turn-routing-storage";
+import { buildLaunchpadOptions } from "./thread-model-options";
 import { resolveRoutedKey, TurnRoutingService } from "../turn-routing";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
 import { TurnEventObservers, type TurnEventObserver } from "./turn-event-observer";
@@ -1552,7 +1553,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   // a replay client. Injected clients without an owner stay storage-free.
   const storage = settingsService || ownerAdmission ? getTurnRoutingStorage() : undefined;
   const routing = options?.turnRouting ?? (storage ? new TurnRoutingService(storage, settingsService,
-    (backend) => ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
+    async (backend, discoveredOnly) => backend === "codex" && discoveredOnly
+      ? buildLaunchpadOptions(backend, await ports.readCodexDefaultModelsOnce("thread-start-defaults"), { allowFallbackModels: false })
+      : ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
   const routingTools: RegistryDependencies["routingTools"] = routing && {
     service: routing,
     access: async (caller) => {

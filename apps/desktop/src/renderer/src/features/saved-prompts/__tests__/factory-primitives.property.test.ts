@@ -116,6 +116,12 @@ describe("prompt variable drafts", () => {
     expect(variableDrafts([{ name: "branch", required: false }])[0].required).toBe(false);
   });
 
+  it("does not treat quoted default contents as more inputs", () => {
+    const body = '{{x | default: "{{other}}"}} {{actual}}';
+    expect(templateTokenNames(body)).toEqual(["x", "actual"]);
+    expect(undeclaredTokenNames(body, [])).toEqual(["x", "actual"]);
+  });
+
   it("offers only undeclared, undotted, unescaped tokens", () => {
     const body = "Merge {{ branch }} into {{base | default:\"main\"}} in {{repo.name}}. \\{{literal}} {{branch}}";
     expect(templateTokenNames(body)).toEqual(["branch", "base", "repo.name"]);

@@ -50,8 +50,8 @@ function renderSelectors(initial: StoredTurnRoutingRule[], decision?: TurnRouteD
     const listed = rules.filter((rule) => rule.match.selector);
     return request.action === "preview" ? { rules: listed, decision } : { rules: listed };
   });
-  render(<ModelSelectorsSettings backends={[codex]} factoryRouting={factoryRouting} />);
-  return { factoryRouting, requests, current: () => rules };
+  const { rerender } = render(<ModelSelectorsSettings backends={[codex]} factoryRouting={factoryRouting} />);
+  return { rerender, factoryRouting, requests, current: () => rules };
 }
 
 function choose(scope: HTMLElement, combobox: string, option: string) {
@@ -237,6 +237,51 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     const last = requests.at(-1);
     expect(last).toMatchObject({ action: "upsert", expectedVersion: 1 });
     expect(last?.action === "upsert" && last.rule.match).toEqual({ selector: "review", role: "reader" });
+  });
+
+  it("samples stock context without narrowing an unrestricted selector rule", async () => {
+    const { requests } = renderSelectors([stored("common", { match: { selector: "ci-classifier" } })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rule common" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Dry run" })); });
+    const request = requests.at(-1);
+    expect(request?.action === "preview" && request.rule?.match).toEqual({ selector: "ci-classifier" });
+    expect(request?.action === "preview" && request.context).toEqual({
+      backend: "codex", selector: "ci-classifier", callerKind: "script", provenance: "workflow",
+      role: "classifier", stepKind: "prompt",
+    });
+  });
+
+  it("tests an effort with the automatic model and no explicit model", async () => {
+    const { requests } = renderSelectors([]);
+    const run = await screen.findByRole("button", { name: "Dry run" });
+    choose(document.body, "Dry run selector", "merged-plan");
+    choose(document.body, "Caller's effort", "low");
+    await act(async () => { fireEvent.click(run); });
+    const request = requests.at(-1);
+    expect(request?.action === "preview" && request.context).toEqual({
+      backend: "codex", selector: "merged-plan", callerKind: "script", provenance: "workflow",
+      role: "continuation", stepKind: "prompt", reasoningEffort: "low",
+    });
+  });
+
+  it("discards an automatic result if the catalog changes during preview", async () => {
+    const { rerender, factoryRouting } = renderSelectors([]);
+    const run = await screen.findByRole("button", { name: "Dry run" });
+    choose(document.body, "Dry run selector", "ci-classifier");
+    const pending = Promise.withResolvers<FactoryRoutingResult>();
+    factoryRouting.mockReturnValueOnce(pending.promise);
+    fireEvent.click(run);
+    const refreshed = { ...codex, launchpadOptions: { models: [...codex.launchpadOptions!.models!].reverse() } };
+    rerender(<ModelSelectorsSettings backends={[refreshed]} factoryRouting={factoryRouting} />);
+    await act(async () => {
+      pending.resolve({ rules: [], decision: {
+        original: { backend: "codex" }, effective: { backend: "codex", model: "gpt-5.5-mini" },
+        matchedRuleIds: [], matchedRules: [], changed: true, diagnostics: [], auditReason: "fallback",
+      } });
+    });
+    expect(run).toBeEnabled();
+    expect(screen.queryByText(/first compatible lightweight/)).not.toBeInTheDocument();
   });
 
   it("previews a workflow script with no model and clears the explanation on input change", async () => {

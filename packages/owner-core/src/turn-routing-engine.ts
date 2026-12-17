@@ -15,10 +15,19 @@ import {
 export interface TurnRoutingStorage {
   list(): readonly StoredTurnRoutingRule[];
   get(id: string): StoredTurnRoutingRule | undefined;
-  upsert(rule: TurnRoutingRule): StoredTurnRoutingRule;
-  delete(id: string): boolean;
+  /** Compare the revision in the write transaction. Zero means create only. */
+  upsert(rule: TurnRoutingRule, expectedVersion?: number): StoredTurnRoutingRule;
+  delete(id: string, expectedVersion?: number): boolean;
   record(decision: TurnRouteDecision, threadId: string): void;
   recordDownshift?(rule: string, turn: { backend: string; threadId: string; turnId: string }): void;
+}
+
+export function checkRoutingVersion(current: number | undefined, expected: unknown): number | undefined {
+  if (expected === undefined) return;
+  if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected !== (current ?? 0)) {
+    throw new Error("Routing rule changed. Reload it before editing.");
+  }
+  return expected;
 }
 
 export type RoutingCapabilities = BackendLaunchpadOptions & {

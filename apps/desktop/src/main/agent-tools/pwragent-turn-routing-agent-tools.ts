@@ -1,4 +1,4 @@
-import { checkRouteScope } from "@pwragent/owner-core/turn-routing-engine";
+import { checkRouteScope, checkRoutingVersion } from "@pwragent/owner-core/turn-routing-engine";
 import { API_KEY_ID_PATTERN, validateApiKeyName } from "@pwragent/shared/api-keys";
 import { stockSelectors } from "@pwragent/shared/factory-prompts";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
@@ -71,16 +71,16 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
             case "routing_rule_get": return agentToolSuccess({ rule: storage.get(routeId(args.id)) ?? null });
             case "routing_rule_delete": {
               const id = routeId(args.id);
-              service.assertVersion(id, args.expectedVersion);
-              return agentToolSuccess({ deleted: storage.delete(id) });
+              const version = checkRoutingVersion(storage.get(id)?.version, args.expectedVersion);
+              return agentToolSuccess({ deleted: storage.delete(id, version) });
             }
             case "routing_rule_upsert": {
               const candidate = readRule(service, args.rule);
               if (!checkRouteScope(candidate)) {
                 return agentToolFailure({ code: "forbidden", message: "Project rules can only lower effort." });
               }
-              service.assertVersion(candidate.id, args.expectedVersion);
-              return agentToolSuccess({ rule: storage.upsert(candidate) });
+              const version = checkRoutingVersion(storage.get(candidate.id)?.version, args.expectedVersion);
+              return agentToolSuccess({ rule: storage.upsert(candidate, version) });
             }
             case "routing_rule_test": {
               const candidate = args.rule === undefined ? undefined : { ...readRule(service, args.rule), version: 0 };

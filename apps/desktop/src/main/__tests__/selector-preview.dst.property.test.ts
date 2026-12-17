@@ -3,6 +3,8 @@ import { expect, it } from "vitest";
 import type { StoredTurnRoutingRule, TurnRouteContext } from "@pwragent/shared/turn-routing";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildTurnRoutingTools } from "../agent-tools/pwragent-turn-routing-agent-tools";
+import { buildLaunchpadOptions } from "../app-server/thread-model-options";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { factoryRouting } from "../factory-routing";
 import { TurnRoutingService } from "../turn-routing";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -89,6 +91,29 @@ it("uses only an eligible lightweight fallback for a named prompt, even with no 
     expect(await service.preview(context)).toMatchObject({
       auditReason: "rejected", selection: { modelSource: "rejected", chosen: [] },
     });
+  }
+});
+
+it("requires discovered models for script inference even when the picker has synthetic defaults", async () => {
+  expect(buildLaunchpadOptions("codex", [])?.models?.length).toBeGreaterThan(0);
+  const service = new TurnRoutingService(fixture().storage, undefined, async (backend, discoveredOnly) =>
+    buildLaunchpadOptions(backend, [], { allowFallbackModels: !discoveredOnly }), () => true);
+  expect(await service.preview(context)).toMatchObject({ auditReason: "rejected", fallback: { skipped: [] } });
+});
+
+it("checks automated dispatch on the routed backend before listing its models", async () => {
+  const service = fixture(async () => { throw new Error("read a blocked provider's catalog"); });
+  service.storage.upsert({ ...rule, set: { backend: "acp:grok" } });
+  setProviderAutomationPoliciesResolver(() => ({
+    "acp:grok": { provider: "acp:grok", mode: "require_human_dispatch" },
+  }));
+  try {
+    expect(await service.preview(context)).toMatchObject({
+      auditReason: "rejected", diagnostics: [expect.stringMatching(/human/i)],
+      selection: { modelSource: "rejected", chosen: [] },
+    });
+  } finally {
+    setProviderAutomationPoliciesResolver(undefined);
   }
 });
 

@@ -1,4 +1,4 @@
-import { parsePromptVariables, type PromptVariable } from "@pwragent/shared/prompt-template";
+import { parsePromptVariables, promptTemplateTokenNames as templateTokenNames, type PromptVariable } from "@pwragent/shared/prompt-template";
 
 /** One variable row in the editor, as typed. */
 export type PromptVariableDraft = {
@@ -59,20 +59,7 @@ export function variablesFromDrafts(drafts: readonly PromptVariableDraft[]): {
   }
 }
 
-const tokenName = /\{\{\s*([a-zA-Z_][a-zA-Z_0-9-]*(?:\.[a-zA-Z_][a-zA-Z_0-9-]*)*)\s*(?:\||\}\})/g;
-
-/**
- * Names the body writes as `{{name}}` or `{{name | default:"…"}}`, in first
- * use order. A `\{{` is literal text, not a token.
- */
-export function templateTokenNames(body: string): string[] {
-  const names: string[] = [];
-  for (const match of body.matchAll(tokenName)) {
-    if (body[match.index - 1] === "\\") continue;
-    if (!names.includes(match[1])) names.push(match[1]);
-  }
-  return names;
-}
+export { templateTokenNames };
 
 /**
  * Tokens the body uses that no variable declares. Dotted names (`repo.name`)

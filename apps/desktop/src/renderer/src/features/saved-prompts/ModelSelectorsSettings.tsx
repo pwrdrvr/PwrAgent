@@ -370,12 +370,13 @@ function SelectorDryRun(props: {
   const automatic = caller === "script" && step === "prompt";
   const models = automatic ? [
     ...[...new Set(options.map(option => option.backend))].map(backend => ({
-      backend, model: "", efforts: [], value: modelOptionKey(backend, ""), label: backend + " · Automatic",
+      backend, model: "", efforts: anyModelEfforts(options.filter(option => option.backend === backend)),
+      value: modelOptionKey(backend, ""), label: backend + " · Automatic",
     })),
     ...options,
   ] : options;
   const current = models.find((option) => option.value === model);
-  const requestKey = JSON.stringify([caller, selector, provenance, role, step, model, effort, props.groups]);
+  const requestKey = JSON.stringify([caller, selector, provenance, role, step, model, effort, props.groups, options]);
   const [resultKey, setResultKey] = useState("");
 
   useEffect(() => {
@@ -439,7 +440,6 @@ function SelectorDryRun(props: {
               setStep("prompt");
               if (defaults.callerKind === "script" && current) {
                 setModel(modelOptionKey(current.backend, ""));
-                setEffort("");
               }
             }}
           />
@@ -481,7 +481,7 @@ function SelectorDryRun(props: {
           <span>Caller&apos;s model</span>
           <ModelPicker label="Caller's model" options={models} value={model} onChange={next => {
             setModel(next);
-            setEffort("");
+            if (!models.find(option => option.value === next)?.efforts.includes(effort)) setEffort("");
           }} />
         </label>
         <label className="model-selectors__field">
@@ -575,7 +575,7 @@ function SelectorRuleDialog(props: {
   };
   const problem = priorityValue === undefined ? "Priority is a whole number." : checkSelectorRule(candidate);
   const version = props.isNew ? 0 : props.rules.find(rule => rule.id === id)?.version;
-  const draftKey = JSON.stringify(candidate);
+  const draftKey = JSON.stringify([candidate, options, props.rules]);
   const [testedKey, setTestedKey] = useState("");
   const preserved = describeMatch({ ...candidate, match: otherMatch });
 
@@ -604,13 +604,18 @@ function SelectorRuleDialog(props: {
     try {
       setTestedKey(draftKey);
       setDecision(undefined);
-      const sampleRole = match.role ?? stockSelectors.find(item => item.selector === match.selector)?.role;
-      const sampleStep = match.stepKind ?? (caller === "script" ? "prompt" : sampleRole);
+      // Use the stock request as a sample without narrowing the saved predicates.
+      const stock = stockSelectors.find(item => item.selector === match.selector);
+      const sampleCaller = match.callerKind ?? stock?.callerKind;
+      const sampleRole = match.role ?? stock?.role;
+      const sampleStep = match.stepKind ?? (sampleCaller === "script" ? "prompt" : sampleRole);
       const context: TurnRouteContext = {
+        ...(stock && stock.callerKind === sampleCaller ? { provenance: stock.provenance } : {}),
         ...match, backend: match.backend ?? asked.backend,
+        ...(sampleCaller ? { callerKind: sampleCaller } : {}),
         ...(sampleRole ? { role: sampleRole } : {}),
         ...(sampleStep ? { stepKind: sampleStep } : {}),
-        ...(caller === "script" && sampleStep === "prompt" && !match.model ? {} : { model: match.model ?? asked.model }),
+        ...(sampleCaller === "script" && sampleStep === "prompt" && !match.model ? {} : { model: match.model ?? asked.model }),
       };
       const result = await props.factoryRouting({ action: "preview", context, rule: candidate });
       setDecision(result.decision);

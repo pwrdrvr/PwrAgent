@@ -10,6 +10,7 @@ import {
   parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type TurnRouteTarget, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
 import { hasAcpStructuredHelper } from "./app-server/acp-structured-generation";
+import { evaluateDesktopProviderAutomationPolicy } from "./settings/provider-automation-policy-service";
 import { getMainLogger } from "./log";
 
 export type RoutingVault = {
@@ -51,7 +52,7 @@ export class TurnRoutingService {
   constructor(
     readonly storage: TurnRoutingStorage,
     readonly vault: RoutingVault | undefined,
-    private readonly catalog: (backend: AppServerBackendKind) => Promise<BackendLaunchpadOptions | undefined>,
+    private readonly catalog: (backend: AppServerBackendKind, discoveredOnly: boolean) => Promise<BackendLaunchpadOptions | undefined>,
     private readonly fastAllowed: () => boolean,
   ) {}
 
@@ -105,13 +106,6 @@ export class TurnRoutingService {
     return decision.effective;
   }
 
-  assertVersion(id: string, expected: unknown) {
-    if (expected === undefined) return;
-    if (!Number.isSafeInteger(expected) || expected !== (this.storage.get(id)?.version ?? 0)) {
-      throw new Error("Routing rule changed. Reload it before editing.");
-    }
-  }
-
   async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
     const decision = await this.evaluate(context, this.matches(context, rules), allowBackendChange);
     return { ...decision, selection: explainTurnRoute(context, rules, decision) };
@@ -123,14 +117,18 @@ export class TurnRoutingService {
     if (!matches.length && !prompt) return resolveTurnRoute(context, matches, {});
     const destination = turnRouteDestination(context, matches);
     const backend = allowBackendChange ? destination.backend : context.backend;
-    if (prompt && backend !== "codex" && !hasAcpStructuredHelper(backend)) {
-      const result = resolveTurnRoute(context, matches, {});
-      return {
-        ...result, auditReason: "rejected" as const, diagnostics: ["Backend does not support data-only script prompts."],
-      };
+    if (prompt) {
+      const reason = backend !== "codex" && !hasAcpStructuredHelper(backend)
+        ? "Backend does not support data-only script prompts."
+        : evaluateDesktopProviderAutomationPolicy({ provider: backend, callerOrigin: "automation" }).decision === "require_human_dispatch"
+          ? "This backend requires human dispatch." : undefined;
+      if (reason) {
+        const result = resolveTurnRoute(context, matches, {});
+        return { ...result, auditReason: "rejected" as const, diagnostics: [reason] };
+      }
     }
     if (!matches.length && !context.selector) return resolveTurnRoute(context, matches, {});
-    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend);
+    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend, prompt);
     const key = context.callerKind !== "script" && destination.apiKeyId
       && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
     return resolveTurnRoute(context, matches, {

@@ -32,7 +32,7 @@ function renderSettings(initial: SavedPrompt[]) {
       description: request.description,
       variables: request.variables,
     });
-    prompts = [...prompts.filter((each) => each.id !== request.id), saved];
+    prompts = [...prompts.filter((each) => each.id !== request.id && each.id !== request.replace?.id), saved];
     return saved;
   });
   const deleteSavedPrompt = vi.fn(async (request: SavedPromptDeleteRequest) => {
@@ -59,6 +59,21 @@ describe("Settings › Saved Prompts", () => {
     expect(screen.getByRole("button", { name: "Delete /audit" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit /release" })).not.toBeInTheDocument();
     expect(screen.getByText("Edit in the repository")).toBeInTheDocument();
+  });
+
+  it("submits both revisions in one save when renaming over another prompt", async () => {
+    const a = prompt("audit", { version: "a".repeat(64) });
+    const b = prompt("ship", { version: "b".repeat(64) });
+    const { saveSavedPrompt, deleteSavedPrompt } = renderSettings([a, b]);
+    const edit = await screen.findByRole("button", { name: "Edit /audit" });
+    await act(async () => { fireEvent.click(edit); });
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "ship" } });
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Save changes" })); });
+    expect(saveSavedPrompt).toHaveBeenCalledWith({
+      id: a.id, expectedVersion: a.version, name: "ship", body: a.body, replace: { id: b.id, expectedVersion: b.version },
+    });
+    expect(deleteSavedPrompt).not.toHaveBeenCalled();
   });
 
   it("renames and re-scopes a prompt in place", async () => {

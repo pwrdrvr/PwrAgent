@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { lock } from "proper-lockfile";
 import { parsePromptVariables } from "@pwragent/shared/prompt-template";
 import {
   REPOSITORY_PROMPTS_DIRECTORY,
@@ -197,11 +198,21 @@ export function parseSavedPromptSaveRequest(payload: unknown): SavedPromptSaveRe
     throw new Error("A prompt's id must be text.");
   }
   const projectPath = optionalProjectPath(request.projectPath);
+  let replace: SavedPromptSaveRequest["replace"];
+  if (request.replace !== undefined) {
+    const target = parseSavedPromptDeleteRequest(request.replace);
+    if (!request.id || !request.expectedVersion || request.expectedVersion === "new"
+      || !target.expectedVersion || target.expectedVersion === "new" || target.id === request.id) {
+      throw new Error("Replacing a prompt needs both revisions.");
+    }
+    replace = { id: target.id, expectedVersion: target.expectedVersion };
+  }
   const description = request.description?.trim().slice(0, SAVED_PROMPT_DESCRIPTION_MAX_LENGTH);
   return {
     name: request.name,
     body: request.body,
     ...expectedPromptVersion(request.expectedVersion),
+    ...(replace ? { replace } : {}),
     ...(request.variables !== undefined ? { variables: parsePromptVariables(request.variables) } : {}),
     ...(description ? { description } : {}),
     ...(projectPath ? { projectPath } : {}),
@@ -273,13 +284,32 @@ function fileFitsName(filePath: string, name: string): boolean {
   return /^[2-9]\d*$/.test(suffix) || /^[1-9]\d+$/.test(suffix);
 }
 
-// Agent and desktop writes share a directory. Serialize the read/check and
-// publication in this owner, including a first override of a stock template.
+// All profiles share the Markdown directory. Queue local callers and acquire
+// the directory lease before checking revisions or publishing in any owner.
 const writes = new Map<string, Promise<void>>();
 
-async function writePrompt<T>(directory: string, write: () => Promise<T>): Promise<T> {
+async function writePrompt<T>(directory: string, write: (assertCurrent: () => void) => Promise<T>): Promise<T> {
   const key = path.resolve(directory);
-  const result = (writes.get(key) ?? Promise.resolve()).then(write);
+  const result = (writes.get(key) ?? Promise.resolve()).then(async () => {
+    await mkdir(key, { recursive: true });
+    let compromised = false;
+    const busy = "Prompts are busy in another window. Try again.";
+    const release = await lock(key, {
+      retries: 0,
+      stale: 60_000,
+      onCompromised: () => { compromised = true; },
+    }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ELOCKED") throw new Error(busy);
+      throw error;
+    });
+    try {
+      return await write(() => {
+        if (compromised) throw new Error(busy);
+      });
+    } finally {
+      await release().catch(() => undefined);
+    }
+  });
   const tail = result.then(() => {}, () => {});
   writes.set(key, tail);
   try {
@@ -311,10 +341,10 @@ export async function saveSavedPrompt(params: {
   request: SavedPromptSaveRequest;
   upsertByName?: boolean;
 }): Promise<SavedPrompt> {
-  return writePrompt(params.directory, () => saveFile(params));
+  return writePrompt(params.directory, assertCurrent => saveFile(params, assertCurrent));
 }
 
-async function saveFile(params: Parameters<typeof saveSavedPrompt>[0]): Promise<SavedPrompt> {
+async function saveFile(params: Parameters<typeof saveSavedPrompt>[0], assertCurrent: () => void): Promise<SavedPrompt> {
   const { directory, request } = params;
   const name = toSavedPromptName(request.name);
   const body = request.body.replace(/\r\n?/g, "\n");
@@ -327,39 +357,53 @@ async function saveFile(params: Parameters<typeof saveSavedPrompt>[0]): Promise<
   });
   if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Prompt metadata is too large.");
   const replacing = request.id ? personalPromptFile(directory, request.id) : undefined;
-  if (replacing) {
-    await checkFileVersion(replacing, request.expectedVersion);
-  } else if (request.expectedVersion) {
+  const target = request.replace ? personalPromptFile(directory, request.replace.id) : undefined;
+  if (replacing) await checkFileVersion(replacing, request.expectedVersion);
+  if (request.expectedVersion && !replacing && request.expectedVersion !== "new") throw new Error(promptConflict);
+  if (target || (request.expectedVersion && (!replacing || !params.upsertByName))) {
+    // A guarded edit may also change the name or scope. A destination must
+    // still be absent or be exactly the one the editor agreed to replace.
     const { prompts, errors } = await readPromptDirectory({ directory, source: "personal" });
-    if (request.expectedVersion !== "new" || errors?.some(error => fileFitsName(error.filePath, name))
-      || prompts.some(prompt => prompt.name === name && sameSavedPromptProject(prompt.projectPath, request.projectPath))) {
+    const others = prompts.filter(prompt => prompt.filePath !== replacing
+      && prompt.name === name && sameSavedPromptProject(prompt.projectPath, request.projectPath));
+    if (errors?.some(error => error.filePath === directory || fileFitsName(error.filePath, name))
+      || (target ? !replacing || others.length !== 1 || others[0].filePath !== target
+        || others[0].version !== request.replace?.expectedVersion : others.length > 0)) {
       throw new Error(promptConflict);
     }
   }
-  await mkdir(directory, { recursive: true });
-  const moving = replacing !== undefined && !params.upsertByName && !fileFitsName(replacing, name);
+  const moving = replacing !== undefined && (target || (!params.upsertByName && !fileFitsName(replacing, name)));
   const temporary = path.join(directory, randomUUID() + ".tmp");
   let filePath: string;
   try {
     await writeFile(temporary, text, { encoding: "utf8", flag: "wx" });
+    assertCurrent();
     if ((params.upsertByName || request.expectedVersion === "new") && !replacing && !request.projectPath) {
       filePath = await publishNewTemplate(directory, name, temporary, request.expectedVersion === "new");
     } else {
-      filePath = replacing && !moving ? replacing : await claimNewPromptFile(directory, name);
+      filePath = target ?? (replacing && !moving ? replacing : await claimNewPromptFile(directory, name));
+      // Stage the source outside the picker. A failed publication restores
+      // the original name and leaves the previous destination untouched.
+      const backup = temporary + ".source";
+      let staged = false;
       try {
+        if (moving && replacing) {
+          await rename(replacing, backup);
+          staged = true;
+        }
+        assertCurrent();
         await rename(temporary, filePath);
       } catch (error) {
-        // A new prompt's claimed file is still empty; do not leave it behind.
-        if (filePath !== replacing) await unlink(filePath).catch(() => undefined);
+        if (staged && replacing) await rename(backup, replacing);
+        if (!target && filePath !== replacing) await unlink(filePath).catch(() => undefined);
         throw error;
       }
+      if (staged) await unlink(backup).catch(() => undefined);
     }
   } catch (error) {
     await unlink(temporary).catch(() => undefined);
     throw error;
   }
-  // The new file holds the prompt now; a prompt deleted meanwhile stays gone.
-  if (moving) await unlink(replacing).catch((error: unknown) => { if (!isMissing(error)) throw error; });
   const info = await stat(filePath);
   const prompt = parseSavedPromptFile({ text, filePath, source: "personal", updatedAt: info.mtimeMs });
   return { ...prompt, version: promptVersion(text) };
@@ -381,8 +425,9 @@ export async function deleteSavedPrompt(params: {
   request: SavedPromptDeleteRequest;
 }): Promise<void> {
   const filePath = personalPromptFile(params.directory, params.request.id);
-  await writePrompt(params.directory, async () => {
+  await writePrompt(params.directory, async assertCurrent => {
     await checkFileVersion(filePath, params.request.expectedVersion);
+    assertCurrent();
     await unlink(filePath).catch((error: unknown) => {
       if (!isMissing(error)) throw error;
     });

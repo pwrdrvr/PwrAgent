@@ -16,6 +16,15 @@ const token = new RegExp(
   '{{\\s*(' + path + ')\\s*(?:\\|\\s*default:\\s*("(?:[^"\\\\]|\\\\.)*")\\s*)?}}', "y",
 );
 
+/** Capture complete tokens so quoted defaults cannot contribute extra editor fields. */
+export function promptTemplateTokenNames(body: string): string[] {
+  const names = new Set<string>();
+  for (const match of body.matchAll(new RegExp(token.source, "g"))) {
+    if (body[match.index - 1] !== "\\") names.add(match[1]);
+  }
+  return [...names];
+}
+
 export function parsePromptVariables(value: unknown): PromptVariable[] {
   if (!Array.isArray(value)) throw new Error("Expected a variables array.");
   const names = new Set<string>();
