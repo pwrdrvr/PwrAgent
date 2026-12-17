@@ -18,14 +18,14 @@ export function useFederationHealth(params: {
   enabled?: boolean;
   /** Also suspend explicit refreshes (for an inactive Star Map). */
   suspended?: boolean;
-}): { health?: FederationHealthStatus; refresh: () => void } {
+}): { health?: FederationHealthStatus; initialReadPending: boolean; refresh: () => void } {
   const desktopApi = params.desktopApi;
   const enabled = params.enabled ?? true;
   const lifetime = useRef(0);
   const readSequence = useRef(0);
   const active = useRef(!params.suspended);
   active.current = !params.suspended;
-  const [health, setHealth] = useState<FederationHealthStatus>();
+  const [health, setHealth] = useState<FederationHealthStatus | null>();
 
   const refresh = useCallback(() => {
     if (!active.current) return;
@@ -39,7 +39,10 @@ export function useFederationHealth(params: {
         && readSequence.current === sequence) setHealth(response.health);
     })
       .catch(() => {
-        // Keep the last known topology; peer events retrigger the read.
+        // Keep the last known topology, but settle a failed initial read.
+        if (active.current && lifetime.current === generation && readSequence.current === sequence) {
+          setHealth((current) => current ?? null);
+        }
       });
   }, [desktopApi]);
 
@@ -63,5 +66,9 @@ export function useFederationHealth(params: {
     };
   }, [desktopApi, enabled, refresh, params.suspended]);
 
-  return { health, refresh };
+  return {
+    health: health ?? undefined,
+    initialReadPending: health === undefined && Boolean(desktopApi?.readFederationHealth),
+    refresh,
+  };
 }

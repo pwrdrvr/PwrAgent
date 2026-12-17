@@ -539,7 +539,7 @@ export function useComposerMentions(params: {
   // search hook's effect, so for one commit after a keystroke it still
   // reads `false` while holding the previous query's results.
   const remoteSearchSettled =
-    !remoteSearch
+    (!remoteSearch && !sources?.viewerSearch)
     || !remoteSearchAvailable
     || (!remoteSearchLoading
       && remoteSettledQuery === (rawHashTrigger?.query ?? "").trim());
