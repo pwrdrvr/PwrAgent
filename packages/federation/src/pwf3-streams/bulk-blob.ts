@@ -87,6 +87,7 @@ export class BlobReceiver {
           || this.offset + data.length - 8 > this.size) throw protocol;
         this.hash.update(data.subarray(8));
         await stageOperation(() => stage.append(data.subarray(8), signal));
+        if (this.done) throw protocol;
         this.offset += data.length - 8;
       } else {
         if (frameType !== 4 || data.length || this.offset !== this.size

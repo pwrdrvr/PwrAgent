@@ -42,9 +42,10 @@ export async function writeRealtime(
 ) {
   signal.throwIfAborted();
   for await (const bytes of source) {
+    signal.throwIfAborted();
     for (let i = 0; i < bytes.length; i += limit) {
-      signal.throwIfAborted();
       await write(frame(streamId, type, bytes.subarray(i, i + limit)), signal);
+      signal.throwIfAborted();
     }
   }
 }
