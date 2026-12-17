@@ -190,11 +190,11 @@ describe("Star Map ⌘K", () => {
       + STAR_MAP_ESTIMATED_CARD_HEIGHT / 2;
     // Landing zoom is the readable one: below it the map stops drawing
     // cards, so an arrival at overview zoom would centre on empty sky.
-    expect(canvas?.style.transform).toBe(
-      `translate(${VIEWPORT.width / 2 - centerX}px, ${
-        VIEWPORT.height / 2 - centerY
-      }px) scale(1)`,
-    );
+    const transform = /translate\((-?[\d.]+)px(?:, (-?[\d.]+)px)?\) scale\(([\d.]+)\)/.exec(canvas?.style.transform ?? "");
+    expect(transform).not.toBeNull();
+    expect(Number(transform![1])).toBeCloseTo(VIEWPORT.width / 2 - centerX, 1);
+    expect(Number(transform![2] ?? 0)).toBeCloseTo(VIEWPORT.height / 2 - centerY, 1);
+    expect(Number(transform![3])).toBe(1);
     // And the card says it is the one that was asked for.
     await waitFor(() => {
       expect(

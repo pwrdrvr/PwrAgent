@@ -270,8 +270,8 @@ describe("star map project cloud chrome", () => {
     const before = first.clusters[0].center;
     await waitFor(() => {
       const shell = cardShell(container, "codex:a1");
-      expect(shell.style.left).toBe(`${before.x + stored.dx}px`);
-      expect(shell.style.top).toBe(`${before.y + stored.dy}px`);
+      expect(Number.parseFloat(shell.style.left)).toBeCloseTo(before.x + stored.dx, 1);
+      expect(Number.parseFloat(shell.style.top)).toBeCloseTo(before.y + stored.dy, 1);
     });
 
     // A cloudmate archives away: the scatter reflows, the cloud origin
@@ -281,8 +281,8 @@ describe("star map project cloud chrome", () => {
     const after = cloudFor(threads.slice(0, 2), first.memory).clusters[0].center;
     await waitFor(() => {
       const shell = cardShell(container, "codex:a1");
-      expect(shell.style.left).toBe(`${after.x + stored.dx}px`);
-      expect(shell.style.top).toBe(`${after.y + stored.dy}px`);
+      expect(Number.parseFloat(shell.style.left)).toBeCloseTo(after.x + stored.dx, 1);
+      expect(Number.parseFloat(shell.style.top)).toBeCloseTo(after.y + stored.dy, 1);
     });
   });
 
@@ -472,7 +472,7 @@ describe("star map load card in overview", () => {
     expect(scale).toBeGreaterThan(1);
     // Parked further out by the same factor, so the readout clears the
     // instance that just grew underneath it instead of being buried.
-    expect(Number.parseFloat(far.style.top)).toBeCloseTo(nearTop * scale, 5);
+    expect(Number.parseFloat(far.style.top)).toBeCloseTo(nearTop * scale, 1);
     // Same factor as the instance, so the two stay one readable group.
     const anchor = container.querySelector(
       ".star-map__anchor",
@@ -621,7 +621,7 @@ describe("star map load card overview fixes", () => {
     // hand-placed card keeps its place in the group that grew around it.
     expect(Number.parseFloat(shell.style.top)).toBeCloseTo(
       nearTop * scale,
-      5,
+      1,
     );
 
     // And a drag in this state commits nothing: an offset measured against

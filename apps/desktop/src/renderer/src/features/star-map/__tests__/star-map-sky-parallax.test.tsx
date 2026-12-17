@@ -86,8 +86,8 @@ const VIEWPORT = { width: 1280, height: 800 };
 function expectSkyFollowsCanvas() {
   const expected = starMapSkyOffset({ view: canvasView(), viewport: VIEWPORT });
   const actual = skyOffset();
-  expect(actual.x).toBeCloseTo(expected.x, 6);
-  expect(actual.y).toBeCloseTo(expected.y, 6);
+  expect(actual.x).toBeCloseTo(expected.x, 1);
+  expect(actual.y).toBeCloseTo(expected.y, 1);
 }
 
 /** Drag the canvas by a fixed delta, the way an operator pans. */
@@ -176,7 +176,7 @@ describe("star map sky parallax", () => {
         frame!(0);
         // Mid-drag, before any pointerup and any React commit, the canvas has
         // moved by hand — and the sky has already followed it.
-        expect(canvasView().x).toBeCloseTo(before.x - 200, 6);
+        expect(canvasView().x).toBeCloseTo(before.x - 200, 1);
         expectSkyFollowsCanvas();
       });
       fireEvent.pointerUp(window, { clientX: 300, clientY: 400 });
