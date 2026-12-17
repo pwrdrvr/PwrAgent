@@ -16,7 +16,6 @@ type Method<K extends string> = K extends `${infer Domain}.${infer Action}` ? `$
 
 export interface OwnerContext extends CommandCaller {
   role: PeerRole;
-  grants: bigint;
 }
 
 type ReadContext = OwnerContext & { signal: AbortSignal };

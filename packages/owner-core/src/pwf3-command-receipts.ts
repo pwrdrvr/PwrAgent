@@ -3,7 +3,7 @@ import {
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  commandSchemas, dispatchHashInput, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
+  commandSchemas, dispatchHashInput, getPwf3Operation, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DurableRequestReceipt } from "./durable-turn-request-storage";
@@ -11,6 +11,7 @@ import type { DurableRequestReceipt } from "./durable-turn-request-storage";
 export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
+  grants: bigint;
 }
 
 export interface CommandWork {
@@ -27,6 +28,7 @@ export type CommandProgress<R = Receipt["result"]> = { result?: R } & (
 export interface StoredCommand {
   receipt: Receipt;
   workId: string;
+  requiredGrants: bigint;
 }
 
 // Serialize across owner processes, including the pre-cutover inbox. Commit
@@ -105,10 +107,14 @@ export class CommandReceipts {
     }
   }
 
-  private existing(key: string, scope: string, request: Command, now: bigint) {
+  private existing(key: string, scope: string, request: Command, now: bigint, grants: bigint, hash?: Uint8Array) {
     const saved = this.store.read(key);
     if (saved && saved.receipt.expiresAtMs > now) {
+      // A Lookup has no typedInput. Recover additional grants (for example
+      // attachments) from admission without persisting sensitive inputs.
+      if (saved.requiredGrants & ~grants) throw new CommandError(E.ERR_SCOPE_DENIED);
       this.match(request, saved.receipt);
+      if (hash && !equal(hash, saved.receipt.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
       return { ...saved.receipt, snapshot: this.store.snapshot(key) };
     }
     // Start and steer had separate ID spaces. Preserve both lookups even
@@ -126,7 +132,7 @@ export class CommandReceipts {
   lookup(caller: CommandCaller, request: Lookup): Receipt {
     const { key, scope } = this.identity(caller, request);
     return this.store.transaction(() => {
-      const receipt = this.existing(key, scope, request, BigInt(this.now()));
+      const receipt = this.existing(key, scope, request, BigInt(this.now()), caller.grants);
       if (!receipt) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
       return receipt;
     });
@@ -135,6 +141,9 @@ export class CommandReceipts {
   async dispatch(caller: CommandCaller, input: Dispatch, run: Run): Promise<Receipt> {
     const request = structuredClone(input);
     const { key, scope } = this.identity(caller, request);
+    const wire = encodeValue(commandSchemas(request.tag).dispatch, request);
+    const { requiredGrantScopes } = getPwf3Operation("command.dispatch", request.tag)!.resolve(wire);
+    if (requiredGrantScopes & ~caller.grants) throw new CommandError(E.ERR_SCOPE_DENIED);
     const hash = await commandHash(request, this.encode);
     const flight = this.pending.get(key);
     if (flight) {
@@ -144,22 +153,18 @@ export class CommandReceipts {
     }
     const admission = this.store.transaction(() => {
       const now = BigInt(this.now());
-      const prior = this.existing(key, scope, request, now);
-      if (prior) {
-        // A legacy digest describes the old wire input. It may only replay
-        // an existing receipt, never authorize a new native execution.
-        if (!equal(hash, request.payloadHash) && this.store.read(key)) throw new CommandError(E.ERR_CONFLICT);
-        return { prior };
-      }
+      const prior = this.existing(key, scope, request, now, caller.grants, hash);
+      if (prior) return { prior };
       if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_INVALID_REQUEST);
-      const expiresAtMs = request.createdAtMs + BigInt(DURABLE_TURN_REQUEST_RETENTION_MS);
+      const created = request.createdAtMs < now ? request.createdAtMs : now;
+      const expiresAtMs = created + BigInt(DURABLE_TURN_REQUEST_RETENTION_MS);
       if (expiresAtMs <= now) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
       this.store.pruneExpired(now);
       const workId = crypto.randomUUID();
       const queued = request.tag === "turn.queue" || request.tag === "turn.start" || request.tag === "turn.steer";
       const work: CommandWork = { key, workId, ...(queued ? { queueEntryId: workId } : {}) };
       const { tag, target, owner, requestId } = request;
-      this.save(work, {
+      this.save(work, requiredGrantScopes, {
         tag, target, owner, requestId, payloadHash: hash, state: "accepted",
         acceptedAtMs: now, updatedAtMs: now, expiresAtMs,
         ...(queued ? { queueEntryId: workId } : {}),
@@ -177,9 +182,9 @@ export class CommandReceipts {
     }
   }
 
-  private save(work: CommandWork, receipt: Receipt) {
+  private save(work: CommandWork, requiredGrants: bigint, receipt: Receipt) {
     encodeValue(commandSchemas(receipt.tag).receipt, receipt);
-    this.store.write(work.key, { receipt, workId: work.workId });
+    this.store.write(work.key, { receipt, workId: work.workId, requiredGrants });
     return receipt;
   }
 
@@ -212,7 +217,7 @@ export class CommandReceipts {
         || (prior.state === "dispatched" && progress.state !== "completed")) {
         return { ...prior, snapshot: this.store.snapshot(work.key) };
       }
-      return this.save(work, {
+      return this.save(work, saved.requiredGrants, {
         ...prior, state: progress.state,
         ...("result" in progress && progress.result !== undefined ? { result: progress.result } : {}),
         ...(progress.state === "completed" ? { outcome: progress.outcome } : {}),

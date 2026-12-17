@@ -3,7 +3,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { body, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { CommandReceiptStore, StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
+import { commandHash, type CommandReceiptStore, type StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { commands, PeerRole, queries, type Dispatch, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import {
@@ -12,9 +12,20 @@ import {
 import { DomainCommandRpc, type DomainServer } from "../federation/pwf3-domain-command-rpc";
 
 it("binds every registered Q and D to an explicit typed owner service", () => {
+  const services = new Proxy({}, { get: (_, method) => (...args: unknown[]) => ({ method, args }) });
+  const selector = {}, target = {}, typedInput = {}, context = {}, work = {};
   for (const [registry, handlers] of [[queries, queryHandlers], [commands, commandHandlers]] as const) {
     expect(Object.keys(handlers).sort()).toEqual(Object.keys(registry).sort());
-    for (const tag of Object.keys(registry)) expect(Reflect.get(handlers, tag), tag).toBeTypeOf("function");
+    for (const tag of Object.keys(registry)) {
+      const handler = Reflect.get(handlers, tag);
+      expect(handler, tag).toBeTypeOf("function");
+      const request = { tag, selector, target, typedInput };
+      const { method, args } = handler(services, request, context, work);
+      expect(method, tag).toBe(tag.replace(/\.(.)/, (_, c: string) => c.toUpperCase()));
+      const expected = registry === queries ? [selector, context] : [target, typedInput, context, work];
+      expect(args, tag).toHaveLength(expected.length);
+      expected.forEach((value, i) => expect(args[i], tag).toBe(value));
+    }
   }
 });
 
@@ -71,11 +82,11 @@ const lookup = { tag: "turn.queue", owner: "owner", requestId: "id", target, cal
 const signal = new AbortController().signal;
 const route = { target: "owner", path: ["viewer"], effectiveScopeMask: 7n };
 
-function request(): Dispatch {
+function request() {
   // §8.6, explicit numeric keys independent of dispatchHashInput.
   const wire = tuple("turn.queue", "owner", undefined, undefined, undefined, tuple("t", "codex"), tuple("go"));
   const payloadHash = createHash("sha256").update(encodeCbor(wire)).digest();
-  return { ...lookup, typedInput: { input: "go" }, payloadHash, createdAtMs: BigInt(Date.now()) };
+  return { ...lookup, typedInput: { input: "go" }, payloadHash, createdAtMs: BigInt(Date.now()) } satisfies Dispatch;
 }
 
 function host() {
@@ -160,4 +171,19 @@ it("narrows grants on the outgoing hop and never serves the gateway inventory", 
   expect(last.methods).toEqual([]);
   expect(turnQueue).not.toHaveBeenCalled();
   expect(turnActive).not.toHaveBeenCalled();
+});
+
+it("requires the original attachment grant even though Lookup omits the refs", async () => {
+  const { server, policy } = host();
+  const { rpc } = await connect("viewer", server);
+  const withFile: Dispatch = {
+    ...request(), typedInput: { input: "go", resources: [{
+      transferId: "ref", digest: new Uint8Array(32), length: 1n, name: "a", mediaType: "text/plain",
+      owner: "owner", lifetime: 100n, purpose: "turnInput",
+    }] },
+  };
+  withFile.payloadHash = await commandHash(withFile, encodeCbor);
+  expect(await rpc.dispatch(withFile, 3000, signal)).toMatchObject({ ok: true });
+  policy.grants = 7n;
+  expect(await rpc.receipt(lookup, 3000, signal)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
 });

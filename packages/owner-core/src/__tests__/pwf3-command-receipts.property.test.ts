@@ -7,7 +7,7 @@ import {
   CommandReceipts, commandHash, type CommandReceiptStore, type CommandWork, type StoredCommand,
 } from "../pwf3-command-receipts";
 
-const caller = { authenticatedOrigin: "phone", callerNamespace: "phone:device-key" };
+const caller = { authenticatedOrigin: "phone", callerNamespace: "phone:device-key", grants: 7n };
 const target = { backend: "codex", threadId: "t" };
 const lookup = {
   tag: "turn.queue", owner: "owner", requestId: "id", target, callerScope: caller.callerNamespace,
@@ -120,6 +120,19 @@ it("preserves terminal evidence across late acknowledgments and new log epochs",
   expect(events).toHaveLength(3);
 });
 
+it("rejects a false hash before reservation and detects changed input after restart", async () => {
+  const f = fixture();
+  const request = await command();
+  const forged = { ...request, typedInput: { input: "different" } };
+  await expect(f.engine.dispatch(caller, forged, dispatched)).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+  expect(f.events).toHaveLength(0);
+  await f.engine.dispatch(caller, request, dispatched);
+  const reopened = f.restart();
+  await expect(reopened.dispatch(caller, forged, dispatched)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(() => reopened.lookup(caller, { ...lookup, target: { ...target, threadId: "other" } }))
+    .toThrow(expect.objectContaining({ code: E.ERR_CONFLICT }));
+});
+
 it("never repeats ambiguous work and prunes at exactly seven days", async () => {
   const f = fixture();
   const request = await command();
@@ -165,6 +178,7 @@ it("models one effect per authenticated tuple across reloads and retries", async
     for (const step of steps) {
       if (step.reload) engine = f.restart();
       const principal = {
+        grants: 7n,
         authenticatedOrigin: step.origin ? "a" : "a:b", callerNamespace: step.device ? "phone:device-a" : "phone:device-b",
       };
       const request = {
