@@ -132,16 +132,18 @@ it("requires verified Cloudflare ingress and tears down only those carriers", as
     await edge!.closed;
     expect(closed).not.toHaveBeenCalled();
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(2);
-    const started = Promise.withResolvers<void>();
-    const verification = Promise.withResolvers<boolean>();
+    let notify!: () => void;
+    let finish!: (verified: boolean) => void;
+    const started = new Promise<void>(resolve => { notify = resolve; });
+    const verification = new Promise<boolean>(resolve => { finish = resolve; });
     verify = () => {
-      started.resolve();
-      return verification.promise;
+      notify();
+      return verification;
     };
     const pending = dial({ ...options, headers: ingress }, controller.signal);
-    await started.promise;
+    await started;
     gateway.closeCloudflareConnections();
-    verification.resolve(true);
+    finish(true);
     await expect(pending).rejects.toThrow();
     controller.abort();
     await Promise.all([direct!.closed, tunnel!.closed]);
