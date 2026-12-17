@@ -1,4 +1,4 @@
-import { scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
+import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
@@ -3697,9 +3697,7 @@ export class DesktopBackendRegistry {
     if (!this.scriptHandler || !server?.scriptCatalog) return undefined;
     return async ({ backend, threadId, turnId }, names) => {
       if (!turnId || !await this.getThreadAgentMetadata({ backend, threadId })) throw new Error("Expected an Agent turn");
-      const actor = { backend, threadId, turnId };
-      const executionMode = await this.resolveAgentCallerExecutionMode(actor);
-      return server.scriptCatalog!(actor, executionMode, names);
+      return server.scriptCatalog!({ backend, threadId, turnId }, names);
     };
   }
 
@@ -26946,34 +26944,38 @@ export class DesktopBackendRegistry {
    * audited, argument-aware authorization path below. */
   async discoverScriptTools(
     actor: ResolvedAgentToolMcpCallContext, entries: { tool: string; catalogId: AgentToolMcpCatalogId }[],
-  ): Promise<ReadonlySet<string>> {
+  ) {
     const visible = new Set<string>();
-    if (!entries.length || this.isFactoryBuilderCall(actor.backend, actor)) return visible;
-    const role = this.assignedAgents?.store.tools(actor);
+    if (this.isFactoryBuilderCall(actor.backend, actor) || !this.isLiveDynamicToolCall(actor.backend, actor)) {
+      throw new ScriptToolError("CAPABILITY_DENIED");
+    }
+    const grants = this.assignedAgents?.store.tools(actor);
+    const role = grants && new Set(grants);
     const service = this.messagingAgentToolService;
     const origin = await this.readCausalMessagingContext(actor);
     const source = origin.causalMessagingSource;
     const checks: DiscoveryTool[] = [];
     const lifecycle = "manage_pwragent";
-    const live = this.isLiveDynamicToolCall(actor.backend, actor);
     const bound = entries.some(t => t.tool.endsWith("_messaging_working_updates_default"))
       && await this.readTurnCausalMessagingOrigin(actor, false);
     for (const { tool, catalogId } of entries) {
-      if ((role && (!role.includes(tool) || tool === "assigned_agent_upsert" || tool === "assigned_agent_delete"))
+      if ((role && (!role.has(tool) || tool === "assigned_agent_upsert" || tool === "assigned_agent_delete"))
         || localAgentToolRefusal(tool)) continue;
       if (catalogId === "managed_review") {
         if (this.managedReviewService.candidateLedger.hasToolTurn(actor)) visible.add(tool);
         continue;
       }
-      const category = messagingDynamicToolCategoryForCatalog(catalogId, tool);
+      // The gateway checks this permission in selectedConnections, outside
+      // the generic MCP authorizer. Discovery must never open the gateway.
+      const category = tool === "call_mcp_tool" ? "mcp_connections" : messagingDynamicToolCategoryForCatalog(catalogId, tool);
       if (!category || tool === GET_CURRENT_TURN_INPUT_SOURCE) {
         visible.add(tool);
         continue;
       }
       if (origin.causalMessagingAmbiguous) continue;
-      if ((tool === lifecycle || tool.startsWith("routing_rule_")) && (!source || !live)) continue;
+      if ((tool === lifecycle || tool.startsWith("routing_rule_")) && !source) continue;
       if (permissionForDynamicTool(category, tool) === "tools.messaging_profile_settings"
-        && (!live || !this.messagingWorkingUpdatesSettings || !source
+        && (!this.messagingWorkingUpdatesSettings || !source
           || !bound || !sameRetainedMessagingRequest(origin, bound))) continue;
       if (category === "federation_placement" && !source && this.currentTurnInputSource(actor) === "messaging") continue;
       checks.push({ category, tool });
@@ -26984,14 +26986,22 @@ export class DesktopBackendRegistry {
       : source ? [] : checks.map(t => t.tool));
     const manage = needsLifecycle && source && allowed.has(lifecycle)
       && !await this.appManagementPermissionDenied(actor, true, false, source);
-    if (service !== this.messagingAgentToolService || !sameRetainedMessagingRequest(origin, await this.readCausalMessagingContext(actor))) {
-      return new Set();
+    // A remote reply may arrive after an Agent change, a mode downgrade,
+    // a steer or turn completion. Read the overlay once after the reply.
+    const overlay = await this.overlayStore.getThreadOverlayState(actor);
+    if (!overlay?.agent) throw new ScriptToolError("CAPABILITY_DENIED");
+    const executionMode = await this.resolveAgentCallerExecutionMode({ ...actor, overlay });
+    const current = await this.readCausalMessagingContext(actor);
+    if (service !== this.messagingAgentToolService || !sameRetainedMessagingRequest(origin, current)
+      || !this.isLiveDynamicToolCall(actor.backend, actor)) {
+      return { visible: new Set<string>(), executionMode };
     }
     for (const { tool } of checks) {
       if ((tool === lifecycle || tool.startsWith("routing_rule_")) && !manage) continue;
+      if (tool === "call_mcp_tool" && !scriptGatewayAvailable(overlay.mcpConnectionIds ?? [], role)) continue;
       if (allowed.has(tool)) visible.add(tool);
     }
-    return visible;
+    return { visible, executionMode };
   }
 
   private async authorizeAgentToolMcpCall(params: {

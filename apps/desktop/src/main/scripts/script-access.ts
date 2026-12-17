@@ -4,7 +4,7 @@ import { workflowRequiresFullAccess } from "../agent-tools/pwragent-workflow-gra
 import { automationMcpToolAllowed, type AutomationMcpServer, selectAutomationMcpServers } from "../automations/automation-mcp-policy";
 import type { AutomationExecutionProfile } from "@pwragent/shared/contracts/automations";
 import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
-import { scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
+import { SCRIPT_CONNECTOR_GRANT_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 
 export type ScriptPolicy = { capabilities: ScriptCapabilities; profile?: AutomationExecutionProfile };
@@ -20,6 +20,19 @@ export function scriptOperationAllowed(name: string, mode: unknown): boolean {
   return isThreadExecutionMode(mode) && scriptOperationSupported(name)
     && (mode === "full-access" || (!assignedAgentRequiresFullAccess(name) && !workflowRequiresFullAccess(name)
       && !/^(prompt_template|routing_rule)_(upsert|delete)$/.test(name)));
+}
+
+/** Check saved selections without opening a connector. The exact tool and
+ * revision still need a live gateway check on every call. */
+export function scriptGatewayAvailable(connectionIds: readonly string[], role?: ReadonlySet<string>): boolean {
+  if (!role) return connectionIds.length > 0;
+  if (!role.has("call_mcp_tool")) return false;
+  const selected = new Set(connectionIds);
+  for (const grant of role) {
+    const match = SCRIPT_CONNECTOR_GRANT_PATTERN.exec(grant);
+    if (match && selected.has(match[1])) return true;
+  }
+  return false;
 }
 
 export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData) {

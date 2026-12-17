@@ -259,7 +259,7 @@ export type AgentToolMcpServerOptions = {
   ) => string | null | undefined | Promise<string | null | undefined>;
   discoverScriptTools?: (
     context: ResolvedAgentToolMcpCallContext, entries: { tool: string; catalogId: AgentToolMcpCatalogId }[],
-  ) => Promise<ReadonlySet<string>>;
+  ) => Promise<{ visible: ReadonlySet<string>; executionMode: ThreadExecutionMode }>;
   /**
    * Whether a client may see a tool. A contained member lists only its
    * allowed tools; `authorizeToolCall` still refuses the rest per call.
@@ -940,19 +940,20 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       && !await this.toolPermissionDenial(context, name, args, catalog.id));
   }
 
-  async scriptCatalog(context: ResolvedAgentToolMcpCallContext, executionMode: ThreadExecutionMode, names?: string[]) {
+  async scriptCatalog(context: ResolvedAgentToolMcpCallContext, names?: string[]) {
     if (!this.options.authorizeToolCall || !this.options.discoverScriptTools) throw new ScriptToolError("CAPABILITY_DENIED");
     const bindings = await this.scriptOperations(context, names);
     const entries = [];
     for (const [name, binding] of bindings) {
-      if (binding && scriptOperationAllowed(name, executionMode) && allowsClientTool(context, name)
+      if (binding && scriptOperationSupported(name) && allowsClientTool(context, name)
         // The owner projects the retained lifecycle grant with the rest of the catalog.
         && (name === "manage_pwragent" || await this.isToolAdvertised(name, context))) {
         entries.push({ tool: name, catalogId: binding.catalog.id });
       }
     }
-    const visible = await this.options.discoverScriptTools(context, entries);
-    const tools = entries.filter(entry => visible.has(entry.tool)).map(entry => bindings.get(entry.tool)!.tool);
+    const { visible, executionMode } = await this.options.discoverScriptTools(context, entries);
+    const tools = entries.filter(entry => visible.has(entry.tool) && scriptOperationAllowed(entry.tool, executionMode))
+      .map(entry => bindings.get(entry.tool)!.tool);
     return { ...describeScriptSdk(tools, names), effective: { executionMode } };
   }
 

@@ -19,7 +19,9 @@ function fixture(decisions: OpenAIDecisionsService) {
   const server = new AgentToolMcpServer({
     resolveCatalogs: () => catalogs, resolveCallContext: () => actor,
     authorizeToolCall: ({ tool }) => denied.has(tool) ? "restricted" : null,
-    discoverScriptTools: async (_, entries) => new Set(entries.map(e => e.tool).filter(name => !denied.has(name))),
+    discoverScriptTools: async (_, entries) => ({
+      visible: new Set(entries.map(e => e.tool).filter(name => !denied.has(name))), executionMode: "default",
+    }),
   });
   const pr: PrSummary = {
     provider: "github.com", org: "fixture", repo: "project", number: 7,
@@ -44,7 +46,7 @@ function fixture(decisions: OpenAIDecisionsService) {
   } }));
   const status = vi.fn(async (_request: unknown) => ({ ok: true as const, data: { thread: { threadId: "child", status: "idle" } } }));
   const catalogs: ResolvedAgentToolCatalog[] = resolveAgentToolCatalogs({
-    scriptSdk: (_, names) => server.scriptCatalog(actor, "default", names),
+    scriptSdk: (_, names) => server.scriptCatalog(actor, names),
     forgeReadHandler: forge,
     openAIDecisionsHandler: decisions,
     promptTemplateOwner: async () => ({ mode: "default", service: prompts }),

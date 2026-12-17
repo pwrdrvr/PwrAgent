@@ -16,7 +16,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function fixture() {
+function fixture(mode = "default") {
   const host = Object.create(DesktopBackendRegistry.prototype) as DesktopBackendRegistry;
   const basic = {
     isFactoryBuilderCall: () => false,
@@ -24,7 +24,8 @@ function fixture() {
     readCausalMessagingContext: async () => ({}),
     readTurnCausalMessagingOrigin: async () => undefined,
     currentTurnInputSource: () => "desktop",
-    resolveAgentCallerExecutionMode: async () => "default",
+    resolveAgentCallerExecutionMode: async () => mode,
+    overlayStore: { getThreadOverlayState: async () => ({ agent: true }) },
     messagingWorkingUpdatesSettings: {},
   };
   Object.assign(host, basic);
@@ -60,22 +61,22 @@ it("preserves workflow owner calls without granting their names to scripts", asy
 });
 
 it("exposes privileged operations only at their owner's access level", async () => {
-  const { server } = fixture();
   const privileged = ["assigned_agent_list", "task_lineage_get", "workflow_trigger", "workflow_cancel"];
   for (const mode of ["auto", "default", "full-access"] as const) {
-    const list = await server.scriptCatalog(actor, mode);
+    const { server } = fixture(mode);
+    const list = await server.scriptCatalog(actor);
     expect(list.tools).toContain("workflow_get");
     for (const name of privileged) {
       expect(list.tools?.includes(name)).toBe(mode === "full-access");
-      expect(await server.scriptCatalog(actor, mode, [name])).toMatchObject({ available: mode === "full-access" });
+      expect(await server.scriptCatalog(actor, [name])).toMatchObject({ available: mode === "full-access" });
     }
   }
 });
 
 it("hides retained-actor operations from desktop turns even in Full Access", async () => {
-  const { server } = fixture();
+  const { server } = fixture("full-access");
   for (const name of ["routing_rule_test", "get_messaging_working_updates_default", "set_messaging_working_updates_default"]) {
-    expect(await server.scriptCatalog(actor, "full-access", [name])).toMatchObject({ available: false });
+    expect(await server.scriptCatalog(actor, [name])).toMatchObject({ available: false });
   }
 });
 
@@ -92,10 +93,10 @@ it("projects a restricted actor once without auditing unattempted calls", async 
   const origin = { causalMessagingSource: f.source.ref };
   Object.assign(host, { messagingAgentToolService: service, readCausalMessagingContext: async () => origin });
   const { writes } = await measureSqliteWrites(async () => {
-    const list = await server.scriptCatalog(actor, "default");
+    const list = await server.scriptCatalog(actor);
     expect(list.tools).toContain("workflow_list");
     expect(list.tools).not.toContain("get_thread_status");
-    expect(await server.scriptCatalog(actor, "default", ["get_thread_status"])).toMatchObject({ available: false });
+    expect(await server.scriptCatalog(actor, ["get_thread_status"])).toMatchObject({ available: false });
   });
   expect(f.activity.list()).toHaveLength(0);
   expectSqliteWriteBudget({ writes, scenario: "script-discovery-restricted", note: "List and inspect without auditing denied tools" });
@@ -105,10 +106,9 @@ it("projects a restricted actor once without auditing unattempted calls", async 
 
   Object.assign(host, {
     readTurnCausalMessagingOrigin: async () => origin,
-    overlayStore: { getThreadOverlayState: async () => ({ agent: true }) },
     changingCodexAgentThreadIds: new Set(), appManagementCallSources: new WeakMap(),
   });
-  const routing = () => server.scriptCatalog(actor, "default", ["routing_rule_test"]);
+  const routing = () => server.scriptCatalog(actor, ["routing_rule_test"]);
   expect(await routing()).toMatchObject({ available: false });
   f.policy.named.add("tools.instance_lifecycle");
   expect(await routing()).toMatchObject({ available: true });
@@ -124,12 +124,12 @@ it("makes one federated projection request per listing and fails closed on older
   const federation = getDesktopFederationRuntime();
   vi.spyOn(federation, "messagingSourceInstanceId").mockReturnValue("local");
   const rpc = vi.spyOn(federation, "requestMessagingDestination").mockResolvedValue({ allowed: false, visibleTools: ["get_thread_status"] });
-  const list = await server.scriptCatalog(actor, "default");
+  const list = await server.scriptCatalog(actor);
   expect(rpc).toHaveBeenCalledOnce();
   expect(list.tools).toContain("get_thread_status");
   expect(list.tools).not.toContain("workflow_get");
   rpc.mockResolvedValue({ allowed: true });
-  expect((await server.scriptCatalog(actor, "default")).tools).not.toContain("get_thread_status");
+  expect((await server.scriptCatalog(actor)).tools).not.toContain("get_thread_status");
   expect(rpc).toHaveBeenCalledTimes(2);
 });
 

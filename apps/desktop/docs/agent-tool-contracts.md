@@ -125,8 +125,10 @@ and denied lookups both return `available: false`. Looking up a name never
 executes that operation.
 
 Discovery resolves a read-only permission snapshot for one request. A retained
-actor on a peer requires one bounded projection from the messaging owner. If
-the owner cannot provide it, the SDK omits those tools. Catalog queries do
+actor on a peer requires one bounded projection from the messaging owner.
+After the reply, the SDK checks the active turn, Agent designation, current
+mode and messaging actor before returning definitions. If the owner cannot
+provide a projection, the SDK omits those tools. Catalog queries do
 not record denials for tools the caller did not invoke. A real call checks
 the current grants again, including argument-specific restrictions.
 
@@ -156,6 +158,8 @@ and its capabilities without editing the checkout.
   The second entry is a grant only. Pass the exact connection, tool,
   current schema revision and arguments to `ctx.tools.call_mcp_tool`.
   Script calls require a live gateway turn. Any restricted role must grant
-  both entries. Automation connection and tool filters apply independently.
+  both entries. Discovery checks for a selected connection permitted by the
+  role without opening it. The call checks the exact tool and revision.
+  Automation connection and tool filters apply independently.
   Fixture calls enforce the same declaration without contacting the connector.
   Existing scripts with only the transport grant require an explicit target.
