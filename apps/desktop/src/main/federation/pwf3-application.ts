@@ -11,7 +11,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
-import { readPwf3DetailPage, readPwf3Queue, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
+import { readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
 import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
@@ -69,7 +69,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     tunnels: Map<number, Tunnel>;
     receivers: Map<number, { receive(bytes: Buffer): void | Promise<void>; close(): void }>;
     revisions: CollectionRevisions;
-    viewers: Map<string, { grants: Set<FederationCapability>; owner: LiveCollections }>;
+    viewers: Map<string, { mask: bigint; grants: Set<FederationCapability>; owner: LiveCollections }>;
     terminals: Map<number, { id: string; detach?: () => void }>;
     outputs: Map<number, Output>;
     viewerStreams: Map<string, number>;
@@ -100,12 +100,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       viewers.delete(source);
       return reject();
     }
+    const mask = effectiveScopeMask ?? 0n;
     const grants = new Set(authorized);
     const capabilities = [...grants];
     const stillAuthorized = () => {
       const current = authorize();
       if (!current || routing.revoked(source) || routing.revoked(from) || routing.revoked(target)
-        || byPeer.get(from) !== session) return false;
+        || byPeer.get(from) !== session || (session.scopes & mask) !== mask) return false;
       const granted = new Set(current);
       return capabilities.every(cap => granted.has(cap));
     };
@@ -114,10 +115,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       // LiveCollections owns the observation identity used by list and detail cursors.
       // Reauthorize every read and never reuse snapshots across grant changes.
       const prior = viewers.get(source);
-      const viewer = prior && prior.grants.size === grants.size && capabilities.every(cap => prior.grants.has(cap))
+      const viewer = prior && prior.mask === mask && prior.grants.size === grants.size && capabilities.every(cap => prior.grants.has(cap))
         ? prior : {
-          grants,
-          owner: collections(source, capabilities, () => host.directory(source).map(entry), revisions),
+          grants, mask,
+          owner: collections(source, capabilities, () => host.directory(source).map(entry), revisions, undefined,
+            () => !!(mask & session.scopes & 16n) && !!session.profiles?.get(5)),
         };
       viewers.delete(source);
       viewers.set(source, viewer);
@@ -134,8 +136,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!next) return failure(WireErrorCode.ERR_UPGRADE_REQUIRED);
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
-    const result = await send(next, remaining, { target, path: [...path, routing.local], effectiveScopeMask });
-    return stillAuthorized() && byPeer.get(hop) === next && routing.next(target) === hop
+    const forwarded = mask & next.scopes;
+    const result = await send(next, remaining, { target, path: [...path, routing.local], effectiveScopeMask: forwarded });
+    return stillAuthorized() && (next.scopes & forwarded) === forwarded && byPeer.get(hop) === next && routing.next(target) === hop
       && host.full(hop) && host.full(target) && !routing.revoked(hop) ? result : reject();
   }
 
@@ -294,7 +297,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }, (session, frame) => realtime.forward(session, frame));
 
   function collections(peer: string, capabilities: FederationCapability[] | undefined,
-    inventory: () => ReturnType<typeof entry>[], revisions?: CollectionRevisions, upstream?: boolean) {
+    inventory: () => ReturnType<typeof entry>[], revisions?: CollectionRevisions, upstream?: boolean, gitAllowed?: () => boolean) {
     const requireCapability = (capability: FederationCapability) => {
       if (host.routing?.revoked(peer)) {
         throw Object.assign(new Error("Peer revoked"), { code: WireErrorCode.ERR_PEER_REVOKED });
@@ -305,7 +308,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       }
     };
     return new LiveCollections({
-      attentionOrder: localAttentionOrder,
+      attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode,
       index: async signal => {
         signal.throwIfAborted();
         requireCapability("thread_navigation");
@@ -350,7 +353,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
-    const owner = collections(peer, capabilities, inventory, undefined, !!callbacks);
+    const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
+      () => !!(session.scopes & 16n) && !!session.profiles?.get(5));
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,

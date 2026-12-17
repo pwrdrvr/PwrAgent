@@ -44,6 +44,7 @@ export class LiveCollections {
     const key = JSON.stringify([this.origin, this.key(request.collection_id, request.scope_params)]);
     const snapshot = await ownerProjection(this.inventory, request, ++this.revisions.sequence, signal);
     signal.throwIfAborted();
+    if (snapshot.metadata !== undefined) snapshot.epoch = this.revisions.epoch;
     const revisions = this.revisions.entries;
     const old = revisions.get(key);
     if (old && Buffer.from(snapshot.revision).equals(old.revision)) snapshot.seq = old.seq;

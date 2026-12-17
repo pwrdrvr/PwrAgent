@@ -3,13 +3,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { body, requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { describe, detail } from "@pwragent/shared/contracts/pwf3-registry";
+import { describe, detail, validatePwf3Request, validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
 import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
@@ -20,16 +22,18 @@ import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 
 const index = vi.hoisted(() => vi.fn());
+const queuedMode = vi.hoisted(() => vi.fn());
 const queue = vi.hoisted(() => vi.fn());
 vi.mock(import("../app-server/navigation-query-source"), async original => ({
   ...await original(), loadLocalNavigationQueryIndex: index,
 }));
 vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: () => ({ members: new Map() }) }));
 vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({ iterateQueuedTurnSummaries: queue }),
+  getDesktopBackendRegistry: () => ({ iterateQueuedTurnSummaries: queue, getQueuedExecutionModeForThread: queuedMode }),
 }));
 afterEach(() => {
   resetPwf3Telemetry();
+  queuedMode.mockReset();
   vi.restoreAllMocks();
 });
 
@@ -64,8 +68,8 @@ async function endpoint(local: string) {
 
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
-async function connect(a: Endpoint, b: Endpoint) {
-  const pin = ({ identity }: Endpoint) => ({ ...identity, name: identity.id, scopes: 3n });
+async function connect(a: Endpoint, b: Endpoint, scopes = 3n) {
+  const pin = ({ identity }: Endpoint) => ({ ...identity, name: identity.id, scopes });
   await a.carrier.pairing.enroll(pin(b));
   await b.carrier.pairing.enroll(pin(a));
   function port(remote: () => Session) {
@@ -94,12 +98,12 @@ const ref = { backend: "codex", threadId: "same" };
 const list = { collection_id: Id.THREAD_LIST, scope_params: null, page_limit: 1 };
 const summary = { collection_id: Id.THREAD_QUEUE, scope_params: tuple(tuple("same", "codex"), "summary") };
 
-async function topology(routed: boolean) {
+async function topology(routed: boolean, firstScopes = 3n, lastScopes = firstScopes) {
   const viewer = await endpoint("client");
   const owner = await endpoint("owner");
   const gateway = routed ? await endpoint("gateway") : undefined;
-  if (gateway) await connect(gateway, owner);
-  const link = await connect(viewer, gateway ?? owner);
+  if (gateway) await connect(gateway, owner, lastScopes);
+  const link = await connect(viewer, gateway ?? owner, firstScopes);
   const reader = viewer.app.navigation("owner") ?? viewer.app.reader("owner")!;
   index.mockResolvedValue({
     directories: [],
@@ -196,6 +200,8 @@ it.each([false, true])("dispatches window reads through the desktop runtime (gat
   const target = { scope: "remote", instanceId: "owner" } as const;
   const request = { protocol: 2, federationTarget: target, ref: { ...ref, backend: "codex", ownerInstanceId: "owner" } } as const;
   resetPwf3Telemetry();
+  const calls = vi.spyOn(Session.prototype, "request");
+  const frames = vi.spyOn(Session.prototype, "send");
   const page = await desktop.getNavigationQueryPage({ protocol: 2, federationTarget: target, consumer: "main-sidebar",
     query: { kind: "lens", lens: "inbox" } }, "sidebar");
   expect(page.entries).toHaveLength(2);
@@ -206,8 +212,20 @@ it.each([false, true])("dispatches window reads through the desktop runtime (gat
   });
   const emissions = snapshotPwf3Telemetry().emissions;
   expect(emissions["federation.envelope"] ?? 0).toBe(0);
-  expect(emissions["navigation.read"]).toBe(routed ? 2 : 1);
-  expect(emissions[routed ? "relay.collection.read" : "collection.read"]).toBe(routed ? 6 : 3);
+  const hops = routed ? 2 : 1;
+  expect(calls.mock.calls.map(call => call[1])).toEqual(
+    ["collection.read", "thread.describe", "collection.read"].flatMap(method => Array(hops).fill(method)),
+  );
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(replies).toHaveLength(3 * hops);
+  calls.mock.calls.forEach(([, method, , params, , route], i) => {
+    expect(route?.path).toEqual(!routed ? undefined : i % 2 ? ["client", "gateway"] : ["client"]);
+    validatePwf3Request(method, params);
+    validatePwf3Response(method, params, body(replies[i].payload).get(1)!, 0x100n);
+  });
+  expect(emissions["navigation.read"] ?? 0).toBe(0);
+  expect(emissions["relay.collection.read"] ?? 0).toBe(0);
+  expect(emissions["collection.read"]).toBe(2 * hops);
 });
 
 it.each([false, true])("rejects unknown identities, revoked grants and mismatched cursors (gateway %s)", async routed => {
@@ -270,5 +288,98 @@ it("indexes a routed viewer once per observation across increasing numbers of de
       expect(result).toMatchObject({ ok: true, value: { thread } });
     }
     expect(visits).toBeLessThanOrEqual(4 * size);
+  }
+});
+
+it.each([false, true])("preserves owner fields across partial pages and revisions (gateway %s)", async routed => {
+  const { reader } = await topology(routed);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const thread = {
+    source: "codex", id: "same", title: "Pinned", titleSource: "explicit", pinnedRank: "a", linkedDirectories: [],
+    inbox: { inInbox: true, reason: "updated-since-seen", lastSeenAt: 4 }, createdAt: 3, updatedAt: 7,
+    threadStatus: "active", model: "sample", executionMode: "auto", fastMode: true, reasoningEffort: "high",
+  } as const;
+  const observation = { directories: [], threads: [
+    { ...thread, linkedDirectories: [] },
+    { ...thread, linkedDirectories: [], id: "child", title: "Child", pinnedRank: undefined, parentThreadId: "same" },
+    { ...thread, linkedDirectories: [], id: "second", title: "Other", pinnedRank: undefined, threadStatus: "idle" as const },
+  ] };
+  index.mockResolvedValue(observation);
+  const request = { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" }, pageSize: 1 } as const;
+  const expected = projectNavigationQuery({ index: observation, request });
+  const first = await client.page(request);
+  const entries = [...first.entries];
+  let cursor = first.nextCursor;
+  expect(cursor).toBeDefined();
+  while (cursor && entries.length <= expected.entries.length) {
+    const next = await client.page({ ...request, cursor });
+    expect(next.counts).toEqual(expected.counts);
+    entries.push(...next.entries);
+    cursor = next.nextCursor;
+  }
+  expect(entries).toEqual(expected.entries);
+  expect(await client.page({ ...request, completeBaselineRevision: first.countsRevision }))
+    .toMatchObject({ unchanged: true, counts: expected.counts, entries: [] });
+  const selected = { protocol: 2, ref: { threadId: "same", backend: "codex" } } as const;
+  expect((await client.selected(selected)).thread).toEqual(thread);
+  const entry = { queueEntryId: "q", origin: "manual", model: "sample", title: "T", displayText: "queued",
+    manualReleaseRequired: true, holdReason: "held", pauseRevision: 8, paused: false, createdAt: 5, position: 1 };
+  queue.mockReturnValue([entry]);
+  queuedMode.mockReturnValue({ mode: "auto", nativeMode: "plan" });
+  const initial = await client.queue(selected);
+  const localQueue = new NavigationDetailService().readQueueProjection(selected);
+  expect(initial).toEqual({ ...localQueue, revision: initial.revision });
+  expect(initial).toMatchObject({ entries: [entry], queuedExecutionMode: "auto", queuedNativeMode: "plan" });
+  queue.mockReturnValue([{ ...entry, pauseRevision: 9 }]);
+  const changed = await client.queue({ ...selected, knownRevision: initial.revision });
+  expect(changed.entries).toEqual([{ ...entry, pauseRevision: 9 }]);
+  expect(changed.revision).not.toBe(initial.revision);
+  expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
+});
+
+it.each([
+  { routed: false, first: 19n, last: 19n, visible: true },
+  { routed: true, first: 19n, last: 19n, visible: true },
+  { routed: true, first: 3n, last: 19n, visible: false },
+  { routed: true, first: 19n, last: 3n, visible: false },
+])("intersects Git visibility at every hop ($first, $last, gateway $routed)", async ({ routed, first, last, visible }) => {
+  const { reader, client } = await topology(routed, first, last);
+  const link = { id: "directory", label: "Repo", kind: "local", path: "/repo" };
+  const gitStatus = { currentBranch: "feature", originRepository: "forge/org/repo", ahead: 1, behind: 2 };
+  index.mockResolvedValue({
+    directories: [{ key: link.id, path: link.path, label: link.label, gitStatus }],
+    threads: [{ source: "codex", id: "same", title: "A", titleSource: "explicit",
+      linkedDirectories: [link], projectKey: link.path, inbox: { inInbox: false } }],
+  });
+  const selected = await new Pwf3DesktopNavigation(reader, "owner").selected({
+    protocol: 2, ref: { backend: "codex", threadId: "same" }, includeWorkspaceConfiguration: true,
+  });
+  expect(selected.thread?.linkedDirectories).toEqual(visible ? [link] : []);
+  expect(selected.workspaceDirectories).toEqual(visible ? [{ key: link.id, label: link.label, path: link.path, gitStatus }] : []);
+  if (!visible) expect(selected.thread?.projectKey).toBeUndefined();
+  if (routed) {
+    const result = await reader.describe({ thread: ref, viewOnly: true }, 1000, client.signal);
+    expect(result).toMatchObject({ ok: true, value: { header: { inline: visible ? [expect.anything()] : [] } } });
+  }
+});
+
+it.each([false, true])("binds unchanged proofs to the composite queue key and lens (gateway %s)", async routed => {
+  const { read, viewer, client } = await topology(routed);
+  const initial = await read(summary);
+  if (!initial.ok) throw new Error("Expected a queue revision");
+  const alternate = { ...summary, scope_params: tuple(tuple("same", "claude"), "summary") };
+  expect(await read({ ...alternate, known_rev: initial.value.collection_rev })).toMatchObject({
+    ok: true, value: { kind: "Page" },
+  });
+  const lens = await read({ ...list, scope_params: tuple("lens", "full", tuple("inbox")) });
+  if (!lens.ok) throw new Error("Expected a lens revision");
+  expect(await read({ ...list, scope_params: tuple("lens", "full", tuple("recents")), known_rev: lens.value.collection_rev }))
+    .toMatchObject({ ok: true, value: { kind: "Page" } });
+  if (routed) {
+    const bridge = viewer.app.navigation("gateway")!;
+    const route = { path: ["client"], target: "owner", effectiveScopeMask: 0n };
+    const denied = { ok: false, error: { code: E.ERR_SCOPE_DENIED } };
+    expect(await bridge.describe({ thread: ref, viewOnly: true }, 500, client.signal, route)).toMatchObject(denied);
+    expect(await bridge.read(summary, 500, client.signal, route)).toMatchObject(denied);
   }
 });

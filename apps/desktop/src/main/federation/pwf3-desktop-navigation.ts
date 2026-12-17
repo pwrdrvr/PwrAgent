@@ -6,8 +6,10 @@ import { isAppServerBackendKind, type NavigationQueryPage, type NavigationQueryR
 import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead,
   type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { threadListAnchor } from "@pwragent/shared/contracts/pwf3-domain";
+import { lensMetadata, queueMetadata } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { collections, detail, fullRow } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { orderWorkspaceDirectories, selectPrimaryWorkspaceDirectories } from "../app-server/navigation-detail-service";
 import type { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
 
@@ -39,22 +41,6 @@ function paging(cursor?: string, known?: string) {
   return {};
 }
 
-function row(value: Infer<typeof fullRow>): NavigationRow {
-  const { backend, threadId, statusFlags } = value;
-  if (!isAppServerBackendKind(backend) || value.updatedAtMs > Number.MAX_SAFE_INTEGER) return reject();
-  return {
-    ref: { backend, threadId }, id: threadId, source: backend, rowRevision: token(value.rowRev),
-    title: value.title, titleSource: "derived", updatedAt: Number(value.updatedAtMs),
-    threadStatus: statusFlags & 1 ? "active" : "idle",
-    ...(statusFlags & 2 && { queueHeld: true }),
-    inbox: { inInbox: value.unreadCount > 0 }, needsInput: value.pendingCount > 0,
-    linkedDirectories: [], linkedDirectoriesTruncated: value.linkedRepoCount > 0,
-    primaryGitRepository: value.primaryRepoKey, parentThreadId: value.parentId,
-    ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, prCount: value.prBadgeCount,
-    queueCount: value.queueDepth, queueState: "ready",
-  };
-}
-
 // One deadline and one authenticated route per desktop operation. A peer
 // error always propagates to the window, including after a route change.
 export class Pwf3DesktopNavigation {
@@ -83,10 +69,13 @@ export class Pwf3DesktopNavigation {
 
   async page(request: NavigationQueryRequest): Promise<NavigationQueryPage> {
     const { query, anchor } = request;
-    if (query.kind !== "lens" || query.reactions || query.filter || query.attention || request.inventory === "viewer"
-      || request.backend && request.backend !== "all" || anchor && anchor.kind !== "thread") return reject();
+    if (query.kind !== "lens" || request.inventory === "viewer" || anchor && anchor.kind !== "thread") return reject();
+    const { lens, filter, roots, attention, reactions } = query;
     const scope = encodeValue(collections[Id.THREAD_LIST].scope, {
-      kind: "lens", projection: "full", selector: { lensId: query.lens, ...(query.roots && { filter: query.roots }) },
+      kind: "lens", projection: "full", selector: {
+        lensId: lens, ...(filter && { filter }), ...(roots && { roots }), ...(attention && { attention }),
+        ...(reactions && { reactions }), ...(request.backend && request.backend !== "all" && { backend: request.backend }),
+      },
     });
     const result = await this.read({
       collection_id: Id.THREAD_LIST, scope_params: scope, page_limit: request.pageSize,
@@ -95,24 +84,20 @@ export class Pwf3DesktopNavigation {
     });
     const generation = token(result.collection_rev);
     const page = result.kind === "Page" ? result : undefined;
-    const entries = (page?.items ?? []).map((item, i) => {
-      const value = decodeValue(fullRow, item);
-      const mapped = row(value);
+    const meta = decodeValue(lensMetadata, result.metadata);
+    const entries = (page?.items ?? []).map(item => {
+      const { backend, threadId, title, navigation } = decodeValue(fullRow, item);
+      if (!navigation || !isAppServerBackendKind(backend)) return reject(E.ERR_PROTOCOL_VIOLATION);
+      const { fields, orderKey, siblingOrder, attentionRank, parent, directoryAncestors } = navigation;
+      const row: NavigationRow = { ...fields, ref: { backend, threadId }, id: threadId, source: backend, title };
       return {
-        row: mapped, orderKey: String(i).padStart(10, "0"),
-        ...(query.lens === "attention" && { attentionRank: Number(value.attentionRank) }),
-        placement: value.parentId
-          ? { kind: "child" as const, parent: { backend: mapped.source, threadId: value.parentId } }
-          : { kind: "root" as const },
+        row, orderKey, siblingOrder, attentionRank,
+        placement: parent ? { kind: "child" as const, parent } : { kind: "root" as const, directoryAncestors },
       };
     });
-    const active = entries.filter(entry => entry.row.threadStatus === "active").length;
-    const unread = entries.filter(entry => entry.row.inbox.inInbox).length;
-    const review = entries.filter(entry => entry.row.inbox.inInbox && entry.row.threadStatus !== "active").length;
     return {
-      protocol: 2, queryKey: navigationQueryKey(request), generation, ownerEpoch: this.peer,
-      countsRevision: generation, coverage: { state: "complete" }, collectionSize: page?.total_hint,
-      counts: { total: page?.total_hint ?? entries.length, active, unread, review }, entries,
+      protocol: 2, queryKey: navigationQueryKey(request), generation, ownerEpoch: this.peer + "/" + result.resume_epoch,
+      countsRevision: generation, ...meta, entries, directories: [],
       complete: !page?.next_cursor, nextCursor: page?.next_cursor && token(page.next_cursor),
       ...(!page && { unchanged: true }),
     };
@@ -123,31 +108,31 @@ export class Pwf3DesktopNavigation {
     const thread = { backend: request.ref.backend, threadId: request.ref.threadId };
     const description = unwrap(await this.reader.describe({ thread, viewOnly: request.lookup === "thread-link" },
       this.remaining(), this.signal));
-    // Header fields are disjoint from the title and inbox state. Resolve the
-    // exact row on the same authenticated route, never by a bare thread id.
-    const result = await this.read({ collection_id: Id.THREAD_LIST, page_limit: 1,
-      scope_params: encodeValue(collections[Id.THREAD_LIST].scope, { kind: "exact", projection: "full", selector: thread }) });
-    if (result.kind !== "Page" || result.items.length !== 1 || result.next_cursor) return reject(E.ERR_PROTOCOL_VIOLATION);
-    const selected = row(decodeValue(fullRow, result.items[0]));
-    if (selected.id !== thread.threadId || selected.source !== thread.backend) return reject(E.ERR_PROTOCOL_VIOLATION);
-    const { header } = description;
-    const { executionMode } = header;
-    if (executionMode !== undefined && executionMode !== "default" && executionMode !== "auto" && executionMode !== "full-access") {
-      return reject(E.ERR_PROTOCOL_VIOLATION);
-    }
-    const state = header.providerState;
-    if (state !== undefined && state !== "idle" && state !== "active" && state !== "notLoaded" && state !== "unknown") {
-      return reject(E.ERR_PROTOCOL_VIOLATION);
-    }
-    const digest = revision(encodeCbor([result.collection_rev,
-      encodeValue(detail, { ...description, snapshot: { ...description.snapshot, seq: 0n } })]));
+    const { selected } = description.header;
+    if (!selected) return reject(E.ERR_PROTOCOL_VIOLATION);
+    const digest = revision(encodeCbor([
+      request.lookup ?? null, !!request.includeWorkspaceConfiguration, request.workspaceDirectoryScope ?? null,
+      encodeValue(detail, { ...description, snapshot: { ...description.snapshot, seq: 0n } }),
+    ]));
     const current = token(digest);
+    const links = request.workspaceDirectoryScope === "primary"
+      ? selectPrimaryWorkspaceDirectories(selected) : orderWorkspaceDirectories(selected);
+    const summaries = new Map(description.header.inline.map(workspace => [workspace.dirId, workspace]));
     return {
       protocol: 2, ref: thread, revision: current, identity: "present", readiness: "ready", lookup: request.lookup,
       ...(request.knownRevision === current ? { unchanged: true } : {
-        thread: { id: selected.id, source: selected.source, title: selected.title, titleSource: selected.titleSource,
-          linkedDirectories: [], inbox: selected.inbox, updatedAt: selected.updatedAt, threadStatus: state ?? selected.threadStatus,
-          parentThreadId: selected.parentThreadId, executionMode, model: header.model },
+        thread: { id: thread.threadId, source: thread.backend, ...selected },
+        ...(request.includeWorkspaceConfiguration && {
+          workspaceDirectories: links.map(({ id, path, label }) => {
+            const workspace = summaries.get(id);
+            if (workspace && workspace.path !== path) return reject(E.ERR_PROTOCOL_VIOLATION);
+            return { key: id, path, label, ...(workspace && { gitStatus: {
+              currentBranch: workspace.headBranch, originRepository: workspace.repoKey,
+              ahead: workspace.ahead, behind: workspace.behind,
+            } }) };
+          }),
+          ...(description.header.workspaceCount > selected.linkedDirectories.length && { workspaceDirectoriesIncomplete: true as const }),
+        }),
       }),
     };
   }
@@ -160,6 +145,7 @@ export class Pwf3DesktopNavigation {
     });
     const page = result.kind === "Page" ? result : undefined;
     return {
+      ...(page && decodeValue(queueMetadata, result.metadata)),
       protocol: 2, ref: thread, revision: token(result.collection_rev), readiness: "ready",
       complete: !page?.next_cursor, nextCursor: page?.next_cursor && token(page.next_cursor),
       ...(!page && { unchanged: true }),
@@ -170,7 +156,9 @@ export class Pwf3DesktopNavigation {
           || origin !== "manual" && origin !== "automation" && origin !== "messaging" && origin !== "scheduled") {
           return reject(E.ERR_PROTOCOL_VIOLATION);
         }
-        return { queueEntryId, origin, displayText, createdAt: Number(createdAtMs), position, ...(paused && { paused }) };
+        const { explicitPause, ...options } = value.options ?? {};
+        return { queueEntryId, origin, displayText, createdAt: Number(createdAtMs), position,
+          ...options, ...((paused || explicitPause) && { paused }) };
       }),
     };
   }
