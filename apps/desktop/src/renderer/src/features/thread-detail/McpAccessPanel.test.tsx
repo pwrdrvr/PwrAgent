@@ -1,4 +1,4 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
@@ -556,6 +556,8 @@ describe("thread verification", () => {
   it("shows an ended thread despite Settings readiness and reconnects only on an operator click", async () => {
     const local = connection({ id: "pwrdisk", displayName: "PwrDisk", kind: "stdio", authMode: "none" });
     const setThreadMcpConnections = vi.fn(async () => ({ connectionIds: [local.id], providerServersEnabled: true }));
+    let fail!: (reason: Error) => void;
+    setThreadMcpConnections.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
     render(
       <ThreadMcpAccessPanel
         backend="codex"
@@ -577,11 +579,20 @@ describe("thread verification", () => {
     expect(await screen.findByText("Session ended (tool search)")).toBeTruthy();
     expect(screen.getByText(/A Settings test uses a separate session/)).toBeTruthy();
     expect(setThreadMcpConnections).not.toHaveBeenCalled();
-    fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
-    await waitFor(() => expect(setThreadMcpConnections).toHaveBeenCalledExactlyOnceWith({
+    const button = await screen.findByRole("button", { name: "Reconnect" });
+    const row = within(button.closest("li")!);
+    fireEvent.click(button);
+    expect(row.getByRole("status").textContent).toBe("Resetting thread session…");
+    await act(async () => fail(new Error("Owner offline")));
+    expect(row.getByRole("alert").textContent).toContain("Owner offline");
+    fireEvent.click(button);
+    expect(await row.findByText("Session reset. Ask the agent to search for tools again to reconnect.")).toBeTruthy();
+    expect(row.queryByRole("alert")).toBeNull();
+    expect(setThreadMcpConnections).toHaveBeenCalledTimes(2);
+    expect(setThreadMcpConnections).toHaveBeenLastCalledWith({
       backend: "codex", threadId: "fixture-thread", connectionIds: [local.id],
       providerServersEnabled: true, reconnectConnectionId: local.id,
-    }));
+    });
   });
 
   it("shows a managed connection by the operator's own name, not its hashed alias", async () => {

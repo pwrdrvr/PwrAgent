@@ -78,6 +78,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   const [connections, setConnections] = useState<McpConnectionStatus[]>();
   const [error, setError] = useState<string>();
   const [busyId, setBusyId] = useState<string>();
+  const [reconnect, setReconnect] = useState<{ id: string; error?: string }>();
   const verification = useThreadMcpVerification(props);
   const bodyId = useId();
   const backendSupported = backendLoadsMcpConnections(props.backend);
@@ -124,13 +125,16 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   ): Promise<void> => {
     if (busy) return;
     setBusyId(busyKey);
+    setReconnect(reconnectConnectionId === undefined ? undefined : { id: reconnectConnectionId });
     setError(undefined);
     try {
       const next = update(props.selection);
       if (reconnectConnectionId === undefined) await props.onSelectionChange(next);
       else await props.onSelectionChange(next, reconnectConnectionId);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (reconnectConnectionId === undefined) setError(message);
+      else setReconnect({ id: reconnectConnectionId, error: message });
     } finally {
       setBusyId(undefined);
     }
@@ -273,6 +277,18 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                         {props.federationTarget
                           ? "Local command · runs on that machine"
                           : "Local command · runs on this computer"}
+                      </span>
+                    ) : null}
+                    {reconnect?.id === connection.id && checked ? (
+                      <span
+                        className="mcp-access-panel__detail"
+                        role={reconnect.error === undefined ? "status" : "alert"}
+                      >
+                        {reconnect.error !== undefined
+                          ? `Reconnect failed. ${reconnect.error}`
+                          : busyId === connection.id
+                            ? "Resetting thread session…"
+                            : "Session reset. Ask the agent to search for tools again to reconnect."}
                       </span>
                     ) : null}
                   </div>
