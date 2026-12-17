@@ -1,3 +1,4 @@
+import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
 import { deliverForge, forgeFingerprint, forgeInput, sameSelection, type ForgeDelivery } from "./forge-delivery";
 import { ForgeFeedback } from "./forge-feedback";
@@ -336,7 +337,7 @@ export class WorkflowService {
         return this.launch(engine.retry(run, actor, from), engine);
       }
       case "workflow_trigger":
-        return this.trigger(actor, workflowKey(args.slug), version, workflowObject(args.input ?? {}), undefined, args.setupRevision);
+        return this.trigger(actor, workflowKey(args.slug), version, workflowObject(args.input ?? {}), args.setupRevision);
     }
   };
 
@@ -396,28 +397,35 @@ export class WorkflowService {
       }
       await this.authorize(actor);
       settings = { ...settings, enabled: true, workflowSlug: match.slug };
-      const admit = input.canAdmit;
+      const admit = event.canAdmit;
       input = { ...input, canAdmit: async () => {
         await this.authorize(actor);
         return await admit() && !this.stopped && sameSelection(this.selected(event), match);
       } };
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
+    const unavailable = new Map<string, string[]>();
     return withConflictWorktree(input, tree => resolveConflict(this.store, actor, input, tree, settings, {
       render: async (name, vars) => {
-        const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, false);
+        const { service } = await this.host.promptTemplateOwner({
+          ...actor, transport: "mcp", ...(event ? { scriptProject: event.context.project } : {}),
+        }, false);
         return service.render(name, { vars });
       },
       ready: () => this.host.isResearchDecisionsReady(),
       model: async tier => {
+        const skipped: string[] = [];
         for (const candidate of new Set([backend, "codex" as const, "claude" as const])) {
           const catalog = await this.host.readBackendModelOptions(candidate).catch(() => undefined);
           const models = catalog?.models ?? [];
-          const cheap = /luna|haiku|mini|flash|nano/i;
           const strong = tier === "highRisk";
-          const selected = models.find(m => strong ? /opus|astra|pro\b/i.test(m.id) : cheap.test(m.id))
-            ?? models.find(m => cheap.test(m.id) !== strong) ?? models[0];
-          if (!selected) continue;
+          const selected = models.find(m => strong ? /opus|astra|pro\b/i.test(m.id) : isLightweightHelperModel(m.id))
+            ?? models.find(m => isLightweightHelperModel(m.id) !== strong) ?? models[0];
+          if (!selected) {
+            skipped.push(candidate + " has no available models");
+            continue;
+          }
+          unavailable.set(candidate + "/" + selected.id, skipped);
           const effort = strong ? "high" : "low";
           const efforts = selected.reasoningEfforts ?? catalog?.reasoningEfforts;
           return { backend: candidate, model: selected.id,
@@ -427,10 +435,11 @@ export class WorkflowService {
       },
       invoke: (args, signal) => this.host.callScriptTool(actor, "decisions_invoke", args, signal),
       notice: (id, text) => this.host.recordWorkflowCompletion(input, id, text),
-      turn: async (model, role, prompt, signal, accepted, selector) => {
+      turn: async (model, role, prompt, signal, accepted, selector, routed) => {
         const routing = { callerKind: "workflow", role, stepKind: role, selector, provenance: "forge",
           projectKey: "directory:" + input.cwd };
         const target = await this.host.turnRouting?.handoff(routing, model.backend, model) ?? model;
+        const skipped = unavailable.get(model.backend + "/" + model.model);
         const automationRunId = randomUUID();
         return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async () => {
           workflowCheck(await input.canAdmit(), "worker admission");
@@ -442,6 +451,7 @@ export class WorkflowService {
               routing,
             });
             const child = { backend: turn.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+            routed?.(turn.effectiveModel ?? { ...target, model: target.model ?? model.model }, skipped);
             accepted(child);
             return child;
           }, ({ notification }) => {
@@ -462,16 +472,14 @@ export class WorkflowService {
   }
 
   private trigger(actor: WorkflowActor, slug: string, version: number | undefined, input: WorkflowData,
-    retry?: WorkflowRun, expectedRevision?: unknown) {
+    expectedRevision?: unknown) {
     const engine = this.engine(actor);
     const graph = this.store.get(slug, version);
     workflowCheck(!graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_")),
       "merge stages require a live Forge incident");
-    const saved = retry ? undefined : this.store.setup.read(actor, slug, graph.version);
-    workflowCheck(expectedRevision === undefined || expectedRevision === saved?.revision, "setup conflict. Refresh before running.");
-    const run = engine.create(graph, input, actor, retry ? retry.frames[0]!.setup : saved?.values, {
-      source: retry ? "retry" : "manual", setupRevision: retry ? retry.setupRevision : saved?.revision, retryOf: retry?.id,
-    });
+    const saved = this.store.setup.read(actor, slug, graph.version);
+    workflowCheck(expectedRevision === undefined || expectedRevision === saved.revision, "setup conflict. Refresh before running.");
+    const run = engine.create(graph, input, actor, saved.values, { source: "manual", setupRevision: saved.revision });
     return this.launch(run, engine);
   }
 
@@ -569,7 +577,9 @@ export class WorkflowService {
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
-            const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, true);
+            const { service } = await this.host.promptTemplateOwner({
+              ...actor, transport: "mcp", ...(forge ? { scriptProject: forge.project } : {}),
+            }, true);
             const vars = Object.fromEntries(Object.entries(args).map(([key, value]) =>
               [key, ["string", "boolean", "number"].includes(typeof value) ? value as string | boolean | number : JSON.stringify(value)]));
             const prompt = await service.render(node.template, { vars });
@@ -601,12 +611,14 @@ export class WorkflowService {
                 routing,
               });
               const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+              const record = () => accepted(target, turn.effectiveModel);
               if (assigned) {
                 assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
-                  model: model.model, agentMode: "isolated", navigable: model.backend !== "codex" && model.backend !== "claude",
-                  status: "running", startedAt }, () => accepted(target));
+                  model: turn.effectiveModel?.model ?? model.model, agentMode: "isolated",
+                  navigable: model.backend !== "codex" && model.backend !== "claude",
+                  status: "running", startedAt }, record);
               } else {
-                accepted(target);
+                record();
               }
               child = target;
               return target;

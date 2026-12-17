@@ -1,3 +1,6 @@
+import { factoryPrompt } from "./factory-prompts";
+import { isSavedPromptName } from "./saved-prompts";
+import { parseTurnRouteContext } from "./turn-routing";
 import { validateSetupSchema, type WorkflowPin, type WorkflowSchema } from "./workflow-setup";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import { isAppServerBackendKind } from "./contracts/navigation";
@@ -113,13 +116,15 @@ function ports(raw: unknown, actionOnly = false): string[] {
       return n.ports.map(workflowKey);
     }
     case "agent_turn":
-      label(n.template);
+      workflowCheck(typeof n.template === "string" && (isSavedPromptName(n.template) || factoryPrompt(n.template)),
+        "prompt template name");
       if (n.target !== undefined) {
         fields("template", "target", "vars", "costUsd");
         workflowKey(workflowObject(n.target, ["agent"]).agent);
       } else {
         fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd", "selector", "serviceTier");
-        if (n.selector !== undefined) workflowKey(n.selector);
+        parseTurnRouteContext({ backend: n.backend, role: n.role,
+          ...(n.selector === undefined ? {} : { selector: n.selector }) });
         if (n.serviceTier !== undefined) label(n.serviceTier);
         workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
         for (const field of [n.model, n.reasoningEffort, n.role]) label(field);

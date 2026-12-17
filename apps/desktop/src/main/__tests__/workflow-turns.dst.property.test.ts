@@ -42,6 +42,7 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     admitTurn(_run, step, index) {
       const receipt = step.accounting![index]!;
       expect(receipt.units).toBe(0);
+      expect(receipt.requested).toMatchObject({ model: "test", effective: { backend: "codex", model: "routed" } });
       admissions.push(receipt.turn!.turnId);
     },
     get: () => graph,
@@ -96,7 +97,8 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
         for (let i = 0; i < noise; i++) emit("unrelated-" + i, "completed");
         if (scheduler) emit(automationRunId, outcome);
       });
-      return step({ headlessThreadId: "worker-" + index, turnId: String(index) }, "start response");
+      return step({ headlessThreadId: "worker-" + index, turnId: String(index),
+        effectiveModel: { backend: "codex", model: "routed" } }, "start response");
     },
   } as unknown as DesktopBackendRegistry;
   const service = new WorkflowService(host, async () => ({ state: "waiting" }), () => false,

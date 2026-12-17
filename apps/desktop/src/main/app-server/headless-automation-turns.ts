@@ -112,6 +112,7 @@ export class HeadlessAutomationTurns {
     queueEntryId: string;
     threadId: string;
     turnId: string;
+    effectiveModel?: { backend: AppServerBackendKind; model: string; reasoningEffort?: string };
   }> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
     const providerPolicy = evaluateDesktopProviderAutomationPolicy({
@@ -301,6 +302,11 @@ export class HeadlessAutomationTurns {
     return {
       backend: params.backend,
       headlessThreadId: turn.threadId,
+      // Use the final dispatch selection, including same-provider substitutions.
+      // Do not expose routed credentials or the rest of the launch settings.
+      ...(params.routing?.callerKind === "workflow" && modelSettings.model ? {
+        effectiveModel: { backend: params.backend, model: modelSettings.model, reasoningEffort: modelSettings.reasoningEffort },
+      } : {}),
       queueEntryId,
       threadId: params.agentThreadId,
       turnId: turn.turnId,

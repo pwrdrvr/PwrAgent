@@ -3,7 +3,6 @@ import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agent
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
-import { repositoryFromPr } from "../pr-status/forge-read-service";
 import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";

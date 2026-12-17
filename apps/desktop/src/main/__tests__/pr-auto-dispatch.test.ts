@@ -113,6 +113,7 @@ function createHarness(options: {
   busy?: boolean;
   workflow?: (input: MergeConflictDispatch) => Promise<string | null>;
   workflowEnabled?: () => boolean;
+  ciWorkflow?: ConstructorParameters<typeof PrAutoDispatchCoordinator>[0]["ciWorkflow"];
   gate?: boolean;
   isThreadEligible?: () => boolean;
   isThreadEligibleNow?: () => boolean;
@@ -148,6 +149,7 @@ function createHarness(options: {
   });
   const coordinator = new PrAutoDispatchCoordinator({
     store: options.targetStore ?? store,
+    ciWorkflow: options.ciWorkflow,
     ...(options.workflow ? {
       mergeConflictWorkflow: {
         enabled: options.workflowEnabled ?? (() => true),
@@ -2044,4 +2046,66 @@ it("supersedes scheduled CI with a conflict and rechecks winner and hands-off be
   expect(results).toEqual([true, false, false]);
   expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
   harness.coordinator.close();
+});
+
+describe("Forge CI workflow admission", () => {
+  it("consumes a bound failure once without sending the PR owner a repair turn", async () => {
+    const calls: string[] = [];
+    const harness = createHarness({
+      ciWorkflow: (owner, value) => async canAdmit => {
+        if (!await canAdmit()) return;
+        calls.push(owner.threadId + "/" + value.headSha);
+        return "CI workflow started";
+      },
+    });
+    try {
+      for (const head of ["a", "a", "c"]) {
+        const value = pr({ headSha: head.repeat(40) });
+        harness.setCurrentPr(value);
+        await observe(harness.coordinator, value);
+        await runCountdown();
+      }
+      expect(calls).toEqual(["thread-1/" + "a".repeat(40), "thread-1/" + "c".repeat(40)]);
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
+
+  it("rechecks ownership across asynchronous authorization", async () => {
+    let winner = true;
+    const decisions: boolean[] = [];
+    const harness = createHarness({
+      isCurrentWinner: () => winner,
+      ciWorkflow: () => async canAdmit => {
+        winner = false;
+        decisions.push(await canAdmit());
+        return undefined;
+      },
+    });
+    try {
+      await observe(harness.coordinator);
+      await runCountdown();
+      expect(decisions).toEqual([false]);
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
+
+  it("never schedules stale CI ahead of conflicting Git state", async () => {
+    const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+    const workflow = vi.fn(async () => "Resolved");
+    const ciWorkflow = vi.fn(() => async () => "CI workflow started");
+    const harness = createHarness({ currentPr, workflow, ciWorkflow });
+    try {
+      await observe(harness.coordinator, currentPr);
+      await runCountdown();
+      expect(workflow).toHaveBeenCalledOnce();
+      expect(ciWorkflow).not.toHaveBeenCalled();
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
 });
