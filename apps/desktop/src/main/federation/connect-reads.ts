@@ -3,6 +3,7 @@ import { Pwf3CollectionId as Id, WireErrorCode as E, wireRetryable } from "@pwra
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { connectOrigin, hostId } from "@pwragent/federation/connect";
+import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
@@ -13,6 +14,7 @@ import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
+import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
 
 // The phone has no general-purpose owner projection. Bind only the snapshot
@@ -81,8 +83,14 @@ function project(index: Inventory, seq: bigint) {
     if (projectLabel) row.set(20, projectLabel.slice(0, 100));
     if (thread.prs?.length) {
       row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
-        pr.provider, pr.org, pr.repo, pr.number, pr.title?.slice(0, 160), pr.checkState ?? pr.state,
-        pr.lifecycleState, pr.reviewState, pr.baseRefName, pr.headRefName, pr.mergeState, pr.headSha,
+        pr.provider, pr.org, pr.repo, pr.number, pr.title?.slice(0, 160),
+        pr.checksAllSkipped ? "skipped" : resolveCheckState(pr),
+        resolveLifecycleState(pr), pr.reviewState ?? (pr.state === "draft" ? "draft" : undefined),
+        pr.baseRefName, pr.headRefName, pr.mergeState, pr.headSha,
+        parsePullRequestReferenceUrl(pr.url)?.kind, pr.checksStillRunning,
+        pr.mergeQueue?.kind, pr.mergeQueue?.state, pr.mergeQueue?.removedReason,
+        pr.changedFiles, pr.additions, pr.deletions, pr.commitCount, pr.baseSha,
+        pr.allowedMergeMethods, pr.mergeQueue?.position,
       )));
       row.set(22, thread.prs.length);
     }

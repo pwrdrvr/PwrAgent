@@ -27,7 +27,8 @@ const local = {
   source: "codex", id: "a", title: "Local", updatedAt: 17, inbox: { inInbox: true },
   checkoutProject: { key: "/private/checkout", label: "Project" },
   prs: [{ provider: "gitlab.example.org", org: "group", repo: "repo", number: 42,
-    state: "passing", headSha: "abc", linkedDirectoryPaths: ["/private/checkout"] }],
+    url: "https://gitlab.example.org/group/repo/-/merge_requests/42",
+    state: "passing", checksAllSkipped: true, changedFiles: 0, headSha: "abc", linkedDirectoryPaths: ["/private/checkout"] }],
 } as NavigationThreadSummary;
 const foreign = { ...local, id: "b", federation: {} } as NavigationThreadSummary;
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
@@ -96,7 +97,8 @@ it("grants only local ownership and read scopes even to a native viewer requesti
     expect(row.get(19)).toBe(true);
     expect(row.get(20)).toBe("Project");
     expect(row.get(21)).toEqual([tuple("gitlab.example.org", "group", "repo", 42, undefined,
-      "passing", undefined, undefined, undefined, undefined, undefined, "abc")]);
+      "skipped", "open", undefined, undefined, undefined, undefined, "abc", "gitlab", undefined,
+      undefined, undefined, undefined, 0)]);
     for (const id of Object.values(Id)) {
       if (id !== Id.THREAD_LIST) expect(code(await f.call("navigation.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
     }

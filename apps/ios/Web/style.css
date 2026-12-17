@@ -82,3 +82,8 @@ footer, #tabs { background: var(--panel); padding: 8px 12px; border-top: 1px sol
 #watch { min-width: 44px; font-size: 1.4rem; }
 .star { color: var(--accent); }
 .thread small strong { color: var(--bright); font-weight: 550; }
+.facts { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+.facts div { padding: 10px 14px; }
+.facts div + div { border-top: 1px solid var(--line); }
+.facts small { margin: 0 0 4px; color: var(--muted); }
+.facts code { font-size: .83rem; }

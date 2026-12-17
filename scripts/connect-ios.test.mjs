@@ -32,7 +32,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function phone({ width = 3, multiple = false, local = new Map(), failVault = false } = {}) {
+async function phone({ width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   dom = new JSDOM(source("Web/index.html"));
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
@@ -72,6 +72,7 @@ async function phone({ width = 3, multiple = false, local = new Map(), failVault
         const row = tuple(id, undefined, undefined, "Thread " + id);
         row.set(17, "codex");
         row.set(18, "Review");
+        row.set(21, reviews);
         return row;
       });
       const next = String(cursor + 1);
@@ -222,4 +223,20 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
   second.main.querySelector(".thread").click();
   await second.tick();
   expect(document.querySelector("footer textarea").value).toBe("Keep on phone");
+});
+
+it("keeps queue, checks in progress, revision and known zero changes separate", async () => {
+  const pr = tuple("github.com", "group", "repo", 7, "Repair", "failing", "open",
+    "ready_for_review", "main", "fix", "mergeable", "0123456789", "github", true,
+    "merge_queue", "removed", "checks_failed", 0);
+  const { main } = await phone({ reviews: [pr] });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  expect(main.querySelectorAll(".review")).toHaveLength(1);
+  main.querySelector(".review").click();
+  expect(main.textContent).toContain("failing");
+  expect(main.textContent).toContain("still running");
+  expect(main.textContent).toContain("checks failed");
+  expect(main.textContent).toContain("0 files");
+  expect(main.textContent).toContain("0123456789");
+  expect(main.textContent).not.toContain("0 commits");
 });

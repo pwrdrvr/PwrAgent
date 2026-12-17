@@ -145,6 +145,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
           checkoutProject: { label: "Workspace", key: "workspace" },
           prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
+            url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
+            changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
             baseRefName: "main", headRefName: "checkout", state: "passing" }] },
         { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
           inbox: { inInbox: false }, updatedAt: Date.now(), summary: "The first 12 tests passed." },
@@ -341,7 +343,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         if (q("code")) notify("code/" + q("code").textContent);
         if (q(".review")) {
           q(".review").click();
-          if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios #16")
+          if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
             || !q("#main").textContent.includes("passing")) return notify("error/review");
           notify("review");
           return;

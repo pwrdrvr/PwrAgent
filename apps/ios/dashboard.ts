@@ -6,7 +6,8 @@ export type Thread = { id: string; backend: string; title: string };
 export type Review = {
   provider: string; org: string; repo: string; number: number; title: string;
   checks: string; lifecycle: string; review: string; base: string; head: string;
-  merge: string; sha: string;
+  merge: string; sha: string; kind: string; running: boolean; queue: string; queueState: string;
+  changes: string; baseSha: string; methods?: string;
 };
 
 export const groups = ["Needs you", "Running", "To review", "Other"] as const;
@@ -27,10 +28,18 @@ type Value = Parameters<typeof fields>[0];
 function review(value: Value): Review {
   const row = fields(value);
   const text = (field: number) => String(row.get(field) ?? "");
+  const count = (field: number, label: string) => row.has(field)
+    ? text(field) + " " + label + (row.get(field) === 1 ? "" : "s") : "";
+  const methods = row.get(23);
+  const queue = [text(15), text(16), text(17), row.has(24) ? "Position " + text(24) : ""];
   return {
     provider: text(1), org: text(2), repo: text(3), number: Number(row.get(4)), title: text(5),
     checks: text(6), lifecycle: text(7), review: text(8), base: text(9), head: text(10),
-    merge: text(11), sha: text(12),
+    merge: text(11), sha: text(12), kind: text(13), running: row.get(14) === true,
+    queueState: text(16), queue: queue.filter(Boolean).join(" · ").replaceAll("_", " "),
+    changes: [count(18, "file"), count(21, "commit"), row.has(19) ? "+" + text(19) : "",
+      row.has(20) ? "−" + text(20) : ""].filter(Boolean).join(" · "),
+    baseSha: text(22), methods: Array.isArray(methods) ? methods.join(", ") || "None" : undefined,
   };
 }
 

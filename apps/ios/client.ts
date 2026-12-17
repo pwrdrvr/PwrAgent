@@ -300,7 +300,9 @@ function home() {
       const seen = new Set<string>();
       for (const item of visible) {
         for (const pr of item.reviews) {
-          if (scope !== "All" && pr.checks !== "failing" && pr.merge !== "conflicting") continue;
+          const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
+            || pr.queueState === "removed" || pr.queueState === "unmergeable";
+          if (scope !== "All" && (!needsAction || pr.lifecycle === "closed" || pr.lifecycle === "merged")) continue;
           const key = JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]);
           if (seen.has(key)) continue;
           seen.add(key);
@@ -373,22 +375,45 @@ function workButton(item: Work, label: string) {
 }
 
 function repository(pr: Review) {
-  return pr.provider + "/" + pr.org + "/" + pr.repo + " #" + pr.number;
+  const prefix = pr.kind === "gitlab" ? " !" : " #";
+  return pr.provider + "/" + pr.org + "/" + pr.repo + prefix + pr.number;
+}
+
+function checks(pr: Review) {
+  const result = pr.checks === "skipped" ? "All checks skipped" : pr.checks || "Unknown";
+  return result + (pr.running ? " · Checks still running" : "");
 }
 
 function reviewStatus(pr: Review) {
-  return [pr.lifecycle, pr.review?.replaceAll("_", " "), pr.merge, "Checks · " + pr.checks].filter(Boolean).join(" · ");
+  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.merge, "Checks · " + checks(pr), pr.queue]
+    .filter(Boolean).join(" · ");
 }
 
 function reviewDetail(item: Work, pr: Review, owner: Owner) {
   begin("Review", home);
+  rejoin = home;
+  back.textContent = "‹ Reviews";
   status.textContent = item.host.label + " · Snapshot " + new Date(owner.updated!).toLocaleString();
-  content.append(element("h1", pr.title || item.title), element("p", repository(pr)),
-    element("p", reviewStatus(pr)));
-  if (pr.head && pr.base) content.append(element("p", pr.head + " → " + pr.base));
-  if (pr.sha) content.append(element("code", pr.sha));
-  content.append(button("Open thread · " + item.title, () => connect(item.host,
-    { id: item.id, title: item.title, backend: item.backend }), "notice"));
+  const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
+  const summary = element("section", "", "facts");
+  const add = (label: string, value: string | undefined, mono = false) => {
+    if (!value) return;
+    const field = element("div", "");
+    field.append(element("small", label), element(mono ? "code" : "span", value));
+    summary.append(field);
+  };
+  add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
+  add("Checks", checks(pr));
+  add("Changes", pr.changes);
+  add("Head", [pr.head, pr.sha].filter(Boolean).join(" · "), true);
+  add("Base", [pr.base, pr.baseSha].filter(Boolean).join(" · "), true);
+  add("Mergeability", pr.merge);
+  add("Queue", pr.queue);
+  add("Repository merge methods", pr.methods);
+  content.append(element("h2", kind), element("h1", pr.title || item.title),
+    element("p", repository(pr)), summary, element("h2", "Thread"),
+    button(item.title + " ›", () => connect(item.host,
+      { id: item.id, title: item.title, backend: item.backend }), "notice"));
 }
 
 async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
