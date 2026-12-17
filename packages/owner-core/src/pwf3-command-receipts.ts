@@ -1,0 +1,224 @@
+import {
+  DURABLE_TURN_REQUEST_RETENTION_MS, durableFederationCallerScope,
+} from "@pwragent/shared/contracts/durable-turn-requests";
+import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import {
+  commandSchemas, dispatchHashInput, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import type { DurableRequestReceipt } from "./durable-turn-request-storage";
+
+export interface CommandCaller {
+  authenticatedOrigin: string;
+  callerNamespace?: string;
+}
+
+export interface CommandWork {
+  key: string;
+  workId: string;
+  queueEntryId?: string;
+}
+
+export type CommandProgress<R = Receipt["result"]> = { result?: R } & (
+  | { state: "dispatched" | "uncertain" }
+  | { state: "completed"; outcome: NonNullable<Receipt["outcome"]> }
+);
+
+export interface StoredCommand {
+  receipt: Receipt;
+  workId: string;
+}
+
+// Serialize across owner processes, including the pre-cutover inbox. Commit
+// work ID, receipt and command-topic append together before returning. Never
+// persist the command body. snapshot() reads the current log (even after an
+// epoch change), advance() reserves the cursor for the write in this transaction.
+export interface CommandReceiptStore {
+  transaction<T>(run: () => T): T;
+  read(key: string): StoredCommand | undefined;
+  readLegacy(scope: string, requestId: string): DurableRequestReceipt | undefined;
+  snapshot(key: string): ReplayCursor;
+  advance(key: string): ReplayCursor;
+  write(key: string, record: StoredCommand): void;
+  pruneExpired(nowMs: bigint): void;
+}
+
+type Encode = (value: DetCbor) => Uint8Array;
+
+export async function commandHash(request: Dispatch, encode: Encode) {
+  const bytes = encode(dispatchHashInput(request));
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)));
+}
+
+function equal(a: Uint8Array, b: Uint8Array) {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+export class CommandError extends Error {
+  constructor(readonly code: E) {
+    super("Command receipt unavailable");
+  }
+}
+
+function legacyReceipt(row: DurableRequestReceipt, snapshot: ReplayCursor): Receipt {
+  if (!/^[0-9a-f]{64}$/.test(row.payloadHash)) throw new CommandError(E.ERR_STORAGE_IO);
+  const turnId = row.result && "turnId" in row.result && row.result.turnId;
+  return {
+    tag: "operation" in row ? "turn.steer" : "turn.start",
+    owner: row.ownerInstanceId, requestId: row.id,
+    target: { threadId: row.threadId, backend: row.backend },
+    payloadHash: Uint8Array.from(row.payloadHash.match(/../g)!, pair => parseInt(pair, 16)),
+    state: row.state, acceptedAtMs: BigInt(row.acceptedAt), updatedAtMs: BigInt(row.updatedAt),
+    expiresAtMs: BigInt(row.expiresAt), queueEntryId: row.queueEntryId, snapshot,
+    ...(turnId ? { result: { turnId } } : {}),
+    ...(row.outcome ? { outcome: row.outcome } : {}),
+  };
+}
+
+type Command = Dispatch | Lookup;
+type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
+
+export class CommandReceipts {
+  private readonly pending = new Map<string, { request: Dispatch; result: Promise<Receipt> }>();
+
+  constructor(private readonly owner: string, private readonly store: CommandReceiptStore,
+    private readonly encode: Encode, private readonly now: () => number = Date.now) {}
+
+  private identity(caller: CommandCaller, request: Command) {
+    const { authenticatedOrigin, callerNamespace } = caller;
+    if (!authenticatedOrigin || request.owner !== this.owner || request.callerScope !== callerNamespace
+      || ("owner" in request.target && request.target.owner !== this.owner)) {
+      throw new CommandError(E.ERR_SCOPE_DENIED);
+    }
+    const scope = durableFederationCallerScope(authenticatedOrigin, callerNamespace);
+    return { scope, key: JSON.stringify([this.owner, scope, request.requestId]) };
+  }
+
+  private match(request: Command, prior: Receipt | Dispatch) {
+    const target = commandSchemas(request.tag).lookup;
+    const bytes = (value: Command | Receipt) => this.encode(encodeValue(target, {
+      tag: request.tag, owner: value.owner, requestId: value.requestId, target: value.target,
+    }));
+    if (prior.tag !== request.tag || !equal(bytes(request), bytes(prior))
+      || ("payloadHash" in request && !equal(request.payloadHash, prior.payloadHash))) {
+      throw new CommandError(E.ERR_CONFLICT);
+    }
+  }
+
+  private existing(key: string, scope: string, request: Command, now: bigint) {
+    const saved = this.store.read(key);
+    if (saved && saved.receipt.expiresAtMs > now) {
+      this.match(request, saved.receipt);
+      return { ...saved.receipt, snapshot: this.store.snapshot(key) };
+    }
+    // Start and steer had separate ID spaces. Preserve both lookups even
+    // when both rows exist, and fence every other command from either ID.
+    const steer = JSON.stringify(["steerTurn", scope]);
+    for (const old of request.tag === "turn.steer" ? [steer, scope] : [scope, steer]) {
+      const row = this.store.readLegacy(old, request.requestId);
+      if (!row || BigInt(row.expiresAt) <= now) continue;
+      const receipt = legacyReceipt(row, this.store.snapshot(key));
+      this.match(request, receipt);
+      return receipt;
+    }
+  }
+
+  lookup(caller: CommandCaller, request: Lookup): Receipt {
+    const { key, scope } = this.identity(caller, request);
+    return this.store.transaction(() => {
+      const receipt = this.existing(key, scope, request, BigInt(this.now()));
+      if (!receipt) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
+      return receipt;
+    });
+  }
+
+  async dispatch(caller: CommandCaller, input: Dispatch, run: Run): Promise<Receipt> {
+    const request = structuredClone(input);
+    const { key, scope } = this.identity(caller, request);
+    const hash = await commandHash(request, this.encode);
+    const flight = this.pending.get(key);
+    if (flight) {
+      this.match(request, flight.request);
+      if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
+      return flight.result;
+    }
+    const admission = this.store.transaction(() => {
+      const now = BigInt(this.now());
+      const prior = this.existing(key, scope, request, now);
+      if (prior) {
+        // A legacy digest describes the old wire input. It may only replay
+        // an existing receipt, never authorize a new native execution.
+        if (!equal(hash, request.payloadHash) && this.store.read(key)) throw new CommandError(E.ERR_CONFLICT);
+        return { prior };
+      }
+      if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_INVALID_REQUEST);
+      const expiresAtMs = request.createdAtMs + BigInt(DURABLE_TURN_REQUEST_RETENTION_MS);
+      if (expiresAtMs <= now) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
+      this.store.pruneExpired(now);
+      const workId = crypto.randomUUID();
+      const queued = request.tag === "turn.queue" || request.tag === "turn.start" || request.tag === "turn.steer";
+      const work: CommandWork = { key, workId, ...(queued ? { queueEntryId: workId } : {}) };
+      const { tag, target, owner, requestId } = request;
+      this.save(work, {
+        tag, target, owner, requestId, payloadHash: hash, state: "accepted",
+        acceptedAtMs: now, updatedAtMs: now, expiresAtMs,
+        ...(queued ? { queueEntryId: workId } : {}),
+        snapshot: this.store.advance(key),
+      } as Receipt);
+      return { work };
+    });
+    if (admission.prior) return admission.prior;
+    const result = Promise.resolve().then(() => this.execute(admission.work, request, run));
+    this.pending.set(key, { request, result });
+    try {
+      return await result;
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
+  private save(work: CommandWork, receipt: Receipt) {
+    encodeValue(commandSchemas(receipt.tag).receipt, receipt);
+    this.store.write(work.key, { receipt, workId: work.workId });
+    return receipt;
+  }
+
+  private async execute(work: CommandWork, request: Dispatch, run: Run) {
+    this.transition(work, { state: "dispatching" });
+    let progress: CommandProgress;
+    try {
+      progress = await run({ ...work }, structuredClone(request));
+    } catch {
+      progress = { state: "uncertain" };
+    }
+    return this.update(work, progress);
+  }
+
+  // Queue workers may finish before the dispatch callback returns. A late
+  // acknowledgment must never replace a terminal result or a newer work ID.
+  update(work: CommandWork, progress: CommandProgress) {
+    return this.transition(work, progress);
+  }
+
+  private transition(work: CommandWork, progress: CommandProgress | { state: "dispatching" }) {
+    return this.store.transaction(() => {
+      const saved = this.store.read(work.key);
+      const now = BigInt(this.now());
+      if (!saved || saved.workId !== work.workId || saved.receipt.expiresAtMs <= now) {
+        throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
+      }
+      const prior = saved.receipt;
+      if (prior.state === "completed" || prior.state === progress.state
+        || (prior.state === "dispatched" && progress.state !== "completed")) {
+        return { ...prior, snapshot: this.store.snapshot(work.key) };
+      }
+      return this.save(work, {
+        ...prior, state: progress.state,
+        ...("result" in progress && progress.result !== undefined ? { result: progress.result } : {}),
+        ...(progress.state === "completed" ? { outcome: progress.outcome } : {}),
+        updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
+        snapshot: this.store.advance(work.key),
+      } as Receipt);
+    });
+  }
+}

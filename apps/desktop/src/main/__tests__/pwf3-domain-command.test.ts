@@ -1,0 +1,163 @@
+import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { body, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { CommandReceiptStore, StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { commands, PeerRole, queries, type Dispatch, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
+import {
+  commandHandlers, DomainDispatcher, queryHandlers, type OwnerCommands, type OwnerQueries,
+} from "../app-server/pwf3-domain-dispatch";
+import { DomainCommandRpc, type DomainServer } from "../federation/pwf3-domain-command-rpc";
+
+it("binds every registered Q and D to an explicit typed owner service", () => {
+  for (const [registry, handlers] of [[queries, queryHandlers], [commands, commandHandlers]] as const) {
+    expect(Object.keys(handlers).sort()).toEqual(Object.keys(registry).sort());
+    for (const tag of Object.keys(registry)) expect(Reflect.get(handlers, tag), tag).toBeTypeOf("function");
+  }
+});
+
+function identity(id: string) {
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
+  return { id, key, scopes: 8191n, sign: (bytes: Uint8Array) => sign(null, bytes, privateKey) };
+}
+
+async function connect(from: string, server: DomainServer, scopes = 8191n) {
+  const a = identity(from);
+  const b = identity(server.local);
+  const ready = Promise.withResolvers<void>();
+  const options = { features: 0x1a8n, profiles: new Map([[1, 1], [2, 2]]), scopes, now: Date.now };
+  const methods: string[] = [];
+  const paths: unknown[] = [];
+  const port = (remote: () => Session) => ({
+    pause() {}, resume() {}, close() {},
+    write(bytes: Buffer, done: () => void) {
+      queueMicrotask(() => { remote().receive(bytes); done(); });
+    },
+  });
+  let drop = false;
+  const receiving: Session = new Session(port(() => sending), {
+    ...options, identity: b, pins: () => [a],
+    async handle(frame, signal) {
+      const envelope = body(frame.payload);
+      methods.push(String(envelope.get(1)));
+      paths.push(envelope.get(5));
+      await inbound.handle(frame, signal, server);
+    },
+  });
+  const sending: Session = new Session(port(() => receiving), {
+    ...options, identity: a, pins: () => [b], ready: () => ready.resolve(),
+    async handle(frame, signal) {
+      if (drop) {
+        drop = false;
+        rpc.close();
+      } else await rpc.handle(frame, signal, { local: from, authenticate: () => undefined });
+    },
+  }, b);
+  let id = 0;
+  const rpc = new DomainCommandRpc(sending, () => ++id);
+  const inbound = new DomainCommandRpc(receiving, () => ++id);
+  onTestFinished(() => { rpc.close(); inbound.close(); sending.close(); receiving.close(); });
+  await ready.promise;
+  return { rpc, paths, methods, dropNext() { drop = true; } };
+}
+
+const target = { threadId: "t", backend: "codex" };
+const query = { tag: "turn.active", selector: target } as const;
+const callerScope = "phone:device-key";
+const lookup = { tag: "turn.queue", owner: "owner", requestId: "id", target, callerScope } satisfies Lookup;
+const signal = new AbortController().signal;
+const route = { target: "owner", path: ["viewer"], effectiveScopeMask: 7n };
+
+function request(): Dispatch {
+  // §8.6, explicit numeric keys independent of dispatchHashInput.
+  const wire = tuple("turn.queue", "owner", undefined, undefined, undefined, tuple("t", "codex"), tuple("go"));
+  const payloadHash = createHash("sha256").update(encodeCbor(wire)).digest();
+  return { ...lookup, typedInput: { input: "go" }, payloadHash, createdAtMs: BigInt(Date.now()) };
+}
+
+function host() {
+  let seq = 8n;
+  const records = new Map<string, StoredCommand>();
+  const store: CommandReceiptStore = {
+    transaction: run => run(), read: key => records.get(key), readLegacy: () => undefined,
+    snapshot: () => ({ epoch: 7n, seq }), advance: () => ({ epoch: 7n, seq: ++seq }),
+    write: (key, value) => { records.set(key, value); }, pruneExpired() {},
+  };
+  const turnActive = vi.fn<OwnerQueries["turnActive"]>(async () => ({ turnId: "running" }));
+  const turnQueue = vi.fn<OwnerCommands["turnQueue"]>(async (_target, _input, _context, work) => ({
+    state: "dispatched", result: { queueEntryId: work.queueEntryId! },
+  }));
+  const owner = new DomainDispatcher("owner", store, { turnActive } as unknown as OwnerQueries,
+    { turnQueue } as unknown as OwnerCommands);
+  const policy = { grants: 8191n, role: PeerRole.client as PeerRole };
+  const server: DomainServer = {
+    local: "owner", owner,
+    authenticate: () => ({ ...policy, authenticatedOrigin: "viewer", callerNamespace: callerScope }),
+  };
+  return { server, turnActive, turnQueue, policy };
+}
+
+it.each([false, true])("uses only native Lane 2 and preserves owner identity (routed=%s)", async routed => {
+  const { server, turnActive, turnQueue } = host();
+  const last = await connect(routed ? "gateway" : "viewer", server);
+  const first = routed ? await connect("viewer", { ...server, local: "gateway", next: () => last.rpc }) : last;
+  const hop = routed ? route : undefined;
+  expect(await first.rpc.read(query, 3000, signal, hop)).toEqual({ ok: true, value: { turnId: "running" } });
+  const accepted = await first.rpc.dispatch(request(), 3000, signal, hop);
+  expect(accepted).toMatchObject({ ok: true, value: {
+    requestId: "id", state: "dispatched", snapshot: { epoch: 7n, seq: 11n },
+  } });
+  expect(await first.rpc.receipt(lookup, 3000, signal, hop)).toEqual(accepted);
+  expect(turnActive).toHaveBeenCalledTimes(1);
+  expect(turnQueue).toHaveBeenCalledExactlyOnceWith(target, { input: "go" }, expect.objectContaining({
+    authenticatedOrigin: "viewer", callerNamespace: callerScope, grants: routed ? 7n : 8191n,
+  }), expect.objectContaining({ queueEntryId: expect.any(String) }));
+  for (const link of [first, last]) expect(link.methods).toEqual(["domain.read", "command.dispatch", "command.receipt"]);
+  expect(last.paths).toEqual(Array(3).fill(routed ? tuple("owner", ["viewer", "gateway"], 7) : undefined));
+});
+
+it("recovers a lost dispatch reply by receipt over a new path without resubmitting", async () => {
+  const { server, turnQueue } = host();
+  const direct = await connect("viewer", server);
+  direct.dropNext();
+  expect(await direct.rpc.dispatch(request(), 3000, signal)).toMatchObject({
+    ok: false, error: { code: E.ERR_PEER_DISCONNECTED, retryable: true },
+  });
+  const last = await connect("gateway", server);
+  const relay = await connect("viewer", { ...server, local: "gateway", next: () => last.rpc });
+  expect(await relay.rpc.receipt(lookup, 3000, signal, route)).toMatchObject({ ok: true, value: { state: "dispatched" } });
+  expect(turnQueue).toHaveBeenCalledTimes(1);
+  expect([...direct.methods, ...relay.methods, ...last.methods]).toEqual(["command.dispatch", "command.receipt", "command.receipt"]);
+});
+
+it("rejects spoofed origins, delegated callers, missing grants and disallowed roles", async () => {
+  const { server, turnQueue, policy } = host();
+  const { rpc } = await connect("viewer", server);
+  const denied = { ok: false, error: { code: E.ERR_SCOPE_DENIED } };
+  expect(await rpc.dispatch({ ...request(), callerScope: "phone:device-other" }, 3000, signal)).toMatchObject(denied);
+  expect(await rpc.dispatch(request(), 3000, signal, { ...route, path: ["other", "viewer"] })).toMatchObject(denied);
+  for (const role of Object.values(PeerRole)) {
+    policy.role = role;
+    for (let mask = 0; mask <= 7; mask++) {
+      policy.grants = BigInt(mask);
+      const result = await rpc.receipt(lookup, 3000, signal);
+      const allowed = role !== PeerRole.gateway && mask === 7;
+      expect(result).toMatchObject({ ok: false, error: { code: allowed ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_SCOPE_DENIED } });
+    }
+  }
+  expect(turnQueue).not.toHaveBeenCalled();
+});
+
+it("narrows grants on the outgoing hop and never serves the gateway inventory", async () => {
+  const { server, turnActive, turnQueue } = host();
+  const last = await connect("gateway", server, 3n);
+  const first = await connect("viewer", { ...server, local: "gateway", next: () => last.rpc });
+  expect(await first.rpc.dispatch(request(), 3000, signal, route)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+  expect(await first.rpc.read(query, 3000, signal, route)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+  expect(last.methods).toEqual([]);
+  expect(turnQueue).not.toHaveBeenCalled();
+  expect(turnActive).not.toHaveBeenCalled();
+});
