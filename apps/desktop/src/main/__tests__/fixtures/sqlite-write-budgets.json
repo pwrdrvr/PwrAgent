@@ -1,4 +1,5 @@
 {
+  "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "workflow-forge-duplicate": {"commits": 0, "note": "Reject duplicate and unauthorized Forge deliveries", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-forge-admission": {"commits": 3, "note": "Admit once and complete one Forge script step", "observedWalBytes": 65920, "rowsChanged": 7, "statements": 7},
   "workflow-forge-remove": {"commits": 1, "note": "Reset one active Forge binding and release its scope", "observedWalBytes": 16480, "rowsChanged": 3, "statements": 3},
@@ -9,7 +10,6 @@
   "workflow-retry-step": {"commits": 4, "note": "Resume nested approval, consume child output and exit", "observedWalBytes": 82400, "rowsChanged": 13, "statements": 13},
   "workflow-child-cancelled": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
   "workflow-child-failed": {"commits": 3, "note": "Dispatch, admit child and close step with accounting", "observedWalBytes": 41200, "rowsChanged": 5, "statements": 5},
-  "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "workflow-setup-reset": {"commits": 1, "note": "Remove overrides and binding", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "workflow-completion-match": {"commits": 3, "note": "Consume one completion with initial checkpoint", "observedWalBytes": 61800, "rowsChanged": 6, "statements": 6},
   "workflow-scheduled-match": {"commits": 3, "note": "Claim one window with initial run checkpoint", "observedWalBytes": 61832, "rowsChanged": 6, "statements": 6},
