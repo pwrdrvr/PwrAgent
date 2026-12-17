@@ -53,7 +53,8 @@ export function layoutWorkflow(graph: WorkflowGraph) {
   return { nodes, edges, height, exitLeft, width: exitLeft + 212 };
 }
 
-export function WorkflowInspector({ graph, steps = [] }: {
+export function WorkflowInspector({ graph, steps = [], editNode }: {
+  editNode?: (id: string) => void;
   graph: WorkflowGraph; steps?: WorkflowReceipt["steps"];
 }) {
   const marker = useId();
@@ -144,6 +145,7 @@ export function WorkflowInspector({ graph, steps = [] }: {
         </div>)}
         {visits.map(step => <p key={step.seq}>#{step.seq} {step.status} · {step.port ?? "No port"}
           {step.recovered ? " · " + step.recovered + " failures collected" : ""}</p>)}
+        {editNode && <button type="button" onClick={() => editNode(selected.node.id)}>Edit {selected.node.id}</button>}
         <h4>Definition</h4>
         <dl>{Object.entries(selected.node).filter(([key]) => !["id", "type", "timeoutMs"].includes(key))
           .map(([key, value]) => <div key={key}><dt>{key}</dt>

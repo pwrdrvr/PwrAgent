@@ -68,6 +68,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
   const mergeBranches = draft.mergeBranches ?? [];
   /** The hands-off add row holds a rule not yet added to the list. */
   const [handsOffPending, setHandsOffPending] = useState(false);
+  const unsaved = handsOffPending || !!branchInput || JSON.stringify(stored) !== JSON.stringify(draft);
   const heldCount = useHeldWakeupCount(stored.paused ? props.listHeldWakeups : undefined);
   const dialogRef = useModalDialog<HTMLElement>({
     // A save in flight cannot be called back, so the dialog waits for it.
@@ -191,10 +192,10 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
         {props.onOpenWorkflows && (
           <div className="forge-automation-dialog__group">
             <button className="button button--secondary" type="button"
-              disabled={busy || handsOffPending || !!branchInput || JSON.stringify(stored) !== JSON.stringify(draft)}
+              disabled={busy || unsaved}
               onClick={props.onOpenWorkflows}>Open workflows</button>
             <p className="forge-automation-dialog__hint">
-              {handsOffPending || branchInput || JSON.stringify(stored) !== JSON.stringify(draft)
+              {unsaved
                 ? "Save or undo changes before opening workflows."
                 : "Choose a pull request template and set its scope for this project."}
             </p>

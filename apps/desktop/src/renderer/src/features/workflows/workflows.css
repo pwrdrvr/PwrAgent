@@ -111,3 +111,14 @@
 .wf .wf-field > * { min-width: 0; }
 .wf .wf-tools > * { max-width: 100%; }
 .wf .wf-tools button { overflow-wrap: anywhere; }
+
+.wf-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; font-size: 12px; }
+.wf-meta strong { color: var(--text-primary); }
+.wf-library code { color: var(--text-secondary); font: 12px var(--font-mono); margin-bottom: 4px; }
+.wf-form .wf-field { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(64px, auto); }
+.wf-form .wf-field textarea { margin: 0; font-family: var(--font-editor); font-size: var(--editor-text-size); font-weight: var(--editor-font-weight); }
+.wf-form .wf-field small, .wf-preview small { white-space: pre-wrap; }
+.wf-form .wf-route { grid-template-columns: 1fr 1fr 1fr; }
+@container (max-width: 480px) {
+  .wf-form .wf-field, .wf-form .wf-route { grid-template-columns: minmax(0, 1fr); }
+}

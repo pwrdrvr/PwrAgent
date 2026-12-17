@@ -19,6 +19,7 @@ import type {
   AutomationReplayUnsupportedReason,
   ListAutomationReplayCandidatesResponse,
 } from "@pwragent/shared/contracts/automations";
+import type { WorkflowDesktopRequest } from "@pwragent/shared/workflow-setup";
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
@@ -52,7 +53,8 @@ import { BrandLockup } from "../chrome/BrandLockup";
 
 type AutomationsScreenProps = {
   workflowTarget?: { project?: string };
-  onOpenPrompts?: () => void;
+  onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
+  onOpenWorkflowAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   desktopApi?: DesktopApi;
   onClose: () => void;
   onOpenMessagingActivity?: (platform?: MessagingChannelKind) => void;
@@ -230,7 +232,8 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
 
         {workflows && props.desktopApi?.workflow
           ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
-            directories={props.directories} project={props.workflowTarget?.project} onOpenPrompts={props.onOpenPrompts} />
+            directories={props.directories} project={props.workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
+            onOpenAgent={props.onOpenWorkflowAgent} />
           : <div className="automations-content" ref={contentRef}>
           <div className="automations-toolbar">
             <div>

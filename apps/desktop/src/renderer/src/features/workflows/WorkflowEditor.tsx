@@ -16,6 +16,17 @@ function parts(graph: WorkflowGraph) {
   ]);
 }
 
+function fieldChanges(previous: unknown, current: unknown) {
+  if (!previous || typeof previous !== "object" || !current || typeof current !== "object") return [];
+  const left = new Map(Object.entries(previous));
+  const right = new Map(Object.entries(current));
+  return [...new Set([...left.keys(), ...right.keys()])].flatMap(name => {
+    const from = JSON.stringify(left.get(name));
+    const to = JSON.stringify(right.get(name));
+    return from === to ? [] : [{ name, from, to }];
+  });
+}
+
 export function WorkflowChanges({ before, after }: { before: WorkflowGraph; after: WorkflowGraph }) {
   const left = parts(before);
   const right = parts(after);
@@ -25,10 +36,15 @@ export function WorkflowChanges({ before, after }: { before: WorkflowGraph; afte
     <h3>v{before.version} → v{after.version} · {changes.length ? "Changes" : "No changes"}</h3>
     {changes.map(key => <details key={key}>
       <summary>{key} · {!left.has(key) ? "Added" : !right.has(key) ? "Removed" : "Changed"}</summary>
-      <div className="wf-compare">
-        <pre>{JSON.stringify(left.get(key), null, 2) ?? "—"}</pre>
-        <pre>{JSON.stringify(right.get(key), null, 2) ?? "—"}</pre>
-      </div>
+      {fieldChanges(left.get(key), right.get(key)).map(({ name, from, to }) =>
+        <p key={name}><strong>{name}</strong> · <code>{from ?? "—"}</code> → <code>{to ?? "—"}</code></p>)}
+      <details>
+        <summary>Compare definitions</summary>
+        <div className="wf-compare">
+          <pre>{JSON.stringify(left.get(key), null, 2) ?? "—"}</pre>
+          <pre>{JSON.stringify(right.get(key), null, 2) ?? "—"}</pre>
+        </div>
+      </details>
     </details>)}
   </>;
 }
@@ -39,8 +55,8 @@ function RouteEditor({ edge, graph, change }: {
   const { from, port } = edge;
   const targets = graph.nodes.slice(1).map(node => ({ label: node.id, value: node.id }));
   const mustExit = graph.nodes.some(node => node.id === from && node.type === "approval" && port === "rejected");
-  return <div className="wf-field">
-    <strong>{port}</strong>
+  return <div className="wf-field wf-route">
+    <strong>{port}{mustExit && <small>Approval rejections must exit.</small>}</strong>
     <Select aria-label={"Destination " + port} value={edge.to ?? ""} disabled={mustExit}
       options={[{ label: "Exit", value: "" }, ...targets]}
       onChange={to => change(to ? { from, port, to } : { from, port, exit: port })} />
@@ -49,27 +65,37 @@ function RouteEditor({ edge, graph, change }: {
   </div>;
 }
 
+const nodeLabels: Record<string, string> = {
+  timeoutMs: "Timeout (ms)", costUsd: "Estimated cost (USD)", role: "Role", reasoningEffort: "Reasoning effort",
+  model: "Model", selector: "Model selector", template: "Prompt template", message: "Approval message", delayMs: "Delay (ms)",
+  concurrency: "Parallel tasks", items: "Items path", path: "Result path", version: "Child version",
+  prUrl: "Pull request URL", headSha: "Head SHA", baseRefName: "Base branch", turnId: "Turn ID",
+};
+
 function NodeFields({ node, change }: { node: WorkflowNode; change: (node: WorkflowNode) => void }) {
   return <>
     {Object.entries(node).filter(([key, value]) =>
-      !["id", "type"].includes(key) && (typeof value === "string" || typeof value === "number")).map(([key, value]) => {
-      const label = key === "timeoutMs" ? "Timeout (ms)" : key;
+      Object.hasOwn(nodeLabels, key) && (typeof value === "string" || typeof value === "number")).map(([key, value]) => {
+      const label = nodeLabels[key];
       const numeric = typeof value === "number";
       return <label className="wf-field" key={key}>
         <strong>{label}</strong>
-        <input type={numeric ? "number" : "text"} value={value} step="any"
-          onChange={event => change({ ...node, [key]: numeric ? Number(event.target.value) : event.target.value })} />
+        {key === "message" || key === "template"
+          ? <textarea rows={3} value={String(value)} onChange={event => change({ ...node, [key]: event.target.value })} />
+          : <input type={numeric ? "number" : "text"} value={Number.isNaN(value) ? "" : value} step="any"
+            onChange={event => change({ ...node, [key]: numeric ? event.target.valueAsNumber : event.target.value })} />}
       </label>;
     })}
   </>;
 }
 
-export function WorkflowEditor({ graph, busy, cancel, publish }: {
+export function WorkflowEditor({ graph, initialNode, busy, cancel, publish }: {
+  initialNode: string;
   graph: WorkflowGraph; busy: boolean; cancel: () => void;
   publish: (operation: "workflow_upsert" | "workflow_patch_node", args: WorkflowValues) => Promise<void>;
 }) {
   const [working, setWorking] = useState(graph);
-  const [index, select] = useState(0);
+  const [index, select] = useState(() => Math.max(0, graph.nodes.findIndex(node => node.id === initialNode)));
   const [json, setJson] = useState<string>();
   const node = working.nodes[index]!;
   let candidate: WorkflowGraph | undefined;

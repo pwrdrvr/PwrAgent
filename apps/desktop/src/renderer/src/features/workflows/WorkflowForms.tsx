@@ -16,15 +16,26 @@ type FormProps = {
   busy: boolean;
 };
 
-function Field({ field, value, change, disabled }: { disabled?: boolean; field: WorkflowField; value: unknown; change: (value: unknown) => void }) {
+function Field({ field, value, change, disabled, multiline }: {
+  multiline?: boolean;
+  disabled?: boolean;
+  field: WorkflowField;
+  value: unknown;
+  change: (value: unknown) => void;
+}) {
   const options = field.type === "boolean" ? ["true", "false"] : field.choices;
   const numeric = field.type === "integer" || field.type === "number";
   if (options) return <Select disabled={disabled} aria-label={field.label} value={String(value ?? "")}
     options={[{ label: "Use default", value: "" }, ...options.map(v => ({ label: v, value: v }))]}
     onChange={v => change(!v ? null : field.type === "boolean" ? v === "true" : v)} />;
+  if (field.type === "string" && (multiline || String(field.default ?? "").includes("\n") || /per line/i.test(field.description ?? ""))) {
+    return <textarea disabled={disabled} aria-label={field.label} rows={4} maxLength={field.max ?? 4096}
+      value={String(value ?? "")} onChange={event => change(event.target.value)} />;
+  }
   return <input disabled={disabled} aria-label={field.label} type={numeric ? "number" : "text"}
     min={numeric ? field.min : undefined} max={numeric ? field.max : undefined}
-    step={field.type === "integer" ? 1 : "any"} maxLength={numeric ? undefined : field.max ?? 4096}
+    step={field.type === "integer" ? 1 : "any"} maxLength={numeric ? undefined : field.type.endsWith("Ref") ? 80 : field.max ?? 4096}
+    autoComplete={field.type.endsWith("Ref") ? "off" : undefined}
     value={String(value ?? "")} onChange={event => {
       const next = event.target.value;
       change(numeric ? next === "" ? null : Number(next) : next);
@@ -36,7 +47,7 @@ type SetupProps = FormProps & {
   projects?: WorkflowProjects;
   suggestedEvent?: WorkflowForgeEvent;
   agentName?: string;
-  onOpenPrompts?: () => void;
+  onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
 };
 
 const scopes = [
@@ -55,10 +66,12 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
   const [preview, setPreview] = useState<WorkflowPreview>();
   const [draft, setDraft] = useState<WorkflowForgeBinding>();
   const [error, setError] = useState("");
+  const [chosenEvent, setChosenEvent] = useState<WorkflowForgeEvent>();
   const saved = setup.binding?.kind === "forge" ? setup.binding : undefined;
   const stock = graph && stockEvent(graph.slug);
   const initial = saved ?? setup.priorForge;
-  const event = stock ?? suggestedEvent;
+  const event = chosenEvent ?? stock ?? initial?.event ?? suggestedEvent;
+  const previous = setup.priorForgeValues;
   const binding: WorkflowForgeBinding = draft ?? initial ?? {
     kind: "forge", event: event ?? "merge-conflict", enabled: true,
     scope: projects?.project ? "only" : "all", projects: projects?.project ? [projects.project] : [], input: {},
@@ -78,6 +91,7 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
     setDraft({ ...binding, ...patch });
   };
   const clear = () => {
+    setChosenEvent(undefined);
     setChanges({});
     setDraft(undefined);
     setError("");
@@ -98,7 +112,7 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
       if (action === "preview") setPreview(result);
       else clear();
     } catch (e) {
-      setError(e instanceof SyntaxError ? "Check the JSON inputs." : String(e));
+      setError(e instanceof SyntaxError ? "Check the JSON inputs." : e instanceof Error ? e.message : "Check the inputs.");
     }
   };
   const currentPreview = !stale && preview?.revision === setup.revision && preview.version === setup.version ? preview : undefined;
@@ -108,7 +122,9 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
   const hasPrompts = Object.entries(setup.schema).some(([key, field]) => /prompt|template|selector|continuation/i.test(key + " " + field.label));
   return <div className="wf-form">
     <h3>Agent setup · revision {setup.revision}</h3>
-    <p>Settings persist for this Agent and version. A running workflow keeps its original values.</p>
+    <p>Settings apply to {agentName ?? "this Agent"} and v{setup.version}. A running workflow keeps its original values.</p>
+    {setup.priorBinding && <p>Move or pause the trigger on v{setup.activeVersion} to save settings for v{setup.version}.
+      {setup.priorForge && " Matching settings from the previous version are included below."}</p>}
     {saved && <div className="wf-tools">
       <strong>{saved.enabled ? "Enabled" : "Paused"} · {forgeLabels[saved.event]}</strong> {scopeLabel(saved)}
       {saved.enabled && <button type="button" disabled={busy} onClick={async () => {
@@ -119,18 +135,22 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
     {forge && <>
       <div className="wf-field">
         <strong>Forge event</strong>
-        <Select<WorkflowForgeEvent> aria-label="Forge event" value={binding.event} disabled={busy || !!stock}
+        <Select<WorkflowForgeEvent | ""> aria-label="Forge event" value={event ?? ""} disabled={busy || !!stock}
+          placeholder="Choose an event"
           options={workflowForgeEvents.map(value => ({ value, label: forgeLabels[value] }))}
-          onChange={event => update({ event })} />
+          onChange={event => { if (event) { setChosenEvent(event); update({ event }); } }} />
       </div>
       <div className="wf-field">
         <strong>Project scope</strong>
         <Select<WorkflowForgeBinding["scope"]> aria-label="Project scope" value={binding.scope} disabled={busy}
           options={scopes} onChange={scope => update({ scope })} />
       </div>
-      {projects && binding.scope !== "all" && <ProjectPicker {...projects} selected={binding.projects}
+      {projects && binding.scope !== "all" && <ProjectPicker {...projects} selected={binding.projects} excluded={binding.scope === "except"}
         disabled={busy} change={projects => update({ projects })} />}
-      <p>Only selected projects takes precedence over a default. A project can have one explicit workflow per event.</p>
+      <small>An explicit project selection overrides the default for that event. Preview checks for competing triggers.</small>
+      <p>Use a local full-access Agent with the required grants for the linked project.
+        {(event === "merge-conflict" || event === "ci-failure")
+          && " Enable Auto-fix PR in Git Settings and on the thread tracking the pull request."}</p>
       {injected.length > 0 && <small>Supplied by the event · {injected.join(", ")}</small>}
       {fixedInputs.map(([key, type]) => <div key={key} className="wf-field">
         <strong>{key} · {type}</strong>
@@ -141,24 +161,30 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
       {!available && <p role="alert">Forge triggers are unavailable on this owner.</p>}
     </>}
     {hasPrompts && onOpenPrompts && <div className="wf-tools">
-      <button type="button" disabled={busy || dirty} onClick={onOpenPrompts}>Open saved prompts</button>
+      <button type="button" disabled={busy || dirty} onClick={() => onOpenPrompts("saved-prompts-stock")}>Open saved prompts</button>
+      <button type="button" disabled={busy || dirty} onClick={() => onOpenPrompts("model-selectors")}>Open model selectors</button>
+      <span>The linked Agent needs prompt and routing tool grants to manage saved prompts and model selectors.</span>
       {dirty && <span>Save or discard edits before leaving.</span>}
     </div>}
     {!forge && !Object.keys(setup.schema).length && <p>No setup fields declared. Supply run inputs in Triggers.</p>}
     {Object.entries(setup.schema).map(([key, field]) => {
       const edited = Object.hasOwn(changes, key);
-      const value = edited ? changes[key] : setup.effective[key];
+      const effective = setup.priorForge && previous && Object.hasOwn(previous, key) ? previous[key] : setup.effective[key];
+      const value = edited ? changes[key] : effective;
       return <div key={key} className="wf-field">
         <div><strong>{field.label}</strong> {field.required && "· Required"}
-          <small>{key} · {field.type} {field.min !== undefined && " · min " + field.min}
+          <small>{field.type} {field.min !== undefined && " · min " + field.min}
             {field.max !== undefined && " · max " + field.max}</small>
           {field.description && <p>{field.description}</p>}
+          {field.type === "apiKeyRef" && <p>Enter the saved key’s ID only. Never enter the key itself.</p>}
         </div>
         <div>
-          <Field disabled={busy} field={field} value={value} change={next => change(key, next)} />
-          <small>Default {String(field.default ?? "—")} · Effective {String(setup.effective[key] ?? "—")}</small>
+          <Field disabled={busy} multiline={key === "continuation" || String(effective ?? "").includes("\n")}
+            field={field} value={value} change={next => change(key, next)} />
+          {value !== field.default && field.default !== undefined && <small>Default · {field.default === "" ? "Empty" : String(field.default)}</small>}
         </div>
-        <button type="button" disabled={busy} onClick={() => change(key, null)}>Clear</button>
+        <button type="button" disabled={busy} aria-label={"Reset " + field.label + " to default"}
+          onClick={() => change(key, null)}>Reset</button>
       </div>;
     })}
     {stale && <p role="alert">The saved revision changed. Review the effective values before applying your edits.
@@ -174,16 +200,20 @@ export function SetupForm({ setup, save, busy, graph, projects, suggestedEvent, 
       {currentPreview.missing.length > 0 && <p>Required · {currentPreview.missing.join(", ")}</p>}
     </div>}
     <div className="wf-tools">
-      <button type="button" disabled={busy || stale || (forge && !available)} onClick={() => void submit("preview")}>
+      <button type="button" disabled={busy || stale || (forge && (!available || !event))} onClick={() => void submit("preview")}>
         {forge ? "Preview applicability" : "Preview"}
       </button>
       {forge && <button type="button" className="wf-primary"
         disabled={busy || !available || !currentPreview?.valid || !!currentPreview.missing.length}
         onClick={() => void submit("bind")}>{saved?.enabled ? "Update workflow" : "Enable workflow"}</button>}
-      {!draft && !setup.priorBinding && <button type="button" className={forge ? "" : "wf-primary"} disabled={busy || stale || !dirty}
+      {!draft && !setup.priorBinding && !saved?.enabled && <button type="button" className={forge ? "" : "wf-primary"} disabled={busy || stale || !dirty}
         onClick={() => void submit("patch")}>Save setup</button>}
       <button type="button" disabled={busy || !dirty} onClick={clear}>Discard edits</button>
     </div>
+    {forge && available && !currentPreview && !error && !stale && <small>
+      {!event ? "Choose an event to preview." : binding.scope !== "all" && !binding.projects.length
+        ? "Select at least one project to preview." : "Preview the current settings and project scope before enabling."}
+    </small>}
     <details><summary>Reset setup and remove trigger</summary>
       <button type="button" disabled={busy || stale} onClick={() => void submit("reset")}>Confirm reset</button>
     </details>
@@ -231,7 +261,7 @@ export function TriggerForm({ setup, save, busy, graph, run }: FormProps & {
       void save({ action: "bind", revision: setup.revision, binding: { kind: source, ...details, enabled: true, input } })
         .then(result => { if (result) setDraft(undefined); });
     } catch (e) {
-      setError(e instanceof SyntaxError ? "Check the JSON values." : String(e));
+      setError(e instanceof SyntaxError ? "Check the JSON values." : e instanceof Error ? e.message : "Check the inputs.");
     }
   }
   const ready = !busy && !stale && !setup.missing.length;

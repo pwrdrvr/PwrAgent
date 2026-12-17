@@ -9,8 +9,8 @@ export type WorkflowProjects = {
   project?: string;
 };
 
-export function ProjectPicker({ desktopApi, directories, selected, change, disabled }: WorkflowProjects & {
-  selected: string[]; change: (paths: string[]) => void; disabled: boolean;
+export function ProjectPicker({ desktopApi, directories, selected, change, disabled, excluded }: WorkflowProjects & {
+  excluded: boolean; selected: string[]; change: (paths: string[]) => void; disabled: boolean;
 }) {
   const [filter, setFilter] = useState("");
   const { state, loading, loadMore, refresh } = useNavigationQueryResource({
@@ -31,11 +31,12 @@ export function ProjectPicker({ desktopApi, directories, selected, change, disab
     <div className="wf-tools">
       <input type="search" aria-label="Find projects" placeholder="Find projects" value={filter}
         onChange={event => setFilter(event.target.value)} />
-      <strong>{selected.length} selected</strong>
+      <strong>{selected.length} {excluded ? "excluded" : "selected"}</strong>
+      {!!selected.length && <button type="button" disabled={disabled} onClick={() => change([])}>Clear selection</button>}
     </div>
     {state?.error && <p role="alert">{state.error} <button type="button" onClick={() => void refresh()}>Retry projects</button></p>}
-    {!!selected.length && <div className="wf-tools">
-      {selected.map(path => <button type="button" key={path} aria-label={"Remove " + path}
+    {selected.some(path => !choices.has(path)) && <div className="wf-tools">
+      {selected.filter(path => !choices.has(path)).map(path => <button type="button" key={path} aria-label={"Remove " + path}
         disabled={disabled} onClick={() => change(selected.filter(item => item !== path))}>{path} ×</button>)}
     </div>}
     <div className="wf-project-list">
@@ -43,7 +44,7 @@ export function ProjectPicker({ desktopApi, directories, selected, change, disab
         aria-label={path} disabled={disabled} onClick={() => change(selection.has(path)
           ? selected.filter(item => item !== path) : [...selected, path])}>
         <span>{label}</span> <code>{path}</code>
-        <strong>{selection.has(path) ? "Selected" : "Select"}</strong>
+        <strong>{selection.has(path) ? excluded ? "Excluded" : "Selected" : excluded ? "Exclude" : "Select"}</strong>
       </button>)}
       {loading && <p role="status">Loading projects…</p>}
       {!loading && !choices.size && !state?.error && <p>{filter ? "No matching projects." : "Link a local project to select it here."}</p>}

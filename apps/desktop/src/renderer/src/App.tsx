@@ -5143,7 +5143,14 @@ function DesktopAppShell(props: {
             <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
               <AutomationsScreen
                 workflowTarget={workflowTarget}
-                onOpenPrompts={() => openSettingsSection("saved-prompts")}
+                onOpenPrompts={sectionSlug => openSettingsTarget({
+                  section: "saved-prompts",
+                  reveal: { kind: "section", sectionSlug, label: sectionSlug === "model-selectors" ? "Model selectors" : "Stock prompts" },
+                })}
+                onOpenWorkflowAgent={target => {
+                  setMainView("thread");
+                  void navigation.showThread(target);
+                }}
                 desktopApi={desktopApi}
                 directories={navigation.directories}
                 threads={navigation.threads}
