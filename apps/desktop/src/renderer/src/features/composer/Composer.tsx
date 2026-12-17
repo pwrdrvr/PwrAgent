@@ -12424,7 +12424,8 @@ function useComposerController(props: ComposerProps) {
   useAccessReset(
     props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
     selectedModelOption,
-    cyberBlocked && !isRetiredDaybreakAlias(currentSettings?.model) ? currentSettings?.cyberAccessProgram : undefined,
+    (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
+      ? currentSettings?.cyberAccessProgram : undefined,
     props.launchpad || props.onSetThreadModelSettings ? resetCyberAccess : undefined,
   );
   // Choosing an environment keeps the command chosen for it before, as
@@ -14161,7 +14162,16 @@ function useComposerController(props: ComposerProps) {
           }}>Choose model</button>
         </div>
       ) : cyberBlocked ? (
-        <span role="status">Loading models…</span>
+        !backend?.launchpadOptions?.models ? <span role="status">Loading models…</span> : (
+          <div className="composer__queued composer__queued--unavailable" role="status">
+            <span>Couldn’t confirm saved model settings.</span>
+            {props.launchpad || props.onSetThreadModelSettings ? (
+              <button className="composer__secondary-action" type="button" onClick={resetCyberAccess}>
+                Use default settings
+              </button>
+            ) : null}
+          </div>
+        )
       ) : <ComposerUnavailableModelRow
         model={
           props.thread

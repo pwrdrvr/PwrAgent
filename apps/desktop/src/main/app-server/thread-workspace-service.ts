@@ -16,7 +16,7 @@ import {
   buildRedirectTodoDedupeKey,
 } from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
-import { resolveModelOptions } from "@pwragent/shared/model-option-selections";
+import { canonicalServiceTier, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import {
@@ -2974,7 +2974,10 @@ export class ThreadWorkspaceService {
         }
       }
       for (const key of Object.keys(selections) as (keyof typeof selections)[]) {
-        if (handoffModelSettings[key] !== selections[key]) {
+        const honored = key === "serviceTier"
+          ? canonicalServiceTier(handoffModelSettings.serviceTier) === canonicalServiceTier(selections.serviceTier)
+          : handoffModelSettings[key] === selections[key];
+        if (!honored) {
           throw new Error(`The destination could not honor modelOptions.${key}.`);
         }
       }

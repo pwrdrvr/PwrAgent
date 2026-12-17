@@ -932,7 +932,7 @@ describe("DesktopBackendRegistry", () => {
     const db = openInMemoryStateDb();
     const store = new TurnRoutingStore(db);
     const models = ["first", "second"].map((id) => ({
-      id, supportsReasoning: true, reasoningEfforts: ["low", "high"], supportsFast: true, serviceTiers: ["priority", "flex"],
+      id, supportsReasoning: true, reasoningEfforts: ["low", "high"], supportsFast: true, serviceTiers: ["priority", "flex", "fast"],
     }));
     const turnRouting = new TurnRoutingService(store, undefined, async () => ({ models }), () => true);
     const codexClient = new MockBackendClient({ models, threads: [
@@ -956,6 +956,14 @@ describe("DesktopBackendRegistry", () => {
         } });
         expect(codexClient.lastStartThreadParams).toBeUndefined();
       }
+      store.upsert(parseTurnRoutingRule({ id: "override", match: { backend: "codex", callerKind: "handoff" },
+        set: { serviceTier: "priority" } }));
+      const equivalent = await callRegistryMcpTool({
+        registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
+        callId: "fast-alias", args: { task: "Summarize", model: "first", workspaceMode: "none",
+          modelOptions: { serviceTier: "fast", fastMode: true } },
+      });
+      expect(equivalent).toMatchObject({ structuredContent: { inheritedSettings: { serviceTier: "priority", fastMode: true } } });
     } finally {
       await registry.close();
       db.close();

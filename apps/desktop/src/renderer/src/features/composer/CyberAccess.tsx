@@ -106,12 +106,14 @@ export function useAccessReset(
     || (availability === "available" && Array.isArray(model?.availableAccessPrograms?.cyber));
   const key = blocked && confirmed ? JSON.stringify([scope, model?.id, program]) : undefined;
   useEffect(() => {
-    if (!key) {
+    // A missing program can be an optimistic clear. A rollback must not
+    // initiate a second write. Rearm when the catalog allows it again.
+    if (program !== undefined && !blocked && confirmed) {
       lastReset.current = undefined;
-    } else if (reset && key !== lastReset.current) {
+    } else if (key && reset && key !== lastReset.current) {
       lastReset.current = key;
       reset();
     }
-  }, [key, reset]);
+  }, [blocked, confirmed, key, program, reset]);
   return blocked;
 }
