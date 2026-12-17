@@ -13,6 +13,7 @@ export function useFederatedThreadSearch(params: {
   query: string;
   limit?: number;
   search?: RemoteThreadSearch;
+  mentions?: boolean;
 }): {
   available: boolean;
   completedPeerCount: number;
@@ -45,11 +46,9 @@ export function useFederatedThreadSearch(params: {
   const inFlightRef = useRef<Promise<void> | undefined>(undefined);
   const query = params.query.trim();
   const search = params.search ?? getDesktopApi()?.jumpSearchRemoteThreads;
-  // A remote-viewer window already scopes to one peer; only the main window
-  // fans a thread search out across the federation.
-  const available =
-    !readRendererFederationTarget()
-    && typeof search === "function";
+  // Navigation stays window-scoped. A reference can point to any instance.
+  const primaryInstanceId = readRendererFederationTarget()?.instanceId;
+  const available = (!primaryInstanceId || Boolean(params.mentions)) && typeof search === "function";
 
   useEffect(() => {
     const generation = generationRef.current + 1;
@@ -83,6 +82,7 @@ export function useFederatedThreadSearch(params: {
           {
             query,
             limit: params.limit ?? FEDERATED_THREAD_SEARCH_LIMIT,
+            ...(params.mentions ? { mentions: { primaryInstanceId } } : {}),
           },
           (progress) => {
             if (generationRef.current !== generation) {
@@ -128,7 +128,7 @@ export function useFederatedThreadSearch(params: {
         generationRef.current += 1;
       }
     };
-  }, [available, params.limit, query, search]);
+  }, [available, params.limit, params.mentions, primaryInstanceId, query, search]);
 
   return {
     available,
