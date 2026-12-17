@@ -16,6 +16,7 @@ import { federationEnvelopeCodec, type FederationGatewayConnection } from "./fed
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
+import { observePwf3Session, recordPwf3Frame, selectPwf3Method } from "./pwf3-telemetry";
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import { ThreadOrigins } from "./pwf3-thread-origins";
@@ -51,6 +52,11 @@ function entry(peer: FederationPeerSummary) {
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
   let disposed = false;
+  const handle = carrier.handle?.bind(carrier);
+  carrier.handle = async (frame, signal, session) => {
+    recordPwf3Frame(frame, "received");
+    return handle(frame, signal, session);
+  };
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
   const origins = new ThreadOrigins(host.originRoot);
   const byPeer = new Map<string, Session>();
@@ -243,6 +249,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           signal.throwIfAborted();
           const bytes = federationEnvelopeCodec.encodeEnvelope(chunk);
           if (bytes.length > 4 * 1024 * 1024) throw new Error("Blob relay stage too large");
+          selectPwf3Method("blob_chunk", "routed", "pwf3_ws");
           await streams.blobs.push(next, next.allocateRpcId(), bytes, signal);
           get(next).link.sent(chunk, bytes.length);
         }));
@@ -295,6 +302,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // A new SAS/CPace pin has no authenticated legacy capability list. Keep
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
+    observePwf3Session(session);
     const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks));
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
@@ -334,6 +342,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const { receivers } = get(session);
     const streamId = realtime.allocate(session, peer !== session.peer);
     await realtime.open(session, streamId, peer, "relay.tcp");
+    selectPwf3Method("lane4", peer === session.peer ? "direct" : "routed", "pwf3_ws");
     const grant = session.streamSignal(128n);
     grant.throwIfAborted();
     const remove = () => {
@@ -455,7 +464,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     },
     remotePty(peer: string, legacy: () => FederationRemotePtyOperations): FederationRemotePtyOperations {
       const session = realtime.resolve(peer);
-      if (!session) return legacy();
+      if (!session) {
+        selectPwf3Method("lane4", "direct", "legacy", "unavailable");
+        return legacy();
+      }
       const { outputs, viewerStreams } = get(session);
       const lookup = (id: string) => {
         if (session.signal.aborted) return;
@@ -464,13 +476,18 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const attachPty = async (request: FederationPtyOpenRequest | FederationPtyCloseRequest) => {
         const invoke = (pwf3StreamId?: number) => "sessionId" in request
           ? legacy().snapshot!({ ...request, pwf3StreamId }) : legacy().open({ ...request, pwf3StreamId });
-        if (session.signal.aborted) return invoke();
+        const route = session.peer === peer ? "direct" : "routed";
+        if (session.signal.aborted) {
+          selectPwf3Method("lane4", route, "legacy", "closed");
+          return invoke();
+        }
         if (!(session.scopes & 64n)) throw new Error("Terminal grant unavailable");
         const streamId = realtime.allocate(session, peer !== session.peer);
         const output: Output = { queued: [], size: 0 };
         outputs.set(streamId, output);
         try {
           const pwf3StreamId = await realtime.open(session, streamId, peer, "relay.pty");
+          selectPwf3Method("lane4", route, "pwf3_ws");
           const result = await invoke(pwf3StreamId);
           if ("sessionId" in request && result.status !== "running") {
             outputs.delete(streamId);
@@ -490,6 +507,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           outputs.delete(streamId);
           realtime.stop(session, streamId);
           if (error instanceof Error && "code" in error && error.code === WireErrorCode.ERR_UPGRADE_REQUIRED) {
+            selectPwf3Method("lane4", route, "legacy", "upgrade_required");
             return invoke();
           }
           throw error;
@@ -543,6 +561,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (disposed) return;
       disposed = true;
       for (const session of sessions.keys()) session.close();
+      carrier.handle = handle;
       streams.dispose();
       removeEvents();
       removeRpc();
