@@ -32,7 +32,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function phone({ page, write, reply, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ page, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   dom = new JSDOM(source("Web/index.html"));
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
@@ -45,6 +45,7 @@ async function phone({ page, write, reply, updated, width = 3, multiple = false,
   let opens = 0;
   window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
     if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
+    if (action === "read" && pending) return JSON.stringify(pending);
     if (action === "readLocal") return local.get(slot) ?? "";
     if (action === "writeLocal" || action === "write") await write?.(action, data);
     if (action === "writeLocal") local.set(slot, data);
@@ -238,6 +239,81 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
   second.main.querySelector(".thread").click();
   await second.tick();
   expect(document.querySelector("footer textarea").value).toBe("Keep on phone");
+});
+
+it("isolates an unreadable owner vault and restores its watches on retry", async () => {
+  const local = new Map();
+  const get = vi.spyOn(local, "get").mockImplementation(slot => {
+    if (slot === "office") throw new Error("Locked");
+  });
+  const { main, calls, tick } = await phone({ multiple: true, local });
+  expect(calls.map(([id]) => id)).toEqual(["owner"]);
+  expect(document.getElementById("status").textContent).toContain("Office · Storage unavailable");
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  get.mockRestore();
+  local.set("office", JSON.stringify({ device: "AA", watched: [JSON.stringify(["office", "codex", "0"])], drafts: [] }));
+  await tick(2100);
+  expect(calls.map(([id]) => id)).toEqual(["owner", "office"]);
+  document.querySelector("#filters button:nth-of-type(2)").click();
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(main.textContent).toContain("Office");
+});
+
+it("never offers a previous device's receipt for recovery after re-pairing", async () => {
+  const pending = { host: "owner", device: "previous", id: "old", text: "Private",
+    thread: { id: "0", backend: "codex", title: "Old thread" } };
+  const { main, tick, calls } = await phone({ pending });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(document.getElementById("receipt").textContent).toBe("");
+  expect(document.getElementById("send").disabled).toBe(false);
+  expect(calls.map(([, method]) => method)).toEqual(["navigation.read", "thread.readPage"]);
+});
+
+it("keeps focused reviews attached across overlapping pages and live invalidations", async () => {
+  const { main, tick, invalidate } = await phone({ page: page => {
+    for (const row of page.get(6)) {
+      const number = Number(row.get(1)) + 1;
+      row.set(21, [tuple("github.com", "org", "repo", number, "Fix " + number)]);
+    }
+    return page;
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  const first = main.querySelector(".review");
+  first.focus();
+  let added = 0;
+  const observer = new window.MutationObserver(records => {
+    for (const record of records) added += Array.from(record.addedNodes).filter(node => node.className === "review").length;
+  });
+  observer.observe(main, { childList: true });
+  main.lastElementChild.click();
+  await tick();
+  invalidate();
+  await tick(650);
+  observer.disconnect();
+  expect(main.querySelectorAll(".review")).toHaveLength(5);
+  expect(added).toBe(2);
+  expect(document.activeElement).toBe(first);
+});
+
+it.each(["head", "thread"])("opens the current review after only its %s changes", async change => {
+  let updated = false;
+  const { main, tick, invalidate, calls } = await phone({ page: page => {
+    const row = page.get(6)[updated && change === "thread" ? 1 : 0];
+    const pr = tuple("github.com", "org", "repo", 7, "Repair");
+    pr.set(12, updated && change === "head" ? "new-sha" : "old-sha");
+    row.set(21, [pr]);
+    return page;
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  updated = true;
+  invalidate();
+  await tick(650);
+  main.querySelector(".review").click();
+  expect(main.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
+  main.querySelector(".notice").click();
+  await tick();
+  expect(calls.at(-1)).toEqual(["owner", "thread.readPage", change === "thread" ? "1" : "0", "codex"]);
 });
 
 it("keeps queue, checks in progress, revision and known zero changes separate", async () => {

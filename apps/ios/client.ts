@@ -101,6 +101,26 @@ const drafts = new Map<string, string>();
 const watched = new Set<string>();
 const watchButton = byId("watch") as HTMLButtonElement;
 const dirtyLocal = new Map<Computer, ReturnType<typeof setTimeout>>();
+const localReady = new WeakSet<Computer>();
+
+async function loadLocal(host: Computer, signal: AbortSignal) {
+  if (localReady.has(host)) return;
+  const raw = await vault("readLocal", host.id);
+  if (signal.aborted) return;
+  const local = raw ? JSON.parse(raw) : undefined;
+  if (local?.device === host.device) {
+    const keys: string[] = local.watched.filter((key: string) => JSON.parse(key)[0] === host.id);
+    const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
+    for (const key of keys) watched.add(key);
+    for (const [key, text] of entries) drafts.set(key, text);
+  }
+  localReady.add(host);
+}
+
+async function readPending(host: Computer) {
+  const item = JSON.parse(await vault("read", host.id) || "null") as Pending | null;
+  return item?.host === host.id && item.device === host.device ? item : undefined;
+}
 
 function saveLocal(host: Computer) {
   clearTimeout(dirtyLocal.get(host));
@@ -172,7 +192,7 @@ async function remember(next: Computer[]) {
 type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
 type Owner = {
   host: Computer;
-  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Stale";
+  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Stale";
   items: Map<string, Work>;
   next?: Cursor;
   updated?: number;
@@ -203,8 +223,12 @@ function home() {
   const signal = begin(tab);
   let selection = "";
   const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
+  const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
+  const reviewRows = new Map<string, HTMLButtonElement>();
+  const reviewVersions = new WeakMap<Review, { key: string; signature: string }>();
+  const threadVersions = new WeakMap<Work, string>();
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
     for (const stamp of content.querySelectorAll<HTMLTimeElement>("time[data-updated]")) {
@@ -293,9 +317,15 @@ function home() {
       const key = route(item.host, item);
       // A paged snapshot already names its owner in the refresh prompt.
       // Don't replace every retained focus target just to add that label.
-      const label = duplicates.has(item.id) || filter || problems.some(o => o.host === item.host && !o.paged)
+      const owner = byHost.get(item.host)!;
+      const label = duplicates.has(item.id) || filter || (owner.state !== "Live" && !owner.paged)
         ? item.host.label : "";
-      const signature = JSON.stringify([item, label, watched.has(key)]);
+      let version = threadVersions.get(item);
+      if (!version) {
+        version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
+        threadVersions.set(item, version);
+      }
+      const signature = version + JSON.stringify([label, watched.has(key)]);
       let node = mounted.get(key);
       if (!node || versions.get(node) !== signature) {
         node = workButton(item, label);
@@ -335,17 +365,34 @@ function home() {
           const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
             || pr.queueState === "removed" || pr.queueState === "unmergeable";
           if (scope !== "All" && (!needsAction || pr.lifecycle === "closed" || pr.lifecycle === "merged")) continue;
-          const key = JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]);
+          // Each projection owns fresh review objects. Cache the comparison
+          // across appends, including the head and the linked thread route.
+          let version = reviewVersions.get(pr);
+          if (!version) {
+            version = {
+              key: JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]),
+              signature: JSON.stringify([item.backend, item.id, item.title, pr]),
+            };
+            reviewVersions.set(pr, version);
+          }
+          const { key, signature } = version;
           if (seen.has(key)) continue;
           seen.add(key);
-          const owner = owners.find(o => o.host === item.host)!;
-          const row = button(pr.title || item.title, () => reviewDetail(item, pr, owner), "review");
-          row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
+          let row = reviewRows.get(key);
+          if (!row || versions.get(row) !== signature) {
+            const owner = byHost.get(item.host)!;
+            row = button(pr.title || item.title, () => reviewDetail(item, pr, owner), "review");
+            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
+            versions.set(row, signature);
+            reviewRows.set(key, row);
+          }
           nodes.push(row);
         }
         if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + item.host.label));
       }
+      for (const key of reviewRows.keys()) if (!seen.has(key)) reviewRows.delete(key);
     }
+    if (tab !== "Reviews") reviewRows.clear();
     if (nodes.length === start && !included.some(owner => owner.coverage)) {
       nodes.push(element("p", included.some(owner => owner.state === "Live")
         ? "No matches in the loaded threads." : "Waiting for a live computer…"));
@@ -372,10 +419,11 @@ function home() {
     // Leave unchanged rows attached, including the VoiceOver focus target.
     const retained = new Set(nodes);
     for (const node of [...content.children]) if (!retained.has(node as HTMLElement)) node.remove();
-    nodes.forEach((node, index) => {
-      const current = content.children[index];
-      if (current !== node) content.insertBefore(node, current ?? null);
-    });
+    let current = content.firstElementChild;
+    for (const node of nodes) {
+      if (current !== node) content.insertBefore(node, current);
+      else current = current.nextElementSibling;
+    }
     refreshAges();
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
@@ -482,7 +530,9 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       owner.state = state;
       socket.close();
       render();
-      if (state === "Offline") retry = setTimeout(() => void dial(), Math.min(30000, 2000 * 2 ** failures++));
+      if (state === "Offline" || state === "Storage unavailable") {
+        retry = setTimeout(() => void dial(), Math.min(30000, 2000 * 2 ** failures++));
+      }
     }
     function changed() {
       if (signal.aborted || stopped) return;
@@ -535,20 +585,27 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         }
       }
     }
+    let key: string;
     try {
-      const key = await vault("public", host.id);
+      key = await vault("public", host.id);
       if (signal.aborted) return;
       if (token(key) !== host.device) return offline("Identity changed");
+      // Keep an unreadable vault inside this owner's retry boundary. Never
+      // allow edits until its existing drafts and watches are loaded.
+      await loadLocal(host, signal);
+    } catch { return offline("Storage unavailable"); }
+    try {
+      if (signal.aborted) return;
       if (!await socket.open(false)) return offline("Sign in");
       const viewer = await openViewer(host, {
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
       }, signal, changed, () => offline(), phoneGrantReduced(changed));
       if (signal.aborted || stopped) return;
-      const pending = JSON.parse(await vault("read", host.id) || "null") as Pending | null;
+      let pending: Pending | undefined;
+      try { pending = await readPending(host); }
+      catch { return offline("Storage unavailable"); }
       if (signal.aborted || stopped) return;
-      if (pending?.host === host.id && pending.device === host.device && (viewer.scopes & 7) === 7) {
-        owner.pending = pending;
-      }
+      if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
       owner.load = load;
       await load();
@@ -620,16 +677,8 @@ function storageFailure() {
   status.textContent = "Couldn’t access device storage. Unlock your iPhone and try again.";
 }
 
-const loaded = vault("read", "hosts").then(async value => {
+const loaded = vault("read", "hosts").then(value => {
   computers = JSON.parse(value || "[]") as Computer[];
-  await Promise.all(computers.map(async host => {
-    const raw = await vault("readLocal", host.id);
-    if (!raw) return;
-    const local = JSON.parse(raw);
-    if (local.device !== host.device) return;
-    for (const key of local.watched) if (JSON.parse(key)[0] === host.id) watched.add(key);
-    for (const [key, text] of local.drafts) if (JSON.parse(key)[0] === host.id) drafts.set(key, text);
-  }));
   home();
 });
 void loaded.catch(storageFailure);
@@ -1008,7 +1057,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         home();
         return;
       }
-      pending = JSON.parse(await vault("read", host.id) || "null") ?? undefined;
+      pending = await readPending(host);
       if (signal.aborted || !viewer) return;
       if (pending && (viewer.scopes & 7) === 7) {
         if (same(pending.thread)) showPending();
