@@ -3953,6 +3953,8 @@ export type RemoveRemoteThreadPinResponse = {
 
 /** ⌘K federated jump search: query connected peers' navigation summaries. */
 export type FederationJumpSearchRequest = {
+  /** Desktop-only. Search all eligible peers except the primary mentions page owner. */
+  mentions?: { primaryInstanceId?: FederationInstanceId };
   query: string;
   /** Max remote rows returned. Clamped to 1..50; default 8. */
   limit?: number;

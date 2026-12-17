@@ -48,6 +48,31 @@ describe("bounded navigation jump search", () => {
     expect(readPage.mock.calls.every(([request]) => request.pageSize === 8 && request.inventory === "owner")).toBe(true);
   });
 
+  it("searches every other mention owner once with at most eight reads in flight", async () => {
+    const ids = Array.from({ length: 17 }, (_, index) => `peer-${index}`);
+    const seen: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const result = await searchNavigationOwners({
+      request: { query: "Navigation", mentions: { primaryInstanceId: "mini" } },
+      owners: ["mini", ...ids, ids[0]!].map(owner),
+      readPage: async (request) => {
+        const id = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : "";
+        seen.push(id);
+        peak = Math.max(peak, ++active);
+        try {
+          return await page(request, id === "peer-16" ? "Navigation work" : "Other work");
+        } finally {
+          active--;
+        }
+      },
+    });
+    expect(seen.sort()).toEqual(ids.sort());
+    expect(peak).toBeLessThanOrEqual(8);
+    expect(result.results).toMatchObject([{ ref: { ownerInstanceId: "peer-16" } }]);
+    expect(result.incomplete).toBeUndefined();
+  });
+
   it("reports upgrade failure and omitted owners without a snapshot fallback", async () => {
     const readPage = vi.fn(async () => { throw new Error("Upgrade the owning instance to navigation query protocol 2."); });
     const result = await searchNavigationOwners({ request: { query: "Navigation" },

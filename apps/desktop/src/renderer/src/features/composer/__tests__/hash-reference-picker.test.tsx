@@ -71,7 +71,10 @@ describe("Composer numeric # reference order toggle", () => {
     );
   }
 
-  it("lets a remote viewer send a viewer-owned thread by PR number without searching other peers", async () => {
+  it.each([
+    ["studio", /Federation file transfer/],
+    ["lab", /Transfer integration tests/],
+  ] as const)("links a matching thread on %s from a remote viewer", async (instanceId, label) => {
     const target = { scope: "remote", instanceId: "mini" } as const;
     Object.assign(window, { __pwragentFederationTarget: target });
     try {
@@ -82,7 +85,14 @@ describe("Composer numeric # reference order toggle", () => {
           instanceLabel: "Mini",
         },
       });
-      const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [] }));
+      const peer = makeThread(local.id, "Transfer integration tests", {
+        prs: [makePr(5570)],
+        federation: {
+          ref: buildFederatedThreadRef({ backend: "codex", instanceId: "lab", threadId: local.id }),
+          instanceLabel: "Lab",
+        },
+      });
+      const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [peer] }));
       const startTurn = vi.fn(async () => { throw new Error("Stop after recording the request"); });
       renderComposer({
         desktopApi: {
@@ -103,16 +113,21 @@ describe("Composer numeric # reference order toggle", () => {
       await flushReactUpdates();
       const textbox = screen.getByRole("textbox", { name: "Reply" });
       fireEvent.change(textbox, { target: { value: "See #5570" } });
-      const option = await screen.findByRole("option", { name: /Federation file transfer/ });
+      await screen.findByRole("option", { name: /Federation file transfer/ });
+      await screen.findByRole("option", { name: /Transfer integration tests/ });
+      const option = screen.getByRole("option", { name: label });
       fireEvent.click(option);
       await flushReactUpdates();
       fireEvent.keyDown(textbox, { key: "Enter", code: "Enter" });
       await flushReactUpdates();
-      expect(jumpSearchRemoteThreads).not.toHaveBeenCalled();
+      expect(jumpSearchRemoteThreads).toHaveBeenCalledTimes(1);
+      expect(jumpSearchRemoteThreads).toHaveBeenCalledWith(expect.objectContaining({
+        query: "5570", mentions: { primaryInstanceId: "mini" },
+      }), expect.any(Function));
       expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
         federationTarget: target,
         input: expect.arrayContaining([expect.objectContaining({
-          text: expect.stringContaining("pwragent://thread/local-transfer?backend=codex&instanceId=studio"),
+          text: expect.stringContaining(`pwragent://thread/local-transfer?backend=codex&instanceId=${instanceId}`),
         })]),
       }));
     } finally {

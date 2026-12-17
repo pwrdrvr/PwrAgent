@@ -22,21 +22,21 @@ type SearchResult = {
 
 const EMPTY: SearchResult = { results: [], settledQuery: "" };
 
-// The primary mentions page belongs to the window's owner. In a remote
-// window the only additional owner searched by # is the viewing machine.
+// The primary mentions page belongs to the window's owner. In remote
+// windows the viewing machine joins the other peers as an additional source.
 export function useComposerThreadSearch(params: {
   query: string;
   viewerSearch?: ViewerThreadSearch;
   search?: DesktopApi["jumpSearchRemoteThreads"];
 }) {
-  const peers = useFederatedThreadSearch(params);
+  const peers = useFederatedThreadSearch({ ...params, mentions: true });
   const viewer = readRendererFederationTarget();
   const api = viewer ? params.viewerSearch?.desktopApi : undefined;
   const health = params.viewerSearch?.health;
   const query = params.query.trim();
   const consumer = useId();
   const [local, setLocal] = useState(EMPTY);
-  const available = Boolean(api?.getNavigationQueryPage && api.readFederationHealth);
+  const localAvailable = Boolean(api?.getNavigationQueryPage && api.readFederationHealth);
 
   useEffect(() => {
     setLocal(EMPTY);
@@ -71,7 +71,7 @@ export function useComposerThreadSearch(params: {
   // Qualify only picker candidates. Keep the page while the shared identity
   // read is pending, and never send an unqualified link to the remote owner.
   const page = local.settledQuery === query ? local : EMPTY;
-  const results = useMemo(() => {
+  const localResults = useMemo(() => {
     const instanceId = health?.instanceId;
     if (!instanceId) return [];
     return page.results.map((row) => ({
@@ -84,8 +84,13 @@ export function useComposerThreadSearch(params: {
     }));
   }, [health, page]);
 
+  const results = useMemo(() => localResults.length
+    ? [...localResults, ...peers.results] : peers.results, [localResults, peers.results]);
+
   if (!viewer) return peers;
-  const loading = available && (page.settledQuery !== query
-    || (page.results.length > 0 && Boolean(params.viewerSearch?.identityReadPending)));
-  return { results, available, loading, settledQuery: loading ? "" : page.settledQuery };
+  const available = localAvailable || peers.available;
+  const loading = (localAvailable && (page.settledQuery !== query
+    || (page.results.length > 0 && Boolean(params.viewerSearch?.identityReadPending))))
+    || (peers.available && (peers.loading || peers.settledQuery !== query));
+  return { results, available, loading, settledQuery: loading ? "" : query };
 }

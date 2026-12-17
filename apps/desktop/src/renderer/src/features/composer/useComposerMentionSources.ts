@@ -233,8 +233,8 @@ export function useComposerMentionSources(params: {
 
     // In the main window the # picker combines local threads with a
     // separate peer search, so scoping this page to the directory owner
-    // would remove local references. A remote viewer runs no peer search
-    // (`useFederatedThreadSearch`); its threads are the peer's it fronts.
+    // would remove local references. In a remote viewer this primary
+    // page covers the viewed peer, which the additional search skips.
     void desktopApi.getNavigationQueryPage({
       protocol: 2,
       consumer: "mentions",
