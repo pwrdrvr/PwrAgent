@@ -1,11 +1,11 @@
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { scriptRevision } from "@pwragent/owner-core/script-registry";
 import type { ScriptManifest } from "@pwragent/shared/scripts";
 import { resolveActiveProfilePath } from "../profile";
 
-// If the disk fails mid-incident, never admit another run in this owner.
-// A partial marker is also a block. No reader relies on parsing its body.
+// If no marker could be created, keep this owner blocked. A partial marker
+// itself blocks admission until the operator archives its original bytes.
 const failedWrites = new Set<string>();
 
 export function scriptQuarantine(manifest: ScriptManifest, runId: string) {
@@ -24,12 +24,13 @@ export function scriptQuarantine(manifest: ScriptManifest, runId: string) {
     },
     block(violation: "INVALID_FRAME" | "UNKNOWN_OPERATION" | "VALIDATION_LIMIT") {
       const incident = { revision, slug, version, sourceHash, runId, violation, at: new Date().toISOString() };
+      const marker = path.join(active, runId + ".json");
       try {
         mkdirSync(active, { mode: 0o700, recursive: true });
-        writeFileSync(path.join(active, runId + ".json"), JSON.stringify(incident) + "\n",
+        writeFileSync(marker, JSON.stringify(incident) + "\n",
           { mode: 0o600, flag: "wx", flush: true });
       } catch {
-        failedWrites.add(active);
+        if (!existsSync(marker)) failedWrites.add(active);
         throw new Error("Cannot persist script quarantine");
       }
     },

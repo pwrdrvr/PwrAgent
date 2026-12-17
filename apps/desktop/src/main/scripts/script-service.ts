@@ -21,7 +21,7 @@ import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
-import { runScript } from "./script-runner";
+import { runScript, runScriptFixture } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
   | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
@@ -97,7 +97,7 @@ export class ScriptService {
         const script = typeof args.source === "string"
           ? defineScript({ ...args, slug: args.slug ?? "fixture" }, args.source)
           : this.registry.get(args.slug, root, args, access, true);
-        return runScript(script, scriptObject(args.input ?? {}), fixtureCaller(args, script), undefined, context.signal);
+        return runScriptFixture(script, scriptObject(args.input ?? {}), fixtureCaller(args, script), context.signal);
       }
       case "script_run":
         return this.execute(this.registry.get(args.slug, root, args, access, true), project, context,

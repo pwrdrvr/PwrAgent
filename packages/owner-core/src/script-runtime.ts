@@ -59,17 +59,26 @@ export class ScriptCursor {
     if (name === "digest" && value !== undefined) {
       return createHash("sha256").update(JSON.stringify(value)).digest("hex");
     }
-    if (typeof key !== "string" || !key || key.length > 128 || key.includes("\0")) throw new Error("Invalid KV key");
+    if (typeof key !== "string" || !key || key.length > 128 || key.includes("\0")) {
+      throw Object.assign(new Error("Invalid KV key"), { code: "VALIDATION_ERROR" });
+    }
     if (name === "get") {
-      const raw = this.changes.has(key) ? this.changes.get(key) : this.store?.read(this.scope, key);
-      return raw ? JSON.parse(raw) : null;
+      try {
+        const raw = this.changes.has(key) ? this.changes.get(key) : this.store?.read(this.scope, key);
+        return raw == null ? null : JSON.parse(raw);
+      } catch (cause) {
+        // Storage errors must never be interpreted as guest protocol errors.
+        throw new Error("Script cursor read failed", { cause });
+      }
     }
     if (name === "delete") {
       this.changes.set(key, null);
       return;
     }
     const encoded = JSON.stringify(value);
-    if (name !== "set" || !encoded || Buffer.byteLength(encoded) > 8192) throw new Error("Invalid KV value");
+    if (name !== "set" || !encoded || Buffer.byteLength(encoded) > 8192) {
+      throw Object.assign(new Error("Invalid KV value"), { code: "VALIDATION_ERROR" });
+    }
     this.changes.set(key, encoded);
   }
 }

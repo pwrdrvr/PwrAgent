@@ -14,12 +14,12 @@ type Frame = Call
   | { id: number; op: "result"; args: unknown }
   | { id: number; op: "failure"; args: string };
 
-function validData(value: unknown, depth = 0): boolean {
+export function validScriptData(value: unknown, depth = 0): boolean {
   if (depth > 32) return false;
   if (typeof value === "number") return Number.isFinite(value);
   if (value === null || typeof value !== "object") return true;
   return Object.entries(value).every(([key, child]) =>
-    key !== "__proto__" && key !== "constructor" && key !== "prototype" && validData(child, depth + 1));
+    key !== "__proto__" && key !== "constructor" && key !== "prototype" && validScriptData(child, depth + 1));
 }
 
 function decode(wire: unknown, expected: number): Frame | ScriptViolation {
@@ -27,7 +27,7 @@ function decode(wire: unknown, expected: number): Frame | ScriptViolation {
   try {
     const frame: unknown = JSON.parse(wire);
     if (!Array.isArray(frame) || frame.length !== 4 || frame[0] !== 1 || frame[1] !== expected
-      || typeof frame[2] !== "string" || !validData(frame[3])
+      || typeof frame[2] !== "string" || !validScriptData(frame[3])
       // Canonical tuples also reject duplicate keys and ambiguous encodings.
       || JSON.stringify(frame) !== wire) return "INVALID_FRAME";
     const [, id, op, args] = frame;
@@ -91,7 +91,7 @@ export class ScriptBridge {
     if (!this.pending.delete(id)) return;
     try {
       const wire = JSON.stringify([1, id, outcome, data]);
-      if (Buffer.byteLength(wire) <= 262_144 && validData(JSON.parse(wire))) return wire;
+      if (Buffer.byteLength(wire) <= 262_144 && validScriptData(JSON.parse(wire)[3])) return wire;
     } catch {
       // Never expose serializer exceptions, cyclic objects or raw host data.
     }

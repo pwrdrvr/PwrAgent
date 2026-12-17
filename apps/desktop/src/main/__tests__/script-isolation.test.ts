@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -19,6 +19,7 @@ afterEach(() => {
   rmSync(home, { force: true, recursive: true });
 });
 
+const recover = path.resolve(import.meta.dirname, "../../../../../scripts/recover-script-quarantine.mjs");
 const caller: ScriptCaller = {
   project: "fixture", tool: vi.fn(), decision: vi.fn(), prompt: vi.fn(),
 };
@@ -39,7 +40,6 @@ it("disconnects on an unknown declared operation even when caught and blocks onl
   const restarted = await runScript(script, {}, { ...caller, tool });
   expect(restarted.error).toContain("quarantined");
   expect(tool).toHaveBeenCalledOnce();
-  const recover = path.resolve(import.meta.dirname, "../../../../../scripts/recover-script-quarantine.mjs");
   execFileSync(process.execPath, [recover, resolveActiveProfileDir(), scriptRevision(script.manifest), first.runId, "Reviewed"]);
   const audit = JSON.parse(readFileSync(path.join(active, "..", "recovered", first.runId + ".json"), "utf8"));
   expect(audit).toMatchObject({
@@ -173,4 +173,86 @@ it("bounds the number of real host calls and keeps oversized replies out of the 
     status: "succeeded", result: ["OUTPUT_LIMIT", "Script call limit"], toolCallCount: 64,
   });
   expect(tool).toHaveBeenCalledTimes(64);
+});
+
+it("preserves nested JSON across input, cursor, decision and result boundaries", async () => {
+  const script = defineScript({ slug: "nested", capabilities: { kv: true, decisions: true } }, `
+    export default async function(ctx) {
+      let value = { answer: 42, token: "private" };
+      for (let i = 0; i < 12; ++i) value = { child: value };
+      await ctx.kv.set("key", value);
+      return [ctx.input.value, await ctx.kv.get("key"), await ctx.decisions.invoke("id", {})];
+    }
+  `);
+  function nested(token: string) {
+    let value: unknown = { answer: 42, token };
+    for (let i = 0; i < 12; i++) value = { child: value };
+    return value;
+  }
+  const record = await runScript(script, { value: nested("private") }, {
+    ...caller, decision: async () => nested("private"),
+  });
+  expect(record.result).toEqual(Array(3).fill(nested("[redacted]")));
+});
+
+it.each(["unavailable", "corrupt"])("keeps %s cursor reads out of the validation budget", async (mode) => {
+  const script = defineScript({ slug: "cursor", capabilities: { kv: true } }, `
+    export default async function(ctx) {
+      const errors = [];
+      for (let i = 0; i < 8; i++) {
+        try { await ctx.kv.get("key"); } catch (error) { errors.push(error.code); }
+      }
+      try { await ctx.kv.get(""); } catch (error) { errors.push(error.code); }
+      return errors;
+    }
+  `);
+  const read = vi.fn(() => {
+    if (mode === "unavailable") throw Error("private storage error");
+    return "{";
+  });
+  const record = await runScript(script, {}, caller, { read, finish: vi.fn() });
+  expect(record.result).toEqual([...Array(8).fill("CALL_FAILED"), "VALIDATION_ERROR"]);
+  expect(read).toHaveBeenCalledTimes(8);
+});
+
+function recoveryFixture() {
+  const script = defineScript({ slug: "recovery" }, "export default function() { return 1; }");
+  const revision = scriptRevision(script.manifest);
+  const runId = "baebdd46-6729-4b29-9b88-50ab7fb9a0c2";
+  const root = path.join(resolveActiveProfilePath("state"), "script-quarantine", revision);
+  mkdirSync(path.join(root, "active"), { recursive: true });
+  return {
+    script, revision, runId,
+    active: path.join(root, "active", runId + ".json"),
+    archive: path.join(root, "recovered", runId + ".json"),
+    recover: (reason: string) => execFileSync(process.execPath,
+      [recover, resolveActiveProfileDir(), revision, runId, reason], { stdio: "pipe" }),
+  };
+}
+
+it.each(["", '{"violation":'])("retains exact partial marker evidence on audited recovery %#", async (bytes) => {
+  const f = recoveryFixture();
+  writeFileSync(f.active, bytes);
+  expect((await runScript(f.script, {}, caller)).error).toContain("quarantined");
+  f.recover("Investigated partial write");
+  expect(JSON.parse(readFileSync(f.archive, "utf8"))).toMatchObject({
+    incident: { revision: f.revision, runId: f.runId, partialBase64: Buffer.from(bytes).toString("base64") },
+    operator: expect.any(String), reason: "Investigated partial write",
+  });
+  expect((await runScript(f.script, {}, caller)).status).toBe("succeeded");
+});
+
+it("resumes audited removal only for the identical incident without replacing the first audit", async () => {
+  const f = recoveryFixture();
+  const incident = JSON.stringify({ revision: f.revision, runId: f.runId, violation: "INVALID_FRAME" });
+  writeFileSync(f.active, incident);
+  f.recover("First review");
+  const audit = readFileSync(f.archive);
+  writeFileSync(f.active, incident.replace("INVALID_FRAME", "UNKNOWN_OPERATION"));
+  expect(() => f.recover("Different incident")).toThrow();
+  expect((await runScript(f.script, {}, caller)).error).toContain("quarantined");
+  writeFileSync(f.active, incident);
+  f.recover("Retry after interruption");
+  expect(readFileSync(f.archive)).toEqual(audit);
+  expect((await runScript(f.script, {}, caller)).status).toBe("succeeded");
 });

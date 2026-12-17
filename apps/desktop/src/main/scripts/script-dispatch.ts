@@ -51,7 +51,7 @@ export function scriptDispatch(
 ) {
   function kv(method: "get" | "set" | "delete" | "digest", args: ScriptData) {
     if (capabilities.kv !== true) denied();
-    return validate(() => cursor.call(method, args));
+    return cursor.call(method, args);
   }
 
   function decision(decode: () => ScriptData) {

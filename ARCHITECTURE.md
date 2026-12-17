@@ -81,7 +81,11 @@ identifiers and the violation category only. Recovery requires local profile
 write authority and a reason. The maintenance command
 `node scripts/recover-script-quarantine.mjs <profile-directory> <revision> <runId> "<reason>"`
 archives that incident with the OS user and time before removing its block.
-Other incidents remain active. Neither the script SDK nor MCP exposes recovery.
+An incomplete marker is archived byte-for-byte as base64. If recovery stops
+after archiving, retrying verifies the original audit against the active
+incident before removing the marker. Other incidents remain active. Neither
+the script SDK nor MCP exposes recovery. Fixture-only `script_test` runs
+disconnect on violations without reading or changing live quarantine state.
 
 A few invariants worth knowing up front:
 

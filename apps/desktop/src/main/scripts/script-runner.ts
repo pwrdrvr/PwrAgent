@@ -5,10 +5,11 @@ import {
   ScriptCursor, scriptScope, type ScriptCaller,
 } from "@pwragent/owner-core/script-runtime";
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
+import { isSecretFieldName } from "@pwragent/shared/secret-field-names";
 import type { ScriptData, ScriptDefinition, ScriptRunRecord } from "@pwragent/shared/scripts";
-import { redactSecretStringValue, redactToolArgumentsForDisplay } from "../util/redact-mcp-tool-args";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 import { resolveMainEntryPath } from "../runtime-resources";
-import { ScriptBridge, type ScriptError, type ScriptOperation, type ScriptViolation } from "./script-bridge";
+import { ScriptBridge, validScriptData, type ScriptError, type ScriptOperation, type ScriptViolation } from "./script-bridge";
 import { callError, reservedTool, scriptDispatch } from "./script-dispatch";
 import { scriptQuarantine } from "./script-quarantine";
 import { compileScript } from "./script-worker";
@@ -18,8 +19,12 @@ function redact(value: string): string {
 }
 
 function clean(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(redactToolArgumentsForDisplay(value) ?? null,
-    (_key, part) => typeof part === "string" ? redact(part) : part));
+  // Preserve JSON structure, including repeated references. Display truncation
+  // would change script inputs and values read back from the cursor.
+  return JSON.parse(JSON.stringify(value ?? null, (key, part) => {
+    if (isSecretFieldName(key)) return "[redacted]";
+    return typeof part === "string" ? redact(part) : part;
+  }));
 }
 
 let running = 0;
@@ -28,6 +33,7 @@ function startWorker(script: ScriptDefinition, input: ScriptData, remainingMs: n
   const source = compileScript(script);
   const payload = JSON.stringify(scriptObject(input));
   if (Buffer.byteLength(payload) > 65_536) throw new Error("Script input too large");
+  if (!validScriptData(input)) throw new Error("Unsupported script input");
   const { inputSchema, capabilities } = script.manifest;
   if (Object.keys(inputSchema).length) {
     const check = validateOpenAIDecisionInput(inputSchema, input);
@@ -50,13 +56,30 @@ function startWorker(script: ScriptDefinition, input: ScriptData, remainingMs: n
   }
 }
 
-export async function runScript(
+type RunStore = Pick<ScriptStorePort, "read" | "finish">;
+
+export function runScript(
   script: ScriptDefinition,
   input: ScriptData,
   caller: ScriptCaller,
-  store?: Pick<ScriptStorePort, "read" | "finish">,
+  store?: RunStore,
   cancel?: AbortSignal,
   runTimeoutMs?: number,
+): Promise<ScriptRunRecord> {
+  return executeScript(script, input, caller, { store, cancel, runTimeoutMs });
+}
+
+export function runScriptFixture(
+  script: ScriptDefinition, input: ScriptData, caller: ScriptCaller, cancel?: AbortSignal,
+): Promise<ScriptRunRecord> {
+  return executeScript(script, input, caller, { fixture: true, cancel });
+}
+
+async function executeScript(
+  script: ScriptDefinition, input: ScriptData, caller: ScriptCaller,
+  { store, cancel, runTimeoutMs, fixture }: {
+    store?: RunStore; cancel?: AbortSignal; runTimeoutMs?: number; fixture?: boolean;
+  },
 ): Promise<ScriptRunRecord> {
   const start = performance.now();
   const { slug, version, capabilities } = script.manifest;
@@ -79,8 +102,8 @@ export async function runScript(
     if (cancel?.aborted) throw new Error("Script cancelled");
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error("Invalid script timeout");
     if (running >= 8) throw new Error("Script concurrency limit");
-    const quarantine = scriptQuarantine(script.manifest, record.runId);
-    if (quarantine.blocked()) throw new Error("Script revision quarantined");
+    const quarantine = fixture ? undefined : scriptQuarantine(script.manifest, record.runId);
+    if (quarantine?.blocked()) throw new Error("Script revision quarantined");
     const isolate = worker = startWorker(script, input, timeoutMs);
     running++;
     await new Promise<void>((resolve) => {
@@ -98,6 +121,7 @@ export async function runScript(
         if (signal.aborted) return;
         // Fence the port and block re-entry before notifying abort listeners.
         bridge.close();
+        if (!quarantine) return end("failed", reason + ": script fixture disconnected");
         try {
           quarantine.block(reason);
           end("failed", reason + ": script revision quarantined");
@@ -147,7 +171,7 @@ export async function runScript(
         if ("closed" in frame) return;
         if ("violation" in frame) return violation(frame.violation);
         try {
-          if (quarantine.blocked()) return end("failed", "Script revision quarantined");
+          if (quarantine?.blocked()) return end("failed", "Script revision quarantined");
           switch (frame.op) {
             case "failure": return end("failed", frame.args);
             case "result": {
