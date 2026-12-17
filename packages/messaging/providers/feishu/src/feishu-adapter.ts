@@ -12,7 +12,6 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { Readable } from "node:stream";
 import type {
   MessagingPrivateConversationResolveResult,
   MessagingActorIdentity,
@@ -47,6 +46,7 @@ import {
   extractMessagingPairingToken,
   MESSAGING_CALLBACK_HANDLE_TTL_MS,
   messagingInlineImageBytes,
+  readAttachmentResponse,
   splitTextForDelivery,
   notifyEachListener,
   notifyEachListenerAsync,
@@ -2069,30 +2069,10 @@ class DirectFeishuApi implements FeishuApi {
         headers: { authorization: `Bearer ${token}` },
       },
     );
-    if (!response.ok) {
-      throw new Error(`Feishu file download failed: ${response.status}`);
-    }
-    const length = Number(response.headers.get("content-length"));
-    if (Number.isFinite(length) && length > params.maxBytes) {
-      throw new Error("Feishu attachment exceeds download limit");
-    }
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for await (const chunk of Readable.fromWeb(response.body as never)) {
-      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer);
-      total += bytes.byteLength;
-      if (total > params.maxBytes) {
-        throw new Error("Feishu attachment exceeds download limit");
-      }
-      chunks.push(bytes);
-    }
-    const data = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      data.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return data;
+    return readAttachmentResponse(response, params.maxBytes, {
+      http: `Feishu file download failed: ${response.status}`,
+      limit: "Feishu attachment exceeds download limit",
+    });
   }
 
   private async request<T>(path: string, init: RequestInit): Promise<T> {

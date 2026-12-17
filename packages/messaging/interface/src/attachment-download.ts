@@ -11,7 +11,8 @@ export async function readAttachmentResponse(
     || maxBytes < 0
     || Number(response.headers.get("content-length")) > maxBytes
   ) {
-    await response.body?.cancel().catch(() => {});
+    // Cancellation closes the stream synchronously. Transport cleanup may stall.
+    void response.body?.cancel().catch(() => {});
     throw new Error(response.ok ? errors.limit : errors.http);
   }
   if (!response.body) return new Uint8Array();
@@ -27,7 +28,7 @@ export async function readAttachmentResponse(
       if (done) break;
       const next = size + value.byteLength;
       if (next > maxBytes) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         throw new Error(errors.limit);
       }
       if (next > data.byteLength) {

@@ -19,7 +19,7 @@ import type {
   MessagingRejectedInboundEvent,
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 
 const baseConfig = {
   appId: "cli_test",
@@ -2391,4 +2391,24 @@ describe("FeishuAdapter webhook authentication", () => {
       challenge: "fixture",
     }, 401, "webhook-authentication");
   });
+});
+
+it("cancels oversized Feishu downloads at the first excess chunk or header", async () => {
+  const adapter = new FeishuAdapter({
+    config: baseConfig, callbackHandleStore: fakeStore(), api: createFeishuApi(baseConfig),
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    Response.json({ code: 0, tenant_access_token: "test", expire: 3600 }),
+  );
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockResolvedValueOnce(response);
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { fileKey: "file", messageId: "om_file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

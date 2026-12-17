@@ -81,13 +81,16 @@ const DEFAULT_DEPENDENCIES: MessagingAttachmentProcessingDependencies = {
 // Each message already processes attachments serially. Share the remaining
 // budget across simultaneous inbound messages from all connections.
 const MAX_CONCURRENT_DOWNLOADS = 4;
+// Each waiter retains a message and potentially its earlier attachment data.
+const MAX_WAITING_DOWNLOADS = 32;
 let activeDownloads = 0;
 const waitingDownloads: Array<() => void> = [];
 
-async function withDownloadSlot<T>(download: () => Promise<T>): Promise<T> {
+async function withDownloadSlot<T>(download: () => Promise<T>): Promise<T | undefined> {
   if (activeDownloads < MAX_CONCURRENT_DOWNLOADS) {
     activeDownloads++;
   } else {
+    if (waitingDownloads.length >= MAX_WAITING_DOWNLOADS) return undefined;
     await new Promise<void>((resolve) => waitingDownloads.push(resolve));
   }
   try {
@@ -174,6 +177,13 @@ export async function processMessagingAttachments(params: {
         attachment,
         maxBytes: policy.maxAttachmentBytes,
       }));
+      if (!downloaded) {
+        rejections.push({
+          name: attachment.name,
+          reason: "Attachment downloads are busy. Please resend the file later.",
+        });
+        continue;
+      }
       if (downloaded.sizeBytes > policy.maxAttachmentBytes || downloaded.data.byteLength > policy.maxAttachmentBytes) {
         rejections.push({
           name: attachment.name,
