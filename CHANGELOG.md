@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.27 - 2026-12-17
+
+- Federation - Move existing Cloudflare Access, mutual TLS, and SSH connections to protocol v3. Browse remote collections, use terminals, forward TCP services, and transfer files through compatible gateways.
+- iPhone Pairing - Pair the PwrAgent iPhone app with a verified Cloudflare Access gateway to read threads and send replies.
+- Federation Reliability - Keep thread provider identities intact across peers, recover more reliably after Desktop restarts or system clock changes, and stop transfers promptly when cancelled. Long-lived connections can renew their encryption keys in place.
+- Desktop - Show “Even with main” when a thread’s branch has no drift, and remove extra window chrome from the Settings sheet.
+
 ## v1.6.26 - 2026-12-16
 
 - Plan Review - Approve proposed plans or reply with changes from a linked messaging conversation. Decisions also update the plan card in Desktop.
