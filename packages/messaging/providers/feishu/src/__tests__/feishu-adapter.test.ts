@@ -2160,17 +2160,7 @@ describe("FeishuAdapter webhook authentication", () => {
       post: (body: string, headers?: Record<string, string>) => Promise<Response>;
     }) => Promise<void>,
   ): Promise<void> {
-    const { verificationToken: _token, ...configWithoutToken } = baseConfig;
-    const adapter = new FeishuAdapter({
-      config: {
-        ...configWithoutToken,
-        ...config,
-        callbackBaseUrl: "http://127.0.0.1:0",
-      },
-      callbackHandleStore: fakeStore(),
-      api: fakeApi({}),
-      now: () => 1_700_000_000_000,
-    });
+    const adapter = webhookAdapter(config);
     const events: MessagingInboundEvent[] = [];
     const rejections: MessagingRejectedInboundEvent[] = [];
     adapter.onInboundRejected((event) => { rejections.push(event); });
@@ -2189,6 +2179,64 @@ describe("FeishuAdapter webhook authentication", () => {
       await adapter.stop();
     }
   }
+
+  const unusableSecrets = [{}, { verificationToken: "" }, { verificationToken: "  " }]
+    .flatMap((token) => [{}, { encryptKey: "" }, { encryptKey: "  " }]
+      .map((key) => ({ ...token, ...key })));
+
+  function webhookAdapter(secrets: { encryptKey?: string; verificationToken?: string }) {
+    const { verificationToken: _token, ...config } = baseConfig;
+    return new FeishuAdapter({
+      config: { ...config, ...secrets, callbackBaseUrl: "http://127.0.0.1:0" },
+      callbackHandleStore: fakeStore(),
+      api: fakeApi({}),
+      now: () => 1_700_000_000_000,
+    });
+  }
+
+  it.each(unusableSecrets)("refuses to start without webhook authentication %j", async (secrets) => {
+    const adapter = webhookAdapter(secrets);
+    try {
+      await expect(adapter.start(async () => {})).rejects.toThrow(/Verification Token or Encryption Key/);
+      expect(adapter["server"]).toBeUndefined();
+    } finally {
+      await adapter.stop();
+    }
+  });
+
+  it.each(unusableSecrets)("rejects unsigned callbacks without authentication %j", async (secrets) => {
+    const adapter = webhookAdapter(secrets);
+    const event = messageEvent("unsigned");
+    const { token: _token, ...header } = event.header;
+    const unsigned = { ...event, header };
+    await expect(adapter.handleWebhookPayload(unsigned)).resolves.toEqual({ status: 401 });
+    await expect(adapter.handleWebhookPayload(event)).resolves.toEqual({ status: 401 });
+    await expectFeishuValidationAfterResponse(adapter, unsigned, 401, "webhook-authentication");
+  });
+
+  it("requires a verified envelope when only the Encryption Key is set", async () => {
+    const message = messageEvent("key only");
+    const { token: _token, ...header } = message.header;
+    const event = { ...message, header };
+    await expect(webhookAdapter({ encryptKey }).handleWebhookPayload(event))
+      .resolves.toEqual({ status: 401 });
+    await withWebhookAdapter({ encryptKey }, async ({ events, post }) => {
+      const body = JSON.stringify({ encrypt: encryptFeishuPayload(event, encryptKey) });
+      expect((await post(JSON.stringify(event))).status).toBe(401);
+      expect((await post(body)).status).toBe(401);
+      expect(events).toEqual([]);
+      expect((await post(body, signedFeishuHeaders(body, encryptKey))).status).toBe(200);
+      expect(events).toHaveLength(1);
+    });
+  });
+
+  it("checks the configured token even on signed encrypted events", async () => {
+    await withWebhookAdapter({ encryptKey, verificationToken: "different-token" }, async ({ events, post }) => {
+      const body = JSON.stringify({ encrypt: encryptFeishuPayload(messageEvent("mismatch"), encryptKey) });
+      expect((await post(body, signedFeishuHeaders(body, encryptKey))).status).toBe(401);
+      expect(events).toEqual([]);
+    });
+  });
 
   // Rule: with an Encrypt Key configured, nothing reaches dispatch unless the
   // request carries Feishu's signature over its exact body. The verification

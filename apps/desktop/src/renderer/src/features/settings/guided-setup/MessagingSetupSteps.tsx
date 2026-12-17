@@ -410,8 +410,8 @@ const PROVIDER_SETUP_CONFIGS: Record<GuidedMessagingProvider, ProviderSetupConfi
     id: "feishu",
     intro: (
       <>
-        Feishu / Lark Open Platform → create a custom app → copy App ID,
-        App Secret, Encrypt Key, and Verification Token. Pick which tenant
+        Feishu / Lark Open Platform → create a custom app → copy the App ID
+        and App Secret. Pick which tenant
         region to use and the inbound mode.
       </>
     ),
@@ -429,7 +429,7 @@ const PROVIDER_SETUP_CONFIGS: Record<GuidedMessagingProvider, ProviderSetupConfi
         kind: "segmented",
         key: "inboundMode",
         label: "Inbound mode",
-        sub: "Persistent uses long-polling; Webhook needs a public callback URL.",
+        sub: "Webhook requires a public callback URL and either a Verification Token or an Encryption Key.",
         options: [
           { label: "Persistent", value: "persistent" },
           { label: "Webhook", value: "webhook" },
