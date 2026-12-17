@@ -1,17 +1,21 @@
 import { randomUUID } from "node:crypto";
 import {
-  defineScript, ScriptRegistry, scriptObject, scriptRevision, scriptSlug,
+  defineScript, ScriptRegistry, scriptObject, scriptSlug, type SelectedScript,
 } from "@pwragent/owner-core/script-registry";
 import { scriptScope, type ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import type { AutomationRecord } from "@pwragent/owner-core/automation-storage";
 import type { AutomationAgentAssignment, AutomationScriptBinding } from "@pwragent/shared/contracts/automations";
-import type { ScriptData, ScriptDefinition, ScriptPrompt } from "@pwragent/shared/scripts";
-import { ScriptToolError } from "@pwragent/shared/script-tools";
-import { scriptDeclared } from "./script-access";
+import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt } from "@pwragent/shared/scripts";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
-import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
-import { resolvePwragentRoot } from "../profile";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import { scriptDeclared } from "./script-access";
+import type { ScriptHandler, ScriptOperation } from "../agent-tools/pwragent-script-agent-tools";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { cursorProject, manageScript, repositoryProject, scriptRunStore } from "./script-management";
+import { resolveActiveProfileDir, resolvePwragentRoot } from "../profile";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
@@ -19,14 +23,9 @@ import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
 import { runScript } from "./script-runner";
 
-type Host = Pick<DesktopBackendRegistry, "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
-  | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
+type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
+  | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
 type Actor = AutomationAgentAssignment & { turnId?: string };
-
-function cursorProject(project: string, actor: Actor, slug: string): string {
-  // list_todos belongs to one Agent thread even in a shared checkout.
-  return slug === "stale-todo-sweeper" ? JSON.stringify([project, actor.backend, actor.threadId]) : project;
-}
 
 function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
@@ -49,46 +48,71 @@ function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller
 }
 
 export class ScriptService {
+  readonly supportsWorkflowPins = true;
+
   constructor(
     private readonly host: Host,
     private readonly registry = new ScriptRegistry(
-      getScriptStorage(), new ScriptFileStore(resolvePwragentRoot()), builtinScripts, compileScript,
+      getScriptStorage(), new ScriptFileStore(resolvePwragentRoot(), resolveActiveProfileDir()),
+      builtinScripts, compileScript,
     ),
   ) {}
 
-  private async location({ backend, threadId }: Actor) {
-    if (!await this.host.getThreadAgentMetadata({ backend, threadId })) throw new Error("Expected an Agent thread");
+  private async location(actor: Actor, operation: ScriptOperation = "script_run") {
+    const { backend, threadId } = actor;
     const [root] = await this.host.resolveThreadFileAccessRoots(backend, threadId);
-    return { root, project: root ?? JSON.stringify([backend, threadId]) };
+    const mode = await this.host.resolveAgentCallerExecutionMode({ backend, threadId, turnId: actor.turnId });
+    if (!isThreadExecutionMode(mode) || !await this.host.getThreadAgentMetadata({ backend, threadId })) {
+      throw new Error("Expected an authorized Agent thread");
+    }
+    const allowed = this.host.assignedAgents?.store.tools(actor);
+    if (allowed && (!allowed.includes(operation)
+      || ((operation === "script_copy" || operation === "script_restore") && !allowed.includes("script_upsert"))
+      || (operation === "script_copy" && !allowed.includes("script_get")))) {
+      throw new Error("Tool outside assigned role");
+    }
+    const author = buildThreadIdentityKey(backend, threadId);
+    const canShare = !allowed && !checkAgentAccessRequest(mode, { executionMode: "full-access" });
+    return { root, project: root ?? JSON.stringify([backend, threadId]), access: { author, canShare } };
   }
 
   readonly handle: ScriptHandler = async (operation, args, context) => {
-    const { root, project } = await this.location(context);
+    const { root, project, access } = await this.location(context, operation);
+    context.signal?.throwIfAborted();
     switch (operation) {
-      case "script_list": return this.registry.list(root);
-      case "script_get": return this.registry.get(args.slug, root);
-      case "script_upsert": return this.registry.upsert(args, root);
-      case "script_delete":
-        this.registry.delete(args.slug);
-        return { deleted: true };
       case "script_runs": {
-        const slug = scriptSlug(args.slug);
-        return this.registry.store.runs(scriptScope(cursorProject(project, context, slug), slug));
+        if (args.scope === "repository") {
+          if (!root) throw new Error("Expected an authorized workspace");
+          const slug = scriptSlug(args.slug);
+          return this.registry.store.runs(scriptScope(repositoryProject(this.registry, root, slug), slug));
+        }
+        const script = this.registry.runIdentity(args, root, access);
+        return this.registry.store.runs(scriptScope(cursorProject(this.registry, project, context, script), script.manifest.slug));
       }
       case "script_test": {
+        if (args.source !== undefined && (typeof args.source !== "string" || args.version !== undefined
+          || args.scope !== undefined || args.sourceHash !== undefined || args.revision !== undefined)) {
+          throw new Error("Inline tests cannot select a published revision");
+        }
         const script = typeof args.source === "string"
           ? defineScript({ ...args, slug: args.slug ?? "fixture" }, args.source)
-          : this.registry.get(args.slug, root);
+          : this.registry.get(args.slug, root, args, access, true);
         return runScript(script, scriptObject(args.input ?? {}), fixtureCaller(args, script), undefined, context.signal);
       }
       case "script_run":
-        return this.execute(this.registry.get(args.slug, root), project, context, scriptObject(args.input ?? {}), context.signal);
+        return this.execute(this.registry.get(args.slug, root, args, access, true), project, context,
+          scriptObject(args.input ?? {}), context.signal);
+      default:
+        return manageScript(this.registry, operation, args, root, access);
     }
   };
 
-  async workflow(actor: Actor, slug: string, input: ScriptData, signal: AbortSignal) {
-    const { root, project } = await this.location(actor);
-    const script = this.registry.get(slug, root);
+  async workflow(actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin) {
+    const { root, project, access } = await this.location(actor);
+    if (pin !== undefined && pin.revision === undefined && pin.version === undefined && pin.sourceHash === undefined) {
+      throw new Error("Expected a workflow script pin");
+    }
+    const script = this.registry.get(slug, root, pin, access, true);
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
     if (agentPrompt || decisions || tools?.some((name) => name.startsWith("workflow_"))) {
       throw new Error("Workflow scripts must be deterministic");
@@ -101,23 +125,23 @@ export class ScriptService {
 
   async bind(actor: Actor, binding: AutomationScriptBinding): Promise<AutomationScriptBinding> {
     if (binding.executionMode !== "script") return binding;
-    const { root } = await this.location(actor);
-    const script = this.registry.get(binding.scriptSlug, root);
+    const { root, access } = await this.location(actor);
+    const script = this.registry.get(binding.scriptSlug, root, { scope: binding.scriptScope }, access);
     compileScript(script);
-    return { ...binding, scriptRevision: scriptRevision(script.manifest) };
+    return { ...binding, scriptScope: script.scope, scriptRevision: script.revision };
   }
 
   async automate(record: AutomationRecord, signal: AbortSignal) {
-    const { root, project } = await this.location(record);
-    const script = this.registry.get(record.scriptSlug, root);
-    if (record.scriptRevision !== scriptRevision(script.manifest)) throw new Error("Rebind the changed script");
+    const { root, project, access } = await this.location(record);
+    const script = this.registry.get(record.scriptSlug, root, { scope: record.scriptScope }, access);
+    if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     const timeoutMs = Math.min(script.manifest.timeoutMs, record.runTimeoutMs ?? Infinity);
     return this.execute({ ...script, manifest: { ...script.manifest, timeoutMs } },
       project, record, scriptObject(record.scriptInput ?? {}), signal, record.executionProfile);
   }
 
   private execute(
-    script: ScriptDefinition, project: string, actor: Actor, input: ScriptData,
+    script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false,
   ) {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
@@ -125,14 +149,15 @@ export class ScriptService {
       this.host.callScriptTool(context, name, args, abort, { capabilities: script.manifest.capabilities, profile });
     return runScript(script, input, {
       workflow,
-      project: cursorProject(project, actor, script.manifest.slug),
+      project: cursorProject(this.registry, project, actor, script),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.
       toolAllowlist: profile?.toolAllowlist?.length ? [...profile.toolAllowlist, "call_mcp_tool"] : undefined,
       tool,
       decision: (args, abort) => tool("decisions_invoke", args, abort),
       prompt: (spec, abort, remainingMs) => this.prompt(spec, project, abort, remainingMs),
-    }, this.registry.store, signal);
+    }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal)
+      .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 
   private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number) {

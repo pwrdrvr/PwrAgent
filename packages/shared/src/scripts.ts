@@ -9,7 +9,23 @@ export type ScriptCapabilities = {
   kv?: boolean;
 };
 
+export type ScriptScope = "agent" | "profile" | "builtin" | "repository";
+
+export type ScriptPin = {
+  scope?: ScriptScope;
+  version?: number;
+  sourceHash?: string;
+  revision?: string;
+};
+
 export type ScriptManifest = {
+  /** Absent on the original flat-file format and read-only definitions. */
+  publication?: {
+    scope: "agent" | "profile";
+    author: string;
+    createdAt: number;
+    fromRevision?: string;
+  };
   slug: string;
   name: string;
   description: string;
@@ -24,6 +40,8 @@ export type ScriptDefinition = { manifest: ScriptManifest; source: string };
 
 export type ScriptRunRecord = {
   runId: string;
+  sourceHash?: string;
+  revision?: string;
   slug: string;
   version: number;
   status: "succeeded" | "no_op" | "failed" | "timed_out";

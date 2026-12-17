@@ -78,7 +78,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
   try {
     await measure("script-register", "Publish one new script version", async () => {
       expect(await call("script_upsert", {
-        slug, source, capabilities: { tools: ["get_forge_status"], decisions: true, kv: true },
+        slug, scope: "agent", source, capabilities: { tools: ["get_forge_status"], decisions: true, kv: true },
       })).toMatchObject({ version: 1 });
     });
     await measure("script-idle", "List, read and dry-run without any durable write", async () => {
@@ -99,6 +99,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
       executionMode: "script", scriptSlug: slug, scriptInput: input,
       schedule: { kind: "interval", every: 5, unit: "minutes" },
     });
+    expect(store.getAutomation(automation.id)?.scriptScope).toBe("agent");
     const trigger = async () => {
       const { run } = await service.runNow({ automationId: automation.id });
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
@@ -144,11 +145,11 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
     expect(await call("script_test", { source, input, capabilities: { tools: ["get_forge_status"] } }))
       .toMatchObject({ status: "failed", error: expect.stringContaining("fixture") });
     expect(forge).toHaveBeenCalledTimes(3);
-    await call("script_upsert", { slug, source: "export default function(){ return 2 }" });
+    await call("script_upsert", { slug, scope: "agent", source: "export default function(){ return 2 }" });
     await service.update({ automationId: automation.id, executionMode: "script", name: "Renamed" });
     expect(store.getAutomation(automation.id)?.scriptRevision).toBe(automation.scriptRevision);
     expect((await trigger()).run.status).toBe("failed");
-    await measure("script-delete", "Retire one active version", () => call("script_delete", { slug }));
+    await measure("script-delete", "Retire one active version", () => call("script_delete", { slug, scope: "agent" }));
     for (const budget of budgets) expectSqliteWriteBudget(budget);
   } finally {
     unregister();

@@ -1,4 +1,9 @@
 {
+  "script-restore": {"commits": 1, "note": "Republish a deleted script from an exact revision", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},
+  "script-pinned-run": {"commits": 1, "note": "Run a historical revision and persist its digest", "observedWalBytes": 20600, "rowsChanged": 3, "statements": 4},
+  "script-inspect": {"commits": 0, "note": "Read history, inspect and fixture-test a historical revision", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "script-update": {"commits": 1, "note": "Replace a private head with a checked version", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
+  "script-copy": {"commits": 1, "note": "Copy a stock script into a private publication", "observedWalBytes": 16512, "rowsChanged": 1, "statements": 2},
   "connect-missing-gateway": {"commits": 0, "note": "restore and five retries before the listener starts", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "messaging-plan-review-approve": {"commits": 7, "note": "Approve on the plan card, once per operator decision: one pending-intent delete, then the ordinary reply path's delivery and observed-surface rows and the card's closing update.", "observedWalBytes": 98880, "rowsChanged": 7, "statements": 7},
   "messaging-plan-review-present": {"commits": 5, "note": "A turn that proposed a plan ends, once per proposing turn and binding: three delivery rows (the plan message, the card, the turn end) and two pending-intent commits (the card, then its surface).", "observedWalBytes": 70040, "rowsChanged": 5, "statements": 5},

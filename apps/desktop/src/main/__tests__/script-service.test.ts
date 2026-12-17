@@ -13,7 +13,7 @@ function fixture() {
   const db = openInMemoryStateDb();
   let source = "";
   const registry = new ScriptRegistry(new ScriptStore(db), {
-    read: () => source, write: (_, value) => { source = value; }, remove: vi.fn(), repository: () => [],
+    read: () => source, write: (_, value) => { source = value; }, repository: () => [],
   }, builtinScripts, compileScript);
   const generate = vi.fn();
   const tool = vi.fn(async ({ threadId }: { threadId: string }): Promise<unknown> => ({
