@@ -35,13 +35,14 @@ function identity(id: string) {
   return { id, key, scopes: 8191n, sign: (bytes: Uint8Array) => sign(null, bytes, privateKey) };
 }
 
-async function connect(from: string, server: DomainServer, scopes = 8191n) {
+async function connect(from: string, server: DomainServer, scopes = 8191n, dual = false) {
   const a = identity(from);
   const b = identity(server.local);
   const ready = Promise.withResolvers<void>();
   const options = { features: 0x1a8n, profiles: new Map([[1, 1], [2, 2]]), scopes, now: Date.now };
   const methods: string[] = [];
   const paths: unknown[] = [];
+  const keys: unknown[] = [];
   const port = (remote: () => Session) => ({
     pause() {}, resume() {}, close() {},
     write(bytes: Buffer, done: () => void) {
@@ -51,15 +52,18 @@ async function connect(from: string, server: DomainServer, scopes = 8191n) {
   let drop = false;
   const receiving: Session = new Session(port(() => sending), {
     ...options, identity: b, pins: () => [a],
+    role: dual ? PeerRole.dual : server.local === "owner" ? PeerRole.owner : PeerRole.gateway,
     async handle(frame, signal) {
       const envelope = body(frame.payload);
       methods.push(String(envelope.get(1)));
       paths.push(envelope.get(5));
+      keys.push(envelope.get(4));
       await inbound.handle(frame, signal, server);
     },
   });
   const sending: Session = new Session(port(() => receiving), {
     ...options, identity: a, pins: () => [b], ready: () => ready.resolve(),
+    role: dual ? PeerRole.dual : from === "viewer" ? PeerRole.client : PeerRole.gateway,
     async handle(frame, signal) {
       if (drop) {
         drop = false;
@@ -72,7 +76,7 @@ async function connect(from: string, server: DomainServer, scopes = 8191n) {
   const inbound = new DomainCommandRpc(receiving, () => ++id);
   onTestFinished(() => { rpc.close(); inbound.close(); sending.close(); receiving.close(); });
   await ready.promise;
-  return { rpc, paths, methods, dropNext() { drop = true; } };
+  return { rpc, paths, methods, keys, dropNext() { drop = true; } };
 }
 
 const target = { threadId: "t", backend: "codex" };
@@ -107,15 +111,24 @@ function host() {
   const policy = { grants: 8191n, role: PeerRole.client as PeerRole };
   const server: DomainServer = {
     local: "owner", owner,
-    authenticate: () => ({ ...policy, authenticatedOrigin: "viewer", callerNamespace: callerScope }),
+    authenticate(session, hop) {
+      if (session.peer === "viewer") return { ...policy, authenticatedOrigin: "viewer", callerNamespace: callerScope };
+      // Only these pinned gateways have a live reverse route to this device.
+      if (session.peer === "gateway" || session.peer === "second") {
+        if (hop?.path[0] !== "viewer") return;
+        return { ...policy, authenticatedOrigin: "viewer", callerNamespace: hop.delegatedCaller };
+      }
+    },
   };
   return { server, turnActive, turnQueue, policy };
 }
 
-it.each([false, true])("uses only native Lane 2 and preserves owner identity (routed=%s)", async routed => {
+it.each(["direct", "dual", "gateway"])("uses only native Lane 2 and preserves owner identity (%s)", async mode => {
+  const routed = mode !== "direct";
   const { server, turnActive, turnQueue } = host();
-  const last = await connect(routed ? "gateway" : "viewer", server);
-  const first = routed ? await connect("viewer", { ...server, local: "gateway", next: () => last.rpc }) : last;
+  const last = await connect(routed ? "gateway" : "viewer", server, 8191n, mode === "dual");
+  const first = routed ? await connect("viewer", { ...server, local: "gateway", next: () => last.rpc },
+    8191n, mode === "dual") : last;
   const hop = routed ? route : undefined;
   expect(await first.rpc.read(query, 3000, signal, hop)).toEqual({ ok: true, value: { turnId: "running" } });
   const accepted = await first.rpc.dispatch(request(), 3000, signal, hop);
@@ -127,8 +140,32 @@ it.each([false, true])("uses only native Lane 2 and preserves owner identity (ro
   expect(turnQueue).toHaveBeenCalledExactlyOnceWith(target, { input: "go" }, expect.objectContaining({
     authenticatedOrigin: "viewer", callerNamespace: callerScope, grants: routed ? 7n : 8191n,
   }), expect.objectContaining({ queueEntryId: expect.any(String) }));
-  for (const link of [first, last]) expect(link.methods).toEqual(["domain.read", "command.dispatch", "command.receipt"]);
-  expect(last.paths).toEqual(Array(3).fill(routed ? tuple("owner", ["viewer", "gateway"], 7) : undefined));
+  for (const link of [first, last]) {
+    expect(link.methods).toEqual(["domain.read", "command.dispatch", "command.receipt"]);
+    expect(link.keys).toEqual([undefined, lookup.requestId, undefined]);
+  }
+  expect(first.paths).toEqual(Array(3).fill(routed ? tuple("owner", ["viewer"], 7) : undefined));
+  expect(last.paths).toEqual(Array(3).fill(routed ? tuple("owner", ["viewer", "gateway"], 7, callerScope) : undefined));
+});
+
+it("relays through two gateway-only peers without granting either endpoint privileges", async () => {
+  const { server, turnQueue, turnActive } = host();
+  const last = await connect("second", server);
+  const middle = await connect("gateway", { ...server, local: "second", next: () => last.rpc });
+  const first = await connect("viewer", { ...server, local: "gateway", next: () => middle.rpc });
+  const denied = { ok: false, error: { code: E.ERR_SCOPE_DENIED } };
+  expect(await first.rpc.read(query, 3000, signal)).toMatchObject(denied);
+  expect(await last.rpc.dispatch(request(), 3000, signal)).toMatchObject(denied);
+  expect(await first.rpc.dispatch({ ...request(), callerScope: "other" }, 3000, signal, route)).toMatchObject(denied);
+  expect(turnActive).not.toHaveBeenCalled();
+  expect(turnQueue).not.toHaveBeenCalled();
+  const result = await first.rpc.dispatch(request(), 3000, signal, route);
+  expect(result).toMatchObject({ ok: true });
+  expect(await first.rpc.receipt(lookup, 3000, signal, route)).toEqual(result);
+  expect(last.paths[0]).toEqual(tuple("owner", ["viewer", "gateway", "second"], 7, callerScope));
+  expect(middle.keys[0]).toBe(lookup.requestId);
+  expect(last.keys[0]).toBe(lookup.requestId);
+  expect(turnQueue).toHaveBeenCalledTimes(1);
 });
 
 it("recovers a lost dispatch reply by receipt over a new path without resubmitting", async () => {
@@ -143,6 +180,20 @@ it("recovers a lost dispatch reply by receipt over a new path without resubmitti
   expect(await relay.rpc.receipt(lookup, 3000, signal, route)).toMatchObject({ ok: true, value: { state: "dispatched" } });
   expect(turnQueue).toHaveBeenCalledTimes(1);
   expect([...direct.methods, ...relay.methods, ...last.methods]).toEqual(["command.dispatch", "command.receipt", "command.receipt"]);
+});
+
+it("rejects a transit attestation that disagrees with the authenticated reverse route", async () => {
+  const { server, turnActive } = host();
+  const last = await connect("gateway", {
+    ...server,
+    authenticate: () => ({
+      authenticatedOrigin: "viewer", callerNamespace: "phone:device-other", role: PeerRole.client, grants: 7n,
+    }),
+  });
+  const first = await connect("viewer", { ...server, local: "gateway", next: () => last.rpc });
+  expect(await first.rpc.read(query, 3000, signal, route)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+  expect(last.methods).toEqual(["domain.read"]);
+  expect(turnActive).not.toHaveBeenCalled();
 });
 
 it("rejects spoofed origins, delegated callers, missing grants and disallowed roles", async () => {
