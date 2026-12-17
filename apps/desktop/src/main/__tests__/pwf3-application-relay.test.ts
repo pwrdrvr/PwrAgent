@@ -26,6 +26,11 @@ function relay() {
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => [], directory: () => [], resourceCheckoutProtocol: () => undefined,
     routing: { local: "owner", revoked: () => false, source: () => grants },
+    dependencies: async () => [{
+      id: "dep", mode: "all", onFailure: "wait", conditions: [
+        { threadId: "a", backend: "codex" }, { threadId: "", subject: "operator" }, { threadId: "a", backend: "claude" },
+      ],
+    }],
     todos: async () => {
       work.todos++;
       return ["a", "b", "c"].map(id => ({ id, title: id, status: "open" }));
@@ -35,7 +40,7 @@ function relay() {
   const responses: Pwf3Frame[] = [];
   const session = {
     peer: "hop", sessionBindingId: Buffer.alloc(32), signal: controller.signal, scopes: 8191n, receiveScopes: 8191n, features: 15n,
-    profiles: new Map([[1, 1], [3, 1]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
+    profiles: new Map([[1, 1], [3, 1], [4, 1]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
   } as unknown as Session;
   carrier.adaptClient!(session, { onEnvelope: vi.fn() });
   onTestFinished(() => {
@@ -119,4 +124,18 @@ it("evicts the least recently read routed viewer without rebuilding a hot list",
   expect(work.rows).toBe(17);
   await scan(read, 1, 1, "1");
   expect(work.rows).toBe(18);
+});
+
+it("pages each thread prerequisite as a distinct native edge of the same dependency", async () => {
+  const { publish, read, grant } = relay();
+  publish(1);
+  grant(["thread_navigation", "turn_control"]);
+  const request = { ...todos, collection_id: Id.THREAD_DEPENDENCIES };
+  const first = await read(request);
+  if (typeof first === "number") throw new Error(String(first));
+  expect(first.items).toEqual([tuple("dep", "all", "wait", tuple("0", "codex"), tuple("a", "codex"))]);
+  expect(first.next_cursor).toBeDefined();
+  expect(await read({ ...request, cursor: first.next_cursor })).toMatchObject({
+    items: [tuple("dep", "all", "wait", tuple("0", "codex"), tuple("a", "claude"))],
+  });
 });

@@ -322,35 +322,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         throw Object.assign(new Error("Collection access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
       }
     };
-    // Older inventory projections omit the thread key on todos and both
-    // endpoints on dependencies. Supply them before native page budgeting.
-    const prerequisites = new Map<string, ReturnType<typeof tuple>>();
-    class ApplicationCollections extends LiveCollections {
-      override async forRead(request: CollectionRead, signal: AbortSignal) {
-        const sources = await super.forRead(request, signal);
-        const { collection_id: id, scope_params: thread } = request;
-        if (!registeredProjection(request) || (id !== Pwf3CollectionId.THREAD_TODOS
-          && id !== Pwf3CollectionId.THREAD_DEPENDENCIES)) return sources;
-        const snapshot = sources[id](thread);
-        sources[id] = () => ({
-          ...snapshot,
-          row(index) {
-            const row = snapshot.row(index);
-            if (row.oversized || !(row.item instanceof Map)) return row;
-            const item = new Map(row.item);
-            item.set(4, thread);
-            if (id === Pwf3CollectionId.THREAD_DEPENDENCIES) {
-              const target = prerequisites.get(String(item.get(1)));
-              if (!target) throw Object.assign(new Error("Dependency unavailable"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
-              item.set(5, target);
-            }
-            return { ...row, item };
-          },
-        });
-        return sources;
-      }
-    }
-    return new ApplicationCollections({
+    const providers: AuthorizedInventory = {
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode,
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend) => {
@@ -368,14 +340,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       },
       dependencies: async thread => {
         requireCapability("turn_control");
-        const dependencies = await host.dependencies(peer, thread);
-        for (const dependency of dependencies) {
-          const target = dependency.conditions.find(condition => condition.threadId);
-          if (!target) continue;
-          prerequisites.set(dependency.id, tuple(target.threadId, target.backend));
-          if (prerequisites.size > 4096) prerequisites.delete(prerequisites.keys().next().value!);
-        }
-        return dependencies;
+        return host.dependencies(peer, thread);
       },
       detailPage: (thread, name, cursor, signal) => {
         requireCapability("thread_detail");
@@ -391,7 +356,48 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("scheduled_actions");
         return readPwf3Scheduled(thread, signal);
       },
-    }, revisions, peer);
+    };
+    // Older inventory projections omit the thread key on todos and both
+    // endpoints on dependencies. Supply them before native page budgeting.
+    // Keep the edge key inside the retained projection so pagination and
+    // revisions depend on the same immutable endpoints, even after a refresh.
+    const edges = new LiveCollections({
+      ...providers,
+      dependencies: async thread => {
+        requireCapability("turn_control");
+        const dependencies = await host.dependencies(peer, thread);
+        return dependencies.flatMap(({ id, mode, onFailure, conditions }) =>
+          conditions.flatMap(({ threadId, backend }) => threadId
+            ? [{ id: JSON.stringify([id, threadId, backend]), mode, onFailure }] : []));
+      },
+    }, revisions, peer + "/edges");
+    class ApplicationCollections extends LiveCollections {
+      override async forRead(request: CollectionRead, signal: AbortSignal) {
+        const { collection_id: id, scope_params: thread } = request;
+        if (!registeredProjection(request) || (id !== Pwf3CollectionId.THREAD_TODOS
+          && id !== Pwf3CollectionId.THREAD_DEPENDENCIES)) return super.forRead(request, signal);
+        const sources = id === Pwf3CollectionId.THREAD_DEPENDENCIES
+          ? await edges.forRead(request, signal) : await super.forRead(request, signal);
+        const snapshot = sources[id](thread);
+        sources[id] = () => ({
+          ...snapshot,
+          row(index) {
+            const row = snapshot.row(index);
+            if (row.oversized || !(row.item instanceof Map)) return row;
+            const item = new Map(row.item);
+            item.set(4, thread);
+            if (id === Pwf3CollectionId.THREAD_DEPENDENCIES) {
+              const [dependency, threadId, backend] = JSON.parse(String(item.get(1))) as [string, string, string];
+              item.set(1, dependency);
+              item.set(5, tuple(threadId, backend));
+            }
+            return { ...row, item };
+          },
+        });
+        return sources;
+      }
+    }
+    return new ApplicationCollections(providers, revisions, peer);
   }
 
   function attach(session: Session, callbacks?: Callbacks) {
