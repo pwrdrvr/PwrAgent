@@ -3128,7 +3128,10 @@ export class McpConnectionGatewayService {
   ): Promise<ListMcpConnectionToolsResponse["access"]> {
     const tool = findMcpAccessReportTool(tools);
     if (!tool) return undefined;
-    if (!readAccess && !mayReadMcpAccessUnasked(connection, tool)) {
+    // The switch or Tool approval may have changed while the session opened
+    // and listed: judge the settings as they are now, at the call.
+    const current = this.registry.get(connection.id);
+    if (!readAccess && (!current || !mayReadMcpAccessUnasked(current, tool))) {
       return { state: "needs_confirmation", source: tool.name };
     }
     try {
@@ -4553,7 +4556,18 @@ export class McpConnectionGatewayService {
     }
   }
 
-  private installDiscoveryNotifications(client: Client, connection: McpConnectionRecord): void {
+  /**
+   * `threadSession` says whether a tools/list_changed notice moves the
+   * catalog revision every Settings window follows. A notice on a session
+   * Settings opened to list the tools only retires that read: the server may
+   * send one to whoever lists, and moving the revision for it would have
+   * each window read again after every test or failed read.
+   */
+  private installDiscoveryNotifications(
+    client: Client,
+    connection: McpConnectionRecord,
+    threadSession: boolean,
+  ): void {
     const forward = (notification: Notification): void => {
       const caps = client.getServerCapabilities();
       const method = notification.method;
@@ -4562,7 +4576,9 @@ export class McpConnectionGatewayService {
         : method === "notifications/resources/list_changed" ? caps?.resources?.listChanged
         : caps?.resources?.subscribe;
       if (!supported) return;
-      if (method === "notifications/tools/list_changed") this.invalidateConnectionTools(connection.id);
+      if (method === "notifications/tools/list_changed") {
+        this.invalidateConnectionTools(connection.id, { revise: threadSession });
+      }
       const pool = this.relayPools.get(connection.id)?.pool;
       if (pool?.has(client)) {
         // Every session announces the same app's changes, and requests that
@@ -4688,7 +4704,12 @@ export class McpConnectionGatewayService {
     }
     // Build the client before the transport, so a failed SDK load cannot
     // leave an opened transport behind.
-    const client = await this.createUpstreamClient(connection, options.clientName, options.handlers);
+    const client = await this.createUpstreamClient(
+      connection,
+      options.clientName,
+      options.handlers,
+      options.threadSession === true,
+    );
     if (isMcpIpcUrl(connection.serverUrl)) {
       const credential = await this.credentialVault.read(connection.id, connection.serverUrl);
       transport = await createMcpIpcTransport(connection.serverUrl, { bearerToken: credential?.ipcBearerToken });
@@ -4812,7 +4833,12 @@ export class McpConnectionGatewayService {
   ): Promise<UpstreamSession> {
     if (!launch) throw new Error(`${connection.displayName} has no command to run.`);
     let transport: OwnedStdioClientTransport | undefined;
-    const client = await this.createUpstreamClient(connection, options.clientName, options.handlers);
+    const client = await this.createUpstreamClient(
+      connection,
+      options.clientName,
+      options.handlers,
+      options.threadSession === true,
+    );
     const abort = (): void => { void transport?.close().catch(() => undefined); };
     options.discovery.signal.addEventListener("abort", abort, { once: true });
     try {
@@ -4903,6 +4929,7 @@ export class McpConnectionGatewayService {
     connection: McpConnectionRecord,
     clientName: string,
     handlers: UpstreamSessionHandlers = {},
+    threadSession = false,
   ): Promise<Client> {
     const [{ Client }, { ElicitationCompleteNotificationSchema, ListRootsRequestSchema }, VerbatimElicitRequestSchema] = await Promise.all([
       mcpClient.load(), mcpTypes.load(), verbatimElicitRequestSchema.load(),
@@ -4912,7 +4939,7 @@ export class McpConnectionGatewayService {
       ...(handlers.onListRoots ? { roots: { listChanged: true } } : {}),
     };
     const client = new Client({ name: clientName, version: "1.0.0" }, { capabilities });
-    this.installDiscoveryNotifications(client, connection);
+    this.installDiscoveryNotifications(client, connection, threadSession);
     const { onElicit, onListRoots, onElicitationComplete } = handlers;
     if (onElicit) {
       client.setRequestHandler(VerbatimElicitRequestSchema, async (request, extra) =>

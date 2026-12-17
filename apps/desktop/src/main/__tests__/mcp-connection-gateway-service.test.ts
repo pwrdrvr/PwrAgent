@@ -1538,6 +1538,144 @@ describe("McpConnectionGatewayService", () => {
         expect(upstream.callTool).toHaveBeenCalledTimes(3);
       });
 
+      describe("reads the access report only when the operator's settings allow it", () => {
+        // The promise: the server's access report is called unasked only
+        // while the connection is on and no Tool approval setting would ask
+        // first, judged when the call is made, not when its read began; and a
+        // settled read shows "needs confirmation" whenever those settings
+        // would ask, unless the operator checked since they last changed.
+        type Command =
+          | { kind: "read"; explicit: boolean; refresh: boolean; hold: boolean }
+          | { kind: "approval"; mode: "auto" | "prompt" }
+          | { kind: "project"; mode: "prompt" | null }
+          | { kind: "enabled"; value: boolean }
+          | { kind: "release" }
+          | { kind: "check" };
+
+        const command: fc.Arbitrary<Command> = fc.oneof(
+          fc.record({
+            kind: fc.constant("read" as const),
+            explicit: fc.boolean(),
+            refresh: fc.boolean(),
+            hold: fc.boolean(),
+          }),
+          fc.record({ kind: fc.constant("approval" as const), mode: fc.constantFrom("auto" as const, "prompt" as const) }),
+          fc.record({ kind: fc.constant("project" as const), mode: fc.constantFrom("prompt" as const, null) }),
+          fc.record({ kind: fc.constant("enabled" as const), value: fc.boolean() }),
+          fc.constant({ kind: "release" as const }),
+          fc.constant({ kind: "check" as const }),
+        );
+
+        const yieldTurns = async () => {
+          for (let turn = 0; turn < 4; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+        };
+
+        async function replay(commands: readonly Command[]) {
+          const gates: Array<() => void> = [];
+          const unaskedCalls: string[] = [];
+          let opening: { explicit: boolean; hold: boolean } = { explicit: false, hold: false };
+          const settings = { enabled: true, approval: "auto" as "auto" | "prompt", project: null as "prompt" | null };
+          const allowed = () => settings.enabled && settings.approval === "auto" && settings.project !== "prompt";
+          const connect = vi.fn(async () => {
+            const session = opening;
+            return {
+              client: {
+                listTools: vi.fn(async () => {
+                  if (session.hold) await new Promise<void>((resolve) => gates.push(resolve));
+                  return { tools };
+                }),
+                callTool: vi.fn(async () => {
+                  if (!session.explicit && !allowed()) {
+                    unaskedCalls.push(JSON.stringify(settings));
+                  }
+                  return { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } };
+                }),
+                close: vi.fn(async () => undefined),
+                getServerVersion: () => ({ name: "pwrapps", version: "1.0.0" }),
+              },
+              transport: { close: vi.fn(async () => undefined) },
+            };
+          });
+          const { connection, service } = serviceWith({ upstream: { connect } as never });
+          const outstanding: Array<Promise<unknown>> = [];
+          // Whether a report the operator asked for may still be the answer.
+          let checkedSinceChange = false;
+          const release = () => {
+            for (const open of gates.splice(0)) open();
+          };
+          for (const [step, cmd] of commands.entries()) {
+            if (cmd.kind === "read") {
+              opening = { explicit: cmd.explicit, hold: cmd.hold };
+              outstanding.push(service.listConnectionTools({
+                connectionId: connection.id,
+                ...(cmd.refresh ? { refresh: true } : {}),
+                ...(cmd.explicit ? { readAccess: true } : {}),
+              }).catch(() => undefined));
+              if (cmd.explicit) checkedSinceChange = true;
+              else if (cmd.refresh) checkedSinceChange = false;
+              await yieldTurns();
+              opening = { explicit: false, hold: false };
+            } else if (cmd.kind === "approval") {
+              settings.approval = cmd.mode;
+              checkedSinceChange = false;
+              await service.setConnectionToolApproval(connection.id, cmd.mode);
+            } else if (cmd.kind === "project") {
+              settings.project = cmd.mode;
+              checkedSinceChange = false;
+              await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", cmd.mode);
+            } else if (cmd.kind === "enabled") {
+              settings.enabled = cmd.value;
+              checkedSinceChange = false;
+              await service.setConnectionEnabled(connection.id, cmd.value);
+            } else if (cmd.kind === "release") {
+              release();
+              await yieldTurns();
+            } else {
+              release();
+              await Promise.all(outstanding.splice(0));
+              const settled = await service.listConnectionTools({ connectionId: connection.id });
+              const state = settled.access?.state;
+              expect({ step, state, unaskedCalls }).toEqual({
+                step,
+                state: allowed()
+                  ? "reported"
+                  : checkedSinceChange && state === "reported" ? "reported" : "needs_confirmation",
+                unaskedCalls: [],
+              });
+            }
+          }
+          release();
+          await Promise.all(outstanding);
+          expect(unaskedCalls).toEqual([]);
+        }
+
+        // Caught a read that began under automatic approval calling the
+        // report after the operator had switched to asking first.
+        it("asks first when approval changes while a read is under way", async () => {
+          await replay([
+            { kind: "read", explicit: false, refresh: false, hold: true },
+            { kind: "approval", mode: "prompt" },
+            { kind: "check" },
+          ]);
+        });
+
+        // The same, with the connection turned off mid-read.
+        it("does not call the report after the switch turns off mid-read", async () => {
+          await replay([
+            { kind: "read", explicit: false, refresh: true, hold: true },
+            { kind: "enabled", value: false },
+            { kind: "release" },
+          ]);
+        });
+
+        it("holds across generated reads and setting changes", async () => {
+          await fc.assert(
+            fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 16, size: "max" }), replay),
+            { numRuns: Number(process.env.MBT_RUNS ?? 5) },
+          );
+        });
+      });
+
       it("forwards an explicit access check through the owner broker", async () => {
         const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
         const { connection, registry, service } = serviceWith({ upstream });
