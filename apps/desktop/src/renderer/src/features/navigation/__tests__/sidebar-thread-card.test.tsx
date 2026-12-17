@@ -1206,6 +1206,18 @@ describe("sidebar thread card", () => {
       "11 ahead of main · 1 unpublished on a detached HEAD",
     ],
     [
+      "a fresh detached HEAD even with its base",
+      { baseBranch: "main", baseAheadCommitCount: 0, baseBehindCommitCount: 0 },
+      "HEAD",
+      "Even with main",
+    ],
+    [
+      "a fresh detached HEAD behind its base",
+      { baseBranch: "main", baseAheadCommitCount: 0, baseBehindCommitCount: 4 },
+      "HEAD",
+      "4 behind main",
+    ],
+    [
       "only new files, which change no line count",
       { dirtyFiles: 2, untrackedFiles: 2 },
       "fix/factory-icons",

@@ -316,6 +316,11 @@ export function threadInfoRowFacts(
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;
   const behind = git?.baseBehindCommitCount ?? 0;
+  // A resolved base with no drift still gets the row ("Even with main"):
+  // an empty card reads the same as counts that never arrived.
+  const baseResolved = Boolean(git?.baseBranch)
+    && git?.baseAheadCommitCount !== undefined
+    && git?.baseBehindCommitCount !== undefined;
   // Files, not lines: a branch of only binary changes still has a diff.
   const baseDiff = git && ahead > 0 && (git.baseDiffFiles ?? 0) > 0
     ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
@@ -340,7 +345,7 @@ export function threadInfoRowFacts(
     ...(folderListTruncated(thread) ? { foldersTruncated: true as const } : {}),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
-    ...(ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
+    ...(baseResolved || ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
       ? {
           base: {
             ...(git?.baseBranch ? { name: git.baseBranch } : {}),
