@@ -2021,7 +2021,9 @@ export class DesktopFederationRuntime {
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
       createSocket: options.createSocket,
-      securePairing: this.configuredEndpoints.some(url => /^(https|wss):/i.test(url)),
+      // Only an explicit plain route can opt out of TLS. The dialer still
+      // checks this peer's pin before opening a socket and never redirects.
+      securePairing: !this.configuredEndpoints.includes(options.url) || !/^(http|ws):/i.test(options.url),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
     }, controller.signal);
