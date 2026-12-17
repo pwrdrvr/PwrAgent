@@ -1,0 +1,190 @@
+import fc from "fast-check";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ForgeFeedback } from "../workflows/forge-feedback";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+const warn = vi.hoisted(() => vi.fn());
+vi.mock("../log", () => ({ getMainLogger: () => ({ warn }) }));
+
+type Input = Parameters<ForgeFeedback["observe"]>[0];
+type Item = Parameters<Input["deliver"]>[0];
+const since = 1_700_000_000_000;
+const minute = 60_000;
+const repository: Input["repository"] = { host: "github.com", provider: "github", owner: "org", repo: "repo" };
+const target = { key: "org/repo#7:binding", number: 7, since, repository };
+const comments = "list_issue_comments";
+const reviews = "list_pull_request_reviews";
+const threads = "list_pull_request_review_threads";
+const row = (id: number, text = "private text", at = since) => ({
+  id, body: { text, truncated: false }, createdAt: new Date(at).toISOString(),
+});
+const inline = (commentId: number) => ({ ...row(999), commentId });
+const empty = { comments: [], reviews: [], threads: [] };
+
+let clock: ReturnType<typeof createSimulatedClock>;
+let observer: ForgeFeedback;
+let delivered: Item[];
+const deliver = async (item: Item) => { delivered.push(item); };
+
+beforeEach(() => {
+  clock = createSimulatedClock(since);
+  observer = new ForgeFeedback();
+  delivered = [];
+  warn.mockClear();
+});
+
+afterEach(() => {
+  observer.stop();
+  clock.restore();
+});
+
+it("routes only post-binding evidence by exact forge ID and distinguishes edits across restarts", async () => {
+  let text = "private text";
+  const call = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+    comments: [
+      row(1, text, since - 1), row(2, " "), row(0), row(1.5), row(3, "x".repeat(4001)),
+      { ...row(4), body: { text, truncated: true } }, { ...row(5), createdAt: undefined }, row(6, text),
+    ],
+    reviews: [{ ...row(6), submittedAt: new Date(since).toISOString() }, row(7)],
+    threads: [{ isResolved: true, comments: [inline(8)] }, { comments: [inline(9)] }],
+  }));
+  const poll = () => observer.observe({ ...target, call, deliver });
+  await poll();
+  const pr = { repository, number: 7 };
+  expect(call.mock.calls.map(([name, args]) => [name, args])).toEqual([
+    [comments, { ...pr, page: 1, perPage: 20, kind: "pr" }],
+    [reviews, { ...pr, page: 1, perPage: 20 }],
+    [threads, { ...pr, perPage: 10 }],
+  ]);
+  const digest = expect.stringMatching(/^[a-f0-9]{64}$/);
+  expect(delivered).toEqual([
+    { kind: "comment", commentId: 6, revision: digest },
+    { kind: "review", commentId: 6, revision: digest },
+    { kind: "inline", commentId: 9, revision: digest },
+  ]);
+  const original = delivered.slice();
+  clock.advance(5 * minute);
+  await poll();
+  expect(delivered).toEqual(original);
+  text = "changed at the same timestamp";
+  clock.advance(5 * minute);
+  await poll();
+  expect(delivered).toHaveLength(4);
+  expect(delivered[3]!.revision).not.toBe(original[0]!.revision);
+  observer.stop();
+  observer = new ForgeFeedback();
+  await poll();
+  expect(delivered.slice(4)).toEqual([delivered[3], ...original.slice(1)]);
+});
+
+it("waits for later GitLab discussion pages to classify overlapping MR notes, even resolved ones", async () => {
+  const call = vi.fn(async (name: string, args: Record<string, unknown>) => {
+    if (name === comments) return { comments: [row(1), row(2), row(3)] };
+    if (!args.after) return { threads: [], next: { after: "2" } };
+    return { threads: [{ comments: [inline(2)] }, { isResolved: true, comments: [inline(3)] }] };
+  });
+  const poll = () => observer.observe({
+    ...target, repository: { ...repository, host: "gitlab.com", provider: "gitlab", owner: "a/b" }, call, deliver,
+  });
+  await poll();
+  expect(delivered).toEqual([]);
+  clock.advance(minute);
+  await poll();
+  expect(call.mock.calls.map(([name, args]) => [name, args.after])).toEqual([
+    [comments, undefined], [threads, undefined], [threads, "2"],
+  ]);
+  expect(delivered.map(item => [item.kind, item.commentId])).toEqual([["comment", 1], ["inline", 2]]);
+});
+
+it("resumes later pages within the script's ten-page window and drains newest first without more reads", async () => {
+  const call = vi.fn(async (name: string, args: Record<string, unknown>) => {
+    if (name !== comments) return empty;
+    const page = Number(args.page);
+    return { comments: [row(page)], nextPage: page + 1 };
+  });
+  const poll = () => observer.observe({ ...target, call, deliver });
+  for (let page = 1; page <= 10; page++) {
+    await poll();
+    clock.advance(minute - 1);
+    await poll();
+    expect(call.mock.calls.filter(([name]) => name === comments)).toHaveLength(page);
+    clock.advance(1);
+  }
+  expect(delivered.map(item => item.commentId)).toEqual([10, 9]);
+  expect(call).toHaveBeenCalledTimes(14);
+  for (let i = 0; i < 4; i++) {
+    await poll();
+    clock.advance(minute);
+  }
+  expect(call.mock.calls.filter(([name]) => name === comments)).toHaveLength(10);
+  expect(delivered.map(item => item.commentId)).toEqual([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+});
+
+it("isolates read failures and rejected deliveries, retries the failed cursor and logs no forge content", async () => {
+  const offsets: unknown[] = [];
+  const call: Input["call"] = async (name, args) => {
+    if (name !== threads) return { comments: [row(1), row(2)], reviews: [{ ...row(3), submittedAt: row(3).createdAt }] };
+    offsets.push(args.after);
+    if (!args.after) return { threads: [], next: { after: "opaque" } };
+    if (offsets.length === 2) throw new Error("private text");
+    return { threads: [{ comments: [inline(4)] }] };
+  };
+  const accept = vi.fn(deliver).mockRejectedValueOnce(new Error("private text"));
+  const poll = () => observer.observe({ ...target, call, deliver: accept });
+  await poll();
+  expect(delivered.map(item => item.commentId)).toEqual([3]);
+  clock.advance(minute);
+  await poll();
+  expect(accept).toHaveBeenCalledTimes(2);
+  clock.advance(5 * minute);
+  await poll();
+  expect(offsets).toEqual([undefined, "opaque", "opaque"]);
+  expect(delivered.map(item => item.commentId)).toEqual([3, 2, 1, 4]);
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(warn.mock.calls)).not.toContain("private text");
+});
+
+it("coalesces observers and fences late completions after stop under scheduled provider and delivery races", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.integer({ min: 1, max: 5 }), async (scheduler, stop, size) => {
+    const feedback = new ForgeFeedback();
+    const ids = Array.from({ length: size }, (_, i) => i + 1);
+    const reads: string[] = [];
+    const requests: AbortSignal[] = [];
+    const starts: number[] = [];
+    let stopped = false;
+    let late = false;
+    const input: Input = {
+      ...target,
+      call: (name, _args, signal) => {
+        late ||= stopped;
+        reads.push(name);
+        requests.push(signal);
+        return scheduler.schedule(Promise.resolve({ ...empty, comments: ids.map(id => row(id)) }), name);
+      },
+      deliver: item => {
+        late ||= stopped;
+        starts.push(item.commentId);
+        return scheduler.schedule(Promise.resolve(), "deliver");
+      },
+    };
+    const first = feedback.observe(input);
+    const other = scheduler.schedule(Promise.resolve(), "reobserve").then(() => feedback.observe(input));
+    const shutdown = scheduler.schedule(Promise.resolve(), "stop").then(() => {
+      if (stop) {
+        stopped = true;
+        feedback.stop();
+      }
+    });
+    let done = false;
+    const result = Promise.all([first, other, shutdown]).finally(() => { done = true; });
+    await drainSchedulerUntil(scheduler, () => done);
+    await result;
+    expect(late).toBe(false);
+    expect(reads[0]).toBe(comments);
+    expect(new Set(reads).size).toBe(reads.length);
+    expect(requests.every(signal => signal.aborted === stop)).toBe(true);
+    const expected = ids.reverse().slice(0, 2);
+    expect(starts).toEqual(stop ? expected.slice(0, starts.length) : expected);
+    feedback.stop();
+  }), { numRuns: dstRunCount(20) });
+});
