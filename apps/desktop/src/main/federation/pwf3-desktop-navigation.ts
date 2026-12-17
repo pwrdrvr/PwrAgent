@@ -1,4 +1,3 @@
-import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { isAppServerBackendKind, type NavigationQueryPage, type NavigationQueryRequest,
   type NavigationQueueProjection, type NavigationQueueProjectionRequest, type NavigationRow,
@@ -7,9 +6,8 @@ import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead,
   type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { threadListAnchor } from "@pwragent/shared/contracts/pwf3-domain";
 import { lensMetadata, queueMetadata } from "@pwragent/shared/contracts/pwf3-navigation-fields";
-import { collections, detail, fullRow } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, fullRow } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { orderWorkspaceDirectories, selectPrimaryWorkspaceDirectories } from "../app-server/navigation-detail-service";
 import type { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
 
@@ -73,6 +71,9 @@ export class Pwf3DesktopNavigation {
     const { lens, filter, roots, attention, reactions } = query;
     const scope = encodeValue(collections[Id.THREAD_LIST].scope, {
       kind: "lens", projection: "full", selector: {
+        ...(request.attentionView && {
+          attentionLease: request.attentionView.id, promoteOnTurnEnd: request.attentionView.promoteOnTurnEnd,
+        }),
         lensId: lens, ...(filter && { filter }), ...(roots && { roots }), ...(attention && { attention }),
         ...(reactions && { reactions }), ...(request.backend && request.backend !== "all" && { backend: request.backend }),
       },
@@ -104,36 +105,23 @@ export class Pwf3DesktopNavigation {
   }
 
   async selected(request: NavigationSelectedDetailRequest): Promise<NavigationSelectedDetailResponse> {
-    if (request.collection || request.probeWorkingStates) return reject();
-    const thread = { backend: request.ref.backend, threadId: request.ref.threadId };
-    const description = unwrap(await this.reader.describe({ thread, viewOnly: request.lookup === "thread-link" },
-      this.remaining(), this.signal));
-    const { selected } = description.header;
+    const { ref: { backend, threadId }, lookup, collection, knownRevision,
+      includeWorkspaceConfiguration, workspaceDirectoryScope, probeWorkingStates } = request;
+    const thread = { backend, threadId };
+    const description = unwrap(await this.reader.describe({
+      thread, viewOnly: lookup === "thread-link",
+      selection: {
+        ...(collection && { collection: { name: collection.name, ...(collection.cursor && { cursor: collection.cursor }) } }),
+        ...(knownRevision && { knownRevision }), ...(includeWorkspaceConfiguration && { includeWorkspaceConfiguration }),
+        ...(workspaceDirectoryScope && { workspaceDirectoryScope }), ...(probeWorkingStates && { probeWorkingStates }),
+      },
+    }, this.remaining(), this.signal));
+    const selected = description.header.selection;
     if (!selected) return reject(E.ERR_PROTOCOL_VIOLATION);
-    const digest = revision(encodeCbor([
-      request.lookup ?? null, !!request.includeWorkspaceConfiguration, request.workspaceDirectoryScope ?? null,
-      encodeValue(detail, { ...description, snapshot: { ...description.snapshot, seq: 0n } }),
-    ]));
-    const current = token(digest);
-    const links = request.workspaceDirectoryScope === "primary"
-      ? selectPrimaryWorkspaceDirectories(selected) : orderWorkspaceDirectories(selected);
-    const summaries = new Map(description.header.inline.map(workspace => [workspace.dirId, workspace]));
+    const { configuration, ...facts } = selected;
     return {
-      protocol: 2, ref: thread, revision: current, identity: "present", readiness: "ready", lookup: request.lookup,
-      ...(request.knownRevision === current ? { unchanged: true } : {
-        thread: { id: thread.threadId, source: thread.backend, ...selected },
-        ...(request.includeWorkspaceConfiguration && {
-          workspaceDirectories: links.map(({ id, path, label }) => {
-            const workspace = summaries.get(id);
-            if (workspace && workspace.path !== path) return reject(E.ERR_PROTOCOL_VIOLATION);
-            return { key: id, path, label, ...(workspace && { gitStatus: {
-              currentBranch: workspace.headBranch, originRepository: workspace.repoKey,
-              ahead: workspace.ahead, behind: workspace.behind,
-            } }) };
-          }),
-          ...(description.header.workspaceCount > links.length && { workspaceDirectoriesIncomplete: true as const }),
-        }),
-      }),
+      protocol: 2, ref: thread, lookup, ...facts,
+      ...(configuration && { thread: { ...configuration, id: threadId, source: backend } }),
     };
   }
 

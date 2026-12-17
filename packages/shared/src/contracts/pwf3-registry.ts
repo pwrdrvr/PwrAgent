@@ -8,6 +8,8 @@ import {
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
+import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
+import { selection, selectionRequest } from "./pwf3-selected-detail";
 import { desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
@@ -147,8 +149,11 @@ const gitSummary = row({
 });
 const pr = row({ org: id, repo: id, number: integer(1, 0xffffffff), title: label });
 const commit = row({ sha: id, summary: label, author: id, time: u64 });
+// Keep the owner's raw Markdown bound in UTF-16 units, including multibyte link targets.
+const queueDisplay = refine(text(3 * QUEUED_DISPLAY_TEXT_MAX_RAW), "bounded queue display",
+  value => value.length <= QUEUED_DISPLAY_TEXT_MAX_RAW);
 const queueFields = {
-  queueEntryId: id, origin: id, displayText: label, createdAtMs: u64, position: u32, paused: bool, revision,
+  queueEntryId: id, origin: id, displayText: queueDisplay, createdAtMs: u64, position: u32, paused: bool, revision,
 };
 const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
 const queueEntry = row({ ...queueFields, input: body, resources });
@@ -233,11 +238,28 @@ export function collectionResponse<T>(item: Schema<T>) {
 const header = refine(row({
   threadId: id, model: opt(id), executionMode: opt(id), providerState: opt(id), lease: opt(id),
   workspaceCount: u16, inline: array(gitSummary, 16), manifest: dictionary(row({ count: u32, rev: digest }), 13),
-  selected: opt(selectedSummary),
+  selected: opt(selectedSummary), selection: opt(selection),
 }), "inline subset", h => h.inline.length <= h.workspaceCount);
-export const describe = row({ thread: threadKey, viewOnly: bool });
+export const describe = refine(row({ thread: threadKey, viewOnly: bool, selection: opt(selectionRequest) }),
+  "read-only link lookup", request => !request.viewOnly || !request.selection?.probeWorkingStates && !request.selection?.collection);
 export const detail = refine(row({ thread: threadKey, header, snapshot: replayCursor }),
   "matching header thread", v => v.header.threadId === v.thread.threadId);
+export function descriptionFor(request: Infer<typeof describe>) {
+  return refine(detail, "matching selected thread and page", result => {
+    if (result.thread.backend !== request.thread.backend || result.thread.threadId !== request.thread.threadId) return false;
+    const answer = result.header.selection;
+    if (!answer || !request.selection) return !answer && !request.selection;
+    const expected = request.selection.collection;
+    if (answer.collectionPage) {
+      return answer.collectionPage.name === expected?.name && answer.collectionPage.revision === answer.revision
+        && !answer.configuration && !answer.unchanged;
+    }
+    if (answer.unchanged) return !expected && answer.revision === request.selection.knownRevision && !answer.configuration;
+    if (answer.identity === "present" || answer.identity === "archived") return !expected && !!answer.configuration;
+    return !answer.configuration;
+  });
+}
+
 export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor),
 }), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
@@ -777,7 +799,7 @@ function buildRegistry() {
     });
   }
 
-  register("thread.describe", 2, 1n, describe, detail);
+  register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, historyWindow);
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
@@ -965,9 +987,6 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
         || (dispatch && !sameValue(response.get(3), request.get(5)))) {
         throw new SchemaError("constraint", [method], "matching command identity");
       }
-    }
-    if (method === "thread.describe" && !sameValue(request.get(1), response.get(1))) {
-      throw new SchemaError("constraint", [method], "matching thread");
     }
     if (method === "resource.commit" && !sameValue(request.get(1), response)) {
       throw new SchemaError("constraint", [method], "matching committed resource");

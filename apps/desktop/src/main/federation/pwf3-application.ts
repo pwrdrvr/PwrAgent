@@ -11,7 +11,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
-import { readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
+import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
 import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
@@ -309,10 +309,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     };
     return new LiveCollections({
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode,
-      index: async signal => {
+      scopeKey: `federation:${peer}`, selected: readPwf3Selection,
+      index: async (signal, backend) => {
         signal.throwIfAborted();
         requireCapability("thread_navigation");
-        const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
+        const index = await loadLocalNavigationQueryIndex({ backend, callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
         requireCapability("thread_navigation");
         return index;
       },

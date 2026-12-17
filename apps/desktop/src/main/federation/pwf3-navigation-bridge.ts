@@ -1,3 +1,4 @@
+import { navigationIpcFailure } from "../../shared/navigation-ipc-result";
 import { DescribeRpc, type RelayDescribe } from "./pwf3-describe-rpc";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { describe } from "@pwragent/shared/contracts/pwf3-registry";
@@ -92,7 +93,7 @@ export class Pwf3NavigationBridge {
       owner.authorizeRead("thread.describe");
       return { ok: true as const, value };
     } catch (error) {
-      if (error instanceof NavigationQueryError && error.code === "navigation_busy") return failure(WireErrorCode.ERR_OVERLOADED_BUSY);
+      if (error instanceof NavigationQueryError) return navigationIpcFailure(error);
       throw error;
     }
   }
@@ -143,6 +144,7 @@ export class Pwf3NavigationBridge {
         if (error instanceof NavigationQueryError && error.code === "navigation_busy") {
           return { ok: false, error: { code: WireErrorCode.ERR_OVERLOADED_BUSY, retryable: true, retry_after_ms: 100 } };
         }
+        if (error instanceof NavigationQueryError) return navigationIpcFailure(error);
         throw error;
       }
     };

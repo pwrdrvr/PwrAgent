@@ -4,7 +4,7 @@ import { failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { describe, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
+import { describe, descriptionFor, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 
@@ -60,11 +60,9 @@ export class DescribeRpc {
         call.finish(error.ok ? { ok: false, error: error.value } : error);
       } else {
         const payload = body(frame.payload);
-        const value = decodeValue(detail, payload.get(1));
-        const { backend, threadId } = call.request.thread;
+        const value = decodeValue(descriptionFor(call.request), payload.get(1));
         const code = denied(this.session, this.session.peerReceiveScopes);
-        if (frame.frameType !== 2 || payload.size !== 1 || value.thread.backend !== backend
-          || value.thread.threadId !== threadId) call.finish(failure());
+        if (frame.frameType !== 2 || payload.size !== 1) call.finish(failure());
         else call.finish(code ? failure(code) : { ok: true, value });
       }
     } catch {

@@ -7,10 +7,10 @@ import type { AppServerBackendKind } from "./normalized-app-server";
 const id = text(512, 1);
 const label = text(1024);
 const path = text(4096);
-const backend = refine(id, "backend", v => v === "codex" || v === "claude" || /^acp:[A-Za-z0-9._-]+$/.test(v)) as Schema<AppServerBackendKind>;
+export const backend = refine(id, "backend", v => v === "codex" || v === "claude" || /^acp:[A-Za-z0-9._-]+$/.test(v)) as Schema<AppServerBackendKind>;
 const mode = one("default", "auto", "full-access");
 const identity = row({ backend, threadId: id, ownerInstanceId: opt(id) });
-const directory = row({
+export const directory = row({
   id, label, path, worktreePath: opt(path), worktreeOwnership: opt(literal("external")),
   scratchWorkspaceRoot: opt(path), gitBranch: opt(id), kind: one("local", "worktree"),
   repositoryKey: opt(id), repositoryKeys: opt(array(id, 32)),
@@ -41,7 +41,13 @@ const homeProject = row({
     refuseThreadMessages: bool, wakeupPolicy: one("hold", "discard"),
   })),
 });
-const pullRequest = row({
+export const mergeQueue = row({
+  kind: one("merge_queue", "merge_train"), state: one("not_queued", "queued", "group_checks_running",
+    "merging", "unmergeable", "removed", "merged_by_queue"), position: opt(u32), enqueuedAt: opt(u53),
+  removedAt: opt(u53), removedReason: opt(one("checks_failed", "checks_timed_out", "merge_conflict", "other")),
+  removedReasonText: opt(label),
+});
+export const pullRequest = row({
   provider: id, number: u32, org: id, repo: id, sourceRepository: opt(row({ provider: id, org: id, repo: id })),
   title: opt(path), labels: opt(array(label, 128)), baseRefName: opt(id), baseSha: opt(id), headRefName: opt(id),
   linkedDirectoryPaths: opt(array(path, 64)), explicitlyAttached: opt(literal(true)), autoFixOff: opt(literal(true)),
@@ -49,12 +55,7 @@ const pullRequest = row({
   checkState: opt(one("failing", "passing", "pending", "unknown")), checksStillRunning: opt(bool),
   checksAllSkipped: opt(literal(true)), lifecycleState: opt(one("open", "merged", "closed")),
   reviewState: opt(one("draft", "ready_for_review")), mergeState: opt(one("mergeable", "conflicting", "unknown")),
-  mergeQueue: opt(row({
-    kind: one("merge_queue", "merge_train"), state: one("not_queued", "queued", "group_checks_running",
-      "merging", "unmergeable", "removed", "merged_by_queue"), position: opt(u32), enqueuedAt: opt(u53),
-    removedAt: opt(u53), removedReason: opt(one("checks_failed", "checks_timed_out", "merge_conflict", "other")),
-    removedReasonText: opt(label),
-  })),
+  mergeQueue: opt(mergeQueue),
   allowedMergeMethods: opt(array(one("squash", "rebase", "merge"), 3)), viewerCanMerge: opt(bool),
   githubStack: opt(row({ number: u32, position: u32, size: u32 })), headSha: opt(id), failedCheckUrl: opt(path),
   commitShas: opt(array(id, 256)), additions: opt(u32), deletions: opt(u32), changedFiles: opt(u32),
@@ -65,7 +66,7 @@ const pullRequest = row({
 // local summary property must never become visible to a viewer by accident.
 export const summaryFields = {
   titleSource: one("explicit", "derived", "fallback"), inbox, linkedDirectories: array(directory, 64),
-  createdAt: opt(u53), updatedAt: opt(u53), archivedAt: opt(u53), threadStatus: opt(one("active", "idle", "notLoaded", "unknown")),
+  createdAt: opt(u53), updatedAt: opt(u53), archivedAt: opt(u53), threadStatus: opt(one("active", "idle", "notLoaded", "systemError", "unknown")),
   hasActiveSubAgent: opt(bool), hasBackgroundTasks: opt(bool), hasAgentCommands: opt(bool),
   projectKey: opt(path), checkoutProject: opt(row({ key: path, label, repositoryKey: opt(id) })),
   gitBranch: opt(id), gitOriginUrl: opt(path), observedGitBranch: opt(id), primaryGitRepository: opt(id),
@@ -112,7 +113,7 @@ export const lensSelector = row({
   attention: opt(one("active", "active-local", "active-remote", "review", "approval", "input", "question",
     "failed", "held", "delivery", "blocked", "waiting")),
   reactions: opt(row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) })),
-  backend: opt(backend),
+  backend: opt(backend), promoteOnTurnEnd: opt(bool),
 });
 export const queueMetadata = row({ queuedExecutionMode: opt(mode), queuedNativeMode: opt(label) });
 export const queueOptions = row({

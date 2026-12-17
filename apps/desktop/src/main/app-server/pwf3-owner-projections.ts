@@ -1,18 +1,21 @@
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
+import { configurationFields, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
 import { collections, detail, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
 import { projectNavigationQuery, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
-import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId as Id, WireErrorCode, unsupportedInventoryScope, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, type NavigationRow, buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse, type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
+import { type NavigationDirectorySummary, type NavigationQueryRequest, type NavigationSelectedDetailRequest, type NavigationRow,
+  buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
+  type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -22,7 +25,8 @@ import {
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
-import { NavigationQueryError } from "./navigation-query-store";
+import { getDesktopNavigationQueryStore, NavigationQueryError } from "./navigation-query-store";
+import { navigationPullRequestProjection } from "./navigation-query-source";
 
 // The host binds these reads to the authenticated viewer before dispatch.
 // A scope selects only within that inventory. It never supplies a path or peer.
@@ -35,7 +39,9 @@ export interface AuthorizedInventory {
   origin?(backend: string, threadId: string): string | undefined;
   attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
-  index(signal: AbortSignal): Promise<NavigationQueryIndex>;
+  index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
+  scopeKey?: string;
+  selected?(request: NavigationSelectedDetailRequest, signal: AbortSignal): Promise<NavigationSelectedDetailResponse>;
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
@@ -48,6 +54,9 @@ export interface AuthorizedInventory {
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
 }
+
+export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (request, signal) =>
+  getDesktopNavigationDetailService().readSelectedDetail(request, { signal, includePendingWakes: true });
 
 export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
   (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
@@ -86,6 +95,7 @@ type Projection = Pwf3CollectionProjection;
 type Observation = {
   list?: Projection;
   lenses?: Map<string, Projection>;
+  hasAttachments?: boolean;
   pendingList?: { controller: AbortController; result: Promise<Projection>; readers: number };
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
@@ -188,7 +198,7 @@ function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryInde
 
 // Explicit allowlist, including for future properties on the local contracts.
 // The registry validates every retained value before the RPC is sent.
-function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: typeof summaryFields, git: boolean) {
+function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
   const fields = new Map<string, unknown>();
   for (const key of Object.keys(shape)) {
     const value: unknown = Reflect.get(thread, key);
@@ -196,14 +206,23 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
     if (key === "queueHeld" || key.startsWith("dependency") || key === "prAutoDispatchActive") {
       if (!value) continue;
     }
-    fields.set(key, value);
+    if (key === "agent" && thread.agent) {
+      const { name, instructionLineCount, instructionsTooLong, updatedAt } = thread.agent;
+      fields.set(key, { name, instructionLineCount, instructionsTooLong, updatedAt });
+    } else if (key === "codexEnvironmentRuntime" && "codexEnvironmentRuntime" in thread && thread.codexEnvironmentRuntime) {
+      const { shellEnvironment: _env, actionOutput: _output, ...runtime } = thread.codexEnvironmentRuntime;
+      fields.set(key, runtime);
+    } else fields.set(key, value);
   }
   if (!git) {
     for (const key of ["gitBranch", "gitOriginUrl", "observedGitBranch", "primaryGitRepository", "checkoutProject",
+      "handoffOrigin", "activePrWatches", "prCiWatches", "prAutoDispatchPending",
+      "workspaceMissing", "workspaceHibernated", "workspaceHandoff", "codexEnvironmentRuntime", "codexEnvironmentOptions",
       "projectKey", "stackLeadPrKey", "gitWorkingState", "gitWorkingStateFetchedAt", "homeProject", "prs"]) fields.delete(key);
     fields.set("linkedDirectories", []);
     if (thread.linkedDirectories.length && "rowRevision" in thread) fields.set("linkedDirectoriesTruncated", true);
   }
+  if ("title" in shape) fields.set("title", thread.title);
   if (!fields.has("titleSource")) fields.set("titleSource", "derived");
   if (!fields.has("inbox")) fields.set("inbox", { inInbox: false });
   // Local projections can include own optional properties set to undefined.
@@ -222,10 +241,66 @@ function inlineLinks(thread: NavigationThreadSummary) {
   return links;
 }
 
+const gitCollections = new Set(["prs", "stackLayers", "workspaceDirectories", "retainedBranchDriftPairs",
+  "worktreeSnapshots", "environmentActionRuns"]);
+
+async function describeSelection(owner: AuthorizedInventory, request: DescribeRequest,
+  snapshot: DescribeResult["snapshot"], signal: AbortSignal): Promise<DescribeResult> {
+  const { backend, threadId } = request.thread;
+  if (!owner.selected || !isAppServerBackendKind(backend)) return unavailable();
+  const options = request.selection!;
+  const git = owner.gitAllowed?.() ?? true;
+  if (!git && (options.probeWorkingStates || options.collection && gitCollections.has(options.collection.name))) return unavailable();
+  owner.authorizeNavigation?.();
+  // The read-only link resolver is also authoritative for archived identities,
+  // which need not be members of the active sidebar inventory.
+  if (!request.viewOnly) {
+    authorizedThread(owner, await owner.index(signal), request.thread);
+    signal.throwIfAborted();
+    owner.authorizeDetail?.();
+  }
+  // Do not let a less privileged read reuse a baseline containing workspace details.
+  const prefix = git ? "git." : "thread.";
+  const response = await owner.selected({
+    ...options, ref: { backend, threadId }, protocol: 2, supportsPagedEnvironmentActionRuns: true,
+    lookup: request.viewOnly ? "thread-link" : undefined,
+    knownRevision: options.knownRevision?.startsWith(prefix) ? options.knownRevision.slice(prefix.length) : undefined,
+    includeWorkspaceConfiguration: git && options.includeWorkspaceConfiguration,
+  }, signal);
+  signal.throwIfAborted();
+  owner.authorizeNavigation?.();
+  owner.authorizeDetail?.();
+  const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
+  if (git && owner.gitAllowed?.() === false || response.ref.backend !== backend || response.ref.threadId !== threadId
+    || thread && (thread.source !== backend || thread.id !== threadId)) return unavailable();
+  const projected = selection.parse(defined({
+    identity, readiness, unchanged, revision: collectionPage ? response.revision : prefix + response.revision,
+    configuration: thread && navigationFields(thread, configurationFields, git),
+    collections: collections?.filter(item => git || !gitCollections.has(item.name)), collectionPage,
+    workspaceDirectories: git ? response.workspaceDirectories
+      : options.includeWorkspaceConfiguration && thread ? [] : undefined,
+    workspaceDirectoriesIncomplete: git ? response.workspaceDirectoriesIncomplete : undefined,
+  }), "encode", []).value;
+  return {
+    thread: request.thread, snapshot,
+    header: { threadId, workspaceCount: git ? thread?.linkedDirectories.length ?? 0 : 0,
+      inline: [], manifest: new Map(), selection: projected },
+  };
+}
+
 export async function describeThread(owner: AuthorizedInventory, request: DescribeRequest,
   snapshot: DescribeResult["snapshot"], signal: AbortSignal): Promise<DescribeResult> {
   signal.throwIfAborted();
   owner.authorizeDetail?.();
+  if (request.selection) {
+    const result = await describeSelection(owner, request, snapshot, signal);
+    try {
+      if (encodeCbor(encodeValue(detail, result)).length <= 252 * 1024) return result;
+    } catch (error) {
+      if (!(error instanceof CborSizeError)) throw error;
+    }
+    throw Object.assign(new Error("Selected detail exceeds frame budget"), { code: WireErrorCode.ERR_ITEM_TOO_LARGE });
+  }
   const index = await owner.index(signal);
   signal.throwIfAborted();
   const thread = authorizedThread(owner, index, request.thread);
@@ -323,9 +398,11 @@ function listSelector(scope: DetCbor) {
     const value = decodeValue(collections[Id.THREAD_LIST].scope, scope);
     if (value.projection === "full" && value.kind === "exact") return value;
     if (value.projection === "full" && value.kind === "lens") {
-      const { lensId, attentionLease, backend, ...options } = value.selector;
-      if ((lensId === "inbox" || lensId === "recents" || lensId === "attention") && attentionLease === undefined) {
-        return { kind: "lens" as const, backend, query: { kind: "lens" as const, lens: lensId, ...options } } as const;
+      const { lensId, attentionLease, promoteOnTurnEnd, backend, ...options } = value.selector;
+      if ((lensId === "inbox" || lensId === "recents" || lensId === "attention")
+        && (attentionLease !== undefined || promoteOnTurnEnd === undefined)) {
+        const attentionView = attentionLease ? { id: attentionLease, promoteOnTurnEnd: promoteOnTurnEnd ?? true } : undefined;
+        return { kind: "lens" as const, backend, attentionView, query: { kind: "lens" as const, lens: lensId, ...options } } as const;
       }
     }
   } catch (error) {
@@ -335,14 +412,35 @@ function listSelector(scope: DetCbor) {
   throw Object.assign(new Error("Unsupported thread list selector"), { code: WireErrorCode.ERR_INVALID_REQUEST });
 }
 
-function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, list: Projection,
-  selector: ReturnType<typeof listSelector>, scope: DetCbor, seq: bigint) {
+// The query store owns window-specific rank history and resolves visible PRs
+// against the live registry. Neither is determined solely by index identity.
+async function liveLens(scopeKey: string, index: NavigationQueryIndex, request: NavigationQueryRequest,
+  signal: AbortSignal) {
+  const store = getDesktopNavigationQueryStore();
+  const pullRequests = navigationPullRequestProjection({ kind: "lens", signal, backgroundValidation: true, backend: request.backend });
+  const options = { scopeKey, loadIndex: async () => index, pullRequests, incremental: true };
+  const first = await store.readPage({ ...options, request });
+  const entries = [...first.entries];
+  let cursor = first.nextCursor;
+  while (cursor) {
+    signal.throwIfAborted();
+    const page = await store.readPage({ ...options, request: { ...request, cursor } });
+    entries.push(...page.entries);
+    cursor = page.nextCursor;
+  }
+  return { ...first, entries };
+}
+
+async function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, list: Projection,
+  selector: ReturnType<typeof listSelector>, scope: DetCbor, seq: bigint, signal: AbortSignal, continuation: boolean) {
   const observation = observationFor(owner, index);
   const git = owner.gitAllowed?.() ?? true;
   const cache = observation.lenses ??= new Map();
   const key = selector.kind === "lens" ? JSON.stringify([git, selector]) : undefined;
   const prior = key && cache.get(key);
-  if (prior) return { ...prior, seq };
+  const live = selector.kind === "lens" && owner.scopeKey && (selector.attentionView !== undefined
+    || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));
+  if (prior && (continuation || !live)) return { ...prior, seq };
   const anchors = new Map<string, number>();
   function lookup(thread: NavigationThreadSummary | NavigationRow) {
     const id = threadListAnchor(thread.source, thread.id);
@@ -360,17 +458,23 @@ function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, lis
     item.set(16, revision(encodeCbor(item)).subarray(0, 16));
     return projectCollection([item], seq, anchors);
   }
-  const projected = projectNavigationQuery({ index, request: {
-    protocol: 2, consumer: "main-sidebar", query: selector.query, backend: selector.backend,
-  } });
+  const request = {
+    protocol: 2, consumer: "main-sidebar", query: selector.query, backend: selector.backend, attentionView: selector.attentionView,
+  } as const;
+  const projected = live && owner.scopeKey ? await liveLens(owner.scopeKey, index, request, signal)
+    : projectNavigationQuery({ index, request });
+  signal.throwIfAborted();
   const { counts, coverage, collectionSize, attentionReactionFacets, lensReactionFacets } = projected;
   const metadata = lensMetadata.parse(defined({ counts, coverage, collectionSize, attentionReactionFacets,
     lensReactionFacets }), "encode", []).wire;
   const entries = projected.entries.map(entry => ({ entry, item: lookup(entry.row) }));
   const attention = selector.query.lens === "attention";
-  if (attention) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
+  if (attention && !selector.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
   const rows = entries.map(({ entry, item }, i) => {
     const { row, placement, orderKey, siblingOrder } = entry;
+    if (selector.attentionView) item.set(7, entry.attentionRank ?? 0);
+    if (row.prCount !== undefined) item.set(13, row.prCount);
+    else if (live) item.delete(13);
     anchors.set(threadListAnchor(row.source, row.id), i);
     item.set(18, desktopEntry.parse(defined({
       fields: navigationFields(row, entryFields, git), orderKey, siblingOrder,
@@ -381,7 +485,7 @@ function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, lis
     return item;
   });
   const result = projectCollection(rows, seq, anchors, { scope: tuple(Id.THREAD_LIST, scope), metadata });
-  if (key && result.backingBytes <= MAX_PWF3_PROJECTION_BYTES) {
+  if (key && result.backingBytes <= MAX_PWF3_PROJECTION_BYTES && (cache.get(key)?.seq ?? -1n) <= seq) {
     cache.set(key, result);
     if (cache.size > 8) cache.delete(cache.keys().next().value!);
   }
@@ -394,14 +498,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
-  const index = await owner.index(signal);
+  const index = await owner.index(signal, selector?.kind === "lens" ? selector.backend : undefined);
   signal.throwIfAborted();
   const { threads, directories } = index;
   if (id === Id.THREAD_LIST) {
     const observation = observationFor(owner, index);
     const projection = observation.list ?? await readThreadList(observation, signal, buildList);
     signal.throwIfAborted();
-    return selector ? selectList(owner, index, projection, selector, scope, seq) : { ...projection, seq };
+    return selector ? selectList(owner, index, projection, selector, scope, seq, signal, !!request.cursor) : { ...projection, seq };
   }
 
   async function buildList(sharedSignal: AbortSignal) {
