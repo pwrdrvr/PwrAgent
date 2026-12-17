@@ -325,6 +325,8 @@ async function sendToRemoteThread(
       ? {
           queueStatus: "queued" as const,
           queueEntryId: turn.queueEntryId ?? turn.turnId,
+          ...(turn.position === undefined ? {} : { position: turn.position }),
+          ...(turn.queueBlocker ? { queueBlocker: turn.queueBlocker } : {}),
         }
       : {}),
     title: match.thread.title,
@@ -388,6 +390,9 @@ async function controlRemoteThread(
       threadId: controlled.threadId,
       turnId: controlled.turnId,
       disposition: controlled.disposition,
+      ...(controlled.queueEntryId ? { queueEntryId: controlled.queueEntryId } : {}),
+      ...(controlled.position === undefined ? {} : { position: controlled.position }),
+      ...(controlled.queueBlocker ? { queueBlocker: controlled.queueBlocker } : {}),
       ...(controlled.idempotentReplay ? { idempotentReplay: true } : {}),
       instanceId: match.peer.target.instanceId,
       instanceLabel: match.peer.label,

@@ -356,6 +356,8 @@ describe("federated thread message service", () => {
       turnId: "thread-turn:queued-1",
       queueStatus: "queued",
       queueEntryId: "thread-turn:queued-1",
+      position: 2,
+      queueBlocker: "review_auto_fix",
     });
     const handler = createFederatedThreadMessageHandler({
       runtime: () => runtime,
@@ -365,6 +367,8 @@ describe("federated thread message service", () => {
       turnId: "thread-turn:queued-1",
       queueStatus: "queued",
       queueEntryId: "thread-turn:queued-1",
+      position: 2,
+      queueBlocker: "review_auto_fix",
     });
   });
 
@@ -693,6 +697,17 @@ describe("federated thread message service", () => {
     });
     expect(backends.get("pwr_owner")?.steerTurn).not.toHaveBeenCalled();
     expect(backends.get("pwr_owner")?.startTurn).not.toHaveBeenCalled();
+
+    const queued = {
+      turnId: "thread-turn:waiting", disposition: "queued" as const,
+      queueEntryId: "thread-turn:waiting", position: 3, queueBlocker: "earlier_turn" as const,
+    };
+    backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
+      ok: true, backend: "codex", threadId: request.threadId, requestId: "pending", ...queued,
+    });
+    await expect(handler({
+      operation: "steer", backend: "codex", threadId: request.threadId, requestId: "pending", input,
+    })).resolves.toMatchObject(queued);
 
     backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
       ok: false,

@@ -26,7 +26,7 @@ export function buildRestartContinuationText(stoppedAt: number): string {
 }
 
 /** A queued message as a quiet restart saves it. */
-export function storedRestartQueuedEntry(entry: ThreadTurnQueueEntry, position: number): StoredRestartContinuation {
+export function storedRestartQueuedEntry(entry: ThreadTurnQueueEntry, position: number | undefined): StoredRestartContinuation {
   return {
     id: entry.id,
     backend: entry.backend,
@@ -41,6 +41,7 @@ export function storedRestartQueuedEntry(entry: ThreadTurnQueueEntry, position: 
     queued: {
       origin: entry.origin,
       ...(entry.turnInputSource ? { turnInputSource: entry.turnInputSource } : {}),
+      ...(entry.operatorEdited ? { operatorEdited: true } : {}),
       ...(entry.delivery ? { delivery: entry.delivery } : {}),
       ...(entry.agentMessages ? { agentMessages: entry.agentMessages } : {}),
       ...(entry.agentMessageOrigins ? { agentMessageOrigins: entry.agentMessageOrigins } : {}),

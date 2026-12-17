@@ -429,6 +429,7 @@ import {
   type ControlActiveTurnRequest,
   type ControlActiveTurnResponse,
   type ControlActiveTurnErrorCode,
+  type QueueReceipt,
   type ForkThreadResponse,
   type LatestCodexConfigWarningResponse,
   type ListCodexMcpServersRequest,
@@ -1248,6 +1249,16 @@ type IdleSubmission = {
   /** Final synchronous check after every member has prepared for dispatch. */
   stillCurrent?: () => boolean;
 };
+
+function queuedMessageReceipt(receipt: QueueReceipt) {
+  return {
+    queueStatus: "queued" as const,
+    queueEntryId: receipt.queueEntryId,
+    ...(receipt.position === undefined ? {} : { position: receipt.position }),
+    ...(receipt.queueBlocker ? { queueBlocker: receipt.queueBlocker } : {}),
+    guidance: "Queued for delivery. To revise this message, use send_message_to_thread with its queueEntryId as replaceQueueEntryId and a complete prompt. Recover your local pending IDs with get_thread_status on the target. A stale ID fails without adding a message.",
+  };
+}
 
 /** What `submitTurnIfIdle` returns when a wake may join a running turn. */
 type JoinedSubmissionResult =
@@ -13151,6 +13162,10 @@ export class DesktopBackendRegistry {
       if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {
         await this.unsnoozeThreadAndAncestorsOnOperatorReply(entry.backend, entry.threadId);
       }
+      if (result.status === "queued" && entry.messageOrigin?.kind === "agent") {
+        const { queueBlocker } = this.threadTurnQueue.queueReceipt(result.entry, result.position);
+        if (queueBlocker) return { ...result, queueBlocker };
+      }
       return result;
     });
   }
@@ -14549,14 +14564,26 @@ export class DesktopBackendRegistry {
       sandbox: entry.sandbox,
       messageOrigin: request.messageOrigin,
     });
-    const updated = await this.threadTurnQueue.replaceQueuedAgentInput(request.queueEntryId, input, sender, request.messageOrigin);
+    const updated = await this.threadTurnQueue.replaceQueuedAgentInput(
+      request.queueEntryId, input, sender, request.messageOrigin,
+      (replacement) => {
+        const saved = this.durableRestartContinuations.get(entry.id);
+        if (saved?.kind !== "queued" || !this.restartContinuationStore) return;
+        // Old checkpoints without a position sort by creation time.
+        const next = storedRestartQueuedEntry(replacement, saved.queued?.position);
+        if (saved.queued?.position === undefined) next.createdAt = saved.createdAt;
+        this.restartContinuationStore.replaceQueued(this.runtimeInstanceId, entry.id, next);
+        this.durableRestartContinuations.delete(entry.id);
+        this.durableRestartContinuations.set(next.id, next);
+      },
+    );
     if (!updated) throw new Error("The sender's queued message is no longer waiting.");
     return {
       backend: updated.backend,
       threadId: updated.threadId,
       turnId: updated.id,
       queueStatus: "queued",
-      queueEntryId: updated.id,
+      ...this.threadTurnQueue.queueReceipt(updated),
     };
   }
 
@@ -17021,6 +17048,7 @@ export class DesktopBackendRegistry {
             requestId: request.requestId,
             turnId: queued.entry.id,
             disposition: "queued",
+            ...this.threadTurnQueue.queueReceipt(queued.entry, queued.status === "queued" ? queued.position : undefined),
           };
         }
         const steered = await this.steerTurn(
@@ -27728,15 +27756,7 @@ export class DesktopBackendRegistry {
       };
       let targetTitle: string | undefined;
       let targetInstanceId: string | undefined;
-      let turn: {
-        backend: AppServerBackendKind;
-        threadId: string;
-        turnId: string;
-        turnError?: ThreadTurnError;
-        queueStatus?: "queued";
-        queueEntryId?: string;
-        position?: number;
-      };
+      let turn: StartTurnResponse;
       let localResolutionError: unknown;
       let localThread: AppServerThreadSummary | undefined;
       const remoteRequest = {
@@ -27889,6 +27909,7 @@ export class DesktopBackendRegistry {
                   queueStatus: "queued",
                   queueEntryId: submitted.entry.id,
                   position: submitted.position,
+                  queueBlocker: submitted.queueBlocker,
                 };
           }
           targetTitle = localThread.title;
@@ -27955,13 +27976,9 @@ export class DesktopBackendRegistry {
           ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
           turnId: turn.turnId,
           ...(turnError ? { turnError } : {}),
+          disposition: turn.queueStatus === "queued" ? "queued" : "started",
           ...(turn.queueStatus === "queued"
-            ? {
-                queueStatus: turn.queueStatus,
-                queueEntryId: turn.queueEntryId,
-                guidance: "Pending guidance is grouped across senders and prefers steering. Replace your own contribution with replaceQueueEntryId and your complete consolidated prompt; other senders' contributions are preserved.",
-                ...(turn.position === undefined ? {} : { position: turn.position }),
-              }
+            ? queuedMessageReceipt(turn)
             : {}),
           promptPreview: truncateThreadInspectionText(prompt, 240),
           threadUrl: buildThreadUrl(threadLinkRef),
@@ -28179,12 +28196,7 @@ export class DesktopBackendRegistry {
         turnId: fallback.turnId,
         disposition: fallback.queueStatus === "queued" ? "queued" : "started",
         fallbackReason: controlled.error.code,
-        ...(fallback.queueEntryId
-          ? { queueEntryId: fallback.queueEntryId }
-          : {}),
-        ...(fallback.position === undefined
-          ? {}
-          : { position: fallback.position }),
+        ...(fallback.queueStatus === "queued" ? queuedMessageReceipt(fallback) : {}),
         promptPreview: fallback.promptPreview,
         threadUrl: fallback.threadUrl,
         threadLink: fallback.threadLink,
@@ -28261,13 +28273,7 @@ export class DesktopBackendRegistry {
     try {
       let targetInstanceId: string | undefined;
       let result:
-        | {
-            backend: AppServerBackendKind;
-            threadId: string;
-            turnId: string;
-            disposition: "interrupted" | "queued" | "steered";
-            idempotentReplay?: boolean;
-          }
+        | Omit<Extract<ControlActiveTurnResponse, { ok: true }>, "ok" | "requestId">
         | undefined;
       // Match send and inspection routing: resolve through our provider
       // before consulting remembered federation ownership.
@@ -28389,15 +28395,7 @@ export class DesktopBackendRegistry {
               },
             );
           }
-          result = {
-            backend: controlled.backend,
-            threadId: controlled.threadId,
-            turnId: controlled.turnId,
-            disposition: controlled.disposition,
-            ...(controlled.idempotentReplay
-              ? { idempotentReplay: true }
-              : {}),
-          };
+          result = controlled;
         } else if (includeRemote && this.federatedThreadControlHandler) {
           const discovered = await this.federatedThreadControlHandler({
             ...remoteRequest,
@@ -28450,8 +28448,10 @@ export class DesktopBackendRegistry {
             ok: true,
             data: {
               ...base,
-              disposition:
-                result.disposition === "queued" ? "queued" : "steered",
+              disposition: result.disposition === "queued" ? "queued" : "steered",
+              ...(result.disposition === "queued" ? queuedMessageReceipt(result) : {}),
+              threadUrl: buildThreadUrl(base),
+              threadLink: buildThreadMarkdownLink({ ...base, title: localThread?.title }),
               promptPreview: truncateThreadInspectionText(request.args.prompt, 240),
             },
           };

@@ -10,7 +10,7 @@ import type {
   ThreadExecutionMode,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
+import type { AppServerCollaborationModeRequest, QueueReceipt } from "@pwragent/shared/contracts/agent";
 import type { ProjectHeldWakeupSource } from "@pwragent/shared/project-forge-automation";
 import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
@@ -38,6 +38,8 @@ export type ThreadTurnQueueEntry = {
   turnInputSource?: TurnInputSource;
   messageOrigin?: AppServerThreadMessageOrigin;
   delivery?: "queued-steer";
+  /** An operator edit leaves attribution intact but retires the sender's edit rights. */
+  operatorEdited?: true;
   agentMessages?: QueuedAgentMessage[];
   agentMessageOrigins?: AppServerThreadMessageOrigin[];
   input: AppServerTurnInputItem[];
@@ -111,7 +113,7 @@ type QueuedAgentMessage = {
   input: AppServerTurnInputItem[];
   origin?: AppServerThreadMessageOrigin;
   receivedAt: number;
-  /** The sender's handle survives peer edits only while this contribution waits. */
+  /** Legacy checkpoint metadata. A shared batch cannot be replaced by one sender. */
   replacementHandle?: string;
 };
 
@@ -129,6 +131,7 @@ export type ThreadTurnQueueSubmissionResult =
     }
   | {
       status: "queued";
+      queueBlocker?: QueueReceipt["queueBlocker"];
       entry: ThreadTurnQueueEntry;
       position: number;
     };
@@ -1209,6 +1212,46 @@ export class ThreadTurnQueue {
     });
   }
 
+  /** Report the current gate without starting a capability check or reserving a slot. */
+  private queueBlocker(entry: ThreadTurnQueueEntry, head?: ThreadTurnQueueEntry): QueueReceipt["queueBlocker"] {
+    if (entry.paused) return "paused";
+    if (entry.manualReleaseRequired || head?.manualReleaseRequired) return "held";
+    if (this.hasActiveReviewAutoFix(entry)) return "review_auto_fix";
+    if (this.isDispatchSuspended(entry) || this.isDispatchHeld(entry)) return "dispatch_suspended";
+    if (this.hasDispatchInFlight(entry)) return "dispatch_in_flight";
+    if (head && head !== entry && !isCombinableEntry(head)) return "earlier_turn";
+    if (head?.concurrencyWait) return "provider_capacity";
+    if (head && (this.runningEntries.has(this.keyFor(head)) || this.options.hasActiveTurn?.(head))
+      && !(head.delivery === "queued-steer" && this.options.canSteerThread?.(head))) return "active_turn";
+    return undefined;
+  }
+
+  queueReceipt(entry: ThreadTurnQueueEntry, admittedPosition?: number): QueueReceipt {
+    const queue = this.queuedEntries.get(this.keyFor(entry))?.entries;
+    const index = admittedPosition && queue?.[admittedPosition - 1]?.id === entry.id
+      ? admittedPosition - 1
+      : queue?.findIndex(row => row.id === entry.id) ?? -1;
+    const current = queue?.[index];
+    if (!current || !queue) return { queueEntryId: entry.id };
+    const queueBlocker = this.queueBlocker(current, queue[nextWaitingIndex(queue)]);
+    return { queueEntryId: entry.id, position: index + 1, ...(queueBlocker ? { queueBlocker } : {}) };
+  }
+
+  /** Recovery is keyed by the sending thread, never its transient turn or tool call. */
+  pendingAgentMessages(
+    target: Pick<ThreadTurnQueueEntry, "backend" | "threadId">,
+    sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
+  ) {
+    const queue = this.queuedEntries.get(this.keyFor(target))?.entries ?? [];
+    const head = queue[nextWaitingIndex(queue)];
+    return queue.flatMap((entry, index) => {
+      if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)
+        || entry.messageOrigin.operatorApproved || entry.operatorEdited || entry.agentMessageOrigins || entry.agentMessages) return [];
+      const queueBlocker = this.queueBlocker(entry, head);
+      return [{ entry, position: index + 1, ...(queueBlocker ? { queueBlocker } : {}) }];
+    });
+  }
+
   hasQueuedEntry(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier; queueEntryId: string }): boolean {
     return this.queuedEntries.get(this.keyFor(params))?.has(params.queueEntryId) ?? false;
   }
@@ -1430,6 +1473,7 @@ export class ThreadTurnQueue {
             },
           },
         } : {}),
+        ...(!sourceTurn && current.messageOrigin?.kind === "agent" ? { operatorEdited: true as const } : {}),
         // An operator edit replaces the complete batch. Do not subsequently
         // rebuild it from stale per-sender input when another message arrives.
         ...(current.agentMessages ? { agentMessages: undefined } : {}),
@@ -1445,33 +1489,45 @@ export class ThreadTurnQueue {
     input: AppServerTurnInputItem[],
     sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
     origin?: AppServerThreadMessageOrigin,
+    beforeRetire?: (replacement: ThreadTurnQueueEntry) => void,
   ): Promise<ThreadTurnQueueEntry | undefined> {
-    const found = this.findQueuedEntry(entryId, sender);
+    const found = this.findQueuedEntry(entryId);
     if (!found) return undefined;
     return await this.withDispatchSuspended(found.entry, async () => {
       this.assertAdmission();
-      const current = this.findQueuedEntry(entryId, sender);
+      const current = this.findQueuedEntry(entryId);
       // A batch restored from an older build's restart save (#2530) reads
       // and dispatches as it was, but no sender edits it: its id covers
       // other senders' input (#3568).
-      if (!current || this.closed || current.entry.agentMessageOrigins) return undefined;
+      if (!current || this.closed || current.entry.agentMessageOrigins || current.entry.agentMessages
+        || current.entry.operatorEdited) return undefined;
       const entry = current.entry;
       if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)) return undefined;
       // The operator approved the text they saw. A replacement can neither
       // take that approval nor add it.
-      if (origin && Boolean(origin.operatorApproved) !== Boolean(entry.messageOrigin.operatorApproved)) return undefined;
+      if (origin && (origin.kind !== "agent" || !sentBy(origin.sourceThread, sender)
+        || Boolean(origin.operatorApproved) !== Boolean(entry.messageOrigin.operatorApproved))) return undefined;
       const { id: _oldId, createdAt: _oldCreatedAt, title: _staleTitle, ...rest } = entry;
       const replacement = {
         ...rest,
         id: `thread-turn:${randomUUID()}`,
+        createdAt: this.now(),
         input: structuredClone(input),
         messageOrigin: structuredClone(origin ?? entry.messageOrigin),
       };
+      // Transfer an existing checkpoint before retiring its identity. A
+      // storage failure leaves the original waiting and retryable.
+      beforeRetire?.(replacement);
       // Retire the immutable acceptance before admitting changed input. Keep
       // the FIFO's independent holds through this synchronous empty boundary.
+      // Cancellation observers may synchronously retire earlier rows. Count
+      // surviving predecessors so later work cannot jump the replacement.
+      const before = this.queuedEntries.get(current.key)!.entries.slice(0, current.position - 1);
       this.cancelEntry(entry.id, "Replaced before dispatch", { retainQueueHold: true });
       if (this.closed) { this.dropSpentHold(current.key); return undefined; }
-      const result = await this.submit(replacement, { queueIndex: current.position - 1 });
+      const fifo = this.queuedEntries.get(current.key);
+      const queueIndex = before.filter(row => fifo?.has(row.id)).length;
+      const result = await this.submit(replacement, { queueIndex });
       return result.entry;
     });
   }
@@ -2414,20 +2470,15 @@ export class ThreadTurnQueue {
     return fifo;
   }
 
-  private findQueuedEntry(entryId: string, sender?: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>): {
+  private findQueuedEntry(entryId: string): {
     entry: ThreadTurnQueueEntry;
     key: string;
     position: number;
   } | undefined {
     for (const [key, fifo] of this.queuedEntries) {
-      // A sender can also name a replacement handle inside a queued message.
-      if (!sender && !fifo.has(entryId)) continue;
+      if (!fifo.has(entryId)) continue;
       const queue = fifo.entries;
-      const index = queue.findIndex((entry) => entry.id === entryId || (sender && entry.agentMessages?.some(message => {
-        const source = message.origin?.sourceThread;
-        return message.replacementHandle === entryId && source?.backend === sender.backend
-          && source.threadId === sender.threadId && source.instanceId === sender.instanceId;
-      })));
+      const index = queue.findIndex((entry) => entry.id === entryId);
       const entry = queue[index];
       if (index >= 0 && entry) {
         return { entry, key, position: index + 1 };

@@ -342,6 +342,28 @@ describe("TranscriptActivity", () => {
     ).toBeInTheDocument();
   });
 
+  it.each(["send_message_to_thread", "steer_thread"])("shows %s queue admission without claiming delivery", tool => {
+    render(<TranscriptActivity entry={{
+      type: "activity", id: "queued", summary: tool, status: "completed",
+      details: [{
+        id: "result", kind: "command", label: tool, status: "completed",
+        command: {
+          rawCommand: `pwragent/${tool}`, displayCommand: JSON.stringify({ prompt: "Check timing" }),
+          output: JSON.stringify({
+            backend: "codex", threadId: "worker", queueEntryId: "pending",
+            ...(tool === "steer_thread" ? { disposition: "queued" } : { queueStatus: "queued" }),
+            position: 3, queueBlocker: "review_auto_fix",
+          }),
+          source: "tool",
+        },
+      }],
+    }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Message queued for" }));
+    expect(screen.getByText(/Auto-fix/)).toBeInTheDocument();
+    expect(screen.getByText("Check timing")).toBeInTheDocument();
+    expect(screen.queryByText(/Sent message|Message sent to|Success/)).not.toBeInTheDocument();
+  });
+
   it("renders send_message_to_thread as a linked, expandable message", () => {
     const onShowThread = vi.fn();
     render(

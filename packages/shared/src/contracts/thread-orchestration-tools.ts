@@ -13,6 +13,7 @@ import type { ThreadWorktreeRegistration } from "./navigation";
 import type {
   CodexEnvironmentStartupFailure,
   CreatedThreadEnvironmentReport,
+  QueueReceipt,
   ReviewAfterAction,
   ReviewRunMode,
   StartReviewRequest,
@@ -557,7 +558,7 @@ export type HandoffTaskResult = {
   continueAfter?: HandoffTaskContinueAfterResult;
 };
 
-export type SendMessageToThreadResult = {
+export type SendMessageToThreadResult = QueueReceipt & {
   /** Accepted, but failed before dispatch returned. */
   turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
@@ -565,10 +566,9 @@ export type SendMessageToThreadResult = {
   /** Owning remote instance when the target is federated. */
   instanceId?: FederationInstanceId;
   turnId: string;
-  /** Present when delivery was deferred behind an active target turn. */
+  /** A queued receipt uses the queue entry ID as the legacy turnId until dispatch. */
+  disposition?: "started" | "queued";
   queueStatus?: "queued";
-  queueEntryId?: string;
-  position?: number;
   /** Advice for consolidating subsequent updates while this message waits. */
   guidance?: string;
   promptPreview: string;
@@ -606,7 +606,7 @@ export type StopThreadResult = {
   idempotentReplay?: boolean;
 };
 
-export type SteerThreadResult = {
+export type SteerThreadResult = QueueReceipt & {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   /** Owning remote instance when the target is federated. */
@@ -622,11 +622,10 @@ export type SteerThreadResult = {
   disposition: "steered" | "started" | "queued";
   /** Why inline steering fell back to follow-up delivery. */
   fallbackReason?: "no_active_turn" | "stale_target";
-  /** Present when the preserved follow-up was queued. */
-  queueEntryId?: string;
-  position?: number;
+  queueStatus?: "queued";
+  guidance?: string;
   promptPreview: string;
-  /** Canonical thread links are included for follow-up delivery results. */
+  /** Links to the receiving thread, including while queued. */
   threadUrl?: string;
   threadLink?: string;
   messageId?: string;

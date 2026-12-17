@@ -1129,6 +1129,7 @@ describe("DesktopBackendRegistry", () => {
       backend: "codex",
       threadId: "target-thread",
       turnId: "turn-1",
+      disposition: "started",
       promptPreview: "Please pick up the CI failure.",
       // The model gets a finished link, not just an id to paraphrase into a
       // bare uuid. It is told to reproduce `threadLink` verbatim.

@@ -11591,6 +11591,8 @@ function localBackendOperations(
             turnId: submitted.entry.id,
             queueStatus: "queued",
             queueEntryId: submitted.entry.id,
+            position: submitted.position,
+            ...(submitted.queueBlocker ? { queueBlocker: submitted.queueBlocker } : {}),
           };
     },
     async replaceQueuedMessage(request) {
