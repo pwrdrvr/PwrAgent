@@ -276,6 +276,7 @@ function inputSchemaForOperation(
               "Match modelOptions.label in list_instance_projects. Pass its exact id or omit to inherit.",
           },
           modelOptions: modelOptionsSchema,
+          serviceTier: { type: "string" },
           reasoningEffort: { type: "string" },
           executionMode: { type: "string" },
           fastMode: { type: "boolean" },
@@ -597,6 +598,7 @@ function normalizeCreateInstanceThreadArgs(
     "backend",
     "model",
     "reasoningEffort",
+    "serviceTier",
     "executionMode",
     "branchName",
     "environment",
@@ -610,6 +612,7 @@ function normalizeCreateInstanceThreadArgs(
   const backend = readTrimmedString(args.backend);
   const model = readTrimmedString(args.model);
   const reasoningEffort = readTrimmedString(args.reasoningEffort);
+  const serviceTier = readTrimmedString(args.serviceTier);
   const executionMode = readTrimmedString(args.executionMode);
   const branchName = readTrimmedString(args.branchName);
   const environment = readTrimmedString(args.environment);
@@ -631,6 +634,7 @@ function normalizeCreateInstanceThreadArgs(
     ...(backend ? { backend: backend as AppServerBackendKind } : {}),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(serviceTier ? { serviceTier } : {}),
     ...(executionMode
       ? { executionMode: executionMode as ThreadExecutionMode }
       : {}),

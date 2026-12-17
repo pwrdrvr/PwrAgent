@@ -7,6 +7,10 @@ export function isModelOptionSelections(value: unknown): value is ModelOptionSel
       id.trim() !== "" && (typeof choice === "boolean" || typeof choice === "string"));
 }
 
+export function canonicalServiceTier(tier: string | undefined) {
+  return tier === "fast" ? "priority" : tier;
+}
+
 type Preferences = {
   reasoningEffort?: string;
   serviceTier?: string;
@@ -23,7 +27,7 @@ function bindings(
   backend: AppServerBackendKind,
   model: BackendModelOption,
   catalog?: BackendLaunchpadOptions,
-): Binding[] {
+) {
   const result: Binding[] = [];
   const efforts = model.supportsReasoning ? model.reasoningEfforts ?? catalog?.reasoningEfforts : undefined;
   if (efforts?.length) {
@@ -37,13 +41,20 @@ function bindings(
       translate: (value) => ({ reasoningEffort: String(value) }),
     });
   }
+  let serviceTiers: string[] | undefined;
   if (backend === "codex") {
-    const tiers = model.serviceTiers ?? catalog?.serviceTiers;
-    if (tiers?.length) {
+    // Owner admission requires explicit model support for ultrafast, even
+    // when it appears in the backend-wide menu.
+    const own = model.serviceTiers;
+    serviceTiers = (own ?? catalog?.serviceTiers)?.filter((tier) => {
+      if (tier === "ultrafast") return own !== undefined;
+      return canonicalServiceTier(tier) !== "priority" || model.supportsFast;
+    });
+    if (serviceTiers?.length) {
       result.push({
         descriptor: {
           id: "serviceTier", label: "Service tier", kind: "select",
-          choices: tiers.map((value) => ({ value, label: value })),
+          choices: serviceTiers.map((value) => ({ value, label: value })),
         },
         translate: (value) => ({ serviceTier: String(value) }),
       });
@@ -55,7 +66,7 @@ function bindings(
       });
     }
   }
-  return result;
+  return { available: result, serviceTiers };
 }
 
 export function describeModelOptions(
@@ -63,10 +74,12 @@ export function describeModelOptions(
   model: BackendModelOption,
   catalog?: BackendLaunchpadOptions,
 ): BackendModelOption {
-  const options = bindings(backend, model, catalog).map(({ descriptor }) => descriptor);
+  const { available, serviceTiers } = bindings(backend, model, catalog);
+  const options = available.map(({ descriptor }) => descriptor);
   if (!options.length) {
-    if (!model.options) return model;
+    if (!model.options && !model.serviceTiers?.length) return model;
     const refreshed = { ...model };
+    if (serviceTiers) refreshed.serviceTiers = serviceTiers;
     delete refreshed.options;
     return refreshed;
   }
@@ -74,8 +87,7 @@ export function describeModelOptions(
     ...model,
     ...(model.supportsReasoning && !model.reasoningEfforts && catalog?.reasoningEfforts
       ? { reasoningEfforts: catalog.reasoningEfforts } : {}),
-    ...(backend === "codex" && !model.serviceTiers && catalog?.serviceTiers
-      ? { serviceTiers: catalog.serviceTiers } : {}),
+    ...(serviceTiers ? { serviceTiers } : {}),
     options,
   };
 }
@@ -91,7 +103,7 @@ export function resolveModelOptions(
   if (!isModelOptionSelections(selections)) throw new Error("modelOptions must map option IDs to strings or booleans.");
   if (!Object.keys(selections).length) return {};
   if (!model) throw new Error("Pass an explicit model from list_instance_projects when using modelOptions.");
-  const available = bindings(backend, model, catalog);
+  const { available } = bindings(backend, model, catalog);
   const patch: Preferences = {};
   for (const [id, value] of Object.entries(selections)) {
     const binding = available.find(({ descriptor }) => descriptor.id === id);
@@ -108,7 +120,7 @@ export function resolveModelOptions(
     for (const key of Object.keys(translated) as (keyof Preferences)[]) {
       const previous = patch[key] ?? args[key];
       // New-thread admission treats the legacy Fast tier as priority.
-      const canonical = (choice: unknown) => key === "serviceTier" && choice === "fast" ? "priority" : choice;
+      const canonical = (choice: unknown) => key === "serviceTier" && typeof choice === "string" ? canonicalServiceTier(choice) : choice;
       if (previous !== undefined && canonical(previous) !== canonical(translated[key])) {
         throw new Error(`modelOptions.${id} conflicts with ${key}.`);
       }

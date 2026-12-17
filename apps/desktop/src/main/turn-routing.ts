@@ -1,3 +1,4 @@
+import { canonicalServiceTier } from "@pwragent/shared/model-option-selections";
 import {
   isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
 } from "@pwragent/owner-core/turn-routing-engine";
@@ -75,7 +76,7 @@ export class TurnRoutingService {
     if (required && (
       required.backend !== target.backend || required.model !== target.model
       || ("reasoningEffort" in required && required.reasoningEffort !== target.reasoningEffort)
-      || ("serviceTier" in required && required.serviceTier !== target.serviceTier)
+      || ("serviceTier" in required && canonicalServiceTier(required.serviceTier) !== canonicalServiceTier(target.serviceTier))
     )) {
       throw new Error("Handoff routing conflicts with modelOptions. Choose options for the routed destination.");
     }

@@ -18,6 +18,22 @@ describe("model option discovery and admission", () => {
     }
   });
 
+  it("requires model support for Fast aliases and an explicit model menu for ultrafast", () => {
+    const menu = { serviceTiers: ["flex", "fast", "priority", "ultrafast"] };
+    for (const supportsFast of [false, true]) {
+      const selected = { ...model, supportsFast };
+      const expected = supportsFast ? ["flex", "fast", "priority"] : ["flex"];
+      const advertised = describeModelOptions("codex", selected, menu);
+      expect(advertised.serviceTiers).toEqual(expected);
+      for (const serviceTier of menu.serviceTiers) {
+        const resolve = () => resolveModelOptions("codex", selected, { modelOptions: { serviceTier } }, menu);
+        if (expected.includes(serviceTier)) expect(resolve()).toEqual({ serviceTier });
+        else expect(resolve).toThrow("serviceTier");
+      }
+    }
+    expect(describeModelOptions("codex", { ...model, ...menu }).serviceTiers).toEqual(menu.serviceTiers);
+  });
+
   it("withdraws the last advertised option when a refreshed model loses support", () => {
     const previous = describeModelOptions("codex", { id: "sample", supportsFast: true });
     const refreshed = describeModelOptions("codex", { ...previous, supportsFast: false });

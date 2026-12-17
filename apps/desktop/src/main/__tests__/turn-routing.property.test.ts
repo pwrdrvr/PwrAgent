@@ -317,6 +317,28 @@ it("routes every Claude dispatch kind and never selects an unapproved or foreign
   }
 });
 
+it("accepts equivalent Fast tiers at handoff and dispatch but rejects a different speed", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { store, resolveNamedApiKeyById } = fixture(db);
+    const service = new TurnRoutingService(store, { readApiKeyRecords: () => [], resolveNamedApiKeyById },
+      async () => ({ models: [{ id: "sample", supportsFast: true, serviceTiers: ["flex"] }] }), () => true);
+    const tags = { callerKind: "handoff", stepKind: "subagent" };
+    const settings = { model: "sample", serviceTier: "priority", fastMode: true };
+    const setTier = (serviceTier: string) => store.upsert(parseTurnRoutingRule({
+      id: "speed", match: { backend: "codex" }, set: { serviceTier },
+    }));
+    setTier("fast");
+    await service.handoff(tags, "codex", settings, { fastMode: true });
+    const dispatch = { backend: "codex" as const, threadId: "child", routing: tags };
+    await expect(service.route(dispatch, settings, "p")).resolves.toMatchObject({ fastMode: true });
+    setTier("flex");
+    await expect(service.route(dispatch, settings, "p")).rejects.toThrow("modelOptions");
+  } finally {
+    db.close();
+  }
+});
+
 it("rechecks selected effort when a project rule first matches at dispatch", async () => {
   const db = openInMemoryStateDb();
   try {

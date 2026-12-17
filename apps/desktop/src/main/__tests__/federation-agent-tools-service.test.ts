@@ -1,3 +1,4 @@
+import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -182,6 +183,17 @@ it("honors owner Fast policy in discovery and before materialization", async () 
   expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
 });
 
+it("preserves explicit service tiers through the create tool contract", () => {
+  const tool = buildPwrAgentFederationToolDefinitions(undefined).find(({ name }) => name === "create_instance_thread");
+  expect.soft(tool?.inputSchema).toMatchObject({ properties: { serviceTier: { type: "string" } } });
+  const args = { instanceId: "pwr_local", projectKey: "dir:/repo", model: "sample", modelOptions: { serviceTier: "priority" } };
+  const normalize = (serviceTier: string) => normalizePwrAgentFederationRequest({
+    operation: "create_instance_thread", context, args: { ...args, serviceTier },
+  });
+  expect(normalize(" flex ")).toMatchObject({ ok: true, request: { args: { ...args, serviceTier: "flex" } } });
+  expect(normalize(" ")).toMatchObject({ ok: false });
+});
+
 it("uses the project catalog and replaces saved speed before creating the thread", async () => {
   const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
     threadKeys: [], needsAttentionCount: 0 };
@@ -212,8 +224,18 @@ it("uses the project catalog and replaces saved speed before creating the thread
   });
   const create = (serviceTier: string) => handler({ operation: "create_instance_thread", context,
     args: { instanceId: "pwr_local", projectKey: directory.key, model: "Sample model", modelOptions: { serviceTier } } });
+  const direct = (serviceTier: string, modelOptions?: { serviceTier: string }) => handler({
+    operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, model: "sample", serviceTier, modelOptions },
+  });
+  expect(await direct("priority", { serviceTier: "flex" })).toMatchObject({ ok: false });
+  expect(await direct("unknown")).toMatchObject({ ok: false });
   expect(await create("unknown")).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
   expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  expect(await direct("flex")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ serviceTier: "flex", fastMode: undefined }),
+  }), expect.anything());
   expect(await create("flex")).toMatchObject({ ok: true });
   expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
     launchpad: expect.objectContaining({ model: "sample", serviceTier: "flex", fastMode: undefined, reasoningEffort: undefined }),

@@ -766,6 +766,11 @@ async function createInstanceThread(
       modelOption = { ...modelOption, reasoningEfforts: catalog.reasoningEfforts };
     }
   }
+  // Both spellings must use the same menu and replace the saved speed.
+  // Preserve both values when present so resolution can reject conflicts.
+  if (args.serviceTier !== undefined && args.modelOptions?.serviceTier === undefined) {
+    args = { ...args, modelOptions: { ...args.modelOptions, serviceTier: args.serviceTier } };
+  }
   if (args.modelOptions !== undefined) {
     try {
       args = { ...args, ...resolveModelOptions(projectBackend, modelOption, args, catalog) };
