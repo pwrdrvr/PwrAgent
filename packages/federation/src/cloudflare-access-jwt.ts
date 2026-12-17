@@ -27,7 +27,7 @@ type CachedJwksEntry = {
   keysByKid: Map<string, KeyObject>;
   allKeys: KeyObject[];
   fetchedAt: number;
-  expiresAt: number;
+  fetchedAtMonotonic: number;
 };
 
 type CloudflareAccessJwtHeader = {
@@ -195,12 +195,15 @@ export class CloudflareAccessJwtVerifier {
   private readonly inFlight = new Map<string, Promise<CachedJwksEntry | undefined>>();
   private readonly fetchImpl: CloudflareAccessJwksFetch;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
 
   constructor(options?: {
     fetchImpl?: CloudflareAccessJwksFetch;
     now?: () => number;
+    monotonicNow?: () => number;
   }) {
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+    this.monotonicNow = options?.monotonicNow ?? (() => performance.now());
     this.now = options?.now ?? (() => Date.now());
   }
 
@@ -210,11 +213,13 @@ export class CloudflareAccessJwtVerifier {
   ): Promise<CachedJwksEntry | undefined> {
     const now = this.now();
     const existing = this.cache.get(teamDomain);
-    // Require non-negative elapsed time so a backward system clock jump
-    // invalidates stale cache entries instead of locking out key rotation.
-    const elapsed = existing ? now - existing.fetchedAt : -1;
+    const monotonicNow = this.monotonicNow();
+    // Wall time can invalidate keys on rollback or after sleep, but a partial
+    // rollback must never extend the cooldown or the lifetime of cached keys.
+    const elapsed = existing ? monotonicNow - existing.fetchedAtMonotonic : -1;
     const existingUnexpired = Boolean(
-      existing && elapsed >= 0 && existing.expiresAt > now,
+      existing && now >= existing.fetchedAt && now - existing.fetchedAt < JWKS_CACHE_TTL_MS
+      && elapsed >= 0 && elapsed < JWKS_CACHE_TTL_MS,
     );
     if (existing && existingUnexpired) {
       if (!forceRefresh) {
@@ -228,7 +233,6 @@ export class CloudflareAccessJwtVerifier {
     if (active) {
       return await active;
     }
-    const fetchStartedAt = this.now();
     const fallbackIfUnexpired = existingUnexpired ? existing : undefined;
     const url = `https://${teamDomain}/cdn-cgi/access/certs`;
     const fetchPromise = (async (): Promise<CachedJwksEntry | undefined> => {
@@ -251,11 +255,10 @@ export class CloudflareAccessJwtVerifier {
         }
         // Stamp fetchedAt at request start so a slow pre-rotation fetch cannot
         // suppress a post-rotation forceRefresh under the cooldown window.
-        const fetchedAt = fetchStartedAt;
         const entry: CachedJwksEntry = {
           ...parsed,
-          fetchedAt,
-          expiresAt: fetchedAt + JWKS_CACHE_TTL_MS,
+          fetchedAt: now,
+          fetchedAtMonotonic: monotonicNow,
         };
         if (!this.cache.has(teamDomain) && this.cache.size >= MAX_CACHED_TEAMS) {
           const oldest = this.cache.keys().next().value;

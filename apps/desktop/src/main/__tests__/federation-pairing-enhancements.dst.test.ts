@@ -166,12 +166,14 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
       expect(fetchCalls).toBe(2);
     });
 
-    it("fails closed when cached JWKS is expired and refresh fails (never trusts stale expired keys)", async () => {
+    it.each(["wall", "monotonic"])("fails closed at JWKS expiry by %s time if refresh fails", async (clock) => {
+      let elapsedMs = 0;
       let nowMs = 1_750_000_000_000;
       let failFetch = false;
 
       const verifier = new CloudflareAccessJwtVerifier({
         now: () => nowMs,
+        monotonicNow: () => elapsedMs,
         fetchImpl: async () => {
           if (failFetch) {
             return new Response("upstream down", { status: 503 });
@@ -193,8 +195,9 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
         await verifier.verify({ token: tok, expectedAud: EXPECTED_AUD, teamDomain: TEAM_DOMAIN }),
       ).toBe(true);
 
-      // Advance past the 10-minute JWKS TTL and simulate Cloudflare certs outage.
-      nowMs += 15 * 60 * 1000;
+      // Sleep can advance only wall time. A partial rollback can mask elapsed time.
+      nowMs += clock === "wall" ? 600_000 : 4_000;
+      elapsedMs = clock === "monotonic" ? 600_000 : 0;
       failFetch = true;
       expect(
         await verifier.verify({ token: tok, expectedAud: EXPECTED_AUD, teamDomain: TEAM_DOMAIN }),
@@ -250,6 +253,49 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
       ).toBe(true);
     });
 
+    it("refreshes once after four rotations and a partial rollback during a shared fetch", async () => {
+      let nowMs = 1_750_000_000_000;
+      let elapsedMs = 0;
+      let active = jwkRsaA;
+      let fetches = 0;
+      const scheduler = fc.schedulerFor([1, 2]);
+      const fetchKeys = scheduler.scheduleFunction(async () => {
+        fetches += 1;
+        return new Response(JSON.stringify({ keys: [active] }));
+      });
+      const verifier = new CloudflareAccessJwtVerifier({
+        now: () => nowMs,
+        monotonicNow: () => elapsedMs,
+        fetchImpl: () => fetchKeys(),
+      });
+      const verify = (key: "a" | "b") => verifier.verify({
+        token: makeSignedJwt({
+          alg: "RS256",
+          kid: key === "a" ? "rsa-a" : "rsa-b",
+          privateKey: key === "a" ? rsaA.privateKey : rsaB.privateKey,
+          exp: Math.floor(nowMs / 1000) + 3600,
+        }),
+        expectedAud: EXPECTED_AUD,
+        teamDomain: TEAM_DOMAIN,
+      });
+
+      const first = verify("a");
+      for (let i = 0; i < 4; i += 1) {
+        active = jwkRsaB;
+        elapsedMs += 31_000;
+        nowMs += 31_000;
+      }
+      nowMs -= 120_000;
+      await scheduler.waitFor(Promise.all([first, verify("a")]));
+      expect(fetches).toBe(1);
+
+      // Only four wall seconds have passed, but the 30 s cooldown ended long ago.
+      expect(await scheduler.waitFor(verify("b"))).toBe(true);
+      expect(fetches).toBe(2);
+      expect(await scheduler.waitFor(verify("a"))).toBe(false);
+      expect(fetches).toBe(2);
+    });
+
     it("DST: concurrent verifications under arbitrary scheduler interleaving and clock jumps obey rotation + fail-closed invariants", async () => {
       await fc.assert(
         fc.asyncProperty(
@@ -260,6 +306,7 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
           ),
           async (scheduler, steps) => {
             let nowMs = 1_750_000_000_000;
+            let elapsedMs = 0;
             let activeKey: "a" | "b" = "a";
 
             const rawFetch = async (): Promise<Response> => {
@@ -273,6 +320,7 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
 
             const verifier = new CloudflareAccessJwtVerifier({
               now: () => nowMs,
+              monotonicNow: () => elapsedMs,
               fetchImpl: () => scheduledFetch(),
             });
 
@@ -280,10 +328,12 @@ describe("Federation pairing enhancements DST, MBT, and boundary invariants", ()
             for (const step of steps) {
               if (step === "rotate-to-b") {
                 activeKey = "b";
+                elapsedMs += 31_000;
                 nowMs += 31_000; // past refresh cooldown
               } else if (step === "jump-back") {
                 nowMs -= 120_000;
               } else if (step === "advance-past-ttl") {
+                elapsedMs += 11 * 60 * 1000;
                 nowMs += 11 * 60 * 1000;
               } else {
                 const useB = step === "verify-b";
