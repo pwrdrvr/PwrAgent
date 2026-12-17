@@ -1542,7 +1542,7 @@ function eventClassAllowedByCapabilities(
     case "directory_set":
       return capabilities.includes("thread_navigation");
     case "todo_feed":
-      return capabilities.includes("thread_navigation") && capabilities.includes("thread_todo_feed");
+      return capabilities.includes("thread_navigation") && capabilities.includes("thread_detail") && capabilities.includes("thread_todo_feed");
     case "agent_notifications":
       // It names only a thread; the notices themselves are read with
       // thread_detail.
@@ -5958,6 +5958,8 @@ export class DesktopFederationRuntime {
         ? ((envelope.params as FederationMessagingDestinationOperation)?.kind === "request"
           && (envelope.params as { request?: { operation?: string } }).request?.operation === "send_messaging_file"
           ? ["thread_navigation", "file_push"] : ["thread_navigation"])
+        : envelope.method === FEDERATION_THREAD_TODO_METHODS.viewerStart
+        ? ["thread_detail", "environment_actions"]
         : envelope.method === FEDERATION_THREAD_TODO_METHODS.runAction
         ? ["environment_actions"]
         : envelope.method === THREAD_HANDOFF_METHODS.import
@@ -10088,6 +10090,8 @@ export class DesktopFederationRuntime {
       && envelope.method === FEDERATION_BACKEND_EVENT_METHOD
       && eventClass !== "star_map") {
       const event = (envelope as FederationBackendEventNotification & typeof envelope).params;
+      if (event.notification.method === "thread/todos/delta"
+        && !this.router?.getConnection(subscription.viaPeerId)?.capabilities.includes("thread_detail")) return false;
       if (!eventMatchesThreadSelection(event as AgentEvent, eventClass,
         selectionForEventClass(subscription, eventClass))) return false;
     }
@@ -10381,6 +10385,8 @@ export class DesktopFederationRuntime {
       // direct connection, or one whose `todo_feed` subscription reached us.
       // A gateway that predates them would not relay them as navigation
       // events, and an older viewer reads To-dos through markers.
+      if (event.notification.method === "thread/todos/delta"
+        && !this.router?.getConnection(subscription.viaPeerId)?.capabilities.includes("thread_detail")) continue;
       if (event.notification.method === "thread/todos/delta"
         && !subscription.eventClasses.has("todo_feed")
         && !this.directPeerAdvertises(subscriberInstanceId, subscription.viaPeerId, "thread_todo_feed")) continue;

@@ -1,3 +1,4 @@
+import * as containment from "../member-containment";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -115,14 +116,15 @@ async function reviewTodoRuntime(
   }));
   setThreadTodoMergeOfferGate(mergeOfferGate);
   const loadOwners = vi.fn<() => Promise<ThreadTodoFeedOwner[]>>(async () => []);
+  const broadcast = vi.fn();
   installThreadTodoRuntime({
     registry: registry as unknown as DesktopBackendRegistry,
     ...(director ? { federation } : {}),
-    broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
+    broadcast, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
     feed: { loadOwners, managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
-    overlay, loadOwners,
+    overlay, loadOwners, broadcast,
     // Public placement writes always record a backend and reject cycles.
     // Seed legacy and cyclic rows in the same storage the tools actually read.
     seedLink(threadId: string, parentThreadId: string, backend: "claude" | "codex" = "claude", handoff = false) {
@@ -934,4 +936,49 @@ it("lets internal bypassMergeOfferGate raise a Merge card while keeping agent ad
     key: "forge-merge:github:acme/widgets#42",
     action: expect.objectContaining({ type: "merge_pull_request", pullRequest: prUrl, expectedHeadSha: "a".repeat(40) }),
   })]);
+});
+
+describe("contained Outpost card authority", () => {
+  it.each(["codex", "acp:opencode"] as const)("binds every operation to the authenticated %s thread", async (backend) => {
+    const { handler, openCards, federation, broadcast } = await reviewTodoRuntime("/work");
+    const context = { ...CONTEXT, backend };
+    const stale = tool("add_todo", handler());
+    vi.spyOn(containment, "localMemberRole").mockReturnValue("contained");
+    const action = { type: "start_thread", prompt: "Check the docs" };
+    for (const extra of [
+      { threadId: "foreign" }, { backend }, { instanceId: "peer" }, { project: "other" },
+      { dispatch: true }, { action: { ...action, continueAfter: {} } },
+      { action: { ...action, model: "chosen" } }, { action: { ...action, executionMode: "full-access" } },
+      { action: { type: "send_message", prompt: "send", target: context } },
+      { action: { type: "merge_pull_request", pullRequest: "12" } },
+    ]) {
+      expect(await stale.dispatch({ title: "Blocked", ...extra }, context), JSON.stringify(extra)).toMatchObject({ ok: false });
+    }
+    expect(openCards()).toEqual([]);
+    const add = tool("add_todo", handler());
+    expect(JSON.stringify(add.inputSchema)).not.toMatch(/send_message|instanceId|continueAfter|merge_pull_request/);
+    expect(await add.dispatch({ title: "Steps", items: ["one", "two"] }, context)).toMatchObject({ ok: true });
+    expect(await add.dispatch({ title: "Proposal", action }, context)).toMatchObject({ ok: true });
+    const proposal = openCards().find((card) => card.title === "Proposal")!;
+    expect(proposal).toMatchObject({ backend, threadId: context.threadId, action });
+    const id = proposal.id;
+    const foreign = { ...context, threadId: "other" };
+    for (const name of ["update_todo", "resolve_todo"] as const) {
+      const operation = tool(name, handler());
+      expect(await operation.dispatch({ id, ...(name === "update_todo" ? { title: "wrong" } : {}) }, foreign)).toMatchObject({ ok: false });
+      expect(await operation.dispatch({ id, threadId: context.threadId, backend }, foreign)).toMatchObject({ ok: false });
+    }
+    const list = tool("list_todos", handler());
+    expect(await list.dispatch({ backend, threadId: context.threadId }, foreign)).toMatchObject({ ok: false });
+    expect(await list.dispatch({}, foreign)).toMatchObject({ ok: true, data: { todos: [] } });
+    expect(await tool("update_todo", handler()).dispatch({ id, prompt: "Reviewed draft" }, context)).toMatchObject({ ok: true });
+    expect(openCards()).toHaveLength(2);
+    const steps = openCards().find((card) => card.title === "Steps")!;
+    expect(await tool("update_todo", handler()).dispatch({ id: steps.id, check: [steps.items![0]!.id] }, context))
+      .toMatchObject({ ok: true });
+    expect(await tool("resolve_todo", handler()).dispatch({ id, status: "dismissed" }, context)).toMatchObject({ ok: true });
+    expect(broadcast).toHaveBeenCalledTimes(5);
+    for (const [event] of broadcast.mock.calls) expect(event).toMatchObject({ viewerOnly: true, backend, threadId: context.threadId });
+    expect(federation).not.toHaveBeenCalled();
+  });
 });
