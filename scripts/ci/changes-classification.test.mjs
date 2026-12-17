@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { expect, it } from "vitest";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -10,11 +11,27 @@ const step = workflow.split("      - name: Classify changed files\n")[1].split("
 const source = step.split("          script: |\n")[1].split("\n").map((line) => line.slice(12)).join("\n");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
+const prBase = "3".repeat(40);
+const prHead = "4".repeat(40);
+const prMerge = "5".repeat(40);
+function mergeGit(paths, parents = [prBase, prHead]) {
+  return (_program, [command, ...args]) => {
+    if (command === "show" && args.at(-1) === prMerge) {
+      return Buffer.from(parents.join(" ") + "\n");
+    }
+    if (command === "diff" && args.includes("--no-renames")
+      && args.slice(-3).join(" ") === `${prBase} ${prMerge} --`) {
+      return Buffer.from([...new Set(paths)].map((path) => `${ordinaryEdit}\0${path}\0`).join(""));
+    }
+    throw new Error(`unexpected Git command: ${command} ${args.join(" ")}`);
+  };
+}
+
 async function classify(files, {
   event = "pull_request", ref, reportedCount = files.length, lookupError, labels = [], labelError,
   before = "1111111111111111111111111111111111111111",
   after = "2222222222222222222222222222222222222222",
-  compareError, forced, git = () => { throw new Error("unexpected Git lookup"); },
+  compareError, forced, git = mergeGit(files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean))),
 } = {}) {
   const outputs = {};
   let lookupCalls = 0;
@@ -33,7 +50,8 @@ async function classify(files, {
   };
   await new AsyncFunction("core", "context", "github", "require", source)(
     { setOutput: (name, value) => { outputs[name] = value; }, notice() {}, summary },
-    { eventName: event, ref, payload: { pull_request: { changed_files: reportedCount }, before, after, forced },
+    { eventName: event, ref, sha: prMerge,
+      payload: { pull_request: { changed_files: reportedCount, head: { sha: prHead } }, before, after, forced },
       repo: { owner: "fixture", repo: "fixture" }, issue: { number: 1 } },
     { rest: { pulls: { listFiles }, issues: { listLabelsOnIssue }, repos: { compareCommitsWithBasehead } }, paginate: async (method) => {
       lookupCalls++;
@@ -198,6 +216,51 @@ it("runs only iOS for the icon PR unless a shared input or a full-suite override
     .toMatchObject({ ios: true, fullCi: true, macosNative: true });
   for (const options of [{ labels: ["ci:full"] }, { reportedCount: 4 }, { lookupError: new Error("offline") }]) {
     expect(await classify(files, options)).toMatchObject({ ios: true, fullCi: true, fullPlatforms: true });
+  }
+});
+
+it("rejects an iOS-only exemption when the tested merge disagrees with an equal-sized live PR", async () => {
+  const files = iconPr.map((filename) => ({ filename }));
+  for (const git of [
+    mergeGit(["apps/desktop/src/main/index.ts", ...iconPr.slice(1)]),
+    mergeGit(["apps/ios/client.ts", ...iconPr.slice(1)]),
+    mergeGit(iconPr, [prBase]),
+    mergeGit(iconPr, [prBase, prMerge]),
+    () => { throw new Error("missing merge"); },
+  ]) {
+    expect(await classify(files, { git })).toMatchObject({ ios: true, fullCi: true, fullPlatforms: true });
+  }
+  expect(jobSection("changes")).toContain("fetch-depth: 2");
+});
+
+it("keeps explicit desktop checks and their planner enabled on iOS-only PRs", async () => {
+  for (const labels of [["ci:a11y"], ["ci:windows-e2e"], ["ci:a11y", "ci:windows-e2e"], ["ci:windows-shutdown-diagnostics"]]) {
+    expect(await classify(iconPr.map((filename) => ({ filename })), { labels }), labels.join("+")).toMatchObject({
+      ios: true, fullCi: true, planTests: true, fullPlatforms: false, macosNative: false,
+      a11y: labels.includes("ci:a11y"), windowsE2e: labels.includes("ci:windows-e2e"),
+    });
+  }
+});
+
+it("runs both job groups for every shared input to the actual Safari bundle on PRs and main", async () => {
+  const { metafile } = await build({
+    absWorkingDir: root, entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser",
+    target: "safari18", write: false, metafile: true,
+  });
+  const shared = Object.keys(metafile.inputs).filter((path) => path.startsWith("packages/"));
+  expect(shared).toContain("packages/shared/src/contracts/pwf3.ts");
+  for (const filename of shared) {
+    const expected = { ios: true, fullCi: true };
+    expect(await classify([{ filename }]), filename).toMatchObject(expected);
+    expect(await classifyReleasePush([filename], { forced: false }), filename).toMatchObject(expected);
+  }
+});
+
+it("keeps syntax and script lint in the required iPhone job when the workspace skips Lint", () => {
+  const job = jobSection("ios");
+  expect(job).toContain("if: needs.changes.outputs.code_impacting == 'false'");
+  for (const check of ["oxlint", "property-budget", "codex-storage"]) {
+    expect(job).toContain(`pnpm lint:${check}`);
   }
 });
 
