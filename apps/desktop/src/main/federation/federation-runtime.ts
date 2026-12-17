@@ -2027,7 +2027,7 @@ export class DesktopFederationRuntime {
       clientPrivateKey: options.clientPrivateKey,
       createSocket: options.createSocket,
       securePairing: securePairing
-        || !this.configuredEndpoints.includes(options.url)
+        || !this.configuredEndpointUrls.has(options.url)
         || !/^(http|ws):/i.test(options.url),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
@@ -2066,7 +2066,20 @@ export class DesktopFederationRuntime {
   private listenUrl?: string;
   private gatewayUrl?: string;
   private gatewayInstanceId?: FederationInstanceId;
-  private configuredEndpoints: string[] = [];
+  private endpointList: readonly string[] = [];
+  private configuredEndpointUrls = new Set<string>();
+
+  private get configuredEndpoints() {
+    return this.endpointList;
+  }
+
+  private set configuredEndpoints(endpoints: readonly string[]) {
+    // Keep exact membership independent of attempt ordering. A full failed
+    // walk must not rescan the list to check every plain route.
+    this.endpointList = endpoints;
+    this.configuredEndpointUrls = new Set(endpoints);
+  }
+
   private readonly endpointStatuses = new Map<
     string,
     Omit<FederationEndpointStatus, "url">
@@ -6690,9 +6703,9 @@ export class DesktopFederationRuntime {
     const keyPair = await getDesktopSettingsService()
       .getOrCreateFederationIdentityKeyPair();
     const settingsService = getDesktopSettingsService();
-    const config = this.readRuntimeConfig();
-    const cloudflareCredentials =
-      await settingsService.resolveFederationCloudflareCredentials();
+    // Read current scalar settings per attempt. The walker already owns
+    // the normalized endpoints, so avoid projecting both lists again.
+    const config = settingsService.readFederationConfig();
     const sshEndpoint = isFederationSshEndpointUrl(gatewayUrl)
       ? parseFederationSshEndpoint(gatewayUrl)
       : undefined;
@@ -6726,6 +6739,10 @@ export class DesktopFederationRuntime {
         withheldCredentials: true,
       });
     }
+    const cloudflareCredentials: Awaited<ReturnType<typeof settingsService.resolveFederationCloudflareCredentials>> =
+      cloudflareMtlsEnabled || cloudflareAccessEnabled
+        ? await settingsService.resolveFederationCloudflareCredentials()
+        : {};
     if (
       cloudflareMtlsEnabled &&
       (!cloudflareCredentials.clientCertificate ||
@@ -6790,20 +6807,20 @@ export class DesktopFederationRuntime {
       publicKeyPem: keyPair.publicKeyPem,
       capabilities: DEFAULT_CAPABILITIES.filter(
         (capability) =>
-          (config.compressionEnabled || capability !== "transport_brotli")
+          (config.compressionEnabled !== false || capability !== "transport_brotli")
           && (!this.localHostInfo?.outpost || this.localHostInfo.outpost.selfUpdateSupported === true || capability !== OUTPOST_SELF_UPDATE_CAPABILITY),
       ),
       inviteToken: pendingInviteToken || undefined,
       label:
         this.instanceLabel ||
-        config.instanceLabel ||
+        config.instanceLabel?.trim() ||
         defaultInstanceLabel(),
       // Advertise which profile this instance runs so peers can tell
       // several enrollments of the same machine apart in their UI.
       profileName: desktopFederationState.read("profileName") || undefined,
       // Always a string: present-but-empty clears the gateway's stored
       // notes when the operator erases theirs (absent means "old client").
-      notes: this.instanceNotes ?? config.instanceNotes,
+      notes: this.instanceNotes ?? config.instanceNotes?.trim() ?? "",
       host: this.localHostInfo,
       receiverPermissions: this.receiverPermissions(),
       // All client traffic rides this one socket, so the counters land
