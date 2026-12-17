@@ -23,7 +23,12 @@ const pin = { ...owner, scopes: 8191n };
 const device = Pwf3IdentityKeyStore.fromPem("viewer", generateFederationIdentityKeyPair().privateKeyPem);
 const key = Buffer.from(device.key).toString("base64url");
 const viewer = { ...device, id: "device-" + key };
-const local = { source: "codex", id: "a", title: "Local", updatedAt: 17 } as NavigationThreadSummary;
+const local = {
+  source: "codex", id: "a", title: "Local", updatedAt: 17, inbox: { inInbox: true },
+  checkoutProject: { key: "/private/checkout", label: "Project" },
+  prs: [{ provider: "gitlab.example.org", org: "group", repo: "repo", number: 42,
+    state: "passing", headSha: "abc", linkedDirectoryPaths: ["/private/checkout"] }],
+} as NavigationThreadSummary;
 const foreign = { ...local, id: "b", federation: {} } as NavigationThreadSummary;
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
@@ -85,6 +90,13 @@ it("grants only local ownership and read scopes even to a native viewer requesti
     expect(f.peer.session.scopes).toBe(3n);
     const rows = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1)).get(6);
     expect(rows).toHaveLength(1);
+    if (!Array.isArray(rows)) throw new Error("Missing dashboard");
+    const row = record(rows[0]);
+    expect(row.get(18)).toBe("Review");
+    expect(row.get(19)).toBe(true);
+    expect(row.get(20)).toBe("Project");
+    expect(row.get(21)).toEqual([tuple("gitlab.example.org", "group", "repo", 42, undefined,
+      "passing", undefined, undefined, undefined, undefined, undefined, "abc")]);
     for (const id of Object.values(Id)) {
       if (id !== Id.THREAD_LIST) expect(code(await f.call("navigation.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
     }

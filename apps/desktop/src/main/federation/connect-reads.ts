@@ -3,7 +3,8 @@ import { Pwf3CollectionId as Id, WireErrorCode as E, wireRetryable } from "@pwra
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { connectOrigin, hostId } from "@pwragent/federation/connect";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
+import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
@@ -23,29 +24,77 @@ for (const id of Object.values(Id)) {
   };
 }
 
+interface Inventory {
+  threads: readonly NavigationThreadSummary[];
+  evaluatedAt?: number;
+  approvalRequestThreadKeys?: ReadonlySet<string>;
+  userInputRequestThreadKeys?: ReadonlySet<string>;
+  inputRequestThreadKeys?: ReadonlySet<string>;
+  openQuestionThreadKeys?: ReadonlySet<string>;
+  coverage?: { state: string };
+}
+
 interface Owner {
   replies?: {
     ownerId(): string;
     submit(scope: string, submission: SubmitDurableTurnRequest): Promise<DurableTurnReceipt>;
     get(scope: string, lookup: GetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
   };
-  index(signal: AbortSignal): Promise<{ threads: readonly NavigationThreadSummary[] }>;
+  index(signal: AbortSignal): Promise<Inventory>;
   read(request: AppServerReadThreadRequest & { preserveAutomaticArchive: true }): Promise<{ replay?: AppServerThreadReplay }>;
 }
 
-function project(threads: readonly NavigationThreadSummary[], seq: bigint) {
+// Keep the same membership rules as the owner. Only emit presentation
+// fields, never pending request contents, checkout paths or forge URLs.
+function attention(thread: NavigationThreadSummary, index: Inventory, now: number) {
+  if (!thread.inbox) return "Recent";
+  const key = buildThreadIdentityKey(thread.source, thread.id);
+  const approval = index.approvalRequestThreadKeys?.has(key);
+  const input = index.userInputRequestThreadKeys?.has(key);
+  const question = thread.hasOpenQuestion || index.openQuestionThreadKeys?.has(key);
+  const needsInput = approval || input || index.inputRequestThreadKeys?.has(key);
+  if (!isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion: question })) return "Recent";
+  if (approval) return "Approval needed";
+  if (input || needsInput) return "Input needed";
+  if (question) return "Open question";
+  if (navigationThreadInAttentionScope(thread, "failed", { now })) return "Turn failed";
+  if (navigationThreadInAttentionScope(thread, "held", { now })) return "Message held";
+  if (thread.dependencyBlocked || thread.dependencyReview) return "Check dependency";
+  return isNavigationThreadRunning(thread) ? "Running" : "Review";
+}
+
+function project(index: Inventory, seq: bigint) {
+  const now = index.evaluatedAt ?? Date.now();
   const members = new Map<string, NavigationThreadSummary>();
-  const rows = [];
-  for (const thread of threads) {
+  const attentionRows = [], otherRows = [];
+  for (const thread of index.threads) {
     if (thread.federation) continue;
     members.set(JSON.stringify([thread.source, thread.id]), thread);
     // Keep the PWF3 thread list field numbers. Field 17 disambiguates ACP backends.
     const row = tuple(thread.id, thread.parentThreadId, undefined, thread.title, undefined,
       thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3, undefined, thread.updatedAt);
     row.set(17, thread.source);
-    rows.push(row);
+    const state = attention(thread, index, now);
+    row.set(18, state);
+    row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
+    const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
+    if (projectLabel) row.set(20, projectLabel.slice(0, 100));
+    if (thread.prs?.length) {
+      row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
+        pr.provider, pr.org, pr.repo, pr.number, pr.title?.slice(0, 160), pr.checkState ?? pr.state,
+        pr.lifecycleState, pr.reviewState, pr.baseRefName, pr.headRefName, pr.mergeState, pr.headSha,
+      )));
+      row.set(22, thread.prs.length);
+    }
+    if (thread.summary) row.set(23, thread.summary.slice(0, 160));
+    if (index.coverage && index.coverage.state !== "complete") row.set(24, true);
+    if (thread.pinnedRank !== undefined || thread.isPinned) row.set(25, true);
+    if (thread.model) row.set(26, thread.model.slice(0, 120));
+    if (thread.createdAt !== undefined) row.set(27, thread.createdAt);
+    if (state === "Recent") otherRows.push(row);
+    else attentionRows.push(row);
   }
-  return { members, snapshot: projectCollection(rows, seq) };
+  return { members, snapshot: projectCollection(attentionRows.concat(otherRows), seq) };
 }
 
 export class ConnectReads {
@@ -64,7 +113,7 @@ export class ConnectReads {
     signal.throwIfAborted();
     let value = this.projections.get(index);
     if (!value) {
-      value = project(index.threads, this.sequence);
+      value = project(index, this.sequence);
       if (value.snapshot.backingBytes <= MAX_PWF3_PROJECTION_BYTES) this.projections.set(index, value);
     }
     return value;

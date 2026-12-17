@@ -306,7 +306,11 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const next = body.get(1);
         check(typeof next === "number" && Number.isInteger(next) && next >= 0
           && next <= keys.scopes && (next & ~keys.scopes) === 0);
-        keys.scopes = next;
+        if (next !== keys.scopes) {
+          keys.scopes = next;
+          if ((next & 3) !== 3) return close();
+          changed();
+        }
       }
       if (type === 3) send(1, 4, 0, body);
       return;
@@ -355,6 +359,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   await ready.promise;
   return {
     close,
+    get scopes() { return keys?.scopes ?? 0; },
     read(method: string, params: Fields) {
       return new Promise<Fields>((resolve, reject) => {
         check(!stopped && pending.size < 8);
