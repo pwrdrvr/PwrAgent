@@ -1245,6 +1245,7 @@ export function createThreadTodoRunners(params: {
       ? {
           startThreadOnInstance: async ({
             remoteSource,
+            sourceExecutionMode,
             instanceId,
             sourceBackend,
             sourceThreadId,
@@ -1268,7 +1269,7 @@ export function createThreadTodoRunners(params: {
               throw new ThreadTodoError("invalid_arguments", "Ultrafast cannot be requested on another PwrAgent. Choose Standard or Fast.");
             }
             const source = remoteSource || action.directorDestination
-              ? { executionMode: "default" as const, model: undefined, reasoningEffort: undefined }
+              ? { executionMode: sourceExecutionMode ?? "default" as const, model: undefined, reasoningEffort: undefined }
               : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
             const destinationSettings = modelSettings ?? (action.backend
               ? resolveThreadTodoModelSettings({

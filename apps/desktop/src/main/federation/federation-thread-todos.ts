@@ -6,7 +6,6 @@ import type {
 import type {
   ThreadTodo,
   RunThreadTodoActionRequest,
-  ThreadTodoStartedThread,
   ListThreadTodosRequest,
   ResolveThreadTodoBatchItem,
   ResolveThreadTodoBatchRequest,
@@ -25,6 +24,8 @@ import { expectedNavigationReadFailure } from "../../shared/navigation-ipc-resul
 import { hasFederationErrorCode } from "./federation-rpc";
 import type { FederationRouter } from "./federation-router";
 import type { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
+
+import type { ThreadTodoInstanceStartedThread, ViewerStartRequest } from "../thread-todos/thread-todo-service";
 
 type Operations = typeof localThreadTodoOperations;
 export type ThreadTodoOperation = keyof Operations;
@@ -114,9 +115,38 @@ export type FederatedThreadTodoPeer = {
 };
 
 export class FederatedThreadTodoService {
+  private readonly pendingStarts = new Map<string, Map<string, {
+    target: FederationRemoteTarget;
+    completion: Extract<ViewerStartRequest, { phase: "complete" }>;
+    sending?: Promise<ThreadTodo>;
+  }>>();
+
+  private completeStart(owner: string, key: string): Promise<ThreadTodo> {
+    const receipts = this.pendingStarts.get(owner)!;
+    const pending = receipts.get(key)!;
+    return pending.sending ??= this.options.remote(pending.target, "viewerStart", pending.completion)
+      .then(({ todo }) => {
+        receipts.delete(key);
+        if (!receipts.size) this.pendingStarts.delete(owner);
+        return projectTodo(todo, pending.target);
+      })
+      .catch((error: unknown) => {
+        pending.sending = undefined;
+        throw error;
+      });
+  }
+
+  retryStartCompletions(owner: string): void {
+    const receipts = this.pendingStarts.get(owner);
+    if (!receipts) return;
+    for (const key of receipts.keys()) {
+      void this.completeStart(owner, key).catch((error: unknown) => this.options.onUnavailable?.(error));
+    }
+  }
+
   constructor(private readonly options: {
     local: Operations;
-    startReviewedProposal?: (todo: ThreadTodo, request: RunThreadTodoActionRequest) => Promise<ThreadTodoStartedThread>;
+    startReviewedProposal?: (todo: ThreadTodo, request: RunThreadTodoActionRequest) => Promise<ThreadTodoInstanceStartedThread>;
     remote: ThreadTodoRemoteRequest;
     peerLabel?: (instanceId: string) => string;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: ThreadTodo["backend"]; threadId: string }>>;
@@ -154,18 +184,27 @@ export class FederatedThreadTodoService {
         const start = this.options.startReviewedProposal;
         if (!start) throw new Error("This viewer cannot start a thread.");
         const run = request as RunThreadTodoActionRequest;
+        const owner = target.instanceId;
+        if (this.pendingStarts.get(owner)?.has(run.id)) {
+          return { todo: await this.completeStart(owner, run.id) } as ThreadTodoOperationResponse<K>;
+        }
         const { todo, token } = await this.options.remote(target, "viewerStart", { ...run, phase: "claim" });
         if (!token || todo.id !== run.id) throw new Error("The owner could not reserve the reviewed proposal.");
-        let outcome: { started: ThreadTodoStartedThread } | { error: string };
+        const receipt = { phase: "complete" as const, id: run.id, token };
+        let started: ThreadTodoInstanceStartedThread;
         try {
-          outcome = { started: await start(projectTodo(todo, target), run) };
+          started = await start(projectTodo(todo, target), run);
         } catch (error) {
-          outcome = { error: error instanceof Error ? error.message : String(error) };
+          const failed = await this.options.remote(target, "viewerStart", {
+            ...receipt, error: error instanceof Error ? error.message : String(error),
+          });
+          return { todo: projectTodo(failed.todo, target) } as ThreadTodoOperationResponse<K>;
         }
-        const completed = await this.options.remote(target, "viewerStart", {
-          phase: "complete", id: run.id, token, ...outcome,
-        });
-        return { todo: projectTodo(completed.todo, target) } as ThreadTodoOperationResponse<K>;
+        // Once launched, a retry may only deliver the receipt to this owner.
+        const receipts = this.pendingStarts.get(owner) ?? new Map();
+        receipts.set(run.id, { target, completion: { ...receipt, started } });
+        this.pendingStarts.set(owner, receipts);
+        return { todo: await this.completeStart(owner, run.id) } as ThreadTodoOperationResponse<K>;
       }
       const response = await this.options.remote(target, operation, request as ThreadTodoOperationRequest<K>);
       if (operation === "listTodos") {

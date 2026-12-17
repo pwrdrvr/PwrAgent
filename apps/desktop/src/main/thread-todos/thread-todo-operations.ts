@@ -3,6 +3,7 @@ import { localMemberRole } from "../member-containment";
 import { getOwnerHostServices } from "../owner-host";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  ThreadTodo,
   ThreadTodoModelSettings,
   ListThreadTodoProjectsResponse,
   ListThreadTodoProjectsRequest,
@@ -273,11 +274,14 @@ export const localThreadTodoOperations = {
       ...(allFailed.length > 0 ? { failed: allFailed } : {}),
     };
   },
-  viewerStart: (request: ViewerStartRequest) => {
+  viewerStart: async (request: ViewerStartRequest): Promise<{ todo: ThreadTodo; token?: string }> => {
     if (!getOwnerHostServices().runtimePolicy || localMemberRole() !== "contained") {
       throw new Error("Only contained Outpost proposals start through the viewer.");
     }
-    return getThreadTodoService().viewerStart(request);
+    const service = getThreadTodoService();
+    return request.phase === "claim"
+      ? service.claimViewerStart(request, listThreadTodoProjectCandidates)
+      : service.completeViewerStart(request);
   },
   runAction: async (
     request: RunThreadTodoActionRequest,

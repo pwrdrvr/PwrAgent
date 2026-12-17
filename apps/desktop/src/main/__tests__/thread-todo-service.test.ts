@@ -31,21 +31,75 @@ describe("ThreadTodoService", () => {
   let events: ThreadTodosChangedEvent[];
   let previousMetrics: string | undefined;
 
-  it("only a viewer holding the reviewed revision can complete a cross-instance start", () => {
+  it("only a viewer holding the reviewed revision can complete a cross-instance start", async () => {
     const service = createService();
     const input = { key: "proposal", title: "Proposal", action: { type: "start_thread" as const, prompt: "Inspect" } };
     const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input });
     const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer" };
-    expect(() => service.viewerStart({ ...request, seenPrompt: "old" })).toThrow(/changed/);
-    const { token } = service.viewerStart(request);
+    await expect(service.claimViewerStart({ ...request, seenPrompt: "old" }, async () => [])).rejects.toThrow(/changed/);
+    const { token } = await service.claimViewerStart(request, async () => []);
     expect(token).toBeTruthy();
-    expect(() => service.viewerStart(request)).toThrow(/running/);
+    await expect(service.claimViewerStart(request, async () => [])).rejects.toThrow(/running/);
     expect(() => service.add({ ...THREAD, input })).toThrow(/running/);
     const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer" };
-    const finish = { id: todo.id, phase: "complete" as const, token: token!, started };
-    expect(() => service.viewerStart({ ...finish, token: "wrong" })).toThrow();
-    expect(service.viewerStart(finish).todo).toMatchObject({ ...THREAD, status: "done", startedThread: started });
-    expect(() => service.viewerStart(finish)).toThrow();
+    const finish = { id: todo.id, phase: "complete" as const, token, started };
+    expect(() => service.completeViewerStart({ ...finish, token: "wrong" })).toThrow();
+    expect(service.completeViewerStart(finish).todo).toMatchObject({ ...THREAD, status: "done", startedThread: started });
+    const count = events.length;
+    expect(service.completeViewerStart(finish).todo.startedThread).toEqual(started);
+    expect(events).toHaveLength(count);
+  });
+
+  it("accepts late completion but never a second launch after the edit lock expires", async () => {
+    vi.useFakeTimers();
+    try {
+      const service = createService();
+      const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input: {
+        title: "Inspect", action: { type: "start_thread", prompt: "Inspect" },
+      } });
+      const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer" };
+      const { token } = await service.claimViewerStart(request, async () => []);
+      vi.advanceTimersByTime(16 * 60_000);
+      await expect(service.claimViewerStart(request, async () => [])).rejects.toThrow(/unconfirmed/);
+      const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer" };
+      expect(service.completeViewerStart({ id: todo.id, phase: "complete", token, started }).todo.status).toBe("done");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("carries the owner's repository, reviewed access, steps and fallback through a viewer start", async () => {
+    const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer", notice: "Used existing checkout." };
+    const launch = vi.fn(async () => started);
+    const service = createService({ mergePullRequest: vi.fn(), startThread: vi.fn(), startThreadOnInstance: launch });
+    service.setDispatchSettingsReader(async () => ({ thread: { backend: "codex" }, threadExecutionMode: "auto" }));
+    const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input: {
+      title: "Inspect", items: ["Check build"], prerequisites: ["Approve"],
+      action: { type: "start_thread", prompt: "Inspect" },
+    } });
+    const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer",
+      allowOpenItems: true, seenSourceExecutionMode: "auto" as const,
+      modelSettings: { backend: "codex" as const, model: "fixture", reasoningEffort: "high" } };
+    const repositoryKey = "github.com/northwind/aster";
+    const projects = async () => [{ ...AGENT, kind: "directory" as const, repositoryKey }];
+    const claim = await service.claimViewerStart(request, projects);
+    await service.startReviewedProposal(claim.todo, request);
+    expect(launch).toHaveBeenCalledWith(expect.objectContaining({
+      project: expect.objectContaining({ repositoryKey }), sourceExecutionMode: "auto",
+      plan: { title: "Inspect", items: ["Check build"] },
+    }));
+    const finish = { id: todo.id, phase: "complete" as const, token: claim.token, started };
+    expect(service.completeViewerStart(finish).todo.result).toContain(started.notice);
+  });
+
+  it("rejects inherited access that changed after review", async () => {
+    const service = createService();
+    service.setDispatchSettingsReader(async () => ({ thread: { backend: "codex" }, threadExecutionMode: "full-access" }));
+    const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input: {
+      title: "Inspect", action: { type: "start_thread", prompt: "Inspect" },
+    } });
+    await expect(service.claimViewerStart({ id: todo.id, phase: "claim", seenPrompt: "Inspect",
+      startOnInstanceId: "viewer", seenSourceExecutionMode: "auto" }, async () => [])).rejects.toThrow(/changed/);
   });
 
   const createService = (runners?: ThreadTodoActionRunners): ThreadTodoService =>

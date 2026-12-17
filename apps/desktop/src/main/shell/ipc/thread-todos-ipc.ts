@@ -144,9 +144,10 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
       });
     }
   });
-  const unsubscribePeerStatus = runtime.onPeerStatusChanged(() => {
+  const unsubscribePeerStatus = runtime.onPeerStatusChanged((instanceId, status) => {
     broadcastThreadTodosChanged({ at: Date.now() }, true);
     hub.peerStatusChanged();
+    if (status === "connected") service.retryStartCompletions(instanceId);
   });
   disposeSubscriptions = () => {
     disposed = true;

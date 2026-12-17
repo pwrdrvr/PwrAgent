@@ -892,6 +892,8 @@ export function isThreadTodoResolution(value: unknown): value is ThreadTodoResol
 export type RunThreadTodoActionRequest = {
   /** Exact proposal reviewed in a remote window or mounted thread. */
   seenPrompt?: string;
+  /** Source mode shown when a viewer starts a proposal with inherited access. */
+  seenSourceExecutionMode?: ThreadExecutionMode;
   /** A remote card's owner requires the viewer to execute cross-instance starts. */
   startThroughViewer?: true;
   federationTarget?: FederationRemoteTarget;

@@ -21,7 +21,7 @@ function operations() {
     disarmReviewAutoFix: vi.fn((_request?: unknown) => ({ disarmed: true, status: { armedTurnIds: [], runs: {} } })),
     resolveTodo: vi.fn((_request?: unknown) => ({ todo: card })),
     resolveTodosBatch: vi.fn((_request?: unknown) => ({ todos: [card] })),
-    viewerStart: vi.fn((_request?: unknown) => ({ todo: card })),
+    viewerStart: vi.fn(async (_request?: unknown) => ({ todo: card })),
     runAction: vi.fn(async (_request?: unknown) => ({ todo: card })),
     listProjects: vi.fn(async (_request?: unknown) => ({ projects: [] })),
     setItemChecked: vi.fn((_request?: unknown) => ({ todo: card })),
@@ -267,6 +267,63 @@ describe("federated To-do ownership", () => {
 });
 
 describe("To-do federation protocol", () => {
+  // One pending launch per owner with the same owner-local card id. A
+  // reconnect can retry that owner's receipt, never another owner's.
+  async function replayReconnects(owners: number, reconnects: number[]) {
+    const calls: string[] = [];
+    const remote = async (owner: FederationRemoteTarget, _operation: string, request: { phase: string }) => {
+      if (request.phase === "claim") return { todo: card, token: owner.instanceId };
+      calls.push(owner.instanceId);
+      throw new Error("offline");
+    };
+    const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "new", instanceId: "viewer" }));
+    const viewer = new FederatedThreadTodoService({
+      local: operations(), remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
+      startReviewedProposal: launch,
+    });
+    for (let index = 0; index < owners; index++) {
+      await expect(viewer.request("runAction", {
+        id: `remote-todo:peer-${index}:same-card`, startThroughViewer: true, startOnInstanceId: "viewer",
+      })).rejects.toThrow("offline");
+    }
+    calls.length = 0;
+    const expected: string[] = [];
+    for (const index of reconnects) {
+      viewer.retryStartCompletions(`peer-${index}`);
+      if (index < owners) expected.push(`peer-${index}`);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(launch).toHaveBeenCalledTimes(owners);
+    expect(calls).toEqual(expected);
+  }
+
+  it("only redelivers the reconnecting owner's pending receipt", () => replayReconnects(2, [1]));
+
+  it("does no receipt work for an unrelated peer", () => replayReconnects(1, [1]));
+
+  it.each(["retry", "reconnect"])("retries only completion after losing the owner connection on %s", async (event) => {
+    const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "new", instanceId: "viewer" }));
+    const phases: string[] = [];
+    const remote = vi.fn(async (_owner, _operation, request) => {
+      phases.push(request.phase);
+      if (request.phase === "claim") return { todo: card, token: "reservation" };
+      if (phases.length === 2) throw new Error("offline");
+      return { todo: { ...card, status: "done", startedThread: request.started } };
+    });
+    const viewer = new FederatedThreadTodoService({
+      local: operations(), remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
+      startReviewedProposal: launch,
+    });
+    const run = () => viewer.request("runAction", {
+      id: "remote-todo:peer:same-card", startThroughViewer: true, startOnInstanceId: "viewer",
+    });
+    await expect(run()).rejects.toThrow(/offline/);
+    if (event === "reconnect") viewer.retryStartCompletions("peer");
+    expect((await run()).todo.startedThread?.threadId).toBe("new");
+    expect(phases).toEqual(["claim", "complete", "complete"]);
+    expect(launch).toHaveBeenCalledTimes(1);
+  });
+
   it("dispatches a contained proposal from the viewer and returns the result to the original owner", async () => {
     const local = operations();
     const proposal: ThreadTodo = { ...card, kind: "handoff", action: { type: "start_thread", prompt: "Inspect" } };
