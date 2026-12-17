@@ -1177,11 +1177,7 @@ export class DesktopSettingsService {
       legacyTypesafeJevApiKey,
       hasBoundKey("decision_jev", config.models?.decisionModels?.jev?.apiKeyId),
     );
-    const embeddingSettings = resolveEmbeddingSettings(config.models?.embeddings);
-    const embeddingKey = embeddingSettings
-      ? eligibleEmbeddingKey(embeddingSettings, config.apiKeys?.keys ?? []) : undefined;
-    const embeddingsKeyPresent = Boolean(embeddingSettings && embeddingKey
-      && await this.hasBoundApiKey("embeddings", embeddingKey.id, embeddingSettings.endpoint));
+    const embeddingProjection = await this.readEmbeddingSettingsProjection(config);
     const openaiDecisionsApiKey = effectiveSecretState(
       legacyOpenaiDecisionsApiKey,
       hasBoundKey("openai_decisions", config.models?.openaiDecisions?.apiKeyId),
@@ -2027,10 +2023,7 @@ export class DesktopSettingsService {
           config.models?.providerAutomationPolicies,
           config.models?.providerAutomationDefault,
         ),
-        embeddings: config.models?.embeddings,
-        embeddingsKeyPresent,
-        embeddingsConfigurationId: embeddingSettings
-          ? embeddingConfigurationId(embeddingSettings, embeddingKey, embeddingsKeyPresent) : undefined,
+        ...embeddingProjection,
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
         openaiDecisions: {
@@ -7033,6 +7026,19 @@ export class DesktopSettingsService {
 
   clearApiKeyAuthError(keyId: string): void {
     this.apiKeyAuthErrors.delete(keyId);
+  }
+
+  private async readEmbeddingSettingsProjection(config: ConfigReadResult["config"]) {
+    const embeddings = config.models?.embeddings;
+    const settings = resolveEmbeddingSettings(embeddings);
+    const key = settings ? eligibleEmbeddingKey(settings, config.apiKeys?.keys ?? []) : undefined;
+    const embeddingsKeyPresent = Boolean(settings && key
+      && await this.hasBoundApiKey("embeddings", key.id, settings.endpoint));
+    return {
+      embeddings,
+      embeddingsKeyPresent,
+      embeddingsConfigurationId: settings ? embeddingConfigurationId(settings, key, embeddingsKeyPresent) : undefined,
+    };
   }
 
   readEmbeddingConfigurationId(): string | undefined {
