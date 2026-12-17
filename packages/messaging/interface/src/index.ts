@@ -1773,6 +1773,7 @@ export type MessagingAuthorizationRejection = MessagingInboundReceipt & {
 
 export type MessagingAdapterValidationRejectionReason =
   | "callback-signature"
+  | "callback-validity-window"
   | "callback-handle-unavailable"
   | "command-authentication"
   | "webhook-authentication";

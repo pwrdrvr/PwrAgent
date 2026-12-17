@@ -176,6 +176,35 @@ describe("MattermostCallbackServer", () => {
     }
   });
 
+  it.each([-60_001, 15 * 60_000])("reports only the receipt and reason for callback age %i", async (age) => {
+    const port = nextPort++;
+    const handler = vi.fn();
+    const onValidationRejected = vi.fn();
+    let now = 1_700_000_000_000;
+    const server = createMattermostCallbackServer({
+      port, handler, hmacSecret: "test-secret", logger: silentLogger,
+      now: () => now, onValidationRejected,
+    });
+    const button = { intentId: "intent", actionId: "approval:mcp:accept" };
+    const context = { ...button, ...server.signContext(button) };
+    now += age;
+    await server.start();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/`, {
+        method: "POST",
+        body: JSON.stringify({ user_id: TEST_USER_ID, channel_id: TEST_CHANNEL_ID, context }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ update: null });
+      expect(handler).not.toHaveBeenCalled();
+      expect(onValidationRejected.mock.calls).toEqual([[{
+        kind: "validation", reason: "callback-validity-window", receivedAt: now,
+      }]]);
+    } finally {
+      await server.stop();
+    }
+  });
+
   // Structurally valid callbacks get the same acknowledgment and redacted
   // signal for an incorrect, empty, or omitted credential.
   it.each(["invalid-signature", "", undefined])("silently rejects a callback with HMAC %s", async (hmac) => {

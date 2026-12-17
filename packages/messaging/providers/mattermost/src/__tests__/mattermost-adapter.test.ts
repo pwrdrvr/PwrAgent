@@ -1073,7 +1073,7 @@ describe("MattermostAdapter — conversation kind round-trip", () => {
     expect(persisted[0].bindingId).toBe("binding-1");
   });
 
-  it("keeps fan-out callback records scoped per routed binding", async () => {
+  it("keeps shared refresh handles scoped per routed binding", async () => {
     const persisted: MessagingCallbackHandleRecord[] = [];
     const trackingStore: MessagingCallbackHandleStore = {
       resolveCallbackHandle: async () => undefined,
@@ -1098,7 +1098,7 @@ describe("MattermostAdapter — conversation kind round-trip", () => {
       title: "Choose",
       body: "Pick one",
       allowedActorIds: ["user-1"],
-      actions: [{ id: "action-cancel", label: "Cancel" }],
+      actions: [{ id: "status:refresh", label: "Refresh" }],
     };
 
     await adapter.deliver({
@@ -1819,9 +1819,10 @@ describe("signed Mattermost button delivery", () => {
     const spies = { createdPosts: [] as CreatedPost[], patchedPosts: [] as PatchedPost[] };
     const issued = 1_700_000_000_000;
     let now = issued;
+    const client = fakeClient4(spies);
     const createAdapter = () => new MattermostAdapter({
       callbackHandleStore: store,
-      client: fakeClient4(spies),
+      client,
       config: { ...baseConfig, callbackBaseUrl, authorizedActorIds: [{ id: actor, displayName: "" }] },
       logger: silentLogger,
       websocketClient: fakeWebSocketClient(),
@@ -1848,10 +1849,13 @@ describe("signed Mattermost button delivery", () => {
           actor: { platformUserId: actor },
         },
       } as MessagingSurfaceIntent);
-      // A second binding receives the same intent and opaque handles, with
-      // independent signed nonces. Click the first delivery after the second.
+      // Click the original delivery after a second binding receives the same intent.
       await deliver("first");
       await deliver("second");
+      // Re-rendering the same binding must leave the visible buttons
+      // usable when Mattermost rejects the replacement.
+      vi.spyOn(client, "createPost").mockRejectedValueOnce(new Error("delivery failed"));
+      expect((await deliver("first")).outcome).toBe("failed");
       const attachments = spies.createdPosts[0]?.props?.attachments as MattermostMessageAttachment[];
       const contexts = attachments.flatMap((item) => item.actions?.map((button) => button.integration.context) ?? []);
       expect(contexts).toHaveLength(actions.length);
@@ -1899,6 +1903,13 @@ describe("signed Mattermost button delivery", () => {
         }
         expect(new Set(events.splice(0).map((event) => event.id)).size).toBe(2);
       }
+      // Old records had no session id. The controller falls back to the
+      // active browser only when the interaction id misses the handle store.
+      for (const record of records.values()) delete record.browseSessionId;
+      await submit("browse:page:next");
+      expect(events.splice(0)).toMatchObject([{
+        kind: "callback", interaction: { id: "bcdefghijklmnopqrstu123456" },
+      }]);
       now = issued + 30 * 86_400_000 + 1;
       await submit("status:refresh");
       expect(events).toHaveLength(0);

@@ -1554,9 +1554,15 @@ export class MattermostAdapter implements MattermostProviderAdapter {
       });
       return;
     }
+    const eventId = nonce ? `mattermost-callback-${nonce}` : this.newEventId("callback");
+    // Older browse buttons relied on the controller's active-session fallback.
+    // A handle lookup that succeeds without a session id disables that fallback.
+    const legacyBrowse = !resolvedHandle.browseSessionId
+      && resolvedHandle.actionId.startsWith("browse:")
+      && isRepeatableCallback(resolvedHandle.actionId);
     await this.listener({
       kind: "callback",
-      id: nonce ? `mattermost-callback-${nonce}` : this.newEventId("callback"),
+      id: eventId,
       ...receipt,
       actor,
       channel: channelRef,
@@ -1564,7 +1570,7 @@ export class MattermostAdapter implements MattermostProviderAdapter {
       value: resolvedHandle.value,
       interaction: {
         channel: this.channel,
-        id: handle,
+        id: legacyBrowse ? body.trigger_id ?? body.post_id ?? eventId : handle,
         state: {
           opaque: {
             postId: body.post_id ?? null,
@@ -2759,13 +2765,13 @@ export class MattermostAdapter implements MattermostProviderAdapter {
     bindingId?: string;
   }): Promise<(action: MessagingSurfaceAction) => Record<string, unknown>> {
     return (action: MessagingSurfaceAction) => {
+      // A failed replacement leaves the previous post live. Give each
+      // one-shot render its own indexed handle before publishing it.
+      const nonce = isRepeatableCallback(action.id) ? undefined : randomBytes(16).toString("hex");
       const handle = `${this.channel}:${createHash("sha256")
-        .update(
-          JSON.stringify([params.intent.id, action.id, action.value ?? null]),
-        )
+        .update(nonce ?? JSON.stringify([params.intent.id, action.id, action.value ?? null]))
         .digest("base64url")
         .slice(0, 18)}`;
-      const nonce = isRepeatableCallback(action.id) ? undefined : randomBytes(16).toString("hex");
       const { hmac, issuedAt } = this.callbackServer.signContext({
         nonce,
         intentId: params.intent.id,

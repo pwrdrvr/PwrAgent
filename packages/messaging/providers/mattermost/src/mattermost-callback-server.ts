@@ -382,6 +382,11 @@ export function createMattermostCallbackServer(
     if (!Number.isSafeInteger(issuedAtRaw) || age < -60_000 || age >= callbackLifetimeMs(actionId)) {
       config.logger.warn("mattermost callback outside validity window", {});
       respondInteractiveAck();
+      config.onValidationRejected?.({
+        kind: "validation",
+        reason: "callback-validity-window",
+        receivedAt,
+      });
       return;
     }
 
