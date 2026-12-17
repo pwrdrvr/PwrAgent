@@ -30,6 +30,8 @@ export interface HistorySearchRelay {
   local: string;
   resolve(route: CollectionRoute, from: string): Pwf3IpcResult<{
     authorized(): boolean;
+    // Abort synchronously when this reverse path or its policy is retired.
+    invalidated: AbortSignal;
   } & ({ owner: HistorySearchOwner } | { next: HistorySearchRpc })>;
 }
 
@@ -73,24 +75,34 @@ export class HistorySearchRpc {
     });
   }
 
-  // History has no wire selector for an arbitrary turn. Read one bounded
-  // window (optionally anchored by its successor) and only that turn's gap.
+  // No arbitrary-turn selector exists on the wire. Discard each bounded
+  // window before continuing and fill only the named turn's interior.
   async readTurnAssistantReply(request: ReplyRequest & { beforeTurnId?: string }, budget: number,
     signal: AbortSignal, route?: CollectionRoute): Promise<Pwf3IpcResult<HistorySegment[] | null>> {
     const started = performance.now();
     const { thread, turnId, beforeTurnId } = request;
-    const page = await this.read(beforeTurnId === undefined ? { thread, limit: 20 }
+    let page = await this.read(beforeTurnId === undefined ? { thread, limit: 20 }
       : { thread, limit: 1, beforeTurnId }, budget, signal, route);
     if (!page.ok) return page;
-    const turn = page.value.turns.find(t => t.turnId === turnId);
-    if (!turn) return failure(E.ERR_ANCHOR_NOT_FOUND);
+    const epoch = page.value.snapshot.epoch;
+    let turn = page.value.turns.find(t => t.turnId === turnId);
+    while (!turn) {
+      const anchor = page.value.earlierTurnId;
+      if (!anchor) return failure(E.ERR_ANCHOR_NOT_FOUND);
+      if (anchor !== page.value.turns[0]?.turnId) return failure(E.ERR_INVALID_REQUEST);
+      page = await this.read({ thread, limit: 20, beforeTurnId: anchor }, remainingBudget(started, budget), signal, route);
+      if (!page.ok) return page;
+      if (page.value.snapshot.epoch !== epoch) return failure(E.ERR_CURSOR_EXPIRED);
+      if (page.value.turns.some(t => t.turnId === anchor)) return failure(E.ERR_INVALID_REQUEST);
+      turn = page.value.turns.find(t => t.turnId === turnId);
+    }
     let cursor = page.value.gapCursor;
     if (!cursor) return { ok: true, value: assistantReply(turn.items, request) };
     const { snapshot } = page.value;
-    if (turn.gapAfterOffset === undefined || turn.gapAfterOffset >= turn.items.length - 1) {
+    if (turn.gapAfterOffset === undefined || turn.gapAfterOffset < 1 || turn.gapAfterOffset >= turn.items.length) {
       return failure(E.ERR_INVALID_REQUEST);
     }
-    const items = turn.items.slice(0, turn.gapAfterOffset + 1);
+    const items = turn.items.slice(0, turn.gapAfterOffset);
     while (cursor) {
       const fill = await this.read({ thread, limit: 1, gapCursor: cursor }, remainingBudget(started, budget), signal, route);
       if (!fill.ok) return fill;
@@ -101,7 +113,7 @@ export class HistorySearchRpc {
       items.push(...interior.items);
       cursor = fill.value.gapCursor;
     }
-    items.push(...turn.items.slice(turn.gapAfterOffset + 1));
+    items.push(...turn.items.slice(turn.gapAfterOffset));
     return { ok: true, value: assistantReply(items, request) };
   }
 
@@ -135,9 +147,13 @@ export class HistorySearchRpc {
     const id = this.nextId();
     const controller = new AbortController();
     return new Promise(resolve => {
+      // Session serializes deliveries by stream. A synthetic error (deadline,
+      // narrowing or disconnect) can interrupt the active delivery at any time.
+      let interrupt: (() => void) | undefined;
       const finish = (result: Pwf3IpcResult<T>) => {
         if (!this.pending.delete(id)) return;
         signal.removeEventListener("abort", cancel);
+        interrupt?.();
         resolve(result);
       };
       const stop = (code: E) => {
@@ -159,7 +175,14 @@ export class HistorySearchRpc {
             const payload = body(frame.payload);
             if (frame.frameType === 2 && payload.size === 1) return finish(terminal(payload.get(1)!));
             if (!item || frame.frameType !== 5 || payload.size !== 2) return stop(E.ERR_INVALID_REQUEST);
-            await item(uint(payload.get(1)), payload.get(2)!);
+            // Session releases receive credit when this delivery settles.
+            // A consumer may never settle, even after its caller has left.
+            const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
+            try {
+              await Promise.race([item(uint(payload.get(1)), payload.get(2)!), interrupted]);
+            } finally {
+              interrupt = undefined;
+            }
           } catch (error) {
             stop(errorCode(error));
           }
@@ -208,6 +231,7 @@ export class HistorySearchRpc {
     let next: HistorySearchRpc | undefined;
     let onward: CollectionRoute | undefined;
     let authorized = () => true;
+    let invalidated: AbortSignal | undefined;
     if (route) {
       const from = this.session.peer;
       if (!relay || !from || !validPath(route.path, relay.local, from, route.target)) return failure(E.ERR_SCOPE_DENIED);
@@ -215,6 +239,7 @@ export class HistorySearchRpc {
       if (!resolved.ok) return resolved;
       const binding = resolved.value;
       authorized = () => binding.authorized();
+      invalidated = binding.invalidated;
       if ("owner" in binding) {
         if (route.target !== relay.local) return failure(E.ERR_SCOPE_DENIED);
         owner = binding.owner;
@@ -226,9 +251,10 @@ export class HistorySearchRpc {
         onward = { ...route, path: [...route.path, relay.local] };
       }
     }
+    const active = invalidated ? AbortSignal.any([signal, invalidated]) : signal;
     const check = () => {
       signal.throwIfAborted();
-      if (!authorized()) reject(E.ERR_SCOPE_DENIED);
+      if (invalidated?.aborted || !authorized()) reject(E.ERR_SCOPE_DENIED);
       const denied = authorizeNative(this.session, "incoming", call.method, call.params);
       if (denied) reject(denied);
     };
@@ -239,7 +265,7 @@ export class HistorySearchRpc {
     let result: HistoryResult | SearchResult;
     if (call.method === "thread.history") {
       const request = call.request as HistoryRequest;
-      result = next ? await next.read(request, remaining, signal, onward) : await owner!.history.read(request, signal);
+      result = next ? await next.read(request, remaining, active, onward) : await owner!.history.read(request, active);
     } else {
       const request = call.request as SearchRequest;
       let count = 0;
@@ -248,10 +274,19 @@ export class HistorySearchRpc {
         if (count >= request.limit || !matchesScope(request, hit)) reject(E.ERR_INVALID_REQUEST);
         const encoded = encodeNativeResponse(call, hit, true);
         if (!encoded.ok) reject(encoded.error.code);
-        await this.session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(count++, encoded.value) });
+        // Session exposes no per-reply dequeue to application handlers.
+        // If credit is blocking this hit, fail closed before a WINDOW_UPDATE
+        // can flush it. Outside a pending send only this RPC is interrupted.
+        const retire = () => this.session.close(E.ERR_SCOPE_DENIED);
+        invalidated?.addEventListener("abort", retire, { once: true });
+        try {
+          await this.session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(count++, encoded.value) });
+        } finally {
+          invalidated?.removeEventListener("abort", retire);
+        }
       };
-      result = next ? await next.callStream(request, remaining, signal, consume, onward)
-        : await owner!.search(request, signal, consume);
+      result = next ? await next.callStream(request, remaining, active, consume, onward)
+        : await owner!.search(request, active, consume);
       if (result.ok && result.value.count !== count) return failure(E.ERR_INVALID_REQUEST);
     }
     check();

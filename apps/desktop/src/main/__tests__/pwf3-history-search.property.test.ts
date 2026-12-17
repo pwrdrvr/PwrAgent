@@ -37,7 +37,7 @@ it("reconstructs owner order exactly once across anchors, duplicate events and i
         beforeTurnId = page.value.earlierTurnId;
         let cursor = page.value.gapCursor;
         const batch = page.value.turns.map(({ turnId, items }) => ({ turnId, items: [...items] }));
-        let insert = (page.value.turns[0]?.gapAfterOffset ?? -1) + 1;
+        let insert = page.value.turns[0]?.gapAfterOffset ?? 0;
         let fills = 0;
         while (cursor) {
           if (++fills > 24) throw new Error("Gap did not advance");

@@ -147,8 +147,8 @@ export class HistoryProjection {
       index--;
       if (left < right) {
         if (left === start || (!gap && right === end)) return failure(E.ERR_ITEM_TOO_LARGE);
-        // Zero-based ordinal of the last segment before the missing interval.
-        turn.gapAfterOffset = left - 1;
+        // The registered interiorGap vector uses the splice position after the prefix.
+        turn.gapAfterOffset = left;
         const token = randomBytes(24);
         if (this.gaps.size >= 256) this.gaps.delete(this.gaps.keys().next().value!);
         this.gaps.set(token.toString("hex"), {
@@ -188,8 +188,20 @@ export function assistantReply(items: readonly HistorySegment[], request: ReplyR
     replies.set(item.itemId, parts);
   }
   const exact = request.itemId && replies.get(request.itemId);
-  if (exact) return exact;
   const text = request.text.trim();
-  return [...replies.values()].reverse().find(parts =>
-    parts.map(p => typeof p.content === "string" ? p.content : "").join("").trim() === text) ?? null;
+  const reply = exact || [...replies.values()].reverse().find(parts =>
+    parts.map(p => typeof p.content === "string" ? p.content : "").join("").trim() === text);
+  if (!reply) return null;
+
+  // Match messaging's turn-local tool screenshots. Resource identity on
+  // this boundary is the owner's transfer ID, never a viewer-provided URL.
+  const seen = new Set(reply.flatMap(({ content }) => typeof content === "string" ? [] : [content.transferId]));
+  for (const item of items) {
+    const { content } = item;
+    if (item.role !== "tool" || typeof content === "string" || content.purpose !== "transcriptMedia"
+      || !content.mediaType.startsWith("image/") || seen.has(content.transferId)) continue;
+    seen.add(content.transferId);
+    reply.push(item);
+  }
+  return reply;
 }

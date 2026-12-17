@@ -1,9 +1,12 @@
-import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
+import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { vectors } from "@pwragent/shared/contracts/pwf3-vectors";
+import { findAssistantMessageForText } from "../messaging/find-assistant-reply-message";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session, type Port } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { HistoryProjection, historySegments, type HistorySegment } from "../app-server/pwf3-history-projection";
+import { HistoryProjection, historySegments, type HistorySegment, type HistoryWindow } from "../app-server/pwf3-history-projection";
 import { searchProjection, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
 import {
   HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner, type HistorySearchRelay,
@@ -41,7 +44,7 @@ function fixture(items = [item("a"), item("b"), item("c")], cap = 512) {
 it("fills exactly the middle item of three and rejects stale, expired or foreign gaps", async () => {
   const { history, view, expire, turns } = fixture(undefined, 2);
   const page = value(await history.read({ thread, limit: 2 }, signal));
-  expect(page.turns).toEqual([{ turnId: "new", items: [item("a"), item("c")], gapAfterOffset: 0 }]);
+  expect(page.turns).toEqual([{ turnId: "new", items: [item("a"), item("c")], gapAfterOffset: 1 }]);
   expect(page.earlierTurnId).toBe("new");
   const fill = { thread, limit: 1, gapCursor: page.gapCursor! };
   const expected = { turns: [{ turnId: "new", items: [item("b")] }], snapshot };
@@ -102,7 +105,7 @@ function link(from: string, to: string, owner?: HistorySearchOwner, relay?: Hist
     supportsNative: supportsHistorySearch,
   };
   const port = (target: () => Session): Port => ({
-    pause() {}, resume() {}, close() {},
+    pause() {}, resume() {}, close() { queueMicrotask(() => target().close()); },
     write(bytes, done) { queueMicrotask(() => { target().receive(bytes); done(); }); },
   });
   const server: Session = new Session(port(() => client), {
@@ -115,37 +118,46 @@ function link(from: string, to: string, owner?: HistorySearchOwner, relay?: Hist
     async handle(frame, abort) { await outgoing.handle(frame, abort); },
   }, host);
   const outgoing = new HistorySearchRpc(client);
+  const bytes: number[] = [];
+  server.observeFrames({
+    selected() {}, received() {},
+    sent(lane, type, size) { if (lane === 2 && type === 5) bytes.push(size); },
+  });
   sessions.push(client, server);
   return {
-    outgoing, requests: vi.spyOn(client, "request"), sends: vi.spyOn(client, "send"),
+    bytes, queued: vi.spyOn(server, "sendStream"), outgoing, requests: vi.spyOn(client, "request"), sends: vi.spyOn(client, "send"),
     narrow() { viewer.scopes = 1n; server.refresh(); },
   };
 }
 
 async function network(routed: boolean, index: SearchIndex, scopes = 3n, history = fixture().history) {
   const owner = { history, search: searchProjection(index) };
-  let authorized = true;
-  const destination = { owner, authorized: () => authorized };
+  let permitted = true;
+  const gateway = new AbortController();
+  const destination = new AbortController();
   const paths: string[][] = [];
   const last = routed ? link("gateway", "owner", undefined, {
     local: "owner",
     resolve(route) {
       paths.push(route.path);
-      return { ok: true, value: destination };
+      return { ok: true, value: { owner, invalidated: destination.signal, authorized: () => !destination.signal.aborted } };
     },
   }, scopes) : undefined;
   const first = last ? link("viewer", "gateway", undefined, {
     local: "gateway",
     resolve(route) {
       paths.push(route.path);
-      return { ok: true, value: { next: last.outgoing, authorized: () => authorized } };
+      return { ok: true, value: {
+        next: last.outgoing, invalidated: gateway.signal, authorized: () => permitted && !gateway.signal.aborted,
+      } };
     },
   }) : link("viewer", "owner", owner, undefined, scopes);
   await tick();
   return {
     rpc: first.outgoing, paths, links: last ? [first, last] : [first],
     route: routed ? { target: "owner", path: ["viewer"] } : undefined,
-    revoke: () => { authorized = false; },
+    deny: () => { permitted = false; },
+    revoke: () => gateway.abort(), revokeOwner: () => destination.abort(),
   };
 }
 
@@ -164,7 +176,7 @@ it.each([false, true])("pages a byte-limited Unicode turn across native sessions
   const parts = [...turn.items];
   expect(parts[0]!.offset).toBe(0);
   expect(parts.at(-1)!.offset).toBeGreaterThan(500000);
-  let at = turn.gapAfterOffset! + 1;
+  let at = turn.gapAfterOffset!;
   let cursor = page.gapCursor;
   expect(cursor).toBeDefined();
   while (cursor) {
@@ -256,15 +268,15 @@ it.each([false, true])("requires both grant bits on every link (routed=%s)", asy
   expect(await rpc.callStream(query, 5000, signal, vi.fn(), route)).toMatchObject(error);
 });
 
-it("refuses a late hit after the reverse route loses authorization", async () => {
+it("rechecks reverse-route policy before a late hit even before invalidation arrives", async () => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const { rpc, route, revoke } = await network(true, async function* () {
+  const { rpc, route, deny } = await network(true, async function* () {
     yield hit(0);
     await gate;
     yield hit(1);
   });
-  const consume = vi.fn(() => { revoke(); release(); });
+  const consume = vi.fn(() => { deny(); release(); });
   expect(await rpc.callStream(query, 5000, signal, consume, route)).toMatchObject(denied(E.ERR_SCOPE_DENIED));
   expect(consume).toHaveBeenCalledOnce();
 });
@@ -300,5 +312,115 @@ it("closes a project iterator at the requested limit and rejects cross-thread hi
   const other = { kind: "thread" as const, thread: { ...thread, backend: "claude" } };
   expect(await search({ ...query, scope: other }, signal, consume)).toMatchObject(denied(E.ERR_SCOPE_DENIED));
   expect(closed).toHaveBeenCalledTimes(2);
+  expect(consume).toHaveBeenCalledOnce();
+});
+
+it("splices the registry interiorGap vector at its declared boundary", async () => {
+  const registered = vectors({ encodeCbor, decodeCbor }, data => createHash("sha256").update(data).digest());
+  const window = registered.find(v => v.name === "thread.history.interiorGap")!.expected as HistoryWindow;
+  const { history } = fixture();
+  const middle = { ...window.turns[0]!.items[0]!, offset: 1, content: "123456789" };
+  vi.spyOn(history, "read").mockResolvedValueOnce({ ok: true, value: window })
+    .mockResolvedValueOnce({ ok: true, value: { turns: [{ turnId: "turn", items: [middle] }], snapshot } });
+  const { rpc } = await network(false, matches, 3n, history);
+  const reply = value(await rpc.readTurnAssistantReply({ thread, turnId: "turn", text: "a123456789a" }, 5000, signal));
+  expect(reply?.map(part => part.offset)).toEqual([0, 1, 10]);
+});
+
+it("locates the named reply before a newer split turn without fetching that turn's interior", async () => {
+  const { history } = fixture(undefined, 2);
+  const reads = vi.spyOn(history, "read");
+  const { rpc, route } = await network(true, matches, 3n, history);
+  const request = { thread, turnId: "old", itemId: "a", text: "" };
+  expect(await rpc.readTurnAssistantReply(request, 5000, signal, route))
+    .toEqual(await history.readTurnAssistantReply(request, signal));
+  expect(reads.mock.calls.map(([r]) => r.beforeTurnId)).toEqual([undefined, "new"]);
+});
+
+it("matches messaging's same-turn tool preview selection across the native relay", async () => {
+  const turn = { id: "new" };
+  const message = { id: "reply", role: "assistant" as const, text: "done" };
+  const image = { type: "image" as const, url: "screenshot" };
+  const local = findAssistantMessageForText({
+    messages: [message], pagination: { supportsPagination: false, hasPreviousPage: false },
+    entries: [
+      { type: "message", ...message, turn },
+      { type: "activity", id: "tool", turn, summary: "capture",
+        details: [{ kind: "command", id: "d", label: "capture", images: [image, image] }] },
+    ],
+  }, message.text, message.id, turn.id);
+  const preview: HistorySegment = {
+    ...item("tool"), role: "tool", content: {
+      transferId: image.url, owner: "owner", name: "capture.png", length: 42n, lifetime: 20n,
+      mediaType: "image/png", purpose: "transcriptMedia", digest: new Uint8Array(32),
+    },
+  };
+  const { history } = fixture([preview, item(message.id, message.text), { ...preview, itemId: "repeat" }], 2);
+  const { rpc, route } = await network(true, matches, 3n, history);
+  const request = { thread, turnId: turn.id, itemId: message.id, text: message.text };
+  const reply = value(await rpc.readTurnAssistantReply(request, 5000, signal, route));
+  expect(reply?.map(({ content }) => typeof content === "string" ? { type: "text", text: content }
+    : { type: "image", url: content.transferId })).toEqual(local?.parts);
+});
+
+it("fails closed when route retirement interrupts an in-flight write", async () => {
+  const { rpc, route, revoke } = await network(true, matches);
+  const consume = vi.fn(() => revoke());
+  expect(await rpc.callStream(query, 5000, signal, consume, route)).toMatchObject(denied(E.ERR_PEER_DISCONNECTED));
+  expect(consume).toHaveBeenCalledOnce();
+});
+
+it.each(["gateway", "owner"])("aborts an idle owner iterator when the %s route expires", async hop => {
+  const closed = vi.fn();
+  const { rpc, route, revoke, revokeOwner } = await network(true, async function* (_request, abort) {
+    try {
+      yield hit(0);
+      if (!abort.aborted) await new Promise(resolve => abort.addEventListener("abort", resolve, { once: true }));
+    } finally {
+      closed();
+    }
+  });
+  const controller = new AbortController();
+  const result = rpc.callStream(query, 5000, controller.signal, () => {}, route);
+  await tick();
+  if (hop === "gateway") revoke();
+  else revokeOwner();
+  await tick();
+  controller.abort();
+  expect(await result).toMatchObject(denied(E.ERR_SCOPE_DENIED));
+  expect(closed).toHaveBeenCalledOnce();
+});
+
+it("cannot flush a credit-blocked hit after reverse-route revocation", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { rpc, route, links, revoke } = await network(true, matches);
+  const link = links[0]!;
+  const result = rpc.callStream(query, 5000, signal, () => gate, route);
+  await tick();
+  const sent = link.bytes.length;
+  expect(sent).toBeGreaterThan(0);
+  expect(link.queued.mock.calls.length).toBe(sent + 1);
+  revoke();
+  release();
+  await tick();
+  expect(link.bytes).toHaveLength(sent);
+  expect((await result).ok).toBe(false);
+});
+
+it("returns all consumed credit on abort without waiting for the blocked consumer", async () => {
+  const controller = new AbortController();
+  const { rpc, links } = await network(false, matches);
+  const link = links[0]!;
+  const consume = vi.fn(() => new Promise<void>(() => {}));
+  const result = rpc.callStream(query, 5000, controller.signal, consume);
+  await tick();
+  expect(consume).toHaveBeenCalledOnce();
+  controller.abort();
+  expect(await result).toMatchObject(denied(E.ERR_CANCELLED));
+  await tick();
+  const returned = link.sends.mock.calls.filter(([frame]) => frame.lane === 1 && frame.frameType === 6)
+    .reduce((sum, [frame]) => sum + Number(body(frame.payload).get(3)), 0);
+  expect(returned).toBe(link.bytes.reduce((sum, size) => sum + size, 0));
   expect(consume).toHaveBeenCalledOnce();
 });
