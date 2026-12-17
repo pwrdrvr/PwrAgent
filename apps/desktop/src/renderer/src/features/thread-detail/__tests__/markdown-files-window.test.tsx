@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReadMarkdownFileViewerSnapshotResponse } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -48,6 +48,7 @@ describe("MarkdownFilesWindow", () => {
         selectedPath: `/repo/PwrAgent/docs/${fileName}`,
       },
     };
+    const saveMarkdownCopy = vi.fn(async () => false);
     const readMarkdownFileViewerSnapshot = vi.fn(async () => snapshotResponse);
     const readMarkdownFile = vi.fn(async () => ({
       path: `/repo/PwrAgent/docs/${fileName}`,
@@ -58,6 +59,7 @@ describe("MarkdownFilesWindow", () => {
     (window as Window & { pwragent?: DesktopApi }).pwragent = {
       onMarkdownFileViewerSnapshotChanged: () => () => undefined,
       openApplication,
+      saveMarkdownCopy,
       readMarkdownFile,
       readMarkdownFileViewerSnapshot,
     };
@@ -73,9 +75,13 @@ describe("MarkdownFilesWindow", () => {
     // The folder is shown once, beside the name, and copies the full path.
     expect(screen.getByRole("button", { name: "/repo/PwrAgent/docs, copy path" })).toHaveTextContent("/repo/PwrAgent/docs");
     if (kind === "JSON") {
+      expect(screen.queryByRole("button", { name: /Save As/ })).toBeNull();
       expect(await screen.findByLabelText("JSON contents")).toHaveTextContent('"title": "Widget"');
     } else {
       expect(await screen.findByRole("heading", { name: "Plan" })).toBeInTheDocument();
+      await act(async () => { fireEvent.keyDown(window, { key: "s", metaKey: true }); });
+      expect(saveMarkdownCopy).toHaveBeenCalledWith({ name: fileName, content: (await readMarkdownFile.mock.results[0].value).content });
+      expect(readMarkdownFile).toHaveBeenCalledTimes(1);
     }
     await waitFor(() => {
       expect(readMarkdownFileViewerSnapshot).toHaveBeenCalledWith({

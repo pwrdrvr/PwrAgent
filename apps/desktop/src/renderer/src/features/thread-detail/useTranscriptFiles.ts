@@ -3,12 +3,25 @@ import { transcriptFileReference } from "@pwragent/shared/transcript-file-refere
 import {
   type MarkdownFileViewerContext,
   type ResolvedTranscriptFile,
+  type ResolveTranscriptFilesResponse,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
 
 type Files = Map<string, ResolvedTranscriptFile>;
-const EMPTY_FILES: Files = new Map();
+type Resolution = { files: Files; reasons: Map<string, string> };
+const EMPTY: Resolution = { files: new Map(), reasons: new Map() };
+
+function previewReason(access: NonNullable<ResolveTranscriptFilesResponse["unavailable"]>) {
+  const owner = access.owner || "the owning machine";
+  switch (access.reason) {
+    case "disabled": return `File pull is off on ${owner}. Check Settings › Federation › Allow file pull on that machine.`;
+    case "offline": return access.owner ? `${owner} is offline.` : "The owning machine is offline.";
+    case "unsupported": return `File pull isn't supported on ${owner}.`;
+    case "unavailable": return `Could not check files on ${owner}.`;
+  }
+}
+
 export const TranscriptFileRegistrationContext = createContext<(reference: string) => void>(() => undefined);
 
 /** Existing Markdown code nodes supply candidates; never parse the growing message again. */
@@ -31,8 +44,9 @@ export function useTranscriptFiles(
     const seen = new Set<string>();
     const pending = new Set<string>();
     const files: Files = new Map();
+    const reasons = new Map<string, string>();
     let timer: number | undefined;
-    let publish: ((files: Files) => void) | undefined;
+    let publish: ((resolution: Resolution) => void) | undefined;
     const schedule = (): void => {
       if (timer !== undefined) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
@@ -42,7 +56,12 @@ export function useTranscriptFiles(
         pending.clear();
         void resolveFiles({ references, thread, federationTarget, projectPath }).then((result) => {
           for (const file of result.files) files.set(file.reference, file);
-          publish?.(new Map(files));
+          for (const reference of references) reasons.delete(reference);
+          if (result.unavailable) {
+            const reason = previewReason(result.unavailable);
+            for (const reference of references) reasons.set(reference, reason);
+          }
+          publish?.({ files: new Map(files), reasons: new Map(reasons) });
         }).catch(() => {
           // An offline/older owner leaves code literal; never fall back to local stat.
         });
@@ -55,7 +74,12 @@ export function useTranscriptFiles(
         pending.add(reference);
         schedule();
       },
-      subscribe: (listener: (files: Files) => void): (() => void) => {
+      retry: (reference: string): void => {
+        if (!reasons.delete(reference)) return;
+        pending.add(reference);
+        schedule();
+      },
+      subscribe: (listener: (resolution: Resolution) => void): (() => void) => {
         publish = listener;
         // React StrictMode may clear the first timer before re-subscribing.
         if (pending.size) schedule();
@@ -67,10 +91,11 @@ export function useTranscriptFiles(
       },
     };
   }, [resolveFiles, thread, federationTarget, projectPath]);
-  const [resolved, setResolved] = useState<{ hydrator: typeof hydrator; files: Files }>();
-  useEffect(() => hydrator.subscribe((files) => setResolved({ hydrator, files })), [hydrator]);
+  const [resolved, setResolved] = useState<{ hydrator: typeof hydrator; resolution: Resolution }>();
+  useEffect(() => hydrator.subscribe((resolution) => setResolved({ hydrator, resolution })), [hydrator]);
   return {
-    files: resolved?.hydrator === hydrator ? resolved.files : EMPTY_FILES,
+    ...(resolved?.hydrator === hydrator ? resolved.resolution : EMPTY),
     register: hydrator.register,
+    retry: hydrator.retry,
   };
 }

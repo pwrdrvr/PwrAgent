@@ -702,6 +702,7 @@ import type {
   OpenPathRequest,
   OpenPathResponse,
   ReadMarkdownFileRequest,
+  SaveMarkdownCopyRequest,
   ReadMarkdownFileResponse,
   ReadHtmlPreviewAssetsRequest,
   ReadHtmlPreviewAssetsResponse,
@@ -2206,6 +2207,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   resolveTranscriptFiles?: (
     request: ResolveTranscriptFilesRequest
   ) => Promise<ResolveTranscriptFilesResponse>;
+  saveMarkdownCopy?: (request: SaveMarkdownCopyRequest) => Promise<boolean>;
   readMarkdownFile?: (
     request: ReadMarkdownFileRequest
   ) => Promise<ReadMarkdownFileResponse>;

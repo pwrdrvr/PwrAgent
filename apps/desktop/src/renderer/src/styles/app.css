@@ -14227,6 +14227,18 @@ button.stack-display__thread,
   z-index: 145;
 }
 
+.transcript-message__inline-code[aria-description] code {
+  text-decoration: underline dotted var(--text-muted);
+  text-underline-offset: 3px;
+}
+
+.file-link-context-menu__notice {
+  max-width: 260px;
+  padding: 6px 10px;
+  white-space: normal;
+  color: var(--text-muted);
+}
+
 .file-link-context-menu {
   min-width: 210px;
 }

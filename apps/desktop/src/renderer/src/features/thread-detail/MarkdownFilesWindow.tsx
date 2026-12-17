@@ -16,6 +16,7 @@ import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { WindowControls } from "../chrome/WindowControls";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
+import { SaveMarkdownCopy } from "./SaveMarkdownCopy";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { FilePreviewBody, FilePreviewCopyButton } from "./FilePreview";
 import { FileViewerHeader, splitFilePath } from "./FileViewerHeader";
@@ -260,6 +261,15 @@ export function MarkdownFilesWindow() {
                       content={loadState.content}
                       desktopApi={viewerApi}
                       kind={previewKind}
+                    />
+                  ) : null}
+                  {loadState.status === "loaded" && previewKind === "markdown" && selectedPath && viewerApi?.saveMarkdownCopy ? (
+                    <SaveMarkdownCopy
+                      key={selectedPath}
+                      surface="window"
+                      path={selectedPath}
+                      content={loadState.content}
+                      save={viewerApi.saveMarkdownCopy}
                     />
                   ) : null}
                   {/* The default app opens only a file named .pdf. */}

@@ -1,5 +1,5 @@
-import { access, realpath } from "node:fs/promises";
-import { BrowserWindow, ipcMain, shell } from "electron";
+import { access, realpath, writeFile } from "node:fs/promises";
+import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { openPath } from "../open-external";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
@@ -14,6 +14,7 @@ import {
   type OpenPathRequest,
   type OpenPathResponse,
   type ReadMarkdownFileRequest,
+  type SaveMarkdownCopyRequest,
   type ReadMarkdownFileResponse,
   type ReadHtmlPreviewAssetsRequest,
   type ReadHtmlPreviewAssetsResponse,
@@ -34,6 +35,7 @@ import {
   APPLICATION_WORKSPACE_EXISTS_CHANNEL,
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
+  MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
@@ -371,7 +373,31 @@ export function registerApplicationIpcHandlers(): void {
       revealPathInFolder(request),
   );
 
+  ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
+  ipcMain.handle(MARKDOWN_COPY_SAVE_CHANNEL, async (event, request: SaveMarkdownCopyRequest) => {
+    const viewer = BrowserWindow.fromWebContents(event.sender);
+    if (!viewer || typeof request?.content !== "string"
+      || Buffer.byteLength(request.content) > MAX_TEXT_FILE_PREVIEW_BYTES) {
+      throw new Error("Invalid Markdown preview.");
+    }
+    // The owner can suggest a leaf name only. The local picker owns the entire destination.
+    const leaf = typeof request.name === "string" ? request.name.split(/[\\/]/).pop() : undefined;
+    const defaultPath = leaf && Buffer.byteLength(leaf) <= 200
+      && /\.(md|markdown)$/i.test(leaf)
+      && !/^[. ]|[<>:"|?*\p{Cc}\p{Cf}]/u.test(leaf)
+      && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9]) *\./i.test(leaf)
+      ? leaf : "document.md";
+    const result = await dialog.showSaveDialog(viewer, {
+      title: "Save Markdown As",
+      properties: ["showOverwriteConfirmation"],
+      defaultPath,
+      filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await writeFile(result.filePath, request.content, { mode: 0o600 });
+    return true;
+  });
   ipcMain.handle(
     MARKDOWN_FILE_READ_CHANNEL,
     async (
@@ -470,6 +496,7 @@ export function disposeApplicationIpcHandlers(): void {
   ipcMain.removeHandler(APPLICATION_OPEN_CHANNEL);
   ipcMain.removeHandler(PATH_OPEN_CHANNEL);
   ipcMain.removeHandler(PATH_REVEAL_CHANNEL);
+  ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_SNAPSHOT_READ_CHANNEL);

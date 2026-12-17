@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { registerApplicationIpcHandlers } from "../shell/ipc/applications";
-import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
+import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
 import type {
   DesktopApplicationsSnapshot,
   OpenDesktopApplicationRequest,
@@ -46,6 +46,8 @@ const mocks = vi.hoisted(() => {
   const remoteBackend = { openApplication, readApplications, applicationWorkspaceExists: vi.fn(async () => false) };
   return {
     handlers,
+    showSaveDialog: vi.fn(),
+    fromWebContents: vi.fn(),
     openApplication,
     readApplications,
     resolveTranscriptFiles: vi.fn(async () => ({ files: [{ reference: "notes.md", path: "/owner/notes.md", previewable: true }] })),
@@ -66,7 +68,8 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("electron", () => ({
-  BrowserWindow: { fromWebContents: vi.fn() },
+  BrowserWindow: { fromWebContents: mocks.fromWebContents },
+  dialog: { showSaveDialog: mocks.showSaveDialog },
   ipcMain: {
     handle: vi.fn(
       (channel: string, handler: (...args: unknown[]) => Promise<unknown>) => {
@@ -128,6 +131,30 @@ describe("application IPC", () => {
     mocks.remoteBackendForTarget.mockClear();
     mocks.showThreadFromToolOutputIncidentExplorer.mockClear();
     mocks.showToolOutputIncidentExplorerWindow.mockClear();
+  });
+
+  it("writes the displayed source only to a confirmed viewer destination", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    mocks.fromWebContents.mockReturnValueOnce({}).mockReturnValueOnce({});
+    expect(save).toBeDefined();
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-copy-"));
+    try {
+      const filePath = path.join(root, "local.md");
+      const request = { name: "../remote/report (1).md", content: "# Notes 📝\r\n" };
+      await writeFile(filePath, "original");
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: true, filePath });
+      expect(await save?.({ sender: {} }, request)).toBe(false);
+      expect(await readFile(filePath, "utf8")).toBe("original");
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      expect(await save?.({ sender: {} }, request)).toBe(true);
+      expect(mocks.showSaveDialog).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        defaultPath: "report (1).md",
+      }));
+      expect(await readFile(filePath, "utf8")).toBe(request.content);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("routes hydration to the owning peer and never stats a remote path locally", async () => {

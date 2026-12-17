@@ -639,6 +639,7 @@ import type {
   OpenPathRequest,
   OpenPathResponse,
   ReadMarkdownFileRequest,
+  SaveMarkdownCopyRequest,
   ReadMarkdownFileResponse,
   ReadHtmlPreviewAssetsRequest,
   ReadHtmlPreviewAssetsResponse,
@@ -1296,6 +1297,7 @@ import {
   APPLICATION_WORKSPACE_EXISTS_CHANNEL,
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
+  MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
@@ -3026,6 +3028,8 @@ const desktopApi = Object.freeze({
     request: ResolveTranscriptFilesRequest,
   ): Promise<ResolveTranscriptFilesResponse> =>
     await ipcRenderer.invoke(TRANSCRIPT_FILES_RESOLVE_CHANNEL, request),
+  saveMarkdownCopy: async (request: SaveMarkdownCopyRequest): Promise<boolean> =>
+    await ipcRenderer.invoke(MARKDOWN_COPY_SAVE_CHANNEL, request),
   readMarkdownFile: async (
     request: ReadMarkdownFileRequest,
   ): Promise<ReadMarkdownFileResponse> =>
