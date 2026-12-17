@@ -7,6 +7,13 @@ import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-
 import { schemaCompleteRecord } from "./helpers/schema-arbitrary";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
+it("forwards only the failure details of the pinned turn across both projections", () => {
+  const error = { turnId: "turn", category: "refusal" as const, message: "Request refused", errorCode: "cyber_policy" };
+  const turn = { id: "turn", status: "failed" as const, error: { ...error, stack: "private" } };
+  const sent = dependencyTurnSnapshot({ turns: [turn] });
+  expect(dependencyTurnSnapshot(sent).turns).toEqual([{ id: "turn", status: "failed", error }]);
+});
+
 const worker = { backend: "codex", threadId: "worker" } as const;
 const target = { scope: "remote", instanceId: "lab" } as const;
 const condition = { ...worker, target, when: "turn_completed" } as const;
@@ -16,12 +23,18 @@ it("round trips provider order, IDs, status, end state and ancestor identities a
   const turn = schemaCompleteRecord<AppServerThreadTurnMetadata>({
     id: fc.uuid(), status: fc.oneof(terminal, fc.constant("in_progress" as const)), rootTurnId: fc.uuid(),
     startedAt: fc.nat(), completedAt: fc.nat(), durationMs: fc.nat(),
+    error: schemaCompleteRecord<NonNullable<AppServerThreadTurnMetadata["error"]>>({
+      turnId: fc.uuid(), message: fc.uuid(), category: fc.constant("refusal" as const), errorCode: fc.constant("cyber_policy"),
+      codexErrorInfo: fc.constant("cyber_policy"), occurredAt: fc.nat(), httpStatusCode: fc.constant(403),
+    }),
   });
   fc.assert(fc.property(fc.array(turn, { minLength: 1 }), fc.uuid(), fc.constantFrom("settled" as const, "archived" as const),
     (turns, activeTurnId, ended) => {
       const ancestors = [{ ...worker, threadId: "tray", privateText: "private" }];
       const sent = dependencyTurnSnapshot({ turns, activeTurnId, ended, ancestors });
-      const expected = { turns: turns.map(({ id, status }) => ({ id, status })), activeTurnId, ended,
+      const expected = { turns: turns.map(({ id, status, error }) => ({
+        id, status, ...(status === "failed" ? { error: { ...error, turnId: id } } : {}),
+      })), activeTurnId, ended,
         ancestors: [{ backend: "codex", threadId: "tray" }] };
       expect(sent).toEqual(expected);
       expect(dependencyTurnSnapshot({ ...sent, turns: turns.map((entry) => ({ ...entry, text: "private" })) })).toEqual(expected);
@@ -77,7 +90,10 @@ it("converges once on the pinned outcome across delayed reads, dropped pushes, d
     expect(wakes).toBe(1);
     expect(store.list("codex", "parent")[0]).toMatchObject({
       status: "delivered", outcome: status === "completed" ? "success" : "failure",
-      evidence: [{ reason: `Turn watched ${status}` }],
+      evidence: [status === "failed" ? {
+        reason: "Turn watched failed [error] The backend failed the turn without reporting a reason.",
+        turnError: { turnId: "watched", category: "error" },
+      } : { reason: `Turn watched ${status}` }],
     });
   }), { numRuns: dstRunCount(8) });
 });

@@ -260,6 +260,23 @@ describe("durable thread dependencies", () => {
     expect(store.active()).toHaveLength(1);
   });
 
+  it.each([
+    ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk."],
+    ["overloaded", "error", "Provider unavailable"],
+  ] as const)("names the exact %s failure in the pinned turn wake", async (errorCode, category, message) => {
+    const agent = coordinator();
+    const local = condition("foundation", "turn_completed");
+    await create(agent, [local]);
+    const error = { turnId: "foundation-turn", errorCode, category, message };
+    const turn = { id: error.turnId, status: "failed" as const, error };
+    await agent.handleThreadEvent(local, turn);
+    const item = store.list("codex", "dependencies")[0]!;
+    expect.soft(item.evidence[0]).toMatchObject({ state: "failed", turnError: error });
+    const prompt = buildDependencyPrompt(item);
+    for (const field of [errorCode, category, message]) expect.soft(prompt).toContain(field);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["completed", "failed", "cancelled", "interrupted"] as const)(
     "matches local %s evidence once after reconnect, even with colliding local IDs", async (status) => {
       const target = { scope: "remote" as const, instanceId: "worker" };
