@@ -53,3 +53,62 @@ it.each(["success", "gap", "replay", "corrupt", "early", "cancel"])("publishes o
     expect(commit).not.toHaveBeenCalled();
   }
 });
+
+it.each([1, 4] as const)("stops pulling realtime type %i when aborted during a write", async type => {
+  const controller = new AbortController();
+  const events: string[] = [];
+  async function* source() {
+    try {
+      yield Buffer.of(1);
+      events.push("pulled again");
+    } finally {
+      events.push("released");
+    }
+  }
+  const reason = new Error("cancelled");
+  const result = writeRealtime(1, type, source(), async () => controller.abort(reason), controller.signal);
+  await expect(result).rejects.toBe(reason);
+  expect(events).toEqual(["released"]);
+});
+
+it("never acknowledges an append that finishes after the receiver discarded its stage", async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const discard = vi.fn(async () => {});
+  const receiver = new BlobReceiver(async () => ({
+    prefix: Buffer.alloc(0), append: () => pending, commit: async () => {}, discard,
+  }));
+  const [open, data] = [...blobFrames(1, Buffer.of(1))];
+  await receiver.receive(open, signal);
+  const ack = receiver.receive(data, signal);
+  await receiver.abort();
+  finish();
+  await expect(ack).rejects.toBeDefined();
+  expect(discard).toHaveBeenCalledTimes(1);
+});
+
+it("observes cancellation while waiting for an empty realtime chunk", async () => {
+  const controller = new AbortController();
+  const reason = new Error("cancelled");
+  async function* source() {
+    controller.abort(reason);
+    yield Buffer.alloc(0);
+  }
+  await expect(writeRealtime(1, 1, source(), async () => {}, controller.signal)).rejects.toBe(reason);
+});
+
+it("never pulls a pre-cancelled source or emits empty realtime frames", async () => {
+  const pulled = vi.fn();
+  async function* source() {
+    pulled();
+    yield Buffer.alloc(0);
+    yield Buffer.alloc(65536);
+  }
+  const lengths: number[] = [];
+  const write = async (frame: { payload: Uint8Array }) => { lengths.push(frame.payload.length); };
+  const cancelled = AbortSignal.abort();
+  await expect(writeRealtime(1, 1, source(), write, cancelled)).rejects.toBe(cancelled.reason);
+  expect(pulled).not.toHaveBeenCalled();
+  await writeRealtime(1, 1, source(), write, signal);
+  expect(lengths).toEqual([65536]);
+});

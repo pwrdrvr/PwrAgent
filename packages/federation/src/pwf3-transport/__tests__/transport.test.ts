@@ -407,7 +407,7 @@ it("allocates increasing RPC IDs even across explicit callers", async () => {
   }
 });
 
-it("flushes a crossed reply when cancellation removes a credit-blocked request", async () => {
+it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a credit-blocked request", async mode => {
   const received: number[] = [];
   const p = pair(async ({ frameType }, _, session) => {
     if (session.peer === viewer.id) received.push(frameType);
@@ -423,13 +423,97 @@ it("flushes a crossed reply when cancellation removes a credit-blocked request",
   }
   const caller = new AbortController();
   await Promise.resolve();
-  p.client.request(1, "collection.read", 1000, Buffer.alloc(512), caller.signal);
+  p.client.request(1, "relay.pty", 1000, Buffer.alloc(512), caller.signal);
   p.client.send({ ...frame, frameType: 2, payload: fields(true) });
   const before = p.queue.length;
-  caller.abort();
+  if (mode === "renewal") {
+    p.pin.scopes = 1n;
+    p.server.refresh();
+    // Deliver just the reverse-direction renewal, keeping window updates on hold.
+    p.queue.pop()!();
+    expect(p.client.scopes).toBe(1n);
+  } else {
+    caller.abort();
+  }
   await Promise.resolve();
   // No WINDOW_UPDATE or heartbeat should be needed to start this write.
   expect(p.queue.length).toBe(before + 1);
   await p.drain();
   expect(received).toEqual([5, 5, 2]);
+});
+
+it.each([1, 2, 4])("assembles %i full records plus a tail without recopying prefixes", async count => {
+  const payload = Buffer.alloc(count * 65535, 42);
+  const received: Uint8Array[] = [];
+  const p = pair(async frame => { received.push(frame.payload); });
+  await p.drain();
+  p.client.send({ ...bulk(1), payload });
+  const concat = vi.spyOn(Buffer, "concat");
+  try {
+    await p.drain();
+    const assembled = concat.mock.results.reduce((sum, result) =>
+      sum + (result.value.length > 65535 ? result.value.length : 0), 0);
+    expect(assembled).toBeLessThanOrEqual(payload.length + 16);
+  } finally {
+    concat.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
+  expect(received).toHaveLength(1);
+  expect(payload.equals(received[0])).toBe(true);
+});
+
+it.each(["resolve", "reject"] as const)("ignores a stopped dial settling after restart (%s)", async outcome => {
+  const retry = new RetrySupervisor(() => 0);
+  let settle!: () => void;
+  const previous = vi.fn(() => new Promise<void>((resolve, reject) => {
+    settle = outcome === "resolve" ? resolve : reject;
+  }));
+  const current = vi.fn(async () => {});
+  retry.start("peer", previous);
+  retry.stop("peer");
+  retry.start("peer", current);
+  settle();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(previous).toHaveBeenCalledTimes(1);
+  expect(current).toHaveBeenCalledTimes(2);
+  retry.stop("peer");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+async function cancelBurst(cancelled: boolean[]) {
+  const received: number[] = [];
+  const p = pair(async frame => {
+    if (frame.lane === 2) received.push(frame.streamId);
+  });
+  await p.drain();
+  p.client.send({ ...bulk(7), payload: Buffer.alloc(16) });
+  const callers = cancelled.map((_, i) => {
+    const caller = new AbortController();
+    p.client.request(i + 1, "collection.read", 500, null, caller.signal);
+    return caller;
+  });
+  const take = vi.spyOn(Mux.prototype, "take");
+  try {
+    callers.forEach((caller, i) => { if (cancelled[i]) caller.abort(); });
+    // Allow the writer to finish without delivering any traffic to the peer.
+    await vi.advanceTimersByTimeAsync(0);
+    const expected = callers.map((_, i) => i + 1).filter(id => !cancelled[id - 1]);
+    expect(take.mock.calls.length).toBeLessThanOrEqual(expected.length + 1);
+    await p.drain();
+    expect(received).toEqual(expected);
+  } finally {
+    take.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
+}
+
+it.each([1, 8, 16, 32])("coalesces %i queued cancellations into one mux check", count =>
+  cancelBurst(Array.from({ length: count }, () => true)));
+
+it("drains only surviving queued requests in order", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 20 }), cancelBurst), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
 });
