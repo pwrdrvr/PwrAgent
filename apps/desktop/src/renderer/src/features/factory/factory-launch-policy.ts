@@ -117,9 +117,14 @@ export function launchApproval(item: FactoryLocalItem) {
   const policyKey = item.policyKey;
   const { nextStep: next, pausedAfter } = item.disposition;
   const run = item.run;
-  if (!isPublicationWorkflow(item) || !headOid || !baseOid || !policyKey || item.peer || item.agentRunning
-    || run?.running || item.detached || item.git.dirtyFiles || item.git.untrackedFiles
-    || (run?.heldUntil && run.heldUntil > Date.now()) || !next || next.stale
+  const now = Date.now();
+  if (!isPublicationWorkflow(item) || item.prMode !== "late" || !headOid || !baseOid || !policyKey
+    || item.peer || item.agentRunning || run?.running || item.detached || !item.worktreePath
+    || !item.branch || item.branch === item.baseBranch || item.continuation || item.review.status === "running"
+    || item.git.dirtyFiles !== 0 || item.git.untrackedFiles !== 0 || !(Number(item.git.baseAheadCommitCount) > 0)
+    || item.git.rebaseInProgress || item.git.conflictedFiles?.length
+    || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
+    || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now || !next || next.stale
     || (next.status !== "current" && next.status !== "blocked")) return;
 
   const approval = { headOid, baseOid, policyKey };
@@ -142,7 +147,8 @@ export function launchApproval(item: FactoryLocalItem) {
   if (retry && next.step.kind === "verify") {
     return { label: "Retry Verify at " + short, request: { stepId, approval } };
   }
-  if (next.step.kind !== "open_pr") return;
+  if (next.step.kind !== "open_pr" || next.step.draft || next.step.gate === "auto_draft"
+    || run?.done.some((row) => row.stepId === stepId && matches(row))) return;
   if (!retry && (next.status !== "current" || next.step.gate !== "ask" || run?.failed?.stepId === stepId)) return;
   const verified = run?.done.some((row) => row.stepId === "verify" && matches(row)
     && row.verification?.commands.length && row.verification.commands.every((command) => command.exitCode === 0));

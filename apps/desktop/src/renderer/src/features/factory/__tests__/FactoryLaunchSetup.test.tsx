@@ -205,6 +205,6 @@ it("requires another preview after a stale save attempted from the leave prompt"
   fireEvent.click(screen.getByText("Close"));
   fireEvent.click(screen.getByText("Save changes"));
   await screen.findByRole("alert");
-  expect(screen.getByRole("alertdialog")).toHaveTextContent(/preview/i);
+  expect(await screen.findByRole("alertdialog", { name: "Unsaved changes to PR Late" })).toHaveTextContent(/preview/i);
   expect(screen.queryByText("Save changes")).toBeNull();
 });

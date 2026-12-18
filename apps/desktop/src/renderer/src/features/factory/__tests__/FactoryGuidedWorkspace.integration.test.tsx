@@ -364,7 +364,9 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
   ) {
     const makeReadyItem = (headOid: string) => {
       const approved = { headOid, baseOid: "b".repeat(40), policyKey: "f".repeat(64) };
-      const item = makeLocalPrePrItem({ workflowId: "pr-late", prMode: "late", headOid, policyKey: approved.policyKey });
+      const item = makeLocalPrePrItem({
+        workflowId: "pr-late", prMode: "late", headOid, policyKey: approved.policyKey, worktreePath: "/fixture/worktree",
+      });
       item.git.baseTipCommit = approved.baseOid;
       item.run = {
         backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, resumedGates: [], updatedAt: NOW,
@@ -390,7 +392,8 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       onAgentEvent: vi.fn(() => () => undefined),
     });
     render(<FactoryWindow />);
-    fireEvent.click(await screen.findByRole("button", { name: button }));
+    const confirm = await screen.findByRole("button", { name: button });
+    await act(async () => { fireEvent.click(confirm); });
   }
 
   it.each([
@@ -467,10 +470,11 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       approval: { headOid: head, baseOid: "b".repeat(40), policyKey: "f".repeat(64) },
     }));
     head = "d".repeat(40);
-    fireEvent.click(await within(pane).findByRole("button", { name: "Review evidence" }));
+    const inspect = await within(pane).findByRole("button", { name: "Review evidence" });
+    await act(async () => { fireEvent.click(inspect); });
     const newApproval = await screen.findByRole("button", { name: /Approve ready PR at dddddddddd/ });
     expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(1);
-    fireEvent.click(newApproval);
+    await act(async () => { fireEvent.click(newApproval); });
     await screen.findByTestId("factory-receipt-pane");
     expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(2);
     expect(advanceFactoryLocalStep).toHaveBeenLastCalledWith(expect.objectContaining({

@@ -98,6 +98,7 @@ function makeLocalItem(overrides: {
     threadRef: `pwragent://thread/${threadId}?backend=codex`,
     title: overrides.title ?? "Fix Codex thread/closed unknown notification",
     harnessLabel: "Codex · gpt-5.5",
+    worktreePath: "/fixture/worktree",
     branch: overrides.detached ? undefined : (overrides.branch ?? "fix/codex-thread-closed"),
     detached: overrides.detached ?? false,
     baseBranch: "main",
@@ -346,6 +347,14 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.getByText(/coder .*Spend .*0.21/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Approve ready PR/ }));
     expect(advance.mock.calls).toEqual([[{ stepId: "open_pr", approval }]]);
+    item.run.done.push({ ...approval, stepId: "open_pr", at: NOW });
+    view.rerender(drawer());
+    expect(screen.queryByText(/Approve ready PR/)).toBeNull();
+    item.run.done.pop();
+    item.snoozedUntil = Date.now() + 60_000;
+    view.rerender(drawer());
+    expect(screen.queryByText(/Approve ready PR/)).toBeNull();
+    item.snoozedUntil = undefined;
     item.git.baseTipCommit = "c".repeat(40);
     view.rerender(drawer());
     expect(screen.queryByText(/Approve ready PR/)).toBeNull();

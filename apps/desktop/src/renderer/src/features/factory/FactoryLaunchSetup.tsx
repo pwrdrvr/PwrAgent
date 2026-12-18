@@ -65,6 +65,13 @@ function LaunchProject(props: Props & {
   const [reload, setReload] = useState(0);
   const epoch = useRef(0);
   const inFlight = useRef(false);
+  const actionButton = useRef<HTMLButtonElement>(null);
+  const restoreActionFocus = useRef(false);
+  useEffect(() => {
+    if (pending || !restoreActionFocus.current) return;
+    restoreActionFocus.current = false;
+    if (document.activeElement === document.body) actionButton.current?.focus();
+  }, [pending, preview, saved, error]);
   const report = (cause: unknown) => setError(cause instanceof Error ? cause.message : "The owner did not respond.");
   useEffect(() => {
     if (!setup) return;
@@ -100,6 +107,9 @@ function LaunchProject(props: Props & {
   async function submit(write: boolean) {
     if (pending || !saved || !draft || !setup || inFlight.current || (write && (!preview || saveHeld))) return false;
     const ticket = ++epoch.current;
+    // Disabling the fieldset blurs its primary button. Restore only if the
+    // operator has not already moved to a different control during the read.
+    restoreActionFocus.current = document.activeElement === actionButton.current;
     inFlight.current = true;
     setPending(true);
     setBusy(true);
@@ -161,7 +171,7 @@ function LaunchProject(props: Props & {
           {!draft && <LaunchSummary snapshot={saved} />}
           {!draft && (
             <div className="factory-launch-actions">
-              <button type="button" className="button button--primary" disabled={pending} onClick={() => edit(launchDraft(saved))}>
+              <button ref={actionButton} type="button" className="button button--primary" disabled={pending} onClick={() => edit(launchDraft(saved))}>
                 {saved.assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? "Edit PR Late" : "Start from PR Late"}
               </button>
               {saved.tracked && <button type="button" className="button button--secondary" disabled={pending}
@@ -180,7 +190,7 @@ function LaunchProject(props: Props & {
                 {draft.attest && <p>Saving confirms the cost guarantees above for this exact plan, including retries and fallback.</p>}
               </div>}
               <div className="factory-launch-actions">
-                <button type="button" className="button button--primary" onClick={() => void submit(Boolean(preview && !saveHeld))}>
+                <button ref={actionButton} type="button" className="button button--primary" onClick={() => void submit(Boolean(preview && !saveHeld))}>
                   {saveHeld ? "Preview again" : preview ? "Save PR Late" : "Preview changes"}
                 </button>
                 <button type="button" className="button button--secondary" onClick={() => edit()}>Discard changes</button>
