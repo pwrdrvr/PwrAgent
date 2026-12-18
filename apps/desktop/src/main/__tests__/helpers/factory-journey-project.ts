@@ -68,7 +68,7 @@ export function journeyRepository(root: string, topics: string[]) {
   git(project, "remote", "add", "origin", remote);
   git(project, "push", "origin", "main");
   git(project, "remote", "set-head", "origin", "main");
-  const branches = topics.map((threadId) => {
+  const branches = topics.map((threadId, index) => {
     const worktreePath = join(root, threadId);
     git(project, "worktree", "add", "-b", threadId, worktreePath);
     const save = (code: string, title: string) => {
@@ -78,7 +78,10 @@ export function journeyRepository(root: string, topics: string[]) {
     const check = () => execFileSync(process.execPath, ["check.cjs"], { cwd: worktreePath, stdio: "pipe" });
     // Keep a real change after both seeded defects are repaired. An empty diff
     // would correctly block Verify and could never produce a ready PR.
-    writeFileSync(join(worktreePath, "check.cjs"), "\nassert.equal(count(3), 1, 'default size')\n", { flag: "a" });
+    // Give each branch its own default-size case. Identical trees, messages
+    // and timestamps can otherwise yield the same signed commit on both refs.
+    const boxes = index + 1;
+    writeFileSync(join(worktreePath, "check.cjs"), `\nassert.equal(count(${3 * boxes}), ${boxes}, 'default size')\n`, { flag: "a" });
     const head = save("module.exports = (n, size = 3) => n === 0 ? 1 : Math.floor(n / size)\n", "Default to three items per box");
     return { threadId, worktreePath, head, save, check, correct };
   });

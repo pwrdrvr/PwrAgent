@@ -46,6 +46,7 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
   try {
     const project = journeyRepository(tempDir, topics);
     const { projectKey, branches, base } = project;
+    expect(new Set(branches.map(branch => branch.head)).size).toBe(topics.length);
     setup = journeySetup(tempDir, projectKey, base, topics, db);
     expect(await setup.assign("ask")).toMatchObject({ ok: true });
     const saved = await setup.enable(mode === "stop" ? 0 : 0.5);
@@ -137,6 +138,7 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
     }
     expect(pulls.size, JSON.stringify(topics.map(topic => history(topic).failed))).toBe(2);
     expect(observed).toHaveLength(2);
+    expect(new Set(observed.map(receipt => receipt.headOid)).size).toBe(topics.length);
     for (const { threadId, head, worktreePath } of branches) {
       expect(events.filter(event => event.startsWith(threadId + ":")).map(event => event.slice(threadId.length + 1)))
         .toEqual(["investigate", "review", "repair", "fetch", "test", "lint", "typecheck", "lint:boundaries", "build",
