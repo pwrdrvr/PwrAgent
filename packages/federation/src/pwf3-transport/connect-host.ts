@@ -111,6 +111,12 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
     if (sessions.size) void update();
   }, options.refreshMs ?? 30000);
   let stopped = false;
+  const dispatch: Options["handle"] = async (frame, abort, active) => {
+    active.refresh();
+    abort.throwIfAborted();
+    if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
+    await handle(frame, abort, active);
+  };
   function upgrade(request: IncomingMessage, socket: Duplex, head: Buffer) {
     if (!(socket instanceof Socket) || stopped || signal.aborted || upgrading.size >= 32) return socket.destroy();
     upgrading.add(socket);
@@ -139,15 +145,9 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
         const session = bindSocket(ws, {
           identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: options.local ? 7n : 3n,
           supportsNative: () => false,
-          pins, transcriptPages: true, liteReplies: !!options.local,
+          pins, handle: dispatch, handleThread: dispatch,
           observePairing: options.local?.observe,
           now: () => performance.now(),
-          async handle(frame, abort, active) {
-            active.refresh();
-            abort.throwIfAborted();
-            if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
-            await handle(frame, abort, active);
-          },
         });
         sessions.add(session);
         ws.once("close", () => {
