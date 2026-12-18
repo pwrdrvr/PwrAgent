@@ -69,7 +69,13 @@ function key(viewer: string, target: Target) {
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
 export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents }: Options) {
-  type Capture = { lifetime: AbortSignal; users: number; opened: boolean; cursor(): ReplayCursor };
+  type Capture = {
+    lifetime: AbortSignal;
+    stopped: AbortController;
+    users: number;
+    opened: boolean;
+    cursor(): ReplayCursor;
+  };
   type Feed = { capture?: Capture; deny(): void; close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
   let disposed = false;
@@ -142,6 +148,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         const group = captures.get(viewer);
         group?.delete(id);
         if (!group?.size) captures.delete(viewer);
+        feed.capture.stopped.abort(new CommandError(reason));
       }
       unregister(reason);
     }
@@ -289,7 +296,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     }, visible);
     // An explicitly registered source stays pinned until its owner closes it.
     const feed = feeds.get(key(viewer, target))!;
-    feed.capture = { lifetime: signal, users: explicit ? 1 : 0, opened: explicit, cursor: registered.cursor };
+    feed.capture = {
+      lifetime: signal, stopped: new AbortController(), users: explicit ? 1 : 0, opened: explicit, cursor: registered.cursor,
+    };
     return registered;
   }
 
@@ -328,14 +337,22 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     captures.set(viewer, group);
     handle.users++;
     const snapshot = handle.cursor();
+    // A port may keep working after cancellation. Release just this read's
+    // pin even if the port never replies, and observe any late rejection.
+    const stop = AbortSignal.any([signal, handle.stopped.signal]);
+    const cancelled = Promise.withResolvers<never>();
+    const cancel = () => cancelled.reject(stop.reason);
     try {
-      const typedState = structuredClone(await read());
-      signal.throwIfAborted();
-      lifetime.throwIfAborted();
+      const pending = read();
+      if (stop.aborted) cancel();
+      else stop.addEventListener("abort", cancel, { once: true });
+      const state = await Promise.race([pending, cancelled.promise]);
+      stop.throwIfAborted();
       if (!authorized(viewer, target)) {
         feed.deny();
         throw new CommandError(E.ERR_SCOPE_DENIED);
       }
+      const typedState = structuredClone(state);
       const after = handle.cursor();
       if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || snapshot.seq !== after.seq) {
         throw new CommandError(E.ERR_CURSOR_EXPIRED);
@@ -343,6 +360,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       handle.opened = true;
       return { typedState, snapshot };
     } finally {
+      stop.removeEventListener("abort", cancel);
       if (!--handle.users && !handle.opened) feed.close();
     }
   }
