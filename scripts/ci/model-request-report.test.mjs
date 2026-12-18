@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import report from "./model-request-report.cjs";
-import { currentSha, hydrationResult, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
+import { currentSha, hydrationResult, legacyMcpResult, mainSha, mcpResult, openCodeMcpResult, openCodeRoutes, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
 
 function stripDetails(markdown) {
   return markdown.replace(/<details>[\s\S]*?<\/details>/g, "");
@@ -139,7 +139,7 @@ it.skipIf(process.platform === "win32")("publishes all-route wire measurements i
     bytes: 10_000 + index * 1_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0,
     toolBytes: 2_000 + index * 100, toolCeiling: 3_000,
   });
-  const providers = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:qwen", "acp:grok"];
+  const providers = ["codex", "claude", "acp:antigravity", ...openCodeRoutes, "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok"];
   const rows = providers.map((provider) => ({ version: 1, provider, requests: Array.from({ length: 10 }, (_, index) => request(index)) }));
   const jsonl = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
   const artifact = archiveFixture(jsonl, "model-request-five-turn.jsonl");
@@ -149,7 +149,7 @@ it.skipIf(process.platform === "win32")("publishes all-route wire measurements i
   expect(body).toContain("Five-turn model requests");
   expect(body).toContain("| Qwen Code | 10,000 | 1,125 | 0 | 12,000 | 14,000 | 16,000 | 19,000 | 2,900 | 3,000 | ❌ |");
   expect(body).toContain("| Grok Build |");
-  expect(body.split("\n").filter((line) => line.endsWith("❌ |"))).toHaveLength(8);
+  expect(body.split("\n").filter((line) => line.endsWith("❌ |"))).toHaveLength(providers.length);
   expect(api.github.rest.actions.listWorkflowRuns).not.toHaveBeenCalled();
   expect(report.readArtifact(archiveFixture(jsonl + JSON.stringify(rows[0]), "model-request-five-turn.jsonl"), "wire")).toBeUndefined();
   rows[0].requests[0].nativeBytes = "@owner";
@@ -420,17 +420,42 @@ it.skipIf(process.platform === "win32")("publishes completed MCP catalog and exe
   expect(body).toContain("| Codex | Total model calls | 4 | 4 | 0 | 3 | ❌ |");
 });
 
+it("compares only like harnesses and models across the OpenCode migration", () => {
+  const currentMcp = openCodeMcpResult(100, 200);
+  const baselineMcp = splitMcpResult(100, 200);
+  expect(report.validateMcpResult(currentMcp)).toBe(currentMcp);
+  expect(report.validateMcpResult(baselineMcp)).toBe(baselineMcp);
+  const body = report.renderComment({ currentMcp, baselineMcp, source, runUrl });
+  expect(body).toContain("5 catalogs, 5 tool-use");
+  expect(body).toContain("no 240-tool measurement for OpenCode · Kimi K3, OpenCode · DeepSeek V4.1 Flash Fast");
+  expect(body).toContain("no tool-use measurement for OpenCode · Kimi K3, OpenCode · DeepSeek V4.1 Flash Fast");
+  expect(body).toContain("| 240 tools first turn | OpenCode · Kimi K3 | — |");
+  expect(body).not.toContain("Codex · Kimi K3");
+  for (const key of ["results", "toolUse"]) {
+    for (const provider of ["codex:kimi-k3", "codex:custom-default", "acp:kimi", "acp:opencode", openCodeRoutes[1]]) {
+      const bad = structuredClone(currentMcp);
+      bad[key][3].provider = provider;
+      expect(report.validateMcpResult(bad)).toBeUndefined();
+    }
+  }
+  currentMcp.results.pop();
+  currentMcp.toolUse.pop();
+  const partial = report.renderComment({ currentMcp, source, runUrl });
+  expect(partial).toContain("no 240-tool measurement for OpenCode · DeepSeek V4.1 Flash Fast");
+  expect(partial).toContain("no tool-use measurement for OpenCode · DeepSeek V4.1 Flash Fast");
+});
+
 it("folds passing detail tables into details disclosures while keeping a compact top-level summary", () => {
   const wireRequest = {
     bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
   };
-  const wireProviders = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok"];
+  const wireProviders = ["codex", "claude", "acp:antigravity", ...openCodeRoutes, "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok"];
   const currentWire = wireProviders.map((provider) => ({ version: 1, provider, requests: Array(10).fill(wireRequest) }));
   const body = report.renderComment({
     current: { ...splitResult(100, 200), baseSha: mainSha },
     baseline: splitResult(100, 200),
-    currentMcp: { ...splitMcpResult(100, 200), baseSha: mainSha },
-    baselineMcp: splitMcpResult(100, 200),
+    currentMcp: { ...openCodeMcpResult(100, 200), baseSha: mainSha },
+    baselineMcp: openCodeMcpResult(100, 200),
     currentWire,
     currentHydration: hydrationResult({ baseSha: mainSha }),
     baselineHydration: hydrationResult({ baseSha: null }),
@@ -467,9 +492,9 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   const baseline = splitResult(300, 200);
   baseline.results[0].ceilings.nextBytes = 60_000;
   baseline.results[1].ceilings.firstCalls = 2;
-  const currentMcp = { ...splitMcpResult(100, 350, 200), baseSha: mainSha };
+  const currentMcp = { ...openCodeMcpResult(100, 350, 200), baseSha: mainSha };
   currentMcp.results[2].fullSchemasAdvertised[0] = true;
-  const baselineMcp = splitMcpResult(100, 300, 200);
+  const baselineMcp = openCodeMcpResult(100, 300, 200);
   const passingWireReq = {
     bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
   };
@@ -521,11 +546,11 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   expect(topLevel).toContain("❌ **Default** · Codex · First turn conversation bytes: 301 B > 300 B");
   expect(topLevel).toContain("❌ **240 MCP tools** · Claude · First turn conversation bytes: 350 B > 300 B");
   expect(topLevel).toContain("❌ Antigravity advertised full fixture schemas on the first turn.");
-  expect(topLevel).toContain("| Five-turn wire | ❌ | 3/9 routes · 3 routes exceeded ceiling |");
+  expect(topLevel).toContain("| Five-turn wire | ❌ | 3/10 routes · 3 routes exceeded ceiling |");
   expect(topLevel).toContain("- ❌ **Five-turn wire** · Codex: request body 19,000 B > 18,000 B");
   expect(topLevel).toContain("- ❌ **Five-turn wire** · Claude: peak tools 3,500 B > 3,000 B");
   expect(topLevel).toContain("- ❌ **Five-turn wire** · Qwen Code: request body 19,500 B > 18,000 B, peak tools 3,400 B > 3,000 B");
-  expect(topLevel).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, OpenCode, Grok Build in this attempt.");
+  expect(topLevel).toContain("No five-turn measurement for Antigravity, OpenCode · Kimi K3, OpenCode · DeepSeek V4.1 Flash Fast, Gemini CLI, Kimi Code, OpenCode, Grok Build in this attempt.");
   // Rounded-value collision (60,010 vs 60,005 both round to 58.6 KiB) uses exact bytes.
   expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Decoded bytes: 60,010 B > 60,005 B");
   // Zero baseline delta must never show Infinity%.
@@ -552,8 +577,8 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
     runUrl,
   });
   const partialWireTop = stripDetails(partialWireBody);
-  expect(partialWireTop).toContain("| Five-turn wire | ⚠️ | 2/9 routes · within ceilings (partial coverage) |");
-  expect(partialWireTop).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, OpenCode, Qwen Code, Grok Build in this attempt.");
+  expect(partialWireTop).toContain("| Five-turn wire | ⚠️ | 2/10 routes · within ceilings (partial coverage) |");
+  expect(partialWireTop).toContain("No five-turn measurement for Antigravity, OpenCode · Kimi K3, OpenCode · DeepSeek V4.1 Flash Fast, Gemini CLI, Kimi Code, OpenCode, Qwen Code, Grok Build in this attempt.");
   expect(partialWireTop).not.toContain("**Budget breaches**");
 });
 
@@ -644,10 +669,10 @@ it.skipIf(process.platform === "win32")("enforces fork-PR baseSha matching and a
 it.skipIf(process.platform === "win32")("lists each run's artifacts once per run when complete and falls back to name filtering when truncated", async () => {
   const api = fixtureApi();
   const prDefault = archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha }));
-  const prMcp = archiveFixture(JSON.stringify({ ...splitMcpResult(100, 200), baseSha: mainSha }), "model-request-mcp-result.json");
+  const prMcp = archiveFixture(JSON.stringify({ ...openCodeMcpResult(100, 200), baseSha: mainSha }), "model-request-mcp-result.json");
   const prHydration = archiveFixture(JSON.stringify(hydrationResult({ baseSha: mainSha })), "federation-hydration-result.json");
   const mainDefault = archiveFixture(JSON.stringify(splitResult(100, 200)));
-  const mainMcp = archiveFixture(JSON.stringify(splitMcpResult(100, 200)), "model-request-mcp-result.json");
+  const mainMcp = archiveFixture(JSON.stringify(openCodeMcpResult(100, 200)), "model-request-mcp-result.json");
   const mainHydration = archiveFixture(JSON.stringify(hydrationResult({ baseSha: null })), "federation-hydration-result.json");
 
   api.upload(api.run, prDefault);
