@@ -52,9 +52,16 @@ export class DesktopAssignedAgents {
       const model = (agent?: AgentDefinition) => agent && ({
         backend: agent.defaultBackend, model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
       });
+      const role = store.get(slug, undefined, true);
+      const repository = projectKey ? store.get(slug, projectKey, true) : undefined;
+      const agent = repository ?? role;
+      const ref = agent?.activeSingletonThreadRef;
       return {
-        role: model(store.get(slug, undefined, true)),
-        repository: projectKey ? model(store.get(slug, projectKey, true)) : undefined,
+        role: model(role), repository: model(repository),
+        binding: agent?.mode === "singleton" ? {
+          backend: ref?.backend ?? agent.defaultBackend,
+          providerId: ref?.backend === "codex" ? host.codexThreadProvider(ref.threadId) ?? null : undefined,
+        } : undefined,
       };
     };
   }

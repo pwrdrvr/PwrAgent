@@ -234,9 +234,11 @@ export class ScriptService {
       const request = route(spec, stepKind);
       const routing = this.host.turnRouting;
       if (spec.selection !== undefined && !routing) throw Error("Script routing unavailable");
-      const decision = spec.selection === undefined
-        ? await routing?.test(request, undefined, true)
-        : await routing!.admitSelection({ context: request, selection: parseFactorySelection(spec.selection, spec), report }, actor.threadId);
+      const selection = spec.selection === undefined
+        ? routing?.groupSelection?.(request) : parseFactorySelection(spec.selection, spec);
+      const decision = selection
+        ? await routing!.admitSelection({ context: request, selection, report }, actor.threadId)
+        : await routing?.test(request, undefined, true);
       if (decision?.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
       const { backend, model, reasoningEffort, serviceTier, apiKeyId, authProfileId } = decision?.effective ?? request;
       if (apiKeyId || authProfileId || (stepKind === "prompt" && serviceTier)) {
@@ -252,11 +254,26 @@ export class ScriptService {
         || !scriptDeclared(script.manifest.capabilities, name, args, pinned))) {
         throw new ScriptToolError("CAPABILITY_DENIED");
       }
-      if (name === "handoff_task" && args.selection !== undefined) parseFactorySelection(args.selection, args);
-      if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {
-        const { selector, role, ...task } = args;
-        const selected = await select({ ...task, selector, role }, "handoff");
-        args = { ...task, ...Object.fromEntries(Object.entries(selected).filter(([, value]) => value !== undefined)) };
+      let handoff;
+      if (name === "handoff_task") {
+        if (args.selection !== undefined) {
+          parseFactorySelection(args.selection, args);
+          handoff = route(args, "handoff");
+        } else if (args.selector !== undefined || args.role !== undefined) {
+          const { selector, role, ...task } = args;
+          const request = route(args, "handoff");
+          const profile = this.host.turnRouting?.groupSelection?.(request);
+          if (profile) {
+            // Keep the original predicates in owner context. Do not flatten
+            // a live group into an explicit override from an earlier preview.
+            handoff = request;
+            for (const key of ["backend", "model", "reasoningEffort", "serviceTier"]) delete task[key];
+            args = { ...task, selection: parseFactorySelection(profile, task) };
+          } else {
+            const selected = await select({ ...task, selector, role }, "handoff");
+            args = { ...task, ...Object.fromEntries(Object.entries(selected).filter(([, value]) => value !== undefined)) };
+          }
+        }
       }
       if (forge && forgeReads.has(name)) args = { ...args, repository: forge.repository };
       abort.throwIfAborted();
@@ -266,7 +283,7 @@ export class ScriptService {
       return this.host.callScriptTool(context, name, args, abort, {
         capabilities: script.manifest.capabilities, profile, readThrough,
         ...(args.selection !== undefined ? { scriptRouting: {
-          provenance, projectKey: project.startsWith("[") ? undefined : "directory:" + project, report,
+          context: handoff, provenance, projectKey: project.startsWith("[") ? undefined : "directory:" + project, report,
         } } : {}),
         scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
       });

@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { FactorySelection, TurnRouteContext, TurnRouteDecision } from "@pwragent/shared/turn-routing";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { TurnRoutingService } from "../turn-routing";
 import { buildTurnRoutingTools } from "../agent-tools/pwragent-turn-routing-agent-tools";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
@@ -12,12 +13,12 @@ const selection: FactorySelection = {
   model: { kind: "group", members: members.slice(0, 3) },
   worker: { kind: "unassigned" }, reason: "Review changes",
 };
-function fixture(load: () => Promise<{ id: string }[]>) {
+function fixture(load: () => Promise<{ id: string }[]>, fastAllowed = false) {
   const receipts: TurnRouteDecision[] = [];
   const service = new TurnRoutingService({
     list: () => [], get: () => undefined, delete: () => false,
     upsert: () => { throw Error(); }, record: decision => receipts.push(decision),
-  }, undefined, async () => ({ models: await load() }), () => false);
+  }, undefined, async () => ({ models: await load() }), () => fastAllowed);
   const router = new AgentToolRouter(buildTurnRoutingTools({ service, access: async () => "full-access" }));
   const preview = (value: unknown) => router.handleMcpToolCall({
     backend: "codex", threadId: "agent", turnId: "active", tool: "routing_rule_test", args: { context, selection: value },
@@ -79,4 +80,63 @@ it.each([4, 8, 16])("uses one catalog read to reject %i members", async size => 
   const decision = await service.preview(context, undefined, [], { model: { kind: "group", members: members.slice(0, size) } });
   expect(decision.trace?.skipped).toHaveLength(size);
   expect(reads).toBe(1);
+});
+
+it("uses lightweight fallback for an effort-only profile and rejects a flagship-only catalog", async () => {
+  const request = { backend: "codex" as const, callerKind: "script", stepKind: "prompt" };
+  const rules = [{ id: "economy", version: 1, priority: 0, enabled: true,
+    match: { selector: "helper" }, set: { reasoningEffort: "low" } }];
+  let ids = ["flagship", "gpt-mini"];
+  const { service } = fixture(async () => ids.map(id => ({
+    id, current: id === "flagship", supportsReasoning: true, reasoningEfforts: ["low"],
+  })));
+  const profile = { model: { kind: "profile", name: "helper" } } as const;
+  const dry = await service.preview(request, undefined, rules, profile);
+  expect(dry.effective.model).toBe("gpt-mini");
+  expect(dry.selection?.modelSource).toBe("catalog");
+  expect(dry.trace).toMatchObject({ source: "provider", defaults: { provider: { model: "gpt-mini" } } });
+  ids = ["flagship"];
+  expect((await service.preview(request, undefined, rules, profile)).auditReason).toBe("rejected");
+});
+
+it("credits the group rule and keeps a lower priority catch-all out of the selected tuple", async () => {
+  const { service } = fixture(async () => [{ id: "m1" }, { id: "other" }]);
+  const rules = [{ id: "group", version: 7, priority: 10, enabled: true, match: { selector: "named" },
+    group: members.slice(0, 2), set: {} }];
+  const profile = { model: { kind: "profile", name: "named" } } as const;
+  const winner = await service.preview(context, undefined, rules, profile);
+  expect.soft(winner.selection).toMatchObject({ modelSource: "rule", chosen: [{ id: "group", version: 7 }] });
+  const lower = { id: "catch", version: 8, priority: 0, enabled: true, match: {}, set: { model: "other" } };
+  const result = await service.preview(context, undefined, [...rules, lower], profile);
+  expect(result).toMatchObject({ effective: { model: "m1" }, trace: { chosenIndex: 1 } });
+});
+
+it("never queries a restricted or unsupported helper before trying the next member", async () => {
+  const reads: string[] = [];
+  const { service } = fixture(async () => { reads.push("read"); return [{ id: "m0" }]; });
+  setProviderAutomationPoliciesResolver(() => ({
+    "acp:grok": { provider: "acp:grok", mode: "require_human_dispatch" },
+  }));
+  try {
+    const dry = await service.preview({ backend: "codex", callerKind: "script", stepKind: "prompt" }, undefined, [], {
+      model: { kind: "group", members: [
+        { backend: "claude", model: "m0" }, { backend: "acp:grok", model: "m0" }, members[0]!,
+      ] },
+    });
+    expect(dry.trace?.chosenIndex).toBe(2);
+    expect(reads).toHaveLength(1);
+  } finally {
+    setProviderAutomationPoliciesResolver(undefined);
+  }
+});
+
+it("records UltraFast as a separate service tier with fast mode off", async () => {
+  const { service, receipts } = fixture(async () => [{ id: "m0", serviceTiers: ["ultrafast"] }], true);
+  const tags = { callerKind: "workflow" };
+  const first = await service.prepareSelection(tags, context, {
+    model: { kind: "concrete", target: { ...members[0]!, serviceTier: "ultrafast" } },
+  });
+  const actual = await service.route({ routing: tags, backend: "codex", threadId: "t" }, first);
+  expect(actual).toMatchObject({ fastMode: false, serviceTier: "ultrafast" });
+  expect(receipts[0]?.effective.fastMode).toBe(actual.fastMode);
 });

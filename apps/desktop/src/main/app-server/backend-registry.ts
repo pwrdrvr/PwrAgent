@@ -15436,6 +15436,10 @@ export class DesktopBackendRegistry {
     }
   }
 
+  codexThreadProvider(threadId: string) {
+    return this.codexClient.modelProviderForThread?.(threadId);
+  }
+
   async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0], source: "agent" | "automation") {
     try {
       return await this.startTurn(params, source);
@@ -15464,6 +15468,14 @@ export class DesktopBackendRegistry {
     messageOrigin?: AppServerThreadMessageOrigin;
   }, turnInputSource?: TurnInputSource): Promise<StartTurnResponse> {
     this.assertThreadOwnership();
+    if (params.routing && this.turnRouting?.hasSelection?.(params.routing)) {
+      if (params.backend === "codex") await this.threadModelSettings.observeCodexThreadProvider(params.threadId);
+      const settings = await this.turnRouting.refreshSelection(params.routing, params.backend, params.threadId, {
+        projectKey: this.routingProjectKey(params),
+        providerId: params.backend === "codex" ? this.codexThreadProvider(params.threadId) : undefined,
+      });
+      params = { ...params, ...settings };
+    }
     await this.assertThreadCodexInferenceAvailable(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
     const result = await this.startDirectTurn({ ...params, turnInputSource });

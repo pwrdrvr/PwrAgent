@@ -83,6 +83,33 @@ export class TurnRoutingService {
     return decision.effective;
   }
 
+  groupSelection(context: TurnRouteContext): FactorySelection | undefined {
+    if (context.selector && groupRule(this.matches(context))) {
+      return { model: { kind: "profile", name: context.selector } };
+    }
+  }
+
+  // Environment preparation and singleton waits can invalidate a preview.
+  // Recheck before validating a provisional model as a thread override.
+  // A live thread also fixes the provider for the final routing pass.
+  async refreshSelection(tags: TurnRouteTags, backend: AppServerBackendKind, threadId: string,
+    thread?: { providerId?: string; projectKey?: string }): Promise<Model | undefined> {
+    const plan = this.plans.get(tags);
+    if (!plan) return;
+    if (thread) {
+      plan.binding = { backend, providerId: thread.providerId ?? null };
+      if (thread.projectKey && !plan.context.projectKey) plan.context.projectKey = thread.projectKey;
+    }
+    const decision = await this.resolvePlan(plan, "dispatch", undefined, backend);
+    if (decision.diagnostics.length) {
+      plan.report?.(structuredClone(decision));
+      this.storage.record(decision, threadId);
+      throw new Error(decision.diagnostics.join(" "));
+    }
+    const { model, reasoningEffort, serviceTier } = decision.effective;
+    return { model, reasoningEffort, serviceTier, fastMode: decision.effective.fastMode };
+  }
+
   async admitSelection(plan: SelectionPlan, threadId: string, pinned?: AppServerBackendKind) {
     const decision = await this.resolvePlan(plan, "dispatch", undefined, pinned);
     plan.report?.(structuredClone(decision));
@@ -221,7 +248,7 @@ export class TurnRoutingService {
       return {
         ...settings,
         model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
-        fastMode: target.serviceTier === "priority" || target.serviceTier === "fast",
+        fastMode: target.fastMode,
         ...(target.apiKeyId ? { routedApiKeyId: target.apiKeyId } : {}),
       };
     }

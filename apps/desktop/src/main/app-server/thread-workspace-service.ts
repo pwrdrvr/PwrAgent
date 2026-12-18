@@ -241,6 +241,9 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   readonly threadDependencyToolHandler?: RegistryHandlers["threadDependencyToolHandler"];
   readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
   readonly turnRouting?: import("../turn-routing").TurnRoutingService;
+  readonly currentTurnInputSource?: (context: {
+    backend: AppServerBackendKind; threadId: string; turnId?: string;
+  }) => string;
   readonly assignedAgents?: import("../assigned-agents/desktop-assigned-agents").DesktopAssignedAgents;
   readonly threadStarts: ThreadTurnStartLifecycle;
   readonly threadTurnQueue: ThreadTurnQueue;
@@ -2938,9 +2941,15 @@ export class ThreadWorkspaceService {
       // Assigned roles own their lifetime and workspace. Return their handle
       // after lineage admission, without waiting for a singleton to finish.
       const admitted = Promise.withResolvers<PwrAgentThreadOrchestrationResponse>();
+      const pending = new AbortController();
+      const cancel = () => pending.abort(request.signal?.reason);
+      const detach = () => request.signal?.removeEventListener("abort", cancel);
+      request.signal?.addEventListener("abort", cancel, { once: true });
       try {
-        void assigned.dispatch(request.context, agent, request.args.task, {}, "assigned_agent", undefined, request.args.title,
+        request.signal?.throwIfAborted();
+        void assigned.dispatch(request.context, agent, request.args.task, {}, "assigned_agent", pending.signal, request.args.title,
           undefined, undefined, selection, report, script, child => {
+            detach();
             onCreated?.(child);
             admitted.resolve({ ok: true, data: {
               assigned: true, backend: child.backend, threadId: child.threadId, turnId: child.turnId, route,
@@ -2949,6 +2958,8 @@ export class ThreadWorkspaceService {
         return await admitted.promise;
       } catch {
         return threadOrchestrationFailure("invalid_arguments", "Assigned worker admission failed.");
+      } finally {
+        detach();
       }
     }
     if (selection && request.args.seedMode === "fork") {
@@ -3011,8 +3022,9 @@ export class ThreadWorkspaceService {
       if (selection) {
         const service = this.host().turnRouting;
         if (!service) throw Error("Turn routing unavailable.");
-        const selected = await service.prepareSelection(routing, {
-          ...routing, backend, ...(script?.projectKey ? { projectKey: script.projectKey } : {}),
+        const selected = await service.prepareSelection(routing, script?.context ?? {
+          ...routing, backend, provenance: script?.provenance ?? this.host().currentTurnInputSource?.(request.context) ?? "unknown",
+          ...(script?.projectKey ? { projectKey: script.projectKey } : {}),
           ...(sourceOverlay.model ? { model: sourceOverlay.model } : {}),
           ...(sourceOverlay.reasoningEffort ? { reasoningEffort: sourceOverlay.reasoningEffort } : {}),
         }, selection, report);
@@ -3538,6 +3550,9 @@ export class ThreadWorkspaceService {
           message:
             "Starting the child thread and preparing its runtime. Do not retry this handoff.",
         });
+        const refreshed = await this.host().turnRouting?.refreshSelection?.(routing, backend, sourceThreadId);
+        if (refreshed) Object.assign(inheritedSettings, refreshed);
+        request.signal?.throwIfAborted();
         const started = await this.host().startThread({
           backend,
           executionMode,
@@ -3712,6 +3727,12 @@ export class ThreadWorkspaceService {
         approvalPolicy: inheritedSettings.approvalPolicy,
         sandbox: inheritedSettings.sandbox,
       });
+      if (route?.trace) {
+        const { model, reasoningEffort, serviceTier } = route.effective;
+        Object.assign(inheritedSettings, {
+          model, reasoningEffort, serviceTier, fastMode: route.effective.fastMode,
+        });
+      }
       pending.batch = undefined; // The accepted turn owns its inbox paths.
       turnId = turn.turnId;
       turnError = turn.turnError;

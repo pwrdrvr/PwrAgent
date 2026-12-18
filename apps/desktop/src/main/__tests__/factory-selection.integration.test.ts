@@ -29,7 +29,7 @@ const group = ["offline", "first", "second"].map(model => ({ backend: actor.back
 const selection: FactorySelection = { worker: { kind: "unassigned" }, model: { kind: "profile", name: "test" } };
 const rule = { id: "plan", match: { selector: "test" }, enabled: true, priority: 1, group, set: {} };
 
-async function fixture() {
+async function fixture(sourceModel?: string) {
   const { dbPath, tempDir } = createTempStateDb("selection-");
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   vi.stubEnv("PWRAGENT_HOME", tempDir);
@@ -50,7 +50,9 @@ async function fixture() {
     }),
   });
   const host = createTestDesktopBackendRegistry({
-    codexClient: client, turnRouting: routing, overlayStore: createOverlayStoreMock(),
+    codexClient: client, turnRouting: routing, overlayStore: createOverlayStoreMock({ overlays: {
+      "codex:parent": { backend: "codex", threadId: "parent", model: sourceModel, extraLinkedDirectories: [] },
+    } }),
     threadTitleGenerationService: null, createScratchProjectDirectory: async () => tempDir,
   });
   const prompt = new PromptTemplateService(tempDir);
@@ -78,9 +80,9 @@ async function fixture() {
     routingTools: { access: async () => "full-access", service: routing },
     threadOrchestrationHandler: host["threadOrchestrationHandler"],
   });
-  const call = async (tool: string, args: Record<string, unknown>) => {
+  const call = async (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => {
     const router = catalogs.find(c => c.router.acceptsMcpToolCall({ tool }))!.router;
-    const response = await router.handleMcpToolCall({ ...actor, tool, args });
+    const response = await router.handleMcpToolCall({ ...actor, tool, args, signal });
     expect(response.isError, JSON.stringify(response.structuredContent)).toBeFalsy();
     return response.structuredContent!;
   };
@@ -96,7 +98,7 @@ async function fixture() {
     method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
   } });
   await factoryRouting(routing, { action: "upsert", rule, expectedVersion: 0 });
-  return { host, call, server, client, store, routing, graphs, finished, tempDir,
+  return { host, call, server, client, store, routing, graphs, finished, tempDir, models, prompt,
     offer: (from: number) => { offered = models.slice(from); } };
 }
 
@@ -211,7 +213,10 @@ it.each(["worker", "role"] as const)("starts an assigned %s on its authorized mo
     defaultBackend: "codex", defaultModel: "second", defaultReasoningEffort: "low", toolAllowlist: [],
   });
   const worker = kind === "worker" ? { kind, agent: "reviewer" } : { kind, role: "reviewer" };
-  const response = await call("handoff_task", { task: "PRIVATE TASK", selection: { worker } });
+  const controller = new AbortController();
+  const response = await call("handoff_task", { task: "PRIVATE TASK", selection: { worker } }, controller.signal);
+  controller.abort();
+  expect(client.interruptTurnCallCount).toBe(0);
   expect(response).toMatchObject({ assigned: true, route: { trace: { worker, source: "role" } } });
   expect(client.lastStartThreadParams).toMatchObject({ cwd: tempDir, model: "second" });
   expect(client.lastStartTurnParams).toMatchObject({ model: "second", reasoningEffort: "low" });
@@ -235,4 +240,149 @@ it("blocks an ineligible bounded prompt without model spend", async () => {
   expect(result).toMatchObject({ status: "failed", frontierCostMicros: 0, agentPromptCount: 0,
     routes: [{ auditReason: "rejected", trace: { hops: [0, 1, 2] } }] });
   expect(generate).not.toHaveBeenCalled();
+});
+
+const singleton = {
+  slug: "reviewer", name: "Reviewer", description: "Review", mode: "singleton", scope: "profile",
+  defaultBackend: "codex", defaultModel: "first", defaultReasoningEffort: "low",
+} as const;
+const reviewer = { kind: "role", role: "reviewer" } as const;
+
+it("releases the singleton queue ticket without launching if the caller cancels before admission", async () => {
+  const { host, client } = await fixture();
+  const store = host.assignedAgents!.store;
+  store.upsert(singleton);
+  const cancellation = new AbortController();
+  const release = vi.spyOn(store, "release");
+  const events: string[] = [];
+  vi.spyOn(store, "first").mockImplementationOnce(() => {
+    events.push("queued");
+    cancellation.abort();
+    events.push("cancelled", "available");
+    return true;
+  });
+  const result = await host["threadOrchestrationHandler"]({
+    operation: "handoff_task", context: actor, signal: cancellation.signal,
+    args: { task: "Review", selection: { worker: reviewer } },
+  });
+  expect(events).toEqual(["queued", "cancelled", "available"]);
+  expect(result.ok).toBe(false);
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(client.startTurnCalls).toEqual([]);
+});
+
+it("skips workers' incompatible backends and Codex providers during preview", async () => {
+  const { host, call, models } = await fixture();
+  const store = host.assignedAgents!.store;
+  const agent = store.upsert(singleton);
+  models.push(Object.assign({ ...models[0]!, id: "@other/first" }, { providerId: "other" }));
+  const members = [{ backend: "claude", model: "first" }, { backend: "codex", model: "@other/first" }, group[1]];
+  const preview = () => call("routing_rule_test", { context: { backend: "codex", callerKind: "workflow" },
+    selection: { worker: reviewer, model: { kind: "group", members } } });
+  expect(await preview()).toMatchObject({ trace: { chosenIndex: 1, skipped: [{ index: 0 }] } });
+  store.bind(agent, { backend: "codex", threadId: "worker" });
+  expect(await preview()).toMatchObject({ trace: { chosenIndex: 2, skipped: [{ index: 0 }, { index: 1 }] } });
+});
+
+it("looks up Forge worker instructions in the selected project", async () => {
+  const { host } = await fixture();
+  host.assignedAgents!.store.upsert({ ...singleton, instructionsTemplateId: "work" });
+  const lookup = vi.spyOn(host, "promptTemplateOwner").mockRejectedValue(new Error("Stop after lookup"));
+  await expect(host.assignedAgents!.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
+    undefined, { forgeProject: "/B", origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} }))
+    .rejects.toThrow("Stop after lookup");
+  expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ scriptProject: "/B" }), true);
+});
+
+it("resolves a direct handoff profile with the live calling turn's provenance", async () => {
+  const { call, routing } = await fixture();
+  await factoryRouting(routing, { action: "upsert", expectedVersion: 1, rule: {
+    ...rule, match: { selector: "test", callerKind: "handoff", provenance: "desktop" },
+  } });
+  expect(await call("handoff_task", { task: "Review", selection, workspaceMode: "none" }))
+    .toMatchObject({ route: { selection: { provenance: "desktop" }, effective: { model: "first" } } });
+});
+
+it("rechecks the provisional choice after creating the child and before validating its turn", async () => {
+  const { host, call, client, offer, models } = await fixture();
+  const start = host.startThread.bind(host);
+  vi.spyOn(host, "startThread").mockImplementation(async params => {
+    const child = await start(params);
+    offer(1);
+    Object.assign(host, { getBackendLaunchpadOptions: async () => ({ models: models.slice(1) }) });
+    return child;
+  });
+  const result = await call("handoff_task", { task: "Review", selection, workspaceMode: "none" });
+  expect(client.lastStartTurnParams?.model).toBe("second");
+  expect(result).toMatchObject({ route: { trace: { chosenIndex: 2, phase: "dispatch" } } });
+});
+
+it("uses the script preview defaults instead of the source thread model", async () => {
+  const { host, call, client, server } = await fixture("second");
+  Object.assign(host, { agentToolMcpServer: server });
+  const slug = "defaults";
+  await call("script_upsert", { slug, scope: "agent", capabilities: { tools: ["routing_rule_test", "handoff_task"] },
+    source: `export default async function(ctx) {
+      const selection = { worker: { kind: "unassigned" } };
+      const dry = await ctx.agent.select({ selection, stepKind: "handoff" });
+      await ctx.agent.start({ selection, task: "Review", workspaceMode: "none" });
+      return dry.effective.model;
+    }` });
+  const result = await call("script_run", { slug, scope: "agent", input: {} });
+  expect(result).toMatchObject({ status: "succeeded", result: "first" });
+  expect(client.lastStartTurnParams?.model).toBe("first");
+});
+
+it("admits legacy group selectors for prompts and handoffs, recording both hops at dispatch", async () => {
+  const { host, call, client, server, offer } = await fixture();
+  Object.assign(host, { agentToolMcpServer: server, generateStructuredObject: async () => ({ status: "ok", object: { text: "ok" } }) });
+  const slug = "legacy";
+  const dispatch = host.callScriptTool.bind(host);
+  vi.spyOn(host, "callScriptTool").mockImplementation((caller, name, ...args) => {
+    if (name === "handoff_task") offer(1);
+    return dispatch(caller, name, ...args);
+  });
+  await call("script_upsert", { slug, scope: "agent", capabilities: { agentPrompt: true, tools: ["handoff_task"] },
+    source: `export default async function(ctx) {
+      await ctx.agent.prompt({ selector: "test", prompt: "Review" });
+      await ctx.agent.start({ selector: "test", task: "Review", workspaceMode: "none" });
+      return true;
+    }` });
+  const result = await call("script_run", { slug, scope: "agent", input: {} });
+  expect(result).toMatchObject({ status: "succeeded", routes: [
+    { trace: { chosenIndex: 1, phase: "dispatch" } }, { trace: { chosenIndex: 2, phase: "dispatch" } },
+  ] });
+  expect(client.lastStartTurnParams?.model).toBe("second");
+});
+
+it("pins a newly created Codex child's provider even when a higher-ranked model comes back", async () => {
+  const { host, call, client, models } = await fixture();
+  const start = host.startThread.bind(host);
+  vi.spyOn(host, "startThread").mockImplementation(async params => {
+    const child = await start(params);
+    models.push(Object.assign({ ...models[0]!, id: "@other/first" }, { providerId: "other" }));
+    return child;
+  });
+  const members = [{ backend: "codex", model: "@other/first" }, group[1]];
+  const result = await call("handoff_task", { task: "Review", workspaceMode: "none",
+    selection: { model: { kind: "group", members } } });
+  expect(client.lastStartTurnParams?.model).toBe("first");
+  expect(result).toMatchObject({ route: { trace: { chosenIndex: 1, skipped: [{ index: 0 }] } } });
+});
+
+it("stops before child creation and records a single rejection if all members disappear during setup", async () => {
+  const { host, store, client, routing, offer } = await fixture();
+  const prepare = routing.prepareSelection.bind(routing);
+  vi.spyOn(routing, "prepareSelection").mockImplementation(async (...args) => {
+    const settings = await prepare(...args);
+    offer(2);
+    return settings;
+  });
+  const create = vi.spyOn(host, "startThread");
+  await host["threadOrchestrationHandler"]({
+    operation: "handoff_task", context: actor, args: { task: "Review", selection, workspaceMode: "none" },
+  });
+  expect(create).not.toHaveBeenCalled();
+  expect(client.startTurnCalls).toEqual([]);
+  expect(store.recent()).toMatchObject([{ auditReason: "rejected", trace: { phase: "dispatch", hops: [0, 1, 2] } }]);
 });

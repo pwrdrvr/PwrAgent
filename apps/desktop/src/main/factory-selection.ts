@@ -1,6 +1,7 @@
 import {
   explainTurnRoute, matchingTurnRules, resolveTurnRoute, turnRouteDestination,
 } from "@pwragent/owner-core/turn-routing-engine";
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { findOfferedModelOption } from "@pwragent/shared/model-menu";
 import { defaultModelOption, defaultReasoningEffort } from "@pwragent/shared/model-defaults";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
@@ -13,9 +14,14 @@ import { hasAcpStructuredHelper } from "./app-server/acp-structured-generation";
 import { evaluateDesktopProviderAutomationPolicy } from "./settings/provider-automation-policy-service";
 
 type Backend = TurnRouteTarget["backend"];
-export type WorkerDefaults = (slug: string, projectKey?: string) => Pick<FactoryDefaults, "repository" | "role">;
+// A new singleton pins only the backend. An existing Codex thread
+// additionally pins a provider, including null for the default endpoint.
+type Binding = { backend: Backend; providerId?: string | null };
+export type WorkerDefaults = (slug: string, projectKey?: string) =>
+  Pick<FactoryDefaults, "repository" | "role"> & { binding?: Binding };
 export type SelectionPlan = {
   context: TurnRouteContext;
+  binding?: Binding;
   selection: FactorySelection;
   report?: (decision: TurnRouteDecision) => void;
 };
@@ -51,11 +57,10 @@ export async function resolveFactorySelection(
   const selector = requested.model?.kind === "profile" ? requested.model.name : context.selector;
   const prompt = context.callerKind === "script" && context.stepKind === "prompt";
   const defaults: FactoryDefaults = {};
-  if (slug) {
-    const roleDefaults = ports.workerDefaults?.(slug, context.projectKey);
-    if (roleDefaults?.role) defaults.role = parseTurnRouteContext(roleDefaults.role);
-    if (roleDefaults?.repository) defaults.repository = parseTurnRouteContext(roleDefaults.repository);
-  }
+  const roleDefaults = slug ? ports.workerDefaults?.(slug, context.projectKey) : undefined;
+  const binding = plan.binding ?? roleDefaults?.binding;
+  if (roleDefaults?.role) defaults.role = parseTurnRouteContext(roleDefaults.role);
+  if (roleDefaults?.repository) defaults.repository = parseTurnRouteContext(roleDefaults.repository);
   const { backend, model, reasoningEffort, serviceTier } = context;
   defaults.engine = { backend, model, reasoningEffort, serviceTier };
   const trace: FactoryRouteTrace = {
@@ -89,7 +94,15 @@ export async function resolveFactorySelection(
   if (declared && declared.kind !== "profile" && group) return blocked("Conflicting model group.");
   const candidates = declared?.kind === "group" ? declared.members
     : declared?.kind === "concrete" ? [declared.target] : group;
-  if (!candidates) {
+  const restricted = (kind: Backend) => {
+    if ((pinned && pinned !== kind) || (binding && binding.backend !== kind)) return "Backend is pinned to this worker.";
+    if (prompt && kind !== "codex" && !hasAcpStructuredHelper(kind)) return "Backend does not support bounded prompts.";
+    if (evaluateDesktopProviderAutomationPolicy({ provider: kind, callerOrigin: "automation" }).decision === "require_human_dispatch") {
+      return "This backend requires human dispatch.";
+    }
+  };
+  // A named helper with no model must pass the engine's lightweight catalog check.
+  if (!candidates && !(prompt && selector) && !restricted(base.backend)) {
     const provider = defaultModelOption(base.backend, await load(base.backend));
     if (provider) defaults.provider = parseTurnRouteContext({ backend: base.backend, model: provider.id,
       ...(provider.defaultReasoningEffort ? { reasoningEffort: provider.defaultReasoningEffort } : {}) });
@@ -104,33 +117,50 @@ export async function resolveFactorySelection(
     // A group contributes one atomic tuple. Lower priority profile actions
     // cannot fill in flags from another member. Other policy still applies.
     const applicable = group
-      ? matches.filter((rule, i) => !rule.match.selector || i <= groupIndex)
-        .map(rule => ({ ...rule, match: rule.match.projectKey ? rule.match : {} }))
+      ? matches.filter((rule, i) => i <= groupIndex || rule.match.projectKey || rule.set.apiKeyId || rule.set.authProfileId)
+        .map((rule, i) => {
+          // Freeze predicates at the original request. Retain project scope
+          // for the effort ceiling and never drop credential restrictions.
+          if (rule.match.projectKey) return rule;
+          const set = i === groupIndex ? target : i < groupIndex ? rule.set
+            : { apiKeyId: rule.set.apiKeyId, authProfileId: rule.set.authProfileId };
+          return { ...rule, match: {}, set };
+        })
       : matchingTurnRules(input, rules);
     const destination = turnRouteDestination(target, applicable);
     const kind = destination.backend;
-    const options = await load(kind);
+    const restriction = restricted(kind);
+    const options = restriction ? undefined : await load(kind);
     const id = destination.apiKeyId;
     const decision = resolveTurnRoute(input, applicable, {
       ...options, requireOfferedModel: true, allowBackendChange: true, fastAllowed: ports.fastAllowed(),
-      eligibleKeyIds: id && ports.eligibleKey(kind, id) ? new Set([id]) : undefined,
+      eligibleKeyIds: !restriction && id && context.callerKind !== "script" && ports.eligibleKey(kind, id) ? new Set([id]) : undefined,
     });
-    const reason = pinned && decision.effective.backend !== pinned ? "Backend is pinned to this worker."
-      : !options ? "Backend catalog unavailable."
-      : prompt && kind !== "codex" && !hasAcpStructuredHelper(kind) ? "Backend does not support bounded prompts."
-      : evaluateDesktopProviderAutomationPolicy({ provider: kind, callerOrigin: "automation" }).decision === "require_human_dispatch"
-        ? "This backend requires human dispatch." : decision.diagnostics[0];
-    if (reason) decision.auditReason = "rejected";
-    decision.selection = explainTurnRoute(input, rules, decision);
+    const reason = restriction ?? (!options ? "Backend catalog unavailable."
+      : decision.diagnostics[0] ?? (binding?.backend === "codex" && binding.providerId !== undefined
+        && (codexProviderIdOfModel(decision.effective.model) ?? null) !== binding.providerId
+        ? "Codex provider is pinned to this worker." : undefined));
+    if (reason) {
+      decision.auditReason = "rejected";
+      decision.diagnostics = [reason];
+    }
+    if (!reason || index === targets.length - 1) {
+      decision.selection = group
+        ? explainTurnRoute({ ...base, ...tags }, [...rules, ...applicable], decision)
+        : explainTurnRoute(input, rules, decision);
+    }
     if (reason) {
       if (target.model) trace.skipped.push({ index, target: candidates?.[index] ?? { ...target, model: target.model }, reason });
       last = decision;
       continue;
     }
-    if (applicable.some(rule => rule.set.model)) trace.source = "rule";
+    if (decision.auditReason === "fallback") {
+      trace.source = "provider";
+      defaults.provider = { backend: kind, model: decision.effective.model };
+    } else if (applicable.some(rule => rule.set.model)) trace.source = "rule";
     const offered = findOfferedModelOption(options?.models ?? [], decision.effective.model);
     const effort = offered?.supportsReasoning ? defaultReasoningEffort(options, offered) : undefined;
-    const fastMode = ["priority", "fast", "ultrafast"].includes(decision.effective.serviceTier ?? "");
+    const fastMode = decision.effective.serviceTier === "priority" || decision.effective.serviceTier === "fast";
     decision.effective = { ...decision.effective,
       ...(effort && !decision.effective.reasoningEffort ? { reasoningEffort: effort } : {}),
       ...(decision.effective.backend === "codex" ? { fastMode } : {}),
@@ -138,5 +168,5 @@ export async function resolveFactorySelection(
     trace.chosenIndex = index;
     return structuredClone({ ...decision, trace });
   }
-  return blocked("No eligible model. " + (trace.skipped.at(-1)?.reason ?? "Check the provider catalog."), last);
+  return blocked("No eligible model. " + (trace.skipped.at(-1)?.reason ?? last?.diagnostics[0] ?? "Check the provider catalog."), last);
 }

@@ -17,6 +17,7 @@ export type AgentToolCallContext = {
   scriptProject?: string;
   /** Owner-only selection context, never serialized into guest arguments. */
   scriptRouting?: {
+    context?: import("@pwragent/shared/turn-routing").TurnRouteContext;
     provenance: string;
     projectKey?: string;
     report: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision) => void;
