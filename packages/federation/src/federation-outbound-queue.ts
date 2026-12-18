@@ -32,6 +32,8 @@ const WEBSOCKET_OPEN = 1;
 type QueueEntry = {
   envelope: FederationProtocolEnvelope;
   callbacks?: FederationEnvelopeSendCallbacks;
+  previous?: QueueEntry;
+  next?: QueueEntry;
 };
 
 /**
@@ -42,7 +44,12 @@ type QueueEntry = {
  * O(1) and wire deadlines can be stamped at actual dispatch time.
  */
 export class FederationOutboundQueue {
-  private readonly queue = new Set<QueueEntry>();
+  // A live Set iterator across a capacity wait can pin old backing tables
+  // and canceled payloads. Link the FIFO so both removal and dispatch are
+  // constant-time without retaining a cursor across waits.
+  private head?: QueueEntry;
+  private tail?: QueueEntry;
+  private count = 0;
   private readonly byId = new Map<string, Set<QueueEntry>>();
   private draining = false;
   private closed = false;
@@ -54,7 +61,7 @@ export class FederationOutboundQueue {
   ) {}
 
   get size(): number {
-    return this.queue.size;
+    return this.count;
   }
 
   send(
@@ -68,7 +75,7 @@ export class FederationOutboundQueue {
       return "dropped";
     }
     if (
-      this.queue.size === 0
+      !this.head
       && !this.draining
       && this.socket.bufferedAmount === 0
     ) {
@@ -83,8 +90,11 @@ export class FederationOutboundQueue {
       return "dispatched";
     }
 
-    const entry: QueueEntry = { envelope, callbacks };
-    this.queue.add(entry);
+    const entry: QueueEntry = { envelope, callbacks, previous: this.tail };
+    if (this.tail) this.tail.next = entry;
+    else this.head = entry;
+    this.tail = entry;
+    this.count++;
     let bucket = this.byId.get(envelope.id);
     if (!bucket) {
       bucket = new Set();
@@ -106,7 +116,7 @@ export class FederationOutboundQueue {
     if (!bucket || bucket.size === 0) return false;
     this.byId.delete(envelopeId);
     for (const entry of bucket) {
-      this.queue.delete(entry);
+      this.unlink(entry);
     }
     return true;
   }
@@ -114,17 +124,28 @@ export class FederationOutboundQueue {
   dispose(error?: Error): void {
     if (this.closed) return;
     this.closed = true;
-    const remaining = [...this.queue];
-    this.queue.clear();
+    let entry = this.head;
+    this.head = this.tail = undefined;
+    this.count = 0;
     this.byId.clear();
     if (!error) return;
-    for (const entry of remaining) {
+    while (entry) {
       entry.callbacks?.onSendError?.(error);
+      entry = entry.next;
     }
   }
 
+  private unlink(entry: QueueEntry): void {
+    if (entry.previous) entry.previous.next = entry.next;
+    else this.head = entry.next;
+    if (entry.next) entry.next.previous = entry.previous;
+    else this.tail = entry.previous;
+    entry.previous = entry.next = undefined;
+    this.count--;
+  }
+
   private removeEntry(entry: QueueEntry): void {
-    this.queue.delete(entry);
+    this.unlink(entry);
     const bucket = this.byId.get(entry.envelope.id);
     if (bucket) {
       bucket.delete(entry);
@@ -135,17 +156,14 @@ export class FederationOutboundQueue {
   }
 
   private scheduleDrain(): void {
-    if (this.draining || this.closed || this.queue.size === 0) return;
+    if (this.draining || this.closed || !this.head) return;
     this.draining = true;
     void this.drain();
   }
 
   private async drain(): Promise<void> {
-    // Keep a live cursor across capacity waits. New sends append in FIFO
-    // order and cancellation removes entries before the cursor reaches them.
-    const entries = this.queue.values();
     try {
-      while (!this.closed && this.queue.size > 0) {
+      while (!this.closed && this.head) {
         if (this.socket.readyState !== WEBSOCKET_OPEN) {
           this.dispose(new Error("Federation connection closed while sending."));
           return;
@@ -154,8 +172,7 @@ export class FederationOutboundQueue {
           await this.waitForCapacity();
           continue;
         }
-        const entry = entries.next().value;
-        if (!entry) break;
+        const entry = this.head;
         this.removeEntry(entry);
         let finalized: FederationProtocolEnvelope | undefined = entry.envelope;
         try {
@@ -173,7 +190,7 @@ export class FederationOutboundQueue {
       }
     } finally {
       this.draining = false;
-      if (!this.closed && this.queue.size > 0) {
+      if (!this.closed && this.head) {
         this.scheduleDrain();
       }
     }
