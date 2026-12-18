@@ -97,8 +97,8 @@ it("counts successful Lane 4 and Lane 5 writes and excludes rejected writes", as
   const interrupted = client.sendStream({ ...frame, lane: 4 });
   client.close();
   await expect(interrupted).rejects.toThrow("interrupted");
-  expect(snapshotPwf3Telemetry().sentBytes).toEqual({ lane4: 64, blob_chunk: 64 });
-  expect(snapshotPwf3Telemetry().emissions).toEqual({ lane4: 1, blob_chunk: 1 });
+  expect(snapshotPwf3Telemetry().sentBytes).toEqual({ lane4: 64, lane5: 64 });
+  expect(snapshotPwf3Telemetry().emissions).toEqual({ lane4: 1, lane5: 1 });
 });
 
 it("distinguishes a first-hop relay from a local delivery before the router increments hopCount", () => {
@@ -220,4 +220,42 @@ it("measures the final encoded budget when queue time shrinks the CBOR integer",
   complete();
   expect(snapshotPwf3Telemetry().sentBytes["collection.read"])
     .toBe(16 + encodeCbor(tuple("collection.read", 200, directory, undefined, tuple(route.destination, route.path, 1))).length);
+});
+
+function observe() {
+  let frames!: FrameObserver;
+  const session = { peer: "owner", observeFrames(observer: FrameObserver) { frames = observer; } } as Session;
+  observePwf3Session(session);
+  return { frames, session };
+}
+
+it("accounts for bulk frames independently of embedded federation traffic", () => {
+  const { frames } = observe();
+  for (const [type, bytes] of [[1, 64], [2, 512], [2, 128], [4, 24]] as const) {
+    frames.sent(5, type, bytes);
+    frames.received(5, 3, 24);
+  }
+  expect(snapshotPwf3Telemetry()).toMatchObject({
+    emissions: { lane5: 1 }, sentBytes: { lane5: 728 }, receivedBytes: { lane5: 96 },
+  });
+  const { emissions, innerMethods } = snapshotPwf3Telemetry();
+  expect(emissions).toEqual({ lane5: 1 });
+  expect(innerMethods).toEqual({});
+});
+
+it("counts a serialized chunk once on send, even when split across bulk frames", () => {
+  const { session, frames } = observe();
+  frames.sent(5, 1, 64);
+  frames.sent(5, 2, 128);
+  frames.sent(5, 2, 32);
+  const chunk = {
+    kind: "blob_chunk", id: "id", sourceInstanceId: "viewer", targetInstanceId: "owner",
+    createdAt: 1, protocolVersion: 2, transferId: "transfer", chunkIndex: 0, chunkCount: 1,
+    totalSize: 1, sha256: "0".repeat(64), name: "file", inputType: "localFile", data: Uint8Array.of(0),
+  } as const;
+  recordEnvelopeMethod(session, chunk, "sent");
+  recordEnvelopeMethod(session, chunk, "received", "owner");
+  expect(snapshotPwf3Telemetry().emissions).toEqual({ lane5: 1, blob_chunk: 1 });
+  frames.sent(2, 1, 50, "federation.envelope");
+  expect(snapshotPwf3Telemetry().emissions["federation.envelope"]).toBe(1);
 });

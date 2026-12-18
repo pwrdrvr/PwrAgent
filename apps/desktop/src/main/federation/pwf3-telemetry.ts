@@ -53,6 +53,9 @@ export function recordEnvelopeMethod(session: Session, envelope: FederationProto
   const routed = !!envelope.hopCount
     || (destination !== undefined && envelope.targetInstanceId !== undefined && envelope.targetInstanceId !== destination)
     || (direction === "received" && envelope.sourceInstanceId !== session.peer);
+  // The bulk lane also carries native resources. Only EnvelopeLink knows
+  // that a completed transfer contained a serialized legacy chunk.
+  if (direction === "sent" && envelope.kind === "blob_chunk") add(counts.emissions, "blob_chunk");
   const inner = "method" in envelope ? envelope.method : envelope.kind;
   add(counts.innerMethods, [direction, routed ? "routed" : "direct", label(inner)].join("/"));
 }
@@ -68,13 +71,13 @@ const observer: FrameObserver = {
   },
   sent(lane, frameType, size, method) {
     if (lane !== 2 && lane !== 4 && lane !== 5) return;
-    const name = lane === 4 ? "lane4" : lane === 5 ? "blob_chunk" : label(method ?? "rpc");
+    const name = lane === 4 ? "lane4" : lane === 5 ? "lane5" : label(method ?? "rpc");
     add(counts.sentBytes, name, size);
     if (lane === 4 || frameType === 1) add(counts.emissions, name);
   },
   received(lane, frameType, size, error) {
     if (lane !== 2 && lane !== 4 && lane !== 5) return;
-    add(counts.receivedBytes, lane === 4 ? "lane4" : lane === 5 ? "blob_chunk" : "rpc", size);
+    add(counts.receivedBytes, lane === 4 ? "lane4" : lane === 5 ? "lane5" : "rpc", size);
     if (error !== undefined) add(counts.outcomes, String(error));
     else if (lane === 2 && frameType === 2) add(counts.outcomes, "ok");
   },
