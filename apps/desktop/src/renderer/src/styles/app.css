@@ -14227,6 +14227,18 @@ button.stack-display__thread,
   z-index: 145;
 }
 
+.transcript-message__inline-code[aria-description] code {
+  text-decoration: underline dotted var(--text-muted);
+  text-underline-offset: 3px;
+}
+
+.file-link-context-menu__notice {
+  max-width: 260px;
+  padding: 6px 10px;
+  white-space: normal;
+  color: var(--text-muted);
+}
+
 .file-link-context-menu {
   min-width: 210px;
 }
@@ -19606,6 +19618,101 @@ button.stack-display__thread,
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.federation-reach,
+.connect-grants,
+.connect-gateway {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  overflow-wrap: anywhere;
+}
+.federation-reach { font-size: 13px; }
+.federation-reach > strong { display: block; padding: 14px 18px; font-size: 14px; }
+.federation-reach__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  width: 100%;
+  padding: 12px 18px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.federation-reach__row strong { min-width: 150px; color: var(--text-primary); }
+.federation-reach__row:hover { background: var(--bg-panel-hover); }
+.federation-reach__row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.connect-grants { padding: 16px; line-height: 1.6; }
+ol.connect-grants { padding-left: 36px; margin: 0; }
+.connect-grants ul { padding-left: 18px; margin: 8px 0 0; color: var(--text-secondary); }
+.guided-setup__body .cloudflare-setup { padding: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+/* A run's status sits between the footer's back actions and its primary
+   action, the one place on every step that is always on screen. */
+.guided-setup__footer .guided-setup__status {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+}
+.guided-setup__footer .guided-setup__status .settings-pending { white-space: normal; line-height: 16px; }
+.connect-progress__error { display: block; margin-top: 4px; color: var(--danger-text); }
+.connect-zones {
+  display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.connect-zones__row {
+  padding: 10px 14px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.connect-zones__row:first-child { border-top: 0; }
+.connect-zones__row:hover:not(:disabled) { background: var(--bg-panel-hover); }
+.connect-zones__row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.connect-zones__row:disabled { color: var(--text-muted); cursor: default; }
+.cloudflare-setup__advanced { padding: 12px 0; border-top: 1px solid var(--border-subtle); }
+.cloudflare-setup__advanced summary { font-weight: var(--font-weight-medium); cursor: pointer; }
+.cloudflare-setup__advanced[open] > summary { margin-bottom: 14px; }
+.connect-host {
+  display: flex;
+  max-width: 520px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+.connect-host:focus-within { outline: 2px solid var(--accent); }
+.connect-host input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: var(--font-weight-medium) 13px var(--font-mono);
+  outline: none;
+}
+.connect-host__suffix {
+  padding: 8px 10px;
+  max-width: 60%;
+  overflow-wrap: anywhere;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font: var(--font-weight-medium) 13px var(--font-mono);
+}
+
 .cloudflare-setup {
   display: grid;
   gap: 16px;
@@ -19614,13 +19721,52 @@ button.stack-display__thread,
 }
 
 .cloudflare-setup p { margin: 0; color: var(--text-secondary); line-height: 1.5; }
+/* Rows and fields nested in Connect content line up with its text. Their
+   Settings-card insets and separators indented buttons past the paragraph
+   above them and drew a rule between a field and its own heading. */
+.cloudflare-setup .settings-button-row { padding: 0; }
+.cloudflare-setup .settings-field { padding-inline: 0; }
+.cloudflare-setup .settings-field--stacked { padding: 0; border-top: 0; }
+/* A lone button or link in a stack keeps its own width. */
+.cloudflare-setup > button,
+.connect-gateway > button { justify-self: start; }
+/* The saved gateway: one block per fact or action, never touching. */
+.cloudflare-setup__state.connect-gateway {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  font-size: 13px;
+}
+.connect-gateway .cloudflare-setup__endpoint { justify-content: flex-start; padding: 0; border: 0; }
+.connect-gateway__switch { align-items: center; }
+.connect-gateway__switch > span { color: var(--text-secondary); }
+/* Linked iPhones read as one list; the stack's gap goes around it, not between rows. */
+.connect-devices { display: grid; }
+.connect-devices > .cloudflare-setup__client { padding-block: 8px; }
+/* The QR takes focus when it appears; its ring hugs the code, not the column. */
+.connect-qr { justify-self: start; line-height: 0; }
+.connect-qr-paused {
+  display: grid;
+  place-items: center;
+  width: 216px;
+  height: 216px;
+  padding: 16px;
+  text-align: center;
+  background: var(--bg-panel);
+}
+.connect-check-summary { display: flex; align-items: center; min-height: 18px; }
 .cloudflare-setup__intro { max-width: 76ch; font-size: 14px; }
 .cloudflare-setup__help { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 .cloudflare-setup__help summary { cursor: pointer; color: var(--text-primary); }
+.cloudflare-setup__help[open] > :not(summary) { margin-top: 10px; }
 .cloudflare-setup__account,
 .cloudflare-setup__endpoint,
 .cloudflare-setup__client { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-block: 12px; border-bottom: 1px solid var(--border-subtle); }
-.cloudflare-setup__endpoint code { overflow-wrap: anywhere; }
+.cloudflare-setup__endpoint code,
+.cloudflare-setup .settings-copyvalue__value {
+  user-select: all;
+  overflow-wrap: anywhere;
+}
 .cloudflare-setup__hint,
 .cloudflare-setup small { font-size: 12px; color: var(--text-muted); }
 .cloudflare-setup__client small { display: block; margin-top: 4px; }
@@ -33958,6 +34104,45 @@ button.stack-display__thread,
   padding: 12px 18px 16px;
 }
 
+/* Managed local embeddings: the consent, progress and failure strip, the
+   lock reason, then the setup buttons. The group takes focus only while a
+   phase offers no button, so the keyboard keeps its place. */
+.settings-managed-embeddings__actions:focus {
+  outline: none;
+}
+
+.settings-managed-embeddings__actions:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.settings-managed-embeddings__strip {
+  display: grid;
+  gap: 8px;
+  padding: 12px 18px 16px;
+}
+
+.settings-managed-embeddings__strip .progress-strip {
+  max-width: none;
+}
+
+.settings-managed-embeddings__strip > .settings-row__error {
+  margin: 0;
+}
+
+/* The line under the Embedding model picker: a dot and what is in use now. */
+.settings-embeddings__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-managed-embeddings__actions > .settings-field__help {
+  margin: 0;
+  padding: 0 18px 16px;
+}
+
 /* `ReleaseNotesLink` wearing `.button` — the only surface where it does.
    It stands beside "Open changelog", which does the neighboring job, and
    all this rule adds is room for the trailing popout glyph. */
@@ -41786,7 +41971,56 @@ ul.transcript-message__list > li::marker {
   display: none;
 }
 
+.markdown-save-result {
+  display: grid;
+  max-width: min(300px, 65vw);
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.markdown-save-result [role="status"] {
+  overflow: hidden;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown-save-result--header {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  width: max-content;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.markdown-save-result--header button {
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.markdown-save-result--header button:is(:hover, :focus-visible) {
+  background: var(--bg-panel-hover);
+}
+
+.markdown-save-result--header button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .file-viewer-header__actions {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;

@@ -54,6 +54,7 @@ import {
 import { threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { LegacyParentResolver } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools.js";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getMainLogger } from "../log.js";
@@ -363,7 +364,7 @@ export function installThreadTodoRuntime(params: {
   /** The federation agent tools, which start threads on peers. */
   federation?: PwrAgentFederationHandler;
   /** The same tools sending one message origin, for a card's peer start. */
-  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin) => PwrAgentFederationHandler;
+  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin, program?: CyberAccessProgram) => PwrAgentFederationHandler;
   /** Plan cards for threads started on a peer. */
   peerPlans?: ThreadTodoPeerPlans;
   /** Registers `action.continueAfter` on threads started on this machine. */
@@ -953,7 +954,7 @@ export function createThreadTodoRunners(params: {
    * The federation tools with one message origin: a peer start then labels
    * its prompt as the card's. Without it the start carries the default origin.
    */
-  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin) => PwrAgentFederationHandler;
+  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin, program?: CyberAccessProgram) => PwrAgentFederationHandler;
   /**
    * This machine's Directories rows, whose origins find a card's project on
    * a peer that files it under another name.
@@ -1067,7 +1068,7 @@ export function createThreadTodoRunners(params: {
       });
     },
     startThread: async ({
-      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, plan,
+      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan,
     }) => {
       if (action.directorDestination && (!action.directorDestination.isLocal
         || !isLocalInstance?.(action.directorDestination.instanceId))) {
@@ -1086,6 +1087,10 @@ export function createThreadTodoRunners(params: {
       const validated = resolveThreadTodoModel(catalog, selected, undefined, { requireCatalog: action.backend !== undefined, backend: selected.backend });
       if (!validated.ok) throw new ThreadTodoError("invalid_arguments", validated.message);
       const chosen = { backend: selected.backend, model: validated.model, reasoningEffort: validated.reasoningEffort };
+      if (cyberAccessProgram && (chosen.backend !== "codex" || !modelSettings?.model || chosen.model !== modelSettings.model
+        || !modelCyberPrograms(catalog?.models?.find(option => option.id === chosen.model)).includes(cyberAccessProgram))) {
+        throw new ThreadTodoError("invalid_arguments", "The selected model no longer offers this Daybreak program.");
+      }
       const sameBackend = chosen.backend === sourceBackend;
       const inheritedSpeed = sameBackend ? source : undefined;
       // Use the same access derivation and catalog as the card.
@@ -1136,6 +1141,7 @@ export function createThreadTodoRunners(params: {
         ...optional("model", chosen.model),
         ...optional("reasoningEffort", chosen.reasoningEffort),
         ...speedSettings,
+        ...optional("cyberAccessProgram", cyberAccessProgram),
       };
       // Each run needs its own ID because the list retires ended starts.
       const startId = `thread-todo:${todo.id}:${randomUUID()}`;
@@ -1257,6 +1263,7 @@ export function createThreadTodoRunners(params: {
             workMode,
             environment,
             speed,
+            cyberAccessProgram,
             plan,
           }) => {
             if (!project) {
@@ -1368,7 +1375,10 @@ export function createThreadTodoRunners(params: {
             const messageOrigin: AppServerThreadMessageOrigin = remoteSource || action.directorDestination
               ? { kind: "agent", operatorApproved: true, threadTodo: todo }
               : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
-            const createThread = params.federationWithOrigin?.(messageOrigin) ?? federation;
+            if (cyberAccessProgram && !params.federationWithOrigin) {
+              throw new ThreadTodoError("invalid_arguments", "Operator-approved Daybreak dispatch is unavailable.");
+            }
+            const createThread = params.federationWithOrigin?.(messageOrigin, cyberAccessProgram) ?? federation;
             const peerBasePrompt = plannable ? withThreadTodoPlanNote(action.prompt) : action.prompt;
             const peerPrompt = willRegisterLocalContinueAfter && action.continueAfter
               ? `${peerBasePrompt.trimEnd()}\n\n${formatInitialContinueAfterPromptNote(action.continueAfter)}`

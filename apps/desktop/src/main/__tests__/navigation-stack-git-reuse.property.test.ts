@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import electronLog from "electron-log/node.js";
 import fc from "fast-check";
-import { afterEach, beforeAll, describe, expect, inject, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import {
@@ -30,6 +30,7 @@ import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { GitUserRefreshBudget } from "../git-info/read-cache";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import * as appState from "../state/app-state";
 import { StateDb } from "../state/state-db";
 import { StackReader, StackReadObservation } from "../stacks/stack-reader";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
@@ -167,6 +168,7 @@ async function createRealGitSidebarFixture(catalogCount: number) {
   const db = StateDb.open(path.join(stateDir, "state.db"), { profileName: profile });
   const overlayStore = new SqliteOverlayStore(db);
   mocks.profileStore = overlayStore;
+  const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
 
   let boundPr: PrSummary = {
     provider: "github.com",
@@ -392,11 +394,19 @@ async function createRealGitSidebarFixture(catalogCount: number) {
       userRefreshSpy.mockClear();
     },
     cleanup: async () => {
+      // Invalidate pending Git reads, but close the live indexes before the
+      // same event can schedule reconciliation against a closed database.
+      const event = vi.spyOn(LiveNavigationIndex.prototype, "event").mockImplementation(function (this: LiveNavigationIndex) {
+        this.close();
+      });
       emit("navigation/invalidated");
+      event.mockRestore();
+      await new Promise<void>(resolve => setImmediate(resolve));
       startGitSpy.mockRestore();
       userRefreshSpy.mockRestore();
       vi.mocked(getDesktopBackendRegistry).mockReset();
       mocks.profileStore = undefined;
+      stateDb.mockRestore();
       db.close();
       vi.unstubAllEnvs();
       restoreGit();
@@ -414,9 +424,24 @@ describe("desktop sidebar background stack Git reuse", () => {
     if (!mocks.windowsJobLauncher) throw new Error("The compiled Windows Git Job launcher fixture was not prepared");
   });
 
+  const warnings: unknown[] = [];
+  beforeEach(() => {
+    // Launches from earlier tests must not open this test's circuit.
+    const budget = new SidebarCheckoutLaunchBudget();
+    vi.spyOn(sidebarCheckoutLaunchBudget, "run").mockImplementation(budget.run.bind(budget));
+
+    // electron-log caches the first fixture's HOME after its directory is gone.
+    // Keep warnings observable even when the file transport is isolated.
+    warnings.length = 0;
+    vi.spyOn(electronLog.transports, "file").mockImplementation((message) => {
+      if (message.level === "warn" || message.level === "error") warnings.push(message.data);
+    });
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    expect(warnings).toEqual([]);
   });
 
   it("holds the launch allowance until a fast Windows Job target confirms startup", async () => {
@@ -508,10 +533,9 @@ describe("desktop sidebar background stack Git reuse", () => {
       await vi.advanceTimersByTimeAsync(4_000);
       await Promise.all(ahead);
       expect((await outcome)[0]).toMatchObject({ status: "fulfilled", value: { cwd: fixture.boundWorktree } });
-      const warn = vi.spyOn(electronLog.transports, "file").mockImplementation(() => {});
       await vi.advanceTimersByTimeAsync(30_000);
       expect(observation.demand.signal?.aborted).toBe(true);
-      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ data: ["sidebar stack refresh stalled", { backend: "all" }] }));
+      expect(warnings.splice(0)).toEqual([["sidebar stack refresh stalled", { backend: "all" }]]);
     } finally {
       release.resolve();
       vi.useRealTimers();

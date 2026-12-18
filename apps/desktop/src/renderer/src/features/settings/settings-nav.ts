@@ -156,10 +156,10 @@ export const SETTINGS_NAV_GROUPS: ReadonlySet<SettingsSection> = new Set<Setting
  * that sometimes goes nowhere reads as broken.
  */
 export const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string }> = [
-  { sub: "connect", label: "PwrAgent Connect" },
   { sub: "pairing", label: "Pairing" },
-  { sub: "configuration", label: "Configuration" },
+  { sub: "connect", label: "PwrAgent Connect" },
   { sub: "tailscale", label: "Tailscale" },
+  { sub: "configuration", label: "Configuration" },
   { sub: "capabilities", label: "Capabilities" },
   { sub: "resource-checkouts", label: "Resource checkouts" },
   { sub: "encryption", label: "Encryption" },
@@ -167,7 +167,6 @@ export const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string
   { sub: "instances", label: "Instances" },
   { sub: "outpost-proxies", label: "Outpost Proxies" },
   { sub: "activity", label: "Activity" },
-  { sub: "cloudflare", label: "Cloudflare Access" },
 ];
 
 /** Git pane sub-routes. These are `SettingsSection` `sectionId` slugs, so

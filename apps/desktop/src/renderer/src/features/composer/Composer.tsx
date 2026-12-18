@@ -70,6 +70,7 @@ import {
   EXPLICIT_REVIEW_PULL_REQUEST_URL,
   describeAttachedPullRequestLocalSync,
   findCheckedOutPullRequest,
+  indexReviewWorkspacePullRequests,
   normalizePullRequestUrl,
   orderPullRequestSet,
   PULL_REQUEST_SET_MAX,
@@ -77,6 +78,7 @@ import {
   pullRequestSetLabel,
   reviewThreadForWorkspace,
   reviewWorkspacePullRequests,
+  type ReviewWorkspacePullRequestIndex,
 } from "../../../../shared/pull-request-review";
 import { hydrateComposerDraft } from "./composer-draft-hydration";
 import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
@@ -1588,6 +1590,7 @@ function reviewPullRequestsFor(params: {
   cwd?: string;
   directory?: NavigationDirectorySummary;
   thread?: NavigationThreadSummary;
+  index?: ReviewWorkspacePullRequestIndex;
 }): {
   candidates: PrSummary[];
   checkedOut?: PrSummary;
@@ -6646,6 +6649,7 @@ function useComposerController(props: ComposerProps) {
   // Directory rows describe this window's instance. A pinned peer thread's
   // checkouts live on the peer, so local rows cannot stand in for them.
   const reviewThreadFederationTarget = props.thread?.federation?.ref.target;
+  const reviewPrIndex = useMemo(() => indexReviewWorkspacePullRequests(props.thread), [props.thread]);
   const reviewDirectoriesShareThreadAuthority =
     reviewThreadFederationTarget?.scope === "remote"
       ? rendererFederationTarget?.scope === "remote"
@@ -6673,6 +6677,7 @@ function useComposerController(props: ComposerProps) {
           workspaceCwd: workspace.cwd,
         }),
         thread: props.thread,
+        index: reviewPrIndex,
       })) {
         coveredPullRequestUrls.add(pr.url);
       }
@@ -6690,6 +6695,7 @@ function useComposerController(props: ComposerProps) {
     props.directories,
     props.directory,
     props.thread,
+    reviewPrIndex,
     reviewDirectoriesShareThreadAuthority,
   ]);
   const reviewWorkspaceSelectionRequired = reviewWorkspaceOptions.length > 1;
@@ -6699,12 +6705,14 @@ function useComposerController(props: ComposerProps) {
         cwd: reviewConfig?.workspaceCwd ?? reviewWorkspaceOptions[0]?.cwd,
         directory: reviewDirectory,
         thread: props.thread,
+        index: reviewPrIndex,
       }),
     [
       reviewConfig?.workspaceCwd,
       reviewDirectory,
       reviewWorkspaceOptions,
       props.thread,
+      reviewPrIndex,
     ],
   );
   // PR selection spans the thread's attached repositories. Keep the matching
@@ -6719,7 +6727,7 @@ function useComposerController(props: ComposerProps) {
         workspaceCwd: workspace.cwd,
       });
       for (const pr of reviewPullRequestsFor({
-        cwd: workspace.cwd, directory, thread: props.thread,
+        cwd: workspace.cwd, directory, thread: props.thread, index: reviewPrIndex,
       }).candidates) {
         const option = options.get(pr.url);
         if (option) {
@@ -6730,7 +6738,7 @@ function useComposerController(props: ComposerProps) {
       }
     }
     return [...options.values()];
-  }, [reviewWorkspaceOptions, props.directories, props.directory, props.thread]);
+  }, [reviewWorkspaceOptions, props.directories, props.directory, props.thread, reviewPrIndex]);
   // The list follows the chosen project. Before one is chosen it spans every
   // project, and choosing a PR chooses its project.
   const reviewPullRequestOptionsForWorkspace = (

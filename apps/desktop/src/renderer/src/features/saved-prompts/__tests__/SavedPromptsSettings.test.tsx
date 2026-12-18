@@ -182,7 +182,9 @@ describe("Settings › Saved Prompts", () => {
       prompt("merge-judge", { projectPath: "/src/app" }),
       prompt("merge-verify"),
     ]);
-    const stock = await screen.findByRole("region", { name: "Stock prompts" });
+    const stock = screen.getByRole("region", { name: "Stock prompts" });
+    // Stock previews render before the personal list determines overrides.
+    expect(await within(stock).findByRole("button", { name: "Edit your /merge-verify" })).toBeInTheDocument();
     for (const each of factoryPrompts) {
       expect(within(stock).getByRole("button", { name: `Preview stock /${each.name}` })).toBeInTheDocument();
     }
@@ -191,7 +193,6 @@ describe("Settings › Saved Prompts", () => {
     expect(within(stock).getByRole("button", { name: "Customize /merge-judge" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit /merge-judge" })).toBeInTheDocument();
     // A global personal prompt is the stock row's override, listed once.
-    expect(within(stock).getByRole("button", { name: "Edit your /merge-verify" })).toBeInTheDocument();
     expect(within(stock).getByRole("button", { name: "Restore stock /merge-verify" })).toBeInTheDocument();
     expect(within(stock).getAllByText("Customized")).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Edit /merge-verify" })).not.toBeInTheDocument();

@@ -62,6 +62,7 @@ import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
+  useFocusSettingsSection,
   ToggleField,
   settingsChipClassName,
   type SettingsChipTone,
@@ -93,7 +94,29 @@ type FederationSettingsProps = {
   onOpenInvites?: () => void;
 };
 
+function FederationReach() {
+  const focus = useFocusSettingsSection();
+  return <div className="federation-reach">
+    <strong>How others reach this computer</strong>
+    {[
+      ["pairing", "Pairing", "Use a short code or a full invite"],
+      ["connect", "PwrAgent Connect", "Connect an iPhone or computer through Cloudflare"],
+      ["tailscale", "Tailscale", "Connect directly over your tailnet"],
+    ].map(([id, name, description]) =>
+      <button className="federation-reach__row" type="button" key={id} onClick={() => focus?.(id)}>
+        <strong>{name}</strong><span>{description}</span>
+      </button>)}
+  </div>;
+}
+
+function ShowConnectCode({ className }: { className: string }) {
+  const focus = useFocusSettingsSection();
+  return <button type="button" className={className} onClick={() => focus?.("connect")}>Show code</button>;
+}
+
 export function FederationSettings(props: FederationSettingsProps) {
+  const pairPhone = useRef<(() => void) | null>(null);
+  const [edgePolicyRevision, setEdgePolicyRevision] = useState(0);
   const [health, setHealth] = useState<FederationHealthStatus>();
   const [diagnosticEvents, setDiagnosticEvents] = useState<
     FederationDiagnosticEvent[]
@@ -476,6 +499,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       .then(async () => {
         setConfirmingForget(false);
         setForgetPinImpact(undefined);
+        setEdgePolicyRevision(revision => revision + 1);
         await props.onSettingsChanged();
         await loadHealth();
       })
@@ -571,6 +595,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         onWriteConfig: props.onWriteConfig,
       });
       edgePolicy.discard();
+      setEdgePolicyRevision(revision => revision + 1);
       await props.onSettingsChanged();
       await loadHealth();
       return true;
@@ -683,6 +708,7 @@ export function FederationSettings(props: FederationSettingsProps) {
     : undefined;
   const isUnpairedClient =
     federation.mode.value === "client" && !effectiveHealth.clientEnrollment;
+  const pairingButtonClass = isUnpairedClient ? "button button--secondary" : "button button--primary";
   const savedGatewayMode =
     federation.mode.value === "gateway" || federation.mode.value === "dual";
   const savedDirectRoute =
@@ -722,7 +748,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           : "Turns on dual mode so this computer can accept connections too.";
 
   const effectiveFocusSectionId =
-    props.focusSectionId === "invites" ? "pairing" : props.focusSectionId;
+    props.focusSectionId === "invites" ? "pairing" : props.focusSectionId === "cloudflare" ? "connect" : props.focusSectionId;
 
   const generatedInviteExpiryLabel = generatedInviteExpiresAt
     ? new Date(generatedInviteExpiresAt).toLocaleTimeString([], {
@@ -740,7 +766,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       <SettingsPanelHead
         eyebrow="Federation"
         title="Instance Federation"
-        help="Remote instance connectivity, sanitized peer status, and gateway diagnostics."
+        help="Connect this computer with your other computers and your iPhone."
         action={
           <button
             className="button button--secondary"
@@ -765,7 +791,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         <p className="settings-row__error">{actionError}</p>
       ) : null}
 
-      <ConnectSetup api={props.desktopApi} />
+      <FederationReach />
       <SettingsSection
         sectionId="pairing"
         eyebrow="Connect computers"
@@ -782,31 +808,31 @@ export function FederationSettings(props: FederationSettingsProps) {
             control={
               <div className="pairing-task">
                 <div className="settings-button-row">
-                  <button
-                    className={
-                      isUnpairedClient
-                        ? "button button--secondary"
-                        : "button button--primary"
-                    }
-                    type="button"
-                    disabled={!launchGuidedSetup}
-                    onClick={() =>
-                      launchGuidedSetup?.({
+                  {activePairingCodeOpen && pairingSession.connectEndpoint ? (
+                    <ShowConnectCode className={pairingButtonClass} />
+                  ) : (
+                    <button
+                      className={pairingButtonClass}
+                      type="button"
+                      disabled={!launchGuidedSetup}
+                      onClick={() => launchGuidedSetup?.({
                         flow: "federation-pair-host",
                         startAt: activePairingCodeOpen ? "code" : undefined,
-                      })
-                    }
-                  >
-                    {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
-                  </button>
+                      })}
+                    >
+                      {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
+                    </button>
+                  )}
                   {activePairingCodeOpen ? (
                     <button
                       className="button button--ghost"
                       type="button"
                       onClick={() => {
                         void props.desktopApi
-                          ?.cancelFederationPairing?.({})
-                          .then(() => setPairingSession(null))
+                          ?.cancelFederationPairing?.({ sessionId: pairingSession.id })
+                          .then(({ cancelled }) => {
+                            if (cancelled) setPairingSession(current => current?.id === pairingSession.id ? null : current);
+                          })
                           .catch((err: unknown) =>
                             setActionError(
                               err instanceof Error ? err.message : String(err),
@@ -1011,6 +1037,270 @@ export function FederationSettings(props: FederationSettingsProps) {
           </div>
         ) : null}
       </SettingsSection>
+
+      {/* One Cloudflare section: the guided setup, with the manual credential
+          form folded inside it for endpoints configured by hand. Two sibling
+          sections both titled "Cloudflare" read as a duplicate. */}
+      <CloudflareSetup
+        pairingSession={pairingSession}
+        edgePolicyRevision={edgePolicyRevision}
+        phones={(enabled, checking) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} pairRef={pairPhone} />}
+        onPair={() => pairPhone.current?.()}
+        api={props.desktopApi}
+        // The saved listener, not the form's unsaved edits: Create writes
+        // exactly these, and a settings refresh would silently revert an
+        // unsaved port between reading it here and creating the endpoint.
+        listenHost={props.snapshot.federation.listenHost.value}
+        listenPort={String(props.snapshot.federation.listenPort.value)}
+        mode={props.snapshot.federation.mode.value}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+        manualConfigured={
+          federation.cloudflareMtlsEnabled.value
+          || federation.cloudflareAccessServiceAuthEnabled.value
+          || federation.cloudflareAccessOAuthEnabled.value
+        }
+        manual={
+          <div className="settings-fields">
+            <SettingsField
+              layout="stacked"
+              label="Cloudflare endpoint"
+              sub="The one endpoint fronted by Cloudflare. Access tokens and client certificates are sent only to this host, because they travel in the WebSocket upgrade before the gateway's pinned keys are verified."
+              control={
+                <input
+                  className="settings-input"
+                  aria-label="Cloudflare endpoint"
+                  value={cloudflareEndpoint}
+                  placeholder="wss://federation.example.com"
+                  disabled={props.saving}
+                  onChange={(event) => setCloudflareEndpoint(event.target.value)}
+                />
+              }
+            />
+            <SettingsField
+              layout="trailing"
+              label="mTLS"
+              sub="Cloudflare edge certificate gate."
+              control={
+                <SettingsSwitch
+                  label="mTLS"
+                  checked={cloudflareMtlsEnabled}
+                  onChange={setCloudflareMtlsEnabled}
+                />
+              }
+            />
+            <SettingsField
+              layout="stacked"
+              label="Client certificate"
+              sub="PEM certificate."
+              control={
+                <EdgePolicySecret
+                  label="Client certificate"
+                  multiline
+                  state={props.snapshot.federation.cloudflareClientCertificate}
+                  value={cloudflareClientCertificate}
+                  onChange={setCloudflareClientCertificate}
+                />
+              }
+            />
+            <SettingsField
+              layout="stacked"
+              label="Client private key"
+              sub="PEM private key."
+              control={
+                <EdgePolicySecret
+                  label="Client private key"
+                  multiline
+                  state={props.snapshot.federation.cloudflareClientPrivateKey}
+                  value={cloudflareClientPrivateKey}
+                  onChange={setCloudflareClientPrivateKey}
+                />
+              }
+            />
+            <SettingsField
+              layout="trailing"
+              label="Access service auth"
+              sub="Cloudflare Access service-token gate."
+              control={
+                <SettingsSwitch
+                  label="Access service auth"
+                  checked={cloudflareAccessServiceAuthEnabled}
+                  onChange={setCloudflareAccessServiceAuthEnabled}
+                />
+              }
+            />
+            <SettingsField
+              layout="stacked"
+              label="Access client ID"
+              sub="From a Cloudflare Access service token."
+              control={
+                <EdgePolicySecret
+                  label="Access client ID"
+                  state={props.snapshot.federation.cloudflareAccessClientId}
+                  value={cloudflareAccessClientId}
+                  onChange={setCloudflareAccessClientId}
+                />
+              }
+            />
+            <SettingsField
+              layout="stacked"
+              label="Access client secret"
+              sub="From the same service token."
+              control={
+                <EdgePolicySecret
+                  label="Access client secret"
+                  state={props.snapshot.federation.cloudflareAccessClientSecret}
+                  value={cloudflareAccessClientSecret}
+                  onChange={setCloudflareAccessClientSecret}
+                />
+              }
+            />
+            <SettingsField
+              layout="trailing"
+              label="Access sign-in"
+              sub="Cloudflare Access sign-in (Managed OAuth). Sign in from the Connect this client steps above."
+              control={
+                <SettingsSwitch
+                  label="Access sign-in"
+                  checked={cloudflareAccessOAuthEnabled}
+                  onChange={setCloudflareAccessOAuthEnabled}
+                />
+              }
+            />
+            <div className="settings-button-row">
+              <button
+                className="button button--secondary"
+                type="button"
+                disabled={props.saving}
+                onClick={() => void saveEdgePolicy()}
+              >
+                Save edge policy
+              </button>
+              {clearCredentials.confirming ? (
+                <>
+                  <button
+                    aria-label="Clear Cloudflare credentials now"
+                    className="button button--secondary"
+                    type="button"
+                    disabled={props.saving}
+                    onClick={() => {
+                      clearCredentials.cancel();
+                      setActionError(undefined);
+                      void Promise.all([
+                        props.onClearSecret(
+                          "federationCloudflareClientCertificate",
+                        ),
+                        props.onClearSecret(
+                          "federationCloudflareClientPrivateKey",
+                        ),
+                        props.onClearSecret("federationCloudflareAccessClientId"),
+                        props.onClearSecret(
+                          "federationCloudflareAccessClientSecret",
+                        ),
+                      ])
+                        .then(async (cleared) => {
+                          if (cleared.some((result) => !result)) {
+                            throw new Error(
+                              "One or more Cloudflare credentials could not be cleared.",
+                            );
+                          }
+                          const written = await props.onWriteConfig({
+                            federation: {
+                              cloudflareEndpoint: "",
+                              cloudflareMtlsEnabled: false,
+                              cloudflareAccessServiceAuthEnabled: false,
+                              cloudflareAccessOAuthEnabled: false,
+                            },
+                          });
+                          if (!written) {
+                            throw new Error(
+                              "Cloudflare edge policy could not be updated.",
+                            );
+                          }
+                          edgePolicy.discard(
+                            "cloudflareEndpoint",
+                            "cloudflareMtlsEnabled",
+                            "cloudflareAccessServiceAuthEnabled",
+                            "cloudflareAccessOAuthEnabled",
+                          );
+                          await props.onSettingsChanged();
+                          await loadHealth();
+                        })
+                        .catch((err: unknown) =>
+                          setActionError(
+                            err instanceof Error ? err.message : String(err),
+                          ),
+                        );
+                    }}
+                  >
+                    Clear credentials
+                  </button>
+                  <button
+                    ref={clearCredentials.keepRef}
+                    aria-label="Keep Cloudflare credentials"
+                    className="button button--ghost"
+                    type="button"
+                    onClick={clearCredentials.keep}
+                  >
+                    Keep
+                  </button>
+                </>
+              ) : (
+                <button
+                  ref={clearCredentials.removeRef}
+                  className="button button--ghost"
+                  type="button"
+                  disabled={props.saving}
+                  onClick={clearCredentials.ask}
+                >
+                  Clear credentials
+                </button>
+              )}
+              {/* In the row, which wraps it under the buttons it asks about. */}
+              {clearCredentials.confirming ? (
+                <SecretStatusLine
+                  announce
+                  view={{
+                    tone: "draft",
+                    status: "Remove the saved Cloudflare credentials and turn the edge policy off? You would have to paste them again.",
+                  }}
+                />
+              ) : null}
+            </div>
+          </div>
+        }
+      />
+
+      <FederationTailscaleSection
+        desktopApi={props.desktopApi}
+        mode={federation.mode.value}
+        listenHost={federation.listenHost.value}
+        listenPort={federation.listenPort.value}
+        gatewayEndpoints={federation.gatewayEndpoints.value}
+        gatewayEndpointStatuses={gatewayEndpointStatuses}
+        activeConnections={effectiveHealth.activeConnections}
+        peers={effectiveHealth.peers}
+        listenUrl={effectiveHealth.listenUrl}
+        cloudflareEndpoint={federation.cloudflareEndpoint.value}
+        advertisedEndpoints={federation.advertisedEndpoints.value}
+        saving={props.saving}
+        refreshNonce={refreshNonce}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+        onOpenInvites={props.onOpenInvites}
+        onListenerWritten={() => configuration.discard("listenHost")}
+        onAdvertisedEndpointsWritten={() =>
+          configuration.discard("advertisedEndpointsText")
+        }
+        onPublicUrlChanged={() => configuration.discard("publicUrl")}
+        onStatusLoaded={(nextStatus, preview) => {
+          setTailscaleStatus(nextStatus);
+          if (preview?.hasPreview) {
+            setAdvertisedEndpointsPreview(preview.endpoints);
+          }
+        }}
+        focusModeField={focusModeField}
+      />
 
       <SettingsSection
         sectionId="configuration"
@@ -1364,37 +1654,6 @@ export function FederationSettings(props: FederationSettingsProps) {
           ) : null}
         </div>
       </SettingsSection>
-
-      <FederationTailscaleSection
-        desktopApi={props.desktopApi}
-        mode={federation.mode.value}
-        listenHost={federation.listenHost.value}
-        listenPort={federation.listenPort.value}
-        gatewayEndpoints={federation.gatewayEndpoints.value}
-        gatewayEndpointStatuses={gatewayEndpointStatuses}
-        activeConnections={effectiveHealth.activeConnections}
-        peers={effectiveHealth.peers}
-        listenUrl={effectiveHealth.listenUrl}
-        cloudflareEndpoint={federation.cloudflareEndpoint.value}
-        advertisedEndpoints={federation.advertisedEndpoints.value}
-        saving={props.saving}
-        refreshNonce={refreshNonce}
-        onWriteConfig={props.onWriteConfig}
-        onSettingsChanged={props.onSettingsChanged}
-        onOpenInvites={props.onOpenInvites}
-        onListenerWritten={() => configuration.discard("listenHost")}
-        onAdvertisedEndpointsWritten={() =>
-          configuration.discard("advertisedEndpointsText")
-        }
-        onPublicUrlChanged={() => configuration.discard("publicUrl")}
-        onStatusLoaded={(nextStatus, preview) => {
-          setTailscaleStatus(nextStatus);
-          if (preview?.hasPreview) {
-            setAdvertisedEndpointsPreview(preview.endpoints);
-          }
-        }}
-        focusModeField={focusModeField}
-      />
 
       <FederationCapabilities
         desktopApi={props.desktopApi}
@@ -2020,234 +2279,6 @@ export function FederationSettings(props: FederationSettingsProps) {
         )}
       </SettingsSection>
 
-      {/* One Cloudflare section: the guided setup, with the manual credential
-          form folded inside it for endpoints configured by hand. Two sibling
-          sections both titled "Cloudflare" read as a duplicate. */}
-      <CloudflareSetup
-        api={props.desktopApi}
-        // The saved listener, not the form's unsaved edits: Create writes
-        // exactly these, and a settings refresh would silently revert an
-        // unsaved port between reading it here and creating the endpoint.
-        listenHost={props.snapshot.federation.listenHost.value}
-        listenPort={String(props.snapshot.federation.listenPort.value)}
-        mode={props.snapshot.federation.mode.value}
-        onWriteConfig={props.onWriteConfig}
-        onSettingsChanged={props.onSettingsChanged}
-        manualConfigured={
-          federation.cloudflareMtlsEnabled.value
-          || federation.cloudflareAccessServiceAuthEnabled.value
-          || federation.cloudflareAccessOAuthEnabled.value
-        }
-        manual={
-          <div className="settings-fields">
-            <SettingsField
-              layout="stacked"
-              label="Cloudflare endpoint"
-              sub="The one endpoint fronted by Cloudflare. Access tokens and client certificates are sent only to this host, because they travel in the WebSocket upgrade before the gateway's pinned keys are verified."
-              control={
-                <input
-                  className="settings-input"
-                  aria-label="Cloudflare endpoint"
-                  value={cloudflareEndpoint}
-                  placeholder="wss://federation.example.com"
-                  disabled={props.saving}
-                  onChange={(event) => setCloudflareEndpoint(event.target.value)}
-                />
-              }
-            />
-            <SettingsField
-              layout="trailing"
-              label="mTLS"
-              sub="Cloudflare edge certificate gate."
-              control={
-                <SettingsSwitch
-                  label="mTLS"
-                  checked={cloudflareMtlsEnabled}
-                  onChange={setCloudflareMtlsEnabled}
-                />
-              }
-            />
-            <SettingsField
-              layout="stacked"
-              label="Client certificate"
-              sub="PEM certificate."
-              control={
-                <EdgePolicySecret
-                  label="Client certificate"
-                  multiline
-                  state={props.snapshot.federation.cloudflareClientCertificate}
-                  value={cloudflareClientCertificate}
-                  onChange={setCloudflareClientCertificate}
-                />
-              }
-            />
-            <SettingsField
-              layout="stacked"
-              label="Client private key"
-              sub="PEM private key."
-              control={
-                <EdgePolicySecret
-                  label="Client private key"
-                  multiline
-                  state={props.snapshot.federation.cloudflareClientPrivateKey}
-                  value={cloudflareClientPrivateKey}
-                  onChange={setCloudflareClientPrivateKey}
-                />
-              }
-            />
-            <SettingsField
-              layout="trailing"
-              label="Access service auth"
-              sub="Cloudflare Access service-token gate."
-              control={
-                <SettingsSwitch
-                  label="Access service auth"
-                  checked={cloudflareAccessServiceAuthEnabled}
-                  onChange={setCloudflareAccessServiceAuthEnabled}
-                />
-              }
-            />
-            <SettingsField
-              layout="stacked"
-              label="Access client ID"
-              sub="From a Cloudflare Access service token."
-              control={
-                <EdgePolicySecret
-                  label="Access client ID"
-                  state={props.snapshot.federation.cloudflareAccessClientId}
-                  value={cloudflareAccessClientId}
-                  onChange={setCloudflareAccessClientId}
-                />
-              }
-            />
-            <SettingsField
-              layout="stacked"
-              label="Access client secret"
-              sub="From the same service token."
-              control={
-                <EdgePolicySecret
-                  label="Access client secret"
-                  state={props.snapshot.federation.cloudflareAccessClientSecret}
-                  value={cloudflareAccessClientSecret}
-                  onChange={setCloudflareAccessClientSecret}
-                />
-              }
-            />
-            <SettingsField
-              layout="trailing"
-              label="Access sign-in"
-              sub="Cloudflare Access sign-in (Managed OAuth). Sign in from the Connect this client steps above."
-              control={
-                <SettingsSwitch
-                  label="Access sign-in"
-                  checked={cloudflareAccessOAuthEnabled}
-                  onChange={setCloudflareAccessOAuthEnabled}
-                />
-              }
-            />
-            <div className="settings-button-row">
-              <button
-                className="button button--secondary"
-                type="button"
-                disabled={props.saving}
-                onClick={() => void saveEdgePolicy()}
-              >
-                Save edge policy
-              </button>
-              {clearCredentials.confirming ? (
-                <>
-                  <button
-                    aria-label="Clear Cloudflare credentials now"
-                    className="button button--secondary"
-                    type="button"
-                    disabled={props.saving}
-                    onClick={() => {
-                      clearCredentials.cancel();
-                      setActionError(undefined);
-                      void Promise.all([
-                        props.onClearSecret(
-                          "federationCloudflareClientCertificate",
-                        ),
-                        props.onClearSecret(
-                          "federationCloudflareClientPrivateKey",
-                        ),
-                        props.onClearSecret("federationCloudflareAccessClientId"),
-                        props.onClearSecret(
-                          "federationCloudflareAccessClientSecret",
-                        ),
-                      ])
-                        .then(async (cleared) => {
-                          if (cleared.some((result) => !result)) {
-                            throw new Error(
-                              "One or more Cloudflare credentials could not be cleared.",
-                            );
-                          }
-                          const written = await props.onWriteConfig({
-                            federation: {
-                              cloudflareEndpoint: "",
-                              cloudflareMtlsEnabled: false,
-                              cloudflareAccessServiceAuthEnabled: false,
-                              cloudflareAccessOAuthEnabled: false,
-                            },
-                          });
-                          if (!written) {
-                            throw new Error(
-                              "Cloudflare edge policy could not be updated.",
-                            );
-                          }
-                          edgePolicy.discard(
-                            "cloudflareEndpoint",
-                            "cloudflareMtlsEnabled",
-                            "cloudflareAccessServiceAuthEnabled",
-                            "cloudflareAccessOAuthEnabled",
-                          );
-                          await props.onSettingsChanged();
-                          await loadHealth();
-                        })
-                        .catch((err: unknown) =>
-                          setActionError(
-                            err instanceof Error ? err.message : String(err),
-                          ),
-                        );
-                    }}
-                  >
-                    Clear credentials
-                  </button>
-                  <button
-                    ref={clearCredentials.keepRef}
-                    aria-label="Keep Cloudflare credentials"
-                    className="button button--ghost"
-                    type="button"
-                    onClick={clearCredentials.keep}
-                  >
-                    Keep
-                  </button>
-                </>
-              ) : (
-                <button
-                  ref={clearCredentials.removeRef}
-                  className="button button--ghost"
-                  type="button"
-                  disabled={props.saving}
-                  onClick={clearCredentials.ask}
-                >
-                  Clear credentials
-                </button>
-              )}
-              {/* In the row, which wraps it under the buttons it asks about. */}
-              {clearCredentials.confirming ? (
-                <SecretStatusLine
-                  announce
-                  view={{
-                    tone: "draft",
-                    status: "Remove the saved Cloudflare credentials and turn the edge policy off? You would have to paste them again.",
-                  }}
-                />
-              ) : null}
-            </div>
-          </div>
-        }
-      />
     </SettingsSectionStack>
   );
 }

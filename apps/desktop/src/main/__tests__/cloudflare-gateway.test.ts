@@ -24,6 +24,26 @@ function harness() {
 }
 
 describe("Cloudflare gateway ownership", () => {
+  it("starts the connector without resolving fresh DNS on startup, status or refresh until the deadline", async () => {
+    const h = harness();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      h.state.dnsCheckAfter = now + 120_000;
+      await h.gateway.start();
+      await h.gateway.status();
+      clock.mockReturnValue(now + 119_999);
+      await h.gateway.status(true);
+      expect(h.request).not.toHaveBeenCalled();
+      expect(h.connector.start).toHaveBeenCalledOnce();
+      clock.mockReturnValue(now + 120_000);
+      expect((await h.gateway.status()).state).toBe("connected");
+      expect(h.request).toHaveBeenCalledOnce();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("recognizes a working external tunnel without launching or stopping its service", async () => {
     const h = harness();
     await h.gateway.start();

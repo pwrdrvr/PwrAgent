@@ -217,6 +217,11 @@ export function useSettingsFieldReveal(
     // Inside a collapsed card or group now, so one is about to animate open.
     const opening = Boolean(element.closest("[inert]"));
     expandSettingsRevealScopes(scope);
+    // Native disclosures keep descendants mounted but unfocusable. Open
+    // every enclosing disclosure before measuring or focusing the field.
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      if (parent instanceof HTMLDetailsElement) parent.open = true;
+    }
     // Not cancelled on cleanup: opening the card re-renders this field, and
     // a claimed request has to finish or nothing reveals it.
     whenInteractive(element, () => {

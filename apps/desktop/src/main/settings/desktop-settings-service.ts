@@ -293,6 +293,7 @@ import {
   DEFAULT_GITHUB_ENTERPRISE_HOSTS,
   resolveDesktopConfigPath,
   userHomeWorktreesRoot,
+  type DesktopConfigWriteGuard,
   type DesktopSettingsConfig,
 } from "./desktop-config";
 import { DesktopConfigStore } from "./config-store/desktop-config-store";
@@ -3198,9 +3199,18 @@ export class DesktopSettingsService {
     }
   }
 
+  async activateManagedEmbeddings(expectedEmbeddings: ConfigDomainMap["models"]["embeddings"]): Promise<void> {
+    await this.writeConfigPatchUnheld(
+      { models: { embeddings: { provider: "local", managedLocal: true } } },
+      undefined,
+      { expectedEmbeddings },
+    );
+  }
+
   private async writeConfigPatchUnheld(
     patch: DesktopSettingsConfigPatch,
     discoveryPermit?: ProviderDiscoveryPermit,
+    guard?: DesktopConfigWriteGuard,
   ): Promise<ConfigUpdateResult<keyof ConfigDomainMap>> {
     if (patch.general?.hotCpuProfilingCaptureRules !== undefined) {
       assertHotCpuCaptureRules(patch.general.hotCpuProfilingCaptureRules);
@@ -3274,7 +3284,7 @@ export class DesktopSettingsService {
         throw new Error("Unlock Secure Storage before reassigning a proxy placeholder.");
       }
     }
-    const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS);
+    const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS, guard);
     if (patch.models?.codex?.providers !== undefined) {
       this.emitCodexModelProviderKeysChanged();
     }

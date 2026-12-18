@@ -9,6 +9,7 @@ import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connection
 import { pwrSuiteInstall, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import * as appState from "../state/app-state";
+import { MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS } from "../mcp-connections/mcp-connection-timeouts";
 import { McpConnectionBrokerDiscovery } from "../mcp-connections/mcp-connection-broker-discovery";
 import { PwrGitConnectionService } from "../mcp-connections/pwrgit-connection-service";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -1734,6 +1735,35 @@ describe("McpConnectionGatewayService", () => {
           undefined,
           expect.objectContaining({ timeout: expect.any(Number) }),
         );
+      });
+
+      it("reports access when a quick reply crosses the tool listing deadline", async () => {
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        try {
+          const close = vi.fn(async () => undefined);
+          const client = {
+            close,
+            listTools: vi.fn<ListTools>(async () => {
+              vi.advanceTimersByTime(MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS - 3);
+              return { tools };
+            }),
+            async callTool(_request: unknown, _schema: unknown, options: { timeout: number; signal?: AbortSignal }) {
+              const latency = 50;
+              vi.advanceTimersByTime(latency);
+              options.signal?.throwIfAborted();
+              if (options.timeout < latency) throw new Error("Request timed out");
+              return { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } };
+            },
+          };
+          const upstream = { close, connect: vi.fn(async () => ({ client, transport: { close } })) };
+          const { connection, service } = serviceWith({ upstream });
+
+          const inventory = await service.listConnectionTools({ connectionId: connection.id });
+
+          expect(inventory.access).toMatchObject({ state: "reported", source: accessReport.name });
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it("shows a reduced grant as reduced, never merged with the earlier answer", async () => {

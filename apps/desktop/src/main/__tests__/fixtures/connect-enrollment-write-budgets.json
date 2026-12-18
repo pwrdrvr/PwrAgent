@@ -1,0 +1,3 @@
+{
+  "connect-commit-lease": {"commits": 2, "note": "Acquire and release the profile claim for a Connect commit that rolls back", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2}
+}

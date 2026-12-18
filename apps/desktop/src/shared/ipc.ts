@@ -1011,6 +1011,7 @@ export const MESSAGING_SAVE_TELEGRAM_CONNECTION_CHANNEL = "messaging:save-telegr
 export const SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL =
   "settings:read-full-access-policy";
 export const SETTINGS_WRITE_CONFIG_CHANNEL = "settings:write-config";
+export const SETTINGS_MANAGED_EMBEDDINGS_CHANNEL = "settings:managed-embeddings";
 export const SETTINGS_REPLACE_SECRET_CHANNEL = "settings:replace-secret";
 export const SETTINGS_CLEAR_SECRET_CHANNEL = "settings:clear-secret";
 export const SETTINGS_API_KEY_CREATE_CHANNEL = "settings:api-key-create";
@@ -1062,6 +1063,8 @@ export const APPLICATIONS_READ_CHANNEL = "applications:read";
 export const APPLICATION_OPEN_CHANNEL = "application:open";
 export const PATH_OPEN_CHANNEL = "path:open";
 export const PATH_REVEAL_CHANNEL = "path:reveal";
+export const MARKDOWN_COPY_REVEAL_CHANNEL = "markdown-file:reveal-copy";
+export const MARKDOWN_COPY_SAVE_CHANNEL = "markdown-file:save-copy";
 export const MARKDOWN_FILE_READ_CHANNEL = "markdown-file:read";
 export const PLAN_SAVE_TO_WORKSPACE_CHANNEL = "plan:save-to-workspace";
 export const HTML_PREVIEW_ASSETS_READ_CHANNEL = "html-preview:assets:read";

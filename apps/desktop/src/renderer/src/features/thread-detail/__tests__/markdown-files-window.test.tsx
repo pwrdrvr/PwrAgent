@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReadMarkdownFileViewerSnapshotResponse } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -48,6 +48,7 @@ describe("MarkdownFilesWindow", () => {
         selectedPath: `/repo/PwrAgent/docs/${fileName}`,
       },
     };
+    const saveMarkdownCopy = vi.fn(async () => false as const);
     const readMarkdownFileViewerSnapshot = vi.fn(async () => snapshotResponse);
     const readMarkdownFile = vi.fn(async () => ({
       path: `/repo/PwrAgent/docs/${fileName}`,
@@ -58,6 +59,7 @@ describe("MarkdownFilesWindow", () => {
     (window as Window & { pwragent?: DesktopApi }).pwragent = {
       onMarkdownFileViewerSnapshotChanged: () => () => undefined,
       openApplication,
+      saveMarkdownCopy,
       readMarkdownFile,
       readMarkdownFileViewerSnapshot,
     };
@@ -73,9 +75,13 @@ describe("MarkdownFilesWindow", () => {
     // The folder is shown once, beside the name, and copies the full path.
     expect(screen.getByRole("button", { name: "/repo/PwrAgent/docs, copy path" })).toHaveTextContent("/repo/PwrAgent/docs");
     if (kind === "JSON") {
+      expect(screen.queryByRole("button", { name: /Save As/ })).toBeNull();
       expect(await screen.findByLabelText("JSON contents")).toHaveTextContent('"title": "Widget"');
     } else {
       expect(await screen.findByRole("heading", { name: "Plan" })).toBeInTheDocument();
+      await act(async () => { fireEvent.keyDown(window, { key: "s", metaKey: true }); });
+      expect(saveMarkdownCopy).toHaveBeenCalledWith({ name: fileName, content: (await readMarkdownFile.mock.results[0].value).content });
+      expect(readMarkdownFile).toHaveBeenCalledTimes(1);
     }
     await waitFor(() => {
       expect(readMarkdownFileViewerSnapshot).toHaveBeenCalledWith({
@@ -104,6 +110,66 @@ describe("MarkdownFilesWindow", () => {
         targetColumn: undefined,
       });
     });
+  });
+
+  it.each([false, true])("saves sidebar Markdown with only the required owner reads (remote: %s)", async (remote) => {
+    window.location.hash = "#files/codex%3Athread-1";
+    const thread = { backend: "codex" as const, threadId: "thread-1" };
+    const federationTarget = remote ? { scope: "remote" as const, instanceId: "owner" } : undefined;
+    const files = ["selected.md", "other.md", "denied.md"].map((label) => ({ label, path: `/repo/${label}` }));
+    const readMarkdownFile = vi.fn(async ({ path }: { path: string }) => path.endsWith("denied.md")
+      ? { path, error: "File pull disabled" }
+      : { path, content: `# ${path}\n` });
+    const saveMarkdownCopy = vi.fn<NonNullable<DesktopApi["saveMarkdownCopy"]>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce({ id: "receipt", name: "renamed.md" });
+    const revealSavedMarkdownCopy = vi.fn(async () => true);
+    const revealPath = vi.fn();
+    (window as Window & { pwragent?: DesktopApi }).pwragent = {
+      platform: "darwin",
+      readMarkdownFile,
+      saveMarkdownCopy,
+      revealSavedMarkdownCopy,
+      revealPath,
+      onMarkdownFileViewerSnapshotChanged: () => () => undefined,
+      readMarkdownFileViewerSnapshot: async () => ({
+        snapshot: {
+          context: { key: "codex:thread-1", title: "Files", thread, federationTarget },
+          selectedPath: files[0]!.path,
+          files,
+        },
+      }),
+    };
+    render(<MarkdownFilesWindow />);
+    const heading = await screen.findByRole("heading", { name: "/repo/selected.md" });
+    const list = screen.getByRole("complementary", { name: "Open files" });
+    async function saveRow(index: number) {
+      fireEvent.contextMenu(within(list).getAllByRole("button")[index]!);
+      const menu = await screen.findByRole("menu");
+      const action = within(menu).getByRole("menuitem", { name: "Save As…" });
+      await act(async () => { fireEvent.click(action); });
+    }
+    await saveRow(0);
+    expect(saveMarkdownCopy).toHaveBeenCalledWith({ name: "selected.md", content: "# /repo/selected.md\n" });
+    expect(readMarkdownFile).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    await saveRow(1);
+    expect(readMarkdownFile).toHaveBeenCalledTimes(2);
+    expect(readMarkdownFile).toHaveBeenLastCalledWith({
+      path: "/repo/other.md", thread, ...(remote ? { federationTarget } : {}),
+    });
+    expect(saveMarkdownCopy).toHaveBeenLastCalledWith({ name: "other.md", content: "# /repo/other.md\n" });
+    expect(screen.getByRole("status")).toHaveTextContent("Saved renamed.md");
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /Reveal saved copy in Finder/ })); });
+    expect(revealSavedMarkdownCopy).toHaveBeenCalledWith("receipt");
+    expect(revealPath).not.toHaveBeenCalled();
+
+    await saveRow(2);
+    expect(screen.getByRole("alert")).toHaveTextContent("File pull disabled");
+    expect(saveMarkdownCopy).toHaveBeenCalledTimes(2);
+    expect(heading).toBeInTheDocument();
   });
 
   it("lists project files relative to the project with either path separator", async () => {

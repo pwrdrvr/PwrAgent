@@ -155,7 +155,7 @@ it("projects only the origin kind of each message and the current title", async 
   } finally { f.close(); }
 });
 
-it("recovers a pre-Lite receipt and deduplicates the same reply after reconnect", async () => {
+it("recovers a pre-cutover receipt and deduplicates the same reply after reconnect", async () => {
   const { dbPath, tempDir } = createTempStateDb("connect-upgrade-");
   const db = StateDb.open(dbPath);
   const dispatch = vi.fn(async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }));

@@ -1,4 +1,5 @@
 import { promptSchema, type ScriptData } from "@pwragent/shared/scripts";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import type { AgentMcpTool } from "../agent-tools/agent-tool-router";
 import { scriptDecisionSchema } from "./script-tool-schema";
 
@@ -61,7 +62,18 @@ const outputs = new Map<string, [string, string]>([
 ]);
 
 function scriptDetail(tool: AgentMcpTool) {
-  const { name, description, inputSchema, annotations } = tool;
+  const { name, annotations } = tool;
+  let { description, inputSchema } = tool;
+  if (name === EMBEDDINGS_EMBED_TOOL) {
+    // The sandbox has no file grant. Only advertise the inline contract.
+    description = "Embed up to four inline texts using the owner's local provider.";
+    const fields = record(inputSchema.properties);
+    inputSchema = {
+      ...inputSchema,
+      properties: { purpose: fields.purpose, inputs: fields.inputs, expectedSpaceId: fields.expectedSpaceId },
+      required: ["purpose", "inputs"],
+    };
+  }
   const decision = name === "decisions_invoke";
   const [outputDescription, outputType] = outputs.get(name)
     ?? ["MCP structured content, or content items when no structured result is provided.", "unknown"];

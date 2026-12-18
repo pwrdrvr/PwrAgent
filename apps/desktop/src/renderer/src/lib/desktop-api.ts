@@ -702,6 +702,8 @@ import type {
   OpenPathRequest,
   OpenPathResponse,
   ReadMarkdownFileRequest,
+  SaveMarkdownCopyRequest,
+  SavedMarkdownCopy,
   ReadMarkdownFileResponse,
   ReadHtmlPreviewAssetsRequest,
   ReadHtmlPreviewAssetsResponse,
@@ -2058,6 +2060,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     provider: "github" | "gitlab";
     recheck?: boolean;
   }) => Promise<ForgeHostDiscoverySnapshot>;
+  managedEmbeddings?: (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ) => Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null>;
   readSettings?: (
     request?: ReadDesktopSettingsRequest
   ) => Promise<ReadDesktopSettingsResponse>;
@@ -2206,6 +2211,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   resolveTranscriptFiles?: (
     request: ResolveTranscriptFilesRequest
   ) => Promise<ResolveTranscriptFilesResponse>;
+  revealSavedMarkdownCopy?: (id: string) => Promise<boolean>;
+  saveMarkdownCopy?: (request: SaveMarkdownCopyRequest) => Promise<SavedMarkdownCopy | false>;
   readMarkdownFile?: (
     request: ReadMarkdownFileRequest
   ) => Promise<ReadMarkdownFileResponse>;

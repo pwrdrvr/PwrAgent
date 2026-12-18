@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { CodexSpeed } from "../codex-speed";
 import type { ProjectRepositoryIdentity } from "../federation-project-match";
 import type { FederationRemoteTarget, FederationTarget } from "./federation";
@@ -939,6 +940,10 @@ export type RunThreadTodoActionRequest = {
    * raising thread's on a same-provider start on the card's owner.
    */
   speed?: CodexSpeed;
+  /** Explicit operator choice for this start only. */
+  cyberAccessProgram?: Exclude<CyberAccessProgram, "standard">;
+  /** Viewer-local snapshot used to apply the native terminal receipt. */
+  reviewedCard?: ThreadTodo;
   /**
    * Run although some steps are unchecked. A run that succeeds marks the
    * card done, so it follows the same rule as resolving it.

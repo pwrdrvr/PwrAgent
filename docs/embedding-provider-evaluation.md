@@ -70,3 +70,54 @@ branch. Run the same labeled corpus against each embedding space independently.
 The implementation tests use fabricated provider responses. Live retrieval
 quality, inference latency, and peak runtime memory remain unmeasured until
 an operator opts in to model downloads or hosted requests.
+
+## Managed local setup on Apple Silicon
+
+The managed local setup downloads a pinned model and llama.cpp release only
+after an operator confirms in AI Providers → Embeddings. The owner verifies
+the archive, extracted runtime, and weights before activation, and starts the
+saved installation without a network request on subsequent launches. It
+waits for the child to bind an ephemeral loopback port, verifies that access
+requires the child key, and requests a synthetic vector of the pinned width
+before publishing the provider. For manual providers, configure the server
+address and model as before.
+
+The pins are Unsloth's 67,582,560-byte BGE Small English v1.5 F16 GGUF (MIT)
+and ggml-org's 17,775,148-byte llama.cpp b13435 arm64 macOS archive (MIT).
+The latter's upstream license is retained when extracted. No weights or
+runtime binaries are bundled in the desktop or Outpost builds.
+[Model and license](https://huggingface.co/unsloth/bge-small-en-v1.5-GGUF)
+and [runtime release](https://github.com/ggml-org/llama.cpp/releases/tag/b13435).
+
+The small local retrieval check uses 17 synthetic documents and 12 labeled
+queries spanning English memories, exact names, code symbols, and longer
+chunks. All queries have one labeled target. Rankings are cosine similarity
+only. The measurements use the pinned b13435 runtime on an Apple M5 Max with
+64 GB unified memory and two server threads. Launch time includes one
+successful embedding. The repeat launches are on the same host and may reuse
+OS caches. Warm throughput is the median of five passes of 12 short documents
+in batches of four. RSS is sampled process resident memory and does not
+measure total unified memory or GPU allocation.
+
+| Model | Hit@1 | Hit@3 | MRR | Launch to validated response | Warm documents/s | Maximum warm RSS sample |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| BGE Small English v1.5 F16 | 10/12 | 12/12 | 0.917 | 0.231 s, 0.116 s, 0.173 s | 241.14 | 184.8 MiB |
+| Qwen3-Embedding-0.6B Q8_0 | 11/12 | 12/12 | 0.958 | 0.593 s, 0.220 s, 0.228 s | 94.56 | 818.9 MiB |
+
+These are sequential runs. The first standalone BGE launch took 7.653 s and
+the next two took 0.178 s and 0.183 s. The paired launches used cached weights,
+so their first-process measurements do not represent a cold machine or first
+model download. The harness requested offload and did not verify which
+layers executed on Metal. The fixture is small, and its rates apply to its
+short inputs rather than full-corpus indexing.
+
+BGE is the first managed model. It put all 12 relevant results in the top
+three, with one fewer first-place result than Qwen. In this run, it embedded
+short documents about 2.55 times as fast, used about 23% of Qwen's sampled
+warm RSS, and requires about 11% of the model download. Its 512-token input
+limit matters for longer text. The manual Qwen preset remains available.
+
+To reproduce with existing GGUFs, run
+\`python3 scripts/embedding-local-eval.py --llama-server PATH --bge PATH --qwen PATH\`.
+The script emits each query's rank and performance samples without contacting
+a hosted inference service.

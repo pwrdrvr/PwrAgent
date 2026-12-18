@@ -2,12 +2,10 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   ANTIGRAVITY_GEMINI_CACHE_TTL_MS,
-  ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS,
   BUILTIN_AUTO_COMPACTION_RULES,
   CLAUDE_API_CACHE_TTL_MS,
   CLAUDE_IDLE_COMPACTION_LEAD_MS,
   CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
-  CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS,
   DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
   DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS,
   describeAutoCompactionModelPattern,
@@ -23,7 +21,7 @@ import {
 } from "../auto-compaction";
 
 describe("auto-compaction rules", () => {
-  it("gives Gemini 4 Neon on Antigravity a 512k budget, 409,600 trigger, 150k pre-sleep trigger, and 5m prompt-cache idle compaction", () => {
+  it("gives Gemini 4 Neon on Antigravity a 409,600 trigger with no early compaction", () => {
     const rules = effectiveAutoCompactionRules(undefined);
     const threshold = resolveAutoCompactionThreshold({
       rules,
@@ -36,45 +34,25 @@ describe("auto-compaction rules", () => {
       reportedContextWindow: 1_048_576,
       compactAtPercent: 80,
       triggerTokens: 409_600,
-      preSleepTriggerTokens: 150_000,
       duringTurn: "steer",
     });
+    expect(threshold?.preSleepTriggerTokens).toBeUndefined();
     expect(resolveIdleAutoCompactionPolicy({
       rules,
       backend: "acp:antigravity",
       model: "gemini-4-neon-high",
-    })).toEqual({
-      cacheTtlMs: ANTIGRAVITY_GEMINI_CACHE_TTL_MS,
-      leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
-      minTokens: ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS,
-    });
+    })).toBeUndefined();
   });
 
-  it("caps Codex GPT-6 models at the 272k long-context pricing cliff and compacts at 217,600 tokens", () => {
+  it("uses the reported Codex window without a built-in budget or trigger", () => {
     const rules = effectiveAutoCompactionRules(undefined);
-    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna"]) {
-      const threshold = resolveAutoCompactionThreshold({
-        rules,
-        backend: "codex",
-        model,
-        reportedContextWindow: 1_000_000,
-      });
-      expect(threshold).toMatchObject({
-        effectiveContextWindow: CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS,
-        reportedContextWindow: 1_000_000,
-        compactAtPercent: 80,
-        triggerTokens: 217_600,
-        preSleepTriggerTokens: 150_000,
-      });
-      expect(threshold!.triggerTokens).toBeLessThan(CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS);
+    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.4"]) {
+      const params = { backend: "codex", model, reportedContextWindow: 1_000_000 };
+      expect(resolveAutoCompactionThreshold({ rules, ...params })).toBeUndefined();
+      const measured = measureContextWindowBudget({ ...params, usedTokens: 450_000 });
+      expect(measured.effectiveContextWindow).toBe(params.reportedContextWindow);
+      expect(measured.budget).toBeUndefined();
     }
-    // Non-GPT-6 Codex models (e.g. gpt-5) and GPT-6 on other providers are not covered by the Codex GPT-6 built-in.
-    expect(resolveAutoCompactionThreshold({
-      rules, backend: "codex", model: "gpt-5.4", reportedContextWindow: 1_000_000,
-    })).toBeUndefined();
-    expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:opencode", model: "gpt-6.2-sol", reportedContextWindow: 1_000_000,
-    })).toBeUndefined();
   });
 
   it("leaves models no rule names alone", () => {
@@ -158,7 +136,8 @@ describe("auto-compaction rules", () => {
         if (!threshold) return;
         expect(threshold.effectiveContextWindow).toBeLessThanOrEqual(reportedContextWindow);
         expect(threshold.triggerTokens).toBeLessThanOrEqual(threshold.effectiveContextWindow);
-        expect(threshold.preSleepTriggerTokens).toBeLessThanOrEqual(threshold.triggerTokens);
+        expect(threshold.preSleepTriggerTokens).toBeUndefined();
+        expect(resolveIdleAutoCompactionPolicy({ rules: effectiveAutoCompactionRules(saved), backend, model })).toBeUndefined();
         expect(threshold.rearmTokens).toBeLessThanOrEqual(threshold.triggerTokens);
       },
     ));
@@ -194,6 +173,18 @@ describe("auto-compaction rules", () => {
     ));
   });
 
+  it("keeps the idle timer and wait trigger independent across providers", () => {
+    const rule = { provider: "*", model: "*", enabled: true, idleMinTokens: 50_000 };
+    const params = { backend: "acp:other", model: "test", reportedContextWindow: 200_000 };
+    const timer = effectiveAutoCompactionRules([{ ...rule, idleBeforeCacheExpiry: true, idleCacheTtlMinutes: 5 }]);
+    expect(resolveAutoCompactionThreshold({ ...params, rules: timer })?.preSleepTriggerTokens).toBeUndefined();
+    expect(resolveIdleAutoCompactionPolicy({ ...params, rules: timer })?.minTokens).toBe(50_000);
+
+    const wait = effectiveAutoCompactionRules([{ ...rule, preSleepMinTokens: 110_000 }]);
+    expect(resolveAutoCompactionThreshold({ ...params, rules: wait })?.preSleepTriggerTokens).toBe(110_000);
+    expect(resolveIdleAutoCompactionPolicy({ ...params, rules: wait })).toBeUndefined();
+  });
+
   it("resolves opt-in Claude prompt-cache idle compaction to 1h for subscription and 5m for API, with 2m lead", () => {
     const rules = effectiveAutoCompactionRules([
       { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
@@ -207,6 +198,7 @@ describe("auto-compaction rules", () => {
       cacheTtlMs: CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
       leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
       minTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+      rule: rules.find((rule) => rule.provider === "claude"),
     });
     expect(resolveIdleAutoCompactionPolicy({
       rules,
@@ -217,6 +209,7 @@ describe("auto-compaction rules", () => {
       cacheTtlMs: CLAUDE_API_CACHE_TTL_MS,
       leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
       minTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+      rule: rules.find((rule) => rule.provider === "claude"),
     });
     // Without knowing the auth tier and with no explicit TTL override, do not guess.
     expect(resolveIdleAutoCompactionPolicy({
@@ -237,7 +230,7 @@ describe("auto-compaction rules", () => {
       rules: defaultRules,
       backend: "codex",
       model: "gpt-6.2-sol",
-    })).toBe(DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS);
+    })).toBeUndefined();
     expect(resolvePreSleepWarmWindowMs({
       rules: defaultRules,
       backend: "claude",
@@ -292,6 +285,7 @@ describe("auto-compaction rules", () => {
         const matched = matchAutoCompactionRule(rules, { backend, model });
         expect(matched?.enabled).toBe(true);
         expect(matched?.idleBeforeCacheExpiry).toBe(true);
+        expect(policy.rule).toBe(matched);
       },
     ));
   });

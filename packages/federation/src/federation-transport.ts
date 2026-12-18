@@ -1,5 +1,5 @@
 import { outerSocketAgent } from "./outer-socket-agent";
-import { createConnectRoute, litePath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
+import { createConnectRoute, federationSocketPath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
   FederationConnectionVia,
@@ -676,6 +676,10 @@ export class FederationGatewayWebSocketServer {
         response.end();
         return;
       }
+      if (request.headers["x-pwragent-device"] !== undefined) {
+        response.writeHead(404).end();
+        return;
+      }
       if (this.pwf3 && request.url?.startsWith("/v3/fed/pair/")) {
         void this.handleCarrierPairing(request, response);
         return;
@@ -708,23 +712,30 @@ export class FederationGatewayWebSocketServer {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
-      const proof = this.securityProbes.observe(request);
+      // Activation runs before the phone handler is attached. Record the
+      // same route decision a live device would get, even for a probe.
+      const device = request.headers["x-pwragent-device"];
+      const deviceUpgrade = device === "1" && request.url === federationSocketPath && request.method === "GET";
+      const proof = this.securityProbes.observe(request, deviceUpgrade);
       if (proof) {
         socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
         return;
       }
-      // Never let a phone upgrade reach desktop pairing, peer RPC or a legacy handler.
-      if (request.url === litePath) {
-        if (this.phone) this.phone.upgrade(request, socket, head);
-        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+      // Access also authenticates desktop peers. This header selects a trust
+      // store only. Never retry a device handshake against desktop pins.
+      if (device !== undefined) {
+        if (deviceUpgrade && this.phone) {
+          this.phone.upgrade(request, socket, head);
+        } else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
       if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
         .some(value => value.trim() === "pwragent-fed.v3")) {
-        if (this.pwf3 && hasCloudflareIngressHeaders(request)) {
+        if (request.url !== federationSocketPath || request.method !== "GET" || !this.pwf3) {
+          socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        } else if (hasCloudflareIngressHeaders(request)) {
           void this.upgradeCloudflareCarrier(request, socket, head);
-        } else if (this.pwf3) this.pwf3.upgrade(request, socket, head);
-        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        } else this.pwf3.upgrade(request, socket, head);
         return;
       }
       this.wsServer?.handleUpgrade(request, socket, head, (client) => {

@@ -1372,6 +1372,48 @@ describe("Claude SDK backend", () => {
     await expect(f.backend.steerTurn({ threadId, expectedTurnId: started.turnId, input: [] })).rejects.toThrow("no active turn");
   });
 
+  it.each(["boundary", "failed", "success"] as const)("guards Claude SDK compaction until %s", async (end) => {
+    const active = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    const f = await fixture(async function* (): AsyncGenerator<SDKMessage> {
+      yield { type: "system", subtype: "status", status: "compacting" } as SDKMessage;
+      yield { type: "system", subtype: "status", status: null, permissionMode: "default" } as SDKMessage;
+      active.resolve();
+      await resume.promise;
+      const identity = { uuid: "00000000-0000-4000-8000-000000000002", session_id: "fixture" } as const;
+      yield end === "boundary"
+        ? { ...identity, type: "system", subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 180_000 } }
+        : { ...identity, type: "system", subtype: "status", status: null, compact_result: end };
+      // A duplicate end signal must not wake the queue twice.
+      yield { type: "system", subtype: "status", status: null, compact_result: "success" } as SDKMessage;
+      released.resolve();
+      await done.promise;
+      yield { type: "result", subtype: "success", is_error: false } as unknown as SDKMessage;
+    });
+    const onCompactionReleased = vi.fn();
+    const backend = f.openBackend({ ...f.backendOptions, onCompactionReleased });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const started = await backend.startTurn({ threadId, input: [{ type: "text", text: "Work" }] });
+    try {
+      await active.promise;
+      expect(backend.isSessionCompacting(threadId)).toBe(true);
+      await expect(backend.steerTurn({
+        threadId, expectedTurnId: started.turnId, input: [{ type: "text", text: "Wait" }], rejectIfCompacting: true,
+      })).rejects.toThrow("is compacting");
+      resume.resolve();
+      await released.promise;
+      expect(backend.isSessionCompacting(threadId)).toBe(false);
+      expect(onCompactionReleased).toHaveBeenCalledExactlyOnceWith(threadId);
+    } finally {
+      resume.resolve();
+      done.resolve();
+      await f.waitForTurn();
+    }
+  });
+
   it("tracks active /compact turns in isSessionCompacting until the turn completes", async () => {
     const compactDone = Promise.withResolvers<void>();
     const f = await fixture(async function* () {

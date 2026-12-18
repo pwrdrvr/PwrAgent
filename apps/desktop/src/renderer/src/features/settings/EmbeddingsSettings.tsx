@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   EMBEDDING_LIMITS,
   EMBEDDING_LOCAL_DEFAULT_ENDPOINT,
@@ -14,6 +14,7 @@ import {
 } from "@pwragent/shared/embeddings";
 import { didEndpointOriginChange, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
+import type { ManagedEmbeddingStatus } from "@pwragent/shared/managed-embeddings";
 import { Select, type SelectOption } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ApiKeyPicker } from "./ApiKeyPicker";
@@ -25,6 +26,14 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { SettingsTestBlock } from "./SettingsTestBlock";
+import {
+  MANAGED_EMBEDDING_LABEL,
+  ManagedEmbeddingPanel,
+  formatDownloadSize,
+  managedEmbeddingBusy,
+  managedEmbeddingTotal,
+  useManagedEmbeddings,
+} from "./ManagedEmbeddingsSettings";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import { useSettingsDraft } from "./useSettingsDraft";
 
@@ -47,6 +56,66 @@ const PROVIDER_OPTIONS: SelectOption<EmbeddingProviderChoice>[] = [
 
 export function embeddingProviderLabel(provider: EmbeddingProviderChoice): string {
   return PROVIDER_OPTIONS.find((option) => option.value === provider)?.label ?? provider;
+}
+
+/**
+ * What the Embedding model picker offers: the saved provider record's
+ * provider, with the managed model told apart from a manual Local server.
+ */
+export type EmbeddingChoice = EmbeddingProviderChoice | "managed";
+
+export function embeddingChoiceOf(provider: EmbeddingProviderChoice, managedLocal: boolean | undefined): EmbeddingChoice {
+  return provider === "local" && managedLocal === true ? "managed" : provider;
+}
+
+const HOSTED_GROUP = "Hosted · text leaves this Mac";
+const LOCAL_GROUP = "On this Mac";
+
+/** The picker's rows. The managed model is listed only where the owner runs it. */
+export function embeddingChoiceOptions(managedDownload: string | undefined, includeManaged: boolean): SelectOption<EmbeddingChoice>[] {
+  return [
+    { value: "off", label: "Off", description: "Sends no text anywhere." },
+    ...(includeManaged
+      ? [{
+          value: "managed" as const,
+          label: MANAGED_EMBEDDING_LABEL,
+          group: LOCAL_GROUP,
+          description: managedDownload
+            ? `Recommended · ${managedDownload} download · no API key`
+            : "Recommended · runs privately · no API key",
+        }]
+      : []),
+    {
+      value: "local",
+      label: "Your own server",
+      group: LOCAL_GROUP,
+      description: "An OpenAI-compatible server you run at a loopback address.",
+    },
+    { value: "openai", label: "OpenAI", group: HOSTED_GROUP, description: "api.openai.com · billed per token" },
+    { value: "openrouter", label: "OpenRouter", group: HOSTED_GROUP, description: "openrouter.ai · billed per token" },
+    { value: "custom", label: "Custom hosted", group: HOSTED_GROUP, description: "Any HTTPS OpenAI-compatible service" },
+  ];
+}
+
+/**
+ * The line under the picker: what is in use now, saved and active, whatever
+ * the picker currently shows. A choice in progress never changes it.
+ */
+export function embeddingStatusLine(
+  saved: EmbeddingChoice,
+  model: string | undefined,
+  managed: ManagedEmbeddingStatus | undefined,
+): { tone: "ok" | "warning" | "suspended" | "active"; text: string } {
+  if (saved === "off") return { tone: "suspended", text: "Off · No text is sent anywhere." };
+  if (saved === "managed") {
+    // Only the owner knows whether its server runs; elsewhere this is the choice.
+    if (!managed) return { tone: "suspended", text: `Saved · ${MANAGED_EMBEDDING_LABEL}` };
+    if (managed.phase === "ready") return { tone: "ok", text: `In use · ${MANAGED_EMBEDDING_LABEL}` };
+    if (managedEmbeddingBusy(managed)) return { tone: "active", text: `Starting · ${MANAGED_EMBEDDING_LABEL}` };
+    return { tone: "warning", text: `Stopped · ${MANAGED_EMBEDDING_LABEL}` };
+  }
+  const label = saved === "local" ? "Your own server" : embeddingProviderLabel(saved);
+  return { tone: "ok", text: `In use · ${label}${model ? ` · ${model}` : ""}` };
 }
 
 type KeyedEmbeddingProvider = "openai" | "openrouter" | "custom";
@@ -154,6 +223,7 @@ export function embeddingProviderDefaults(provider: EmbeddingProviderChoice): Em
     documentPrefix: "",
     configVersion: "",
     agentAccess: false,
+    managedLocal: false,
   };
   if (provider === "openai") return { ...base, model: EMBEDDING_OPENAI_DEFAULT_MODEL };
   if (provider === "local") {
@@ -178,6 +248,7 @@ export type EmbeddingDraft = {
   documentPrefix: string;
   configVersion: string;
   agentAccess: boolean;
+  managedLocal: boolean;
 };
 
 function draftFromSaved(
@@ -196,6 +267,7 @@ function draftFromSaved(
     queryPrefix: saved?.queryPrefix ?? "",
     documentPrefix: saved?.documentPrefix ?? "",
     configVersion: saved?.configVersion ?? "",
+    managedLocal: saved?.managedLocal === true,
     agentAccess: saved?.mcpAccess !== undefined && saved.mcpAccess === mcpAccessFor(provider),
   };
 }
@@ -214,6 +286,9 @@ export function embeddingSettingsFromDraft(
 ): { ok: true; settings: EmbeddingSettings } | { ok: false; error: FieldError } {
   const provider = draft.provider;
   if (provider === "off") return { ok: true, settings: { provider: "off" } };
+  if (provider === "local" && draft.managedLocal) {
+    return { ok: true, settings: { provider, managedLocal: true, mcpAccess: draft.agentAccess ? "local" : "off" } };
+  }
 
   let endpoint: string | undefined;
   if (provider === "custom" || provider === "local") {
@@ -357,29 +432,79 @@ export function EmbeddingsScreen(props: {
 
   useUnsavedSettingsChanges(draft.dirty ? { label: "Embeddings", save, discard } : undefined);
 
-  const chooseProvider = (next: EmbeddingProviderChoice) => {
-    if (next === provider) return;
+  const { desktopApi, onApplySnapshot } = props;
+  const managedOwner = useManagedEmbeddings(desktopApi?.managedEmbeddings);
+  const managedStatus = managedOwner.status;
+  const managedBusy = managedEmbeddingBusy(managedStatus);
+  const savedChoice = embeddingChoiceOf(savedProvider, saved?.managedLocal);
+  const savedManaged = savedChoice === "managed";
+  // Choosing the managed model stores nothing: the owner saves it only once
+  // its server answers. Until then the picker holds the choice here, and a
+  // setup already running (from this window or another) holds it too.
+  const [managedChosen, setManagedChosen] = useState(false);
+  const settingUp = managedBusy && managedStatus?.selected === false;
+  const draftChoice = embeddingChoiceOf(provider, values.managedLocal);
+  const choice: EmbeddingChoice = !savedManaged && (managedChosen || settingUp) ? "managed" : draftChoice;
+  const managedPending = choice === "managed" && !savedManaged;
+  const pickerRef = useRef<HTMLButtonElement | null>(null);
+  const statusId = useId();
+
+  useEffect(() => {
+    if (savedManaged) setManagedChosen(false);
+    // A setup seen running stays chosen once it stops, so a cancel or a
+    // failure lands on its consent or retry instead of leaving the picker.
+    else if (settingUp) setManagedChosen(true);
+  }, [savedManaged, settingUp]);
+
+  const refreshManagedSelection = useCallback(() => {
+    const read = desktopApi?.readSettings?.();
+    if (read) void read.then(({ snapshot }) => onApplySnapshot?.(snapshot)).catch(() => {});
+  }, [desktopApi, onApplySnapshot]);
+  const managedNowSelected = managedStatus?.phase === "ready" && managedStatus.selected;
+  useEffect(() => {
+    if (managedNowSelected && !savedManaged) refreshManagedSelection();
+  }, [managedNowSelected, refreshManagedSelection, savedManaged]);
+
+  const choose = (next: EmbeddingChoice) => {
+    if (next === choice) return;
     setError(undefined);
-    if (next === savedProvider) {
-      // Back to the saved provider: its saved fields, including its tool access.
+    if (next === "managed" && !savedManaged) {
+      // Nothing to save: the consent below downloads and switches.
+      draft.discard();
+      setManagedChosen(true);
+      return;
+    }
+    setManagedChosen(false);
+    if (next === savedChoice) {
+      // Back to the saved choice: its saved fields, including its tool access.
       draft.discard();
       return;
     }
-    const defaults = embeddingProviderDefaults(next);
+    const defaults = embeddingProviderDefaults(next === "managed" ? "local" : next);
     for (const key of Object.keys(defaults) as Array<keyof EmbeddingDraft>) {
       draft.set(key, defaults[key] as never);
     }
   };
 
+  const dismissManaged = () => {
+    setManagedChosen(false);
+    pickerRef.current?.focus();
+  };
+
+  const managedTotal = managedStatus ? formatDownloadSize(managedEmbeddingTotal(managedStatus)) : undefined;
+  const choiceOptions = useMemo(
+    () => embeddingChoiceOptions(managedTotal, managedStatus !== undefined || savedManaged),
+    [managedStatus, managedTotal, savedManaged],
+  );
+  const inUseLabel = savedProvider === "off"
+    ? undefined
+    : savedProvider === "local" ? "Your own server" : embeddingProviderLabel(savedProvider);
+  const status = embeddingStatusLine(savedChoice, saved?.model, managedStatus);
   const disclosure = embeddingDisclosure(provider, values.endpoint);
   const keyPresent = props.snapshot.models.embeddingsKeyPresent === true;
-  const sectionChip = provider === "off"
-    ? "Off"
-    : !embeddingProviderNeedsKey(provider)
-      ? "No key needed"
-      : apiKeyId ? "Key selected" : "No API key";
   const customEndpoint = provider === "custom" ? normalizeEmbeddingEndpoint("custom", values.endpoint) : undefined;
   const openAIDimensions = provider === "openai" ? defaultOpenAIEmbeddingDimensions(values.model) : undefined;
+  const fieldsFor = choice === "managed" || choice === "off" ? undefined : provider;
 
   return (
     <SettingsSectionStack paneId="models-embeddings" aria-label="Embeddings settings">
@@ -389,40 +514,62 @@ export function EmbeddingsScreen(props: {
         help="Turns text into vectors for PwrAgent features that ask for them and, when you allow it, for agents. This returns embeddings only. It does not index or search anything."
       />
       <SettingsSection
-        title="Provider"
+        title="Embedding model"
         sectionId="embeddings-provider"
-        chip={sectionChip}
-        chipKind={provider === "off" || (embeddingProviderNeedsKey(provider) && !apiKeyId) ? "muted" : "ok"}
+        {...(embeddingProviderNeedsKey(provider) && fieldsFor ? { chip: apiKeyId ? "Key selected" : "No API key", chipKind: apiKeyId ? "ok" as const : "muted" as const } : {})}
       >
         <div className="settings-fields">
           <SettingsField
             layout="trailing"
-            label="Provider"
-            sub="Off sends nothing. Choosing a provider changes nothing until you save."
+            label="Embedding model"
+            searchKeywords={["provider", "BGE Small", "local model", "on this Mac", "download", "OpenAI", "OpenRouter", "own server"]}
+            sub={(
+              <span className="settings-embeddings__status" id={statusId} data-testid="embeddings-status">
+                <span aria-hidden="true" className={`status-dot status-dot--${status.tone}`} />
+                <span>{status.text}</span>
+              </span>
+            )}
             control={
               <Select
-                aria-label="Embedding provider"
+                ref={pickerRef}
+                aria-label="Embedding model"
+                aria-describedby={statusId}
                 className="settings-select"
-                disabled={disabled}
-                value={provider}
-                options={PROVIDER_OPTIONS}
-                onChange={chooseProvider}
+                disabled={disabled || managedBusy}
+                value={choice}
+                options={choiceOptions}
+                onChange={choose}
               />
             }
           />
-          <SettingsField
-            layout="value"
-            label="Destination"
-            sub={disclosure.destinationSub}
-            control={<span data-testid="embeddings-destination">{disclosure.destination}</span>}
-          />
-          <SettingsField
-            layout="value"
-            label="Cost"
-            sub={disclosure.costSub}
-            control={<span data-testid="embeddings-cost">{disclosure.cost}</span>}
-          />
-          {provider === "custom" || provider === "local" ? (
+          {choice === "managed" ? (
+            <ManagedEmbeddingPanel
+              managed={managedOwner}
+              inUseLabel={inUseLabel}
+              locked={disabled || draft.dirty}
+              lockedReason={draft.dirty ? "Save or discard your Embeddings changes first." : undefined}
+              onDismiss={dismissManaged}
+            />
+          ) : null}
+          {fieldsFor ? (
+            <>
+              <SettingsField
+                layout="value"
+                label="Destination"
+                searchRequires="embeddings-provider"
+                sub={disclosure.destinationSub}
+                control={<span data-testid="embeddings-destination">{disclosure.destination}</span>}
+              />
+              <SettingsField
+                layout="value"
+                label="Cost"
+                searchRequires="embeddings-provider"
+                sub={disclosure.costSub}
+                control={<span data-testid="embeddings-cost">{disclosure.cost}</span>}
+              />
+            </>
+          ) : null}
+          {fieldsFor === "custom" || fieldsFor === "local" ? (
             <SettingsField
               layout="stacked"
               label="Base URL"
@@ -451,7 +598,7 @@ export function EmbeddingsScreen(props: {
               }
             />
           ) : null}
-          {embeddingProviderNeedsKey(provider) ? (
+          {fieldsFor && embeddingProviderNeedsKey(fieldsFor) ? (
             <ApiKeyPicker
               deferBind
               label="API key"
@@ -468,7 +615,7 @@ export function EmbeddingsScreen(props: {
               {...(provider === "custom"
                 ? { endpointUrl: customEndpoint ?? (values.endpoint || undefined) }
                 : { endpointUrl: provider === "openai" ? EMBEDDING_OPENAI_ENDPOINT : EMBEDDING_OPENROUTER_ENDPOINT })}
-              preferredProvider={provider}
+              preferredProvider={fieldsFor}
               providers={keyProviders}
               keyMatches={keyMatches}
               disabled={disabled || (provider === "custom" && !customEndpoint)}
@@ -487,7 +634,7 @@ export function EmbeddingsScreen(props: {
           ) : null}
         </div>
       </SettingsSection>
-      {provider !== "off" ? (
+      {fieldsFor ? (
         <SettingsSection
           title="Model"
           sectionId="embeddings-model"
@@ -506,7 +653,7 @@ export function EmbeddingsScreen(props: {
               error={fieldError("model")}
               control={provider === "openai" ? (
                 <Select
-                  aria-label="Embedding model"
+                  aria-label="OpenAI embedding model"
                   className="settings-select"
                   disabled={disabled}
                   value={values.model}
@@ -516,7 +663,7 @@ export function EmbeddingsScreen(props: {
               ) : (
                 <input
                   className="settings-input"
-                  aria-label="Embedding model"
+                  aria-label="Model name"
                   value={values.model}
                   placeholder={provider === "openrouter" ? "openai/text-embedding-3-small" : undefined}
                   spellCheck={false}
@@ -600,7 +747,7 @@ export function EmbeddingsScreen(props: {
           </div>
         </SettingsSection>
       ) : null}
-      {provider === "local" || provider === "openai" ? (
+      {!managedPending && (provider === "local" || provider === "openai") ? (
         <SettingsSection
           title="Agent access"
           sectionId="embeddings-agent-access"
@@ -623,23 +770,25 @@ export function EmbeddingsScreen(props: {
           </div>
         </SettingsSection>
       ) : null}
-      <div className="settings-button-row">
-        <button
-          type="button"
-          className="button button--primary"
-          disabled={disabled || !draft.dirty}
-          onClick={() => void save()}
-        >
-          Save
-        </button>
-        {draft.dirty ? (
-          <button type="button" className="button button--ghost" disabled={disabled} onClick={discard}>
-            Discard
+      {managedPending ? null : (
+        <div className="settings-button-row">
+          <button
+            type="button"
+            className="button button--primary"
+            disabled={disabled || !draft.dirty}
+            onClick={() => void save()}
+          >
+            Save
           </button>
-        ) : null}
-      </div>
+          {draft.dirty ? (
+            <button type="button" className="button button--ghost" disabled={disabled} onClick={discard}>
+              Discard
+            </button>
+          ) : null}
+        </div>
+      )}
       {error && !error.field ? <p className="settings-row__error" role="alert">{error.message}</p> : null}
-      {savedProvider !== "off" ? (
+      {savedProvider !== "off" && !saved?.managedLocal ? (
         <SettingsSection
           title="Connection test"
           sectionId="embeddings-test"
@@ -659,12 +808,12 @@ export function EmbeddingsScreen(props: {
           />
         </SettingsSection>
       ) : null}
-      {provider === "local" ? (
+      {fieldsFor === "local" ? (
         <SettingsSection
           title="Local setup"
           sectionId="embeddings-local-setup"
           searchRequires="embeddings-local"
-          description="PwrAgent downloads nothing and starts nothing. Run an OpenAI-compatible embeddings server yourself."
+          description="Run an OpenAI-compatible embeddings server yourself."
         >
           <div className="settings-fields">
             <SettingsField

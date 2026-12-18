@@ -3542,6 +3542,14 @@ export type OpenPathResponse = {
   missing?: true;
 };
 
+/** Only the saving window can reveal this copy. The destination stays in main. */
+export type SavedMarkdownCopy = { id: string; name: string };
+
+export type SaveMarkdownCopyRequest = {
+  name: string;
+  content: string;
+};
+
 export type ReadMarkdownFileRequest = {
   path: string;
   federationTarget?: FederationTarget;
@@ -3608,6 +3616,7 @@ export type ResolvedTranscriptFile = {
 };
 
 export type ResolveTranscriptFilesResponse = {
+  unavailable?: { reason: "disabled" | "unsupported" | "offline" | "unavailable"; owner?: string };
   files: ResolvedTranscriptFile[];
 };
 

@@ -1145,7 +1145,30 @@ describe("prompt-cache-aware idle compaction", () => {
 
 describe("pre-sleep compaction on wait registration", () => {
   const preSleepTrigger = 150_000;
-  const threshold = { triggerTokens: 409_600, rearmTokens: 368_640, duringTurn: "steer" as const };
+  const threshold = { triggerTokens: 409_600, rearmTokens: 368_640, duringTurn: "steer" as const, preSleepTriggerTokens: preSleepTrigger };
+
+  it("drops a pending wait trigger when a new model only enables threshold compaction", () => {
+    const context = { turnRunning: true, turnId: "work", canSteer: true, canStart: "yes" as const };
+    const waiting = stepAutoCompaction({ phase: "armed", lastFill: 179_474 }, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      context,
+    });
+    const updated = stepAutoCompaction(waiting.state, {
+      kind: "fill",
+      usedTokens: 179_474,
+      threshold: { triggerTokens: 200_000, rearmTokens: 180_000, duringTurn: "wait" },
+      context,
+    });
+    const ended = stepAutoCompaction(updated.state, {
+      kind: "turn-ended",
+      outcome: "completed",
+      turnId: "work",
+      now: 10_000,
+      context: { turnRunning: false, canSteer: false, canStart: "yes" },
+    });
+    expect(ended.command).toBeUndefined();
+  });
 
   it("never steers mid-turn, compacts on clean turn end above preSleepTriggerTokens, and never holds threshold compaction on refusal/no-shrink", () => {
     fc.assert(fc.property(

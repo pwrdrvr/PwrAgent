@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
-import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
+import { federationSocketPath } from "@pwragent/federation/pwf3-transport/connect-host";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
 import { validateCloudflareBoundary } from "./cloudflare-security-validation";
+import { pendingDnsCheck } from "./cloudflare-dns";
 import { getCloudflareAccessSignIn } from "./cloudflare-access-sign-in";
 import {
   getCloudflareSetupStorageVersion, loadCloudflareSetup, loadConnectRegistration, requireSecureStorage,
@@ -36,6 +37,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     throw new SetupFailure("Set up a gateway with browser sign-in under Cloudflare Access on this computer first.");
   }
   const { hostname, applicationId, applicationAud: audience, teamDomain: team, listenPort } = setup;
+  if (pendingDnsCheck(setup)) throw new SetupFailure("Wait for DNS propagation before pairing an iPhone.");
   if (record && (record.hostname !== hostname || record.gateway?.applicationId !== applicationId
     || record.gateway.audience !== audience || record.gateway.team !== team)) {
     throw new SetupFailure("The Access application changed. Unlink your phones and pair again.");
@@ -49,7 +51,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
   const endpoint = "https://" + hostname;
   // Check the exact phone route. A policy on the root alone is insufficient.
   const checks = await validateCloudflareBoundary({
-    endpoint: endpoint + litePath, gate: "oauth", probes: gateway.securityProbes, signal,
+    endpoint: endpoint + federationSocketPath, device: true, gate: "oauth", probes: gateway.securityProbes, signal,
     credentials: { accessClientId: setup.verifier.clientId, accessClientSecret: setup.verifier.clientSecret },
   });
   signal.throwIfAborted();
@@ -70,6 +72,7 @@ class ManagedConnect {
   private state: Status = { linked: false, state: "off" };
   private readonly pairing = new PhonePairing();
   private registration?: ConnectRegistration;
+  private pins: Pin[] = [];
   private publicKey?: string;
   private refresh?: () => void;
   private controller?: AbortController;
@@ -108,6 +111,15 @@ class ManagedConnect {
     this.held = true;
   };
 
+  private setRegistration(record?: ConnectRegistration) {
+    // Session refresh still checks every pin. Decode the keys once and
+    // preserve pin identity for the verifier's per-pin ID digest cache.
+    this.pins = (record?.devices ?? []).map(({ key, send }) => ({
+      id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
+    }));
+    this.registration = record;
+  }
+
   private stop() {
     clearTimeout(this.retry);
     this.cancel();
@@ -117,7 +129,7 @@ class ManagedConnect {
     this.publicKey = undefined;
     if (this.held) getRuntimeLeaseManager().release("federation", "connect");
     this.held = false;
-    this.registration = undefined;
+    this.setRegistration(undefined);
   }
 
   async dispose() {
@@ -150,7 +162,7 @@ class ManagedConnect {
       } else if (devices.length === record.devices.length) return;
       const updated = { ...record, devices };
       await saveConnectRegistration(updated);
-      this.registration = updated;
+      this.setRegistration(updated);
       this.refresh?.();
       return;
     }
@@ -192,7 +204,7 @@ class ManagedConnect {
       }
       signal.throwIfAborted();
       if (!target.active()) throw new Error("Gateway changed");
-      this.registration = record;
+      this.setRegistration(record);
       this.start(record, target, signal);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
@@ -226,14 +238,14 @@ class ManagedConnect {
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
+    // A detached route must never consult the replacement gateway's grants.
+    const active = () => !signal.aborted && !!this.active?.();
     const attached = target.gateway.attachPhone(record.hostname, {
       identity, origin: "null", signal, handle: reads.handle, closed: reads.closed,
       local: {
-        pairing: () => !!this.active?.() && !!this.pairing.current,
-        observe: peer => { if (this.active?.()) this.pairing.observe(peer); },
-        pins: (): Pin[] => (this.active?.() ? this.registration?.devices ?? [] : []).map(({ key, send }) => ({
-          id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
-        })),
+        pairing: () => active() && !!this.pairing.current,
+        observe: peer => { if (active()) this.pairing.observe(peer); },
+        pins: () => active() ? this.pins : [],
         subscribe: refresh => {
           this.refresh = refresh;
           return () => { this.refresh = undefined; };

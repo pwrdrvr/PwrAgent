@@ -44,3 +44,40 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   await screen.findByText("Access unavailable");
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
 });
+
+it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
+  const status: CloudflareSetupStatus = { ...off, connect: {
+    linked: true, state: "online", devices: [{ key: "paired-phone", send: false }],
+    invite: {
+      nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example",
+      candidate: candidate ? { key: "pending", code: "ABCD1234" } : undefined,
+    },
+  } };
+  const configure = vi.fn(async (request: CloudflareSetupRequest) => request.action === "connect-dismiss" ? off : status);
+  const api = { configureFederationCloudflare: configure } as DesktopApi;
+  const view = render(<ConnectSetup api={api} />);
+  await screen.findByRole("button", { name: "Cancel pairing" });
+  const prompt = candidate ? "Allow reading" : "Copy pairing link";
+  expect(screen.getByRole("button", { name: prompt })).toBeEnabled();
+  view.rerender(<ConnectSetup api={api} enabled={false} />);
+  expect(screen.queryByRole("button", { name: prompt })).toBeNull();
+  expect(screen.queryByText("ABCD1234")).toBeNull();
+  expect(screen.queryByTitle("Pair this computer with PwrAgent on iPhone")).toBeNull();
+  expect(screen.getByRole("button", { name: /Revoke/ })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel pairing" }));
+  await waitFor(() => expect(configure).toHaveBeenCalledWith({ action: "connect-dismiss" }));
+});
+
+it("retains the cleanup instructions after unlinking a legacy tunnel without offering new pairing", async () => {
+  let state: CloudflareSetupStatus = { ...off, connect: { linked: true, state: "failed" } };
+  const detail = "Remove the unused DNS record for old.example.com and tunnel pwragent-old in Cloudflare.";
+  const configure = async ({ action }: CloudflareSetupRequest) => {
+    if (action === "connect-unlink") state = { ...off, connect: { linked: false, state: "off", detail } };
+    return state;
+  };
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled={false} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Unlink this computer" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop and unlink" }));
+  await screen.findByText(detail);
+  expect(screen.queryByRole("button", { name: "Use protected gateway" })).toBeNull();
+});

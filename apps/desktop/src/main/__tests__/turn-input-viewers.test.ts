@@ -138,10 +138,11 @@ describe("createdThreadViewersToMount", () => {
 });
 
 describe("mountCreatedThreadOnTurnViewers", () => {
-  it("mounts the created thread on each viewer of the turn, by its owner's ref and parent", async () => {
+  it("mounts a cross-owner child only on its grouping parent owner", async () => {
     const tracker = new TurnInputViewers();
     tracker.accepted("m5", { backend: "claude", threadId: "parent" }, { kind: "turn", turnId: "u1" });
     tracker.accepted("m3", { backend: "claude", threadId: "parent" }, { kind: "turn", turnId: "u1" });
+    tracker.accepted("unrelated", { backend: "claude", threadId: "parent" }, { kind: "turn", turnId: "u1" });
     const mount = vi.fn(async () => ({ mounted: true }));
     const mounted = await mountCreatedThreadOnTurnViewers({
       viewers: tracker,
@@ -152,7 +153,7 @@ describe("mountCreatedThreadOnTurnViewers", () => {
         instanceId: "m3",
         instanceLabel: "M3 / default",
         title: "PwrAgnt",
-        parent: { backend: "claude", threadId: "parent", instanceId: "owner" },
+        parent: { backend: "claude", threadId: "parent", instanceId: "m5" },
       },
       localInstanceId: "owner",
       mount,
@@ -165,9 +166,20 @@ describe("mountCreatedThreadOnTurnViewers", () => {
       summary: {
         source: "claude", id: "child", title: "PwrAgnt", titleSource: "fallback",
         linkedDirectories: [], inbox: { inInbox: false },
-        parentThreadId: "parent", parentThreadBackend: "claude", parentThreadInstanceId: "owner",
+        parentThreadId: "parent", parentThreadBackend: "claude", parentThreadInstanceId: "m5",
       },
     });
+  });
+
+  it("keeps a grouped M5 launch out of the M4 main window after remote input", async () => {
+    const viewers = new TurnInputViewers();
+    const turn = { backend: "acp:grok", threadId: "launcher", turnId: "turn" } as const;
+    viewers.accepted("m4", turn, { kind: "turn", turnId: turn.turnId });
+    const mount = vi.fn();
+    await mountCreatedThreadOnTurnViewers({ viewers, turn, localInstanceId: "m5", mount,
+      created: { backend: "codex", threadId: "child", instanceId: "m5", instanceLabel: "M5",
+        parent: { backend: turn.backend, threadId: turn.threadId, instanceId: "m5" } } });
+    expect(mount).not.toHaveBeenCalled();
   });
 
   it("reports a refused mount and still mounts on the other viewers", async () => {

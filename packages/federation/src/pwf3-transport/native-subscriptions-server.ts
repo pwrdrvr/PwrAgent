@@ -134,6 +134,12 @@ export class NativeSubscriptionServer {
     };
     const check = () => {
       if (task.signal.aborted) return false;
+      // The selected link disappears from routing before watchSubscription
+      // forwards its reset. Preserve the close reason and purge queued data.
+      if (leg?.next.signal.aborted) {
+        reset(leg.next.closeCode ?? E.ERR_PEER_DISCONNECTED);
+        return false;
+      }
       const current = access();
       if (!current || current.caller !== identity.caller || (mask(current.grants) & required) !== required) {
         reset(E.ERR_SCOPE_DENIED);
