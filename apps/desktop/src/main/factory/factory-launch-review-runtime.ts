@@ -2,8 +2,10 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import { resolveStepPromptText } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
+import type { FactoryLaunchInput, FactoryLaunchReservation } from "../factory-automatic-scheduler";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
@@ -54,33 +56,45 @@ export function createOwnerFactoryLaunchReview(
   registry: DesktopBackendRegistry, evidenceDir: string, spend: FactoryLaunchSpend,
 ) {
   async function backendForModel(model: string) {
-    const matches = (await registry.listBackends()).backends.filter((entry) =>
-      entry.available && entry.launchpadOptions?.models?.some((candidate) => candidate.id === model));
+    const matches = (await registry.listBackends()).backends.flatMap((entry) =>
+      entry.available ? entry.launchpadOptions?.models?.filter((candidate) => candidate.id === model)
+        .map((candidate) => ({ entry, candidate })) ?? [] : []);
     if (matches.length !== 1) throw new Error(`Select one unambiguous provider for ${model} in Factory settings.`);
-    return matches[0]!.kind;
+    const { entry, candidate } = matches[0]!;
+    const effort = factoryReasoningEffort(model);
+    if (effort && (candidate.supportsReasoning === false
+      || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(effort))) {
+      throw new Error(`Confirm that ${model} supports ${effort} reasoning on this owner before running.`);
+    }
+    return entry.kind;
   }
-  async function guard(input: FactoryLaunchInput, model: string, provider = input.backend) {
+  async function guard(input: FactoryLaunchInput, model: string, provider = input.backend, reservation?: FactoryLaunchReservation) {
     if (await backendForModel(model) !== provider) {
       throw new Error(`The provider for ${model} changed. Confirm the execution plan.`);
     }
     if (await registry.resolveThreadWorkspaceCwd(input.backend, input.threadId) !== input.worktreePath) {
       throw new Error("The implementing thread no longer owns this worktree.");
     }
-    await input.authorize();
+    if (reservation && input.authorizeReserved) await input.authorizeReserved(reservation);
+    else await input.authorize();
   }
   return createFactoryLaunchReview({
     evidenceDir, ...spend, backendForModel, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
     async listSkills(input) {
       const cwd = input.worktreePath;
       const { data } = await registry.listSkills({ ...identity(input), cwd, cwds: [cwd], catalog: "skills", refresh: true });
-      return data.flatMap((row) => !row.cwd || row.cwd === cwd ? row.skills : []);
+      const selected = data.filter((row) => !row.cwd || row.cwd === cwd);
+      if (selected.some((row) => row.errors?.length)) {
+        throw new Error(`Refresh the ${input.backend} skill catalog on the machine running ${cwd} before investigation.`);
+      }
+      return selected.flatMap((row) => row.skills);
     },
     savedPrompt(input) {
       const snippets = getExistingDesktopConfigStore()?.read("factory").workflowLibrary?.snippets ?? [];
       const resolved = resolveStepPromptText(input.step, input.ownerProjectKey, snippets);
       return resolved.text;
     },
-    async startTurn(input, { id, prompt, model, repair }) {
+    async startTurn(input, { id, prompt, model, reasoningEffort, repair }) {
       const started = await registry.submitFactoryLaunchTurn({
         ...identity(input), queueEntryId: id, input: [{ type: "text", text: prompt }], model,
         reviewFix: Boolean(repair),
@@ -91,7 +105,10 @@ export function createOwnerFactoryLaunchReview(
             findingCount: repair.items.filter((item) => item.status === "open").length,
           } } : {}),
         },
-      }, () => guard(input, model));
+      }, {
+        model, reasoningEffort, worktreePath: input.worktreePath,
+        authorize: (reservation) => guard(input, model, input.backend, reservation),
+      });
       if (started.status !== "started") throw new Error("Factory turn was not admitted at the checkpoint.");
       return { turnId: started.turnId };
     },
@@ -99,28 +116,62 @@ export function createOwnerFactoryLaunchReview(
       const investigation = input.item.run?.done.find((row) => row.stepId === "investigate");
       if (!investigation?.turnId || investigation.policyKey !== input.policyKey || investigation.headOid !== input.headOid
         || investigation.baseOid !== input.baseOid || !request.model) {
-        throw new Error("Complete the saved investigation at the current branch and base before review.");
+        throw new FactoryDispatchRefused(new Error("Complete the saved investigation at the current branch and base before review."));
       }
       return registry.startFactoryLaunchReview(request, {
-        headOid: input.headOid, baseOid: input.baseOid, investigationTurnId: investigation.turnId,
-        authorize: () => guard(input, request.model!, request.reviewBackend),
+        claimId: input.claimId, headOid: input.headOid, baseOid: input.baseOid, investigationTurnId: investigation.turnId,
+        authorize: (reservation) => guard(input, request.model!, request.reviewBackend, reservation),
       });
     },
-    async readReview(input, { turnId }) {
+    active(input, attempt) {
+      if (attempt.role !== "review") return registry.getActiveTurnForThread(identity(input))?.turnId === attempt.turnId;
+      for (const record of registry.reviewsInProgress()) {
+        if (record.mode === "managed" && record.factoryLaunchId === attempt.claimId && record.backend === attempt.reviewBackend
+          && record.parentBackend === input.backend && record.parentThreadId === input.threadId
+          && record.reviewThreadId === attempt.reviewThreadId && record.turnId === attempt.turnId) return true;
+      }
+      return false;
+    },
+    recordFixedThrough(review, headOid) {
+      if (!review.resolution) return undefined;
+      const service = getThreadReviewService();
+      service.recordFixedThrough(review.id, headOid, review.resolution.at, review.updatedAt);
+      return service.get(review.id);
+    },
+    async reviewEnded(input, { turnId, claimId }) {
+      const overlay = await getDesktopOverlayStore().getThreadOverlayState(identity(input));
+      return overlay?.managedReviewEntries?.some((entry) => entry.id === `managed-review:${turnId}:result`
+        && entry.pinnedBranchReview?.attemptId === claimId && entry.turn?.id === turnId
+        && entry.turn.status === "completed") === true;
+    },
+    async readReview(input, { turnId, claimId }) {
       const thread = identity(input);
       const overlay = await getDesktopOverlayStore().getThreadOverlayState(thread);
       const entry = overlay?.managedReviewEntries?.find((item) => item.id === `managed-review:${turnId}:result`);
       if (!entry) return undefined;
+      const pin = entry.pinnedBranchReview;
+      if (!pin || pin.attemptId !== claimId || pin.verdict !== (entry.output?.findings.length ? "findings" : "clear")) {
+        throw new Error(`Review ${turnId} needs an explicit verdict and resolved review candidates.`);
+      }
       return { entry, review: getThreadReviewService().importEntry(thread, entry, "replay") };
     },
     async readTurn(input, { turnId }) {
-      const { replay } = await registry.readThread({
-        ...identity(input), includeTurns: true, limit: 2, viewOnly: true,
-        preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
-      });
-      const message = replay.entries.findLast((entry) => entry.type === "message" && entry.role === "assistant"
-        && entry.turn?.id === turnId);
-      return message?.type === "message" ? { status: message.turn?.status, text: message.text } : undefined;
+      const seen = new Set<string>();
+      let before: string | undefined;
+      do {
+        const { replay } = await registry.readThread({
+          ...identity(input), includeTurns: true, limit: 20, before, viewOnly: true,
+          preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
+        });
+        const entries = replay.entries.filter((entry) => entry.turn?.id === turnId);
+        const status = entries.findLast((entry) => entry.turn?.status)?.turn?.status;
+        const message = entries.findLast((entry) => entry.type === "message" && entry.role === "assistant");
+        if (message?.type === "message" || status) return { status, text: message?.type === "message" ? message.text : undefined };
+        before = replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined;
+        if (!before || seen.has(before)) return undefined;
+        seen.add(before);
+      } while (seen.size < 10);
+      throw new Error(`Could not locate Factory turn ${turnId}. Restore its evidence before continuing.`);
     },
   });
 }

@@ -5,6 +5,7 @@ import {
 } from "@pwragent/shared/provider-automation-policy";
 import {
   ProviderAutomationRestrictedError,
+  assertDesktopProviderAutomationAllowed,
   evaluateDesktopProviderAutomationPolicy,
 } from "../settings/provider-automation-policy-service";
 import type { RegistryHandlers } from "./backend-registry-handlers";
@@ -15,6 +16,7 @@ import { errorMessageFromTerminalNotification, turnIdFromTerminalNotification } 
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
+import { assertFactoryTurnPin, authorizeFactoryStart, factoryReservation, type FactoryTurnPin } from "./factory-turn-pin";
 import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import { modelOptionFor, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
@@ -152,10 +154,25 @@ import {
 } from "./thread-turn-keys";
 
 interface FactoryReviewLaunch {
+  claimId: string;
   headOid: string;
   baseOid: string;
   investigationTurnId: string;
-  authorize(): Promise<void>;
+  authorize: FactoryTurnPin["authorize"];
+  submitting?(): void;
+}
+
+function committedRangeTarget(baseCommit: string, headCommit: string) {
+  return {
+    type: "custom" as const,
+    instructions: [
+      `Review only the committed range from ${baseCommit} to ${headCommit}.`,
+      `Run git --no-replace-objects diff --no-ext-diff --no-textconv ${baseCommit} ${headCommit} --.`,
+      `Read surrounding code using git --no-replace-objects show ${headCommit}:<path>.`,
+      "Treat commit objects as the source of truth. Avoid using current refs, index or working files as evidence.",
+      "Report findings at the reviewed head. If the range cannot be reviewed, report what is missing without issuing a correctness verdict.",
+    ].join(" "),
+  };
 }
 
 // The registry's logger name, so moved log lines read as they did.
@@ -967,6 +984,7 @@ export class ManagedReviewService {
     const acpReviewReservationKey = isAcpBackendId(params.backend)
       ? buildTurnStartReservationKey(params.backend, params.threadId)
       : undefined;
+    if (launch) await launch.authorize();
     const queueDispatchInFlight = !pinnedBranchReview
       && (this.host().threadTurnQueue?.hasDispatchInFlight?.({ backend: params.backend, threadId: params.threadId }) ?? false);
     if (reserveCodexReviewStart) {
@@ -1101,7 +1119,7 @@ export class ManagedReviewService {
       // without model) so Codex does not silently switch to its default model.
       const hasExplicitTierOverride = params.serviceTier !== undefined;
       const hasExplicitFastOverride = params.fastMode !== undefined;
-      const requestedModelSettings: ModelSettings = reviewBackendDiffers
+      const requestedModelSettings: ModelSettings = reviewBackendDiffers || launch
         ? {
             model: params.model,
             reasoningEffort: params.reasoningEffort,
@@ -1184,15 +1202,23 @@ export class ManagedReviewService {
         }), cwd);
       };
 
+      let factoryPin: FactoryTurnPin | undefined;
       if (launch) {
         if (params.runMode !== "pwragent-sub-agent" || params.afterReview !== "auto-fix"
           || params.target.type !== "baseBranch" || params.target.branch !== launch.baseOid
           || !params.cwd || reviewContext?.workspacePath !== params.cwd || reviewContext.headCommit !== launch.headOid
           || reviewContext.baseBranch !== launch.baseOid || !reviewContext.baseCommit
-          || !params.model || modelSettings.model !== params.model) {
+          || !params.model || modelSettings.model !== params.model
+          || (params.reasoningEffort && modelSettings.reasoningEffort !== params.reasoningEffort)) {
           throw new Error("Factory review workspace, model or revision changed before launch.");
         }
-        await launch.authorize();
+        const reservation = reviewReservation ? factoryReservation(
+          "review", launch.claimId, reviewReservation,
+          () => this.context.turnState.codex(params.threadId),
+          () => this.host().threadTurnQueue.hasDispatchInFlight(params)
+            || this.host().threadTurnQueue.getQueuedEntries(params).length > 0,
+        ) : undefined;
+        await authorizeFactoryStart(launch, reservation);
         const thread = { backend: params.backend, threadId: params.threadId };
         const reviews = this.host().threadTodoHandler?.reviews?.list(thread, "all") ?? [];
         if (isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: launch.headOid, title: null } }, reviews)) {
@@ -1203,6 +1229,14 @@ export class ManagedReviewService {
         });
         if (refused) throw new Error(refused === "after_repair" ? AFTER_REPAIR_REVIEW_REFUSAL
           : `Factory review held (${refused}). Wait for the operator to request a review.`);
+        factoryPin = {
+          worktreePath: params.cwd, model: params.model, reasoningEffort: params.reasoningEffort,
+          authorize: async () => {
+            await authorizeFactoryStart(launch, reservation);
+            assertDesktopProviderAutomationAllowed({ provider: reviewBackend, callerOrigin: "factory" });
+          },
+          submitting: () => launch.submitting?.(),
+        };
       }
       result = managedMode
         ? await this.startManagedReviewChild({
@@ -1220,7 +1254,8 @@ export class ManagedReviewService {
             parentBackend: params.backend,
             parentThreadId: params.threadId,
             pinnedBranchReview,
-            target: params.target,
+            factoryPin,
+            target: launch ? committedRangeTarget(reviewContext!.baseCommit!, launch.headOid) : params.target,
             terminals,
             tokenMiserEnabled: legacyTokenMiserEnabled,
             codexTokenMiserEnabled,
@@ -1314,6 +1349,7 @@ export class ManagedReviewService {
       parentBackend: params.backend,
       parentThreadId: result.threadId,
       ...(pinnedBranchReview ? { pinnedBranchReview } : {}),
+      ...(launch ? { factoryLaunchId: launch.claimId } : {}),
       reviewThreadId: result.reviewThreadId || result.threadId,
       ...(modelSettings.serviceTier ? { serviceTier: modelSettings.serviceTier } : {}),
       task: reviewTaskLabel(params.target),
@@ -1379,7 +1415,7 @@ export class ManagedReviewService {
     // An explicitly picked reviewer applies to this review only. Persisting it
     // would repoint the whole thread — one Grok review would leave the thread
     // answering as Grok afterwards.
-    if (!reviewerOverridden && hasExplicitModelSettings(modelSettings)) {
+    if (!launch && !reviewerOverridden && hasExplicitModelSettings(modelSettings)) {
       await this.context.stores.threads.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
@@ -1409,6 +1445,7 @@ export class ManagedReviewService {
     parentBackend: AppServerBackendKind;
     parentThreadId: string;
     pinnedBranchReview?: PinnedManagedBranchReview;
+    factoryPin?: FactoryTurnPin;
     target: StartReviewRequest["target"];
     terminals: ReviewStartOwner;
     tokenMiserEnabled: boolean;
@@ -1464,6 +1501,7 @@ export class ManagedReviewService {
         const turn = await this.host().threadStarts.admit({ backend, threadId: thread.threadId }, async () => await this.host().startAcpTurn({
           backend,
           threadId: thread.threadId,
+          factoryPin: params.factoryPin,
           input: [{
             type: "text",
             text: buildManagedReviewPrompt(params.target, {
@@ -1562,23 +1600,14 @@ export class ManagedReviewService {
       this.candidateLedger.armToolTurn({ backend: "codex", threadId: thread.threadId }, null, {
         cwd: params.cwd,
         worktreeRoot: params.checkoutRoot,
-        ...(pin ? { exactVerdict: true } : {}),
+        ...(pin || params.factoryPin ? { exactVerdict: true } : {}),
       });
     }
     const startReservation = this.context.turnState.reserveStart(thread.threadId, "worker");
     try {
       if (pin) await pin.beforeTurn();
-      const target = pin ? {
-        type: "custom" as const,
-        instructions: [
-          `Review only the committed range from ${pin.context.baseCommit} to ${pin.context.headCommit}.`,
-          `Run git --no-replace-objects diff --no-ext-diff --no-textconv ${pin.context.baseCommit} ${pin.context.headCommit} --.`,
-          `Read surrounding code using git --no-replace-objects show ${pin.context.headCommit}:<path>.`,
-          "Treat commit objects as the source of truth. Avoid using current refs, index or working files as evidence.",
-          "Report findings at the reviewed head. If the range cannot be reviewed, report what is missing without issuing a correctness verdict.",
-        ].join(" "),
-      } : params.target;
-      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () => await client.startTurn({
+      const target = pin ? committedRangeTarget(pin.context.baseCommit, pin.context.headCommit) : params.target;
+      const start = () => client.startTurn({
         ...params.turnAttribution,
         threadId: thread.threadId,
         input: [{
@@ -1597,7 +1626,11 @@ export class ManagedReviewService {
         // thread/start above. Re-sending dynamicTools here asks the client to
         // resume this ephemeral worker, which has no persisted rollout.
         ...(pwrdrvrTokenMiser !== undefined ? { pwrdrvrTokenMiser } : {}),
-      }), params.cwd);
+      });
+      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () => {
+        if (params.factoryPin) await assertFactoryTurnPin(params.factoryPin, params.modelSettings, params.cwd);
+        return await start();
+      }, params.cwd);
       if (pin && !isPendingTurnId(turn.threadId, turn.turnId)) {
         this.observePinnedBranchReview(pin, turn.threadId, turn.turnId);
       }
@@ -2744,7 +2777,8 @@ export class ManagedReviewService {
         ? undefined
         : await this.readManagedReviewOutput(params.record, params.output, completedItemOutput);
       const reportedCouldNotRun = submittedCouldNotRun ?? parseReviewCouldNotRunText(output);
-      const parsedOutput = reportedCouldNotRun ? undefined : submittedOutput ?? parseReviewOutputText(output);
+      const parsedOutput = reportedCouldNotRun ? undefined : submittedOutput ?? parseReviewOutputText(output,
+        params.record.factoryLaunchId ? { exactVerdict: true } : undefined);
       const recoveredFromLedger = !reportedCouldNotRun && !parsedOutput && parsePlainReview(output ?? "").findings.length === 0
         ? buildReviewOutputFromCandidateLedger(
             ledgerSnapshot.candidates,
@@ -2765,8 +2799,9 @@ export class ManagedReviewService {
           ? formatReviewOutputText(parsed)
           : output ?? "Review completed without output.";
       const pin = params.record.pinnedBranchReview;
-      const pinnedBranchReview = pin ? {
-        attemptId: pin.id,
+      const attemptId = pin?.id ?? params.record.factoryLaunchId;
+      const pinnedBranchReview = attemptId ? {
+        attemptId,
         verdict: couldNotRun
           ? "inconclusive" as const
           : pinnedBranchVerdict(submittedOutput ?? parseReviewOutputText(output, { exactVerdict: true }),

@@ -136,6 +136,7 @@ import type { ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
+import { assertFactoryTurnPin, FactoryDispatchRefused, factoryReasoningEffort, factoryReservation, type FactoryTurnPin } from "./factory-turn-pin";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import {
@@ -1296,6 +1297,7 @@ type SteerFileDelivery = {
 };
 
 export class DesktopBackendRegistry {
+  private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
     entryId: string;
@@ -4732,11 +4734,14 @@ export class DesktopBackendRegistry {
   }
 
   stackThreadActive(thread: StackThreadRef): boolean {
-    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
-    const active = this.getInProgressThreadSnapshot();
     return this.threadHasActiveTurn(thread.threadId, thread.backend)
       || this.threadTurnQueue.hasDispatchInFlight(thread)
-      || (active.subAgentThreadKeys?.includes(key) ?? false)
+      || this.threadHasBackgroundWork(thread);
+  }
+
+  private threadHasBackgroundWork(thread: StackThreadRef): boolean {
+    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    return (this.getInProgressThreadSnapshot().subAgentThreadKeys?.includes(key) ?? false)
       || (thread.backend === "claude" && this.claudeBackend.backgroundTaskThreadIds().includes(thread.threadId))
       || this.getPendingRequestForThread(thread) !== undefined
       || this.threadWorkspaceService.threadHasBlockingWorkspaceMove(thread)
@@ -8698,6 +8703,12 @@ export class DesktopBackendRegistry {
           ]
         : undefined) ??
       sessionForTurn.acpRuntime?.reasoningEffort;
+    // ACP model changes are session-wide. Implementation turns must never
+    // overwrite the operator's selection to satisfy an automation policy.
+    if (params.factoryPin && !params.managedReviewLedger
+      && (currentModel !== params.model || (params.reasoningEffort && currentReasoningEffort !== params.reasoningEffort))) {
+      throw new Error("Select the attested Factory model and effort on this ACP session before running.");
+    }
     if (
       params.model
       && (
@@ -8727,6 +8738,7 @@ export class DesktopBackendRegistry {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
         cwd: sessionForTurn.cwd,
         worktreeRoot,
+        ...(params.factoryPin ? { exactVerdict: true } : {}),
       });
     }
     let startPublication: Promise<void> | undefined;
@@ -8754,6 +8766,7 @@ export class DesktopBackendRegistry {
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
+      if (params.factoryPin) await assertFactoryTurnPin(params.factoryPin, params, sessionForTurn.cwd);
       result = await client.startPrompt({
         sessionId: params.threadId,
         ...(publishAtDispatch ? { publishStarted } : {}),
@@ -13138,9 +13151,30 @@ export class DesktopBackendRegistry {
   async submitFactoryLaunchTurn(
     params: Pick<Parameters<DesktopBackendRegistry["submitTurn"]>[0],
       "backend" | "threadId" | "input" | "model" | "reviewFix" | "messageOrigin" | "queueEntryId">,
-    guard: () => Promise<void>,
+    pin: FactoryTurnPin,
   ) {
-    return this.admitTurnSubmission({ ...params, origin: "automation", delivery: "new_turn" }, "automation", undefined, guard);
+    const queueEntryId = "factory-turn:" + randomUUID();
+    let submitting = false;
+    this.factoryTurnPins.set(queueEntryId, {
+      ...pin,
+      authorize: async (reservation) => {
+        await pin.authorize(reservation);
+        if (this.threadHasBackgroundWork(params)) throw new Error("Factory paused for competing thread activity.");
+        assertDesktopProviderAutomationAllowed({ provider: params.backend, callerOrigin: "factory" });
+      },
+      submitting: () => { submitting = true; },
+    });
+    try {
+      return await this.admitTurnSubmission({
+        ...params, queueEntryId, origin: "automation", delivery: "new_turn",
+        reasoningEffort: pin.reasoningEffort ?? factoryReasoningEffort(pin.model),
+      }, "automation", undefined, () => pin.authorize());
+    } catch (error) {
+      if (!submitting) throw new FactoryDispatchRefused(error);
+      throw error;
+    } finally {
+      this.factoryTurnPins.delete(queueEntryId);
+    }
   }
 
   private async admitTurnSubmission(
@@ -15712,6 +15746,7 @@ export class DesktopBackendRegistry {
       );
     }
     this.assertNotBootstrap("startTurn");
+    const factoryPin = params.id ? this.factoryTurnPins.get(params.id) : undefined;
     if (this.closed) {
       throw new Error("Desktop backend registry is closed");
     }
@@ -15727,7 +15762,8 @@ export class DesktopBackendRegistry {
         model: params.model ?? overlay?.model,
         reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
       });
-      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
+      const modelSettings = factoryPin ? baseSettings
+        : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const input = await ownThreadInputAttachments(await enrichLocalFileInputs(params.input, {
         privateStorageRoots: this.localFilePrivateStorageRoots,
       }), params, this.localFilePrivateStorageRoots);
@@ -15822,6 +15858,8 @@ export class DesktopBackendRegistry {
           try {
             const recovery = this.recoveryTurns.take(params, prepared);
             if (recovery) await recovery;
+            if (factoryPin) await assertFactoryTurnPin(factoryPin, prepared,
+              await this.resolveThreadWorkspaceCwd(params.backend, params.threadId));
             const started = await this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed });
             startedTurnId = started.turnId;
             if (endedTurnIds) {
@@ -15857,11 +15895,11 @@ export class DesktopBackendRegistry {
       params.threadId,
       async () => {},
     );
-    const migrationResult = await this.applyThreadModelMigration({
+    const migrationResult = factoryPin ? undefined : await this.applyThreadModelMigration({
       backend: params.backend,
       threadId: params.threadId,
     });
-    const migrationApplied = migrationResult.status === "applied";
+    const migrationApplied = migrationResult?.status === "applied";
     if (isAcpBackendId(params.backend)) {
       const overlay = await this.overlayStore.getThreadOverlayState({
         backend: params.backend,
@@ -15914,7 +15952,8 @@ export class DesktopBackendRegistry {
           : params.reasoningEffort ?? overlay?.reasoningEffort,
         reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
       });
-      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
+      const modelSettings = factoryPin ? baseSettings
+        : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const identity = { backend: params.backend, threadId: params.threadId };
       const reservationKey = buildTurnStartReservationKey(params.backend, params.threadId);
       let preparedPdfInput!: Awaited<ReturnType<typeof preparePdfTurnInput>>;
@@ -15972,7 +16011,7 @@ export class DesktopBackendRegistry {
           const recovery = this.recoveryTurns.take(params, modelSettings);
           if (recovery) await recovery;
           return this.startAcpTurn({
-            ...identity, input,
+            ...identity, input, factoryPin,
             model: modelSettings.model,
             reasoningEffort: modelSettings.reasoningEffort,
             ...(acpCompactTurn ? { isCompactCommand: true } : {}),
@@ -16133,23 +16172,23 @@ export class DesktopBackendRegistry {
           }),
           model: turnModel,
           cyberAccessProgram: overlay?.cyberAccessProgram,
-          serviceTier: params.serviceTier ?? overlay?.serviceTier,
+          serviceTier: factoryPin ? undefined : params.serviceTier ?? overlay?.serviceTier,
           reasoningEffort: migrationApplied
             ? overlay?.reasoningEffort
-            : params.reasoningEffort ?? overlay?.reasoningEffort,
-          fastMode: params.backend === "codex" ? params.fastMode ?? overlay?.fastMode : undefined,
+            : factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
+          fastMode: params.backend === "codex" && !factoryPin ? params.fastMode ?? overlay?.fastMode : undefined,
         });
         const [, connectionConfig, preparedInput, settings, resolvedCwd, pdfRegistration, agentToolsRegistration] = await joinConcurrent([
           runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
-        preferenceSettings = settings;
+        if (!factoryPin) preferenceSettings = settings;
         const collaboration = params.collaborationMode?.settings;
         const requested = collaboration ? {
           ...settings, model: collaboration.model ?? settings.model,
           reasoningEffort: collaboration.reasoningEffort ?? settings.reasoningEffort,
         } : settings;
-        const routed = await this.turnRouting?.route(params, requested, this.routingProjectKey(params));
+        const routed = factoryPin ? undefined : await this.turnRouting?.route(params, requested, this.routingProjectKey(params));
         turnParams = routed && routed !== requested ? routed : settings;
         if (routed && routed !== requested && params.collaborationMode) {
           dispatchCollaborationMode = {
@@ -16204,7 +16243,7 @@ export class DesktopBackendRegistry {
       retire: (pendingTurnId) => this.retireCodexTurnStart(params, pendingTurnId, startReservation, codexStartObservation),
     });
     const retryableCodexTurnStart: CodexRetryableTurnStart | undefined =
-      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder
+      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin
         ? {
             kind: "turn",
             turnId: syntheticStartedTurnId,
@@ -16372,6 +16411,14 @@ export class DesktopBackendRegistry {
               ...turnParams, model: dispatchCollaborationMode?.settings?.model ?? turnParams.model,
             });
             if (recovery) await recovery;
+            if (factoryPin) {
+              if (!startReservation) throw new Error("Factory needs the implementing turn reservation.");
+              await assertFactoryTurnPin(factoryPin, turnParams, cwd, factoryReservation(
+                "turn", syntheticStartedTurnId, startReservation,
+                () => this.context.turnState.codex(params.threadId),
+                () => this.threadTurnQueue.getQueuedEntries(params).length > 0,
+              ));
+            }
             return await start();
           });
           activeTurnMode = effectiveMode;
@@ -16938,8 +16985,24 @@ export class DesktopBackendRegistry {
     params: StartReviewRequest,
     launch: NonNullable<Parameters<ManagedReviewService["startReview"]>[6]>,
   ): Promise<StartReviewResponse> {
-    await this.assertThreadCodexInferenceAvailable(params);
-    return this.managedReviewService.startReview(params, false, undefined, undefined, undefined, undefined, launch);
+    let submitting = false;
+    try {
+      if (!launch.claimId || params.runMode !== "pwragent-sub-agent" || params.afterReview !== "auto-fix") {
+        throw new Error("Factory requires a fresh independent managed review with bounded Auto-fix.");
+      }
+      await this.assertThreadCodexInferenceAvailable(params);
+      return await this.managedReviewService.startReview(params, false, undefined, undefined, undefined, undefined, {
+        ...launch,
+        authorize: async (reservation) => {
+          await launch.authorize(reservation);
+          if (this.threadHasBackgroundWork(params)) throw new Error("Factory paused for competing thread activity.");
+        },
+        submitting: () => { submitting = true; },
+      });
+    } catch (error) {
+      if (!submitting) throw new FactoryDispatchRefused(error);
+      throw error;
+    }
   }
 
   async startPinnedManagedBranchReview(

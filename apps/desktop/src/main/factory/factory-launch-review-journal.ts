@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
 import type { LaunchAttempt, LaunchTerminal } from "./factory-launch-review-ports";
 
@@ -41,9 +42,9 @@ export function launchJournal(evidenceDir: string) {
     }
   };
   const key = (input: FactoryLaunchInput, round: number) => "review-" + digest([input.claimId, round]);
-  const binding = (input: FactoryLaunchInput, stepId = input.step.id) => digest([
+  const binding = (input: FactoryLaunchInput, stepId = input.step.id, models = input.automation.models) => digest([
     input.ownerProjectKey, input.backend, input.threadId, input.worktreePath,
-    input.branch, input.baseBranch, input.baseOid, stepId, input.policyKey, input.planDigest, input.automation.models,
+    input.branch, input.baseBranch, input.baseOid, stepId, input.policyKey, input.planDigest, models,
   ]);
   const callback = ({ backend, threadId, turnId }: Omit<LaunchTerminal, "status">) =>
     "turn-" + digest([backend, threadId, turnId]);
@@ -56,7 +57,9 @@ export function launchJournal(evidenceDir: string) {
       return id;
     },
     accept(input: FactoryLaunchInput, attempt: LaunchAttempt) {
-      if (!attempt.turnId || !record(attempt.id + ".start", attempt)) {
+      if (!attempt.turnId || isPendingTurnId(input.threadId, attempt.turnId)
+        || (attempt.reviewThreadId && isPendingTurnId(attempt.reviewThreadId, attempt.turnId))
+        || !record(attempt.id + ".start", { ...attempt, models: input.automation.models })) {
         throw new Error("Factory could not confirm a unique provider turn.");
       }
       record(callback({ ...input, turnId: attempt.turnId }), attempt.id);
@@ -65,8 +68,10 @@ export function launchJournal(evidenceDir: string) {
       const id = key(input, round);
       const claim = read<string>(id);
       if (claim === undefined) return undefined;
-      const receipt = read<LaunchAttempt>(id + ".start");
-      if (claim !== binding(input) || receipt?.id !== id || receipt.round !== round || !receipt.turnId) {
+      const receipt = read<LaunchAttempt & { models?: FactoryLaunchInput["automation"]["models"] }>(id + ".start");
+      const models = input.reconcileOnly ? receipt?.models : input.automation.models;
+      if (claim !== binding(input, input.step.id, models) || receipt?.id !== id || receipt.claimId !== input.claimId
+        || receipt.round !== round || !receipt.turnId) {
         throw new Error("Factory dispatch is stale or unconfirmed. Check the original turn before starting another.");
       }
       return receipt;

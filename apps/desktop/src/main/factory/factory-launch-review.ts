@@ -1,6 +1,7 @@
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
+import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { investigationPrompt, investigationProof } from "./factory-launch-investigation";
 import { launchJournal } from "./factory-launch-review-journal";
 import type { LaunchAttempt, LaunchReviewPorts, LaunchRole } from "./factory-launch-review-ports";
@@ -20,14 +21,16 @@ function roleModel(input: FactoryLaunchInput, role: LaunchRole) {
 function evidence(input: FactoryLaunchInput, attempt: LaunchAttempt, detail: string): FactoryWorkflowCompletedStep {
   return {
     stepId: input.step.id, headOid: input.headOid, baseOid: input.baseOid, policyKey: input.policyKey,
-    at: Date.now(), turnId: attempt.turnId, model: attempt.model, detail,
+    at: Date.now(), turnId: attempt.turnId, model: attempt.model,
+    detail: attempt.reasoningEffort ? `${detail} · ${attempt.reasoningEffort} reasoning` : detail,
   };
 }
 
 function running(attempt: LaunchAttempt): Result {
+  const model = attempt.reasoningEffort ? `${attempt.model} (${attempt.reasoningEffort})` : attempt.model;
   return {
     status: "running", turnId: attempt.turnId,
-    detail: `${attempt.role} · ${attempt.model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
+    detail: `${attempt.role} · ${model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
   };
 }
 
@@ -51,19 +54,24 @@ async function dispatch(
   const id = journal.reserve(input, round);
   // A provider turn has no reliable final marginal charge on every backend.
   // Keep the full reservation unless a charge can be proven.
-  await ports.reserveSpend({
+  const settle = await ports.reserveSpend({
     projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
     claimId: id, planDigest: input.planDigest, maxUsd, kind: role,
   });
-  await input.authorize();
-  const base = { id, headOid: input.headOid, round, role, model, maxUsd };
-  let attempt: LaunchAttempt;
-  if (prompt !== undefined) {
-    const { turnId } = await ports.startTurn(input, { id, prompt, model, repair });
-    attempt = { ...base, turnId, reviewId: repair?.id };
-  } else {
+  const reasoningEffort = factoryReasoningEffort(model);
+  const base = { id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd };
+  let submitting = false;
+  try {
+    await input.authorize();
+    submitting = true;
+    if (prompt !== undefined) {
+      const { turnId } = await ports.startTurn(input, { id, prompt, model, reasoningEffort, repair });
+      const attempt = { ...base, turnId, reviewId: repair?.id };
+      journal.accept(input, attempt);
+      return running(attempt);
+    }
     const response = await ports.startReview(input, {
-      backend: input.backend, threadId: input.threadId, cwd: input.worktreePath, model,
+      backend: input.backend, threadId: input.threadId, cwd: input.worktreePath, model, reasoningEffort,
       runMode: "pwragent-sub-agent", afterReview: "auto-fix", reviewBackend: provider,
       // Never let a moving branch name change the requested diff.
       target: { type: "baseBranch", branch: input.baseOid },
@@ -72,10 +80,13 @@ async function dispatch(
       || !response.reviewThreadId || response.reviewThreadId === input.threadId) {
       return blocked("Independent review did not start in a distinct managed thread.");
     }
-    attempt = { ...base, turnId: response.turnId, reviewThreadId: response.reviewThreadId, reviewBackend: provider };
+    const attempt = { ...base, turnId: response.turnId, reviewThreadId: response.reviewThreadId, reviewBackend: provider };
+    journal.accept(input, attempt);
+    return running(attempt);
+  } catch (error) {
+    if (!submitting || error instanceof FactoryDispatchRefused) await settle(0);
+    throw error;
   }
-  journal.accept(input, attempt);
-  return running(attempt);
 }
 
 async function readProof(ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, attempt: LaunchAttempt) {
@@ -83,7 +94,9 @@ async function readProof(ports: LaunchReviewPorts, journal: Journal, input: Fact
   if (terminal && terminal !== "completed") throw new Error(`Factory ${attempt.role} turn ${attempt.turnId} ${terminal}.`);
   const turn = await ports.readTurn(input, attempt);
   if (!turn || turn.status === "in_progress" || (!turn.status && !terminal)) {
-    if (terminal && !turn) throw new Error(`Restore turn ${attempt.turnId} to verify its investigation evidence.`);
+    if (terminal || ports.active?.(input, attempt) === false) {
+      throw new Error(`Restore turn ${attempt.turnId} to verify its investigation evidence.`);
+    }
     return undefined;
   }
   if (turn.status && turn.status !== "completed") throw new Error(`Factory turn ${attempt.turnId} ${turn.status}.`);
@@ -101,6 +114,7 @@ function validateReview(
   if (entry.id !== `managed-review:${attempt.turnId}:result` || entry.turn?.id !== attempt.turnId
     || entry.turn.status !== "completed" || entry.couldNotRun || !entry.output
     || !entry.reviewer || entry.reviewer.backend !== attempt.reviewBackend || entry.reviewer.model !== attempt.model
+    || (attempt.reasoningEffort && entry.reviewer.reasoningEffort !== attempt.reasoningEffort)
     || context?.workspacePath !== input.worktreePath || context.gitBranch !== input.branch
     || context.headCommit !== attempt.headOid || context.baseBranch !== input.baseOid
     || !context.baseCommit || !review || review.sourceKey !== entry.id || review.origin !== "automatic"
@@ -118,7 +132,9 @@ async function finishReview(
   const terminal = journal.terminal(input, initial);
   if (terminal && terminal !== "completed") return blocked(`Managed review ${initial.turnId} ${terminal}.`);
   const result = await ports.readReview(input, initial);
-  if (!result) return terminal ? blocked(`Missing managed review result for ${initial.turnId}.`) : running(initial);
+  if (!result) return terminal || ports.active?.(input, initial) === false
+    ? blocked(`Missing managed review result for ${initial.turnId}. Inspect the original child before retrying.`)
+    : running(initial);
   const { review, mergeBase: reviewedBase } = validateReview(input, initial, result);
   if (reviewedBase !== mergeBase) return blocked("The review merge base changed. Inspect the branch before continuing.");
   const limit = input.step.fixRounds ?? 2;
@@ -147,10 +163,17 @@ async function finishReview(
     return dispatch(ports, journal, input, "repair", round + 1, review);
   }
   if (review.status !== "handled" || (review.items.length && (!proof || input.headOid === initial.headOid
-    || review.fixedThroughCommit !== input.headOid || review.items.some((item) => !proof.verified.has(item.id))))) {
+    || review.items.some((item) => !proof.verified.has(item.id))))) {
     return blocked(`Review ${review.id} needs signed repairs and verified settlement through ${input.headOid}.`);
   }
   await input.authorize();
+  if (review.items.length) {
+    const current = ports.recordFixedThrough ? ports.recordFixedThrough(review, input.headOid) : review;
+    if (current?.fixedThroughCommit !== input.headOid || current.status !== "handled"
+      || current.fixedThroughAt !== current.resolution?.at || current.updatedAt !== review.updatedAt) {
+      return blocked(`Review ${review.id} changed during settlement. Check its latest findings.`);
+    }
+  }
   journal.settle(input, initial, review.id, repairs);
   const detail = `Reviewed ${initial.headOid} · ${review.id} · ${round}/${limit} repairs · verified through ${input.headOid}`;
   const investigation = last && proof ? { ...evidence(input, last, proof.detail), stepId: "investigate" } : undefined;
@@ -160,12 +183,45 @@ async function finishReview(
   };
 }
 
+// A stale claim cannot authorize any work. Only positive evidence that its last
+// provider turn ended lets the scheduler retire it and plan a new investigation.
+async function reconcileOnly(ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput): Promise<Result> {
+  const uncertain: Result = { status: "running", detail: "Confirm the previous Factory turn before changing the review range." };
+  const run = input.item.run;
+  const claim = run?.running?.claim;
+  if (!input.resume || !claim || claim.claimId !== input.claimId || run?.running?.stepId !== input.step.id
+    || run.backend !== input.backend || run.threadId !== input.threadId || claim.projectKey !== input.ownerProjectKey) return uncertain;
+  try {
+    const original = { ...input, ...claim };
+    let last = journal.attempt(original, 0);
+    if (!last || last.headOid !== claim.headOid) return uncertain;
+    // Check even a reserved but unacknowledged repair. Its predecessor's
+    // terminal callback cannot establish that the new turn has finished.
+    for (let round = 1; round <= 3; round++) {
+      const repair = journal.attempt(original, round);
+      if (!repair) break;
+      last = repair;
+    }
+    const terminal = journal.terminal(original, last);
+    const ended = terminal || (last.role === "review"
+      ? await ports.reviewEnded?.(original, last) && "completed"
+      : (await ports.readTurn(original, last))?.status);
+    if (ended && ["completed", "interrupted", "failed", "cancelled", "canceled"].includes(ended)) {
+      return blocked(`Factory turn ${last.turnId} ended on a superseded range. Investigate the current branch and base.`);
+    }
+  } catch {
+    // An unreadable receipt or transport failure is not a terminal event.
+  }
+  return uncertain;
+}
+
 export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = launchJournal(ports.evidenceDir)) {
   const active = new Set<string>();
   async function advance(input: FactoryLaunchInput): Promise<Result> {
     if (active.has(input.claimId)) return { status: "running" };
     active.add(input.claimId);
     try {
+      if (input.reconcileOnly) return await reconcileOnly(ports, journal, input);
       if (!input.claimId || !input.policyKey || !input.planDigest || input.item.peer
         || input.automation.mode !== "live" || input.automation.paused || !(input.automation.spendUsd > 0)
         || input.automation.excludedThreadRefs.includes(input.item.threadRef)
@@ -200,7 +256,8 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
     const { review, mergeBase } = validateReview(input, attempt, result);
     if (mergeBase !== await ports.inspect(input) || review.id !== row.reviewId || review.status !== "handled"
       || review.items.some((item) => item.status !== "addressed" || !item.resolution?.note.trim() || item.resolution.actor === "system")
-      || (review.items.length && (!repairs.length || review.fixedThroughCommit !== input.headOid))) {
+      || (review.items.length && (!repairs.length || review.fixedThroughCommit !== input.headOid
+        || review.fixedThroughAt !== review.resolution?.at))) {
       throw new Error("The managed review no longer covers this branch. Check every finding before publication.");
     }
     let head = attempt.headOid;

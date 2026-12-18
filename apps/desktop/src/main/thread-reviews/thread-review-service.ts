@@ -429,9 +429,11 @@ export class ThreadReviewService {
    * repeated settlement writes nothing. No change event, since nothing a
    * card shows changed.
    */
-  recordFixedThrough(id: string, commit: string, settledAt: number): ThreadReview | undefined {
+  recordFixedThrough(id: string, commit: string, settledAt: number, expectedUpdate?: number): ThreadReview | undefined {
     const stale = (review: ThreadReview): boolean =>
-      review.fixedThroughAt !== undefined && review.fixedThroughAt >= settledAt;
+      (review.fixedThroughAt !== undefined && review.fixedThroughAt >= settledAt)
+      || (expectedUpdate !== undefined && (review.updatedAt !== expectedUpdate || review.status !== "handled"
+        || review.resolution?.at !== settledAt));
     const snapshot = this.get(id);
     if (!snapshot || stale(snapshot)) return snapshot;
     return this.storage.runExclusive(() => {

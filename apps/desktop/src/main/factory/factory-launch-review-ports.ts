@@ -20,8 +20,10 @@ export interface FactoryLaunchSpend {
 
 export interface LaunchAttempt {
   id: string;
+  claimId: string;
   role: LaunchRole;
   model: string;
+  reasoningEffort?: string;
   headOid: string;
   round: number;
   turnId: string;
@@ -43,9 +45,14 @@ export interface LaunchReviewPorts extends FactoryLaunchSpend {
     id: string;
     prompt: string;
     model: string;
+    reasoningEffort?: string;
     repair?: ThreadReview;
   }): Promise<{ turnId: string }>;
   startReview(input: FactoryLaunchInput, request: StartReviewRequest): Promise<StartReviewResponse>;
+  active?(input: FactoryLaunchInput, attempt: LaunchAttempt): boolean;
+  /** Read the terminal overlay without importing a review or recording findings. */
+  reviewEnded?(input: FactoryLaunchInput, attempt: LaunchAttempt): Promise<boolean>;
+  recordFixedThrough?(review: ThreadReview, headOid: string): ThreadReview | undefined;
   readReview(input: FactoryLaunchInput, attempt: LaunchAttempt): Promise<{
     entry: AppServerThreadReviewEntry;
     review?: ThreadReview;

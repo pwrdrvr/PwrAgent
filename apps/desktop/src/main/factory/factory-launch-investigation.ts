@@ -26,7 +26,8 @@ export function investigationPrompt(
     `Work only in ${input.worktreePath} on ${input.branch} at ${input.headOid} against ${input.baseBranch} (${input.baseOid}).`,
     repair ? [
       `Fix open findings in managed review ${repair.id}. Read list_reviews for full context.`,
-      ...repair.items.filter((item) => item.status === "open").map((item) => item.id + " " + item.title),
+      ...repair.items.map((item) => item.id + " (" + item.status + ") " + item.title),
+      "Edit only open findings. Reverify all IDs above, including earlier fixes, on the final commit. Include every verified ID under verified.",
       "After signing fixes and verifying them, use update_review_item to mark each fixed item addressed with the change, test and commit. Leave unresolved findings open. Never decline or defer to pass the gate. Do not request another review.",
       "Recheck all three techniques on the resulting branch.",
     ].join("\n") : saved,
