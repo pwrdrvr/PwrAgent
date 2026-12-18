@@ -272,9 +272,10 @@ describe("to-do dispatch model picker", () => {
       ...model, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
     }] } }];
     const api = { listBackends: vi.fn(async () => ({ fetchedAt: 1, backends: catalog })) };
+    const onRun = vi.fn();
     render(<TodoDispatchProvider api={api} backends={backends} todos={[todo]}>
       <ThreadTodoCard todo={todo} running={false} instances={[peer]} localMachine={{ instanceId: "m4", label: "M4 Mini" }}
-        onRun={vi.fn()} onResolve={vi.fn()} onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+        onRun={onRun} onResolve={vi.fn()} onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
     </TodoDispatchProvider>);
     async function chooseMachine(name: RegExp) {
       await act(async () => { fireEvent.click(screen.getByTestId("todo-dispatch-machine")); });
@@ -283,10 +284,18 @@ describe("to-do dispatch model picker", () => {
     await chooseMachine(/^M5 Max/);
     expect(screen.getByTestId("todo-dispatch-machine").textContent).toContain("M5 Max");
     const badge = { name: "Daybreak Blue" };
-    expect(within(await openPicker()).getByRole("img", badge)).toBeTruthy();
+    const panel = await openPicker();
+    expect(within(panel).getByRole("img", badge)).toBeTruthy();
+    fireEvent.click(within(panel).getByRole("button", badge));
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     await chooseMachine(/^M4 Mini/);
     expect(within(await openPicker()).queryByRole("img", badge)).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await chooseMachine(/^M5 Max/);
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    expect(onRun).toHaveBeenCalledWith(todo, expect.objectContaining({
+      startOnInstanceId: "m5", cyberAccessProgram: "daybreakBlue", modelSettings: codex,
+    }));
   });
 
   it("does not borrow Daybreak eligibility from the mounted thread when opening a local card", async () => {

@@ -1,3 +1,4 @@
+import { isDaybreak, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { CodexSpeed } from "@pwragent/shared/codex-speed";
@@ -94,7 +95,8 @@ export type TodoDispatchTarget = {
   placement: TodoDispatchPlacement;
   environment: EnvironmentState & { selected?: string; changed: boolean };
   setMachine: (key: string) => void;
-  pickModel: (settings: ThreadTodoModelSettings) => void;
+  program?: CyberAccessProgram;
+  pickModel: (settings: ThreadTodoModelSettings, program?: CyberAccessProgram) => void;
   setSpeed: (speed: CodexSpeed) => void;
   setWorkMode: (workMode: ThreadTodoWorkMode) => void;
   setPlacement: (placement: ThreadTodoPlacement) => void;
@@ -197,6 +199,8 @@ export function useTodoDispatchTarget(params: {
   }
 
   const backend = model ? machineBackends?.find((entry) => entry.kind === model.settings.backend) : undefined;
+  const pick = choices.cyber?.[machine.key];
+  const program = pick && pick.model === model?.settings.model && model.settings.backend === "codex" ? pick.program : undefined;
   const fastAllowed = backend?.codexFastAllowed !== false
     && (machine.key !== LOCAL_DISPATCH_MACHINE || context.localCodexFastAllowed);
   const inheritsSpeed = onOwner && model?.settings.backend === todo.backend;
@@ -303,12 +307,15 @@ export function useTodoDispatchTarget(params: {
     },
     ...(access ? { access } : {}),
     setMachine: (key) => choose((current) => ({ ...current, machine: key === owner.key ? undefined : key })),
-    pickModel: (settings) => {
-      if (onOwner) {
-        params.pickOwnerModel(settings);
-        return;
-      }
-      choose((current) => ({ ...current, models: { ...current.models, [machine.key]: settings } }));
+    program,
+    pickModel: (settings, selectedProgram) => {
+      choose((current) => ({
+        ...current,
+        ...(!onOwner ? { models: { ...current.models, [machine.key]: settings } } : {}),
+        cyber: { ...current.cyber, [machine.key]: settings.model && isDaybreak(selectedProgram)
+          ? { model: settings.model, program: selectedProgram } : undefined },
+      }));
+      if (onOwner) params.pickOwnerModel(settings);
     },
     setSpeed: (next) => choose((current) => ({ ...current, speeds: { ...current.speeds, [machine.key]: next } })),
     setWorkMode: (next) => choose((current) => ({ ...current, workMode: next })),
@@ -322,6 +329,7 @@ export function useTodoDispatchTarget(params: {
     runOptions: () => ({
       ...(!onOwner && machine.instanceId ? { startOnInstanceId: machine.instanceId } : {}),
       ...(model ? { modelSettings: model.settings } : {}),
+      ...(program ? { cyberAccessProgram: program } : {}),
       // The owner inherits the raising thread's exact speed unless the
       // operator changed it; another machine always hears it.
       ...(speed && (!onOwner || speed.changed) ? { speed: speed.speed } : {}),
@@ -672,6 +680,8 @@ export function TodoDispatchFacts(props: {
     <TodoModelPicker
       todo={todo}
       selection={target.model!}
+      canPickProgram={!target.legacy && target.choicesShared}
+      program={target.program}
       onPick={target.pickModel}
       disabled={props.disabled}
       {...(modelSpeed ? { speed: modelSpeed } : {})}
@@ -680,6 +690,8 @@ export function TodoDispatchFacts(props: {
     <TodoModelPicker
       todo={todo}
       selection={target.model}
+      canPickProgram={!target.legacy && target.choicesShared}
+      program={target.program}
       onPick={target.pickModel}
       disabled={props.disabled}
       backends={target.backends ?? []}

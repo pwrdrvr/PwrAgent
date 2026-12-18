@@ -465,6 +465,13 @@ function buildCommands() {
   const move = row({ dirId: id, destination: id, expectedHead: id });
   const work = row({ runId: id, itemId: id, revision });
   const todoAction = { itemId: id, revision };
+  const reviewedStart = row({
+    model: id, program: one("daybreakBlue", "daybreakRed"), prompt: body,
+    executionMode: one("inherit", "default", "auto", "full-access"), nativeAccessMode: opt(id),
+    instanceId: opt(peer), reasoningEffort: opt(id), workMode: opt(one("local", "worktree")),
+    environment: opt(id), speed: opt(one("standard", "fast", "ultrafast")),
+    placement: opt(one("sibling", "sub_thread", "top_level")), startNewThread: opt(bool), allowOpenItems: opt(bool),
+  });
   const request = row({ requestId: id });
   const action = row({ actionId: id });
   const setting = row({ name: id, value: union(id, bool, u32) });
@@ -590,7 +597,10 @@ function buildCommands() {
     "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
     "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
-    "todo.action": todos(workScope, row({ ...todoAction, actionId: id })),
+    "todo.action": todos(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
+      "reviewed choices belong to a thread start", v => !v.start || v.actionId === "start_thread"),
+      row({ revision, startedThread: opt(row({ backend: id, threadId: id, instanceId: opt(peer), instanceLabel: opt(label),
+        setupFailure: opt(label) })), result: opt(body) })),
     "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
     "todo.disarm": todos(workScope, row(todoAction)),
     "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),

@@ -21,6 +21,7 @@ export interface NativeHost {
   // index must constrain project searches at the producer for this viewer.
   historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex } | undefined;
   domain?: DomainServer["owner"];
+  allowThreadManage?(peer: string): boolean;
   nativeScopes?(viewer: string, target: string, capabilities: FederationCapability[]): bigint;
 }
 
@@ -82,7 +83,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (!caps) return;
     const onward = target === local ? undefined : next(target);
     if (target !== local && (!onward?.peer || path.includes(onward.peer) || path.length >= 8)) return;
-    const grants = session.receiveScopes & (host.nativeScopes?.(source, target, caps) ?? scopes(caps));
+    const nativeManage = (session.receiveScopes & 8n) && host.allowThreadManage?.(source) ? 8n : 0n;
+    const grants = session.receiveScopes & (host.nativeScopes?.(source, target, caps) ?? (scopes(caps) | nativeManage));
     return { source, grants, caps, onward, role: transit ? PeerRole.client : session.peerRole };
   }
 

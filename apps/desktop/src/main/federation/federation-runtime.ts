@@ -1,3 +1,7 @@
+import { dispatchReviewedTodoStart, reviewedTodoOwner } from "./pwf3-todo-start";
+import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
+import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
+import type { RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
@@ -6,7 +10,7 @@ import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "./pwf3-application";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
-import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
+import { gatewayOffer, gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
@@ -1981,6 +1985,11 @@ export class DesktopFederationRuntime {
   private migrationFailed = false;
   private carrierStartupFailed = false;
 
+  private nativeThreadManagePeer(peer: string) {
+    return getDesktopSettingsService().readFederationConfig().nativeThreadManagePeers?.includes(peer) === true
+      && this.peerRole(peer) === "full";
+  }
+
   private protocolMode() {
     return getDesktopSettingsService().readFederationConfig().protocolMode ?? DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT;
   }
@@ -2017,7 +2026,7 @@ export class DesktopFederationRuntime {
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
     const { gatewayInstanceId: id, gatewayPublicKeyPem: pem } = options;
-    const pin = gatewayPin(id, pem);
+    const pin = gatewayPin(id, pem, this.nativeThreadManagePeer(id) ? gatewayOffer | 8n : gatewayOffer);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
@@ -4068,6 +4077,11 @@ export class DesktopFederationRuntime {
   async requestThreadTodoOperation<K extends ThreadTodoOperation>(
     target: FederationRemoteTarget, operation: K, request: ThreadTodoOperationRequest<K>,
   ): Promise<ThreadTodoOperationResponse<K>> {
+    if (operation === "runAction" && request && "cyberAccessProgram" in request && request.cyberAccessProgram !== undefined) {
+      const run = request as RunThreadTodoActionRequest;
+      const todo = await dispatchReviewedTodoStart(target.instanceId, this.application?.domain(target.instanceId), run);
+      return { todo } as ThreadTodoOperationResponse<K>;
+    }
     if (operation === "runAction" && request && "startNewThread" in request && request.startNewThread === true
       && this.todoQueueUnavailableInstance(target, "thread_todo_start_from_message")?.reason === "unsupported") {
       throw new Error("Update the card's PwrAgent owner to start a new thread from this handoff.");
@@ -6372,7 +6386,7 @@ export class DesktopFederationRuntime {
                 || peer.status === "rejected" || peer.status === "disabled" || peer.id === localInstanceId) continue;
               try {
                 pins.set(peer.id, trustedPeerPin(peer.id, peer.pinnedPublicKeyPem, peer.permissionRole,
-                  peer.capabilities, permissions));
+                  peer.capabilities, permissions, this.nativeThreadManagePeer(peer.id)));
               } catch {
                 // An unusable legacy key must never fall through to another pin.
               }
@@ -6426,6 +6440,9 @@ export class DesktopFederationRuntime {
                 return advertised.filter(cap => !granted || granted.has(cap));
               },
             },
+            allowThreadManage: peer => this.nativeThreadManagePeer(peer),
+            domain: reviewedTodoOwner(localInstanceId, createPwf3ReceiptStore,
+              id => getThreadTodoService().get(id), request => localThreadTodoOperations.runAction(request)),
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
             resourceCheckoutProtocol: (id, upstream) => {
               if (upstream) return this.gatewayCheckoutV2 ? 2 : undefined;

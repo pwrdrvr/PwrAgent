@@ -884,6 +884,8 @@ A transport ACK confirms delivery only. States are `accepted`, `dispatching`, `d
 
 For `todo.action` with actionId `start_thread`, optional typed-input key 4 carries the reviewed Daybreak start. Its integer keys are 1 model ID, 2 program (`daybreakBlue` or `daybreakRed`), 3 reviewed prompt, 4 reviewed execution mode, 5 optional reviewed native access mode, 6 optional destination instance, 7 optional reasoning effort, 8 optional work mode, 9 optional environment, 10 optional speed, 11 optional placement, 12 optional start-from-message flag and 13 optional allow-open-items flag. The target is the raising thread. The existing item revision binds the reviewed card (unsigned updatedAt milliseconds in the low eight bytes, high eight bytes zero). Reject other action IDs or scopes with these choices. Older decoders must refuse the unknown field. All ordinary execution-mode, stale-card and destination checks still apply. The completed receipt result retains revision at key 1 and may include key 2 started thread (1 backend, 2 threadId, 3 optional instanceId, 4 optional instance label, 5 optional setup failure), and key 3 operator-visible result text. The viewer updates the reviewed card directly from this receipt.
 
+The desktop owner grants native thread management to pinned, full peers named in `[federation].native_thread_manage_peers` (an array of instance IDs). The default list is empty. Reconnect to negotiate the grant. On a routed start, every receiving hop must authorize its ingress peer and the authenticated origin. An owner executing its own card can send the selected program in the existing destination launchpad.
+
 ### 8.7 Resources and raw bulk transfer
 
 ```text

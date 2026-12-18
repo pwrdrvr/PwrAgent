@@ -1,3 +1,4 @@
+import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useMemo, useState } from "react";
 import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -26,7 +27,7 @@ import { customTodoDispatchSettings, formatTodoDispatchSettings, todoDispatchRec
 type PickerProps = {
   todo: ThreadTodo;
   selection: ReturnType<typeof resolveThreadTodoModelSettings>;
-  onPick: (settings: ThreadTodoModelSettings) => void;
+  onPick: (settings: ThreadTodoModelSettings, program?: CyberAccessProgram) => void;
   disabled?: boolean;
 };
 
@@ -37,6 +38,8 @@ type MachinePickerProps = PickerProps & {
    */
   backends?: BackendSummary[];
   machineLabel?: string;
+  program?: CyberAccessProgram;
+  canPickProgram?: boolean;
   /** Marks the chip when the settings differ from the card's own. */
   changed?: boolean;
   /** The card's Codex speed, chosen in the same panel. */
@@ -149,7 +152,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
   return (
     <ModelSettingsPicker
       ariaLabel="Model for the new thread"
-      changed={differs || Boolean(speed?.changed)}
+      changed={differs || Boolean(speed?.changed) || isDaybreak(props.program)}
       disabled={props.disabled}
       size="card"
       testId="todo-dispatch-model"
@@ -186,8 +189,16 @@ export function TodoModelPicker(props: MachinePickerProps) {
         ...(backend?.kind === "codex" || backend?.kind === "acp:opencode"
           ? { thread: { model: selection.settings.model } }
           : {}),
+        ...(props.canPickProgram && backend?.kind === "codex" ? { cyber: {
+          program: props.program,
+          onSelect: (program: CyberAccessProgram, value = selection.settings.model) =>
+            props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort), program),
+          onReset: () => props.onPick(selection.settings),
+        } } : {}),
         onChange: (value) => {
-          if (backend) props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort));
+          const option = findOfferedModelOption(models, value);
+          const keep = isDaybreak(props.program) && modelCyberPrograms(option).includes(props.program);
+          if (backend) props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort), keep ? props.program : undefined);
         },
       }}
       {...(stops.length > 0 || hasModelDefault || selection.settings.reasoningEffort ? {
@@ -195,7 +206,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
           stops,
           value: selection.settings.reasoningEffort,
           ...(hasModelDefault ? { defaultOption: { value: MODEL_DEFAULT_EFFORT, label: "Default" } } : {}),
-          onChange: (reasoningEffort: string) => props.onPick({ ...selection.settings, reasoningEffort }),
+          onChange: (reasoningEffort: string) => props.onPick({ ...selection.settings, reasoningEffort }, props.program),
         },
       } : {})}
       {...(speed ? {

@@ -168,6 +168,7 @@ export type ThreadTodoStartChoices = {
   /** An environment id, or `none`. Absent keeps the default. */
   environment?: string;
   speed?: CodexSpeed;
+  cyberAccessProgram?: RunThreadTodoActionRequest["cyberAccessProgram"];
 };
 
 export type AddThreadTodoInput = {
@@ -1366,7 +1367,7 @@ export class ThreadTodoService {
       plan: startPlan(todo, action),
       action: { type: "start_thread", prompt: request.seenPrompt, executionMode: action.executionMode },
       todo: { id: todo.id, title: todo.title },
-      modelSettings: request.modelSettings, speed: request.speed,
+      modelSettings: request.modelSettings, speed: request.speed, cyberAccessProgram: request.cyberAccessProgram,
       environment: request.environment, workMode: request.workMode,
     });
   }
@@ -1543,6 +1544,7 @@ export class ThreadTodoService {
       const choices: ThreadTodoStartChoices = {
         ...(options.workMode ? { workMode: options.workMode } : {}),
         ...(options.environment ? { environment: options.environment } : {}),
+        ...(options.cyberAccessProgram ? { cyberAccessProgram: options.cyberAccessProgram } : {}),
         ...(options.speed ? { speed: options.speed } : {}),
       };
       const plan = startPlan(todo, action);

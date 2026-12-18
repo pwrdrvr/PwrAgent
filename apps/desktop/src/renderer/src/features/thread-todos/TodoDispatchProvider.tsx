@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -22,6 +23,7 @@ export type TodoDispatchChoices = {
   /** Absent: the card's owner. */
   machine?: string;
   models?: Readonly<Record<string, ThreadTodoModelSettings>>;
+  cyber?: Readonly<Record<string, { model: string; program: Exclude<CyberAccessProgram, "standard"> } | undefined>>;
   speeds?: Readonly<Record<string, CodexSpeed>>;
   /** An environment id, or `none`. */
   environments?: Readonly<Record<string, string>>;
