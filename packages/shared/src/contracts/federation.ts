@@ -1109,6 +1109,8 @@ export type FederationPairingEnrolledPeer = {
 };
 
 export type FederationPairingSessionSnapshot = {
+  /** Set only for a code issued on a protected Connect gateway. */
+  connectEndpoint?: string;
   id: string;
   /** Raw 8-character normalized code without hyphen. */
   code: string;
@@ -1183,7 +1185,7 @@ export type UpdateFederationPairingResponse = {
   fullInvite: string;
 };
 
-export type CancelFederationPairingRequest = Record<string, never>;
+export type CancelFederationPairingRequest = { sessionId?: string };
 
 export type CancelFederationPairingResponse = {
   cancelled: boolean;

@@ -109,6 +109,11 @@ function FederationReach() {
   </div>;
 }
 
+function ShowConnectCode({ className }: { className: string }) {
+  const focus = useFocusSettingsSection();
+  return <button type="button" className={className} onClick={() => focus?.("connect")}>Show code</button>;
+}
+
 export function FederationSettings(props: FederationSettingsProps) {
   const pairPhone = useRef<(() => void) | null>(null);
   const [edgePolicyRevision, setEdgePolicyRevision] = useState(0);
@@ -494,6 +499,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       .then(async () => {
         setConfirmingForget(false);
         setForgetPinImpact(undefined);
+        setEdgePolicyRevision(revision => revision + 1);
         await props.onSettingsChanged();
         await loadHealth();
       })
@@ -702,6 +708,7 @@ export function FederationSettings(props: FederationSettingsProps) {
     : undefined;
   const isUnpairedClient =
     federation.mode.value === "client" && !effectiveHealth.clientEnrollment;
+  const pairingButtonClass = isUnpairedClient ? "button button--secondary" : "button button--primary";
   const savedGatewayMode =
     federation.mode.value === "gateway" || federation.mode.value === "dual";
   const savedDirectRoute =
@@ -801,31 +808,31 @@ export function FederationSettings(props: FederationSettingsProps) {
             control={
               <div className="pairing-task">
                 <div className="settings-button-row">
-                  <button
-                    className={
-                      isUnpairedClient
-                        ? "button button--secondary"
-                        : "button button--primary"
-                    }
-                    type="button"
-                    disabled={!launchGuidedSetup}
-                    onClick={() =>
-                      launchGuidedSetup?.({
+                  {activePairingCodeOpen && pairingSession.connectEndpoint ? (
+                    <ShowConnectCode className={pairingButtonClass} />
+                  ) : (
+                    <button
+                      className={pairingButtonClass}
+                      type="button"
+                      disabled={!launchGuidedSetup}
+                      onClick={() => launchGuidedSetup?.({
                         flow: "federation-pair-host",
                         startAt: activePairingCodeOpen ? "code" : undefined,
-                      })
-                    }
-                  >
-                    {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
-                  </button>
+                      })}
+                    >
+                      {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
+                    </button>
+                  )}
                   {activePairingCodeOpen ? (
                     <button
                       className="button button--ghost"
                       type="button"
                       onClick={() => {
                         void props.desktopApi
-                          ?.cancelFederationPairing?.({})
-                          .then(() => setPairingSession(null))
+                          ?.cancelFederationPairing?.({ sessionId: pairingSession.id })
+                          .then(({ cancelled }) => {
+                            if (cancelled) setPairingSession(current => current?.id === pairingSession.id ? null : current);
+                          })
                           .catch((err: unknown) =>
                             setActionError(
                               err instanceof Error ? err.message : String(err),
@@ -1035,6 +1042,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           form folded inside it for endpoints configured by hand. Two sibling
           sections both titled "Cloudflare" read as a duplicate. */}
       <CloudflareSetup
+        pairingSession={pairingSession}
         edgePolicyRevision={edgePolicyRevision}
         phones={(enabled, checking, repair) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} repair={repair} pairRef={pairPhone} />}
         onPair={() => pairPhone.current?.()}

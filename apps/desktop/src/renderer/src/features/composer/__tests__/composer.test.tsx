@@ -11782,7 +11782,7 @@ describe("Composer", () => {
           { id: "git", kind: "worktree", label: "git", path: "/repo/git", worktreePath: "/worktrees/git" },
           {
             id: "pwrgit", kind: "local", label: "PwrGit", path: "/worktrees/PwrGit",
-            gitBranch: "feat/runtime-pin", repositoryKey: "github.com/fixture/PwrGit",
+            gitBranch: "feat/runtime-pin",
           },
         ],
         prs: gitRuntimePrs,

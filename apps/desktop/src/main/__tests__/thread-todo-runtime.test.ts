@@ -151,6 +151,23 @@ describe("thread to-do Start thread", () => {
     }));
   });
 
+  it("applies the approved program to creation and the first turn and refuses a stale catalog", async () => {
+    const { registry, runners } = fakeRegistry(FULL_ACCESS_SOL);
+    const model = FULL_ACCESS_SOL.model!;
+    const request = { sourceBackend: "codex", sourceThreadId: "source", crossProject: false, todo: CARD,
+      action: { type: "start_thread", prompt: "Go" }, modelSettings: { backend: "codex", model },
+      cyberAccessProgram: "daybreakBlue" } as const;
+    await expect(runners.startThread(request)).rejects.toThrow("no longer offers");
+    expect(registry.startThread).not.toHaveBeenCalled();
+    registry.readBackendModelOptions.mockResolvedValue({ models: [{ id: model,
+      availableAccessPrograms: { cyber: ["daybreakBlue"], daybreakAvailability: "available" },
+    }] } as never);
+    await runners.startThread(request);
+    for (const call of [registry.startThread, registry.startTurn]) {
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({ model, cyberAccessProgram: "daybreakBlue" }));
+    }
+  });
+
   it("lets the card's own settings win over the source thread's", async () => {
     const { registry, runners } = fakeRegistry(FULL_ACCESS_SOL);
 
@@ -885,7 +902,9 @@ describe("operator dispatch choices", () => {
         : { ok: true as const, data: {
             backend: "codex", threadId: "peer-thread", isLocal: false, instanceId: "win", instanceLabel: "win-lab",
           } });
+    const federationWithOrigin = vi.fn(() => federation as unknown as PwrAgentFederationHandler);
     const runners = createThreadTodoRunners({
+      federationWithOrigin,
       registry: registry as unknown as ThreadTodoRunnerRegistry, federation: federation as never,
     });
     await runners.startThreadOnInstance!({
@@ -896,8 +915,11 @@ describe("operator dispatch choices", () => {
         ...(selection === "proposal" ? { backend: "codex" as const, model: "gpt-6.1-sol", reasoningEffort: "high" } : {}),
       },
       ...(selection === "pick" ? { modelSettings: { backend: "codex" as const, model: "gpt-6.1-sol", reasoningEffort: "high" } } : {}),
+      cyberAccessProgram: selection === "pick" ? "daybreakBlue" : undefined,
       speed: "fast", workMode: "local", environment: "windows-ci",
     });
+    expect(federationWithOrigin).toHaveBeenCalledWith(expect.objectContaining({ kind: "agent" }),
+      selection === "pick" ? "daybreakBlue" : undefined);
     const created = federation.mock.calls
       .map(([request]) => request as { operation: string; args: Record<string, unknown> })
       .find((request) => request.operation === "create_instance_thread");
@@ -1204,7 +1226,7 @@ describe("thread to-do dispatch provenance", () => {
       threadId: "source-thread",
       todo: CARD,
     });
-    expect(federationWithOrigin).toHaveBeenCalledWith(TODO_ORIGIN);
+    expect(federationWithOrigin).toHaveBeenCalledWith(TODO_ORIGIN, undefined);
     // The project listing has no prompt to label.
     expect(operations(federation)).toEqual(["list_instance_projects"]);
     expect(operations(originFederation)).toEqual(["create_instance_thread"]);
@@ -1418,7 +1440,7 @@ async function dispatchDirectorCard(pages: number, targetPage: number, wrongInst
     expect(origin).not.toHaveBeenCalled();
   } else {
     await running;
-    expect(origin).toHaveBeenCalledWith({ kind: "agent", operatorApproved: true, threadTodo: CARD });
+    expect(origin).toHaveBeenCalledWith({ kind: "agent", operatorApproved: true, threadTodo: CARD }, undefined);
     expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({
       operation: "create_instance_thread",
       args: expect.objectContaining({

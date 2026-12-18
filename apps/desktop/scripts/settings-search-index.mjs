@@ -69,6 +69,7 @@ const SECTION_TAGS = new Map([
  * and why. Each is a place no route opens on its own.
  */
 export const UNSEARCHED_COMPONENTS = {
+  JoinComputer: "The address and code are transient steps opened from the Connect card.",
   ConnectGatewaySetup: "The Connect card opens this guided dialog. No route opens a setup step.",
   DomainChoice: "Cloudflare shows the domain picker only during account discovery.",
   EnvironmentEditor: "Edits one environment; it opens from that environment's row, not from a route.",

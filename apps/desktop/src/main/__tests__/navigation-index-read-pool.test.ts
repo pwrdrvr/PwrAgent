@@ -13,6 +13,87 @@ function deferred() {
 }
 
 describe("shared owner index reads", () => {
+  it("keeps running and queued reads from replacing a new owner's lease after reset", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const running = pool.read("owner", () => pending.promise, undefined, "v1");
+    const queued = pool.read("owner", async () => index, undefined, "v2");
+    pool.reset();
+
+    const fresh = { ...index };
+    const load = vi.fn(async () => fresh);
+    const current = pool.read("owner", load, undefined, "v2");
+    pending.resolve(index);
+    expect(await running).toBe(index);
+    expect(await queued).toBe(index);
+    expect(await current).toBe(fresh);
+    expect(await pool.read("owner", load, undefined, "v2")).toBe(fresh);
+    expect(load).toHaveBeenCalledTimes(1);
+    pool.reset();
+    expect(pool.retainedUsage()).toEqual({ entries: 0, bytes: 0 });
+  });
+
+  it.each([false, true])("isolates queued projection backing reads after reset (new lease: %s)", async (newLease) => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const running = pool.read("viewer", () => pending.promise, undefined, "v1", "projection");
+    const backing = vi.fn(async (_signal: AbortSignal, _checkpoint: () => void, previous: () => NavigationQueryIndex | undefined) =>
+      previous() ?? index);
+    const queued = pool.read("viewer", (signal) => pool.read("owner", backing, signal),
+      undefined, "v2", "projection");
+    pool.reset();
+    const fresh = { ...index };
+    if (newLease) await pool.read("owner", async () => fresh);
+    pending.resolve(index);
+    expect(await running).toBe(index);
+    expect(await queued).toBe(index);
+    expect(pool.retainedUsage().entries).toBe(newLease ? 1 : 0);
+    expect(backing.mock.calls[0]![0].aborted).toBe(true);
+    if (newLease) expect(await pool.read("owner", async () => index)).toBe(fresh);
+    pool.reset();
+  });
+
+  it("ignores invalidations from outgoing scans for the new owner's lease", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const outgoing = pool.read("owner", async (signal) => {
+      await pending.promise;
+      pool.invalidate("owner", signal);
+      return index;
+    });
+    pool.reset();
+    const fresh = { ...index };
+    await pool.read("owner", async () => fresh);
+    pending.resolve(index);
+    expect(await outgoing).toBe(index);
+    expect(await pool.read("owner", async () => index)).toBe(fresh);
+    pool.reset();
+  });
+
+  it("keeps a hand-off replacement created after reset out of the new owner's cache", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const leaving = new AbortController();
+    let attempts = 0;
+    const first = pool.read("owner", async (_signal, checkpoint) => {
+      if (++attempts === 1) {
+        await pending.promise;
+        try { checkpoint(); } finally {
+          leaving.abort();
+          pool.reset();
+        }
+      }
+      return index;
+    });
+    pool.invalidate("owner");
+    const second = pool.read("owner", async () => index, leaving.signal);
+    pending.resolve(index);
+    await expect(second).rejects.toThrow();
+    expect(await first).toBe(index);
+    expect(attempts).toBe(2);
+    expect(pool.retainedUsage()).toEqual({ entries: 0, bytes: 0 });
+  });
+
   it("charges multilayer stack backing exactly across layer batches", async () => {
     const pool = new NavigationIndexReadPool(1_000);
     const fixture: NavigationQueryIndex = { directories: [], threads: [], stacks: Array.from({ length: 3 }, (_, i) => ({

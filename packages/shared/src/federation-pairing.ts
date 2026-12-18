@@ -247,6 +247,15 @@ function isValidHostname(host: string): boolean {
   return true;
 }
 
+/** A Connect address names exactly one secure origin. No route guessing or fallback. */
+export function connectComputerEndpoint(address: string): string | undefined {
+  if (typeof address !== "string" || address.length > 270) return undefined;
+  const host = /^(?:(?:wss|https):\/\/)?([a-z0-9.-]+)\/?$/i.exec(address.trim())?.[1]?.toLowerCase();
+  if (!host || !isValidHostname(host) || !/\.[a-z][a-z0-9-]*$/.test(host)
+    || host.endsWith(".localhost") || host.endsWith(".local")) return undefined;
+  return `wss://${host}`;
+}
+
 function pairingPathFromPathname(pathname: string): string {
   const trimmed = pathname.replace(/\/+$/, "");
   if (

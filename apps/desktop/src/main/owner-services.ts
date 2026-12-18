@@ -133,7 +133,7 @@ import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } fro
 import { initializeDesktopConfigStore } from "./settings/config-store/desktop-config-store-singleton";
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
-import { readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "./app-server/navigation-query-source";
+import { readCreationNavigationIndex, readPublishedCreationNavigationIndex, resetNavigationIndexReads } from "./app-server/navigation-query-source";
 import { appendViewerNavigationPins, loadViewerNavigationPins } from "./app-server/navigation-viewer-pins";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { disposeDesktopAppServerService, getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
@@ -2091,8 +2091,8 @@ wireOwnerRendererEvents();
     },
     // Clicking a card approves the mode it shows, so these handlers skip the agent access ceiling.
     federation: createFederationAgentToolsHandler({ ...federationAgentToolOptions, operatorApproved: true }),
-    federationWithOrigin: (messageOrigin: AppServerThreadMessageOrigin) => createFederationAgentToolsHandler({
-      ...federationAgentToolOptions, operatorApproved: true, resolveMessageOrigin: () => messageOrigin,
+    federationWithOrigin: (messageOrigin: AppServerThreadMessageOrigin, cyberAccessProgram) => createFederationAgentToolsHandler({
+      ...federationAgentToolOptions, operatorApproved: true, cyberAccessProgram, resolveMessageOrigin: () => messageOrigin,
     }),
   });
   ownerSubscriptions.add(registry.onEvent((event) => {
@@ -2969,6 +2969,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   try {
     await appServerService?.close();
   } finally {
+    resetNavigationIndexReads();
     disposeOperatorRequestService();
   }
 }

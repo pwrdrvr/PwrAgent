@@ -22,12 +22,18 @@ export function validPath(path: string[], local: string, from: string, target: s
 
 type Leg = { session: Session; id: number };
 type Kind = "relay.pty" | "relay.tcp";
+type RouteResolver = (peer: string) => string | undefined;
+type RelayRefresh = {
+  next: RouteResolver;
+  cache: Map<string, string | undefined>;
+  checked: Set<Binding["stop"]>;
+};
 type Binding = {
   peer: string;
   kind: Kind;
   other?: Leg;
-  allowed(): boolean;
-  stop(skip?: Session): void;
+  allowed(next?: RouteResolver): boolean;
+  stop: (skip?: Session) => void;
 };
 const base = 0x40000000;
 const scope = (kind: Kind) => kind === "relay.pty" ? 64n : 128n;
@@ -39,7 +45,24 @@ function profile(kind: Kind) {
 }
 
 export class StreamRelay {
-  private readonly routes = new WeakMap<Session, Map<number, Binding>>();
+  // A Session belongs to one application. Its native route refresh must
+  // invalidate even idle streams before the same hop can become valid again.
+  private static readonly routes = new WeakMap<Session, Map<number, Binding>>();
+
+  static refresh(session: Session, context?: RelayRefresh) {
+    const bindings = StreamRelay.routes.get(session);
+    if (!bindings) return;
+    const next = context && ((peer: string) => {
+      if (!context.cache.has(peer)) context.cache.set(peer, context.next(peer));
+      return context.cache.get(peer);
+    });
+    for (const binding of bindings.values()) {
+      if (context?.checked.has(binding.stop)) continue;
+      context?.checked.add(binding.stop);
+      if (!binding.allowed(next)) binding.stop();
+    }
+  }
+
   private readonly pending = new WeakMap<Session, Map<number, (frame?: Pwf3Frame) => void>>();
 
   constructor(private readonly host: {
@@ -64,7 +87,7 @@ export class StreamRelay {
     return routed ? base + id : id;
   }
 
-  private bind(leg: Leg, peer: string, kind: Kind, allowed: () => boolean, setup: AbortController, other?: Leg) {
+  private bind(leg: Leg, peer: string, kind: Kind, allowed: Binding["allowed"], setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
     const signals = legs.map(({ session, id }) => session.streamSignal(scope(kind), id));
     const abort = () => stop();
@@ -77,21 +100,23 @@ export class StreamRelay {
       setup.abort();
       for (const signal of signals) signal.removeEventListener("abort", abort);
       for (const [index, { session, id }] of legs.entries()) {
-        if (!this.routes.get(session)?.delete(id)) continue;
+        if (!StreamRelay.routes.get(session)?.delete(id)) continue;
+        session.discardQueuedRealtime(id);
         this.host.clear(session, id, peer);
         if (session !== skip && !session.signal.aborted && !signals[index].aborted) {
           session.send({ lane: 4, frameType: kind === "relay.pty" ? 6 : 5, streamId: id, flags: 0, payload: Buffer.alloc(0) });
         }
+        session.retireRelayStream(id);
       }
     };
     if (signals.some(signal => signal.aborted) || !allowed()) throw error(E.ERR_SCOPE_DENIED);
     for (const { session, id } of legs) {
-      const map = this.routes.get(session);
+      const map = StreamRelay.routes.get(session);
       if (map && (map.has(id) || map.size >= 64)) throw error(E.ERR_OVERLOADED_BUSY);
     }
     for (const item of legs) {
-      const map = this.routes.get(item.session) ?? new Map<number, Binding>();
-      this.routes.set(item.session, map);
+      const map = StreamRelay.routes.get(item.session) ?? new Map<number, Binding>();
+      StreamRelay.routes.set(item.session, map);
       map.set(item.id, { peer, kind, allowed, stop, other: item === leg ? other : leg });
     }
     for (const signal of signals) signal.addEventListener("abort", abort, { once: true });
@@ -99,19 +124,19 @@ export class StreamRelay {
   }
 
   stop(session: Session, id: number) {
-    this.routes.get(session)?.get(id)?.stop();
+    StreamRelay.routes.get(session)?.get(id)?.stop();
   }
 
   owns(session: Session, id: number, peer: string) {
     if (id < base) return session.peer === peer;
-    const binding = this.routes.get(session)?.get(id);
+    const binding = StreamRelay.routes.get(session)?.get(id);
     return binding && !binding.other && binding.kind === "relay.pty" && binding.peer === peer && binding.allowed();
   }
 
   async forward(session: Session, frame: Pwf3Frame) {
     if (frame.streamId < base) return frame.frameType === 6 ? undefined : session.peer;
     if (!supported(session)) return;
-    const binding = this.routes.get(session)?.get(frame.streamId);
+    const binding = StreamRelay.routes.get(session)?.get(frame.streamId);
     if (!binding) return;
     const pty = frame.frameType <= 2 || frame.frameType === 6;
     if (pty !== (binding.kind === "relay.pty") || !binding.allowed()) return binding.stop();
@@ -131,11 +156,11 @@ export class StreamRelay {
     if (session.peer === peer) return id;
     const routing = this.host.routing!;
     const setup = new AbortController();
-    const stop = this.bind({ session, id }, peer, kind, () =>
-      this.host.full(peer) && this.host.full(session.peer!) && routing.next(peer) === session.peer, setup);
+    const stop = this.bind({ session, id }, peer, kind, next =>
+      this.host.full(peer) && this.host.full(session.peer!) && (next ?? (target => routing.next(target)))(peer) === session.peer, setup);
     try {
       const remote = await this.request({ session, id }, kind, peer, [routing.local], 5000, setup.signal);
-      if (this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_PEER_DISCONNECTED);
+      if (StreamRelay.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_PEER_DISCONNECTED);
       return remote;
     } catch (cause) {
       stop();
@@ -216,18 +241,19 @@ export class StreamRelay {
       if (next && (!supported(next) || !next.profiles?.get(profile(kind)))) throw error(E.ERR_PROFILE_UNSUPPORTED);
       if (hop && (path.includes(hop) || path.length >= 8)) throw error(E.ERR_SCOPE_DENIED);
       const capability = kind === "relay.pty" ? "remote_pty" : "service_forward_v2";
-      const allowed = () => this.host.direct(from) === session && this.host.full(from) && this.host.full(source)
+      const allowed = (nextRoute?: RouteResolver) => this.host.direct(from) === session && this.host.full(from) && this.host.full(source)
         && !!routing.source(source, from, capability)?.includes(capability)
-        && (!hop || (this.host.full(hop) && this.host.full(target) && routing.next(target) === hop));
+        && (!hop || (this.host.full(hop) && this.host.full(target) && (nextRoute ?? (peer => routing.next(peer)))(target) === hop));
       const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
       const setup = new AbortController();
       stop = this.bind({ session, id }, source, kind, allowed, setup, other);
+      if (!other && kind === "relay.tcp") session.bindTcpRelay(id, setup.signal);
       const remaining = remainingBudget(started, uint(rpc.get(2)));
       if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
       const remote = other ? await this.request(other, kind, target, [...path, routing.local], remaining,
         AbortSignal.any([signal, setup.signal])) : id;
       signal.throwIfAborted();
-      if (!allowed() || this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
+      if (!allowed() || StreamRelay.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
       session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(tuple(remote)) });
     } catch (cause) {
       // The incoming leg gets the typed RPC error. Sending a reset first
