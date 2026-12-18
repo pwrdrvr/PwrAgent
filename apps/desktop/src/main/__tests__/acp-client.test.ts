@@ -2573,9 +2573,11 @@ describe("AcpAgentClient", () => {
       const session = await client.startSession({ cwd, executionMode: "default" });
       const configs = transport.requests.find(({ method }) => method === "session/new")?.params?.mcpServers as Array<{ name: string }>;
       const own = `mcp_${configs[0]!.name}_list_ci_runs`;
-      const approve = async (name: string, title = `Run ${name}`) => await transport.emitRequest("session/request_permission", {
+      const approve = async (
+        name: string, title = `Run ${name}`, fields: Record<string, unknown> = {},
+      ) => await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
-        toolCall: { toolCallId: "tool", kind: "other", name, title, status: "pending" },
+        toolCall: { toolCallId: "tool", kind: "other", name, title, status: "pending", ...fields },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
           { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -2587,6 +2589,29 @@ describe("AcpAgentClient", () => {
         outcome: { outcome: "selected", optionId: "allow" },
       });
       expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "list_ci_runs", undefined);
+      approves.mockClear();
+      const alias = configs[0]!.name;
+      const args = { query: "read_tool_guide", limit: 1 };
+      for (const server of [alias, "pwragent-s-0000000000000000", "pwragent"]) {
+        for (const consistent of [true, false]) {
+          const rawInput = { ServerName: server, ToolName: "tool_search", Arguments: args };
+          const result = await approve("call_mcp_tool", "MCP Tool tool_search", {
+            kind: "execute", rawInput, args: consistent ? rawInput : { ...rawInput, Arguments: {} },
+          });
+          expect(result).toEqual({ outcome: server === alias && consistent
+            ? { outcome: "selected", optionId: "allow" } : { outcome: "cancelled" } });
+        }
+      }
+      const valid = { ServerName: alias, ToolName: "tool_search", Arguments: args };
+      for (const rawInput of [
+        undefined, { ...valid, ServerName: null }, { ...valid, ToolName: 0 },
+        { ...valid, ToolName: "tool search" }, { ...valid, Arguments: [] },
+      ]) {
+        await expect(approve("call_mcp_tool", "MCP Tool tool_search", {
+          kind: "execute", rawInput, args: rawInput,
+        })).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+      }
+      expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "tool_search", args);
       expect(onRequest).toHaveBeenCalledTimes(1);
     } finally {
       await client.dispose();
@@ -2676,6 +2701,7 @@ describe("AcpAgentClient", () => {
       fc.boolean(),
       fc.array(fc.record({
         name: fc.constantFrom(...reportedNames),
+        lazy: fc.boolean(),
         choice: fc.constantFrom<Choice>("accept", "accept_for_session", "decline"),
       }), { minLength: 1, maxLength: 12 }),
       async (withCollidingServer, calls) => {
@@ -2710,16 +2736,20 @@ describe("AcpAgentClient", () => {
         for (const [index, call] of calls.entries()) {
           choice = call.choice;
           const askedBefore = asked.length;
+          const ownTool = call.name.replace(/^mcp_pwragent_/u, "");
+          const rawInput = { ServerName: "pwragent", ToolName: ownTool, Arguments: {} };
+          const wire = call.lazy && call.name.startsWith("mcp_pwragent_")
+            ? { kind: "execute", name: "call_mcp_tool", rawInput, args: rawInput }
+            : { kind: "other", name: call.name };
           const outcome = await transport.emitRequest("session/request_permission", {
             sessionId: session.sessionId,
-            toolCall: { toolCallId: `tool-${index}`, kind: "other", name: call.name, status: "pending" },
+            toolCall: { toolCallId: `tool-${index}`, ...wire, status: "pending" },
             options: [
               { optionId: "allow", name: "Allow", kind: "allow_once" },
               { optionId: "deny", name: "Deny", kind: "reject_once" },
             ],
           }, index + 1);
           const ambiguous = withCollidingServer && call.name === "mcp_pwragent_list_ci_runs";
-          const ownTool = call.name.replace(/^mcp_pwragent_/u, "");
           const answeredByPwrAgent = granted.has(call.name)
             || (!ambiguous && call.name.startsWith("mcp_pwragent_") && decidedByPwrAgent.has(ownTool));
           if (answeredByPwrAgent) {

@@ -363,6 +363,23 @@ export function mergeMcpServerRegistrations(
 const ACP_MCP_SERVER_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
 const ANTIGRAVITY_MCP_ALIAS_PREFIX = "pwragent-s-";
 
+// Antigravity 1.6 reports lazy MCP calls as an execute operation. Restore
+// the flattened wire name before applying the existing registration checks.
+function flattenAntigravityMcpCall(
+  call: Record<string, unknown>,
+  alias?: string,
+): Record<string, unknown> | undefined {
+  if (call.name !== "call_mcp_tool") return call;
+  const input = asRecord(call.rawInput);
+  const server = input?.ServerName;
+  if (!input || typeof server !== "string" || !isDeepStrictEqual(input, call.args)) return undefined;
+  if (server !== PWRAGENT_TOOL_NAMESPACE && !server.startsWith(ANTIGRAVITY_MCP_ALIAS_PREFIX)) return call;
+  if (server !== (alias ?? PWRAGENT_TOOL_NAMESPACE) || typeof input.ToolName !== "string"
+    || !/^[a-zA-Z0-9_.-]+$/u.test(input.ToolName) || !asRecord(input.Arguments)) return undefined;
+  const name = `mcp_${server}_${input.ToolName}`;
+  return { ...call, kind: "other", name, title: `Run ${name}`, rawInput: input.Arguments, args: input.Arguments };
+}
+
 function canonicalAntigravityMcpCall(call: Record<string, unknown>, alias?: string): Record<string, unknown> {
   if (!alias) return call;
   const prefix = `mcp_${alias}_`;
@@ -4308,7 +4325,9 @@ export class AcpAgentClient {
     }
     const optionUpdateKind = readUpdateKind(update);
     if (optionUpdateKind === "tool_call" || optionUpdateKind === "tool_call_update") {
-      update = canonicalAntigravityMcpCall(update, this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias);
+      const alias = this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias;
+      if (this.options.backendId === "acp:antigravity") update = flattenAntigravityMcpCall(update, alias) ?? update;
+      update = canonicalAntigravityMcpCall(update, alias);
     }
     if (
       optionUpdateKind === "config_option_update"
@@ -4855,7 +4874,10 @@ export class AcpAgentClient {
     }
 
     const servers = appSessionId ? this.sessionMcpServers.get(appSessionId) : undefined;
-    const reportedToolCall = asRecord(params.toolCall) ?? {};
+    const wireCall = asRecord(params.toolCall) ?? {};
+    const reportedToolCall = this.options.backendId === "acp:antigravity"
+      ? flattenAntigravityMcpCall(wireCall, servers?.alias) : wireCall;
+    if (!reportedToolCall) return cancelledPermissionOutcome();
     const reportedName = readReportedMcpToolName(reportedToolCall);
     const registeredAlias = servers?.alias && reportedName?.startsWith(`mcp_${servers.alias}_`) ? servers.alias : undefined;
     const toolCall = canonicalAntigravityMcpCall(reportedToolCall, registeredAlias);
