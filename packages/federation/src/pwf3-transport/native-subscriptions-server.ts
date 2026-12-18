@@ -13,7 +13,11 @@ import {
 } from "./subscriptions";
 
 const { SUB_OPEN, SUB_CLOSE, SUB_ACK, SUB_RESET, EVENT_BATCH } = Pwf3FrameType.EventStream;
-type Source = Pick<ReplayLog<unknown, unknown>, "current" | "follow">;
+type Source<T = unknown> = Pick<ReplayLog<T, unknown>, "current" | "follow"> & {
+  // Owner-local visibility can narrow independently of the link grant.
+  // Without an event, check access to the projection itself.
+  authorized?(event?: T): boolean;
+};
 type Registration = { source: Source; checks: Set<() => boolean> };
 
 export interface SubscriptionPolicy {
@@ -46,7 +50,7 @@ export class NativeSubscriptionServer {
 
   // Register the very same log that supplies the corresponding Lane 2 read.
   // Unrelated producers never run a subscriber callback or serialize a frame.
-  register(caller: string, target: SubscriptionTarget, source: Source) {
+  register<T>(caller: string, target: SubscriptionTarget, source: Source<T>) {
     if (!caller || target.owner !== this.policy.localId || !matchesOwner(target)) {
       throw new RangeError("Invalid subscription source");
     }
@@ -130,6 +134,7 @@ export class NativeSubscriptionServer {
       return error;
     };
     if (owner === localId && !source) return reject(E.ERR_RESOURCE_NOT_FOUND);
+    if (source?.authorized?.() === false) return reject(E.ERR_SCOPE_DENIED);
     const leg = owner !== localId ? upstream() : undefined;
     if (typeof leg === "number") return reject(leg);
 
@@ -145,6 +150,9 @@ export class NativeSubscriptionServer {
       stop();
       session.send(subscriptionReset(subId, code, source?.current));
     };
+    // ReplayLog waits for each send before pulling another event. Retain
+    // its visibility check until the mux has finished that specific write.
+    let pendingEvent: unknown;
     const check = () => {
       if (task.signal.aborted) return false;
       // The selected link disappears from routing before watchSubscription
@@ -154,7 +162,8 @@ export class NativeSubscriptionServer {
         return false;
       }
       const current = access();
-      if (!current || current.caller !== identity.caller || (mask(current.grants) & required) !== required) {
+      if (!current || current.caller !== identity.caller || (mask(current.grants) & required) !== required
+        || source?.authorized?.(pendingEvent) === false) {
         reset(E.ERR_SCOPE_DENIED);
       } else if (leg) {
         const selected = upstream();
@@ -192,9 +201,11 @@ export class NativeSubscriptionServer {
           current => send(SUB_ACK, encodeValue(op.responseSchema, { subId, current })),
           ({ epoch, seq, event }) => {
             try {
-              return send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
+              pendingEvent = event;
+              const write = send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
                 subId, epoch, baseSeq: seq - 1n, newSeq: seq, events: [event],
               }));
+              return write?.finally(() => { pendingEvent = undefined; });
             } catch {
               reset(E.ERR_INVALID_REQUEST);
             }

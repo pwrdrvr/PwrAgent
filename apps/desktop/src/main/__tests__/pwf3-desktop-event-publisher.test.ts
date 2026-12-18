@@ -4,7 +4,7 @@ import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, eventFrame, openParams, subscriptionMethod } from "@pwragent/federation/pwf3-transport/subscriptions";
-import { Pwf3CollectionId as Id, Pwf3FrameType } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, validatePwf3StreamItem, type Receipt, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 
@@ -34,12 +34,13 @@ function fixture(onAccess?: () => void) {
     const params = openParams({ subId: 1, topic, scope, resume });
     await server.handle(eventFrame(SUB_OPEN, params), abort.signal, session);
     return {
+      reasons: () => frames.filter(frame => frame.frameType === SUB_RESET).map(frame => eventFields(frame).get(3)),
       types: () => frames.map(frame => frame.frameType),
       batches: () => frames.filter(frame => frame.frameType === EVENT_BATCH).map(frame =>
         validatePwf3StreamItem(subscriptionMethod(topic), params, eventFields(frame), session.features)),
     };
   }
-  return { publisher, authorized, watch, signal: abort.signal };
+  return { server, publisher, authorized, watch, signal: abort.signal };
 }
 
 it("routes only the exact viewer, backend and thread, with ordered UTF-8 offsets and replay", async () => {
@@ -590,4 +591,120 @@ it("rejects malformed owner markers before committing a replay cursor", () => {
   expect(() => publisher.operatorChanged("a", "requests", { ...thread, threadId: "x".repeat(513) })).toThrow();
   expect(feed.cursor()).toEqual(before);
   publisher.dispose();
+});
+
+type InboxStep = "question" | "notification" | "seen" | "request" | "deny" | "restore" | "reopen";
+
+async function replayInbox(steps: InboxStep[]) {
+  const { server, publisher, authorized, signal, watch } = fixture();
+  const operator = publisher.operator("a", signal);
+  const notices = publisher.notifications("a", signal);
+  const history = publisher.thread("a", thread, signal);
+  const before = history.cursor();
+  const open = () => watch("a", "operator", { owner: "owner" }, operator.cursor());
+  let live = await open();
+  let allowed = true;
+  let denied = false;
+  let requests = 0n;
+  let updates = 0n;
+  authorized.mockImplementation((_, target) => target.topic !== "operator" || allowed);
+  try {
+    for (const step of steps) {
+      if (step === "deny" || step === "restore") {
+        allowed = step === "restore";
+        if (!allowed) denied = true;
+        server.refresh();
+      } else if (step === "reopen") {
+        live = await open();
+        denied = !allowed;
+      } else if (step === "notification") {
+        publisher.agent("a", { backend: "codex", notification: {
+          method: "agentNotifications/updated", params: { threadId: thread.threadId },
+        } });
+        updates++;
+      } else {
+        // A revoked producer can be retired until the owner registers fresh interest.
+        if (!allowed) continue;
+        if (step === "question") {
+          publisher.agent("a", { backend: "codex", notification: { method: "thread/operatorQuestions/changed", params: thread } });
+        } else {
+          publisher.agent("a", { backend: "codex", notification: {
+            method: "thread/operatorRequestDetails/changed", params: { ...thread, reason: step === "seen" ? "seen" : "requests" },
+          } });
+        }
+        requests++;
+      }
+      expect({
+        step, resets: live.reasons(), history: history.cursor(), requests: operator.cursor().seq, updates: notices.cursor().seq,
+      }).toEqual({ step, resets: denied ? [E.ERR_SCOPE_DENIED] : [], history: before, requests, updates });
+    }
+  } finally {
+    publisher.dispose();
+  }
+}
+
+it("keeps a request detail change off the transcript", () => replayInbox(["request"]));
+it("keeps an unsolicited question off the transcript", () => replayInbox(["question"]));
+it("keeps a notification off the transcript", () => replayInbox(["notification"]));
+it("revokes an idle desktop stream before the next publication", () => replayInbox(["deny", "restore", "request"]));
+it("models independent inbox delivery across policy changes", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<InboxStep>(
+    "request", "question", "notification", "seen", "deny", "restore", "reopen",
+  ), { minLength: 1, maxLength: 16, size: "max" }), replayInbox), { numRuns: 5 });
+});
+
+it("denies a revoked open without prompting a new snapshot", async () => {
+  const { publisher, authorized, signal, watch } = fixture();
+  const feed = publisher.checkout("a", "r", signal);
+  authorized.mockReturnValue(false);
+  const live = await watch("a", "checkout", { owner: "owner", resourceId: "r" }, feed.cursor());
+  expect(live.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  publisher.dispose();
+});
+
+it("does not let a stale inbox replay evict a current subscriber", async () => {
+  const { publisher, authorized, signal, watch } = fixture();
+  const feed = publisher.operator("a", signal);
+  const before = feed.cursor();
+  publisher.operatorChanged("a", "questions", thread);
+  const open = (resume: ReplayCursor) => watch("a", "operator", { owner: "owner" }, resume);
+  const fresh = await open(feed.cursor());
+  authorized.mockImplementation((_, target) => !("thread" in target));
+  const stale = await open(before);
+  publisher.operatorChanged("a", "seen");
+  expect(fresh.types()).toEqual([SUB_ACK, EVENT_BATCH]);
+  expect(stale.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  expect(stale.batches()).toEqual([]);
+  publisher.dispose();
+});
+
+it("bounds inbox work independently of transcript viewers and burst size", () => {
+  let notify!: (event: typeof changed) => void;
+  const changed = { backend: "codex", notification: {
+    method: "agentNotifications/updated", params: { threadId: thread.threadId },
+  } } as const;
+  const authorized = vi.fn(() => true);
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", authorized,
+    server: new NativeSubscriptionServer({ localId: "owner", authorize: () => undefined }),
+    registry: { onEvent(listener) { notify = listener; return () => {}; } },
+  });
+  const { signal } = new AbortController();
+  const inbox = publisher.notifications("a", signal);
+  const counts: number[][] = [];
+  try {
+    for (let i = 1; i <= 32; i++) {
+      publisher.thread(String(i), thread, signal);
+      if (![8, 16, 32].includes(i)) continue;
+      counts.push([1, 2, 4].map(burst => {
+        authorized.mockClear();
+        for (let j = 0; j < burst; j++) notify(changed);
+        return authorized.mock.calls.length;
+      }));
+    }
+    expect(inbox.cursor().seq).toBe(21n);
+    expect(counts).toEqual([[2, 4, 8], [2, 4, 8], [2, 4, 8]]);
+  } finally {
+    publisher.dispose();
+  }
 });

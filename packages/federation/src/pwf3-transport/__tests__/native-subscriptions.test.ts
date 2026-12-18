@@ -831,3 +831,43 @@ it.each(changes.flatMap(change => [false, true].map(relay => ({ ...change, relay
     expect(first.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(2);
   },
 );
+
+it("drops an in-flight inbox marker when thread visibility is revoked behind another writer", async () => {
+  const owner = router("A");
+  const independent = log();
+  owner.register("phone:C", target, independent);
+  const inbox = { owner: "A", topic: "operator", scope: { owner: "A" } };
+  const marker = { owner: "A", kind: "questions", thread };
+  type Marker = typeof marker;
+  const changes = new ReplayLog<Marker, number>(0, count => count + 1);
+  let visible = true;
+  owner.register("phone:C", inbox, {
+    authorized: (event?: Marker) => !event || visible,
+    get current() { return changes.current; },
+    follow: changes.follow.bind(changes),
+  });
+  const hop = link("C", "A", owner);
+  const keep = transcript(independent).view;
+  const failed = vi.fn();
+  const view = new NativeSubscriptionClient<number, Marker>({
+    ...inbox, caller: "C", read: async () => changes.snapshot(), failed,
+    apply: (state, batch) => state + batch.events.length,
+  });
+  await tick();
+  await keep.resume(hop.client);
+  await view.resume(hop.client);
+  await tick();
+  hop.block();
+  independent.append(turn("hold"));
+  await tick();
+  changes.append(marker);
+  await tick();
+  visible = false;
+  owner.refresh();
+  hop.release();
+  await tick();
+  expect(view.current?.state).toBe(0);
+  expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+  expect(keep.current).toEqual(independent.snapshot());
+  expect(hop.received.filter(frame => frame.frameType === EVENT_BATCH)).toHaveLength(1);
+});

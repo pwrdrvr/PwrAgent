@@ -109,14 +109,14 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (!viewer || viewer === owner || !authorized(viewer, target)) throw new CommandError(E.ERR_SCOPE_DENIED);
     const id = key(viewer, target);
     if (feeds.has(id)) throw new Error("Duplicate desktop subscription");
-    const unregister = server.register(viewer, { ...target, owner }, {
+    const unregister = server.register<U>(viewer, { ...target, owner }, {
       get current() { return source.current; },
+      authorized(event) {
+        return !disposed && authorized(viewer, target)
+          && (event === undefined || !visible || visible(event));
+      },
       follow(after, abort, ack, deliver, expired) {
-        if (disposed || abort.aborted || !authorized(viewer, target)) return expired(source.current);
-        return source.follow(after, abort, ack, update => {
-          if (!authorized(viewer, target) || (visible && !visible(update.event))) return close();
-          return deliver(update);
-        }, expired);
+        return source.follow(after, abort, ack, deliver, expired);
       },
     });
     const topic = dependency(target);
@@ -298,7 +298,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     } else if (method === "thread/operatorQuestions/changed") {
       operatorChanged(viewer, "questions", t);
     } else if (method === "agentNotifications/updated") {
-      notificationsChanged(viewer, t);
+      return notificationsChanged(viewer, t);
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
       notify("roots");
@@ -315,10 +315,12 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       case "thread/turnQueue/updated":
       case "thread/turnQueue/reordered":
         return notify(threadKey("row", t));
-      case "thread/rewound":
       case "thread/operatorRequests/changed":
       case "thread/operatorRequestDetails/changed":
       case "thread/operatorQuestions/changed":
+        // Inbox changes affect the navigation row, never transcript history.
+        return notify(threadKey("row", t));
+      case "thread/rewound":
       case "turn/started":
       case "turn/completed":
       case "turn/failed":
@@ -332,7 +334,6 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       case "item/agentMessage/delta":
       case "item/transientMessage/updated":
       case "item/completed":
-      case "agentNotifications/updated":
         break;
       default:
         return;
