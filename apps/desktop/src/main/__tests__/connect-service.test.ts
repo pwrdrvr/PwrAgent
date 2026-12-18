@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { IncomingMessage } from "node:http";
+import http, { type IncomingMessage } from "node:http";
+import https from "node:https";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { afterEach, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
-import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
 import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3PeerRole, Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
@@ -14,6 +14,9 @@ import type { ConnectRegistration } from "../federation/cloudflare-setup-storage
 import { disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
 import { ConnectReads } from "../federation/connect-reads";
 
+const deviceHeaders = { "x-pwragent-device": "1" };
+const desktopUpgrade = vi.fn();
+const desktopPairing = vi.fn();
 const hostname = "gateway.example.com";
 const setup = {
   hostname, gate: "oauth", listenPort: 12345, dnsId: "dns", applicationId: "app", applicationAud: "aud",
@@ -52,9 +55,20 @@ async function prepare(verify: (token: string) => boolean | Promise<boolean> = t
       upsertPeer: vi.fn(), getPeer: vi.fn(), createEnrollment: vi.fn(),
       findMatchingPendingEnrollment: vi.fn(), markEnrollmentUsed: vi.fn(), appendAudit: vi.fn(),
     },
+    pwf3: () => ({
+      upgrade(request, socket) {
+        desktopUpgrade(request.url);
+        socket.end("HTTP/1.1 418 Desktop handler\r\nConnection: close\r\n\r\n");
+      },
+      async handle(_request, response) {
+        desktopPairing();
+        response.writeHead(418).end();
+      },
+      stop() {},
+    }),
     verifyCloudflareAccessAssertion: ({ token }) => verify(token),
   });
-  endpoint = (await gateway.start()).url + litePath;
+  endpoint = (await gateway.start()).url + "/v3/fed/ws";
   state.load.mockResolvedValue(setup);
   state.boundary.mockResolvedValue(Array.from({ length: 4 }, () => ({ passed: true })));
   state.probe.mockResolvedValue(hostname);
@@ -75,14 +89,34 @@ it("binds only to the existing verified gateway and unlinks without stopping it"
   const service = getManagedConnect();
   await service.run({ action: "connect-gateway" });
   expect(service.status).toMatchObject({ linked: true, state: "online", hostname, devices: [] });
-  expect(state.boundary).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://" + hostname + litePath }));
+  expect(state.boundary).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://" + hostname + "/v3/fed/ws" }));
   expect(JSON.stringify(service.status)).not.toContain("private");
   expect(JSON.stringify(state.saved)).not.toContain("fixture");
   expect(state.saved).not.toHaveProperty("credentials");
   await service.run({ action: "connect-unlink" });
   expect(state.saved).toBeUndefined();
   expect(state.release).toHaveBeenCalledWith("federation", "connect");
-  expect((await gateway.start()).url + litePath).toBe(endpoint);
+  expect((await gateway.start()).url + "/v3/fed/ws").toBe(endpoint);
+});
+
+it.each([false, true])("only activates when the phone selector reaches the upgrade handler (strip=%s)", async strip => {
+  await prepare();
+  const { validateCloudflareBoundary, requestCloudflareProbe } = await vi.importActual<typeof import("../federation/cloudflare-security-validation")>(
+    "../federation/cloudflare-security-validation");
+  // Forward the validator's actual headers to the disposable gateway.
+  vi.spyOn(https, "request").mockImplementation((_url, options) => {
+    const headers = typeof options === "object" ? options.headers : undefined;
+    const request = http.request(endpoint.replace("ws:", "http:"), { headers, agent: false });
+    if (strip) request.removeHeader("X-PwrAgent-Device");
+    return request;
+  });
+  state.boundary.mockImplementationOnce(options => validateCloudflareBoundary({
+    ...options, request: async input => input.credentials ? requestCloudflareProbe(input) : { status: 401, ray: "edge" },
+  }));
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status.state).toBe(strip ? "failed" : "online");
+  expect(!!state.saved).toBe(!strip);
 });
 
 it("requires both authenticated and anonymous controls for HTTP and upgrade, including after restart", async () => {
@@ -172,6 +206,28 @@ it("rejects an Access change while validation is in flight", async () => {
   expect(getManagedConnect().status.state).toBe("failed");
 });
 
+it("reuses decoded phone pins only for the current registration and active gateway", async () => {
+  await prepare();
+  const attach = vi.spyOn(gateway, "attachPhone");
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  const detached = attach.mock.calls[0][1].local!.pins;
+  const key = Buffer.alloc(32, 1).toString("base64url");
+  const retained = Buffer.alloc(32, 2).toString("base64url");
+  state.saved = { ...state.saved!, devices: [{ key, send: true }, { key: retained, send: false }] };
+  await service.run({ action: "restore" });
+  const pins = attach.mock.calls[1][1].local!.pins;
+  const initial = pins();
+  expect(initial.map(pin => pin.scopes)).toEqual([7n, 3n]);
+  // The digest cache keys by pin identity. Frame refreshes must reuse it.
+  expect(pins()[0]).toBe(initial[0]);
+  expect(detached()).toEqual([]);
+  await service.run({ action: "connect-revoke", key });
+  expect(pins().map(pin => pin.id)).toEqual(["device-" + retained]);
+  state.version++;
+  expect(pins()).toEqual([]);
+});
+
 it("cannot migrate a phone grant to a different Access boundary on restart", async () => {
   await prepare();
   await getManagedConnect().run({ action: "connect-gateway" });
@@ -203,7 +259,7 @@ it("never admits a pairing upgrade across an Access application change", async (
   await service.run({ action: "connect-gateway" });
   await service.run({ action: "connect-pair" });
   const socket = new WebSocket(endpoint, subprotocol, {
-    headers: { host: hostname, "cf-access-jwt-assertion": "valid" },
+    headers: { ...deviceHeaders, host: hostname, "cf-access-jwt-assertion": "valid" },
   });
   const opened = once(socket, "open").then(() => true, () => false);
   await verifying.promise;
@@ -221,6 +277,46 @@ it("cannot begin provisioning without secure storage", async () => {
   expect(state.load).not.toHaveBeenCalled();
 });
 
+it("keeps device ingress isolated from peer, pairing and legacy routes even when detached", async () => {
+  await prepare();
+  const root = (await gateway.start()).url;
+  const headers = { ...deviceHeaders, host: hostname, "cf-access-jwt-assertion": "valid" };
+  const refused = async (path: string, protocol: string, expected: string, extra = {}) => {
+    const socket = new WebSocket(root + path, protocol, { headers: { ...headers, ...extra } });
+    await expect(once(socket, "open")).rejects.toThrow(expected);
+  };
+  for (const attached of [false, true, false]) {
+    if (attached) {
+      const service = getManagedConnect();
+      await service.run({ action: "connect-gateway" });
+      await service.run({ action: "connect-pair" });
+    } else await disposeManagedConnect();
+    for (const path of ["/v3/fed/lite", "/v3/fed/ws?extra", "/v3/fed/pair/info", "/"]) {
+      await refused(path, subprotocol, "404");
+      await refused(path, "legacy", "404");
+    }
+    await refused("/v3/fed/ws", "legacy", attached ? "426" : "404");
+    await refused("/v3/fed/ws", subprotocol, "404", { "x-pwragent-device": "other" });
+    if (!attached) await refused("/v3/fed/ws", subprotocol, "404");
+    const response = await fetch(root.replace("ws:", "http:") + "/v3/fed/pair/info", { headers });
+    expect(response.status).toBe(404);
+  }
+  const retired = new WebSocket(root + "/v3/fed/lite", subprotocol);
+  await expect(once(retired, "open")).rejects.toThrow("404");
+  expect(desktopPairing).not.toHaveBeenCalled();
+  expect(desktopUpgrade).not.toHaveBeenCalled();
+});
+
+it("keeps direct and Access desktop upgrades on the peer carrier while phones are enabled", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  for (const headers of [undefined, { host: hostname, "cf-access-jwt-assertion": "valid" }]) {
+    const socket = new WebSocket(endpoint, subprotocol, { headers });
+    await expect(once(socket, "open")).rejects.toThrow("418");
+  }
+  expect(desktopUpgrade).toHaveBeenCalledTimes(2);
+});
+
 it("requires the exact host and a validated Access assertion even during pairing", async () => {
   await prepare();
   await getManagedConnect().run({ action: "connect-gateway" });
@@ -228,7 +324,7 @@ it("requires the exact host and a validated Access assertion even during pairing
   for (const host of ["wrong.example.com", hostname]) {
     for (const token of ["", "invalid", "valid"]) {
       const socket = new WebSocket(endpoint, subprotocol, {
-        headers: { host, ...(token ? { "cf-access-jwt-assertion": token } : {}) },
+        headers: { ...deviceHeaders, host, ...(token ? { "cf-access-jwt-assertion": token } : {}) },
       });
       if (host === hostname && token === "valid") {
         await once(socket, "open");
@@ -261,7 +357,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   expect(params.get("host")).toBe(hostname);
   expect(params.get("team")).toBe(setup.teamDomain);
   const connect = async (id: string) => {
-    const socket = new WebSocket(endpoint, subprotocol, { headers: { host: hostname, "cf-access-jwt-assertion": "valid" } });
+    const socket = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, host: hostname, "cf-access-jwt-assertion": "valid" } });
     await once(socket, "open");
     const closed = once(socket, "close");
     const ready = Promise.withResolvers<void>();

@@ -15,7 +15,7 @@ import { buildThreadIdentityKey } from "../packages/shared/src/contracts/navigat
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
-import { createConnectRoute, litePath } from "../packages/federation/src/pwf3-transport/connect-host";
+import { createConnectRoute, federationSocketPath } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
 import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
 import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
@@ -180,6 +180,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   });
   origin.on("upgrade", (req, socket, head) => {
     origins++;
+    assert.equal(req.headers["x-pwragent-device"], "1");
     (req.headers.host === "office.example.com" ? office : route).upgrade(req, socket, head);
   });
   origin.listen(0, "127.0.0.1");
@@ -283,7 +284,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       if (event.startsWith("error")) result.reject(new Error(event));
       return;
     }
-    assert.equal(request.url, litePath);
+    assert.equal(request.url, federationSocketPath);
+    assert.equal(request.headers["x-pwragent-device"], "1");
     const officeRequest = request.headers.authorization === "Bearer office";
     if (!officeRequest && request.headers.authorization !== "Bearer " + (refreshes ? "next" : "first")) {
       if (request.headers.authorization === "Bearer denied") {
@@ -313,8 +315,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const endpoint = "wss://127.0.0.1:" + proxy.address().port;
   const edge = endpoint.replace("wss:", "https:");
   for (const upgrade of [true, false]) {
-    const denied = httpsRequest(edge + litePath, { ca: readFileSync(cert), agent: false, headers: upgrade
-      ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3" } : {} });
+    const denied = httpsRequest(edge + federationSocketPath, { ca: readFileSync(cert), agent: false, headers: upgrade
+      ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3", "X-PwrAgent-Device": "1" } : {} });
     denied.end();
     const [response] = await once(denied, "response");
     assert.equal(response.statusCode, 401);
@@ -335,7 +337,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     .replace('let origin = "https://" + host', 'let origin = "' + edge + '"')
     .replace('url.port == nil,', 'url.port == ' + proxy.address().port + ',')
     .replace("url.host == host || url.host == team", 'url.host == "127.0.0.1"')
-    .replace('"wss://" + host + "/v3/fed/lite"', '"' + endpoint + litePath + '"')
+    .replace('"wss://" + host + "/v3/fed/ws"', '"' + endpoint + federationSocketPath + '"')
     .replace(/let browser = ASWebAuthenticationSession[\s\S]*?if !browser.start\(\) \{ self.close\(\) \}/, `
               let http = URLSession(configuration: .ephemeral, delegate: Transport(), delegateQueue: .main)
               let (_, response) = try await http.data(from: url)
@@ -347,6 +349,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               self.complete?(.success(code))
               self.complete = nil
     `);
+  assert.ok(swift.includes(endpoint + federationSocketPath));
   assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
   writeFileSync(join(app, "Access.swift"), swift);
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",

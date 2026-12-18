@@ -38,9 +38,8 @@ export interface Options extends crypto.Negotiation {
   directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
-  /** Enable only on a dedicated reader endpoint with an owner-side handler. */
-  transcriptPages?: boolean;
-  liteReplies?: boolean;
+  /** Local transcript and reply operations must never fall through to peer RPC. */
+  handleThread?: (frame: Pwf3Frame, signal: AbortSignal, session: Session) => Promise<void>;
   pins(): readonly crypto.Pin[];
   observePairing?: (peer: crypto.Peer) => void;
   now(): number;
@@ -892,8 +891,8 @@ export class Session {
       || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
       return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
-    if (!rule || (method === "thread.readPage" && !this.options.transcriptPages)
-      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.liteReplies)
+    const localThread = method === "thread.readPage" || method === "thread.reply" || method === "thread.receipt";
+    if (!rule || (localThread && (!this.options.handleThread || envelope.has(5)))
       || (this.localGrant & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }
@@ -906,7 +905,8 @@ export class Session {
     this.running.set(streamId, { task, required: rule[0], native });
     const timer = setTimeout(() => this.cancelReply(streamId), Math.min(left, 2147483647));
     try {
-      await this.options.handle(frame, task.signal, this);
+      if (localThread) await this.options.handleThread!(frame, task.signal, this);
+      else await this.options.handle(frame, task.signal, this);
     } catch (error) {
       // A rejected sendStream wakes a producer blocked on the cancelled RPC.
       if (!task.signal.aborted) throw error;

@@ -49,7 +49,7 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
    set up on this profile with **Sign in with an identity**. First-time users
    can jump there from **PwrAgent Connect → Set up Cloudflare Access**.
    Keep Managed OAuth and the 127.0.0.1 callback enabled. The Access application
-   must cover the whole hostname including `/v3/fed/lite`. Keep the gateway's
+   must cover the whole hostname including `/v3/fed/ws`. Keep the gateway's
    validation service token active. The phone receives no service token.
 3. In **PwrAgent Connect**, choose **Use protected gateway**. Once **Online**,
    choose **Pair iPhone**. Scan the QR with Camera or paste the link in the app.
@@ -125,7 +125,9 @@ the unlocked-device-only Keychain. Forgetting the computer clears them.
   bearer on the WebSocket upgrade. WebKit never receives the tokens.
 * The gateway requires the configured hostname, a loopback connection from
   cloudflared and a signed Access assertion for its team and application
-  audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/lite`. An identity
+  audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/ws`. The phone sends
+  `X-PwrAgent-Device: 1` to select the separate device pins on that shared
+  endpoint. Keep this header intact through the proxy. An identity
   admitted by Access can reach this route. It still needs owner approval to
   read or send. The encrypted phone registration contains the owner ID,
   private key, gateway identity and per-device keys and grants.
