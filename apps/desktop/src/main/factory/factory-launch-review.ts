@@ -1,0 +1,216 @@
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
+import { investigationPrompt, investigationProof } from "./factory-launch-investigation";
+import { launchJournal } from "./factory-launch-review-journal";
+import type { LaunchAttempt, LaunchReviewPorts, LaunchRole } from "./factory-launch-review-ports";
+
+type Journal = ReturnType<typeof launchJournal>;
+type Result = FactoryLaunchResult;
+const blocked = (reason: string): Result => ({ status: "blocked", reason });
+
+function roleModel(input: FactoryLaunchInput, role: LaunchRole) {
+  const model = input.automation.models[role];
+  if (!model?.trim() || /(?:^|[-:._])(mini|nano|haiku|flash|jev|luna)(?:$|[-:._])/i.test(model)) {
+    throw new Error(`Select a capable coding model for ${role} on ${input.backend}.`);
+  }
+  return model;
+}
+
+function evidence(input: FactoryLaunchInput, attempt: LaunchAttempt, detail: string): FactoryWorkflowCompletedStep {
+  return {
+    stepId: input.step.id, headOid: input.headOid, baseOid: input.baseOid, policyKey: input.policyKey,
+    at: Date.now(), turnId: attempt.turnId, model: attempt.model, detail,
+  };
+}
+
+function running(attempt: LaunchAttempt): Result {
+  return {
+    status: "running", turnId: attempt.turnId,
+    detail: `${attempt.role} · ${attempt.model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
+  };
+}
+
+async function dispatch(
+  ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, role: LaunchRole,
+  round = 0, repair?: ThreadReview,
+): Promise<Result> {
+  const model = roleModel(input, role);
+  const maxUsd = ports.maxTurnUsd(input, role, model);
+  if (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0 || !input.planDigest) {
+    return blocked(`Confirm the guaranteed maximum cost for ${model} in Factory project settings.`);
+  }
+  const prompt = role === "review" ? undefined : investigationPrompt(
+    input, await ports.listSkills(input), repair ? "" : ports.savedPrompt(input), repair,
+  );
+  await input.authorize();
+  const id = journal.reserve(input, round);
+  // A provider turn has no reliable final marginal charge on every backend.
+  // Keep the full reservation unless a charge can be proven.
+  await ports.reserveSpend({
+    projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
+    claimId: id, planDigest: input.planDigest, maxUsd,
+  });
+  await input.authorize();
+  const base = { id, headOid: input.headOid, round, role, model, maxUsd };
+  let attempt: LaunchAttempt;
+  if (prompt !== undefined) {
+    const { turnId } = await ports.startTurn(input, { id, prompt, model, repair });
+    attempt = { ...base, turnId, reviewId: repair?.id };
+  } else {
+    const response = await ports.startReview(input, {
+      backend: input.backend, threadId: input.threadId, cwd: input.worktreePath, model,
+      runMode: "pwragent-sub-agent", afterReview: "auto-fix",
+      // Never let a moving branch name change the requested diff.
+      target: { type: "baseBranch", branch: input.baseOid },
+    });
+    if (response.backend !== input.backend || response.threadId !== input.threadId
+      || !response.reviewThreadId || response.reviewThreadId === input.threadId) {
+      return blocked("Independent review did not start in a distinct managed thread.");
+    }
+    attempt = { ...base, turnId: response.turnId, reviewThreadId: response.reviewThreadId };
+  }
+  journal.accept(input, attempt);
+  return running(attempt);
+}
+
+async function readProof(ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, attempt: LaunchAttempt) {
+  const terminal = journal.terminal(input, attempt);
+  if (terminal && terminal !== "completed") throw new Error(`Factory ${attempt.role} turn ${attempt.turnId} ${terminal}.`);
+  const turn = await ports.readTurn(input, attempt);
+  if (!turn || turn.status === "in_progress" || (!turn.status && !terminal)) {
+    if (terminal && !turn) throw new Error(`Restore turn ${attempt.turnId} to verify its investigation evidence.`);
+    return undefined;
+  }
+  if (turn.status && turn.status !== "completed") throw new Error(`Factory turn ${attempt.turnId} ${turn.status}.`);
+  const proof = investigationProof(turn.text ?? "", attempt, input.headOid);
+  if (proof.commits.length) await ports.verifySignedRange(input, attempt.headOid, input.headOid, proof.commits);
+  journal.evidence(attempt, proof.data);
+  return proof;
+}
+
+function validateReview(
+  input: FactoryLaunchInput, attempt: LaunchAttempt,
+  { entry, review }: NonNullable<Awaited<ReturnType<LaunchReviewPorts["readReview"]>>>,
+) {
+  const context = entry.context;
+  if (entry.id !== `managed-review:${attempt.turnId}:result` || entry.turn?.id !== attempt.turnId
+    || entry.turn.status !== "completed" || entry.couldNotRun || !entry.output
+    || entry.reviewer?.backend !== input.backend || entry.reviewer.model !== attempt.model
+    || context?.workspacePath !== input.worktreePath || context.gitBranch !== input.branch
+    || context.headCommit !== attempt.headOid || context.baseBranch !== input.baseOid
+    || !context.baseCommit || !review || review.sourceKey !== entry.id || review.origin !== "automatic"
+    || review.backend !== input.backend || review.threadId !== input.threadId || review.couldNotRun
+    || review.status === "dismissed" || review.items.length !== entry.output.findings.length
+    || (!review.items.length && entry.output.overall_correctness !== "patch is correct")) {
+    throw new Error(`Review ${attempt.turnId} lacks a complete independent verdict for this worktree, model and base.`);
+  }
+  return { review, mergeBase: context.baseCommit };
+}
+
+async function finishReview(
+  ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, initial: LaunchAttempt, mergeBase: string,
+): Promise<Result> {
+  const terminal = journal.terminal(input, initial);
+  if (terminal && terminal !== "completed") return blocked(`Managed review ${initial.turnId} ${terminal}.`);
+  const result = await ports.readReview(input, initial);
+  if (!result) return terminal ? blocked(`Missing managed review result for ${initial.turnId}.`) : running(initial);
+  const { review, mergeBase: reviewedBase } = validateReview(input, initial, result);
+  if (reviewedBase !== mergeBase) return blocked("The review merge base changed. Inspect the branch before continuing.");
+  const limit = input.step.fixRounds ?? 2;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 3) return blocked("Choose one to three review repair rounds.");
+  const repairs: LaunchAttempt[] = [];
+  for (let round = 1; round <= limit; round++) {
+    const next = journal.attempt(input, round);
+    if (!next) break;
+    if (next.reviewId !== review.id || next.role !== "repair") return blocked("Repair receipt belongs to another review.");
+    repairs.push(next);
+  }
+  const last = repairs.at(-1);
+  if (!last && input.headOid !== initial.headOid) return blocked("The branch advanced outside the managed review.");
+  const proof = last ? await readProof(ports, journal, input, last) : undefined;
+  if (last && !proof) return running(last);
+  const open = review.items.filter((item) => item.status === "open");
+  if (review.items.some((item) => item.status !== "open"
+    && (item.status !== "addressed" || !item.resolution?.note.trim() || item.resolution.actor === "system"))) {
+    return blocked(`Review ${review.id} needs an explicit verified resolution for every finding.`);
+  }
+  const round = last?.round ?? 0;
+  if (open.length) {
+    if (round >= limit || input.step.resolveFindings === false) {
+      return blocked(`Review ${review.id} stopped after ${round}/${limit} repairs. Resolve ${open.length} open findings starting with ${open[0]!.id}.`);
+    }
+    return dispatch(ports, journal, input, "repair", round + 1, review);
+  }
+  if (review.status !== "handled" || (review.items.length && (!proof || input.headOid === initial.headOid
+    || review.fixedThroughCommit !== input.headOid || review.items.some((item) => !proof.verified.has(item.id))))) {
+    return blocked(`Review ${review.id} needs signed repairs and verified settlement through ${input.headOid}.`);
+  }
+  await input.authorize();
+  journal.settle(input, initial, review.id, repairs);
+  const detail = `Reviewed ${initial.headOid} · ${review.id} · ${round}/${limit} repairs · verified through ${input.headOid}`;
+  const investigation = last && proof ? { ...evidence(input, last, proof.detail), stepId: "investigate" } : undefined;
+  return {
+    status: "completed", detail, investigation,
+    evidence: { ...evidence(input, initial, detail), reviewId: review.id, reviewedHeadOid: input.headOid },
+  };
+}
+
+export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = launchJournal(ports.evidenceDir)) {
+  const active = new Set<string>();
+  async function advance(input: FactoryLaunchInput): Promise<Result> {
+    if (active.has(input.claimId)) return { status: "running" };
+    active.add(input.claimId);
+    try {
+      if (!input.claimId || !input.policyKey || !input.planDigest || input.item.peer
+        || input.automation.mode !== "live" || input.automation.paused || !(input.automation.spendUsd > 0)
+        || input.automation.excludedThreadRefs.includes(input.item.threadRef)
+        || (input.step.kind !== "review" && input.step.kind !== "prompt")) {
+        return blocked("Factory needs an authorized local investigation or review with a daily budget.");
+      }
+      const initial = journal.attempt(input, 0);
+      if (input.resume && !initial) return blocked("Missing owner dispatch receipt. Check the original turn before retrying.");
+      if (input.item.agentRunning) return initial ? running(initial) : blocked("Wait for the implementing turn to finish.");
+      const mergeBase = await ports.inspect(input);
+      if (!initial) return await dispatch(ports, journal, input, input.step.kind === "review" ? "review" : "investigation");
+      if (input.step.kind === "review") return await finishReview(ports, journal, input, initial, mergeBase);
+      const proof = await readProof(ports, journal, input, initial);
+      if (!proof) return running(initial);
+      await input.authorize();
+      return { status: "completed", evidence: evidence(input, initial, proof.detail), detail: proof.detail };
+    } catch (error) {
+      return blocked(error instanceof Error ? error.message : "Factory could not verify the owner turn.");
+    } finally {
+      active.delete(input.claimId);
+    }
+  }
+  async function validate(input: FactoryLaunchInput) {
+    const row = input.item.run?.done.find((step) => step.stepId === "review");
+    if (!row?.reviewId || row.headOid !== input.headOid || row.reviewedHeadOid !== input.headOid
+      || row.policyKey !== input.policyKey || row.baseOid !== input.baseOid) {
+      throw new Error("The current branch and base require verified independent review.");
+    }
+    const { attempt, repairs } = journal.settlement(input, row.reviewId);
+    const result = await ports.readReview(input, attempt);
+    if (!result || attempt.turnId !== row.turnId) throw new Error("Restore the original managed review.");
+    const { review, mergeBase } = validateReview(input, attempt, result);
+    if (mergeBase !== await ports.inspect(input) || review.id !== row.reviewId || review.status !== "handled"
+      || review.items.some((item) => item.status !== "addressed" || !item.resolution?.note.trim() || item.resolution.actor === "system")
+      || (review.items.length && (!repairs.length || review.fixedThroughCommit !== input.headOid))) {
+      throw new Error("The managed review no longer covers this branch. Check every finding before publication.");
+    }
+    let head = attempt.headOid;
+    for (const [index, repair] of repairs.entries()) {
+      const to = repairs[index + 1]?.headOid ?? input.headOid;
+      const proof = investigationProof("FACTORY_EVIDENCE " + JSON.stringify(journal.proof(repair)), repair, to);
+      if (repair.headOid !== head || repair.reviewId !== review.id
+        || (index === repairs.length - 1 && review.items.some((item) => !proof.verified.has(item.id)))) {
+        throw new Error("Repair verification does not cover the current findings.");
+      }
+      if (to !== head) await ports.verifySignedRange(input, head, to, proof.commits);
+      head = to;
+    }
+    if (head !== input.headOid) throw new Error("The branch advanced after review.");
+  }
+  return { advance, validate, onTerminal: (event: Parameters<Journal["onTerminal"]>[0]) => journal.onTerminal(event) };
+}

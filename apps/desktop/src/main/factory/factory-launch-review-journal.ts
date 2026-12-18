@@ -1,0 +1,98 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
+import type { LaunchAttempt, LaunchTerminal } from "./factory-launch-review-ports";
+
+interface Settlement {
+  attempt: LaunchAttempt;
+  reviewId: string;
+  headOid: string;
+  binding: string;
+  repairs: LaunchAttempt[];
+}
+
+function digest(parts: unknown[]) {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+// A claim owns exactly one investigation or one independent review and its
+// repairs. An interrupted dispatch is ambiguous until the owner has an ID.
+// Never submit again on the strength of an absent completion.
+export function launchJournal(evidenceDir: string) {
+  const directory = join(evidenceDir, "reviews");
+  const file = (key: string) => join(directory, digest([key]) + ".json");
+  const read = <T>(key: string): T | undefined => {
+    try {
+      return JSON.parse(readFileSync(file(key), "utf8")) as T;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw new Error("Factory review receipt is unreadable. Inspect the owner evidence before resuming.", { cause: error });
+    }
+  };
+  const record = (key: string, data: unknown) => {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    try {
+      writeFileSync(file(key), JSON.stringify(data), { flag: "wx", mode: 0o600, flush: true });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+  };
+  const key = (input: FactoryLaunchInput, round: number) => "review-" + digest([input.claimId, round]);
+  const binding = (input: FactoryLaunchInput, stepId = input.step.id) => digest([
+    input.ownerProjectKey, input.backend, input.threadId, input.worktreePath,
+    input.branch, input.baseBranch, input.baseOid, stepId, input.policyKey, input.planDigest, input.automation.models,
+  ]);
+  const callback = ({ backend, threadId, turnId }: Omit<LaunchTerminal, "status">) =>
+    "turn-" + digest([backend, threadId, turnId]);
+  return {
+    reserve(input: FactoryLaunchInput, round: number) {
+      const id = key(input, round);
+      if (!record(id, binding(input))) {
+        throw new Error("Factory dispatch is already claimed. Check the existing turn before retrying.");
+      }
+      return id;
+    },
+    accept(input: FactoryLaunchInput, attempt: LaunchAttempt) {
+      if (!attempt.turnId || !record(attempt.id + ".start", attempt)) {
+        throw new Error("Factory could not confirm a unique provider turn.");
+      }
+      record(callback({ ...input, turnId: attempt.turnId }), attempt.id);
+    },
+    attempt(input: FactoryLaunchInput, round: number) {
+      const id = key(input, round);
+      const claim = read<string>(id);
+      if (claim === undefined) return undefined;
+      const receipt = read<LaunchAttempt>(id + ".start");
+      if (claim !== binding(input) || receipt?.id !== id || receipt.round !== round || !receipt.turnId) {
+        throw new Error("Factory dispatch is stale or unconfirmed. Check the original turn before starting another.");
+      }
+      return receipt;
+    },
+    onTerminal(event: LaunchTerminal) {
+      // For early callbacks (before acceptance) replay remains authoritative.
+      if (existsSync(file(callback(event)))) record(callback(event) + ".end", event.status);
+    },
+    terminal(input: FactoryLaunchInput, attempt: LaunchAttempt) {
+      return read<string>(callback({ ...input, turnId: attempt.turnId }) + ".end");
+    },
+    evidence(attempt: LaunchAttempt, data: unknown) {
+      record(attempt.id + ".evidence", data);
+    },
+    proof(attempt: LaunchAttempt) {
+      return read<unknown>(attempt.id + ".evidence");
+    },
+    settle(input: FactoryLaunchInput, attempt: LaunchAttempt, reviewId: string, repairs: LaunchAttempt[]) {
+      record("settled-" + reviewId, { attempt, reviewId, headOid: input.headOid, binding: binding(input), repairs });
+    },
+    settlement(input: FactoryLaunchInput, reviewId: string) {
+      const result = read<Settlement>("settled-" + reviewId);
+      if (!result || result.reviewId !== reviewId || result.headOid !== input.headOid || result.binding !== binding(input, "review")) {
+        throw new Error("Missing or stale owner proof for this review. Inspect the review in the implementing thread.");
+      }
+      return result;
+    },
+  };
+}

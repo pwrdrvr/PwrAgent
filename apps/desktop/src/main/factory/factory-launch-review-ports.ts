@@ -12,6 +12,7 @@ export interface FactoryLaunchSpend {
     threadRef: string;
     claimId: string;
     maxUsd: number;
+    planDigest: string;
   }): Promise<(actualUsd: number) => Promise<void>>;
   maxTurnUsd(input: FactoryLaunchInput, role: LaunchRole, model: string): number | undefined;
 }
@@ -32,7 +33,7 @@ export interface LaunchReviewPorts extends FactoryLaunchSpend {
   evidenceDir: string;
   /** Inspect the current worktree without fetching. Return the merge base of the two immutable commits. */
   inspect(input: FactoryLaunchInput): Promise<string>;
-  verifySignedRange(input: FactoryLaunchInput, from: string, to: string): Promise<void>;
+  verifySignedRange(input: FactoryLaunchInput, from: string, to: string, commits: string[]): Promise<void>;
   listSkills(input: FactoryLaunchInput): Promise<AppServerSkillSummary[]>;
   savedPrompt(input: FactoryLaunchInput): string;
   startTurn(input: FactoryLaunchInput, request: {

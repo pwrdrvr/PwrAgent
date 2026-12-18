@@ -151,6 +151,13 @@ import {
   reviewSubAgentId,
 } from "./thread-turn-keys";
 
+interface FactoryReviewLaunch {
+  headOid: string;
+  baseOid: string;
+  investigationTurnId: string;
+  authorize(): Promise<void>;
+}
+
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 const REPAIR_REVIEW_REFUSAL = "PwrAgent does not schedule another review from a review-fix turn or a merge-conflict repair turn. Settle any open findings, report the outcome, and wait for the operator to request another review. Do not schedule a follow-up turn or wait for a CI wake to request another review.";
@@ -769,6 +776,7 @@ export class ManagedReviewService {
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
     continuation?: string,
+    launch?: FactoryReviewLaunch,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
@@ -797,13 +805,15 @@ export class ManagedReviewService {
     // second fix turn would only redo that work.
     const autoFix = getReviewAutoFixArming().starting(
       { backend: params.backend, threadId: params.threadId },
-      params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
+      // PR Late owns its bounded Auto-fix across restarts. Never arm a second
+      // repair loop in the generic in-memory dispatcher for the same review.
+      launch || params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
       continuation,
     );
     try {
       const response = params.runMode === "claude-code-review"
         ? await this.startClaudeCodeReview(params)
-        : await this.startReviewWithTerminalEvidence(params, terminals, trustedSnapshot, turnAttribution, agentAntigravityAccess, pinnedBranchReview);
+        : await this.startReviewWithTerminalEvidence(params, terminals, trustedSnapshot, turnAttribution, agentAntigravityAccess, pinnedBranchReview, launch);
       autoFix.accepted(response.turnId);
       if (!pinnedBranchReview) {
         this.rebindDeferredReviewStartsForStartedTurn({
@@ -885,6 +895,7 @@ export class ManagedReviewService {
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>,
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
+    launch?: FactoryReviewLaunch,
   ): Promise<StartReviewResponse> {
     this.host().assertNotBootstrap("startReview");
     await this.host().assertThreadNotLocked(params.backend, params.threadId);
@@ -919,8 +930,8 @@ export class ManagedReviewService {
     // Automated/post-turn reviews (scheduled by an agent tool or Factory branch
     // review) must honor the target reviewer's automation policy. Direct
     // operator clicks (/review, To-Do Start review) omit both markers and pass.
-    if (turnAttribution || pinnedBranchReview) {
-      const callerOrigin = pinnedBranchReview ? "factory" : "review_agent";
+    if (turnAttribution || pinnedBranchReview || launch) {
+      const callerOrigin = pinnedBranchReview || launch ? "factory" : "review_agent";
       const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
         provider: reviewBackend,
         callerOrigin,
@@ -1173,6 +1184,26 @@ export class ManagedReviewService {
         }), cwd);
       };
 
+      if (launch) {
+        if (params.runMode !== "pwragent-sub-agent" || params.afterReview !== "auto-fix"
+          || params.target.type !== "baseBranch" || params.target.branch !== launch.baseOid
+          || !params.cwd || reviewContext?.workspacePath !== params.cwd || reviewContext.headCommit !== launch.headOid
+          || reviewContext.baseBranch !== launch.baseOid || !reviewContext.baseCommit
+          || !params.model || modelSettings.model !== params.model || reviewBackendDiffers) {
+          throw new Error("Factory review workspace, model or revision changed before launch.");
+        }
+        await launch.authorize();
+        const thread = { backend: params.backend, threadId: params.threadId };
+        const reviews = this.host().threadTodoHandler?.reviews?.list(thread, "all") ?? [];
+        if (isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: launch.headOid, title: null } }, reviews)) {
+          throw new Error(ALREADY_REVIEWED_REFUSAL);
+        }
+        const refused = this.context.stores.reviews.claimAgentReview({
+          ...thread, turnId: launch.investigationTurnId, diff: JSON.stringify([params.cwd, launch.baseOid, launch.headOid]),
+        });
+        if (refused) throw new Error(refused === "after_repair" ? AFTER_REPAIR_REVIEW_REFUSAL
+          : `Factory review held (${refused}). Wait for the operator to request a review.`);
+      }
       result = managedMode
         ? await this.startManagedReviewChild({
             agentAntigravityAccess,

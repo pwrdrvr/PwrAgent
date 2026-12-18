@@ -13134,10 +13134,20 @@ export class DesktopBackendRegistry {
     }
   }
 
+  /** Owner-only. A checkpoint is no longer eligible if the turn would queue or steer. */
+  async submitFactoryLaunchTurn(
+    params: Pick<Parameters<DesktopBackendRegistry["submitTurn"]>[0],
+      "backend" | "threadId" | "input" | "model" | "reviewFix" | "messageOrigin" | "queueEntryId">,
+    guard: () => Promise<void>,
+  ) {
+    return this.admitTurnSubmission({ ...params, origin: "automation", delivery: "new_turn" }, "automation", undefined, guard);
+  }
+
   private async admitTurnSubmission(
     params: Parameters<DesktopBackendRegistry["submitTurn"]>[0],
     turnInputSource?: TurnInputSource,
     queueIndex?: number,
+    beforeFactoryLaunch?: () => Promise<void>,
   ): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
     if (params.messageOrigin?.systemReason !== "turn-recovery") {
@@ -13190,6 +13200,12 @@ export class DesktopBackendRegistry {
     return await this.admitThreadAttachments(entry, async (input, onAdmission) => {
       if (entry.backend === "codex") this.threadGoals.assertActivationPending(entry.threadId, queueEntryId);
       const prepared = { ...entry, input, ...(queueEntryId ? { id: queueEntryId } : {}), origin, turnInputSource };
+      if (beforeFactoryLaunch) {
+        await beforeFactoryLaunch();
+        const started = await this.threadTurnQueue.submitIfIdle(prepared, { onAdmission });
+        if (started.status === "busy") throw new Error("The implementation thread is busy. Wait for a clean checkpoint.");
+        return started;
+      }
       if (boundedStart !== undefined) {
         if (!await this.matchesFactoryBuilderBounds(entry, boundedStart)) {
           throw new DurableTurnRequestError("request_start_refused");
@@ -16916,6 +16932,14 @@ export class DesktopBackendRegistry {
     }
     return this.assertThreadCodexInferenceAvailable(params)
       .then(() => this.managedReviewService.startReview(params, trustedSnapshot, turnAttribution, antigravityAccess));
+  }
+
+  async startFactoryLaunchReview(
+    params: StartReviewRequest,
+    launch: NonNullable<Parameters<ManagedReviewService["startReview"]>[6]>,
+  ): Promise<StartReviewResponse> {
+    await this.assertThreadCodexInferenceAvailable(params);
+    return this.managedReviewService.startReview(params, false, undefined, undefined, undefined, undefined, launch);
   }
 
   async startPinnedManagedBranchReview(
