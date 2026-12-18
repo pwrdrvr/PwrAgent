@@ -2937,6 +2937,37 @@ describe("AcpAgentClient", () => {
     }
   });
 
+  it("checks only the affected Antigravity transfer when a background command finishes", async () => {
+    const created = { sessionId: "" };
+    const transport = new FakeAcpAgentTransport({ "session/new": created });
+    const client = new AcpAgentClient({ backendId: "acp:antigravity", store, transport });
+    const emit = (sessionId: string, status: string) => transport.emitSessionUpdate(sessionId, {
+      sessionUpdate: "tool_call_update", toolCallId: "cmd", name: "run_command", status,
+    });
+    try {
+      await client.initialize();
+      const ready: string[] = [];
+      const ids = ["one", "two", "three"];
+      for (const id of ids) {
+        created.sessionId = id;
+        await client.startSession({ cwd: "/repo", executionMode: "default", mcpServers: "none" });
+        emit(id, "in_progress");
+        const busy = await client.closeSessionForTransfer(id).catch((error: unknown) => error);
+        if (!(busy instanceof AcpSessionTransferBusyError)) throw new Error("Expected a pending transfer");
+        void busy.ready.then(() => ready.push(id));
+      }
+      const checks = vi.spyOn(client, "hasActiveSessionWork");
+      for (const id of ["two", "two", "one", "three"]) {
+        emit(id, "completed");
+        await Promise.resolve();
+      }
+      expect(ready).toEqual(["two", "one", "three"]);
+      expect(checks.mock.calls.flat()).toEqual(ready);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("signals transfer readiness only once all Antigravity native background work ends", async () => {
     const transport = new FakeAcpAgentTransport({
       initialize: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } },

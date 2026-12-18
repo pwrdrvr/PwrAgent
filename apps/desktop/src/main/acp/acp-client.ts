@@ -894,7 +894,7 @@ export class AcpAgentClient {
       this.failGrokWakes("Grok disconnected during a native turn");
       this.cancelGrokTrustRequests();
       this.wakeIdleOperationWaiter();
-      this.resolveReadyTransfers();
+      this.releaseAllTransferWaiters();
       this.rejectPendingV2PromptWaiters(new Error("ACP agent disconnected before prompt settled"));
       void this.clientTerminals.disposeAll().catch(() => undefined);
       void this.mcpBridge?.disposeAll().catch(() => undefined);
@@ -942,10 +942,11 @@ export class AcpAgentClient {
         if (name === "x.ai/scheduled_task_created" || name === "x.ai/scheduled_task_deleted") {
           const update = asRecord(params.update);
           if (asRecord(params._meta)?.isReplay !== true && typeof params.sessionId === "string" && typeof update?.task_id === "string") {
-            const state = this.grokSessionPrompts(this.appSessionIdFor(params.sessionId));
+            const sessionId = this.appSessionIdFor(params.sessionId);
+            const state = this.grokSessionPrompts(sessionId);
             if (name === "x.ai/scheduled_task_created") state?.schedules.add(update.task_id);
             else state?.schedules.delete(update.task_id);
-            this.resolveReadyTransfers();
+            this.resolveReadyTransfer(sessionId);
           }
           return;
         }
@@ -1540,13 +1541,16 @@ export class AcpAgentClient {
     return this.hasActiveSessionWork(sessionId);
   }
 
-  private resolveReadyTransfers(): void {
-    const disconnected = this.disconnected;
-    for (const [sessionId, waiter] of this.transferWaiters) {
-      if (!disconnected && this.sessionTransferBusy(sessionId)) continue;
-      this.transferWaiters.delete(sessionId);
-      waiter.resolve();
-    }
+  private resolveReadyTransfer(sessionId: string): void {
+    const waiter = this.transferWaiters.get(sessionId);
+    if (!waiter || this.sessionTransferBusy(sessionId)) return;
+    this.transferWaiters.delete(sessionId);
+    waiter.resolve();
+  }
+
+  private releaseAllTransferWaiters(): void {
+    for (const waiter of this.transferWaiters.values()) waiter.resolve();
+    this.transferWaiters.clear();
   }
 
   async closeCommandDiscoverySession(sessionId: string): Promise<void> {
@@ -1855,14 +1859,14 @@ export class AcpAgentClient {
             idleClosed.reopening = undefined;
             idleClosed.reopeningSuppressed = undefined;
           }
-          this.resolveReadyTransfers();
+          this.resolveReadyTransfer(sessionId);
         },
         () => {
           if (idleClosed.reopening === reopening) {
             idleClosed.reopening = undefined;
             idleClosed.reopeningSuppressed = undefined;
           }
-          this.resolveReadyTransfers();
+          this.resolveReadyTransfer(sessionId);
         },
       );
     }
@@ -1967,7 +1971,7 @@ export class AcpAgentClient {
       }
       this.activeOperations -= 1;
       if (this.activeOperations === 0) this.wakeIdleOperationWaiter();
-      this.resolveReadyTransfers();
+      if (sessionId) this.resolveReadyTransfer(sessionId);
     }
   }
 
@@ -2045,8 +2049,7 @@ export class AcpAgentClient {
     this.sessionMcpServers.clear();
     this.sessionMcpToolGrants.clear();
     this.sessionNotificationQueues.clear();
-    for (const waiter of this.transferWaiters.values()) waiter.resolve();
-    this.transferWaiters.clear();
+    this.releaseAllTransferWaiters();
     await this.options.transport.close?.();
   }
 
@@ -3598,7 +3601,7 @@ export class AcpAgentClient {
               activeTurn.terminalResponseGraceTimer = undefined;
             }
             this.activeTurns.delete(sessionId);
-            this.resolveReadyTransfers();
+            this.resolveReadyTransfer(sessionId);
             if (!this.disposed) {
               this.touchSession(sessionId);
               this.updateSessionStatus(sessionId, "idle");
@@ -5740,7 +5743,7 @@ export class AcpAgentClient {
       if (remaining > 0) this.pendingPermissionRequests.set(sessionId, remaining);
       else this.pendingPermissionRequests.delete(sessionId);
       if (!this.disposed) this.touchSession(sessionId);
-      this.resolveReadyTransfers();
+      this.resolveReadyTransfer(sessionId);
     }
   }
 
@@ -6606,10 +6609,7 @@ export class AcpAgentClient {
         return status === "running" || status === "pending";
       });
       if (active) this.grokBackgroundSessions.add(sessionId);
-      else if (this.grokBackgroundSessions.delete(sessionId) && !this.sessionTransferBusy(sessionId)) {
-        this.transferWaiters.get(sessionId)?.resolve();
-        this.transferWaiters.delete(sessionId);
-      }
+      else if (this.grokBackgroundSessions.delete(sessionId)) this.resolveReadyTransfer(sessionId);
     }
     if (this.options.backendId !== "acp:antigravity" || (kind !== "tool_call" && kind !== "tool_call_update")
       || typeof update.toolCallId !== "string") return;
@@ -6622,7 +6622,7 @@ export class AcpAgentClient {
     } else if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") {
       active?.delete(update.toolCallId);
       if (active?.size === 0) this.antigravityBackgroundCommands.delete(sessionId);
-      this.resolveReadyTransfers();
+      this.resolveReadyTransfer(sessionId);
     }
   }
 
@@ -6944,7 +6944,7 @@ export class AcpAgentClient {
       permissions.abort();
     }
     this.activeTurns.delete(sessionId);
-    this.resolveReadyTransfers();
+    this.resolveReadyTransfer(sessionId);
     this.retireManagedReviewSession(sessionId);
     // The idle clock starts when the turn ends, not when it began.
     if (!this.disposed) this.touchSession(sessionId);
