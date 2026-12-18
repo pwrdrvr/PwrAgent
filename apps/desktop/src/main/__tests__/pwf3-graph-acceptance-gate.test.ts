@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { body, record } from "@pwragent/federation/pwf3-navigation/wire";
+import { readPeer } from "@pwragent/federation/pwf3-navigation/directory";
+import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
@@ -16,9 +17,10 @@ import { commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
-import { Pwf3CoreFeature, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, type Dispatch, type ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import { historySegments } from "../app-server/pwf3-history-projection";
 import type { FederationPtyService, FederationRemotePtyOperations } from "../federation/federation-pty-service";
 import { bindApplication } from "../federation/pwf3-application";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
@@ -62,7 +64,8 @@ function event(turnId: string, content = turnId): Turn {
 }
 
 function feeds() {
-  return new ReplayLog<Turn, string[]>([], (state, turn) => [...state.slice(-63), turn.turnId], 16, 9n);
+  return new ReplayLog<Turn, string[]>([], (state, turn) =>
+    state.at(-1) === turn.turnId ? state : [...state.slice(-63), turn.turnId], 16, 9n);
 }
 
 type Hop = { method: string; trace: string; path: string[]; to: string; mask: bigint; budget: number };
@@ -73,16 +76,16 @@ type Wire = { from: string; to: string; lane: number; type: number; bytes: numbe
 function sample(session: Session) {
   const mux = session["mux"];
   const feeds = session["subscriptions"];
+  const pending = session["pending"];
   return {
     active: feeds["published"].size + feeds["watched"].size,
-    retained: session["pending"] + mux["lanes"].reduce((sum, lane) => sum + lane.bytes, 0),
+    backpressure: pending < 2 * MiB || session["paused"],
+    retained: pending + mux["lanes"].reduce((sum, lane) => sum + lane.bytes, 0),
     queue: Math.max(...mux["lanes"].map(lane => lane.bytes)),
     stream: Math.max(0, ...mux.credit["streams"].values()),
     outstanding: 4 * MiB - mux.credit.available,
   };
 }
-
-
 
 class Trace {
   readonly sessions: Session[] = [];
@@ -90,7 +93,10 @@ class Trace {
   readonly hops: Hop[] = [];
   readonly sockets = new Map<Session, WebSocket>();
   readonly errors: string[] = [];
+  readonly laneBytes = new Map<string, number>();
+  private readonly forwarding = new Map<string, Hop>();
   readonly raw = new Map<string, number>();
+  readonly firstChunk = Promise.withResolvers<void>();
   bytes = 0;
   peak = 0;
   active = 0;
@@ -113,7 +119,7 @@ class Trace {
     let active = 0;
     for (const session of this.sessions) {
       const s = sample(session);
-      if (s.queue > 4 * MiB || s.stream > 512 * KiB || s.outstanding > 4 * MiB) this.errors.push("credit/queue");
+      if (!s.backpressure || s.queue > 4 * MiB || s.stream > 512 * KiB || s.outstanding > 4 * MiB) this.errors.push("credit/queue");
       retained += s.retained;
       active += s.active;
     }
@@ -135,9 +141,25 @@ class Trace {
     });
   }
 
-  async receive(session: Session, frame: Pwf3Frame) {
+  checkpoint(name: string, bindings: number[][]) {
+    const byLane = Object.fromEntries(this.laneBytes);
+    if (process.env.PWF3_GRAPH_METRICS) console.info(JSON.stringify({ name, bindings, byLane }));
+    for (const lane of [2, 3, 4]) {
+      expect(byLane[C + "/B/" + lane] ?? 0, name).toBe(0);
+      expect(byLane["G1/B/" + lane], name).toBeGreaterThan(0);
+      expect(byLane[C + "/A/" + lane], name).toBeGreaterThan(0);
+    }
+    return bindings;
+  }
+
+  receive(session: Session, frame: Pwf3Frame) {
     const { lane, frameType: type, payload } = frame;
     const to = session.localId;
+    // Count inbound application frames. B has only the G1 consumer.
+    // Check the marker again on every other leg to catch misrouted bytes.
+    const owner = session.peer === "B" || to === "B" || Buffer.from(payload).includes("busy-B-") ? "B" : "A";
+    const key = [to, owner, lane].join("/");
+    this.laneBytes.set(key, (this.laneBytes.get(key) ?? 0) + payload.length + 16);
     if ((lane === 2 && type === 1) || (lane === 3 && type === 2)) {
       const fields = body(payload);
       const method = lane === 2 ? String(fields.get(1)) : "thread.subscribe";
@@ -149,7 +171,21 @@ class Trace {
           || path.length > 3 || route.get(1) !== "A" || path[0] !== C || (mask & ~session.receiveScopes)) {
           this.errors.push("bad route " + method);
         }
-        this.hops.push({ method, trace: String(fields.get(4)), path, to, mask, budget: lane === 2 ? Number(fields.get(2)) : 0 });
+        // Dispatch carries the request ID. Other calls in this workload
+        // have at most one outstanding route per method. Correlate them
+        // by consuming each prefix once, so duplicate forwarding fails.
+        const parentKey = method + "/" + path.join("/");
+        const parent = this.forwarding.get(parentKey);
+        this.forwarding.delete(parentKey);
+        const trace = method === "command.dispatch" ? String(fields.get(4)) : parent?.trace ?? "call-" + this.hops.length;
+        const left = lane === 2 ? Number(fields.get(2)) : 0;
+        if ((path.length > 1 && !parent) || (lane === 2 && left <= 0)
+          || (parent && (trace !== parent.trace || left > parent.budget || (mask & ~parent.mask)))) {
+          this.errors.push("invalid forwarding " + trace);
+        }
+        const hop = { method, trace, path, to, mask, budget: left };
+        this.hops.push(hop);
+        if (to !== "A") this.forwarding.set(parentKey + "/" + to, hop);
       }
     }
     if (lane === 5 && type === 2 && this.upload) {
@@ -158,6 +194,7 @@ class Trace {
       if (chunk.readBigUInt64BE() !== BigInt(offset)
         || !chunk.subarray(8).equals(this.upload.subarray(offset, offset + chunk.length - 8))) this.errors.push("raw bytes");
       this.raw.set(to, offset + chunk.length - 8);
+      if (to === "G1" && offset === 0) this.firstChunk.resolve();
     }
   }
 
@@ -270,7 +307,7 @@ function endpoint(id: NodeId, root: string, trace: Trace) {
       async capture() {
         const { cursor, state } = log.snapshot();
         return { snapshot: cursor, snapshotId: String(cursor.seq), length: state.length,
-          at: i => event(state[i]!), indexOf: turnId => state.indexOf(turnId) };
+          at: i => ({ turnId: state[i]!, items: historySegments(event(state[i]!).items) }), indexOf: turnId => state.indexOf(turnId) };
       },
       async *index() {},
     }),
@@ -279,7 +316,7 @@ function endpoint(id: NodeId, root: string, trace: Trace) {
     emit(seq: number, bytes: Buffer) { write!(shell.sessionId, seq, bytes); },
     change(value: string) { head = value; log.append(event(value)); },
     close() { app.dispose(); db?.close(); },
-  };
+  } as const;
 }
 type Endpoint = ReturnType<typeof endpoint>;
 
@@ -302,6 +339,7 @@ async function graph() {
 
   function bind(socket: WebSocket, here: Endpoint, there: Endpoint, dial: boolean) {
     sockets.add(socket);
+    // Exercise the full contract independently of the deployment policy ceiling.
     const pin = { ...there.identity, scopes: there.id === C || here.id === C ? grant : 8191n };
     const ready = Promise.withResolvers<Session>();
     socket.on("message", bytes => { if (Buffer.isBuffer(bytes)) trace.bytes += bytes.length; });
@@ -309,7 +347,7 @@ async function graph() {
       ...here.carrier, identity: here.identity, role: roles[here.id], scopes: pin.scopes, receiveScopes: pin.scopes,
       pins: () => [pin],
       async handle(frame, abort, link) {
-        await trace.receive(link, frame);
+        trace.receive(link, frame);
         if (!abort.aborted && !link.signal.aborted) await here.carrier.handle(frame, abort, link);
       },
       ready(link) {
@@ -341,8 +379,8 @@ async function graph() {
   }
 
   async function connectG2() {
-    await link(g1, g2);
-    const last = await link(g2, a);
+    const last = await link(g1, g2);
+    await link(g2, a);
     await link(g2, b);
     g2.routes.set(C, "G1");
     return last;
@@ -356,6 +394,17 @@ async function graph() {
     g1.routes.set("A", indirect ? "G2" : "A");
     a.routes.set(C, indirect ? "G2" : "G1");
     for (const node of endpoints) node.app.refreshNative();
+  }
+
+  async function directory(redundant: boolean) {
+    const candidates = redundant ? ["A", "B", "A", "B"] : ["A", "B"];
+    g1.app.update(C, candidates.map(id => ({ id, label: id, role: "client", status: "connected", capabilities: caps })));
+    g1.app.navigation(C)!["publisher"]!.flush();
+    const page = ok(await phone.app.navigation("G1")!.read({
+      collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: tuple("visible"), page_limit: 10,
+    }, budget, signal));
+    if (page.kind !== "Page") throw new Error("Missing peer directory");
+    expect(page.items.map(item => readPeer(item).peerId).sort()).toEqual(["A", "B"]);
   }
 
   function bindings() {
@@ -376,8 +425,8 @@ async function graph() {
   phone.routes.set("A", "G1");
   phone.routes.set("B", "G1");
   b.routes.set(C, "G1");
-  const last = await connectG2();
-  return { phone, a, b, g1, trace, last, bindings, connectG2, disconnectG2, prefer };
+  await connectG2();
+  return { phone, a, b, g1, trace, bindings, directory, connectG2, disconnectG2, prefer };
 }
 
 type Input<T> = T extends Dispatch ? Pick<T, "tag" | "target" | "typedInput"> : never;
@@ -420,6 +469,7 @@ function contract(phone: Endpoint, a: Endpoint) {
   const topic = { owner: "A", topic: "thread", scope: thread };
   a.app.subscriptions.register(C, topic, a.log);
   const applied: string[] = [];
+  const segments: number[] = [];
   const failed = vi.fn();
   const read = vi.fn(async (abort: AbortSignal) => {
     const page = ok(await phone.app.history("A")!.read({ thread, limit: 64 }, budget, abort));
@@ -428,12 +478,15 @@ function contract(phone: Endpoint, a: Endpoint) {
   const view = phone.app.subscriptions.create<string[], Turn>({
     ...topic, failed, read,
     apply(state, batch) {
-      const ids = batch.events.map(turn => turn.turnId);
-      applied.push(...ids);
-      return state.concat(ids).slice(-64);
+      for (const { turnId, items } of batch.events) {
+        if (turnId === "long") segments.push(items[0].offset);
+        applied.push(turnId === "long" ? turnId + items[0].offset : turnId);
+        if (!state.includes(turnId)) state.push(turnId);
+      }
+      return state.slice(-64);
     },
   });
-  return { domain, send, view, pty, applied, failed, read };
+  return { domain, send, view, pty, applied, segments, failed, read };
 }
 
 type Graph = Awaited<ReturnType<typeof graph>>;
@@ -466,7 +519,6 @@ async function pendingTurn(net: Graph, client: Client, indirect: boolean, id: st
     const response = await client.domain.receipt({
       tag: "turn.start", target: thread, owner: "A", requestId: id, callerScope,
     }, budget, signal);
-
     const receipt = ok(response);
     expect(receipt).toMatchObject({ state: "dispatched", result: { turnId: id } });
     expect(ok(await client.domain.dispatch(request, budget, signal))).toEqual(receipt);
@@ -474,13 +526,139 @@ async function pendingTurn(net: Graph, client: Client, indirect: boolean, id: st
   };
 }
 
+// G1 has its own interests. B reuses the same thread and terminal IDs as A.
+// Every unrelated payload carries a marker, including both Git responses.
+async function busyOwner({ g1, b, trace }: Graph) {
+  const topic = { owner: "B", topic: "thread", scope: thread };
+  b.app.subscriptions.register("G1", topic, b.log);
+  const view = g1.app.subscriptions.create<string[], Turn>({
+    ...topic, read: async () => b.log.snapshot(), failed: () => trace.errors.push("B feed interrupted"),
+    apply: (_, batch) => batch.events.map(turn => turn.turnId),
+  });
+  const pty = g1.app.remotePty("B", () => ({
+    open: request => b.app.openRaw("G1", request), async close() {}, async resize() {}, async ack() {}, async input() {},
+  }));
+  await view.resume();
+  await pty.open(size);
+  const domain = g1.app.domain("B")!;
+  let stop = false;
+  let rounds = 0;
+  const work = (async () => {
+    while (!stop) {
+      const value = "busy-B-" + (rounds + 1);
+      b.change(value);
+      b.emit(rounds + 1, Buffer.from(value));
+      const status = ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+      const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head: value } }, budget, signal));
+      if (status.typedState.headShaShort !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
+      rounds++;
+      await delay(5);
+    }
+  })().catch(error => { if (!stop) trace.errors.push(String(error)); });
+  onTestFinished(() => { stop = true; });
+  await until(() => rounds > 0 && !!view.cursor?.seq && g1.output.mock.calls.length > 0, "B traffic");
+  return async () => {
+    stop = true;
+    await work;
+    expect(rounds).toBeGreaterThan(1);
+    await until(() => view.cursor?.seq === BigInt(rounds) && g1.output.mock.calls.length === rounds, "B drained");
+    expect(view.current?.state).toEqual(["busy-B-" + rounds]);
+    expect(g1.output).toHaveBeenCalledTimes(rounds);
+    view.suspend();
+    await pty.close(terminal);
+  };
+}
+
+async function features({ a, phone }: Graph, { domain, send }: Client) {
+  const status = () => domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal);
+  const head = ok(await status()).typedState.headShaShort!;
+  const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head } }, budget, signal));
+  expect(diff.items).toEqual([{ path: "file", patch: "+head" }]);
+  const squash = (expectedHead: string) => send({
+    tag: "git.squashMerge", target: { repository: "repo", pr: 1 }, typedInput: { expectedBase: "base", expectedHead, strategy: "squash" },
+  });
+  expect(await squash("stale")).toMatchObject({ outcome: "failed" });
+  expect(ok(await status()).typedState.headShaShort).toBe(head);
+  expect(await squash(head)).toMatchObject({ outcome: "completed", result: { sha: "merged" } });
+  expect(ok(await status()).typedState.headShaShort).toBe("merged");
+  await send({ tag: "approval.decide", target: thread, typedInput: { expectedTurnId: "first", requestId: "review", decision: "approve" } });
+  const queued = await send({ tag: "turn.queue", target: thread, typedInput: { input: "queued" } });
+  expect(queued.result).toEqual({ queueEntryId: expect.any(String) });
+  await send({ tag: "schedule.upsert", target: thread, typedInput: { scheduledAt: 1000n, target: { kind: "thread", input: "later" } } });
+  await send({ tag: "todo.write", target, typedInput: { itemId: "todo", title: "check", status: "open", revision } });
+  await send({ tag: "dependency.write", target: thread, typedInput: { action: "upsert", revision,
+    edge: { id: "edge", mode: "all", onFailure: "wait", from: thread, to: { ...thread, threadId: "child" } } } });
+  expect(a.effects.slice(-6)).toEqual(["merge:head", "approve:first", "queue:queued", "schedule:1000", "todo:check", "edge:child"]);
+  const { resources } = phone.app;
+  const { ref } = await resources.prepare("A", { direction: "download", purpose: "preview", target, selector: { path: "/repo/file" } });
+  expect(await resources.download(ref)).toEqual(preview);
+  expect(await resources.commit(ref)).toEqual(ref);
+}
+
+async function transfer({ phone, a, trace }: Graph, { domain, view }: Client) {
+  const bytes = Buffer.alloc(2 * MiB, 0xff);
+  bytes.writeUInt32BE(123);
+  const { resources } = phone.app;
+  const { ref } = await resources.prepare("A", { direction: "upload", target, purpose: "threadFile",
+    length: BigInt(bytes.length), name: "file.bin", mediaType: "application/octet-stream",
+    requestedLifetime: 600000n, digest: createHash("sha256").update(bytes).digest() });
+  const start = trace.frames.length;
+  trace.upload = bytes;
+  const upload = resources.upload(ref, bytes);
+  const prior = phone.output.mock.calls.length;
+  const concurrent = async () => {
+    await trace.firstChunk.promise;
+    a.log.append(event("upload"));
+    for (let i = 0; i < 16; i++) a.emit(10 + i, Buffer.alloc(32 * KiB, i));
+    ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+    await until(() => phone.output.mock.calls.length === prior + 16 && view.cursor?.seq === a.log.current.seq, "foreground lanes");
+  };
+  await Promise.all([upload, concurrent()]);
+  trace.upload = undefined;
+  expect(trace.raw).toEqual(new Map([["G1", bytes.length], ["A", bytes.length]]));
+  const frames = trace.frames.slice(start).filter(f => f.to === C || f.from === C);
+  const bulk = frames.map(f => f.lane === 5 && f.type === 2);
+  const during = frames.slice(bulk.indexOf(true), bulk.lastIndexOf(true));
+  for (const lane of [2, 3, 4]) expect(during.some(f => f.lane === lane), "lane " + lane).toBe(true);
+  expect((await resources.status(ref)).verifiedOffset).toBe(BigInt(bytes.length));
+  expect(await resources.commit(ref)).toEqual(ref);
+  const [folder] = readdirSync(a.inbox);
+  expect(readFileSync(join(a.inbox, folder, "file.bin")).equals(bytes)).toBe(true);
+  return ref;
+}
+
+async function longTurn({ trace, a }: Graph, { view, segments }: Client) {
+  let offset = 0;
+  const text = "x".repeat(8 * KiB);
+  for (const count of [8, 16, 32]) {
+    const start = trace.frames.length;
+    for (let i = 0; i < count; i++) {
+      const delta = event("long", text);
+      delta.items[0].offset = offset;
+      offset += text.length;
+      a.log.append(delta);
+      if (i % 8 === 7) await until(() => view.cursor?.seq === a.log.current.seq, "long turn");
+    }
+    const events = trace.frames.slice(start).filter(f => f.to === C && f.lane === 3 && f.type === 1);
+    expect(events).toHaveLength(count);
+    expect(segments).toEqual(Array.from({ length: offset / text.length }, (_, i) => i * text.length));
+    expect(events.reduce((sum, f) => sum + f.bytes, 0)).toBeLessThan(count * (text.length + 256));
+    expect(view.current).toEqual(a.log.snapshot());
+  }
+}
+
 it.each([false, true])("keeps a single owner through gateway loss (indirect first %s)", async indirect => {
   const net = await graph();
   const { trace, phone, a, bindings, prefer } = net;
+  const stop = await busyOwner(net);
+  // Rows are C, G1, G2, A, B. Columns count subscription and PTY legs.
+  const idle = [[0, 0], [1, 0], [0, 0], [0, 0], [1, 0]];
+  const live = (via: boolean) => [[1, 1], [3, 2], via ? [2, 2] : [0, 0], [1, 1], [1, 0]];
   prefer(indirect);
   const client = contract(phone, a);
   const { pty, view } = client;
   await trace.measure("cold", 128 * KiB, async () => {
+    await net.directory(true);
     const created = await client.send({ tag: "thread.create", target: { owner: "A" }, typedInput: { backend: "codex" } });
     expect(created.result).toEqual(thread);
     await view.resume();
@@ -491,7 +669,7 @@ it.each([false, true])("keeps a single owner through gateway loss (indirect firs
     a.log.append(event("live"));
     a.emit(1, Buffer.from("live"));
     await until(() => view.cursor?.seq === 1n && phone.output.mock.calls.length === 1, "live streams");
-    expect(bindings()).toEqual([[1, 1], [2, 2], indirect ? [2, 2] : [0, 0], [1, 1], [0, 0]]);
+    expect(trace.checkpoint("before", bindings())).toEqual(live(indirect));
   });
   const recover = await pendingTurn(net, client, indirect, "first");
   if (!indirect) {
@@ -500,10 +678,90 @@ it.each([false, true])("keeps a single owner through gateway loss (indirect firs
   }
   await net.disconnectG2();
   prefer(false);
+  // Returning to the same hop used to revive the idle, retired PTY.
   a.emit(3, Buffer.from("retired"));
   await recover();
   await until(() => client.failed.mock.calls.length > 0, "subscription interruption");
   expect(phone.output).toHaveBeenCalledTimes(1);
-  expect(bindings()).toEqual(Array(5).fill([0, 0]));
+  await net.directory(false);
+  expect(trace.checkpoint("disconnected", bindings())).toEqual(idle);
+  a.log.append(event("offline"));
+  const last = await trace.measure("reconnect", 128 * KiB, async () => {
+    const link = await net.connectG2();
+    prefer(false);
+    await view.resume();
+    await pty.snapshot!(terminal);
+    await until(() => view.cursor?.seq === 2n, "resume");
+    expect(view.current).toEqual(a.log.snapshot());
+    await net.directory(true);
+    expect(trace.checkpoint("restored", bindings())).toEqual(live(false));
+    return link;
+  });
+  await features(net, client);
+  await trace.measure("long turn", 2 * MiB, () => longTurn(net, client));
+  const ref = await trace.measure("PTY/file", 7 * MiB, () => transfer(net, client));
+
+  await pty.close(terminal);
+  view.suspend();
+  await vi.waitFor(() => expect(bindings()).toEqual(idle), { interval: 2 });
+  prefer(true);
+  for (let i = 0; i < 17; i++) a.log.append(event("gap-" + i));
+  const reads = client.read.mock.calls.length;
+  await view.resume();
+  await pty.snapshot!(terminal);
+  await until(() => view.cursor?.seq === a.log.current.seq && a.log["listeners"].size === 1, "expired replay snapshot");
+  expect(client.read).toHaveBeenCalledTimes(reads + 1);
+  expect(view.current).toEqual(a.log.snapshot());
+  expect(bindings()).toEqual(live(true));
+  const retry = await pendingTurn(net, client, true, "attached", ref);
+  // The G2 <- A socket now holds both the reply and an in-progress
+  // replay. Neither can advance C's cursor after we cut this link.
+  const prior = view.cursor;
+  view.suspend();
+  await until(() => !a.log["listeners"].size, "publisher detached");
+  a.log.append(event("replay"));
+  const before = trace.frames.length;
+  await view.resume();
+  await until(() => trace.frames.slice(before).some(f => f.from === "A" && f.to === "G2" && f.lane === 3 && f.type === 1),
+    "replay in flight");
+  expect(view.cursor).toEqual(prior);
+  expect(trace.checkpoint("replaying", bindings())).toEqual(live(true));
+  last.pin.scopes &= ~32n;
+  last.owner.refresh();
+  await until(() => !(last.client.peerReceiveScopes & 32n), "GRANT_RENEW");
+  const denied = await client.domain.dispatch(await command("denied", {
+    tag: "git.squashMerge", target: { repository: "repo", pr: 1 },
+    typedInput: { expectedHead: "merged", expectedBase: "base", strategy: "squash" },
+  }), budget, signal);
+  expect(denied).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(a.effects).not.toContain("merge:merged");
+  await net.disconnectG2();
+  prefer(false);
+  await retry();
+  expect(view.cursor).toEqual(prior);
+  await vi.waitFor(() => expect(bindings()).toEqual(idle), { interval: 2 });
+  await view.resume();
+  await pty.snapshot!(terminal);
+  a.log.append(event("final"));
+  await until(() => view.cursor?.seq === a.log.current.seq, "final event");
+  expect(view.current).toEqual(a.log.snapshot());
+  expect(client.applied.slice(-2)).toEqual(["replay", "final"]);
+  expect(new Set(client.applied).size).toBe(client.applied.length);
+  await pty.close(terminal);
+  view.suspend();
+  await stop();
+  await vi.waitFor(() => expect(bindings()).toEqual(Array(5).fill([0, 0])), { interval: 2 });
+  expect(a.effects.filter(effect => effect.startsWith("turn:"))).toEqual(["turn:first", "turn:attached"]);
   expect(trace.errors).toEqual([]);
+  expect(trace.frames.filter(f => f.method === "federation.envelope")).toEqual([]);
+  // Account even for late data that would be silently dropped by C's
+  // subscription or terminal demultiplexer before reaching an application.
+  const received = trace.frames.filter(f => f.to === C && f.type === 1);
+  expect(received.filter(f => f.lane === 3)).toHaveLength(client.applied.length);
+  expect(received.filter(f => f.lane === 4)).toHaveLength(phone.output.mock.calls.length);
+  expect(phone.output.mock.calls.map(([, , seq]) => seq)).toEqual([1, ...Array.from({ length: 16 }, (_, i) => 10 + i)]);
+  trace.checkpoint("detached", bindings());
+  for (const [lane, type] of [[1, 10], [3, 5], [4, 6]]) {
+    expect(trace.frames.some(f => f.lane === lane && f.type === type)).toBe(true);
+  }
 });
