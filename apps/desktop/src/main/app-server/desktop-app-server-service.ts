@@ -1612,7 +1612,7 @@ function describePrWatchCancel(
 }
 
 function isExplicitGithubAttachment(pr: PrSummary): boolean {
-  return pr.explicitlyAttached === true && pr.url.startsWith("https://github.com/")
+  return pr.explicitlyAttached === true && typeof pr.url === "string" && pr.url.startsWith("https://github.com/")
     && parsePrRefFromUrl(pr.url)?.host === "github.com";
 }
 
