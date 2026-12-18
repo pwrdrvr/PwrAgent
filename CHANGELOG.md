@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.29 - 2026-12-18
+- PwrAgent Connect - Pair computers using an address and one-time code. Guided Cloudflare authorization helps set up or repair iPhone pairing. The iPhone app now uses the native Federation connection for thread reads and replies.
+- Forge Workflows - Configure workflows per project and recover interrupted tasks. Continue After can follow explicitly attached pull requests in linked GitHub repositories.
+- Embeddings - Download and enable a local embedding model on Apple Silicon from the owner computer's settings.
+- Threads - See live receipts and refused tool calls, keep the last ACP reply visible through trailing tool updates, and honor the starting computer's Daybreak selection from thread cards.
+- Federation - Improve remote setup progress, retire stale connections after route changes, and accept each staged turn or messaging upload once.
+- Outpost - Release verification now reports when the npm `next` channel trails `latest` by semantic version precedence.
+
 ## v1.6.28 - 2026-12-18
 
 - Federation - Browse remote thread history, search connected computers from the composer, send thread attachments, and save remote Markdown previews locally. Improve reliability when connections drop during commands or searches.
