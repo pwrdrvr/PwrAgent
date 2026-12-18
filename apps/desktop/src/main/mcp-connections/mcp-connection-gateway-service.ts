@@ -1,3 +1,4 @@
+import { DelimitedTextReader } from "../delimited-text-reader.js";
 import { resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 import { externalLinks as shell } from "../owner-host";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
@@ -3589,7 +3590,7 @@ export class McpConnectionGatewayService {
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
       const socket = connect(record.socketPath);
-      let buffer = "";
+      const lines = new DelimitedTextReader("\n", maxResponseBytes - 1);
       let settled = false;
       const finish = (error?: Error, value?: T): void => {
         if (settled) return;
@@ -3616,15 +3617,15 @@ export class McpConnectionGatewayService {
         })}\n`);
       });
       socket.on("data", (chunk: string) => {
-        buffer += chunk;
-        if (buffer.length > maxResponseBytes) {
+        if (settled) return;
+        const first = lines.push(chunk).next();
+        if (first.done) return;
+        if (first.value === null) {
           finish(new Error("The MCP connection owner response was too large."));
           return;
         }
-        const newline = buffer.indexOf("\n");
-        if (newline === -1) return;
         try {
-          const response = JSON.parse(buffer.slice(0, newline)) as BridgeResponse;
+          const response = JSON.parse(first.value) as BridgeResponse;
           if (!response.ok) {
             finish(new Error(response.error));
             return;
@@ -5598,7 +5599,7 @@ export class McpConnectionGatewayService {
     });
     socket.setEncoding("utf8");
     socket.setTimeout(MCP_CONNECTION_TOOL_TIMEOUT_MS, () => socket.destroy());
-    let buffer = "";
+    const lines = new DelimitedTextReader("\n", MAX_RPC_LINE_BYTES - 1);
     // One request per socket. Lines after it are answers to the upstream
     // server's forms, and only a request that opted in listens for them.
     let followUp: ((line: string) => void) | undefined;
@@ -5608,20 +5609,14 @@ export class McpConnectionGatewayService {
     // uncaught exception in the main process.
     socket.on("data", (chunk: string) => {
       if (refused) return;
-      buffer += chunk;
-      if (buffer.length > MAX_RPC_LINE_BYTES) {
-        // Answer once and stop reading, so a peer that keeps writing cannot
-        // grow the buffer while the answer drains.
-        refused = true;
-        buffer = "";
-        socket.pause();
-        this.respond(socket, { ok: false, error: "request too large" });
-        return;
-      }
-      let newline: number;
-      while ((newline = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
+      for (const line of lines.push(chunk)) {
+        if (line === null) {
+          // Stop reading while the refusal drains.
+          refused = true;
+          socket.pause();
+          this.respond(socket, { ok: false, error: "request too large" });
+          return;
+        }
         if (followUp) {
           try {
             followUp(line);

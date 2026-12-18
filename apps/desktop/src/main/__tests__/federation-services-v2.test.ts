@@ -507,3 +507,32 @@ describe("windowed stream endpoint", () => {
     expect(sent.filter((entry) => entry.method === FRAMES.window)).toHaveLength(1);
   });
 });
+
+it("visits only the waiters that can receive returned service credit", async () => {
+  const budget = new ServiceStreamBudget(1);
+  const grants: number[] = [];
+  for (let index = 0; index < 8; index++) {
+    const endpoint = { grant() {
+      if (budget.take(endpoint, 1)) grants.push(index);
+    } } as ServiceStreamEndpoint;
+    endpoint.grant();
+  }
+  const original = Set.prototype[Symbol.iterator];
+  let visits = 0;
+  const iterate = vi.spyOn(Set.prototype, Symbol.iterator).mockImplementation(function (this: Set<unknown>) {
+    const iterator = original.call(this);
+    const next = iterator.next.bind(iterator);
+    iterator.next = () => { visits++; return next(); };
+    return iterator;
+  });
+  try {
+    for (let index = 1; index < 8; index++) {
+      budget.give(1);
+      await Promise.resolve();
+    }
+    expect(grants).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(visits).toBeLessThanOrEqual(14);
+  } finally {
+    iterate.mockRestore();
+  }
+});

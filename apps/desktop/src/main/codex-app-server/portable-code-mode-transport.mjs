@@ -224,9 +224,11 @@ export function createPortableSseFrameParser(maxBytes = MAX_BYTES) {
     const tail = cursor === 0 ? raw : raw.slice(cursor);
     if (tail.length) {
       pendingBytes += Buffer.byteLength(tail);
-      if (pendingBytes > maxBytes) throw new Error("Portable SSE frame exceeds 16 MiB");
-      parts.push(tail);
+      // A final LF may be the first half of the blank-line delimiter.
+      // Charge it as payload only when the next character rules that out.
       endedWithLf = tail.endsWith("\n");
+      if (pendingBytes > maxBytes + Number(endedWithLf)) throw new Error("Portable SSE frame exceeds 16 MiB");
+      parts.push(tail);
     }
     return frames;
   };
@@ -239,6 +241,7 @@ export function createPortableSseFrameParser(maxBytes = MAX_BYTES) {
     finish() {
       const frames = feed(decoder.decode(), true);
       if (parts.length) {
+        if (pendingBytes > maxBytes) throw new Error("Portable SSE frame exceeds 16 MiB");
         const last = parts.join("");
         parts = [];
         pendingBytes = 0;

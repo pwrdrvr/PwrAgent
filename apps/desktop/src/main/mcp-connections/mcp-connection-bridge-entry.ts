@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { BridgeStdioTransport } from "./mcp-bridge-stdio.js";
 import {
   CallToolRequestSchema,
   ElicitResultSchema,
@@ -216,7 +216,7 @@ async function main(): Promise<void> {
     }
   }
 
-  await server.connect(new McpInitializationTransport(new StdioServerTransport(), description.metadata));
+  await server.connect(new McpInitializationTransport(new BridgeStdioTransport(), description.metadata));
   if (closed) await server.close();
   logStderr("ready");
 }

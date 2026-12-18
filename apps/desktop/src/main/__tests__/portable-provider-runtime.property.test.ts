@@ -805,3 +805,14 @@ it("recovers cleanly after a rejected runtime.close() and re-checks API keys acr
   await controller.release();
   expect(openCount).toBe(0);
 });
+
+it("does not charge a split blank line to a full portable SSE frame", () => {
+  const data = "data: 🐈";
+  const parser = createPortableSseFrameParser(Buffer.byteLength(data));
+  expect(parser.push(Buffer.from(data + "\r\n"))).toEqual([]);
+  expect(parser.push(Buffer.from("\r\ndata: 2\n\n"))).toEqual([data, "data: 2"]);
+  expect(() => parser.push(Buffer.from(data + "x\n\n"))).toThrow(/frame exceeds/);
+  const truncated = createPortableSseFrameParser(Buffer.byteLength(data));
+  truncated.push(Buffer.from(data + "\n"));
+  expect(() => truncated.finish()).toThrow(/frame exceeds/);
+});

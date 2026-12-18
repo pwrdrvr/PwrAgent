@@ -1,3 +1,4 @@
+import { DelimitedTextReader } from "../delimited-text-reader.js";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -19,7 +20,8 @@ export function openResearchHarnessProcess(config: ResearchHarnessConfig, cwd: s
   const inbound = new Set<string>();
   const seenInbound = new Set<string>();
   const abort = new AbortController();
-  let nextId = 0, buffer = "", closed = false;
+  let nextId = 0, closed = false;
+  const lines = new DelimitedTextReader("\n", MAX_FRAME_BYTES, text => Buffer.byteLength(text));
   const decoder = new StringDecoder("utf8");
   let cleanup: Promise<void> = Promise.resolve();
   const fail = (error: Error) => {
@@ -60,15 +62,11 @@ export function openResearchHarnessProcess(config: ResearchHarnessConfig, cwd: s
   };
   child.stdout.on("data", (chunk: Buffer) => {
     if (closed) return;
-    buffer += decoder.write(chunk);
     try {
-      let newline: number;
-      while ((newline = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new Error("Harness frame exceeds its bound");
+      for (const line of lines.push(decoder.write(chunk))) {
+        if (line === null) throw new Error("Harness frame exceeds its bound");
         receive(line);
       }
-      if (Buffer.byteLength(buffer) > MAX_FRAME_BYTES) throw new Error("Harness unterminated frame exceeds its bound");
     } catch { fail(new Error("Malformed or oversized Harness protocol frame")); }
   });
   child.stderr.resume();

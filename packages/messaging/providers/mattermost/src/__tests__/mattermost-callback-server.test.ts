@@ -1,3 +1,4 @@
+import { request } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   computeMattermostContextHmac,
@@ -123,6 +124,34 @@ describe("MattermostCallbackServer", () => {
         await response.text();
       }
       expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("preserves a UTF-8 character split across HTTP chunks", async () => {
+    const port = nextPort++;
+    const handler = vi.fn();
+    const server = createMattermostCallbackServer({
+      port, handler, hmacSecret: "test-secret", logger: silentLogger,
+    });
+    await server.start();
+    try {
+      const button = { intentId: "intent", actionId: "approval:mcp:accept" };
+      const body = Buffer.from(JSON.stringify({
+        user_id: TEST_USER_ID, channel_id: TEST_CHANNEL_ID, user_name: "🐈",
+        context: { ...button, ...server.signContext(button) },
+      }));
+      const split = body.indexOf("🐈") + 1;
+      await new Promise<void>((resolve, reject) => {
+        const post = request({ host: "127.0.0.1", port, method: "POST" }, response => {
+          response.on("end", resolve).resume();
+        });
+        post.on("error", reject);
+        post.write(body.subarray(0, split));
+        post.end(body.subarray(split));
+      });
+      expect(handler.mock.calls[0]?.[0]).toMatchObject({ user_name: "🐈" });
     } finally {
       await server.stop();
     }

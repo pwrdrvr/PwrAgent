@@ -1,3 +1,4 @@
+import { DelimitedTextReader } from "./delimited-text-reader.js";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -91,16 +92,16 @@ function emptySummary(): WorktreeReflinkSummary {
  * Its first field names its kind: `reflink 1`, `path <name>`, or `summary`.
  */
 export class WorktreeReflinkOutputReader {
-  private pending = "";
+  private readonly fields = new DelimitedTextReader("\0");
   private kind: "header" | "summary" | "other" | undefined;
   private backend: string | undefined;
   private readonly seen = new Set<string>();
   private readonly summary = emptySummary();
 
   push(chunk: string): void {
-    const fields = (this.pending + chunk).split("\0");
-    this.pending = fields.pop() ?? "";
-    for (const field of fields) this.field(field);
+    for (const field of this.fields.push(chunk)) {
+      if (field !== null) this.field(field);
+    }
   }
 
   private field(field: string): void {

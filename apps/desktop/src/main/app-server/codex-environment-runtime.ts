@@ -1071,8 +1071,7 @@ function runShellCommand(
       }, DETACHED_OUTPUT_SNAPSHOT_MS);
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+    child.stdout?.setEncoding("utf8").on("data", (text: string) => {
       appendOutput(text);
       params.onProgress?.({
         phase: "stdout",
@@ -1081,8 +1080,7 @@ function runShellCommand(
       });
       scheduleDetachedOutputSnapshot();
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+    child.stderr?.setEncoding("utf8").on("data", (text: string) => {
       appendOutput(text);
       params.onProgress?.({
         phase: "stderr",
