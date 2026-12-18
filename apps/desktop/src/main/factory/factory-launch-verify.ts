@@ -1,0 +1,208 @@
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  BUILTIN_PR_LATE_WORKFLOW_ID,
+  type FactoryVerificationEvidence,
+  type FactoryWorkflowCompletedStep,
+} from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
+import { factoryLaunchChecks, insideDirectory, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+
+export interface FactoryRecoveryVerifyInput extends FactoryCheckTarget {
+  claimId: string;
+  projectKey: string;
+  policyKey: string;
+  /** The commit to check. Recovery itself never certifies an independent review. */
+  reviewedHeadOid: string;
+  authorize: () => Promise<void>;
+  resume?: boolean;
+}
+
+interface Verification extends FactoryRecoveryVerifyInput {
+  launch?: {
+    backend: string;
+    threadId: string;
+    planDigest: string;
+    receipts: Array<[string, number, string | undefined, string | undefined]>;
+  };
+}
+
+interface CheckLog {
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  outputDigest: string;
+}
+
+interface RecordBody {
+  identity: string;
+  at: number;
+  logs: CheckLog[];
+  failure?: string;
+}
+
+function digest(value: string) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function identity(input: Verification): string {
+  return digest(JSON.stringify([
+    "verify-v1", input.launch, input.projectKey, input.worktreePath, input.branch, input.baseBranch,
+    input.headOid, input.baseOid, input.policyKey, input.reviewedHeadOid, input.claimId,
+  ]));
+}
+
+function launchVerification(input: FactoryLaunchInput, claimId: string): Verification {
+  const { item, policyKey, headOid, baseOid, threadId, backend, planDigest } = input;
+  const run = item.run;
+  if (item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || run?.workflowId !== item.workflowId
+    || !planDigest || policyKey !== item.policyKey || headOid !== item.headOid || baseOid !== item.git.baseTipCommit
+    || run.threadId !== threadId || run.backend !== backend || item.agentRunning
+    || item.review.open || item.review.status === "running" || run.failed) {
+    throw new Error("Wait for a settled PR Late review at the current head, base and policy.");
+  }
+  const required = new Set(["investigate", "review", "rebase"]);
+  for (const planned of item.plan) {
+    if (planned.step.kind === "prompt" && planned.status !== "skipped") required.add(planned.step.id);
+  }
+  const receipts: NonNullable<Verification["launch"]>["receipts"] = [];
+  for (const entry of run.done) {
+    if (!required.has(entry.stepId)) continue;
+    if (entry.policyKey !== policyKey || entry.headOid !== headOid || entry.baseOid !== baseOid
+      || (entry.stepId === "review" && (entry.reviewedHeadOid !== headOid || !entry.reviewId))) {
+      throw new Error(`Stale PR Late ${entry.stepId} evidence. Re-run this step.`);
+    }
+    required.delete(entry.stepId);
+    receipts.push([entry.stepId, entry.at, entry.reviewId, entry.turnId]);
+  }
+  if (required.size) throw new Error("Missing PR Late evidence for " + [...required].join(", ") + ".");
+  return {
+    ...input, claimId, reviewedHeadOid: headOid, launch: { backend, threadId, planDigest, receipts },
+  };
+}
+
+async function signingKey(dir: string, create: boolean) {
+  const file = path.join(dir, "signing-key");
+  if (create) {
+    await writeFile(file, randomBytes(32), { flag: "wx", mode: 0o600 }).catch((error) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+  }
+  const key = await readFile(file);
+  if (key.length !== 32) throw new Error("Factory verification signing key is unavailable.");
+  return key;
+}
+
+function sign(body: RecordBody, key: Buffer) {
+  return createHmac("sha256", key).update(JSON.stringify(body)).digest("hex");
+}
+
+function completion(input: Verification, body: RecordBody, signature: string, args: string[][]): FactoryWorkflowCompletedStep {
+  if (body.failure) throw new Error(body.failure);
+  if (body.identity !== identity(input) || !args.length || body.logs.length !== args.length
+    || !body.logs.every((log, i) => log.exitCode === 0 && log.command === ["pnpm", ...args[i]!].join(" "))) {
+    throw new Error("Stale or incomplete verification evidence. Run Verify again.");
+  }
+  const verification: FactoryVerificationEvidence = {
+    claimId: input.claimId,
+    commands: body.logs.map(({ command, exitCode, outputDigest }) => ({ command, exitCode, outputDigest })),
+    signature,
+  };
+  return {
+    stepId: "verify", headOid: input.headOid, baseOid: input.baseOid, policyKey: input.policyKey,
+    ...(input.launch ? { reviewedHeadOid: input.reviewedHeadOid } : {}),
+    at: body.at, verification,
+  };
+}
+
+export function createFactoryLaunchVerify(options: { evidenceDir: string; checks?: FactoryCheckPorts }) {
+  const checks = options.checks ?? factoryLaunchChecks;
+  const dir = path.join(options.evidenceDir, "verify");
+
+  async function verify(input: Verification, existing?: FactoryWorkflowCompletedStep) {
+    if (!input.claimId || !input.policyKey || !input.projectKey || !input.headOid || input.reviewedHeadOid !== input.headOid) {
+      throw new Error("Missing verification identity or the checked head changed.");
+    }
+    await input.authorize();
+    const commands = await checks.inspect(input);
+    if (!commands.length) throw new Error("No trusted verification commands.");
+    const recover = Boolean(existing || input.resume);
+    if (!recover) await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (insideDirectory(await realpath(input.worktreePath), await realpath(dir))) {
+      throw new Error("Factory evidence must be outside the candidate checkout.");
+    }
+    const key = await signingKey(dir, !recover);
+    const claim = path.join(dir, digest(input.claimId));
+    const file = path.join(claim, "result.json");
+    const created = !recover && await mkdir(claim, { mode: 0o700 }).then(() => true, (error) => {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    });
+    if (!created) {
+      // A stopped owner may have started a command. A claim without a final
+      // signed result needs a deliberate new attempt, never a blind replay.
+      const raw = await readFile(file, "utf8").catch(() => {
+        throw new Error("Verification was interrupted or its receipt is missing. Start a new Verify attempt.");
+      });
+      const { body, signature } = JSON.parse(raw) as { body: RecordBody; signature: string };
+      if (sign(body, key) !== signature) throw new Error("The local verification signature is invalid.");
+      const result = completion(input, body, signature, commands);
+      if (existing && (!isDeepStrictEqual(result.verification, existing.verification)
+        || existing.headOid !== result.headOid || existing.baseOid !== result.baseOid
+        || existing.policyKey !== result.policyKey || existing.reviewedHeadOid !== result.reviewedHeadOid)) {
+        throw new Error("The verification receipt no longer matches this launch.");
+      }
+      await input.authorize();
+      return result;
+    }
+
+    const body: RecordBody = { identity: identity(input), at: Date.now(), logs: [] };
+    try {
+      for (const [index, args] of commands.entries()) {
+        if (index && !isDeepStrictEqual(commands, await checks.inspect(input))) throw new Error("Verification policy changed.");
+        await input.authorize();
+        const output = await checks.run(input.worktreePath, args);
+        const command = ["pnpm", ...args].join(" ");
+        body.logs.push({
+          command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),
+          stdout: output.stdout.slice(-32768), stderr: output.stderr.slice(-32768),
+        });
+        if (output.exitCode !== 0) throw new Error(`${command} failed (exit ${output.exitCode}). See verification ${path.basename(claim)}.`);
+      }
+      if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new Error("Verification policy changed.");
+      await input.authorize();
+    } catch (error) {
+      body.failure = error instanceof Error && error.message || "Verification failed.";
+    }
+    body.at = Date.now();
+    const signature = sign(body, key);
+    const temp = path.join(claim, "pending.json");
+    await writeFile(temp, JSON.stringify({ body, signature }), { flag: "wx", mode: 0o600 });
+    await rename(temp, file);
+    return completion(input, body, signature, commands);
+  }
+
+  return {
+    async advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult> {
+      try {
+        if (input.step.kind !== "verify") throw new Error("Verify is not the requested step.");
+        const evidence = await verify(launchVerification(input, input.claimId));
+        return { status: "completed", evidence, detail: "Passed " + evidence.verification!.commands.map((result) => result.command).join(", ") };
+      } catch (error) {
+        return { status: "blocked", reason: error instanceof Error ? error.message : "Verification failed." };
+      }
+    },
+    async validate(input: FactoryLaunchInput): Promise<void> {
+      const receipts = input.item.run?.done.filter((entry) => entry.stepId === "verify") ?? [];
+      const existing = receipts[0];
+      if (receipts.length !== 1 || !existing?.verification?.claimId) throw new Error("Missing or ambiguous verification receipt.");
+      await verify(launchVerification(input, existing.verification.claimId), existing);
+    },
+    verifyRecovery(input: FactoryRecoveryVerifyInput) {
+      return verify(input);
+    },
+  };
+}
