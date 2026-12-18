@@ -71,6 +71,7 @@ it("keeps the pinned approval until the operator answers after restart, independ
     host = f.open();
     const current = await host.card();
     expect(current).not.toBe(old);
+    expect(host.pending()?.params).toMatchObject({ workflowApproval: true, turnId: null });
     await expect(host.answer(old)).rejects.toThrow("No pending server request");
     await host.client.emit({ method: "thread/status/changed", params: { threadId: actor.threadId, status: { type: "notLoaded" } } });
     expect(host.store.runs(actor).runs[0]).toMatchObject({ status: "approval" });
@@ -95,10 +96,11 @@ it("withdraws only provider cards when the trigger turn ends and honors workflow
     const id = await host.card();
     // A provider cannot obtain a durable lifetime by imitating the card.
     const native = host.client.emitRequest({ method: "mcpServer/elicitation/request", params: {
-      ...actor, mode: "form", requestId: "workflow-imitation", serverName: "PwrAgent Workflow",
+      ...actor, mode: "form", requestId: "workflow-imitation", serverName: "PwrAgent Workflow", workflowApproval: true,
       message: confirm.message, requestedSchema: { type: "object", properties: {} }, _meta: null,
     } });
     await vi.waitFor(() => expect(host.pending()?.params.requestId).toBe("workflow-imitation"));
+    expect(host.pending()?.params.workflowApproval).toBeUndefined();
     await emitCompletedTurn(host.registry, actor.backend, actor.threadId, actor.turnId);
     await expect(native).resolves.toMatchObject({ action: "cancel" });
     expect(host.pending()?.params.requestId).toBe(id);

@@ -26640,9 +26640,14 @@ export class DesktopBackendRegistry {
       return buildHeadlessAutomationRequestCancelResponse(request);
     }
 
-    // Only main offers a project grant. A copy on the way in is not ours.
+    // Project offers and workflow lifetimes are assigned by this owner only.
     if (request.method === "mcpServer/elicitation/request") {
       request = withoutMcpProjectToolApprovalOffer(request);
+      if ("workflowApproval" in request.params) {
+        const params = { ...request.params };
+        delete params.workflowApproval;
+        request = { ...request, params };
+      }
     }
     let projectOffer: McpProjectToolApprovalCardOffer | undefined;
     if (backend === "codex" && isMcpToolApproval(request)) {
@@ -26737,17 +26742,20 @@ export class DesktopBackendRegistry {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
+      const workflow = lifetime === "workflow" && !subAgentRoute && !managedReview;
       const pending: PendingServerRequest = {
-        // Only the owner can opt in. Provider-supplied names, IDs and metadata
-        // cannot exempt a native elicitation from its turn's lifetime.
-        ...(lifetime === "workflow" && !subAgentRoute && !managedReview ? { workflow: true } : {}),
+        ...(workflow ? { workflow: true } : {}),
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
         ...(managedReview ? { owner: {
           backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
           ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
         } } : {}),
         backend: routedBackend,
-        notification: routedRequest,
+        // Keep the actor's turn for owner checks, but never claim it is live
+        // when presenting the card on the event stream or a later read.
+        notification: workflow ? {
+          ...routedRequest, params: { ...routedRequest.params, workflowApproval: true, turnId: null },
+        } : routedRequest,
         resolve,
         reject,
       };

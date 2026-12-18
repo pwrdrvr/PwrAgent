@@ -428,7 +428,7 @@ function SelectorDryRun(props: {
   const [reason, setReason] = useState("");
   const [project, setProject] = useState("");
   const [model, setModel] = useState(options[0]?.value ?? "");
-  const [effort, setEffort] = useState("");
+  const [selectedEffort, setEffort] = useState("");
   const [busy, setBusy] = useState(false);
   const [decision, setDecision] = useState<TurnRouteDecision>();
   const [error, setError] = useState<string>();
@@ -441,12 +441,16 @@ function SelectorDryRun(props: {
     ...options,
   ] : options;
   const current = models.find((option) => option.value === model);
+  // Discovery may replace a model or change its capabilities without a
+  // picker event. Use the same valid effort for the field and the request.
+  const effort = (current ?? options[0])?.efforts.includes(selectedEffort) ? selectedEffort : "";
   const requestKey = JSON.stringify([members, kind, worker, name, reason, project, caller, selector, provenance, role, step, model, effort, props.groups, options]);
   const [resultKey, setResultKey] = useState("");
 
   useEffect(() => {
     if (!current && options[0]) setModel(options[0].value);
-  }, [current, options]);
+    if (selectedEffort && !effort) setEffort("");
+  }, [current, options, selectedEffort, effort]);
 
   const run = async () => {
     if (picksModel && !current) return;
@@ -595,10 +599,7 @@ function SelectorDryRun(props: {
         {picksModel ? <>
         <label className="model-selectors__field">
           <span>Caller&apos;s model</span>
-          <ModelPicker label="Caller's model" options={models} value={model} onChange={next => {
-            setModel(next);
-            if (!models.find(option => option.value === next)?.efforts.includes(effort)) setEffort("");
-          }} />
+          <ModelPicker label="Caller's model" options={models} value={model} onChange={setModel} />
         </label>
         <label className="model-selectors__field">
           <span>Caller&apos;s effort</span>
@@ -772,7 +773,12 @@ function SelectorRuleDialog(props: {
   const [role, setRole] = useState(originalRole ?? "");
   const [provenance, setProvenance] = useState(originalProvenance ?? "");
   const originalKey = originalBackend || originalModel ? modelOptionKey(originalBackend ?? "", originalModel ?? "") : "";
-  const [model, setModel] = useState(originalKey);
+  const [target, setTarget] = useState({
+    value: originalKey,
+    label: [originalBackend, originalModel].filter(Boolean).join(" · "),
+    backend: originalBackend,
+    model: originalModel,
+  });
   const [effort, setEffort] = useState(originalEffort ?? "");
   const [group, setGroup] = useState<FactoryModel[] | undefined>(original.group);
   const [priority, setPriority] = useState(String(original.priority));
@@ -785,8 +791,8 @@ function SelectorRuleDialog(props: {
     returnFocus: props.returnFocus,
   });
 
-  const current = options.find((option) => option.value === model);
-  const keepsOriginalModel = model !== "" && model === originalKey;
+  const current = options.find((option) => option.value === target.value);
+  const missingEdit = !group && target.value !== "" && target.value !== originalKey && !current;
   const efforts = current?.efforts ?? anyModelEfforts(options);
   const id = props.newSelector ? nextSelectorRuleId(selector.trim(), props.rules) : original.id;
   const priorityValue = /^-?\d{1,9}$/.test(priority.trim()) ? Number(priority.trim()) : undefined;
@@ -805,15 +811,13 @@ function SelectorRuleDialog(props: {
     ...(group ? { group } : {}),
     set: group ? {} : {
       ...otherSet,
-      ...(current
-        ? { backend: current.backend, model: current.model }
-        : keepsOriginalModel
-          ? { ...(originalBackend ? { backend: originalBackend } : {}), ...(originalModel ? { model: originalModel } : {}) }
-          : {}),
+      ...(target.backend ? { backend: target.backend } : {}),
+      ...(target.model ? { model: target.model } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
     },
   };
-  const problem = priorityValue === undefined ? "Priority is a whole number." : checkSelectorRule(candidate);
+  const problem = missingEdit ? "The selected model is unavailable. Choose another model or wait for it to return."
+    : priorityValue === undefined ? "Priority is a whole number." : checkSelectorRule(candidate);
   const version = props.isNew ? 0 : props.rules.find(rule => rule.id === id)?.version;
   const draftKey = JSON.stringify([candidate, options, props.rules]);
   const [testedKey, setTestedKey] = useState("");
@@ -867,9 +871,7 @@ function SelectorRuleDialog(props: {
     }
   };
 
-  const unavailable = model && !current
-    ? [originalBackend, originalModel].filter(Boolean).join(" · ")
-    : undefined;
+  const unavailable = target.value && !current ? target.label : undefined;
 
   return createPortal(
     <div className="settings-confirm-modal" role="presentation">
@@ -952,10 +954,10 @@ function SelectorRuleDialog(props: {
                 label="Model"
                 options={options}
                 unavailable={unavailable}
-                value={model}
+                value={target.value}
                 onChange={(next) => {
-                  setModel(next);
                   const picked = options.find((option) => option.value === next);
+                  setTarget({ value: next, label: picked?.label ?? "", backend: picked?.backend, model: picked?.model });
                   if (picked && effort && !picked.efforts.includes(effort)) setEffort("");
                 }}
               />

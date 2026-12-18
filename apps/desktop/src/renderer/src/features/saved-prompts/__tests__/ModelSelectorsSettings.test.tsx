@@ -208,6 +208,25 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     });
   });
 
+  it("keeps an edited target visible and blocks saving if discovery drops it", async () => {
+    const { rerender, factoryRouting, requests } = renderSelectors([stored("team.merge-low")]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rule team.merge-low" }));
+    const dialog = screen.getByRole("dialog");
+    choose(dialog, "Model", "Codex · GPT-5.5");
+    choose(dialog, "Reasoning effort", "high");
+    const save = within(dialog).getByRole("button", { name: "Save rule" });
+    expect(save).toBeEnabled();
+    const refreshed = { ...codex, launchpadOptions: { models: codex.launchpadOptions!.models!.slice(1) } };
+    rerender(<ModelSelectorsSettings backends={[refreshed]} factoryRouting={factoryRouting} />);
+    expect(save).toBeDisabled();
+    expect(within(dialog).getByRole("combobox", { name: "Model" })).toHaveTextContent("GPT-5.5 (unavailable)");
+    fireEvent.submit(save.closest("form")!);
+    expect(requests.some(request => request.action === "upsert")).toBe(false);
+    choose(dialog, "Model", "Codex · GPT-5.5 Mini");
+    await act(async () => { fireEvent.click(save); });
+    expect(requests.at(-1)).toMatchObject({ action: "upsert", rule: { set: { backend: "codex", model: "gpt-5.5-mini" } } });
+  });
+
   it("deletes one rule after confirming", async () => {
     const { requests } = renderSelectors([stored("selector.merge-low.1"), stored("selector.merge-low.2", { priority: 5 })]);
     fireEvent.click(await screen.findByRole("button", { name: "Delete rule selector.merge-low.2" }));
@@ -243,6 +262,26 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     expect(within(result).getByText("codex · gpt-5.5")).toBeInTheDocument();
     expect(within(result).getByText("codex · gpt-5.5-mini")).toBeInTheDocument();
     expect(within(result).getByText("selector.merge-low.1 (v1)")).toBeInTheDocument();
+  });
+
+  it("submits only efforts offered by the current preview model after catalog changes", async () => {
+    const { rerender, factoryRouting, requests } = renderSelectors([]);
+    const run = await screen.findByRole("button", { name: "Dry run" });
+    choose(document.body, "Caller's effort", "high");
+    const mini = codex.launchpadOptions!.models![1]!;
+    const refresh = (model: typeof mini) => rerender(<ModelSelectorsSettings
+      backends={[{ ...codex, launchpadOptions: { models: [model] } }]} factoryRouting={factoryRouting} />);
+    refresh(mini);
+    await act(async () => { fireEvent.click(run); });
+    expect(requests.at(-1)).toMatchObject({ action: "preview", context: { model: mini.id } });
+    expect(requests.at(-1)).not.toHaveProperty("context.reasoningEffort");
+    choose(document.body, "Selection", "One model");
+    choose(document.body, "Caller's effort", "low");
+    refresh({ ...mini, supportsReasoning: false });
+    expect(screen.getByRole("combobox", { name: "Caller's effort" })).toHaveTextContent("Model default");
+    await act(async () => { fireEvent.click(run); });
+    expect(requests.at(-1)).toMatchObject({ selection: { model: { kind: "concrete", target: { model: mini.id } } } });
+    expect(requests.at(-1)).not.toHaveProperty("selection.model.target.reasoningEffort");
   });
 
   it("dry-runs an unsaved rule from its dialog", async () => {
