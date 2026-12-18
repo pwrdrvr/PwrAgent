@@ -24,7 +24,7 @@ import {
   type AccessApplication,
   type CloudflareGate,
 } from "./cloudflare-api";
-import { isUnresolvedHost, unresolvedHostMessage } from "./cloudflare-dns";
+import { DNS_PUBLICATION_DELAY_MS, isUnresolvedHost, pendingDnsCheck, unresolvedHostMessage } from "./cloudflare-dns";
 import { createCloudflareCa, issueCloudflareClient, type CloudflareCertificate } from "./cloudflare-certificates";
 import { normalizeCloudflareTeamDomain } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
@@ -81,6 +81,8 @@ export type CloudflareSetupState = {
   tunnelId?: string;
   tunnelToken?: string;
   dnsId?: string;
+  /** Earliest allowed hostname lookup in Unix milliseconds. Absent on older gateways. */
+  dnsCheckAfter?: number;
 };
 
 /** Cloudflare's service-token record. `client_secret` is returned only once. */
@@ -205,6 +207,7 @@ export class CloudflareSetupService {
       applicationId: state?.applicationId,
       certificateId: state?.certificateId,
       phase: state ? state.dnsId ? "Published" : "Setup incomplete — resume creation" : undefined,
+      dnsCheckAfter: pendingDnsCheck(state),
       connectorRunning: this.deps.connectorRunning(),
       connectorInstalled: await this.deps.connectorInstalled(),
       clients: state?.clients.map(({ id, label, expiresAt, revoked }) => ({ id, label, expiresAt, revoked })) ?? [],
@@ -591,6 +594,7 @@ export class CloudflareSetupService {
         type: "CNAME", name: hostname, content: `${state.tunnelId}.cfargotunnel.com`, proxied: true, ttl: 1,
       });
       state.dnsId = result.id;
+      state.dnsCheckAfter = Date.now() + DNS_PUBLICATION_DELAY_MS;
       await this.deps.save(state);
     }
     progress?.("Starting the gateway");
@@ -708,6 +712,7 @@ export class CloudflareSetupService {
   }
 
   async validate(): Promise<void> {
+    if (pendingDnsCheck(await this.state())) throw new Error("Wait for DNS propagation before checking the gateway.");
     const checks = await this.audit();
     if (checks.some((check) => !check.passed)) return;
     const state = await this.state();
@@ -783,6 +788,7 @@ export class CloudflareSetupService {
     if (state.dnsId) {
       await gone(`/zones/${state.zoneId}/dns_records/${state.dnsId}`);
       state.dnsId = undefined;
+      state.dnsCheckAfter = undefined;
       await this.deps.save(state);
     }
     if (state.tunnelId) {

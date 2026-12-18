@@ -164,13 +164,15 @@ export type CloudflareSetupStatus = {
   connected: boolean;
   gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; resources: string[] };
   gatewayProgress?: string[];
+  /** Earliest hostname check (Unix milliseconds), only while a new DNS record propagates. */
+  dnsCheckAfter?: number;
   accountName?: string;
   admissionVerified?: boolean;
   browserAuthorization?: boolean;
   zones?: { key: string; name: string; account: string }[];
   gatewayEnabled?: boolean;
   gatewayConnection?: {
-    state: "disabled" | "unconfigured" | "listener-unavailable" | "connected" | "unreachable";
+    state: "disabled" | "unconfigured" | "listener-unavailable" | "waiting-dns" | "connected" | "unreachable";
     connector: "pwragent" | "external" | "none";
     checkedAt?: string;
     detail?: string;

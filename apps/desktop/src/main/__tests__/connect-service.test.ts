@@ -70,6 +70,15 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
+it("does not probe the phone route while the newly published DNS record propagates", async () => {
+  await prepare();
+  state.load.mockResolvedValue({ ...setup, dnsCheckAfter: Date.now() + 120_000 });
+  await getManagedConnect().run({ action: "connect-gateway" });
+  expect(state.boundary).not.toHaveBeenCalled();
+  expect(state.probe).not.toHaveBeenCalled();
+  expect(state.saved).toBeUndefined();
+});
+
 it("binds only to the existing verified gateway and unlinks without stopping it", async () => {
   await prepare();
   const service = getManagedConnect();

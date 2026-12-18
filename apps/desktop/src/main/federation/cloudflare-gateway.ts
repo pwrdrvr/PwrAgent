@@ -1,6 +1,7 @@
 import type { CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { CloudflareSetupState } from "./cloudflare-setup-service";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
+import { pendingDnsCheck } from "./cloudflare-dns";
 import { requestCloudflareProbe, type CloudflareProbeCredentials } from "./cloudflare-security-validation";
 
 type Connection = NonNullable<CloudflareSetupStatus["gatewayConnection"]>;
@@ -27,6 +28,12 @@ export class CloudflareGateway {
     if (!state?.dnsId) return { state: "unconfigured", connector: "none" };
     const probes = this.deps.probes(state.listenPort);
     if (!probes) return { state: "listener-unavailable", connector: "none" };
+    // start() calls status(true) to find an existing connector. A new tunnel
+    // can start immediately, but even a forced check must wait to resolve it.
+    if (pendingDnsCheck(state)) return {
+      state: "waiting-dns", connector: this.deps.connector.running() ? "pwragent" : "none",
+      detail: "Waiting for the new DNS record to propagate.",
+    };
     const key = JSON.stringify([state.hostname, state.tunnelId, state.listenPort, state.verifier.expiresAt]);
     if (!refresh && this.cached?.key === key && this.cached.probes === probes
       && Date.now() - this.cached.at < 30_000) return this.cached.result;

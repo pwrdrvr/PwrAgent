@@ -90,6 +90,26 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
 }
 
 describe("gateway authorization", () => {
+  it("starts the two-minute wait only on publication, including across resume and manual validation", async () => {
+    const h = harness("oauth");
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await h.connect();
+      await h.provision();
+      expect(h.state()?.dnsCheckAfter).toBe(now + 120_000);
+      expect(h.startConnector).toHaveBeenCalled();
+      clock.mockReturnValue(now + 119_999);
+      await h.provision();
+      expect((await h.service.status()).dnsCheckAfter).toBe(now + 120_000);
+      await expect(h.service.validate()).rejects.toThrow(/DNS/);
+      clock.mockReturnValue(now + 120_000);
+      expect((await h.service.status()).dnsCheckAfter).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   const zone = { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32), name: "Example" } };
   const token = "synthetic-token".repeat(3);
 
