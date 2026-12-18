@@ -429,7 +429,8 @@ it("explains an older sign-in gateway without Access verification values, then l
     linked: false, state: "failed", readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] },
   });
   expect(service.status.detail).toContain("computer federation keep working");
-  expect(service.status.detail).toContain("Audit Cloudflare settings");
+  expect(service.status.detail).toContain("Choose Repair and pair iPhone");
+  expect(service.status.detail).toContain("Nothing in Cloudflare changes");
   expect(service.status.detail).not.toMatch(/from scratch|version|build/i);
   expect(JSON.stringify(service.status)).not.toMatch(/private|fixture/);
   expect(state.boundary).not.toHaveBeenCalled();
