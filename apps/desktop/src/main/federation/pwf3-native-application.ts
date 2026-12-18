@@ -117,10 +117,11 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     const domain = new DomainCommandRpc(session, () => session.allocateRpcId());
     sessions.set(session, { upstream, domain, history: new HistorySearchRpc(session), owners: new Map() });
     server.ready(session);
+    // Clients and relays watch their own links. Reserve the full traversal
+    // for routing and policy changes, especially during mass disconnects.
     session.signal.addEventListener("abort", () => {
       domain.close();
       sessions.delete(session);
-      refresh();
     }, { once: true });
   }
 
@@ -150,13 +151,25 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (typeof method !== "string" || !supportsApplicationMethod(method)) return false;
     const invalidated = new AbortController();
     let authorized: (() => boolean) | undefined;
+    let relay: Session | undefined;
+    // When the next hop disappears, cancel queued output before the RPC
+    // delegate rechecks the missing route and reports a policy failure.
+    const disconnected = () => session.abortReply(frame.streamId, relay?.closeCode ?? E.ERR_PEER_DISCONNECTED);
+    const watch = (link: Session) => {
+      relay = link;
+      link.signal.addEventListener("abort", disconnected, { once: true });
+    };
     const check = () => {
-      if (authorized && !authorized() && !invalidated.signal.aborted) {
+      if (relay?.signal.aborted) disconnected();
+      else if (authorized && !authorized() && !invalidated.signal.aborted) {
         invalidated.abort();
         session.abortReply(frame.streamId, E.ERR_SCOPE_DENIED);
       }
     };
-    const releaseIfUnsent = session.trackReply(frame.streamId, () => checks.delete(check));
+    const releaseIfUnsent = session.trackReply(frame.streamId, () => {
+      relay?.signal.removeEventListener("abort", disconnected);
+      checks.delete(check);
+    });
     checks.add(check);
     try {
       if (!supportsHistorySearch(method)) {
@@ -182,7 +195,10 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           },
           next(target) {
             const link = next(target);
-            if (link && authorized?.()) return sessions.get(link)?.domain;
+            if (link && authorized?.()) {
+              watch(link);
+              return sessions.get(link)?.domain;
+            }
           },
         });
       }
@@ -198,7 +214,10 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           return allowed(live) && live?.onward === onward && (!onward || (onward.peerReceiveScopes & 3n) === 3n);
         };
         const binding = { authorized, invalidated: invalidated.signal };
-        if (onward) return { ok: true as const, value: { ...binding, next: sessions.get(onward)!.history } };
+        if (onward) {
+          watch(onward);
+          return { ok: true as const, value: { ...binding, next: sessions.get(onward)!.history } };
+        }
         const projection = owner(session, path);
         return projection ? { ok: true as const, value: { ...binding, owner: projection } } : failure(E.ERR_PROFILE_UNSUPPORTED);
       };
@@ -286,6 +305,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     let session: Session | undefined;
     const suspend = () => {
       checks.delete(check);
+      session?.signal.removeEventListener("abort", check);
       session = undefined;
       client.suspend();
     };
@@ -318,6 +338,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
         session = next(owner);
         if (!session) return failed(E.ERR_PEER_OFFLINE);
         checks.add(check);
+        session.signal.addEventListener("abort", check, { once: true });
         await client.resume(session);
       },
     };

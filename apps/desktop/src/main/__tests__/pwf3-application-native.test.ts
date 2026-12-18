@@ -133,12 +133,12 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     viewer.routes.set("owner", "gateway");
     owner.routes.set(viewerId, "gateway");
   }
-  async function unrelated() {
-    const other = node("other");
-    await link(viewer, other);
-    return other.app;
+  async function unrelated(id = "other") {
+    const other = node(id);
+    const { client } = await link(viewer, other);
+    return { app: other.app, client };
   }
-  return { app: viewer.app, unrelated, owner, gateway, inbound: last.server, last, first, capture, historySearch, methods, turnActive, turnQueue,
+  return { app: viewer.app, viewer, unrelated, owner, gateway, inbound: last.server, last, first, capture, historySearch, methods, turnActive, turnQueue,
     bytes: () => bytes, turns };
 }
 
@@ -231,7 +231,7 @@ it.each([false, true])("replays only the selected producer and recovers expired 
   const other = log();
   owner.app.subscriptions.register("viewer", target, selected);
   owner.app.subscriptions.register("other", target, other);
-  (await unrelated()).subscriptions.register("viewer", { ...target, owner: "other" }, other);
+  (await unrelated()).app.subscriptions.register("viewer", { ...target, owner: "other" }, other);
   const read = vi.fn(async () => selected.snapshot());
   const failed = vi.fn();
   const view = app.subscriptions.create<string[], Turn>({
@@ -451,10 +451,10 @@ it("releases the queued reply guard once when closing the owner also cancels the
   expect(released).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])("preserves a retryable disconnect after dispatch acceptance (routed %s)", async routed => {
-  const { app, first, turnQueue } = await network(routed);
+it.each(["direct", "viewer", "owner"])("preserves a retryable disconnect after dispatch acceptance (%s link)", async link => {
+  const { app, first, last, turnQueue } = await network(link !== "direct");
   turnQueue.mockImplementationOnce(async (_target, _input, _context, work) => {
-    first.client.close();
+    (link === "owner" ? last : first).client.close();
     return { state: "dispatched", result: { queueEntryId: work.queueEntryId! } };
   });
   const command = { ...lookup, typedInput: { input: "go" }, payloadHash, createdAtMs: BigInt(Date.now()) };
@@ -464,8 +464,8 @@ it.each([false, true])("preserves a retryable disconnect after dispatch acceptan
   expect(turnQueue).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])("reports subscription loss once and retains the replay cursor (routed %s)", async routed => {
-  const { app, owner, first } = await network(routed);
+it.each(["direct", "viewer", "owner"])("reports subscription loss once and retains the replay cursor (%s link)", async link => {
+  const { app, owner, first, last } = await network(link !== "direct");
   const target = { topic: "thread", owner: "owner", scope: thread };
   const source = new ReplayLog<{ turnId: string; items: never[] }, number>(0, n => n + 1);
   owner.app.subscriptions.register("viewer", target, source);
@@ -478,8 +478,42 @@ it.each([false, true])("reports subscription loss once and retains the replay cu
   source.append({ turnId: "one", items: [] });
   await tick();
   expect(view.current).toEqual(source.snapshot());
-  first.client.close();
+  (link === "owner" ? last : first).client.close();
   await tick();
   expect(failed).toHaveBeenCalledExactlyOnceWith(E.ERR_PEER_DISCONNECTED);
   expect(view.cursor).toEqual(source.current);
+});
+
+it("preserves a retryable disconnect during a relayed history read", async () => {
+  const { app, last, first, capture } = await network(true);
+  const read = capture.getMockImplementation()!;
+  capture.mockImplementationOnce(() => {
+    last.client.close();
+    return read();
+  });
+  expect(await app.history("owner")!.read({ thread, limit: 1 }, 3000, signal)).toMatchObject({
+    error: { code: E.ERR_PEER_DISCONNECTED, retryable: true },
+  });
+  expect(first.client.signal.aborted).toBe(false);
+});
+
+it("does not recheck unrelated subscriptions when other sessions close", async () => {
+  const { app, viewer, owner, unrelated } = await network(false);
+  const target = { topic: "thread", owner: "owner", scope: thread };
+  const source = new ReplayLog<{ turnId: string; items: never[] }, number>(0, n => n + 1);
+  owner.app.subscriptions.register("viewer", target, source);
+  const failed = vi.fn();
+  const views = [1, 2].map(() => app.subscriptions.create({
+    ...target, failed, read: async () => source.snapshot(), apply: (count, batch) => count + batch.events.length,
+  }));
+  for (const view of views) await view.resume();
+  const others = [await unrelated("other1"), await unrelated("other2")];
+  await tick();
+  const routes = vi.spyOn(viewer.routes, "get");
+  for (const other of others) other.client.close();
+  expect(routes).not.toHaveBeenCalledWith("owner");
+  source.append({ turnId: "one", items: [] });
+  await tick();
+  for (const view of views) expect(view.current).toEqual(source.snapshot());
+  expect(failed).not.toHaveBeenCalled();
 });
