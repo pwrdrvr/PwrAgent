@@ -6451,9 +6451,13 @@ export class AcpBackendAdapter {
               ...(!http ? { stdioFallback: useManagedGateway ? "managed-connections" as const : true } : {}),
             });
             const readTool = registration.readTool;
+            // ACP identifies stdio by the absence of a type. Passing the
+            // internal discriminator makes its normalizer expect a URL.
+            const { server } = registration;
             baseRegistration = {
-              servers: [registration.server.type === "stdio" || http
-                ? registration.server : buildAgentToolStdioServer(registration.server)],
+              servers: [server.type === "stdio"
+                ? { name: server.name, command: server.command, args: server.args, env: server.env }
+                : http ? server : buildAgentToolStdioServer(server)],
               bindThread: registration.bindThread,
               releaseSessionRegistration: native?.revoke ?? registration.releaseSessionRegistration,
               readCapabilityOrientation: registration.readCapabilityOrientation,
@@ -6490,12 +6494,13 @@ export class AcpBackendAdapter {
           baseRegistration?.releaseSessionRegistration?.();
           throw new Error("The Antigravity workspace process could not register its managed HTTP tools.");
         }
-        const connectionRegistration =
-          await this.resolveMcpConnectionServers?.({ backendId, sessionId });
-        return mergeMcpServerRegistrations(
-          baseRegistration,
-          connectionRegistration,
-        );
+        try {
+          const connections = await this.resolveMcpConnectionServers?.({ backendId, sessionId });
+          return mergeMcpServerRegistrations(baseRegistration, connections);
+        } catch (error) {
+          baseRegistration?.releaseSessionRegistration?.();
+          throw error;
+        }
       },
     });
     return client;

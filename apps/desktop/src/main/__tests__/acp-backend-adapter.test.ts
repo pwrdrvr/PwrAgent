@@ -325,6 +325,83 @@ describe("describeInstalledAcpBackend", () => {
     expect(describeInstalledAcpBackend({ ...agent, lastDiscoveryError: undefined }).available).toBe(true);
   });
 
+  it.each([
+    { version: "1.5.18", native: true },
+    { version: "1.5.17", native: false },
+  ])("uses the verified Antigravity launch for session MCP on $version", async ({ version, native }) => {
+    const backendId = "acp:antigravity";
+    const agent: AcpInstalledAgentRecord = {
+      ...buildInstalledAgent(), backendId, version, registryId: "antigravity",
+      launchDescriptor: {
+        backendId, registryId: "antigravity", distributionKind: "local",
+        command: "agy", args: ["acp", "--process-per-session"], env: {},
+      },
+    };
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const wire: Array<{ method: string; servers: unknown }> = [];
+    const revokes: Array<ReturnType<typeof vi.fn>> = [];
+    const args: [string, string] = ["--codex-stdio", "/fixture/socket"];
+    const http = { name: "pwragent", type: "http" as const, url: "http://127.0.0.1:9/mcp", headers: [] };
+    const createAdapter = () => createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        listSessions: () => [...sessions.values()],
+        getSession: (_backend, id) => sessions.get(id),
+        upsertSession: (session) => { sessions.set(session.sessionId, session); },
+      },
+      agentToolMcpServer: {
+        registerClient: async () => ({ server: http, bindThread: vi.fn() }),
+        registerOwnedClient: async (_context, process) => {
+          expect(process.isCurrent()).toBe(true);
+          const revoke = vi.fn();
+          revokes.push(revoke);
+          return {
+            server: { name: "pwragent", type: "stdio", command: "/fixture/relay", args,
+              env: { PWRAGENT_CODEX_MCP_GRANT: "grant-" + revokes.length } },
+            bindThread: vi.fn(), revoke,
+          };
+        },
+        close: async () => {},
+      },
+      captureStores: [],
+      createAcpTransport: () => {
+        const transport = new AcpStdioJsonRpcTransport({ launchDescriptor: agent.launchDescriptor! });
+        const child = new ChildProcess();
+        vi.spyOn(transport, "connect").mockResolvedValue();
+        vi.spyOn(transport, "readOwnedMcpProcess").mockReturnValue({ child, isCurrent: () => true });
+        vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+          if (method === "session/new" || method === "session/load") wire.push({ method, servers: params?.mcpServers });
+          return method === "initialize"
+            ? { protocolVersion: 1, agentCapabilities: { loadSession: true, mcp: { http: true } } }
+            : method === "session/new" ? { sessionId: "provider-session" } : {};
+        });
+        return transport;
+      },
+      emit: vi.fn(), handleServerRequest: vi.fn(),
+    });
+    for (const step of ["new", "load"]) {
+      const adapter = createAdapter();
+      try {
+        const client = await adapter.getClient(backendId);
+        if (step === "new") await client.startSession({ sessionId: "thread", cwd: "/fixture", executionMode: "default" });
+        else await client.ensureSession(sessions.get("thread")!);
+        expect(revokes).toHaveLength(native ? wire.length : 0);
+        if (native) expect(revokes.at(-1)).not.toHaveBeenCalled();
+      } finally {
+        await adapter.close();
+      }
+      if (native) expect(revokes.at(-1)).toHaveBeenCalledOnce();
+    }
+    expect(wire).toEqual(["session/new", "session/load"].map((method, i) => ({
+      method, servers: [native ? {
+        name: "pwragent", command: "/fixture/relay", args,
+        env: [{ name: "PWRAGENT_CODEX_MCP_GRANT", value: "grant-" + (i + 1) }],
+      } : http],
+    })));
+  });
+
   it("reloads independently created Antigravity threads by their own ACP session IDs", async () => {
     const backendId = "acp:antigravity";
     const agent: AcpInstalledAgentRecord = {

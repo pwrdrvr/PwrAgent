@@ -540,6 +540,55 @@ describe("Claude SDK backend", () => {
     }
   });
 
+  it.skipIf(process.platform !== "darwin")("keeps a connected native server across Claude catalog edits until close", async () => {
+    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
+    const mcpServerStatus = vi.fn().mockResolvedValue([{ name: "pwragent", status: "connected" }]);
+    const f = await fixture(async function* (_options, prompt) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      // A running background task keeps the session live across turns.
+      yield { type: "system", subtype: "task_started", task_id: "task-1", description: "build",
+        task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+      for await (const message of prompt) {
+        yield { type: "result", subtype: "success", is_error: false, result: "OK",
+          user_message_uuids: [message.uuid] } as unknown as SDKMessage;
+      }
+    }, { mcpServerStatus, setMcpServers });
+    using _macho = vi.spyOn(claudeExecutable, "isClaudeMachOExecutable").mockResolvedValue(true);
+    using _sdk = vi.spyOn(claudeSdk, "loadClaudeAgentSdk").mockResolvedValue({
+      query: f.run,
+    } as unknown as Awaited<ReturnType<typeof claudeSdk.loadClaudeAgentSdk>>);
+    using _harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, env, owner) => {
+      owner?.spawned(Object.assign(new EventEmitter(), {
+        killed: false, exitCode: null, signalCode: null,
+      }) as ChildProcess);
+      return { env };
+    });
+    const backend = f.openBackend({ ...f.backendOptions, query: undefined });
+    const revoke = vi.fn();
+    const server = { name: "pwragent", type: "stdio" as const, command: "/fixture/relay",
+      args: ["--codex-stdio", "/fixture/socket"] as [string, string], env: {} };
+    const registerOwnedMcp = vi.fn(async () => ({ server, bindThread: vi.fn(), revoke }));
+    const http = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
+    const other = { ...http, url: http.url + "/other" };
+    const extra = { ...http, url: http.url + "/extra" };
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      const catalogs: Array<Record<string, typeof http>> = [{ pwragent: http, other }, { pwragent: http, other, extra }];
+      for (const mcpServers of catalogs) {
+        await backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers, registerOwnedMcp });
+        await f.waitForTurn();
+      }
+      expect(f.run).toHaveBeenCalledOnce();
+      expect(registerOwnedMcp).toHaveBeenCalledOnce();
+      expect(mcpServerStatus).toHaveBeenCalled();
+      expect(setMcpServers.mock.calls).toEqual([[{ pwragent: server, other }], [{ pwragent: server, other, extra }]]);
+      expect(revoke).not.toHaveBeenCalled();
+    } finally {
+      await backend.close();
+    }
+    expect(revoke).toHaveBeenCalledOnce();
+  });
+
   it.skipIf(process.platform !== "darwin").each([
     { auth: "provider sign-in", routedApiKeyId: undefined, expectedKey: undefined },
     { auth: "a routed key", routedApiKeyId: "ak_12345678", expectedKey: "fixture-routed-key" },

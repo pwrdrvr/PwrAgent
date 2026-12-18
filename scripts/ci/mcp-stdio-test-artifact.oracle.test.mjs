@@ -28,6 +28,16 @@ it("selects the exact artifact from the successful main publisher", async () => 
   });
 });
 
+it("requires the locked relay tests on all three native platforms", () => {
+  const { jobs } = parse(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));
+  const relay = jobs["relay-tests"];
+  expect(relay.strategy.matrix.os).toEqual(["ubuntu-latest", "macos-26", "windows-latest"]);
+  expect(relay.steps).toContainEqual(expect.objectContaining({
+    run: "cargo test --locked --manifest-path apps/desktop/native/mcp-stdio-relay/Cargo.toml",
+  }));
+  expect(jobs["test-result"].needs).toContain("relay-tests");
+});
+
 it("gives the macOS unit job read access to restore the relay for both attempts", () => {
   const workflow = parse(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));
   const { permissions, steps } = workflow.jobs["test-macos"];

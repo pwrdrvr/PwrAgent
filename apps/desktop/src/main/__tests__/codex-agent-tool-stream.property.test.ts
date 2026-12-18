@@ -4,6 +4,9 @@ import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES as limit } from "@pwragent/shared/contracts/agent-tools";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
+import { AgentToolRouter } from "../agent-tools/agent-tool-router";
+import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
+import * as flushes from "../util/response-flush";
 
 function ping(id: number, bytes: number): Buffer {
   const line = JSON.stringify({ jsonrpc: "2.0", id, method: "ping", params: { text: "あ" } });
@@ -13,8 +16,7 @@ function ping(id: number, bytes: number): Buffer {
 
 // The actual owner and SDK see the same requests regardless of how the
 // socket partitions the byte stream. Only the authenticated peer is faked.
-async function replay(chunks: Buffer[]) {
-  const owner = new AgentToolMcpServer({ resolveCatalogs: () => [], resolveCallContext: () => undefined });
+async function openSession(owner: AgentToolMcpServer) {
   owner["contextsByToken"].set("fixture", { backend: "codex", threadId: "thread" });
   owner["codexStdioTokens"].add("fixture");
   const replies: number[] = [];
@@ -26,15 +28,21 @@ async function replay(chunks: Buffer[]) {
     },
   }) as Socket;
   socket.setTimeout = () => socket;
+  await owner["openCodexSession"](socket, "fixture", () => !socket.destroyed);
+  socket.emit("data", Buffer.from(JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fixture", version: "1" } },
+  }) + "\n"));
+  await setImmediate();
+  expect(replies).toEqual([1]);
+  socket.emit("data", Buffer.from('{"jsonrpc":"2.0","method":"notifications/initialized"}\n'));
+  return { socket, replies };
+}
+
+async function replay(chunks: Buffer[]) {
+  const owner = new AgentToolMcpServer({ resolveCatalogs: () => [], resolveCallContext: () => undefined });
+  const { socket, replies } = await openSession(owner);
   try {
-    await owner["openCodexSession"](socket, "fixture", () => !socket.destroyed);
-    socket.emit("data", Buffer.from(JSON.stringify({
-      jsonrpc: "2.0", id: 1, method: "initialize",
-      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fixture", version: "1" } },
-    }) + "\n"));
-    await setImmediate();
-    expect(replies).toEqual([1]);
-    socket.emit("data", Buffer.from('{"jsonrpc":"2.0","method":"notifications/initialized"}\n'));
     // Count only synchronous framing work, excluding fixture setup and SDK replies.
     const concat = vi.spyOn(Buffer, "concat");
     let copied: number;
@@ -69,4 +77,79 @@ it("copies at most one line of input across all its fragments", async () => {
 
 it("closes on an oversized partial request without waiting for a newline", async () => {
   expect(await replay([Buffer.alloc(limit + 1, 32)])).toMatchObject({ replies: [1], closed: true });
+});
+
+function frame(method: string, params: object, id?: number) {
+  return Buffer.from(JSON.stringify({ jsonrpc: "2.0", method, params, id }) + "\n");
+}
+
+it.each(["same read", "awaiting policy"])("cancels without dispatch or a pending flush (%s)", async (timing) => {
+  const dispatch = vi.fn(() => "desktop" as const);
+  const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch)]);
+  const policy = Promise.withResolvers<undefined>();
+  const owner = new AgentToolMcpServer({
+    resolveCatalogs: () => [{ id: "app_management", router }],
+    resolveCallContext: () => ({ backend: "codex", threadId: "thread", turnId: "turn" }),
+    authorizeToolCall: () => policy.promise,
+  });
+  const { socket, replies } = await openSession(owner);
+  using created = vi.spyOn(flushes, "createResponseFlush");
+  try {
+    const call = frame("tools/call", { name: "get_current_turn_input_source", arguments: {} }, 2);
+    const cancel = frame("notifications/cancelled", { requestId: 2 });
+    if (timing === "same read") {
+      socket.emit("data", Buffer.concat([call, cancel]));
+    } else {
+      socket.emit("data", call);
+      await setImmediate();
+      expect(created).toHaveBeenCalledOnce();
+      socket.emit("data", cancel);
+    }
+    policy.resolve(undefined);
+    await setImmediate();
+    expect.soft(dispatch).not.toHaveBeenCalled();
+    expect(replies).toEqual([1]);
+    if (timing === "same read") expect(created).not.toHaveBeenCalled();
+    else await expect(created.mock.results[0]!.value.promise).rejects.toThrow("cancelled");
+  } finally {
+    socket.destroy();
+    await owner.close();
+  }
+});
+
+it("keeps the replacement checkout listing when a retired stream finishes last", async () => {
+  const router = new AgentToolRouter([{
+    ...buildCurrentTurnInputSourceTool(() => "desktop"), name: "resource_checkout_acquire",
+  }]);
+  const delayed = Promise.withResolvers<void>();
+  let old = false;
+  const owner = new AgentToolMcpServer({
+    resolveCatalogs: async () => {
+      if (!old) return [];
+      await delayed.promise;
+      return [{ id: "app_management", router }];
+    },
+    resolveCallContext: () => undefined,
+  });
+  const first = await openSession(owner);
+  const replacement = await openSession(owner);
+  try {
+    old = true;
+    first.socket.emit("data", frame("tools/list", {}, 2));
+    await setImmediate();
+    first.socket.destroy();
+    old = false;
+    replacement.socket.emit("data", frame("tools/list", {}, 3));
+    await setImmediate();
+    expect(replacement.replies).toEqual([1, 3]);
+    expect(owner["codexCheckoutListings"].get("fixture")).toEqual([]);
+    delayed.resolve();
+    await setImmediate();
+    expect(owner["codexCheckoutListings"].get("fixture")).toEqual([]);
+  } finally {
+    delayed.resolve();
+    first.socket.destroy();
+    replacement.socket.destroy();
+    await owner.close();
+  }
 });

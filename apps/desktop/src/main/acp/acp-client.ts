@@ -311,6 +311,16 @@ export type AcpMcpServerRegistration = {
   hostApprovesToolCall?: (serverName: string, toolName: string, args?: unknown) => Promise<boolean>;
 };
 
+// The session owns release only after rememberSessionMcpServers succeeds.
+// Keep the original registration guarded while additional servers resolve.
+class PendingMcpRegistration {
+  constructor(public registration: AcpMcpServerRegistration | undefined) {}
+
+  [Symbol.dispose](): void {
+    this.registration?.releaseSessionRegistration?.();
+  }
+}
+
 export type AcpMcpRegistrationSource =
   AcpMcpServerRegistration | (() => Promise<AcpMcpServerRegistration | undefined>);
 
@@ -1245,6 +1255,7 @@ export class AcpAgentClient {
       const mcpRegistration = await this.buildMcpServers({
         cwd,
       });
+      using pending = new PendingMcpRegistration(mcpRegistration);
       const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
       const wireAdditionalDirectories = await this.wireAdditionalDirectories(
         cwd,
@@ -1299,6 +1310,7 @@ export class AcpAgentClient {
       this.loadedSessionCwds.set(forkedProtocolId, cwd);
       this.touchSession(metadata.sessionId);
       this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs);
+      pending.registration = undefined;
       this.rememberSessionConfigOptions(forkedProtocolId, result);
       this.rememberSessionModeMenu(forkedProtocolId, result);
       await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
@@ -2714,6 +2726,7 @@ export class AcpAgentClient {
             ...(params.managedReview ? { managedReview: true } : {}),
             ...(params.taskMonitor ? { taskMonitor: true } : {}),
           });
+    using pending = new PendingMcpRegistration(defaultMcpRegistration);
     const additional = params.additionalMcpRegistration;
     const mcpRegistration = defaultMcpRegistration.managedConnectionsViaGateway
       ? defaultMcpRegistration
@@ -2721,6 +2734,7 @@ export class AcpAgentClient {
           defaultMcpRegistration,
           typeof additional === "function" ? await additional() : additional,
         );
+    pending.registration = mcpRegistration;
     const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     const orientation = this.supportsAntigravitySystemPromptAppend
       ? await mcpRegistration.readCapabilityOrientation?.(this.skillDeliveryOptions())
@@ -2738,7 +2752,6 @@ export class AcpAgentClient {
         : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
-      mcpRegistration.releaseSessionRegistration?.();
       // A failed publication must never replace the provider's error.
       await this.options.onSessionStartError?.(error).catch(() => undefined);
       throw error;
@@ -2752,7 +2765,6 @@ export class AcpAgentClient {
           ? record.session_id
           : undefined;
     if (!sessionId) {
-      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("ACP session/new did not return a session id");
     }
     const appSessionId = params.sessionId ?? sessionId;
@@ -2779,7 +2791,6 @@ export class AcpAgentClient {
           },
         });
       } catch (error) {
-        mcpRegistration.releaseSessionRegistration?.();
         await this.options.transport.request("session/close", { sessionId }, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)
           .catch((closeError: unknown) => acpClientLog.warn("Could not close an unbound Antigravity session", {
             sessionId, error: closeError instanceof Error ? closeError.message : String(closeError),
@@ -2857,6 +2868,7 @@ export class AcpAgentClient {
     }
     this.rememberAgentToolCatalogKey(appSessionId, agentToolCatalogKey);
     this.rememberSessionMcpServers(appSessionId, mcpRegistration, mcpServerWireConfigs, orientation);
+    pending.registration = undefined;
     this.rememberSessionConfigOptions(sessionId, result);
     this.rememberSessionModeMenu(sessionId, result);
     await Promise.resolve(mcpRegistration.bindThread?.(appSessionId));
@@ -6240,12 +6252,11 @@ export class AcpAgentClient {
       cwd,
       sessionId: metadata.sessionId,
     });
+    using pending = new PendingMcpRegistration(mcpRegistration);
     if (this.disposed) {
-      mcpRegistration.releaseSessionRegistration?.();
       return undefined;
     }
     if (this.supportsJobMonitorControl(metadata.sessionId) && !mcpRegistration.readListedJobMonitorCreation) {
-      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("Couldn't reconnect PwrAgent's Job Monitor tools. Try sending the prompt again.");
     }
     const requestedMode = options.antigravityModeSelection;
@@ -6266,18 +6277,8 @@ export class AcpAgentClient {
     } else {
       this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
-    let wireAdditionalDirectories: string[] | undefined;
-    try {
-      wireAdditionalDirectories = await this.wireAdditionalDirectories(
-        cwd,
-        additionalDirectories,
-      );
-    } catch (error) {
-      mcpRegistration.releaseSessionRegistration?.();
-      throw error;
-    }
+    const wireAdditionalDirectories = await this.wireAdditionalDirectories(cwd, additionalDirectories);
     if (this.disposed) {
-      mcpRegistration.releaseSessionRegistration?.();
       return undefined;
     }
     const baseSessionParams: Record<string, unknown> = {
@@ -6347,7 +6348,6 @@ export class AcpAgentClient {
       }
       loaded = !this.disposed;
     } finally {
-      if (!loaded) mcpRegistration.releaseSessionRegistration?.();
       this.loadingSessions.delete(protocolSessionId);
       if (requestSent) {
         acpClientLog.info("acp_session_load_timing", {
@@ -6388,6 +6388,7 @@ export class AcpAgentClient {
       ? this.sessionMcpServers.get(metadata.sessionId)?.systemOrientation
       : undefined;
     this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs, systemOrientation);
+    pending.registration = undefined;
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
     if (this.disposed) {
       return undefined;

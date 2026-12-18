@@ -71,7 +71,7 @@ async function classify(files, {
   for (const name of [
     "ios", "code_impacting", "plan_tests", "docs_only", "full_platforms",
     "macos_native", "windows_native", "deps_changed", "e2e_needs_plan", "main_push",
-    "a11y", "windows_e2e", "e2e_only",
+    "a11y", "windows_e2e", "e2e_only", "relay_tests",
   ]) {
     expect(outputs[name], `${name} output`).toMatch(/^(true|false)$/);
   }
@@ -82,6 +82,7 @@ async function classify(files, {
     fullPlatforms: outputs.full_platforms === "true",
     macosNative: outputs.macos_native === "true",
     windowsNative: outputs.windows_native === "true",
+    relayTests: outputs.relay_tests === "true",
     depsChanged: outputs.deps_changed === "true",
     e2eNeedsPlan: outputs.e2e_needs_plan === "true",
     mainPush: outputs.main_push === "true",
@@ -153,7 +154,7 @@ it("always runs full CI for non-PR events without a changed-file lookup", async 
     expect(await classify([], { event })).toEqual({
       ios: true, fullCi: true, planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true,
       depsChanged: true, e2eNeedsPlan: false, mainPush: false, a11y: true, windowsE2e: true,
-      e2eOnly: false, summaryRaw: "", lookupCalls: 0,
+      e2eOnly: false, relayTests: true, summaryRaw: "", lookupCalls: 0,
     });
   }
 });
@@ -363,6 +364,15 @@ const platformPaths = [
 ];
 const isDoc = (path) => path.startsWith("docs/") || path.toLowerCase().endsWith(".md");
 
+it("runs the Rust relay tests for changes on either side of a rename and full CI", async () => {
+  const relay = "apps/desktop/native/mcp-stdio-relay/src/unix.rs";
+  const unrelated = "apps/desktop/src/main/index.ts";
+  expect((await classify([{ filename: relay }])).relayTests).toBe(true);
+  expect((await classify([{ filename: unrelated, previous_filename: relay }])).relayTests).toBe(true);
+  expect((await classify([{ filename: unrelated }])).relayTests).toBe(false);
+  expect((await classify([{ filename: unrelated }], { labels: ["ci:full"] })).relayTests).toBe(true);
+});
+
 it("separates macOS-native and Windows-native path triggers accurately", async () => {
   for (const current of platformPaths) {
     for (const previous of [undefined, ...platformPaths]) {
@@ -513,6 +523,7 @@ function testGate(env) {
     env: {
       PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null",
       LINUX_REPLAY: env.TEST_RESULT === "success" ? "success" : "skipped",
+      RELAY_REQUIRED: "false", RELAY_RESULT: "skipped",
       FULL_PLATFORMS: "false", MACOS_NATIVE: "false",
       UNIT_MACOS_LANES: "[]", UNIT_WINDOWS_MAIN_LANES: "[]", UNIT_WINDOWS_RENDERER_LANES: "[]",
       MACOS_RESULT: "skipped", MACOS_REPLAY: "skipped",
@@ -521,6 +532,14 @@ function testGate(env) {
     }, encoding: "utf8",
   }).status === 0;
 }
+
+it("requires a successful native relay matrix when the classifier selects it", () => {
+  const green = { IOS_REQUIRED: "false", WORKSPACE_REQUIRED: "true", TEST_RESULT: "success", LAYOUT_RESULT: "success" };
+  for (const result of ["success", "failure", "cancelled", "skipped"]) {
+    expect(testGate({ ...green, RELAY_REQUIRED: "true", RELAY_RESULT: result })).toBe(result === "success");
+  }
+  expect(testGate(green)).toBe(true);
+});
 
 it("blocks unresolved unit failures on every selected platform", () => {
   const green = { IOS_REQUIRED: "false", WORKSPACE_REQUIRED: "true", TEST_RESULT: "success", LAYOUT_RESULT: "success" };

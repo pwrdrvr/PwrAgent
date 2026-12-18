@@ -822,6 +822,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           }),
         ...discoveryTools,
       ];
+      // A replacement stream can reuse the token while discovery is pending.
+      if (params.isAuthorized && !params.isAuthorized()) return { tools: [] };
       if (current.backend === "codex" && this.contextsByToken.has(params.token)) {
         this.codexCheckoutListings.set(params.token, tools.filter(tool => tool.name.startsWith("resource_checkout_")).map(tool => tool.name));
       }
@@ -833,6 +835,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     mcpServer.setRequestHandler(
       CallToolRequestSchema,
       async (request, extra) => {
+        // Cancellation can arrive in the same read, before this SDK callback
+        // runs. An aborted request will never send a reply to settle a flush.
+        extra.signal.throwIfAborted();
         const progressToken = request.params._meta?.progressToken;
         // One counter for heartbeats and reported lines: MCP requires the
         // progress value to increase with every notification.
@@ -1079,6 +1084,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       );
     }
     if (isAuthorized && !isAuthorized()) return forbiddenMcpResponse("The Codex MCP registration has ended.");
+    extra.signal.throwIfAborted();
     const result = await catalog.router.handleMcpToolCall({
       backend: callContext.backend,
       threadId: callContext.threadId,

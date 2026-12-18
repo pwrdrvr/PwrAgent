@@ -2554,6 +2554,35 @@ describe("AcpAgentClient", () => {
     await expect(transport.emitRequest("x.ai/ask_user_question", request, 1)).resolves.toEqual({ outcome: "cancelled" });
   });
 
+  it.each(["orientation", "persistence"])("releases an unclaimed MCP registration on %s failure", async (failure) => {
+    const release = vi.fn();
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: {
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      } },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", transport, store,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", command: "relay", args: [] }],
+        releaseSessionRegistration: release,
+        readCapabilityOrientation: async () => {
+          if (failure === "orientation") throw new Error(failure);
+          return "Test orientation";
+        },
+      }),
+    });
+    try {
+      await client.initialize();
+      if (failure === "persistence") vi.spyOn(store, "upsertSession").mockImplementationOnce(() => { throw new Error(failure); });
+      await expect(client.startSession({ cwd: path.resolve("/repo"), executionMode: "default" })).rejects.toThrow(failure);
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      await client.dispose();
+    }
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it("resolves Antigravity MCP approvals only through the session's HTTP registration", async () => {
     const transport = Object.assign(new FakeAcpAgentTransport(), { antigravityPlain: true });
     const cwd = path.resolve("/repo");

@@ -1,19 +1,66 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { expect, inject, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { supportsMcpStdioRelayTests } from "../../../scripts/mcp-stdio-relay-test-fixture.mjs";
 import { AgentToolMcpServer, type CodexAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
-import { bindCodexAgentToolRuntime, CodexAgentToolIpc } from "../agent-tools/codex-agent-tool-ipc";
+import { bindCodexAgentToolRuntime, CODEX_AGENT_TOOL_GRANT, CodexAgentToolIpc } from "../agent-tools/codex-agent-tool-ipc";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 import { buildCodexAgentToolsMcpConfig } from "../app-server/codex-thread-config";
+import { CodexAppServerClient } from "../codex-app-server/desktop-client";
+import { StdioJsonRpcTransport } from "../codex-app-server/stdio-transport";
 
 const supported = supportsMcpStdioRelayTests();
+
+it.skipIf(!supported).each([true, false])("binds before desktop thread/start and requires proof (valid: %s)", async (valid) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-mcp-"));
+  const command = join(directory, "fixture");
+  const relay = inject("nativeHelperFixtures").mcpStdio!;
+  const owner = new AgentToolMcpServer({
+    resolveCatalogs: () => [], resolveCallContext: () => undefined,
+    codexRelayExecutable: () => valid ? relay : "/usr/bin/false",
+  });
+  const client = new CodexAppServerClient({
+    resolveCommand: async () => ({ command, source: "path", version: "0.144.0" }),
+  });
+  try {
+    await writeFile(command, `#!/usr/bin/env node
+      require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) return;
+        const result = method === "initialize"
+          ? { userAgent: "codex_cli_rs/0.144.0", codexHome: __dirname, platformFamily: "unix", platformOs: process.platform }
+          : { thread: { id: "fixture", cwd: process.cwd() }, model: "fixture" };
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      });
+    `, { mode: 0o700 });
+    const registration = await owner.registerCodexClient({ backend: "codex" });
+    const token = registration.server.env[CODEX_AGENT_TOOL_GRANT]!;
+    const bindings: boolean[] = [];
+    const send = StdioJsonRpcTransport.prototype.send;
+    using _wire = vi.spyOn(StdioJsonRpcTransport.prototype, "send").mockImplementation(function (this: StdioJsonRpcTransport, message) {
+      if (JSON.parse(message).method === "thread/start") {
+        const bound = owner["codexIpc"]["grants"].get(token)?.runtime?.process;
+        bindings.push(!!bound && bound.child === this.ownedProcess()?.child && bound.isCurrent());
+      }
+      return send.call(this, message);
+    });
+    const start = client.startThread({ config: buildCodexAgentToolsMcpConfig(registration) });
+    if (valid) await expect(start).resolves.toMatchObject({ threadId: "fixture" });
+    else await expect(start).rejects.toThrow("could not verify the local Codex App Server process");
+    expect(bindings).toEqual(valid ? [true] : []);
+  } finally {
+    await client.close();
+    await owner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 it.skipIf(!supported)("releases a failed binding and retries after the missing relay is installed", async () => {
   const helper = inject("nativeHelperFixtures").mcpStdio!;
