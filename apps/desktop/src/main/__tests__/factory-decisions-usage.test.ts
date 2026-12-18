@@ -22,6 +22,7 @@ import {
 } from "../openai-decisions/openai-decisions-runtime";
 import {
   buildOpenAIDecisionsUsageLine,
+  OpenAIDecisionsService,
   type OpenAIDecisionsAttemptsUsage,
 } from "../openai-decisions/openai-decisions-service";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
@@ -85,6 +86,21 @@ afterEach(() => {
 });
 
 describe("Factory internal Decision Model usage recording", () => {
+  it("preserves the owner dispatch guard when invoking a recovery decision through the runtime", async () => {
+    const handler: Pick<OpenAIDecisionsService, "invoke"> = createOpenAIDecisionsAgentToolsHandler({
+      settings: makeSettings(), recordUsageLines: async () => {},
+    });
+    const spy = vi.spyOn(OpenAIDecisionsService.prototype, "invoke").mockResolvedValue({});
+    try {
+      const authority = { provider: "jev" as const, model: "fixture", prepareDispatch: async () => vi.fn() };
+      await handler.invoke({ backend: "codex", threadId: "worker" }, { input: {} }, undefined, undefined, authority);
+      expect(spy.mock.calls[0]?.[4]).toBe(authority);
+    } finally {
+      spy.mockRestore();
+      disposeOpenAIDecisionsRuntime();
+    }
+  });
+
   it("records OpenAI Decisions usage for review coverage on success and billed failures, and skips Jev", async () => {
     const recorded: OpenAIDecisionsAttemptsUsage[] = [];
     const fetchMock = vi.fn<typeof globalThis.fetch>()

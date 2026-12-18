@@ -6,6 +6,7 @@ type Admission = {
   threadRef: string;
   claimId: string;
   planDigest: string;
+  kind: "investigation" | "review" | "repair" | "fallback" | "decision";
   maxUsd: number;
 };
 
@@ -25,13 +26,14 @@ export function factoryLaunchSpend(
     remaining(project: string, dailyUsd: number) {
       return Math.max(0, amount(dailyUsd, Math.floor) - store.used(project, day())) / 1_000_000;
     },
-    async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd }: Admission) {
+    async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind }: Admission) {
       const reserved = amount(maxUsd);
       const current = await read(projectKey, threadRef);
       if (!projectKey || !threadRef || !claimId || !current || !planDigest || planDigest !== current.planDigest
         || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");
-      store.reserve(projectKey, day(), key, planDigest, reserved, amount(current.spendUsd, Math.floor));
+      store.reserve({ project: projectKey, day: day(), claim: key, plan: planDigest, thread: threadRef, kind, reserved,
+        limit: amount(current.spendUsd, Math.floor) });
       // Keep the full reservation on interrupted or unpriced operations.
       // Only a confirmed final charge can release the unused balance.
       return async (actualUsd: number) => {

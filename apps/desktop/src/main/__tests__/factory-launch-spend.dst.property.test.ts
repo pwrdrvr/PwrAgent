@@ -22,7 +22,7 @@ it("admits concurrent decisions and turns once in authorization order within a s
         return { planDigest: "current", spendUsd: 1 };
       }, () => 0);
       const reservations = calls.map(({ claim, cents, stale }, i) => ledger.reserveSpend({
-        projectKey, threadRef: String(i), claimId: String(claim), maxUsd: cents / 100,
+        projectKey, threadRef: String(i), claimId: String(claim), maxUsd: cents / 100, kind: "repair",
         planDigest: stale ? "old" : "current",
       }));
       let done = false;

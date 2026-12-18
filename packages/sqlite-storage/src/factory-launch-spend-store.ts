@@ -15,7 +15,11 @@ export class SqliteFactoryLaunchSpendStore {
       .get(project, claim) as { day: number; reserved: number; actual: number | null } | undefined;
   }
 
-  reserve(project: string, day: number, claim: string, plan: string, reserved: number, limit: number) {
+  reserve(input: {
+    project: string; day: number; claim: string; plan: string; thread: string; kind: string;
+    reserved: number; limit: number;
+  }) {
+    const { project, day, claim, plan, thread, kind, reserved, limit } = input;
     this.write(() => {
       if (this.read(project, claim)) throw new Error("Factory charge already claimed");
       const excess = this.state.raw.prepare("SELECT 1 FROM factory_launch_spend WHERE project = ? AND plan = ? AND actual > reserved LIMIT 1")
@@ -23,8 +27,22 @@ export class SqliteFactoryLaunchSpendStore {
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
       if (total > limit) throw new Error("Factory daily budget exceeded");
-      this.state.raw.prepare("INSERT INTO factory_launch_spend(project, claim, plan, day, reserved) VALUES (?, ?, ?, ?, ?)")
-        .run(project, claim, plan, day, reserved);
+      const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
+        .get(project, day, thread) as { turns: number; decisions: number } | undefined;
+      if (!prior) {
+        const count = this.state.raw.prepare("SELECT count(*) FROM factory_launch_threads WHERE project = ? AND day = ?")
+          .pluck().get(project, day) as number;
+        if (count >= 24) throw new Error("Factory daily thread limit reached");
+      }
+      const turns = (prior?.turns ?? 0) + Number(kind !== "decision");
+      const decisions = (prior?.decisions ?? 0) + Number(kind === "decision");
+      if (turns > 8) throw new Error("Factory daily turn limit reached for this thread");
+      if (decisions > 8) throw new Error("Factory daily decision limit reached for this thread");
+      this.state.raw.prepare(`INSERT INTO factory_launch_threads(project, day, thread, turns, decisions) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(project, day, thread) DO UPDATE SET turns = excluded.turns, decisions = excluded.decisions`)
+        .run(project, day, thread, turns, decisions);
+      this.state.raw.prepare(`INSERT INTO factory_launch_spend(project, claim, plan, thread, kind, day, reserved)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(project, claim, plan, thread, kind, day, reserved);
       this.state.raw.prepare(`INSERT INTO factory_launch_days(project, day, micros) VALUES (?, ?, ?)
         ON CONFLICT(project, day) DO UPDATE SET micros = excluded.micros`).run(project, day, total);
     });

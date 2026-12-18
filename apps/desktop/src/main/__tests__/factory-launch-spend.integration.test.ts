@@ -7,7 +7,36 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const projectKey = "directory:/workspace/orchard";
-const call = { projectKey, threadRef: "t1", planDigest: "provider-a", claimId: "review", maxUsd: 0.7 };
+const call = { projectKey, threadRef: "t1", planDigest: "provider-a", claimId: "review", maxUsd: 0.7, kind: "review" as const };
+
+it("counts even zero marginal cost turns, fallbacks and decisions across reopen", async () => {
+  const { dbPath, tempDir } = createTempStateDb("launch-allowance-");
+  let db = StateDb.open(dbPath);
+  const connect = () => factoryLaunchSpend(new SqliteFactoryLaunchSpendStore(db),
+    async () => ({ spendUsd: 2, planDigest: call.planDigest }), () => 0);
+  let ledger = connect();
+  const request = (n: number, kind: "investigation" | "review" | "repair" | "fallback" | "decision", worker = 0) =>
+    ledger.reserveSpend({ ...call, kind, threadRef: "t" + worker, claimId: [kind, worker, n].join("-"), maxUsd: 0 });
+  try {
+    for (let i = 0; i < 8; i++) {
+      const kind = (["investigation", "review", "repair", "fallback"] as const)[i % 4]!;
+      await request(i, kind);
+      await (await request(i, "decision"))(0);
+    }
+    for (let i = 1; i < 24; i++) await request(0, "review", i);
+    db.close();
+    db = StateDb.open(dbPath);
+    ledger = connect();
+    await expect(request(8, "fallback")).rejects.toThrow(/turn limit/);
+    await expect(request(8, "decision")).rejects.toThrow(/decision limit/);
+    await expect(request(0, "review", 24)).rejects.toThrow(/thread limit/);
+    await request(1, "review", 23);
+    expect(ledger.remaining(projectKey, 2)).toBe(2);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
 
 it("shares a single launch budget across workers, restarts and duplicate deliveries", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -31,7 +60,7 @@ it("shares a single launch budget across workers, restarts and duplicate deliver
     first = open();
     await expect(first.reserveSpend(call)).rejects.toThrow(/claimed/);
     const result = await measureSqliteWrites(async () => {
-      const settle = await first.reserveSpend({ ...call, claimId: "risk", maxUsd: 0.3 });
+      const settle = await first.reserveSpend({ ...call, claimId: "risk", maxUsd: 0.3, kind: "decision" });
       await settle(0.08);
       await settle(0.08);
       await expect(settle(0)).rejects.toThrow(/Conflicting/);
