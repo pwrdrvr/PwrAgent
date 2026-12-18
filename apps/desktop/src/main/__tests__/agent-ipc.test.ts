@@ -485,7 +485,7 @@ vi.mock("electron", () => ({
 // shared `send` mock above.
 vi.mock("../shell/window-channels", () => ({
   federationTargetForChannelSubscriber: (webContents: { id: number }) =>
-    channelSubscriberTargets.get(webContents.id),
+    channelSubscriberTargets.get(webContents?.id),
   isLocalMainWindowWebContents: (webContents: { id: number } | undefined) =>
     Boolean(webContents && localMainWindowIds.has(webContents.id) && !channelSubscriberTargets.has(webContents.id)),
   subscribersForChannel: () => channelSubscribers.map((contents) => Object.assign(contents, { isDestroyed: () => false })),
@@ -843,7 +843,8 @@ describe("agent ipc", () => {
       federationTarget,
       sourceThreadId: "thread-1",
     });
-    await handlers.get(AGENT_START_TURN_CHANNEL)?.({}, {
+    channelSubscriberTargets.set(22, federationTarget);
+    await handlers.get(AGENT_START_TURN_CHANNEL)?.({ sender: { id: 22 } }, {
       backend: "codex",
       federationTarget,
       threadId: "thread-1",
@@ -891,7 +892,7 @@ describe("agent ipc", () => {
       threadId: "thread-1",
       monitorId: "monitor-1",
     });
-    await handlers.get(AGENT_STEER_TURN_CHANNEL)?.({}, {
+    await handlers.get(AGENT_STEER_TURN_CHANNEL)?.({ sender: { id: 22 } }, {
       backend: "codex",
       federationTarget,
       threadId: "thread-1",
@@ -1023,6 +1024,7 @@ describe("agent ipc", () => {
       sourceThreadId: "thread-1",
     });
     expect(federationMock.remoteBackend.startTurn).toHaveBeenCalledWith({
+      mountCreatedThreads: false,
       backend: "codex",
       threadId: "thread-1",
       input: [{ type: "text", text: "Ship it" }],
@@ -1057,6 +1059,7 @@ describe("agent ipc", () => {
     });
     expect(registry.stopSubAgent).not.toHaveBeenCalled();
     expect(federationMock.remoteBackend.steerTurn).toHaveBeenCalledWith({
+      mountCreatedThreads: false,
       backend: "codex",
       threadId: "thread-1",
       expectedTurnId: "turn-1",

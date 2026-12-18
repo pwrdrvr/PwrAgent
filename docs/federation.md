@@ -437,12 +437,13 @@ project on the same instance inherits the caller's environment. Otherwise a
 cross-project `handoff_task` child has none. Each result has an `environment` field that
 names the environment and its setup outcome, including a failed setup.
 
-A thread an agent creates appears where the operator asked for it. The owner
-keeps, in memory, the authenticated sender of each peer's start or steer, per
-turn; a queued input joins the turn its queue entry starts. When a turn calls
-`create_instance_thread` or `handoff_task`, the owner asks each of those
-viewers to mount the new thread with `mountRemoteChild`, unless the thread
-lives on that viewer or the viewer already mounted it as its grouping root.
+A remote viewer's composer sends starts and steers to the instance whose
+inventory the window displays. These requests opt out of mounting launches
+in the sending machine's main window. Both peers must support the opt-out.
+For other federated starts and steers the owner remembers the authenticated
+sender per turn, including input admitted from the queue. An ungrouped
+launch can be mounted on those senders. A grouped launch stays with its
+parent owner, including when the parent needs a mount for a cross-owner child.
 Input sent from another instance's thread counts as that instance's input.
 Turns started on the owner itself, by its operator, an automation or
 messaging, mount nothing elsewhere. The mount is best effort and never fails

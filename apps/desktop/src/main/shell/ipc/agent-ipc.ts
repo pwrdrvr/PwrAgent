@@ -666,7 +666,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_START_TURN_CHANNEL,
     async (
-      _event,
+      event,
       request: StartTurnRequest
     ): Promise<StartTurnResponse> => {
       logDebug("startTurn", {
@@ -686,7 +686,11 @@ export function registerAgentIpcHandlers(): void {
         ) {
           return await getDesktopFederationRuntime()
             .remoteBackend(request.federationTarget)
-            .startTurn(stripFederationTarget(request));
+            .startTurn({
+              ...stripFederationTarget(request),
+              ...(federationTargetForChannelSubscriber(event.sender)?.instanceId === request.federationTarget.instanceId
+                ? { mountCreatedThreads: false as const } : {}),
+            });
         }
         const submitted = await registry.submitTurn({
           ...request,
@@ -1233,7 +1237,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_STEER_TURN_CHANNEL,
     async (
-      _event,
+      event,
       request: SteerTurnRequest
     ): Promise<SteerTurnResponse> => {
       logDebug("steerTurn", {
@@ -1251,7 +1255,11 @@ export function registerAgentIpcHandlers(): void {
         ) {
           return await getDesktopFederationRuntime()
             .remoteBackend(request.federationTarget)
-            .steerTurn(stripFederationTarget(request));
+            .steerTurn({
+              ...stripFederationTarget(request),
+              ...(federationTargetForChannelSubscriber(event.sender)?.instanceId === request.federationTarget.instanceId
+                ? { mountCreatedThreads: false as const } : {}),
+            });
         }
         const { admitSteerTurn } = await import(
           "../../scheduled-actions/steer-turn-admission.js"
