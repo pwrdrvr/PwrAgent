@@ -362,6 +362,34 @@ describe("TranscriptActivity", () => {
     const claims = /^(?:Message sent to|Message queued for|Sending to)$/;
     const claim = () => screen.queryAllByText(claims).map(node => node.textContent);
 
+    it.each([
+      { withText: false, ok: true },
+      { withText: true, ok: true },
+      { withText: true, ok: false },
+    ])("uses the structured send receipt (text copy $withText, ok $ok)", ({ withText, ok }) => {
+      const receipt = { backend: "codex", threadId: "worker", turnId: "turn" };
+      const entry = buildLiveActivityEntry({
+        id: "send",
+        details: buildLiveToolDetails({
+          id: "send",
+          type: "mcpToolCall",
+          server: "apps",
+          tool: "send_message_to_thread",
+          status: "completed",
+          arguments: { backend: "codex", threadId: "worker", prompt: 'Manifest: [{"slug":"example"}]' },
+          result: {
+            structuredContent: { ...receipt, ok },
+            content: withText ? [{ type: "text", text: JSON.stringify(receipt) }] : [],
+          },
+        }),
+      });
+
+      render(<TranscriptActivity entry={entry} />);
+
+      expect(claim()).toEqual(ok ? ["Message sent to"] : []);
+      expect(screen.queryByLabelText("Invocation") === null).toBe(ok);
+    });
+
     // The header claims only what the tool result proves: delivery after a
     // start or steer, admission after a queue, nothing yet while it runs, and
     // nothing in the thread row for a refusal (the raw output shows instead).

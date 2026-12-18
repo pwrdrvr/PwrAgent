@@ -262,7 +262,7 @@ export function describePullRequestWatchTool(
 ): PullRequestWatchToolPresentation | undefined {
   const command = detail.command;
   if (!command || !isPullRequestWatchToolDetail(detail)) return undefined;
-  const output = parseJsonPayload(command.output);
+  const output = parseToolResult(command.output);
   if (!output) return undefined;
   const data = readRecord(output.data) ?? output;
   const args = parseJsonPayload(command.displayCommand.split("\n").slice(1).join("\n"));
@@ -461,7 +461,7 @@ function buildThreadToolPresentation(
   const tool = name?.endsWith("read_thread") ? "read_thread"
     : name?.endsWith("steer_thread") ? "steer_thread" : "send_message_to_thread";
   const args = parseJsonPayload(command.displayCommand);
-  const output = parseJsonPayload(command.output);
+  const output = parseToolResult(command.output);
   const result = readRecord(output?.read) ?? output;
   // A send still running keeps this row, so it does not flip from a raw
   // command to a thread chip when it lands; it claims no delivery yet.
@@ -545,6 +545,16 @@ function resolveThreadToolLink(
   threadLinkSource?: ThreadLinkSource,
 ): ResolvedThreadLink | undefined {
   return value ? resolveThreadHref(value, threadLinks, threadLinkSource) : undefined;
+}
+
+function parseToolResult(output: string | undefined): Record<string, unknown> | undefined {
+  // formatMcpToolOutput separates the pretty-printed receipt from additional
+  // content blocks with a blank line. Those blocks can repeat the receipt.
+  if (output?.startsWith("Structured result\n")) {
+    const end = output.indexOf("\n\n");
+    if (end >= 0) return parseJsonPayload(output.slice(0, end));
+  }
+  return parseJsonPayload(output);
 }
 
 function parseJsonPayload(value: string | undefined): Record<string, unknown> | undefined {
