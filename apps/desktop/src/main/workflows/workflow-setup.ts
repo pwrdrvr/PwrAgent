@@ -5,6 +5,7 @@ import {
   effectiveSetup, workflowForgeEvents, workflowForgeInputType, workflowForgeStockEvents,
   type WorkflowBinding, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
+import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
@@ -101,18 +102,40 @@ export function configureWorkflow(
   const saved = store.setup.read(actor, slug, version);
   // Old profiles have no Agent or project selection. Seed editable values on
   // first setup only. Neither reading TOML nor resetting a setup arms a trigger.
-  if (!saved.revision && legacy?.workflowSlug === slug
-    && graph.nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
-    const { thresholds, verificationPolicy, modelPlan } = legacy;
-    const imported = { ...thresholds, highRiskPathPatterns: thresholds.highRiskPathPatterns.join("\n"),
-      verificationPolicy, classifier: modelPlan.classifier, judge: modelPlan.judge };
-    saved.values = Object.fromEntries(Object.entries(imported).filter(([key]) => Object.hasOwn(schema, key)));
+  let source: WorkflowPreview["legacy"];
+  if (!saved.revision && graph.nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
+    const invalid: string[] = [];
+    if (legacy?.workflowSlug === slug) {
+      const { thresholds, verificationPolicy, modelPlan } = legacy;
+      const imported = { ...thresholds, highRiskPathPatterns: thresholds.highRiskPathPatterns.join("\n"),
+        verificationPolicy, classifier: modelPlan.classifier, judge: modelPlan.judge };
+      for (const [key, value] of Object.entries(imported)) {
+        const field = schema[key];
+        if (!field) continue;
+        try {
+          effectiveSetup({ [key]: field }, { [key]: value });
+          checkWorkflowData(value);
+          saved.values[key] = value;
+        } catch {
+          // Never silently truncate a protection rule or block access to Reset.
+          invalid.push(key);
+        }
+      }
+    }
+    // TOML can reload independently of the workflow revision. Include an
+    // empty import so a newly matching legacy rule also invalidates preview.
+    source = { invalid, revision: createHash("sha256").update(JSON.stringify([saved.values, invalid])).digest("hex") };
+  }
+  if (args.legacyRevision !== undefined && args.legacyRevision !== source?.revision) {
+    throw new Error("Git Settings changed. Preview the workflow again before saving.");
   }
   const latestVersion = store.versions(slug)[0];
   const { action } = args;
   const describe = (state: typeof saved): WorkflowPreview => {
     const result = effectiveSetup(schema, state.values);
-    return { ...state, scope: "agent", schema, ...result, valid: !result.missing.length, availability, latestVersion };
+    const pending = !state.revision && source;
+    return { ...state, scope: "agent", schema, ...result, valid: !result.missing.length && !(pending && pending.invalid.length),
+      ...(pending && { legacy: pending }), availability, latestVersion };
   };
   if (action === "read") return describe(saved);
   workflowCheck(args.revision === saved.revision, "setup conflict. Refresh before saving.");
@@ -156,6 +179,13 @@ export function configureWorkflow(
     }
     const values = workflowObject(args.values ?? {}, Object.keys(schema));
     checkWorkflowData(values);
+    if (source) {
+      const unresolved = source.invalid.filter(key => !Object.hasOwn(values, key) && !Object.hasOwn(next.values, key));
+      if (unresolved.length) {
+        throw new Error("Edit or reset incompatible Git Settings before saving. " + unresolved.map(key => schema[key]!.label).join(", "));
+      }
+      source.invalid = [];
+    }
     for (const [key, value] of Object.entries(values)) {
       if (value === null) delete next.values[key];
       else next.values[key] = value;

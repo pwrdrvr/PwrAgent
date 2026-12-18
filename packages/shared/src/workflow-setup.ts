@@ -79,6 +79,8 @@ export type WorkflowPreview = WorkflowSetup & {
   priorBinding?: boolean;
   priorForge?: WorkflowForgeBinding;
   priorForgeValues?: WorkflowValues;
+  /** Uncommitted Git Settings import. Pass its revision back on the first save. */
+  legacy?: { revision: string; invalid: string[] };
   availability: {
     schedule: boolean;
     turn_completed: boolean;

@@ -2,6 +2,7 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { DEFAULT_MERGE_CONFLICT_WORKFLOW } from "@pwragent/shared/contracts/settings";
 import type { WorkflowDesktopRequest, WorkflowForgeBinding } from "@pwragent/shared/workflow-setup";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { workflowTools } from "../agent-tools/pwragent-workflow-graph-agent-tools";
@@ -257,6 +258,44 @@ it.each(["workflow_validate", "workflow_upsert"])("allows every stock setup fiel
     expect(Object.keys(field).filter(key => !Object.hasOwn(fields, key))).toEqual([]);
   }
   expect(fields.format).toEqual({ type: "string", enum: ["prompt", "selector"] });
+});
+
+it.each(["changed", "oversized"])("requires explicit review of %s legacy inputs before binding", scenario => {
+  const { dbPath, tempDir } = createTempStateDb("legacy-review-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const legacy = structuredClone(DEFAULT_MERGE_CONFLICT_WORKFLOW);
+  const binding = { ...only, event: "merge-conflict", input: {} };
+  const configure = (action: string, args: Record<string, unknown> = {}) =>
+    configureWorkflow(store, { ...actor, turnId: "edit" },
+      { slug: conflictGraph.slug, version: 1, revision: 0, action, binding, ...args },
+      { forge: true, turn_completed: false, schedule: false, scriptPins: true }, vi.fn(), legacy);
+  try {
+    legacy.thresholds.maxCostUsd = 2;
+    if (scenario === "changed") {
+      const preview = configure("preview");
+      expect(preview.effective.maxCostUsd).toBe(2);
+      legacy.thresholds.maxCostUsd = 10;
+      expect(() => configure("bind", { legacyRevision: preview.legacy?.revision })).toThrow(/Git Settings changed/);
+      expect(configure("read")).toMatchObject({ revision: 0, effective: { maxCostUsd: 10 } });
+    } else {
+      legacy.thresholds.highRiskPathPatterns = Array.from({ length: 64 }, (_, i) => i + "/" + "a".repeat(80));
+      expect(configure("read")).toMatchObject({ valid: false, legacy: { invalid: ["highRiskPathPatterns"] } });
+      for (const action of ["preview", "bind"]) {
+        expect(() => configure(action)).toThrow(/High-risk paths/);
+      }
+    }
+    expect(store.setup.matchForge("merge-conflict", "/repo")).toBeFalsy();
+    const values = { highRiskPathPatterns: null };
+    const preview = configure("preview", { values });
+    expect(preview.valid).toBe(true);
+    const saved = configure("bind", { values, legacyRevision: preview.legacy?.revision });
+    expect(saved.effective).toEqual(preview.effective);
+    expect(saved.revision).toBe(1);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
 });
 
 it("refuses a copied resolver upgrade that drops the bound migration requirement", async () => {

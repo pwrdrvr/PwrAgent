@@ -207,6 +207,8 @@ export async function withConflictWorktree<T>(
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-conflict-"));
   const ownerGit = (args: string[]) => git(cwd, ...args);
   let verified = false;
+  let checking: Promise<void> | undefined;
+  let retainCheckout = false;
   function cleanupFailure(stage: string, error: unknown) {
     if (!verified) throw error;
     getMainLogger("pwragent:workflows").warn("Verified rebase needs checkout cleanup", {
@@ -253,7 +255,10 @@ export async function withConflictWorktree<T>(
           const newHeadSha = await verifyHead(worktreePath, baseSha);
           if (newHeadSha !== inspected) throw new Error("The resolution has not been inspected at this commit.");
           if (input.requireDatabaseMigrationCheck) {
-            await checkDatabaseMigration(worktreePath, newHeadSha, baseSha, signal);
+            signal.throwIfAborted();
+            checking = checkDatabaseMigration(worktreePath, newHeadSha, baseSha, signal);
+            await checking;
+            signal.throwIfAborted();
             if (await verifyHead(worktreePath, baseSha) !== newHeadSha) {
               throw new DatabaseMigrationError("changed");
             }
@@ -280,10 +285,19 @@ export async function withConflictWorktree<T>(
         },
       });
     } finally {
-      await removeManagedWorktree({ worktreePath, git: ownerGit, force: true })
-        .catch(error => cleanupFailure("worktree", error));
+      // The engine can return on cancellation or step expiry while the
+      // verifier's process group is still draining in this checkout.
+      await checking?.catch(error => {
+        retainCheckout = error instanceof DatabaseMigrationError && error.reason === "cleanup";
+      });
+      if (retainCheckout) {
+        getMainLogger("pwragent:workflows").warn("Migration checker shutdown unconfirmed", { root, prKey: input.prKey });
+      } else {
+        await removeManagedWorktree({ worktreePath, git: ownerGit, force: true })
+          .catch(error => cleanupFailure("worktree", error));
+      }
     }
   } finally {
-    await rm(root, { recursive: true, force: true }).catch(error => cleanupFailure("directory", error));
+    if (!retainCheckout) await rm(root, { recursive: true, force: true }).catch(error => cleanupFailure("directory", error));
   }
 }

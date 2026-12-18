@@ -46,9 +46,10 @@ const operations = {
   workflow_versions: ["List published graph version numbers, newest first.", { slug }, ["slug"]],
   workflow_setup: ["Read schema, revision, trigger availability and effective Agent setup. Supply revision from read for other actions. Preview and validate never write. Patch values by key (null clears), reset clears setup and binding. Bind one trigger with {kind:'schedule',schedule:{kind:'interval',every:5,unit:'minutes'},enabled:true,input:{}} or {kind:'turn_completed',turnId,enabled,input} for one local completion. Disable with enabled:false. Use only opaque references, never credentials. "
     + "Preview then bind {kind:'forge',enabled:true,event:'pr-review',scope:'only',projects:['/repo'],input:{}} as a Full Access Agent. Events: merge-conflict, ci-failure, pr-review, pr-merged. Use exact project paths. One profile default per event (all with [] or except with paths). Only overrides it for listed projects. Forge supplies declared number, prKey, url, headSha, baseRefName, baseSha, project, branch, kind, commentId and continuation inputs. Provide remaining inputs. Bind latestVersion with values to replace priorForge. Stock graphs bind directly, use workflow_copy to edit. "
+    + "For imported Git settings, pass preview.legacy.revision as legacyRevision when binding. Replace or reset invalid keys before preview. "
     + "The linked Agent needs the corresponding prompt and routing tool grants. Inspect prompts with prompt_template_list, prompt_template_get and prompt_template_preview. Use routing_rule_list for rules and stockSelectors, then routing_rule_test to preview routing.", {
     slug, version, action: { type: "string", enum: ["read", "preview", "validate", "patch", "reset", "bind"] },
-    revision: { type: "integer", minimum: 0 }, values: data, binding: data,
+    revision: { type: "integer", minimum: 0 }, legacyRevision: { type: "string" }, values: data, binding: data,
   }, ["slug", "version", "action"]],
   workflow_patch_node: ["Replace an existing node by ID against the specified version and publish its successor.", { slug, version, node }, ["slug", "version", "node"]],
   workflow_get: ["Read a graph version, default latest.", { slug, version }, ["slug"]],

@@ -426,10 +426,11 @@ export class WorkflowService {
       const admit = event.canAdmit;
       input = { ...input, canAdmit: async () => {
         await this.authorize(actor);
-        // A clean rebase can reach publication without ever rendering a prompt.
-        // Recheck the bound Agent's link even after the detached checkout exists.
+        if (!await admit() || this.stopped) return false;
+        // PR admission checks the owner, not the bound Agent. That Agent can
+        // lose its project while the owner awaits a lease or workspace check.
         const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
-        return roots.includes(event.context.project) && await admit() && !this.stopped && sameSelection(this.selected(event), match);
+        return roots.includes(event.context.project) && !this.stopped && sameSelection(this.selected(event), match);
       } };
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");

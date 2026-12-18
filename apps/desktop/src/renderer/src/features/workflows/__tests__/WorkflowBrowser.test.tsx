@@ -32,6 +32,7 @@ const button = (name: string) => screen.getByRole("button", { name });
 function fixture(options: {
   prior?: boolean | "paused" | "schedule";
   importedAttempts?: number;
+  invalidPaths?: boolean;
   custom?: { version: number; revision: number; event: "pr-review" | "ci-failure" };
   onOpenAgent?: () => void;
   runs?: boolean;
@@ -48,6 +49,7 @@ function fixture(options: {
   const bySlug = new Map<string, WorkflowPreview>();
   const initial: WorkflowPreview = {
     version: 1, revision: 0, schema, values: imported, ...effectiveSetup(schema, imported), valid: true,
+    ...(options.invalidPaths ? { legacy: { revision: "legacy-one", invalid: ["highRiskPathPatterns"] } } : {}),
     ...(options.prior === "schedule" ? { priorBinding: true, activeVersion: 1 } : options.prior ? {
       priorBinding: options.prior !== "paused", activeVersion: 1,
       priorForgeValues: { attempts: 0, resolveTemplate: "mine" },
@@ -182,6 +184,35 @@ it("warns before enabling a required but missing checker and invalidates the war
   chooseSelectOption(check, "Off");
   expect(screen.queryByText(/Push blocked/)).toBeNull();
   expect(button("Enable workflow").matches(":disabled")).toBe(true);
+});
+
+it("binds the reviewed Git Settings revision after correcting an incompatible import", async () => {
+  const request = fixture({ invalidPaths: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  await screen.findByLabelText("High-risk paths");
+  expect(screen.getByRole("alert").textContent).toContain("Git Settings");
+  fireEvent.click(button("Reset High-risk paths to default"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  await screen.findByRole("status");
+  fireEvent.click(button("Enable workflow"));
+  await screen.findByText("Agent setup · revision 1");
+  expect(request.mock.lastCall?.[0].args).toMatchObject({ action: "bind", legacyRevision: "legacy-one",
+    values: { highRiskPathPatterns: null } });
+});
+
+it("keeps an explicit Off visible even when the current default is Off", async () => {
+  fixture();
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const check = await screen.findByLabelText("Require database migration check");
+  chooseSelectOption(check, "On");
+  chooseSelectOption(check, "Off");
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  const preview = await screen.findByRole("status");
+  expect(within(preview).getByText("Require database migration check · Off").closest("details")).toBeNull();
+  expect(within(preview).getByText("Maximum repair attempts · 3").closest("details")?.open).toBe(false);
 });
 
 it("preselects the project from the Forge shortcut but allows a deliberate change to all projects", async () => {

@@ -1,18 +1,21 @@
-import { execFile } from "node:child_process";
 import { access, constants, lstat } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
+import { OwnedCommandCleanupError, runOwnedTextCommand } from "../owned-text-command";
 import { resolveActiveProfileDir } from "../profile";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
+import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 
-const execute = promisify(execFile);
+const timeout = 120_000;
+const maxBuffer = 16_384;
 
 export class DatabaseMigrationError extends Error {
-  constructor(reason: "missing" | "failed" | "stale" | "changed") {
+  constructor(readonly reason: "missing" | "failed" | "stale" | "changed" | "cleanup") {
     const messages = {
       missing: "Install an executable checks/database-migration in the active profile.",
       failed: "The database-migration checker failed or returned invalid output.",
       stale: "The database-migration checker did not approve this commit.",
       changed: "The database-migration result belongs to a changed candidate.",
+      cleanup: "Could not confirm database-migration shutdown. The detached checkout was retained.",
     };
     super("Push blocked. " + messages[reason]);
   }
@@ -39,17 +42,33 @@ export async function checkDatabaseMigration(cwd: string, headSha: string, baseS
   const checker = await findDatabaseMigrationChecker();
   signal.throwIfAborted();
   if (!checker) throw new DatabaseMigrationError("missing");
+  const launch = {
+    command: checker, args: [headSha, baseSha],
+    env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+      GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1",
+    },
+  };
   let result: unknown;
   try {
-    const { stdout } = await execute(checker, [headSha, baseSha], {
-      cwd, signal, timeout: 120_000, maxBuffer: 16_384, windowsHide: true,
-      env: {
-        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
-        GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1",
-      },
-    });
-    result = JSON.parse(stdout);
-  } catch {
+    const job = process.platform === "win32" ? wrapCommandInWindowsJob({
+      ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
+    }) : undefined;
+    try {
+      const deadline = performance.now() + timeout;
+      const { stdout, stderr } = await runOwnedTextCommand({
+        jobName: "database-migration", launch: job ?? launch, windowsJob: job, cwd, signal, timeout, maxBuffer,
+      });
+      // Even if close beats a delayed timer, the approval has expired.
+      if (performance.now() >= deadline || Buffer.byteLength(stdout) > maxBuffer || Buffer.byteLength(stderr) > maxBuffer) {
+        throw new DatabaseMigrationError("failed");
+      }
+      result = JSON.parse(stdout);
+    } finally {
+      job?.cleanup();
+    }
+  } catch (error) {
+    if (error instanceof OwnedCommandCleanupError) throw new DatabaseMigrationError("cleanup");
     signal.throwIfAborted();
     // stderr, paths and database diagnostics are private to the verifier.
     throw new DatabaseMigrationError("failed");

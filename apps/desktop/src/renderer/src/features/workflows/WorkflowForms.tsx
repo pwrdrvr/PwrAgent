@@ -27,7 +27,7 @@ function PreviewValues({ preview }: { preview: WorkflowPreview }) {
   const defaults: ReactNode[] = [];
   for (const [key, value] of Object.entries(preview.effective)) {
     const field = preview.schema[key];
-    const list = value === field?.default ? defaults : overrides;
+    const list = Object.hasOwn(preview.values, key) ? overrides : defaults;
     list.push(<small key={key}>{field?.label ?? key} · {valueLabel(value)}</small>);
   }
   return <>
@@ -137,7 +137,10 @@ export function SetupForm({
         if (!event) throw new Error("Choose a Forge event.");
         trigger = { binding: { ...forgeBinding(graph, { ...binding, event }), enabled: !paused } };
       }
-      const result = await save({ action, revision: setup.revision, values: changes, ...trigger });
+      const source = action === "bind" ? currentPreview?.legacy ?? setup.legacy
+        : action === "patch" ? setup.legacy : undefined;
+      const result = await save({ action, revision: setup.revision, values: changes, ...trigger,
+        ...(source && { legacyRevision: source.revision }) });
       if (!result) return;
       if (action === "preview") setPreview(result);
       else clear();
@@ -210,6 +213,9 @@ export function SetupForm({
       return <div key={key} className="wf-field">
         <div><strong>{field.label}</strong> {field.required && "· Required"}
           {!edited && !inherited && !setup.revision && Object.hasOwn(setup.values, key) && <small>From Git Settings</small>}
+          {!edited && !inherited && setup.legacy?.invalid.includes(key) && <p role="alert">
+            The value from Git Settings doesn’t fit this field. Edit it or select Reset to use the workflow default.
+          </p>}
           {(field.min !== undefined || field.max !== undefined) && <small>
             {field.min !== undefined && field.max !== undefined ? field.min + "–" + field.max
               : field.min !== undefined ? field.min + " or more" : "Up to " + field.max}

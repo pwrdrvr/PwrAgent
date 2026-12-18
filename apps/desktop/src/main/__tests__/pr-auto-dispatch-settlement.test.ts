@@ -263,8 +263,9 @@ classifier = "none"
   service["workflows"] = workflows;
   const project = vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockReturnValue("/repo");
   const enabled = () => service["mergeConflictWorkflowEnabled"](identity);
-  const setup = (action: string, revision: number, binding?: object) => workflows.desktop({
-    operation: "workflow_setup", actor: identity, args: { action, revision, version: 1, slug: conflictGraph.slug, binding },
+  const setup = (action: string, revision: number, binding?: object, legacyRevision?: string) => workflows.desktop({
+    operation: "workflow_setup", actor: identity, args: { action, revision, version: 1, slug: conflictGraph.slug, binding,
+      ...(legacyRevision && { legacyRevision }) },
   });
   const binding = { kind: "forge", event: "merge-conflict", scope: "except", projects: ["/excluded"], enabled: true, input: {} };
   try {
@@ -274,7 +275,12 @@ classifier = "none"
       revision: 0, effective: { lowRiskMaxFiles: 7, highRiskPathPatterns: "db/**\nschema/**", verificationPolicy: "always",
         maxCostUsd: 2, classifier: "none" },
     });
-    await setup("bind", 0, binding);
+    const preview = await setup("preview", 0, binding) as { legacy?: { revision: string } };
+    legacy.verificationPolicy = "never";
+    await expect(setup("bind", 0, binding, preview.legacy?.revision)).rejects.toThrow(/Git Settings changed/);
+    expect(enabled()).toBe(false);
+    legacy.verificationPolicy = "always";
+    await setup("bind", 0, binding, preview.legacy?.revision);
     legacy.thresholds.maxCostUsd = 10;
     await expect(setup("read", 1)).resolves.toMatchObject({ effective: { maxCostUsd: 2 } });
     expect(enabled()).toBe(true);

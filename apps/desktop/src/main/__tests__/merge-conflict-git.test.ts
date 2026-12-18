@@ -20,11 +20,13 @@ import { conflictGraph } from "../workflows/merge-conflict-graph";
 import { withConflictWorkerSlot, WorkflowService } from "../workflows/workflow-service";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { withConflictWorktree } from "../workflows/merge-conflict-git";
+import { checkDatabaseMigration } from "../workflows/database-migration-check";
 import { isolateProcessGitEnvironment, runIsolatedGit } from "./helpers/isolated-git";
 
 async function git(cwd: string, ...args: string[]) {
@@ -404,7 +406,7 @@ function conflictDelivery(input: Awaited<ReturnType<typeof fixture>>["input"]): 
   };
 }
 
-it("cannot publish a clean replay if the Agent loses the project during the final remote probe", async () => {
+it.each(["remote probe", "PR admission"])("cannot publish a clean replay if the Agent loses the project during the final %s", async phase => {
   const { cwd, remote, input, worktrees } = await fixture(false);
   const { dbPath, tempDir } = createTempStateDb("project-revocation-");
   const db = StateDb.open(dbPath);
@@ -412,9 +414,14 @@ it("cannot publish a clean replay if the Agent loses the project during the fina
   const event = conflictDelivery(input);
   const commands = vi.spyOn(executable, "runGitCommand");
   const probes = () => commands.mock.calls.filter(([, args]) => args[0] === "ls-remote").length;
-  const admit = vi.fn(event.canAdmit);
+  let unlinked = false;
+  const admit = vi.fn(async () => {
+    if (probes() >= 2) unlinked = true;
+    return true;
+  });
   const roots = vi.fn(async (_backend: string, id: string) =>
-    id === event.match.actor.threadId && probes() >= 2 ? ["/other"] : [event.context.project]);
+    id === event.match.actor.threadId && (phase === "remote probe" ? probes() >= 2 : unlinked)
+      ? ["/other"] : [event.context.project]);
   const host = {
     resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
@@ -428,8 +435,8 @@ it("cannot publish a clean replay if the Agent loses the project during the fina
       DEFAULT_MERGE_CONFLICT_WORKFLOW, { ...event, canAdmit: admit });
     await expect(result).rejects.toThrow(/No verified push/);
     expect(probes()).toBe(2);
-    // One link read per admission, including the denial before the last PR check.
-    expect(roots).toHaveBeenCalledTimes(admit.mock.calls.length + 1);
+    // One fresh link read after each successful PR admission.
+    expect(roots).toHaveBeenCalledTimes(admit.mock.calls.length);
     expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
     expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
     expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
@@ -493,6 +500,60 @@ async function migrationChecker(root: string) {
   await mkdir(directory, { recursive: true });
   return (body: string) => writeFile(path.join(directory, "database-migration"), "#!/bin/sh\nset -eu\n" + body, { mode: 0o700 });
 }
+
+it.skipIf(process.platform === "win32")("rejects a valid approval that closes after the checker deadline", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-timeout-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const install = await migrationChecker(root);
+  await install(`printf '{"name":"database-migration","passed":true,"headSha":"%s"}' "$1"
+touch expired`);
+  // A delayed event loop may deliver close before the overdue timeout callback.
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => existsSync(path.join(root, "expired")) ? 120_001 : 0);
+  try {
+    await expect(checkDatabaseMigration(root, "a".repeat(40), "b".repeat(40), allowed.signal))
+      .rejects.toThrow(/database-migration/);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.skipIf(process.platform === "win32").each(["cancel", "timeout"])(
+  "joins the checker and its child before checkout removal on %s", async reason => {
+    const { input, cwd, remote, worktrees } = await fixture(false);
+    const install = await migrationChecker(path.dirname(cwd));
+    const marker = path.join(resolveActiveProfileDir(), "checks", "database-migration");
+    await install(`
+trap 'exit 0' TERM
+(
+  trap 'if [ -f "$PWD/shared" ]; then touch "$0.drained"; fi; exit 0' TERM
+  touch "$0.ready"
+  while [ -f "$0" ] && [ ! -f "$0.stop" ]; do sleep 0.05; done
+) &
+wait
+`);
+    const controller = new AbortController();
+    const publish = vi.fn();
+    let result: Promise<unknown> | undefined;
+    try {
+      await withConflictWorktree({ ...input, requireDatabaseMigrationCheck: true }, async tree => {
+        await tree.inspect();
+        result = tree.push({ ...allowed, signal: controller.signal, onPublishing: publish }).catch(error => error);
+        await vi.waitFor(() => readFile(marker + ".ready"));
+        // The engine can finish the step before the pending action settles.
+        controller.abort(reason);
+      });
+      expect(await result).toBe(reason);
+      await expect(readFile(marker + ".drained")).resolves.toBeDefined();
+      expect(publish).not.toHaveBeenCalled();
+      expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+      expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
+    } finally {
+      controller.abort();
+      await writeFile(marker + ".stop", "");
+      await result;
+    }
+  },
+);
 
 // A local executable stands in for the operator's migration verifier. The
 // graph, both resolver responses and the script are deliberately untrusted.
