@@ -1449,6 +1449,12 @@ export function desktopSettingsPatchToEdits(
       patch.experimental.codexAgentToolsMcp,
     );
   }
+  if (patch.experimental?.codexAgentToolsNativeIpc !== undefined) {
+    set(
+      ["experimental", "codex_agent_tools_native_ipc"],
+      patch.experimental.codexAgentToolsNativeIpc,
+    );
+  }
   if (patch.experimental?.researchEnabled !== undefined) {
     set(["experimental", "research_enabled"], patch.experimental.researchEnabled);
   }

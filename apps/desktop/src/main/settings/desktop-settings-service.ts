@@ -1,4 +1,5 @@
 import { eligibleEmbeddingKey, embeddingConfigurationId, resolveEmbeddingSettings } from "../embeddings/embedding-config";
+import { codexAgentToolsNativeIpcSupported } from "../agent-tools/codex-agent-tool-ipc-support";
 import { randomBytes } from "node:crypto";
 import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import {
@@ -867,6 +868,7 @@ export class DesktopSettingsService {
   private readonly configPath: string;
   private readonly configStore: DesktopConfigStore;
   private readonly configWriteListeners = new Set<() => void>();
+  private pinnedCodexAgentToolsNativeIpc?: boolean;
   /** Serializes read-modify-write updates of the forge tool rules list. */
   private forgeAgentToolRuleWrites: Promise<unknown> = Promise.resolve();
   private readonly now: () => number;
@@ -1590,6 +1592,13 @@ export class DesktopSettingsService {
           config.experimental?.codexAgentToolsMcp,
           false,
         ),
+        codexAgentToolsNativeIpc: {
+          ...this.resolveConfigBoolean(config.experimental?.codexAgentToolsNativeIpc, false),
+          supported: codexAgentToolsNativeIpcSupported(),
+          ...(this.pinnedCodexAgentToolsNativeIpc === undefined
+            ? {}
+            : { active: this.pinnedCodexAgentToolsNativeIpc }),
+        },
         researchEnabled: this.resolveConfigBoolean(
           config.experimental?.researchEnabled,
           false,
@@ -3002,6 +3011,15 @@ export class DesktopSettingsService {
 
   resolveCodexAgentToolsMcp(): boolean {
     return this.readExperimentalConfig().codexAgentToolsMcp === true;
+  }
+
+  /**
+   * The owner reads the native IPC opt-in once and keeps it for its lifetime.
+   * Later saves are reported against this value until the owner restarts.
+   */
+  pinCodexAgentToolsNativeIpc(): boolean {
+    this.pinnedCodexAgentToolsNativeIpc ??= this.readExperimentalConfig().codexAgentToolsNativeIpc === true;
+    return this.pinnedCodexAgentToolsNativeIpc;
   }
 
   /** Research is for every local backend and defaults off. */

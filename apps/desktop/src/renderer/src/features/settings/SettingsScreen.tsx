@@ -1497,6 +1497,11 @@ function SettingsSectionBody(props: {
             experimental: { codexAgentToolsMcp: enabled },
           });
         }}
+        onCodexAgentToolsNativeIpcChange={async (enabled: boolean) => {
+          await props.settings.writeConfig({
+            experimental: { codexAgentToolsNativeIpc: enabled },
+          });
+        }}
         onResearchEnabledChange={async (enabled: boolean) => {
           await props.settings.writeConfig({ experimental: { researchEnabled: enabled } });
         }}
