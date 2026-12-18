@@ -50,7 +50,7 @@ export interface FactoryLaunchInput {
 }
 
 export type FactoryLaunchResult =
-  | { status: "running"; turnId?: string; detail?: string }
+  | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
   | { status: "blocked"; reason: string }
   | {
     status: "completed";
@@ -175,8 +175,9 @@ function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, 
 }
 
 function append(run: FactoryWorkflowRun, step: FactoryWorkflowStep, event: FactoryWorkflowLogEntry["event"],
-  headOid: string, at: number, detail?: string): FactoryWorkflowRun {
-  const entry = { stepId: step.id, stepLabel: step.label.slice(0, 80), event, headOid, at, ...(detail ? { detail } : {}) };
+  headOid: string, at: number, detail?: string, attempt?: FactoryWorkflowLogEntry["attempt"]): FactoryWorkflowRun {
+  const entry = { stepId: step.id, stepLabel: step.label.slice(0, 80), event, headOid, at,
+    ...(detail ? { detail } : {}), ...(attempt ? { attempt } : {}) };
   return { ...run, log: [...(run.log ?? []), entry].slice(-24), updatedAt: at };
 }
 
@@ -192,7 +193,8 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
   const { step, headOid, baseOid, policyKey } = input;
   if (result.status === "running") {
     if (!result.turnId || run.running?.turnId === result.turnId) return;
-    return append({ ...run, running: { ...run.running!, turnId: result.turnId } }, step, "note", headOid, at, result.detail);
+    return append({ ...run, running: { ...run.running!, turnId: result.turnId } }, step, "note", headOid, at,
+      result.detail, result.attempt);
   }
   const stopped = { ...run, running: undefined };
   if (result.status === "completed") {

@@ -6,6 +6,21 @@ import { stageTurnLink } from "../factory-stage-link";
 
 const reference = "pwragent://thread/one?backend=codex";
 
+it("opens the exact managed review when the turn has no ordinary message", async () => {
+  const id = "managed-review:independent:result";
+  const link = await stageTurnLink(async () => ({
+    threadId: "one", backend: "codex", fetchedAt: 1,
+    replay: {
+      messages: [], entries: [
+        { type: "review", id: "other", review: "", turn: { id: "earlier" } },
+        { type: "review", id, review: "Check rounding", turn: { id: "independent" } },
+      ],
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+    },
+  }), reference, "independent", () => true);
+  expect(link).toBe(reference + "&messageId=" + encodeURIComponent(id));
+});
+
 it("never inherits a cost guarantee across a role change, including a fallback change", () => {
   fc.assert(fc.property(fc.constantFrom(...(["decision", "investigation", "repair", "review", "fallback"] as const)), fc.nat(200), (role, bound) => {
     const automation = { ...resolveFactoryProjectAutomation(), jevMaxUsd: 0, turnMaxUsd: bound };

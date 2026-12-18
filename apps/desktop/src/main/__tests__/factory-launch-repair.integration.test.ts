@@ -92,7 +92,7 @@ it.each(["transient", "regression", "shared"] as const)(
       });
       const first = active();
       const record = await first.handle(event);
-      expect.assert(record);
+      if (!record) throw new Error("Missing recovery receipt");
       const reopened = active();
       await reopened.handle(event);
       expect(fetcher).toHaveBeenCalledTimes(cause === "shared" ? 0 : 1);

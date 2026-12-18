@@ -1,5 +1,7 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { journeyOwner } from "./helpers/factory-journey-owner";
 import { journeyRepository, journeySetup } from "./helpers/factory-journey-project";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -35,6 +37,7 @@ it("keeps local settings readable on partial inventory without admitting a codin
 });
 
 it.each(["publish", "stop"])("runs the saved project policy through signed linked branches and owner restart (%s)", async mode => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("launch-owner-");
   const topics = ["north", "south"];
   let db = StateDb.open(dbPath);
@@ -53,6 +56,15 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
       ? { loseResponse: "south" } : { exhausted: "south", failCheck: "north" });
     const { controls, events, pulls, observed } = fixture;
     runtime = fixture.start(db);
+    const totals = { commits: 0, rowsChanged: 0, statements: 0, walBytes: 0 };
+    const wake = async () => {
+      const { writes } = await measureSqliteWrites(() => runtime!.wake());
+      expect(writes.walSampleErrors).toBe(0);
+      totals.commits += writes.commits;
+      totals.rowsChanged += writes.rowsChanged;
+      totals.statements += writes.statements;
+      totals.walBytes += writes.walBytes;
+    };
     const restart = async () => {
       runtime!.dispose();
       setup!.dispose();
@@ -65,25 +77,44 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
       runtime = fixture.start(db);
     };
     await restart();
-    await runtime.wake();
+    await wake();
     controls.busy = false;
     setup.state.complete = false;
-    await runtime.wake();
+    await wake();
     setup.state.complete = true;
     setup.state.accountId = "different-account";
-    await runtime.wake();
+    await wake();
     expect(events).toEqual([]);
+    expect(totals.commits).toBe(0);
     setup.state.accountId = "test-account";
-    await runtime.wake();
+    await wake();
     expect(events.slice().sort()).toEqual(["north:investigate", "south:investigate"]);
     await restart();
-    for (let wake = 0; wake < 5; wake++) {
-      await runtime.wake();
+    for (let index = 0; index < 5; index++) {
+      await wake();
       if (pulls.size === 2 && observed.length === 1) await restart();
     }
+    expectSqliteWriteBudget({
+      scenario: "factory-launch-branches-" + mode, writes: totals,
+      note: mode === "publish"
+        ? "Two linked branches with three admissions each, signed repairs, verification and one lost publication reply."
+        : "One failed verification and one exhausted two-round review on two linked branches.",
+    });
     const history = (topic: string) => runtime!.store.get("codex", topic)!;
     expect(history("north").running).toBeUndefined();
     expect(history("south").running).toBeUndefined();
+    // A repair rechecks the investigation on the new commit. It must not erase
+    // the original turn, independent reviewer or earlier charged rounds.
+    for (const topic of topics) {
+      const attempts = history(topic).log?.flatMap(row => row.attempt ? [row.attempt] : []) ?? [];
+      const expected = mode === "stop" && topic === "south"
+        ? ["investigation", "review", "repair", "repair"] : ["investigation", "review", "repair"];
+      expect(attempts.map(attempt => attempt.role)).toEqual(expected);
+      expect(new Set(attempts.map(attempt => attempt.turnId)).size).toBe(expected.length);
+      for (const attempt of attempts) expect(attempt).toMatchObject({
+        model: "gpt-6.1-terra", reasoningEffort: "medium", reservedUsd: mode === "stop" ? 0 : 0.5,
+      });
+    }
     if (mode === "stop") {
       expect(history("north").failed?.stepId).toBe("verify");
       expect(history("south").failed).toMatchObject({ stepId: "review", reason: expect.stringContaining("2/2") });
@@ -114,5 +145,6 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
     setup?.dispose();
     db.close();
     removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
   }
 }, 90_000);

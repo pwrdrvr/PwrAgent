@@ -26,7 +26,7 @@ export async function stageTurnLink(
     });
     if (!active() || threadId !== ref.threadId || backend !== ref.backend) return;
     for (const entry of replay.entries) {
-      if (entry.type === "message" && entry.turn?.id === turnId && isThreadLinkId(entry.id)) {
+      if ((entry.type === "message" || entry.type === "review") && entry.turn?.id === turnId && isThreadLinkId(entry.id)) {
         return buildThreadUrl({ ...ref, instanceId, messageId: entry.id });
       }
     }

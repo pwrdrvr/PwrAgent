@@ -30,6 +30,10 @@ function running(attempt: LaunchAttempt): Result {
   const model = attempt.reasoningEffort ? `${attempt.model} (${attempt.reasoningEffort})` : attempt.model;
   return {
     status: "running", turnId: attempt.turnId,
+    attempt: {
+      turnId: attempt.turnId, role: attempt.role, model: attempt.model,
+      reasoningEffort: attempt.reasoningEffort, reservedUsd: attempt.maxUsd,
+    },
     detail: `${attempt.role} · ${model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
   };
 }

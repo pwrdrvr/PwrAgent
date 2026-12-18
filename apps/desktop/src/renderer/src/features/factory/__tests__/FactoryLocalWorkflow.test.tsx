@@ -334,6 +334,10 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
           commands: [{ command: "pnpm lint", exitCode: 0, outputDigest: "digest" }], signature: "sig", claimId: "claim",
         } },
       ],
+      log: [{
+        at: NOW, stepId: "investigate", stepLabel: "Investigate", event: "note", headOid: "a".repeat(40),
+        attempt: { role: "investigation", turnId: "original", model: "coder", reasoningEffort: "medium", reservedUsd: 0.3 },
+      }],
     };
     const advance = vi.fn();
     const drawer = () => (
@@ -344,6 +348,8 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     const view = render(drawer());
     expect(screen.getByText("pnpm lint")).toBeInTheDocument();
     expect(screen.getByText("Open turn review-turn")).toBeInTheDocument();
+    expect(screen.getByText("Open turn original")).toBeInTheDocument();
+    expect(screen.getByText(/coder.*medium.*Reserved.*0\.3/)).toBeInTheDocument();
     expect(screen.getByText(/coder .*Spend .*0.21/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Approve ready PR/ }));
     expect(advance.mock.calls).toEqual([[{ stepId: "open_pr", approval }]]);

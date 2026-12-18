@@ -67,6 +67,13 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
       ...(entry.headOid ? { headOid: entry.headOid } : {}),
       ...(entry.badge ? { badge: entry.badge.slice(0, 32) } : {}),
       ...(entry.detail ? { detail: entry.detail.slice(0, 160) } : {}),
+      ...(entry.attempt ? { attempt: {
+        role: entry.attempt.role,
+        turnId: entry.attempt.turnId,
+        model: entry.attempt.model,
+        reasoningEffort: entry.attempt.reasoningEffort,
+        reservedUsd: entry.attempt.reservedUsd,
+      } } : {}),
     })))
     : null;
   return {

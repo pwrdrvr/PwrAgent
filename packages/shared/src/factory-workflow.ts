@@ -249,6 +249,14 @@ export interface FactoryWorkflowResumedGate {
 }
 
 export interface FactoryWorkflowLogEntry {
+  /** Keep the admission separate from the step receipt, which a signed repair can replace. */
+  attempt?: {
+    role: "investigation" | "review" | "repair";
+    turnId: string;
+    model: string;
+    reasoningEffort?: string;
+    reservedUsd: number;
+  };
   at: number;
   stepId: string;
   stepLabel: string;

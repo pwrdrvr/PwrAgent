@@ -1,4 +1,6 @@
 {
+  "factory-launch-branches-stop": {"commits": 26, "note": "One failed verification and one exhausted two-round review on two linked branches.", "observedWalBytes": 193704, "rowsChanged": 40, "statements": 40},
+  "factory-launch-branches-publish": {"commits": 32, "note": "Two linked branches with three admissions each, signed repairs, verification and one lost publication reply.", "observedWalBytes": 329696, "rowsChanged": 44, "statements": 44},
   "factory-launch-landing": {"commits": 4, "note": "Record a PR Late publication, reserve one decision and retain an observation-only recommendation", "observedWalBytes": 70040, "rowsChanged": 6, "statements": 6},
   "factory-launch-denied": {"commits": 0, "note": "Read, paused, stale plan and exhausted launch budget", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-launch-spend": {"commits": 2, "note": "Reserve and settle a decision once across duplicate callbacks", "observedWalBytes": 20600, "rowsChanged": 5, "statements": 5},

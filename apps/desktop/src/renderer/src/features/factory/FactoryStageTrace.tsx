@@ -44,11 +44,25 @@ export function FactoryStageTrace({ reference, peerInstanceId, run, head, base, 
     <button type="button" className="factory-link-btn" disabled={reading} onClick={() => void open(id)}>Open turn {id}</button>
   );
   const labels = new Map(run.log?.map((entry) => [entry.stepId, entry.stepLabel]));
+  const attempts = run.log?.flatMap(({ attempt, headOid }) => attempt ? [{ ...attempt, headOid }] : []) ?? [];
   return (
     <div className="factory-stage-trace">
       <strong>Stage history · {run.workflowId}</strong>
       {run.running && <p>Running · {run.running.stepId} {run.running.turnId && turnLink(run.running.turnId)}</p>}
       {run.failed && <p>Held at {run.failed.stepId} · {run.failed.reason}</p>}
+      {attempts.length > 0 && (
+        <details>
+          <summary>Recent model attempts · {attempts.length}</summary>
+          <ol>
+            {attempts.map((attempt, index) => (
+              <li key={attempt.turnId + "-" + index}>
+                {attempt.role} · <code>{attempt.headOid?.slice(0, 10)}</code> · {turnLink(attempt.turnId)}
+                <p>{attempt.model}{attempt.reasoningEffort && " · " + attempt.reasoningEffort} · Reserved up to {money(attempt.reservedUsd)}</p>
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
       {run.done.map((step, index) => {
         const stale = head && head !== step.headOid ? "Head changed"
           : base && base !== step.baseOid ? "Base changed"
