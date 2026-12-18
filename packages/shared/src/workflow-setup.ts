@@ -182,7 +182,7 @@ export type WorkflowRunPreview = {
 };
 
 export type WorkflowDesktopRequest = {
-  operation: "workflow_receipt_check" | "workflow_event_endpoint" | "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
+  operation: "workflow_forge_routing" | "workflow_receipt_check" | "workflow_event_endpoint" | "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
     | "workflow_copy" | "workflow_upsert" | "workflow_patch_node" | "workflow_run_preview";
   actor?: { backend: AppServerBackendKind; threadId: string };

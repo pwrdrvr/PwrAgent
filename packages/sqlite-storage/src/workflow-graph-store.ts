@@ -582,6 +582,17 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
+  previousMigrationCheck(prKey: string, actor: Pick<WorkflowActor, "backend" | "threadId">, slug: string) {
+    // Bound the history scan to the same indexed window as the PR rail.
+    const row = this.state.raw.prepare(`SELECT json_extract(summary, '$.migrationCheck') AS evidence FROM (
+        SELECT scope, summary FROM workflow_graph_runs WHERE json_extract(summary, '$.prKey') = ?
+        ORDER BY seq DESC LIMIT 100
+      ) WHERE scope = ? AND json_extract(summary, '$.slug') = ?
+        AND json_extract(summary, '$.migrationCheck') IS NOT NULL LIMIT 1`)
+      .get(prKey, scope(actor), slug) as { evidence: string } | undefined;
+    if (row) return JSON.parse(row.evidence) as WorkflowSummary["migrationCheck"];
+  }
+
   hasRun(actor: WorkflowActor, id: string) {
     return !!this.state.raw.prepare("SELECT 1 FROM workflow_graph_runs WHERE id = ? AND scope = ?").get(id, scope(actor));
   }

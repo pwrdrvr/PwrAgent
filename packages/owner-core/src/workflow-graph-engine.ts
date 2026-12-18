@@ -93,6 +93,7 @@ export type WorkflowRun = WorkflowOriginReceipt & {
   id: string;
   actor: WorkflowActor;
   forge?: WorkflowForgeContext;
+  migrationCheck?: import("@pwragent/shared/forge-routing").MigrationEvidence;
   source?: "event" | "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
   setupRevision?: number;
   attempt?: number;
@@ -111,7 +112,7 @@ export type WorkflowRun = WorkflowOriginReceipt & {
   error?: string;
 };
 export type WorkflowSummary = WorkflowOriginReceipt & Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
-  & Pick<WorkflowRun, "attempt" | "retryFrom" | "failedStepRetry">
+  & Pick<WorkflowRun, "attempt" | "retryFrom" | "failedStepRetry" | "migrationCheck">
   & { slug: string; version: number; node: string; rootNode?: string; activeChild?: { slug: string; version: number; node: string; seq?: number } };
 
 export class StaleWorkflowCheckpoint extends Error {}
@@ -366,6 +367,7 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
     attempt: run.attempt, forgeProvider: run.forge?.repository.provider, forgeHost: run.forge?.repository.host,
     headSha: run.headSha, prOwner: run.prOwner, feedbackRevision: run.forge?.feedbackRevision,
     prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
+    ...(run.migrationCheck && { migrationCheck: run.migrationCheck }),
     failedStepRetry: run.source === "event" ? undefined : run.failedStepRetry, node: leaf.node,
     ...(run.frames.length > 1 && { rootNode: run.frames[0]!.node }),
     activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node, seq: leaf.step?.seq } : undefined };

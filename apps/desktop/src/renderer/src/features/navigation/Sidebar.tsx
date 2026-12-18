@@ -6504,8 +6504,11 @@ function SidebarContent(props: SidebarProps) {
         {forgeAutomationDialog ? (() => {
           const directory = props.directories.find((candidate) =>
             candidate.key === forgeAutomationDialog.directory.key) ?? forgeAutomationDialog.directory;
+          const desktopApi = getDesktopApi();
           return (
             <ForgeAutomationDialog
+              routing={props.onOpenWorkflows && desktopApi && directory.path && !directory.localAvailability
+                ? { desktopApi, project: directory.path } : undefined}
               automation={directory.forgeAutomation}
               listHeldWakeups={props.onListProjectHeldWakeups
                 ? () => props.onListProjectHeldWakeups!(directory)

@@ -5,7 +5,7 @@ import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
-import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
+import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import {
   applyThreadReactionMutation,
@@ -4415,6 +4415,31 @@ class DesktopAppServerService {
 
   async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
     if (!this.workflows) throw new Error("Workflows require an active profile.");
+    if (request.operation === "workflow_forge_routing") {
+      const attachments = new Map<string, Map<string, PrSummary>>();
+      return readForgeRouting(request.args, {
+        workflows: this.workflows,
+        index: this.primaryPrThreadsByKey,
+        registry: getDesktopBackendRegistry(),
+        store: this.getOverlayStore(),
+        polling: this.backgroundPrPollingEnabled,
+        autoFix: this.prAutoDispatchAllowed,
+        budgetPaused: this.prAutoDispatchBudgetPaused,
+        ready: !this.ownerNavigationActive || this.ownerNavigationDemandReady,
+        projectOf: thread => this.workflowProject(thread),
+        automation: project => getProjectForgeAutomationIndex().get("directory:" + project),
+        active: this.canUseAutomaticPrAttachment,
+        current: (key, owner) => {
+          const current = this.prStatusRegistry.get(key);
+          if (current) return current.pr;
+          if (!attachments.has(owner)) {
+            const prs = this.attachedPrsByThreadKey.get(owner)?.prs ?? [];
+            attachments.set(owner, new Map(prs.map(pr => [getPrStatusKey(this.prRepositoryAliases.canonicalize(pr)), pr])));
+          }
+          return attachments.get(owner)?.get(key);
+        },
+      });
+    }
     return this.workflows.desktop(request);
   }
 
@@ -12676,8 +12701,7 @@ class DesktopAppServerService {
       const automation = this.threadForgeAutomation(candidate);
       const kinds = pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled(candidate)
         ? ["merge-conflict" as const] : eventKinds;
-      return kinds.some((kind) => projectAllowsAutoFixKind(automation, kind))
-        && !(automation?.handsOff && findHandsOffMatch(automation, pr));
+      return allowsForgeRepair(automation, pr, kinds);
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
       prKey,
@@ -15698,7 +15722,7 @@ class DesktopAppServerService {
     const keys = this.primaryPrThreadsByKey.get(prKey);
     if (!keys?.size) return;
     const preferred = winner && buildThreadIdentityKey(winner.backend, winner.threadId);
-    for (const key of new Set([...(preferred ? [preferred] : []), ...keys])) {
+    for (const key of forgeObserverOrder(keys, preferred)) {
       const thread = parseThreadIdentityKey(key);
       if (!thread) continue;
       const allowed = () => {
@@ -15769,15 +15793,7 @@ class DesktopAppServerService {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : undefined;
         },
-        providerAutomationBlockedReason: (backend) => {
-          const policy = evaluateDesktopProviderAutomationPolicy({
-            provider: backend,
-            callerOrigin: "pr_auto_dispatch",
-          });
-          return policy.decision === "require_human_dispatch"
-            ? (policy.reason ?? `${backend} requires direct operator dispatch.`)
-            : undefined;
-        },
+        providerAutomationBlockedReason: forgeProviderBlock,
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),
         isPrAttached: ({ backend, threadId, prKey }) =>

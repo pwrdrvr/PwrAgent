@@ -1,3 +1,8 @@
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { measureSqliteWrites, readSqliteWriteMetrics, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import type { ForgeRoutingSummary } from "@pwragent/shared/forge-routing";
+import { DEFAULT_PROJECT_FORGE_AUTOMATION } from "@pwragent/shared/project-forge-automation";
+import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import * as settings from "../settings/desktop-settings-singleton";
 import { parseDesktopSettingsToml } from "../settings/desktop-config";
 import { WorkflowService } from "../workflows/workflow-service";
@@ -134,6 +139,7 @@ it("dispatches failing CI through the registered nested project without waking t
 });
 
 it.each([false, true])("prefers an enabled Forge binding without a second Auto-fix turn (enabled: %s)", async enabled => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { service, registry, coordinator, store, identity, pr } = await autoFixFixture();
   const project = "/selected";
   const agent = { backend: "codex" as const, threadId: "triage" };
@@ -152,11 +158,26 @@ it.each([false, true])("prefers an enabled Forge binding without a second Auto-f
   service["workflows"] = workflows;
   coordinator["options"].getCurrentPr = () => pr;
   const slug = "pr-ci-failure";
+  await store.setThreadAgent({ ...agent, agent: { name: "Triage" } });
+  await store.setThreadExecutionMode({ ...agent, executionMode: "full-access" });
   try {
     await workflows.desktop({ actor: agent, operation: "workflow_setup", args: {
       slug, action: "bind", version: 1, revision: 0,
       binding: { kind: "forge", event: "ci-failure", scope: "only", projects: [project], enabled, input: {} },
     } });
+    expect(readSqliteWriteMetrics()?.commits).toBeGreaterThan(0);
+    const { writes } = await measureSqliteWrites(async () => {
+      const summary = await service.workflow({ operation: "workflow_forge_routing", args: { project } });
+      expect(summary).toMatchObject({ project, routes: expect.arrayContaining([expect.objectContaining({
+        event: "ci-failure", action: enabled ? "workflow" : "thread",
+        thread: expect.objectContaining(identity),
+        ...(enabled && { workflow: expect.objectContaining({ actor: agent, name: "Triage", slug, version: 1 }) }),
+      })]) });
+    });
+    expectSqliteWriteBudget({ scenario: "workflow-forge-routing", note: "Read all four event routes for one project", writes });
+    expect(writes).toMatchObject({ preparedDmlAttempts: 0, walSampleErrors: 0, walCommits: 0 });
+    expect(wake).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
     await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
     const pending = await store.getThreadPrAutoDispatchPending(identity);
     await coordinator.sendPendingNow({ ...identity, fingerprint: pending!.pending.fingerprint });
@@ -279,6 +300,144 @@ it.each(["before refresh", "while refresh waits for the forge"])(
   },
 );
 
+it("uses the real cross-Agent election, exact paths and the oldest eligible attached PR thread", async () => {
+  const { service, registry, identity, store, prKey, pr, attachment } = await autoFixFixture();
+  const primary = { backend: "codex" as const, threadId: "primary" };
+  const other = { backend: "codex" as const, threadId: "other" };
+  const later = { ...identity, threadId: "later" };
+  let project = "/one/api";
+  const automation = getProjectForgeAutomationIndex();
+  vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockImplementation(() => project);
+  const original = service["workflows"];
+  const workflows = new WorkflowService(registry, vi.fn(), () => false, String);
+  service["workflows"] = workflows;
+  onTestFinished(() => {
+    automation.set("directory:/one/api", null);
+    workflows.stop();
+    service["workflows"] = original;
+  });
+  for (const actor of [primary, other]) {
+    await store.setThreadAgent({ ...actor, agent: { name: "Reviewer" } });
+    await store.setThreadExecutionMode({ ...actor, executionMode: "full-access" });
+  }
+  const copied = "custom-triage";
+  await workflows.desktop({ actor: other, operation: "workflow_copy", args: {
+    slug: "pr-ci-failure", version: 1, newSlug: copied, newId: copied,
+  } });
+  const bind = (actor: typeof primary, slug: string, event: string, scope: string, projects: string[]) =>
+    workflows.desktop({ actor, operation: "workflow_setup", args: { action: "bind", revision: 0, slug, version: 1,
+      binding: { kind: "forge", enabled: true, input: {}, event, scope, projects } } });
+  await bind(primary, "pr-ci-failure", "ci-failure", "except", ["/excluded/api"]);
+  await bind(other, copied, "ci-failure", "only", [project]);
+  await bind(primary, "pr-review-screen", "pr-review", "all", []);
+  await bind(other, "pr-merged-continuation", "pr-merged", "all", []);
+  await store.setThreadPrAutoDispatchEnabled({ ...later, enabled: true });
+  await store.syncThreadPrAutoDispatchCandidates({ ...later, prKeys: [prKey], now: Date.now() + 100 });
+  service["setThreadPrAttachment"](buildThreadIdentityKey(later.backend, later.threadId), {
+    backend: later.backend, primaryRepoKey: "github.com/fixture/project", prs: [pr],
+  });
+  const read = async () => {
+    const result = await service.workflow({ operation: "workflow_forge_routing", args: { project } }) as ForgeRoutingSummary;
+    return Object.fromEntries(result.routes.map(row => [row.event, row]));
+  };
+  // The Agent is in the authorization batch but has lost its primary PR
+  // attachment. A stale election row must never make it the repair owner.
+  await store.setThreadPrAutoDispatchEnabled({ ...other, enabled: true });
+  await store.syncThreadPrAutoDispatchCandidates({ ...other, prKeys: [prKey], now: 1 });
+  attachment.mockImplementation(async thread => thread.threadId !== other.threadId);
+  const scan = vi.spyOn(workflows["store"].setup, "forgeSelection");
+  const fileRead = vi.spyOn(workflows["store"], "read");
+  const list = vi.spyOn(workflows["store"], "list");
+  const threads = vi.spyOn(store, "readForgeThreads");
+  const snapshot = await read();
+  expect(scan).toHaveBeenCalledOnce();
+  expect(threads).toHaveBeenCalledOnce();
+  expect(list).not.toHaveBeenCalled();
+  // Three active setups plus the copied graph. Built-ins are owner constants.
+  expect(fileRead).toHaveBeenCalledTimes(4);
+  expect(snapshot["ci-failure"]).toMatchObject({
+    action: "workflow", overridesDefault: true, workflow: { actor: other, name: "Reviewer", slug: copied }, thread: identity,
+  });
+  expect(snapshot["pr-review"]).toMatchObject({ action: "workflow", workflow: { actor: primary } });
+  expect(snapshot["pr-merged"]).toMatchObject({ action: "workflow", workflow: { actor: other } });
+  expect(attachment).not.toHaveBeenCalled();
+  service["prStatusRegistry"].set(prKey, { pr: { ...pr, mergeState: "conflicting" }, fetchedAt: 1 });
+  expect((await read())["ci-failure"]).toMatchObject({ action: "thread", reason: expect.stringContaining("conflict") });
+  service["prStatusRegistry"].set(prKey, { pr, fetchedAt: 2 });
+  expect(service["forgeDelivery"](identity, pr, "ci-failure", async () => true)?.match)
+    .toMatchObject({ actor: other, slug: copied });
+  expect(await service["getPrAutoDispatchWinner"](pr, prKey)).toMatchObject(identity);
+  await store.setThreadExecutionMode({ ...other, executionMode: "default" });
+  const denied = (await read())["ci-failure"]!;
+  expect(denied.action).toBe("unavailable");
+  expect(denied.workflow).toBeUndefined();
+  expect(denied.thread).toBeUndefined();
+  await store.setThreadExecutionMode({ ...other, executionMode: "full-access" });
+  automation.set("directory:" + project, { ...DEFAULT_PROJECT_FORGE_AUTOMATION, paused: true });
+  expect(Object.values(await read()).map(row => row.action)).toEqual(["none", "none", "none", "none"]);
+  automation.set("directory:" + project, { ...DEFAULT_PROJECT_FORGE_AUTOMATION, autoFixCiFailures: false });
+  expect((await read())["ci-failure"]?.action).toBe("none");
+  automation.set("directory:" + project, null);
+  project = "/two/api";
+  expect((await read())["ci-failure"]).toMatchObject({ action: "workflow", workflow: { actor: primary } });
+  project = "/excluded/api";
+  await store.setThreadPrAutoDispatchEnabled({ ...identity, enabled: false });
+  expect((await read())["ci-failure"]).toMatchObject({ action: "thread", excluded: true, thread: later });
+  expect(await service["getPrAutoDispatchWinner"](pr, prKey)).toMatchObject(later);
+  service["prAutoDispatchBudgetPaused"] = true;
+  expect((await read())["ci-failure"]).toMatchObject({ action: "none", reason: expect.stringContaining("budget") });
+  service["prAutoDispatchBudgetPaused"] = false;
+  service["prAutoDispatchAllowed"] = false;
+  expect((await read())["ci-failure"]?.action).toBe("none");
+  expect((await read())["pr-review"]?.action).toBe("workflow");
+  service["backgroundPrPollingEnabled"] = false;
+  expect((await read())["pr-merged"]?.action).toBe("none");
+});
+
+it("checks the exact conflict binding and push prerequisites without invoking the checker or taking a lease", async () => {
+  const { service, registry, identity, store, prKey, pr } = await autoFixFixture();
+  const project = "/project";
+  const actor = { backend: "codex" as const, threadId: "resolver" };
+  const target = { slug: conflictGraph.slug, version: conflictGraph.version };
+  const original = service["workflows"];
+  const workflows = new WorkflowService(registry, vi.fn(), () => false, String);
+  service["workflows"] = workflows;
+  onTestFinished(() => {
+    workflows.stop();
+    service["workflows"] = original;
+  });
+  vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockReturnValue(project);
+  vi.spyOn(registry, "getCachedThreadSummary").mockImplementation(({ threadId }) => ({
+    ...codexThread({ id: threadId }), projectKey: project, source: "codex",
+  }));
+  const run = vi.spyOn(workflows, "runConflict");
+  await store.setThreadAgent({ ...actor, agent: { name: "Release" } });
+  await store.setThreadExecutionMode({ ...actor, executionMode: "full-access" });
+  await workflows.desktop({ actor, operation: "workflow_setup", args: {
+    action: "bind", revision: 0, ...target, values: { requireDatabaseMigrationCheck: true },
+    binding: { kind: "forge", event: "merge-conflict", scope: "all", projects: [], enabled: true, input: {} },
+  } });
+  const read = async () => {
+    const answer = await service.workflow({ operation: "workflow_forge_routing", args: { project, prKey } }) as ForgeRoutingSummary;
+    return answer.routes.find(row => row.event === "merge-conflict");
+  };
+  expect(await read()).toMatchObject({ action: "thread", thread: identity, reason: expect.stringMatching(/base tip/) });
+  const conflict: PrSummary = {
+    ...pr, headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40), mergeState: "conflicting",
+  };
+  service["prStatusRegistry"].set(prKey, { pr: conflict, fetchedAt: 1 });
+  expect(service["mergeConflictWorkflowEnabled"](identity)).toBe(true);
+  expect(await read()).toMatchObject({
+    action: "workflow", workflow: { actor, ...target }, migration: { installed: false }, thread: identity,
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(await store.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
+  expect(workflows["store"].prRuns(prKey)).toHaveLength(0);
+  const damaged = vi.spyOn(workflows["store"], "read").mockImplementationOnce(() => { throw Error("private"); });
+  expect(await read()).toMatchObject({ action: "unavailable" });
+  damaged.mockRestore();
+});
+
 it("imports legacy limits once but never lets TOML override exclusion, pause or reset", async () => {
   const { service, identity, registry, prKey } = await autoFixFixture();
   const legacy = parseDesktopSettingsToml(`[git.merge_conflict_workflow]
@@ -317,6 +476,9 @@ classifier = "none"
   try {
     workflows.start({ available: () => true, changed: () => {}, legacyConflict: () => legacy });
     expect.soft(enabled()).toBe(false);
+    const summary = () => service.workflow({ operation: "workflow_forge_routing", args: { project: "/repo" } });
+    await expect(summary()).resolves.toMatchObject({ legacy: legacy.workflowSlug,
+      routes: expect.arrayContaining([expect.objectContaining({ event: "merge-conflict", action: "thread" })]) });
     await expect(setup("read", 0)).resolves.toMatchObject({
       revision: 0, effective: { lowRiskMaxFiles: 7, highRiskPathPatterns: "db/**\nschema/**", verificationPolicy: "always",
         maxCostUsd: 2, classifier: "none" },
@@ -335,6 +497,9 @@ classifier = "none"
     project.mockReturnValue("/repo");
     await setup("bind", 1, { ...binding, enabled: false });
     expect(enabled()).toBe(false);
+    await expect(summary()).resolves.toMatchObject({
+      routes: expect.arrayContaining([expect.objectContaining({ event: "merge-conflict", action: "thread" })]),
+    });
     await expect(service["runMergeConflictWorkflow"]({ ...identity, prKey, prNumber: 42, branch: "topic", cwd: "/repo",
       headSha: "a".repeat(40), baseSha: "b".repeat(40), baseRefName: "main", isIdle: () => true, canAdmit: async () => true,
     })).rejects.toThrow(/binding changed/);

@@ -659,8 +659,7 @@ export class PrAutoDispatchCoordinator {
     if (this.closed || !stillEligible()) return;
     // Workflow child turns acquire their own provider slots. Holding a slot
     // for the parent while waiting for those turns can deadlock a cap of one.
-    const ciWorkflow = currentPr && currentPr.mergeState !== "conflicting"
-      && currentEvent.eventKinds.includes("ci-failure")
+    const ciWorkflow = currentPr && allowsCiWorkflow(currentPr, currentEvent.eventKinds)
       ? this.options.ciWorkflow?.(identity, currentPr) : undefined;
     const background = Boolean(currentEvent.conflict || ciWorkflow);
     if (!background && this.options.providerConcurrency && !ownsSlot) {
@@ -879,12 +878,8 @@ export class PrAutoDispatchCoordinator {
           const { baseRefName, baseSha } = currentEvent.conflict;
           try {
             const cwd = await workflow.directory(identity);
-            if (!cwd || !branch || !baseRefName || !baseSha) {
-              throw new Error("Missing workspace, PR branch or verified base tip. No rebase attempted.");
-            }
-            if (isForkConflict(currentPr, currentEvent.prKey)) {
-              throw new Error("Fork PR requires manual resolution. No rebase attempted.");
-            }
+            const blocked = conflictPrerequisite(currentPr, currentEvent.prKey, cwd, branch, baseRefName, baseSha);
+            if (blocked || !cwd) throw new Error(blocked);
             const receipt = await workflow.run({
               ...identity, prKey: currentEvent.prKey, prNumber: currentPr.number,
               headSha: currentEvent.headSha, cwd, branch, baseRefName, baseSha,
@@ -1208,12 +1203,25 @@ export function buildPrRepositoryKey(
 
 export { pullRequestMatchesRepositoryKey } from "@pwragent/shared/contracts/navigation";
 
+export function allowsCiWorkflow(pr: PrSummary, kinds: readonly ThreadPrAutoDispatchEventKind[]) {
+  return pr.mergeState !== "conflicting" && kinds.includes("ci-failure");
+}
+
+export function conflictPrerequisite(
+  pr: PrSummary, prKey: string, cwd: string | undefined, branch: string, baseRefName: string, baseSha: string,
+) {
+  if (!cwd || !branch || !baseRefName || !baseSha) {
+    return "Missing workspace, PR branch or verified base tip. No rebase attempted.";
+  }
+  if (isForkConflict(pr, prKey)) return "Fork PR requires manual resolution. No rebase attempted.";
+}
+
 function isForkConflict(pr: PrSummary, prKey: string): boolean {
   const source = resolvePullRequestIdentity(pr).sourceRepository;
   return Boolean(source && buildPrRepositoryKey(source.provider, source.org, source.repo) !== prKey.split("#")[0]);
 }
 
-function normalizeBranch(ref: string | undefined): string {
+export function normalizeBranch(ref: string | undefined): string {
   return ref?.trim().replace(/^refs\/heads\//, "") ?? "";
 }
 

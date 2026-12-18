@@ -8,6 +8,7 @@ import {
   type WorkflowForgeEvent, type WorkflowPreview, type WorkflowValues,
 } from "@pwragent/shared/workflow-setup";
 import { forgeLabels, stockEvent } from "./WorkflowCatalog";
+import { ForgeRoutingSummary } from "../forge-automation/ForgeRoutingSummary";
 import { WorkflowConnectors } from "./WorkflowConnectors";
 import { ProjectPicker, type WorkflowProjects } from "./WorkflowProjects";
 import { forgeBinding, workflowInput } from "./workflow-draft";
@@ -181,6 +182,8 @@ export function SetupForm({
   return <div className="wf-form">
     <h3>Agent setup · revision {setup.revision}</h3>
     <p>Settings apply to {agentName ?? "this Agent"} and v{setup.version}. A running workflow keeps its original values.</p>
+    {projects && forge && <ForgeRoutingSummary {...projects} revision={current} blocked={busy || dirty || otherDraft}
+      project={projects.project ?? (initial?.scope === "only" ? initial.projects[0] : undefined)} />}
     {setup.priorBinding && <p>Move or pause the trigger on v{setup.activeVersion} to save settings for v{setup.version}.
       {setup.priorForge && " Matching settings from the previous version are included below."}</p>}
     {pausedUpgrade && <p>The trigger on v{setup.activeVersion} is paused. Save its settings and project scope on v{setup.version}

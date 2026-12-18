@@ -767,7 +767,12 @@ export function registerAppServerIpcHandlers(
     }
   );
   ipcMain.removeHandler(WORKFLOW_CHANNEL);
-  ipcMain.handle(WORKFLOW_CHANNEL, (_event, request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => appServerService.workflow(request));
+  ipcMain.handle(WORKFLOW_CHANNEL, (event, request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => {
+    if (request.operation === "workflow_forge_routing" && federationWindowTargetForWebContents(event.sender)) {
+      throw new Error("Open routing on the project owner.");
+    }
+    return appServerService.workflow(request);
+  });
   ipcMain.removeHandler(DREAMING_CHANNEL);
   ipcMain.handle(DREAMING_CHANNEL, (_event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     appServerService.dreaming(request));

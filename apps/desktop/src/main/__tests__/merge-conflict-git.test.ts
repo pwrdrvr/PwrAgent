@@ -669,6 +669,7 @@ printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
     expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
     expect(await git(cwd, "status", "--porcelain")).toBe("");
     expect(journal.pendingWorkflowNotices(owner)).toEqual([]);
+    expect(store.previousMigrationCheck(input.prKey, actor, slug)).toEqual({ status: "failed" });
     expect(store.runs({ ...actor, turnId: "history" }).runs[0]).toMatchObject({ status: "failed" });
     return;
   }
@@ -684,6 +685,7 @@ printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
   expect(await git(cwd, "rev-parse", "HEAD")).toBe(sha);
   expect(await git(cwd, "status", "--porcelain")).toBe("");
   expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees.replace(input.headSha, sha));
+  expect(store.previousMigrationCheck(input.prKey, actor, slug)).toEqual({ status: "passed", candidate: sha });
   expect(receipt).toContain("database-migration passed");
   expect(receipt).toContain("localWorktreeSynced: true");
   expect(receipt).not.toMatch(/savings|baseline|\$/i);
@@ -709,7 +711,7 @@ it.skipIf(process.platform === "win32")("denies missing, failed, stale and cance
     await install('printf \'{"name":"database-migration","passed":false,"headSha":"%s"}\' "$1"');
     await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
     await install('printf \'{"name":"database-migration","passed":true,"headSha":"%s"}\' "$2"');
-    await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
+    await expect(tree.push(guard)).rejects.toMatchObject({ reason: "stale" });
     const success = 'printf \'{"name":"database-migration","passed":true,"headSha":"%s"}\' "$1"';
     await install(success + "\nexit 1");
     await expect(tree.push(guard)).rejects.toThrow(/database-migration/);

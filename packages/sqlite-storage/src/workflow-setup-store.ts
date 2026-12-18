@@ -70,6 +70,7 @@ function liveBinding(binding: WorkflowForgeBinding, event: string | null | undef
 type StoredSetup = Pick<WorkflowSetup, "binding" | "values"> & { activatedAt?: number };
 
 type ForgeRow = {
+  event: WorkflowForgeEvent;
   scope: string;
   slug: string;
   revision: number;
@@ -199,11 +200,12 @@ export class WorkflowSetupStore {
 
   // A single snapshot of live revisions, including when called inside the
   // admission transaction. A stale index from an older writer has no authority.
-  private forgeRows(event: WorkflowForgeEvent) {
-    return this.state.raw.prepare(`SELECT f.scope, f.slug, f.revision, f.filter, f.projects, h.version, h.file, h.at AS since
+  private forgeRows(event?: WorkflowForgeEvent) {
+    const sql = `SELECT f.event, f.scope, f.slug, f.revision, f.filter, f.projects, h.version, h.file, h.at AS since
       FROM workflow_forge_bindings f JOIN workflow_bindings b USING (scope, slug, revision)
-      JOIN workflow_setup_history h USING (scope, slug, revision)
-      WHERE f.event = ?`).all(event) as ForgeRow[];
+      JOIN workflow_setup_history h USING (scope, slug, revision)`;
+    const db = this.state.raw;
+    return (event ? db.prepare(sql + " WHERE f.event = ?").all(event) : db.prepare(sql).all()) as ForgeRow[];
   }
 
   checkForge(actor: WorkflowActor, slug: string, binding: WorkflowForgeBinding) {
@@ -221,17 +223,46 @@ export class WorkflowSetupStore {
   }
 
   matchForge(event: WorkflowForgeEvent, project: string): WorkflowForgeMatch | undefined {
-    if (!project) return;
-    let winner: ForgeRow | undefined;
-    for (const row of this.forgeRows(event)) {
-      const listed = (JSON.parse(row.projects) as string[]).includes(project);
-      if (row.filter === "only" ? !listed : listed) continue;
-      if (winner && (winner.filter === "only") === (row.filter === "only")) {
-        throw new Error("Ambiguous Forge binding");
+    if (project) return this.forgeSelection(event)(event, project).match;
+  }
+
+  /** The same election for admission and desktop reads. Build the index once
+   * even if a PR has several candidate projects. Open only winning revisions. */
+  forgeSelection(filter?: WorkflowForgeEvent) {
+    const byEvent = new Map<WorkflowForgeEvent, {
+      defaults: ForgeRow[];
+      except: Set<string>;
+      only: Map<string, ForgeRow | null>;
+    }>();
+    for (const row of this.forgeRows(filter)) {
+      let index = byEvent.get(row.event);
+      if (!index) {
+        index = { defaults: [], except: new Set(), only: new Map() };
+        byEvent.set(row.event, index);
       }
-      if (!winner || row.filter === "only") winner = row;
+      const projects = JSON.parse(row.projects) as string[];
+      if (row.filter === "only") {
+        for (const path of projects) index.only.set(path, index.only.has(path) ? null : row);
+      } else {
+        index.defaults.push(row);
+        for (const path of projects) index.except.add(path);
+      }
     }
-    if (!winner) return;
+    return (event: WorkflowForgeEvent, project: string) => {
+      const index = byEvent.get(event);
+      const only = index?.only.get(project);
+      if (only === null || (index && index.defaults.length > 1)) throw new Error("Ambiguous Forge binding");
+      const excluded = index?.except.has(project) ?? false;
+      const fallback = excluded ? undefined : index?.defaults[0];
+      const winner = only ?? fallback;
+      return {
+        match: winner && this.readForge(event, winner),
+        excluded, overridesDefault: !!only && !!fallback,
+      };
+    };
+  }
+
+  private readForge(event: WorkflowForgeEvent, winner: ForgeRow): WorkflowForgeMatch {
     const { scope, slug, version, revision, file, since } = winner;
     const { binding, values, activatedAt } = this.files.read(file) as StoredSetup;
     if (binding?.kind !== "forge" || !binding.enabled || binding.event !== event

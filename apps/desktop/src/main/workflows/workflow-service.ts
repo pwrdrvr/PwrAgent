@@ -49,7 +49,7 @@ import { forgeReads, ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
 import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
 import { dreamingBatch } from "./dreaming-corrections";
 import { correctionCards } from "./dreaming-targets";
@@ -105,7 +105,7 @@ export class WorkflowService {
     private readonly store = workflowGraphStorage(builtinWorkflows),
     private readonly scripts = new ScriptService(host),
   ) {
-    this.tasks = new WorkflowTasks(store, host, (actor, args) => this.authorize(actor, args),
+    this.tasks = new WorkflowTasks(store, host, async (actor, args) => { await this.authorize(actor, args); },
       (turn, signal) => this.wait(turn, { type: "wait", when: "turn_completed", turnId: turn.turnId }, signal),
       Date.now, (entry, previous) => {
         const { actor, taskId, status } = entry;
@@ -219,12 +219,18 @@ export class WorkflowService {
     return { ...await readDreaming(savings), test };
   }
 
-  private async authorize(actor: WorkflowActor, args: WorkflowData = {}) {
-    const mode = await this.host.resolveAgentCallerExecutionMode(actor);
+  private async authorize(
+    actor: WorkflowActor, args: WorkflowData = {},
+    snapshot?: ThreadOverlayState,
+  ) {
+    const mode = await this.host.resolveAgentCallerExecutionMode(snapshot ? { ...actor, overlay: snapshot } : actor);
     if (checkAgentAccessRequest(mode, { executionMode: "full-access" }) || mode !== "full-access"
-      || checkAgentAccessRequest(mode, args) || !await this.host.getThreadAgentMetadata(actor)) {
+      || checkAgentAccessRequest(mode, args)) {
       throw new Error("Workflow requires a full-access Agent");
     }
+    const agent = snapshot ? snapshot.agent : await this.host.getThreadAgentMetadata(actor);
+    if (agent) return agent.name;
+    throw new Error("Workflow requires a full-access Agent");
   }
 
   private inboundEnabled() {
@@ -516,8 +522,35 @@ export class WorkflowService {
     }
   };
 
+  private forgeEnabled() {
+    return !this.stopped && (this.scheduling?.eventsEnabled?.() ?? true);
+  }
+
   matchForge(event: WorkflowForgeEvent, project: string) {
-    if (!this.stopped && (this.scheduling?.eventsEnabled?.() ?? true)) return this.store.setup.matchForge(event, project);
+    if (this.forgeEnabled()) return this.store.setup.matchForge(event, project);
+  }
+
+  forgeRouting() {
+    workflowCheck(!this.stopped, "workflow service unavailable");
+    const legacy = this.scheduling?.legacyConflict?.();
+    return {
+      legacy: legacy?.enabled ? legacy.workflowSlug : undefined,
+      eventsEnabled: this.forgeEnabled(),
+      select: this.store.setup.forgeSelection(),
+      inspect: async (match: ForgeDelivery["match"], overlay: ThreadOverlayState, prKey?: string) => {
+        const name = await this.authorize({ ...match.actor, turnId: randomUUID() }, {}, overlay);
+        const graph = this.store.get(match.slug, match.version);
+        const conflict = match.binding.event === "merge-conflict"
+          && graph.nodes.some(node => node.type === "tool" && node.name.startsWith("merge_conflict_"));
+        const required = conflict && graph.nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")
+          && conflictControls(graph, match.values).requireDatabaseMigrationCheck;
+        const migration = required ? {
+          installed: !!await findDatabaseMigrationChecker(),
+          previous: prKey ? this.store.previousMigrationCheck(prKey, match.actor, match.slug) : undefined,
+        } : undefined;
+        return { name, conflict, migration };
+      },
+    };
   }
 
   private selected({ context }: ForgeDelivery) {
@@ -552,7 +585,7 @@ export class WorkflowService {
     const engine = this.engine(actor, context);
     const run = await deliverForge(event, {
       select: () => this.selected(event),
-      authorize: () => this.authorize(actor),
+      authorize: async () => { await this.authorize(actor); },
       prior: key => this.store.forgeRun(key),
       claim: (key, current) => this.store.admitForge(key, current, () => {
         const graph = this.store.get(match.slug, match.version);

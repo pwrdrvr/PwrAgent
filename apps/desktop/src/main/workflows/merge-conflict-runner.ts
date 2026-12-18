@@ -280,6 +280,7 @@ export async function resolveConflict(
           canAdmit: input.canAdmit, signal,
           onPublishing: () => { pushIssued = true; },
         });
+        if (migrationChecked) run.migrationCheck = { status: "passed", candidate: newHeadSha };
         receipt = "PR #" + input.prNumber + " rebased " + headSha.slice(0, 10) + " → " + newHeadSha.slice(0, 10)
           + " · " + (highestRisk ? highestRisk + " risk" : "clean rebase") + " · judge " + (highestRisk || attempts || Object.keys(scripts).length ? verdict : "not needed")
           + " · checks " + (checked ? "passed" : "skipped") + (migrationChecked ? " · database-migration passed" : "")
@@ -316,6 +317,7 @@ export async function resolveConflict(
         return await action(...args);
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
+        if (error instanceof DatabaseMigrationError) run.migrationCheck = { status: error.reason };
         failure = error instanceof DatabaseMigrationError ? error.message
           : args[4].node + (message.startsWith("Invalid workflow ") ? " " + message : " failed");
         throw error;
