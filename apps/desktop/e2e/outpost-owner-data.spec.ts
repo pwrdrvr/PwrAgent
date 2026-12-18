@@ -9,6 +9,7 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { expect, test as base } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { createOutpostDaemonStarter, OUTPOST_VIEWER_CAPABILITIES } from "../src/main/__tests__/helpers/outpost-daemon";
+import { draftTurnId, waitForDraftEvent } from "../src/main/__tests__/helpers/outpost-draft";
 
 const specDir = path.dirname(fileURLToPath(import.meta.url));
 type StartOutpostDaemon = ReturnType<typeof createOutpostDaemonStarter>;
@@ -100,7 +101,9 @@ test("the mounted Node owner keeps one native turn and distinct immutable queued
 });
 
 async function mountOutpost(startOutpostDaemon: StartOutpostDaemon, title: string, withDestination = false) {
-  const outpost = await startOutpostDaemon({ packageRoot: path.resolve(specDir, "../../../packages/pwragent"), capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "turn_queue_pause"] });
+  const capabilities = [...OUTPOST_VIEWER_CAPABILITIES, "turn_queue_pause" as const];
+  if (withDestination) capabilities.push("event_subscriptions");
+  const outpost = await startOutpostDaemon({ packageRoot: path.resolve(specDir, "../../../packages/pwragent"), capabilities });
   let app: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
   try {
     const created = await outpost.client.startThread({ backend: "codex", cwd: outpost.workspace });
@@ -239,12 +242,14 @@ test("an operator reviews mounted Outpost cards and starts the proposal from To-
   const calls = async () => (await readFile(path.join(data, "calls.jsonl"), "utf8"))
     .trim().split("\n").map((line) => JSON.parse(line));
   const starts = async () => (await calls()).filter((call) => call.method === "thread/start" && !call.params.ephemeral);
+  outpost.subscribe(["transcript"]);
   const draft = async (args: unknown) => {
     const text = "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true });
-    const { turnId } = await outpost.client.startTurn({ ...identity, input: [{ type: "text", text }] });
-    await expect.poll(async () => (await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBe(turnId);
+    const receipt = await outpost.client.startTurn({ ...identity, input: [{ type: "text", text }] });
+    const turnId = await draftTurnId(outpost, receipt);
+    expect((await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBe(turnId);
     await writeFile(path.join(data, turnId + ".admitted"), "ready");
-    await expect.poll(async () => (await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBeUndefined();
+    expect(await waitForDraftEvent(outpost, receipt, "terminal")).toMatchObject({ turnId, terminalStatus: "turn/completed" });
   };
   try {
     const stack = app.window.getByRole("region", { name: "To-dos for this thread" });
