@@ -7,7 +7,6 @@ import {
 } from "react";
 import { renderSVG } from "uqr";
 import type {
-  FederationEndpointStatus,
   FederationPairCandidate,
   FederationPairingSessionSnapshot,
   FederationPeerRole,
@@ -24,7 +23,6 @@ import {
 import { PendingSpinner } from "../../../components/PendingSpinner";
 import { Select } from "../../../components/Select";
 import {
-  describeFailedEndpoints,
   evaluateServeChoiceAvailability,
   formatClientEndpointRouteLabel,
   formatCountdownMmSs,
@@ -921,14 +919,12 @@ export function JoinConnectedStep(props: {
 export function JoinPairedNotConnectedStep(props: {
   gatewayLabel: string;
   foundHostDisplay?: string;
-  endpointStatuses?: readonly FederationEndpointStatus[];
+  failed: readonly { url: string; detail: string }[];
+  accessRefused: boolean;
   helloReachedHost: boolean;
   fullInvite?: "pending" | "enrolled";
 }) {
-  const failed = describeFailedEndpoints(props.endpointStatuses);
   const pending = props.fullInvite === "pending";
-  const unauthorized = pending && failed.some(row =>
-    row.url.startsWith("wss://") && /\b401\b/.test(row.detail));
   return (
     <>
       <h2 className="guided-setup__title">
@@ -939,10 +935,10 @@ export function JoinPairedNotConnectedStep(props: {
           ? "This computer saved the invite. Pairing finishes when the gateway accepts it."
           : "This computer is enrolled. The secure connection hasn't opened yet."}
       </p>
-      {unauthorized && <p className="guided-setup__sub">
-        If this gateway uses Cloudflare Access, open PwrAgent Connect → Enter Cloudflare credentials manually.
-        Confirm the address with the gateway owner, enter it under Cloudflare endpoint, turn on Access sign-in,
-        then choose Save edge policy and sign in.
+      {props.accessRefused && <p className="guided-setup__sub pair-recovery">
+        If this gateway uses Cloudflare Access, confirm its address with the owner.
+        In PwrAgent Connect, choose <strong>Enter Cloudflare credentials manually</strong>.
+        Enter the Cloudflare endpoint, turn on Access sign-in, then choose Save edge policy and sign in.
       </p>}
       <ul className="pair-progress">
         {props.fullInvite ? (
@@ -964,7 +960,7 @@ export function JoinPairedNotConnectedStep(props: {
             </li>
           </>
         )}
-        {failed.map((row) => (
+        {props.failed.map((row) => (
           <li key={row.url} className="is-fail">
             <span>FAIL</span>
             <span>

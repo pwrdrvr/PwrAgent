@@ -190,6 +190,11 @@
 }
 
 /* Footer */
+.guided-setup--stable { height: 640px; }
+.guided-setup--stable .guided-setup__footer { min-height: 58px; }
+@media (max-width: 720px) {
+  .guided-setup--stable .guided-setup__footer { min-height: 74px; }
+}
 .guided-setup__footer {
   display: flex;
   align-items: center;
@@ -1866,6 +1871,8 @@
   color: var(--status-warning-text);
 }
 
+.guided-setup__sub + .pair-recovery,
+.guided-setup__sub + .pair-progress { margin-top: 12px; }
 .pair-progress {
   display: grid;
   gap: 8px;

@@ -18,6 +18,7 @@ import type { DesktopSettingsState } from "../useDesktopSettings";
 import {
   autoSelectJoinCandidate,
   buildJoinRailSteps,
+  describeFailedEndpoints,
   joinStepIndex,
   mapJoinClaimError,
   type FederationPairJoinStep,
@@ -53,11 +54,11 @@ export function FederationPairJoinFlow(props: {
   desktopApi?: DesktopApi;
   initialPrefill?: FederationPairingDeepLinkPayload;
   onClose: () => void;
-  onOpenConnectionSection?: () => void;
+  onFocusFederationSection?: (section: "connect" | "connection") => void;
   fallbackConnectWaitMs?: number;
   fallbackConnectPollMs?: number;
 }) {
-  const { settings, desktopApi, initialPrefill, onClose, onOpenConnectionSection } = props;
+  const { settings, desktopApi, initialPrefill, onClose, onFocusFederationSection } = props;
   const currentMode = settings.snapshot?.federation.mode.value ?? "disabled";
   const initialPrefillHost = initialPrefill?.host.trim() ?? "";
   const initialPrefillCode = initialPrefill?.code
@@ -525,6 +526,9 @@ export function FederationPairJoinFlow(props: {
     footerHint = `This computer becomes a client of ${hostLabel}.`;
   }
 
+  const failed = describeFailedEndpoints(connectedResult?.endpointStatuses);
+  const accessRefused = connectedResult?.fullInvite === "pending" && failed.some(row =>
+    row.url.startsWith("wss://") && /\b401\b/.test(row.detail));
   let footer: React.ReactNode;
   if (step === "input") {
     footer = (
@@ -598,10 +602,10 @@ export function FederationPairJoinFlow(props: {
           className="guided-setup__btn guided-setup__btn--ghost"
           onClick={() => {
             onClose();
-            onOpenConnectionSection?.();
+            onFocusFederationSection?.(accessRefused ? "connect" : "connection");
           }}
         >
-          Open Connection
+          {accessRefused ? "Open PwrAgent Connect" : "Open Connection"}
         </button>
         <button
           ref={doneBtnRef}
@@ -618,6 +622,7 @@ export function FederationPairJoinFlow(props: {
   return (
     <GuidedSetupFrame
       title="Connect to another computer"
+      stableHeight
       crumb="Federation — Enter a pairing code"
       steps={railSteps}
       currentIndex={joinStepIndex(step)}
@@ -713,7 +718,8 @@ export function FederationPairJoinFlow(props: {
         <JoinPairedNotConnectedStep
           gatewayLabel={connectedResult.gatewayLabel}
           foundHostDisplay={foundHostDisplay}
-          endpointStatuses={connectedResult.endpointStatuses}
+          failed={failed}
+          accessRefused={accessRefused}
           helloReachedHost={connectedResult.helloReachedHost}
           fullInvite={connectedResult.fullInvite}
         />

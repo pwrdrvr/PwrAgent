@@ -360,9 +360,10 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
         },
       }),
     };
+    const focusSection = vi.fn();
     render(
       <FederationPairJoinFlow settings={makeSettingsState({ mode: "disabled" })}
-        desktopApi={desktopApi as DesktopApi} onClose={vi.fn()} fallbackConnectWaitMs={0} />,
+        desktopApi={desktopApi as DesktopApi} onClose={vi.fn()} fallbackConnectWaitMs={0} onFocusFederationSection={focusSection} />,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Paste a full invite instead" }));
     fireEvent.change(screen.getByLabelText("Full invite"), {
@@ -373,6 +374,8 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
     expect(screen.queryAllByText(/Paired with|is enrolled|Code accepted|Connected to/i)).toHaveLength(0);
     expect(screen.getByRole("heading", { name: "Enrollment pending" })).toBeTruthy();
     if (!active) expect(screen.getByText(/Access sign-in/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: active ? "Open Connection" : "Open PwrAgent Connect" }));
+    expect(focusSection).toHaveBeenCalledWith(active ? "connection" : "connect");
   });
 
   it("distinguishes an enrolled but disconnected gateway from a live full-invite connection", async () => {
