@@ -8800,6 +8800,7 @@ export class DesktopFederationRuntime {
     const newlyRoutedPeers: FederationInstanceId[] = [];
     let policyReadInvalidated = false;
     let directoryChanged = previousPeers.size !== nextPeers.size;
+    let nativeGrantsChanged = directoryChanged;
 
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
@@ -8809,6 +8810,15 @@ export class DesktopFederationRuntime {
     for (const [peerId, peer] of nextPeers) {
       const previous = previousPeers.get(peerId);
       const nextRoute = nextRoutes.get(peerId);
+      if (!nativeGrantsChanged && (!previous
+        || previousRoutes.get(peerId) !== nextRoute
+        || previous.status !== peer.status
+        || previous.revokedAt !== peer.revokedAt
+        || previous.permissionRole !== peer.permissionRole
+        || previous.capabilities.length !== peer.capabilities.length
+        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index]))) {
+        nativeGrantsChanged = true;
+      }
       if (
         !previous
         || previous.status !== peer.status
@@ -8869,6 +8879,10 @@ export class DesktopFederationRuntime {
       }
       previousPeers.delete(peerId);
     }
+
+    // A sole gateway receives no broadcast of its own withdrawal. Retire
+    // grants against the complete snapshot before publishing any changes.
+    if (nativeGrantsChanged) this.application?.refreshNative();
 
     // Publish only after the complete snapshot is installed. Status listeners
     // synchronously read visiblePeers() (the application menu is one of them),

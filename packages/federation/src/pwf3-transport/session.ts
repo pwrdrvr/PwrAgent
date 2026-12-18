@@ -166,7 +166,9 @@ export class Session {
   private closed?: E;
   get closeCode() { return this.closed; }
   private ping?: number;
-  private running = new Map<number, { task: AbortController; required: bigint; native?: NativeCall }>();
+  private running = new Map<number, {
+    task: AbortController; required: bigint; native?: NativeCall; onReplySettled?: () => void;
+  }>();
   private readonly dataTasks = new Map<bigint, AbortController>();
   private readonly reverseTasks = new Map<bigint, AbortController>();
   private lifetime = new AbortController();
@@ -455,7 +457,36 @@ export class Session {
     });
   }
 
-  send(frame: Pwf3Frame, eventCollection?: number) {
+  // The handler may finish before the terminal frame has credit. Transfer
+  // cleanup to the write only when a terminal reply is actually enqueued.
+  trackReply(streamId: number, release: () => void) {
+    const rpc = this.running.get(streamId);
+    if (!rpc || rpc.onReplySettled) throw protocol;
+    rpc.onReplySettled = release;
+    return () => {
+      if (rpc.onReplySettled !== release) return;
+      rpc.onReplySettled = undefined;
+      release();
+    };
+  }
+
+  send(frame: Pwf3Frame, eventCollection?: number): void {
+    if (frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)) {
+      const rpc = this.running.get(frame.streamId);
+      if (rpc?.onReplySettled) {
+        const release = rpc.onReplySettled;
+        rpc.onReplySettled = undefined;
+        if (this.closed) return release();
+        this.signal.addEventListener("abort", release, { once: true });
+        return this.enqueue(frame, eventCollection, () => {
+          // Closing can synchronously cancel this write from an earlier
+          // abort listener. Leave cleanup to our listener in that case.
+          if (this.signal.aborted) return;
+          this.signal.removeEventListener("abort", release);
+          release();
+        });
+      }
+    }
     this.enqueue(frame, eventCollection);
   }
 
