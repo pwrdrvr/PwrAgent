@@ -153,7 +153,7 @@ type RequestBody = {
   }> }>;
   systemInstruction?: unknown;
 };
-type Sample = { bytes: number; route: string; body: RequestBody };
+type Sample = { characters?: number; bytes: number; route: string; body: RequestBody };
 type Traffic = { bytes: number; calls: number };
 type TurnMetrics = Traffic & { primaryBytes: number; inputBytes: number; instructionBytes: number; toolBytes: number };
 type MeasuredTurn = TurnMetrics & { title: Traffic };
@@ -437,8 +437,9 @@ async function startModelEndpoint(provider: BenchmarkCase) {
         }
         chunks.push(chunk);
       }
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as RequestBody;
-      const sample = { bytes, route, body };
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = JSON.parse(raw) as RequestBody;
+      const sample = { bytes, route, body, characters: transportArtifactPath ? Array.from(raw).length : undefined };
       requests.push(sample);
       const title = isTitleHelperRequest(body);
       const text = title ? JSON.stringify({ title: helperTitle }) : answer;
@@ -481,6 +482,7 @@ async function startModelEndpoint(provider: BenchmarkCase) {
 type Comparison = { cwd: string; mode: "desktop" | "cli" };
 type Capture = { metrics: MeasuredTurn; requests: Sample[]; toolRequests?: Sample[] };
 type BenchmarkOptions = {
+  agentToolsViaMcp?: boolean;
   projectInstructionsCwd?: string;
   workspaceIsolation?: {
     ownerCwd: string;
@@ -799,8 +801,10 @@ function claudeMcpReply(
 
 function kimiExecTool(body: RequestBody): string {
   const tools = array(body.tools);
+  // Stock 0.179 omits the optional questions tool present in the CI pin.
   const expectedParameters = [
-    ["code"], ["cell_id", "max_tokens", "terminate", "yield_time_ms"], ["questions"],
+    ["code"], ["cell_id", "max_tokens", "terminate", "yield_time_ms"],
+    ...(tools.length === 3 ? [["questions"]] : []),
   ];
   expect(tools.map((tool) => Object.keys(object(object(tool.parameters).properties)).sort())).toEqual(expectedParameters);
   for (const tool of tools) {
@@ -936,7 +940,7 @@ async function exerciseAntigravityCapabilities({
   } finally { stop(); }
 }
 
-function guideScript(provider: Exclude<BenchmarkCase, typeof antigravity>) {
+function guideScript(provider: Exclude<BenchmarkCase, typeof antigravity>, viaMcp = false) {
   const target = "read_tool_guide";
   const claudeName = "mcp__pwragent__read_tool_guide";
   let stage = 0;
@@ -973,11 +977,11 @@ function guideScript(provider: Exclude<BenchmarkCase, typeof antigravity>) {
       if (step === 1) {
         const result = input.find(({ call_id, type }) => call_id === searchId && type === "tool_search_output");
         expect(result?.tools).toContainEqual(expect.objectContaining({
-          name: "pwragent",
+          name: viaMcp ? expect.stringMatching(/^mcp__pwragent_apps_/) : "pwragent",
           tools: expect.arrayContaining([expect.objectContaining({ name: target, parameters: expect.objectContaining({ type: "object" }) })]),
         }));
         return { codex: {
-          type: "function_call", call_id: callId, namespace: "pwragent", name: target, arguments: "{}",
+          type: "function_call", call_id: callId, namespace: String(array(result?.tools)[0]!.name), name: target, arguments: "{}",
         } };
       }
     }
@@ -1270,7 +1274,7 @@ async function captureModelRequests(
   scenario: BenchmarkCase,
   codexExecutable: string,
   antigravityExecutable: string,
-  { comparison, extraAcpExecutable, largeMcpCatalog, projectInstructionsCwd, workspaceIsolation, capabilities,
+  { agentToolsViaMcp, comparison, extraAcpExecutable, largeMcpCatalog, projectInstructionsCwd, workspaceIsolation, capabilities,
     legacyCodexCatalog }: BenchmarkOptions = {},
 ): Promise<Capture[]> {
   const provider = isCustomCodex(scenario) ? "codex" : scenario;
@@ -1489,6 +1493,7 @@ async function captureModelRequests(
     const workspaceLaunches = new Map<string, AcpStdioJsonRpcTransport["antigravityLaunch"]>();
     let phasePrompts: Array<{ name: string; text: string }> = [];
     registry = createDesktopBackendRegistry({
+      ...(agentToolsViaMcp === undefined ? {} : { resolveCodexAgentToolsMcp: () => agentToolsViaMcp }),
       ...(isCustomCodex(scenario) || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
       ...(capabilities ? { acpSessionIdleCloseMs: 0 } : {}),
       ...(workspaceIsolation ? { createScratchProjectDirectory: async () => scratch } : {}),
@@ -1762,7 +1767,7 @@ async function captureModelRequests(
         expect(reopenIndex).toBeGreaterThan(closeIndex);
         return captures;
       }
-      endpoint.setReply(guideScript(scenario));
+      endpoint.setReply(guideScript(scenario, agentToolsViaMcp));
       const stop = registry.onEvent(async ({ backend, notification }) => {
         if (backend !== "claude" || notification.method !== "item/commandExecution/requestApproval"
           || notification.params.threadId !== threadId) return;
@@ -1773,10 +1778,10 @@ async function captureModelRequests(
           response: { decision: "accept" } });
       });
       try {
-        const capture = await measureTurn(0, "Find the PwrAgent workflow guide and read it.");
+        const capture = await measureTurn(0, agentToolsViaMcp === undefined ? "Find the PwrAgent workflow guide and read it." : initialPrompt);
         expect(endpoint.scriptedRequests).toHaveLength(3);
         expectCapabilityOrientation({ ...capture, requests: endpoint.scriptedRequests.slice(0, 1) }, scenario);
-        return [capture];
+        return [{ ...capture, toolRequests: endpoint.scriptedRequests }];
       } finally { stop(); }
     }
     if (largeMcpCatalog === "reuse" && mcp) {
@@ -2238,6 +2243,35 @@ function firstProjectRequest(requests: Sample[], prompt = initialPrompt) {
   expect(first, "first conversation request carrying the fixture prompt").toBeDefined();
   return first!.body;
 }
+
+const transportArtifactPath = process.env.PWRAGENT_MODEL_BENCH_CODEX_TRANSPORT_RESULT;
+it.runIf(Boolean(codexExecutable && transportArtifactPath))(
+  "measures OpenAI Codex first conversation request with PwrAgent tools over Dynamic Tools and MCP",
+  async () => {
+    const scenario = "codex";
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "pwragent-transport-comparison-"));
+    try {
+      for (const agentToolsViaMcp of [false, true, true, false]) {
+        const [capture] = await captureModelRequests(scenario, codexExecutable!, "", {
+          agentToolsViaMcp, capabilities: true, projectInstructionsCwd: cwd,
+        });
+        const [sample, discovery] = capture!.toolRequests!;
+        const body = sample!.body;
+        expect(body.model).toBe(codexModel);
+        const output = array(discovery!.body.input).find(({ type }) => type === "tool_search_output");
+        expect(output).toBeDefined();
+        expect(JSON.stringify(body).includes("pwragent_apps_")).toBe(agentToolsViaMcp);
+        await appendFile(transportArtifactPath!, JSON.stringify({
+          scenario, model: codexModel, agentToolsViaMcp, characters: sample!.characters, bytes: sample!.bytes,
+          discoveryBytes: jsonBytes(output), afterDiscoveryBytes: discovery!.bytes, invocationSucceeded: true,
+          toolDefinitionBytes: toolDefinitionBytes(body), titleHelper: capture!.metrics.title,
+        }) + "\n");
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }, 120_000,
+);
 
 function projectRulesInRequest(body: RequestBody, files: { root: string; child: string }) {
   return deliveredProjectRules(contentText([body.instructions, body.system, body.systemInstruction,

@@ -187,6 +187,13 @@ resume. Both run native and portable Code Mode. Set
 `PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT` to a new local file to export
 the startup and follow-up byte counts as JSON lines.
 
+To measure the Codex agent-tool transport, set `PWRAGENT_MODEL_BENCH_CODEX` to the pinned executable and
+`PWRAGENT_MODEL_BENCH_CODEX_TRANSPORT_RESULT` to a new JSONL file. Run the same test file with
+`-t "over Dynamic Tools and MCP"`. GPT-5.5 uses fresh threads in one checkout in off/on/on/off order.
+The output records the first conversation request in Unicode characters and UTF-8 bytes, tool definition bytes,
+the discovery output and subsequent request bytes, and separate title-helper traffic. Each sample requires
+the discovered tool to return the authored PwrAgent guide to the model.
+
 Set `PWRAGENT_MODEL_BENCH_COMPARISON` to a new local file to also capture a
 fresh turn and follow-up through PwrAgent and a fresh turn directly from each
 CLI. Both paths use the same binary, model, first prompt, and synthetic starting
