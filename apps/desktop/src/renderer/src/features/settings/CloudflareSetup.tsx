@@ -24,6 +24,7 @@ type Props = {
     enabled: boolean;
     checking: boolean;
     repair: boolean;
+    canRepair: boolean;
     showToken: () => void;
     onRepaired: () => void;
   }) => ReactNode;
@@ -610,8 +611,12 @@ export function CloudflareSetup(props: Props) {
       if (generation === operationGeneration.current) setStatus(next);
     }).catch(() => { /* The regular gateway poll will retry. */ });
   }, [api, disabled]);
+  const phoneGateway = published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate";
   const phones = props.phones?.({
-    enabled: published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks,
+    enabled: phoneGateway && !failedChecks,
+    // The missing Access values can themselves be the failed check. Keep the
+    // remedy available without exposing an invitation or enabling approval.
+    canRepair: phoneGateway && phoneRefresh.length > 0,
     checking: busy?.action === "validate",
     repair: phoneRefresh.length > 0,
     showToken,

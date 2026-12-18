@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -74,12 +74,13 @@ function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; lab
   </div>;
 }
 
-export function ConnectSetup({ api, enabled = true, checking = false, repair = false, showToken, onRepaired, pairRef }: {
+export function ConnectSetup({ api, enabled = true, checking = false, repair = false, canRepair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
   /** The saved sign-in gateway lacks the values Connect checks phones against. */
   repair?: boolean;
+  canRepair?: boolean;
   showToken?: () => void;
   onRepaired?: () => void;
   pairRef?: Ref<() => void>;
@@ -100,6 +101,10 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   }, [repair]);
   const interval = status?.invite ? 1200 : 5000;
   const generation = useRef(0);
+  const available = enabled || canRepair;
+  // A late status is not consent to issue an invite. Leaving this pane or
+  // losing eligibility invalidates the continuation, even if later restored.
+  useLayoutEffect(() => () => { generation.current++; }, [available, configure]);
   const polling = status?.linked || status?.state === "starting";
   useEffect(() => {
     if (!configure || busy) return;
@@ -148,7 +153,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   const run = useCallback(async (request: Request, pairAfterCheck = false) => {
     if (!configure) return;
     if (busy) return;
-    generation.current++;
+    const version = ++generation.current;
     setBusy(request.action);
     setError(undefined);
     if (request.action === "connect-repair") {
@@ -159,6 +164,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     }
     try {
       const result = await configure(request);
+      if (pairAfterCheck && version !== generation.current) return;
       const online = !result.connectRepair?.stopped && result.connect?.state === "online";
       if (request.action === "connect-repair") {
         reach(result.connectRepair?.reached);
@@ -173,7 +179,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       } else setStatus(result.connect);
       setConfirmUnlink(false);
     } catch {
-      setError("Connect could not complete that change. Check the connection and try again.");
+      if (version === generation.current) setError("Connect could not complete that change. Check the connection and try again.");
     } finally {
       setBusy(undefined);
       setStep(undefined);
@@ -182,7 +188,10 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   const open = (request: CloudflareSetupRequest) => {
     void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
   };
-  const cancelRepair = () => void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
+  const cancelRepair = () => {
+    generation.current++;
+    void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
+  };
 
   useImperativeHandle(pairRef, () => () => {
     if (enabled) void run({ action: repair ? "connect-repair" : "connect-gateway" }, true);
@@ -204,8 +213,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     if (qrNonce) qr.current?.focus();
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
-  const showRepair = enabled && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);
-  if (!enabled && !status?.linked) {
+  const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);
+  if (!enabled && !showRepair && !status?.linked) {
     if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
     return status?.detail ? <p role="status">{status.detail}</p> : null;
