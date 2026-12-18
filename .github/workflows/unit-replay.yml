@@ -78,11 +78,26 @@ jobs:
         uses: ./.github/actions/select-xcode-for-actool
 
       - name: Run unresolved unit tests
+        id: replay
+        # Keep a common MSYS parent alive for concurrent Git and Bash launches on Windows.
+        shell: bash
         if: steps.collect.outputs.count != '0'
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+          PWRAGENT_DEV_SQLITE_WRITE_METRICS: ${{ inputs.platform == 'linux' && github.event_name == 'pull_request' && '1' || '' }}
+          PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE: ${{ inputs.platform == 'linux' && github.event_name == 'pull_request' && format('{0}/.local/ci/sqlite-writes/replay.jsonl', github.workspace) || '' }}
           UNIT_REPLAY_FILE: ${{ runner.temp }}/unit-replay.json
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: ${{ runner.os == 'macOS' && '1' || '' }}
         run: pnpm exec node scripts/ci/run-retry-failures.mjs unit-replay
+
+      - name: Upload replay SQLite write metrics
+        if: ${{ !cancelled() && inputs.platform == 'linux' && github.event_name == 'pull_request' && (steps.replay.outcome == 'success' || steps.replay.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-unit-sqlite-writes-replay-attempt-${{ github.run_attempt }}
+          path: .local/ci/sqlite-writes/replay.jsonl
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

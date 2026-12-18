@@ -935,6 +935,11 @@ jobs:
           IOS_RESULT: ${{ needs.ios.result }}
           WORKSPACE_REQUIRED: ${{ needs.changes.outputs.code_impacting }}
           LAYOUT_RESULT: ${{ needs.renderer-layout.result }}
+          FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
+          MACOS_NATIVE: ${{ needs.changes.outputs.macos_native }}
+          UNIT_MACOS_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '' }}
+          UNIT_WINDOWS_MAIN_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_lanes || '' }}
+          UNIT_WINDOWS_RENDERER_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_renderer_lanes || '' }}
           UNIT_LINUX_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '' }}
           TEST_RESULT: ${{ needs.test.result }}
           LINUX_REPLAY: ${{ needs.replay-linux.result }}
@@ -955,6 +960,22 @@ jobs:
           fi
           # Mirror results into the summary so the checks page names the failure.
           status=0
+          # A failed dependency can skip both a selected matrix and its replay.
+          # Only an explicit empty plan excuses a skip on an enabled platform.
+          require_selected() {
+            local group=$1 lanes=$2 result=$3
+            if [[ "$lanes" != "[]" && "$result" == "skipped" ]]; then
+              echo "::error::Selected $group unit shards were skipped."
+              status=1
+            fi
+          }
+          require_selected windows-main "$UNIT_WINDOWS_MAIN_LANES" "$WINDOWS_MAIN"
+          if [[ "$FULL_PLATFORMS" == "true" ]]; then
+            require_selected windows-renderer "$UNIT_WINDOWS_RENDERER_LANES" "$WINDOWS_RENDERER"
+          fi
+          if [[ "$FULL_PLATFORMS" == "true" || "$MACOS_NATIVE" == "true" ]]; then
+            require_selected macOS "$UNIT_MACOS_LANES" "$MACOS_RESULT"
+          fi
           require_replay() {
             local platform=$1 replay=$2 expected=skipped
             shift 2
