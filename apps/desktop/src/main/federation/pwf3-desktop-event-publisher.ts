@@ -174,9 +174,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if ("items" in change) {
         const { turnId, gapAfterOffset } = change;
         const items = historySegments(change.items);
-        if (!items.length) log.append({ turnId, items: [], gapAfterOffset });
+        const gap = gapAfterOffset === undefined ? {} : { gapAfterOffset };
+        if (!items.length) log.append({ turnId, items: [], ...gap });
         for (const item of items) {
-          log.append({ turnId, items: [item], ...(item === items.at(-1) && { gapAfterOffset }) });
+          log.append({ turnId, items: [item], ...(item === items.at(-1) && gap) });
         }
         return;
       }

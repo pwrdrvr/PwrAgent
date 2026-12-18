@@ -798,3 +798,28 @@ it("fails closed on a throwing source at open and refresh without skipping later
   expect((await open("a", first.cursor())).reasons()).toEqual([E.ERR_SCOPE_DENIED]);
   publisher.dispose();
 });
+
+it.each([undefined, 0, 7])("encodes empty and segmented transcript batches with gap %s", async gapAfterOffset => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("viewer", thread, signal);
+  const cursor = feed.cursor();
+  const live = await watch("viewer", "thread", thread, cursor);
+  const item = { itemId: "id", content: "a", role: "assistant" as const, origin: "owner", offset: 0 };
+  const second = { ...item, itemId: "next" };
+  const gap = gapAfterOffset === undefined ? {} : { gapAfterOffset };
+  publisher.transcript("viewer", thread, { turnId: "empty", items: [], ...gap });
+  publisher.transcript("viewer", thread, { turnId: "t", items: [item, second], ...gap });
+  const replay = await watch("viewer", "thread", thread, cursor);
+  for (const receiver of [live, replay]) {
+    await vi.waitFor(() => expect(receiver.types().length).toBeGreaterThan(1));
+    expect(receiver.reasons()).toEqual([]);
+    await vi.waitFor(() => expect(receiver.batches()).toHaveLength(3));
+    expect(receiver.batches()).toMatchObject([
+      { events: [{ turnId: "empty", items: [], ...gap }] },
+      { events: [{ turnId: "t", items: [item] }] },
+      { events: [{ turnId: "t", items: [second], ...gap }] },
+    ]);
+    expect(receiver.batches()[1]).not.toHaveProperty("events.0.gapAfterOffset");
+  }
+  publisher.dispose();
+});
