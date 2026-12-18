@@ -218,6 +218,8 @@ export interface FactoryWorkflowRunningStep {
 }
 
 export interface FactoryWorkflowResumedGate {
+  baseOid?: string;
+  policyKey?: string;
   stepId: string;
   headOid: string;
   at: number;
@@ -940,6 +942,9 @@ export function isFactoryLocalThread(
 }
 
 export interface LocalPlanThreadInput {
+  workflowId?: string;
+  policyKey?: string;
+  branchReady?: boolean;
   headOid?: string;
   agentRunning: boolean;
   git: FactoryLocalGitSummary;
@@ -975,7 +980,9 @@ function hasResumedGate(
 ): boolean {
   const head = normalizedOid(headOid);
   if (!head || !run) return false;
-  return run.resumedGates.some((entry) => entry.stepId === stepId && normalizedOid(entry.headOid) === head);
+  const completion = findDoneRecord(run, stepId);
+  return run.resumedGates.some((entry) => entry.stepId === stepId && normalizedOid(entry.headOid) === head
+    && (!completion?.policyKey || (entry.policyKey === completion.policyKey && entry.baseOid === completion.baseOid)));
 }
 
 /**
@@ -990,14 +997,18 @@ export function deriveLocalPrePrPlan(
   allSteps: readonly FactoryWorkflowStep[],
   run?: FactoryWorkflowRun,
 ): { plan: FactoryPlannedStep[]; badges: FactoryLocalBadge[] } {
-  const { prePr } = partitionWorkflowStepsByPhase(normalizeWorkflowSteps(allSteps));
+  const local = factoryPrModeOf(allSteps) === "local";
+  const late = !local && (thread.workflowId ?? run?.workflowId) === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const { prePr } = partitionWorkflowStepsByPhase(late ? normalizeFactoryPrLateSteps(allSteps) : normalizeWorkflowSteps(allSteps));
   const enabledSteps = prePr.filter(isStepEnabled);
   const clean = isWorkingTreeClean(thread.git);
   const head = normalizedOid(thread.headOid);
   const ahead = (thread.git.baseAheadCommitCount ?? 0) > 0 || (thread.git.unpushedCommits ?? 0) > 0;
   const behind = thread.git.baseBehindCommitCount ?? (thread.git.isBehindBase ? 1 : 0);
-  const local = factoryPrModeOf(allSteps) === "local";
   const base = normalizedOid(thread.git.baseTipCommit);
+  const failed = run?.failed;
+  const failureApplies = failed && (!late || ((!failed.policyKey || failed.policyKey === thread.policyKey)
+    && (!failed.baseOid || failed.baseOid === base) && (!failed.headOid || failed.headOid === head)));
   const changedFiles = thread.changedFiles ?? thread.git.changedFiles;
   if (local && thread.git.rebaseInProgress) {
     const plan: FactoryPlannedStep[] = enabledSteps.map((step) => step.kind === "rebase" ? {
@@ -1010,13 +1021,32 @@ export function deriveLocalPrePrPlan(
   const badges: FactoryLocalBadge[] = [];
   let prevDone = true;
 
+  const records = new Map<string, FactoryWorkflowCompletedStep>();
+  const duplicate = new Set<string>();
+  for (const record of run?.done ?? []) {
+    const id = record.stepId;
+    if (records.has(id)) duplicate.add(id);
+    else records.set(id, record);
+  }
+  const badged = new Set<string>();
   for (const step of enabledSteps) {
-    const doneRecord = findDoneRecord(run, step.id);
+    const doneRecord = records.get(step.id);
+    const proof = doneRecord?.verification;
+    const exact = doneRecord && thread.policyKey && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && doneRecord.policyKey === thread.policyKey && doneRecord.headOid === head
+      && base && doneRecord.baseOid === base && !duplicate.has(step.id)
+      && (!failureApplies || failed.stepId !== step.id)
+      && (step.kind !== "review" || (doneRecord.reviewedHeadOid === head
+        && thread.review.status !== "running" && thread.review.open === 0))
+      && (step.kind !== "verify" || (doneRecord.reviewedHeadOid === head
+        && proof?.claimId && proof.signature && proof.commands?.length
+        && proof.commands.every((check) => check.exitCode === 0 && check.outputDigest)));
     const doneAtCurrentHead = Boolean(
-      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean,
+      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean && (!late || exact),
     );
     const badgeLabel = step.badge?.trim() || doneRecord?.badge?.trim();
     if (doneRecord && badgeLabel) {
+      badged.add(step.id);
       badges.push({
         stepId: step.id,
         stepLabel: step.label,
@@ -1043,7 +1073,16 @@ export function deriveLocalPrePrPlan(
 
     switch (step.kind) {
       case "commit": {
-        if (local && thread.git.localDeliveryBranchReady === false) {
+        if (late && thread.agentRunning) {
+          status = "running";
+          subLabel = "Waiting for the implementing turn to finish";
+        } else if (late && (!clean || !head || !base || !thread.policyKey || thread.branchReady === false
+          || !(thread.git.baseAheadCommitCount && thread.git.baseAheadCommitCount > 0)
+          || thread.git.rebaseInProgress || thread.git.conflictedFiles?.length)) {
+          status = "blocked";
+          blockedReason = !clean ? "Commit or set aside unfinished edits."
+            : "Wait for a clean work branch with commits ahead of a known base.";
+        } else if (local && thread.git.localDeliveryBranchReady === false) {
           status = "blocked";
           subLabel = "Delivery branch needed";
           blockedReason = "Switch to a delivery branch before committing.";
@@ -1069,14 +1108,15 @@ export function deriveLocalPrePrPlan(
         const localReviewClean = thread.review.status === "clean" && clean && Boolean(head && base)
           && normalizedOid(thread.review.reviewedHeadOid) === head
           && (behind > 0 || normalizedOid(thread.review.baseOid) === base);
-        if (local ? localReviewClean : doneAtCurrentHead || reviewCleanAtHead) {
+        if (local ? localReviewClean : doneAtCurrentHead || (!late && reviewCleanAtHead)) {
           status = "done";
           subLabel = "0 open";
         } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Reviewing";
         } else if (thread.review.status === "open" && thread.review.open > 0) {
-          const outOfRounds = step.resolveFindings === false || thread.review.rounds >= maxRounds;
+          // The launch adapter owns per-review repair counts. The summary counts unrelated reviews too.
+          const outOfRounds = step.resolveFindings === false || (!late && thread.review.rounds >= maxRounds);
           if (outOfRounds) {
             status = "blocked";
             blockedReason = `${thread.review.open} open ${thread.review.open === 1 ? "finding" : "findings"}`;
@@ -1085,9 +1125,9 @@ export function deriveLocalPrePrPlan(
             status = "current";
             subLabel = `${thread.review.open} ${thread.review.open === 1 ? "finding" : "findings"}`;
           }
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Review failed";
         } else {
           status = "current";
@@ -1102,9 +1142,9 @@ export function deriveLocalPrePrPlan(
         } else if (run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Verifying";
-        } else if (run?.failed?.stepId === step.id && normalizedOid(run.failed.headOid) === head) {
+        } else if (failureApplies && failed.stepId === step.id && normalizedOid(failed.headOid) === head) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Verify failed";
         } else {
           subLabel = doneRecord ? "Verification is stale" : "Not run";
@@ -1130,9 +1170,9 @@ export function deriveLocalPrePrPlan(
         } else if (run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Running";
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Step failed";
         } else {
           status = "current";
@@ -1148,16 +1188,19 @@ export function deriveLocalPrePrPlan(
         } else if (thread.git.rebaseInProgress || run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Rebasing";
-        } else if (behind === 0) {
+        } else if (late && doneAtCurrentHead) {
+          status = "done";
+          subLabel = "Base refreshed";
+        } else if (!late && behind === 0) {
           status = "skipped";
           subLabel = "Up to date";
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Conflicts";
         } else {
           status = "current";
-          subLabel = `↓${behind} behind`;
+          subLabel = behind > 0 ? `↓${behind} behind` : "Refresh base";
         }
         break;
       }
@@ -1165,9 +1208,9 @@ export function deriveLocalPrePrPlan(
         if (run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Opening PR";
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Push failed";
         } else {
           status = "current";
@@ -1181,10 +1224,10 @@ export function deriveLocalPrePrPlan(
       ? { label: badgeLabel, stale: false, headOid: doneRecord?.headOid ?? head! }
       : undefined;
 
-    if (status === "current" && run?.failed?.stepId === step.id && normalizedOid(run.failed.headOid) === head) {
+    if (status === "current" && failureApplies && failed.stepId === step.id && normalizedOid(failed.headOid) === head) {
       status = "blocked";
       subLabel = `${step.label} failed`;
-      blockedReason = run.failed.reason;
+      blockedReason = failed.reason;
     }
     plan.push({
       step,
@@ -1203,7 +1246,7 @@ export function deriveLocalPrePrPlan(
 
   // Ensure badges for a review that passed via ThreadReview without a run record also appear.
   for (const planned of plan) {
-    if (planned.badgeApplied && !badges.some((b) => b.stepId === planned.step.id)) {
+    if (planned.badgeApplied && !badged.has(planned.step.id)) {
       badges.push({
         stepId: planned.step.id,
         stepLabel: planned.step.label,
@@ -1585,7 +1628,7 @@ export function carryBadgesAcrossRebase(
     if (!oldPatchIds[i] || oldPatchIds[i] !== newPatchIds[i]) return [...done];
   }
   return done.map((entry) =>
-    normalizedOid(entry.headOid) === oldHead
+    !entry.policyKey && normalizedOid(entry.headOid) === oldHead
       ? { ...entry, headOid: newHead, patchIds: [...newPatchIds] }
       : entry,
   );

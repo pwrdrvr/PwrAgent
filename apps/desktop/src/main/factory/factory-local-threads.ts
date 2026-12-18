@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +23,8 @@ import {
 } from "@pwragent/shared/factory-continuation";
 import { formatFactoryHarnessLabel } from "@pwragent/shared/factory-projection";
 import {
+  BUILTIN_PR_LATE_WORKFLOW_ID,
+  factoryWorkflowPolicyKey,
   dedupeProjectSkills,
   deriveLocalPrePrPlan,
   disposeLocalThread,
@@ -764,6 +767,19 @@ export async function collectFactoryLocalItems(
         ? gitState.baseTipCommit
         : review.headOid);
 
+    const late = effectiveWorkflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && effectiveWorkflow.prMode === "late";
+    const steps = late ? effectiveWorkflow.steps.map((step) => {
+      if (!step.snippetId || step.kind !== "prompt") return step;
+      const prompt = resolveStepPromptText(step, projectKey, library.snippets);
+      return { ...step, text: prompt.source === "snippet_missing" ? "" : prompt.text };
+    }) : effectiveWorkflow.steps;
+    // Bind the saved attestation, resolved snippet text, automation, workspace
+    // and branch names. The scheduler also checks live plan attestation on use.
+    const policyKey = late ? createHash("sha256").update(JSON.stringify([
+      "pr-late-v2", projectKey, primaryDir.worktreePath ?? primaryDir.path, branch, baseBranch,
+      library.assignments[projectKey], factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
+    ])).digest("hex") : undefined;
+
     const gitSummary: FactoryLocalGitSummary = {
       dirtyFiles: gitState?.dirtyFiles ?? 0,
       dirtyAdditions: gitState?.dirtyAdditions ?? 0,
@@ -771,6 +787,7 @@ export async function collectFactoryLocalItems(
       untrackedFiles: gitState?.untrackedFiles ?? 0,
       unpushedCommits: gitState?.unpushedCommits ?? 0,
       ...(effectiveWorkflow.prMode === "local" ? { localDeliveryBranchReady: false } : {}),
+      ...(effectiveWorkflow.prMode !== "local" && gitState?.baseTipCommit ? { baseTipCommit: gitState.baseTipCommit } : {}),
       ...(gitState?.baseAheadCommitCount !== undefined ? { baseAheadCommitCount: gitState.baseAheadCommitCount } : {}),
       ...(gitState?.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
       ...(gitState?.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
@@ -829,12 +846,15 @@ export async function collectFactoryLocalItems(
 
     const { plan, badges } = deriveLocalPrePrPlan(
       {
+        workflowId: effectiveWorkflow.workflowId,
+        policyKey,
+        branchReady: !detached && branch !== baseBranch && branch !== baseBranch.replace(/^origin\//, ""),
         headOid,
         agentRunning,
         git: gitSummary,
         review,
       },
-      effectiveWorkflow.steps,
+      steps,
       run,
     );
     const nextLanding = localBase && plan.find((entry) => entry.step.kind === "land_local" && entry.status === "current");
@@ -900,6 +920,7 @@ export async function collectFactoryLocalItems(
       review,
       workflowId: effectiveWorkflow.workflowId,
       workflowName: effectiveWorkflow.workflowName,
+      ...(policyKey ? { policyKey } : {}),
       prMode: effectiveWorkflow.prMode,
       ...(localLandingWarning ? { localLandingWarning } : {}),
       plan,
@@ -1255,7 +1276,8 @@ export async function advanceFactoryLocalStep(
         ...baseRun,
         resumedGates: [
           ...baseRun.resumedGates.filter((entry) => entry.stepId !== pausedStep.id),
-          { stepId: pausedStep.id, headOid, at: now },
+          { stepId: pausedStep.id, headOid, at: now,
+            ...(item.policyKey ? { policyKey: item.policyKey, baseOid: item.git.baseTipCommit } : {}) },
         ],
       },
       { stepId: pausedStep.id, stepLabel: pausedStep.label, event: "gate_resumed", headOid },
