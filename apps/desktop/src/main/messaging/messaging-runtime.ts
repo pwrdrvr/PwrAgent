@@ -613,6 +613,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       };
       config: DesktopMessagingConfig | DesktopMessagingConfigLoader;
       readDevelopmentWorkingUpdatesDefault?: () => MessagingToolUpdateMode;
+      workflowInboundHandler?: MessagingControllerOptions["workflowInboundHandler"];
       automationInboundHandler?: MessagingAutomationInboundHandler;
       automationInboundMatches?: MessagingAutomationInboundMatcher;
       /**
@@ -2068,6 +2069,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
           }] : [],
         }),
       } : getRbacPolicyService().providerFor(adapter.channel),
+      workflowInboundHandler: this.options.workflowInboundHandler,
       automationInboundHandler: this.options.automationInboundHandler,
       onInboundPreview: (event) => publishInboundPreview(event),
       backend: this.options.backendBridge,
@@ -4111,6 +4113,7 @@ export function initializeDesktopMessagingRuntime(
         const { readSavedTelegramConnectionIds } = await import("../settings/config-store/saved-telegram-connection-ids");
         return readSavedTelegramConnectionIds();
       },
+      workflowInboundHandler: (event, permitted) => getDesktopAutomationService().onWorkflowMessage(event, permitted),
       automationInboundHandler: (event) =>
         getDesktopAutomationService().handleMessagingInboundEvent(event),
       automationInboundMatches: (event) =>

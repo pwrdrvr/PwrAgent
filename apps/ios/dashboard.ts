@@ -14,7 +14,7 @@ export const groups = ["Needs you", "Running", "To review", "Other"] as const;
 export type Work = Thread & {
   host: Computer; state: string; group: typeof groups[number]; unread: boolean;
   project: string; summary: string; updated: number; created: number;
-  pinned: boolean; partial: boolean; model: string; reviews: Review[]; omitted: number;
+  pinned: boolean; reviews: Review[]; omitted: number;
 };
 
 // Never use an id from a row as a routing authority. The pinned computer
@@ -43,12 +43,18 @@ function review(value: Value): Review {
   };
 }
 
+const attentionLabels = new Map([
+  ["recent", "Recent"], ["approval", "Approval needed"], ["input", "Input needed"],
+  ["question", "Open question"], ["failed", "Turn failed"], ["held", "Message held"],
+  ["blocked", "Check dependency"], ["running", "Running"], ["review", "Review"],
+]);
+
 export function work(host: Computer, value: Value): Work {
   const row = fields(value);
   const id = row.get(1), backend = row.get(17);
   check(typeof id === "string" && !!id && typeof backend === "string" && !!backend);
   const text = (field: number) => String(row.get(field) ?? "");
-  const state = text(18);
+  const state = attentionLabels.get(text(18)) ?? "";
   const group = !state || state === "Recent" ? "Other"
     : state === "Review" ? "To review" : state === "Running" ? "Running" : "Needs you";
   const attached = row.get(21);
@@ -58,7 +64,7 @@ export function work(host: Computer, value: Value): Work {
     updated: Number(row.get(8) ?? 0), created: Number(row.get(27) ?? 0),
     unread: row.get(19) === true, project: text(20), reviews,
     omitted: Number(row.get(22) ?? 0) - reviews.length, summary: text(23),
-    partial: row.get(24) === true, pinned: row.get(25) === true, model: text(26),
+    pinned: row.get(25) === true,
   };
 }
 

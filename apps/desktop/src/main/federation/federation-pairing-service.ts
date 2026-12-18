@@ -578,13 +578,20 @@ export class FederationPairingService {
   }
 
   async startPairing(params?: {
+    connectEndpoint?: string;
     permissionRole?: FederationPeerRole;
   }): Promise<{
     session: FederationPairingSessionSnapshot;
     fullInvite: string;
   }> {
     const permissionRole: FederationPeerRole =
-      params?.permissionRole === "full" ? "full" : "contained";
+      !params?.connectEndpoint && params?.permissionRole === "full" ? "full" : "contained";
+    if (params?.connectEndpoint) {
+      const current = this.sessions.getSnapshot().session;
+      if (this.inFlightStarts || current?.state === "open" || current?.state === "claimed") {
+        throw new Error("Finish or stop the current pairing before opening another code.");
+      }
+    }
     const generation = ++this.sessionGeneration;
     this.inFlightStarts += 1;
     let minted: Awaited<ReturnType<FederationPairingServiceOptions["generateInvite"]>>;
@@ -608,6 +615,7 @@ export class FederationPairingService {
     try {
       const decoded = decodeFederationInvite(minted.invite);
       started = this.sessions.start({
+        connectEndpoint: params?.connectEndpoint,
         invite: decoded,
         permissionRole,
         enrollmentId: minted.enrollmentId,
@@ -637,6 +645,7 @@ export class FederationPairingService {
     if (!current || current.state !== "open") {
       throw new Error("No open pairing session to update.");
     }
+    if (current.connectEndpoint) throw new Error("Connect codes grant contained access. Stop this code before changing access.");
     const expectedGeneration = ++this.sessionGeneration;
     const expectedSessionId = current.id;
     const remainingMs = Math.max(60_000, current.expiresAt - this.now());

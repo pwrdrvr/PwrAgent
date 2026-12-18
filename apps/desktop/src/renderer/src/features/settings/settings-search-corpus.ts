@@ -78,22 +78,26 @@ export function settingsSearchRequirements(
       fix: { section: "models", sub: "codex" },
     };
     // The Embeddings page shows its model, agent and setup cards for the
-    // saved provider; each says which provider has to be chosen first.
+    // saved choice in its Embedding model picker; each says what to choose
+    // there first. The managed local model sets its own model and server, so
+    // it hides them.
     const embeddingsProvider = snapshot.models.embeddings?.provider ?? "off";
+    const embeddingsManaged = embeddingsProvider === "local" && snapshot.models.embeddings?.managedLocal === true;
     const embeddingsPage = { section: "models" as const, sub: EMBEDDINGS_FOCUS };
+    const useOwnServer = "Choose Your own server first";
     requirements["embeddings-provider"] = {
-      available: embeddingsProvider !== "off",
-      reason: "Choose an embeddings provider first",
+      available: embeddingsProvider !== "off" && !embeddingsManaged,
+      reason: embeddingsManaged ? "Choose Your own server or a hosted provider first" : "Choose an embeddings provider first",
       fix: embeddingsPage,
     };
     requirements["embeddings-agent-access"] = {
       available: embeddingsProvider === "openai" || embeddingsProvider === "local",
-      reason: "Choose OpenAI or Local embeddings first",
+      reason: "Choose OpenAI or a model on this Mac first",
       fix: embeddingsPage,
     };
     requirements["embeddings-endpoint"] = {
-      available: embeddingsProvider === "custom" || embeddingsProvider === "local",
-      reason: "Choose Custom hosted or Local embeddings first",
+      available: embeddingsProvider === "custom" || (embeddingsProvider === "local" && !embeddingsManaged),
+      reason: embeddingsManaged ? useOwnServer : "Choose Custom hosted or Your own server first",
       fix: embeddingsPage,
     };
     requirements["embeddings-key"] = {
@@ -102,8 +106,8 @@ export function settingsSearchRequirements(
       fix: embeddingsPage,
     };
     requirements["embeddings-local"] = {
-      available: embeddingsProvider === "local",
-      reason: "Choose Local embeddings first",
+      available: embeddingsProvider === "local" && !embeddingsManaged,
+      reason: useOwnServer,
       fix: embeddingsPage,
     };
   }

@@ -1,6 +1,7 @@
 /** Capture the connection ID up to the first separator. An underscore in the ID
  * must be followed by a non-underscore. Shared with the role input schema. */
 export const SCRIPT_CONNECTOR_GRANT_PATTERN = /^mcp__((?:[a-zA-Z0-9.:-]|_(?!_)){1,256})__[a-zA-Z0-9_.-]{1,256}$/;
+export const SCRIPT_SCHEMA_REVISION_PATTERN = /^script-v1:[a-f0-9]{64}$/;
 
 /** A connector grant is data, never an invocable owner tool name. The first
  * separator after the prefix must identify exactly one connection. */

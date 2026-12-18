@@ -137,6 +137,39 @@ const compactFields = {
 export const compactRow = row(compactFields, {
   threadId: 1, parentId: 2, title: 4, providerKind: 6, updatedAtMs: 8, backend: 17,
 });
+// The owner cuts presentation text by UTF-16 units; three UTF-8 bytes cover each unit.
+function units(max: number) {
+  return refine(text(3 * max), `${max} UTF-16 units`, value => value.length <= max);
+}
+// Inventory rows keep compact numbering and add closed dashboard fields. Review
+// rows carry no forge URL, only its product kind.
+const inventoryReview = row({
+  provider: id, org: id, repo: id, number: integer(1, 0xffffffff), title: opt(units(160)),
+  checkState: one("failing", "passing", "pending", "unknown", "skipped"),
+  lifecycleState: one("open", "merged", "closed"), reviewState: opt(one("draft", "ready_for_review")),
+  baseRefName: opt(id), headRefName: opt(id), mergeState: opt(one("mergeable", "conflicting", "unknown")),
+  headSha: opt(id), forgeKind: opt(one("github", "gitlab")), checksStillRunning: opt(bool),
+  mergeQueueKind: opt(one("merge_queue", "merge_train")),
+  mergeQueueState: opt(one("not_queued", "queued", "group_checks_running", "merging", "unmergeable",
+    "removed", "merged_by_queue")),
+  mergeQueueRemovedReason: opt(one("checks_failed", "checks_timed_out", "merge_conflict", "other")),
+  changedFiles: opt(u32), additions: opt(u32), deletions: opt(u32), commitCount: opt(u32), baseSha: opt(id),
+  allowedMergeMethods: opt(array(one("squash", "rebase", "merge"), 3)), mergeQueuePosition: opt(u32),
+});
+const inventoryRow = refine(row({
+  ...compactFields,
+  attention: one("recent", "approval", "input", "question", "failed", "held", "blocked", "running", "review"),
+  inInbox: bool, projectLabel: opt(units(100)), reviews: opt(array(inventoryReview, 8, 1)), reviewCount: opt(u32),
+  summary: opt(units(160)), pinned: opt(lit(true)),
+  createdAtMs: opt(u64),
+}, {
+  threadId: 1, parentId: 2, title: 4, providerKind: 6, updatedAtMs: 8, backend: 17, attention: 18, inInbox: 19,
+  projectLabel: 20, reviews: 21, reviewCount: 22, summary: 23, pinned: 25,
+  createdAtMs: 27,
+}), "review count covers reviews", v => v.reviews === undefined
+  ? v.reviewCount === undefined
+  : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
+const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
 export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
@@ -168,13 +201,22 @@ const projection = one("compact", "full");
 function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
   return [kind, row({ kind: lit(kind), projection, selector })] as const;
 }
-const listScope = tagged("kind", 1, [
+const baseListScope = tagged("kind", 1, [
   listSelector("lens", lensSelector),
   listSelector("project", row({ projectKey: id, group: opt(id) })),
   listSelector("exact", threadKey),
   listSelector("archive", array(threadKey, 200, 1)),
   listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
 ]);
+const listScope = union(baseListScope,
+  row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
+  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey }),
+);
+const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
+  !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
+    && pr.headSha === undefined && pr.baseSha === undefined && pr.allowedMergeMethods === undefined
+    && pr.mergeQueueKind === undefined && pr.mergeQueueRemovedReason === undefined && pr.mergeQueuePosition === undefined
+    && pr.changedFiles === undefined && pr.commitCount === undefined && pr.additions === undefined && pr.deletions === undefined));
 const queueScope = tagged("kind", 2, [
   ["summary", row({ thread: threadKey, kind: lit("summary") })],
   ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
@@ -185,7 +227,7 @@ function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, 
 }
 
 export const collections = {
-  [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow)),
+  [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow, inventoryRow)),
   [Id.PROJECT_DIRS]: collection(1, 1n, union(
     row({ kind: lit("roots") }), row({ kind: lit("children"), projectKey: id }),
   ), row({ key: id, label, path: id })),
@@ -219,9 +261,12 @@ export function collectionRequest<K extends Id, S, A>(collectionId: K, scope: Sc
   });
 }
 
-export function collectionResponse<T>(item: Schema<T>) {
+const listMetadata = union(lensMetadata, queueMetadata);
+export function collectionResponse<T, M = Infer<typeof listMetadata>>(
+  item: Schema<T>, metadataSchema: Schema<M> = listMetadata as Schema<M>,
+) {
   const base = { collectionRev: digest, snapshot: replayCursor };
-  const metadata = opt(union(lensMetadata, queueMetadata));
+  const metadata = opt(metadataSchema);
   const window = { ...base, rangeRev: digest };
   const meta = { nextCursor: opt(cursor), totalHint: opt(u32), stringTable: opt(array(text(4096), 4096)) };
   const ops = array(union(pair(lit(1), u16), pair(lit(2), item)), 200);
@@ -465,6 +510,13 @@ function buildCommands() {
   const move = row({ dirId: id, destination: id, expectedHead: id });
   const work = row({ runId: id, itemId: id, revision });
   const todoAction = { itemId: id, revision };
+  const reviewedStart = row({
+    model: id, program: one("daybreakBlue", "daybreakRed"), promptHash: digest,
+    executionMode: one("inherit", "default", "auto", "full-access"), nativeAccessMode: opt(id),
+    instanceId: opt(peer), reasoningEffort: opt(id), workMode: opt(one("local", "worktree")),
+    environment: opt(id), speed: opt(one("standard", "fast", "ultrafast")),
+    placement: opt(one("sibling", "sub_thread", "top_level")), startNewThread: opt(bool), allowOpenItems: opt(bool),
+  });
   const request = row({ requestId: id });
   const action = row({ actionId: id });
   const setting = row({ name: id, value: union(id, bool, u32) });
@@ -590,7 +642,10 @@ function buildCommands() {
     "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
     "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
-    "todo.action": todos(workScope, row({ ...todoAction, actionId: id })),
+    "todo.action": todos(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
+      "reviewed choices belong to a thread start", v => !v.start || v.actionId === "start_thread"),
+      row({ revision, startedThread: opt(row({ backend: id, threadId: id, instanceId: opt(peer), instanceLabel: opt(label),
+        setupFailure: opt(label) })), result: opt(body), prelaunchRefusal: opt(bool) })),
     "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
     "todo.disarm": todos(workScope, row(todoAction)),
     "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),
@@ -777,18 +832,27 @@ function buildRegistry() {
       allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
     }, value => {
       let projection: Schema = item;
+      let metadata: Schema | undefined;
+      let profileVersion = 1;
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
         projection = selected.projection === "full" ? fullRow : compactRow;
+        if (selected.projection === "summary") {
+          profileVersion = 2;
+          const target = selected.kind === "exact" ? selected.selector : undefined;
+          projection = target ? refine(inventoryRow, "requested thread", item =>
+            item.threadId === target.threadId && item.backend === target.backend) : inventoryLinkRow;
+          metadata = inventoryMetadata;
+        }
       } else if (key === Id.THREAD_QUEUE) {
         const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
         requiredGrantScopes = entry ? 3n : mask;
         projection = entry ? queueEntry : queueSummary;
       }
       return {
-        requiredGrantScopes,
-        responseSchema: refine(collectionResponse(projection), "matching reuse revision", response => {
+        requiredGrantScopes, profileVersion,
+        responseSchema: refine(collectionResponse(projection, metadata), "matching reuse revision", response => {
           if (response.kind === 1) return !!value.knownRev && sameValue(value.knownRev, response.collectionRev);
           if (response.kind === 2) {
             return !!value.knownBaseline && sameValue(value.knownBaseline.rangeRev, response.rangeRev);

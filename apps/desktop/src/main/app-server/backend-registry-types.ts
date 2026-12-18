@@ -610,6 +610,8 @@ export type QuitThreadSource = {
 export type LiveCodexToolItem = { turnId: string; itemType: string; turnEnded?: boolean };
 
 export type PendingServerRequest = {
+  /** Owner-created approval. The durable workflow's signal controls withdrawal. */
+  workflow?: true;
   owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string; elicitationId?: string };
   /**
    * A sub-agent raised it on `owner`, and it waits on the thread that owns

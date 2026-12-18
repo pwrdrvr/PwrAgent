@@ -538,6 +538,14 @@ export class ThreadModelSettings {
     };
   }
 
+  async observeCodexThreadProvider(threadId: string) {
+    if (this.configuration.resolveCodexModelProvidersFn().length > 0
+      && this.codexClient.reportedModelProviderForThread
+      && !this.codexClient.reportedModelProviderForThread(threadId)) {
+      return await this.codexClient.readThreadModelSettings?.({ threadId }) ?? {};
+    }
+  }
+
   async assertRequestedThreadModelAvailable(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -548,12 +556,7 @@ export class ThreadModelSettings {
       await this.host().getBackendLaunchpadOptions(params.backend, "model-override-admission"),
       { model: params.model });
     if (params.backend === "codex") {
-      let observedCodexSettings: { model?: string; reasoningEffort?: string } | undefined;
-      if (this.configuration.resolveCodexModelProvidersFn().length > 0
-        && this.codexClient.reportedModelProviderForThread
-        && !this.codexClient.reportedModelProviderForThread(params.threadId)) {
-        observedCodexSettings = await this.codexClient.readThreadModelSettings?.({ threadId: params.threadId }) ?? {};
-      }
+      const observedCodexSettings = await this.observeCodexThreadProvider(params.threadId);
       this.assertCodexModelKeepsThreadProvider(params.threadId, params.model);
       return observedCodexSettings;
     }

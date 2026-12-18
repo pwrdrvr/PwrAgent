@@ -23,7 +23,7 @@
  */
 
 import { parseDocument } from "yaml";
-import { parsePromptVariables, type PromptVariable } from "./prompt-template";
+import { parsePromptVariables, type PromptMode, type PromptVariable } from "./prompt-template";
 
 export type SavedPromptSource = "personal" | "repository";
 
@@ -36,6 +36,7 @@ export type SavedPrompt = {
   /** Canonical composer Markdown. */
   body: string;
   variables?: PromptVariable[];
+  mode?: PromptMode;
   source: SavedPromptSource;
   /**
    * The project checkout a personal prompt belongs to; absent for a prompt
@@ -116,7 +117,7 @@ export function toSavedPromptName(value: string): string {
     .replace(/[._-]+$/, "");
 }
 
-type FrontMatter = { variables?: PromptVariable[] } & Partial<Record<"name" | "description" | "project", string>>;
+type FrontMatter = { mode?: PromptMode; variables?: PromptVariable[] } & Partial<Record<"name" | "description" | "project", string>>;
 
 const FRONT_MATTER_KEYS = new Set(["name", "description", "project"]);
 
@@ -173,6 +174,10 @@ function splitFrontMatter(text: string): { frontMatter: FrontMatter; body: strin
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     const key = line.slice(0, colon).trim();
+    if (key === "promptMode") {
+      const mode = line.slice(colon + 1).trim();
+      if (mode === "fallback" || mode === "skip") frontMatter.mode = mode;
+    }
     if (!FRONT_MATTER_KEYS.has(key)) continue;
     frontMatter[key as "name" | "description" | "project"] = parseScalar(line.slice(colon + 1));
   }
@@ -199,7 +204,8 @@ export function parseSavedPromptFile(params: {
   updatedAt?: number;
 }): SavedPrompt {
   const { frontMatter, body } = splitFrontMatter(params.text);
-  const name = toSavedPromptName(frontMatter.name ?? "") || toSavedPromptName(fileStem(params.filePath)) || "prompt";
+  const rule = params.source === "personal" && frontMatter.name?.endsWith("*");
+  const name = rule ? frontMatter.name! : toSavedPromptName(frontMatter.name ?? "") || toSavedPromptName(fileStem(params.filePath)) || "prompt";
   const description = frontMatter.description?.trim().slice(0, SAVED_PROMPT_DESCRIPTION_MAX_LENGTH);
   const projectPath = params.source === "repository"
     ? params.projectPath
@@ -209,6 +215,7 @@ export function parseSavedPromptFile(params: {
     name,
     ...(description ? { description } : {}),
     body: body.endsWith("\n") ? body.slice(0, -1) : body,
+    ...(params.source === "personal" && frontMatter.mode ? { mode: frontMatter.mode } : {}),
     ...(frontMatter.variables ? { variables: frontMatter.variables } : {}),
     source: params.source,
     ...(projectPath ? { projectPath } : {}),

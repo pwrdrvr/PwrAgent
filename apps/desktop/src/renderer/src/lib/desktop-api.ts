@@ -2060,6 +2060,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     provider: "github" | "gitlab";
     recheck?: boolean;
   }) => Promise<ForgeHostDiscoverySnapshot>;
+  managedEmbeddings?: (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ) => Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null>;
   readSettings?: (
     request?: ReadDesktopSettingsRequest
   ) => Promise<ReadDesktopSettingsResponse>;
@@ -2844,13 +2847,17 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   writeKeybindings?: (
     request: KeybindingWriteRequest,
   ) => Promise<KeybindingsSnapshot>;
+  /** Scoped workflow prompts, previews and revision history. */
+  factoryPrompt?: (
+    request: import("@pwragent/shared/prompt-template").PromptCommand,
+  ) => Promise<import("@pwragent/shared/prompt-template").PromptCommandResult>;
+  factoryRouting?: (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ) => Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult>;
   /**
    * Saved prompts for the composer's `/` picker: the operator's own, from
    * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
    */
-  factoryRouting?: (
-    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
-  ) => Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult>;
   listSavedPrompts?: (
     request: SavedPromptsListRequest,
   ) => Promise<SavedPromptsListResult>;

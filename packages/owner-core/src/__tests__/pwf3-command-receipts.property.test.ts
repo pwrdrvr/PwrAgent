@@ -159,6 +159,35 @@ it("reconciles a stale in-process retry even when the original provider call has
   expect(run).toHaveBeenCalledTimes(1);
 });
 
+it("keeps a live reviewed start dispatching while the owner prepares the worktree", async () => {
+  const f = fixture();
+  const context = { ...caller, grants: 8n };
+  const key = { ...lookup, tag: "todo.action", target: { kind: "thread", thread: target } } satisfies Lookup;
+  const input: Dispatch = { ...key, createdAtMs: 100n, payloadHash: new Uint8Array(32), typedInput: {
+    itemId: "card", revision: new Uint8Array(16), actionId: "start_thread",
+    start: { model: "sol", program: "daybreakBlue", promptHash: new Uint8Array(32), executionMode: "inherit" },
+  } };
+  input.payloadHash = await commandHash(input, encode);
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const finish = new Promise<void>(resolve => { release = resolve; });
+  const job = f.engine.dispatch(context, input, async () => {
+    enter();
+    await finish;
+    return { state: "completed", outcome: "completed" };
+  });
+  await entered;
+  try {
+    f.advance(300001);
+    expect(f.engine.lookup(context, key).state).toBe("dispatching");
+  } finally {
+    release();
+    await job;
+  }
+  expect(f.engine.lookup(context, key).state).toBe("completed");
+});
+
 it("coalesces across paths and fences conflicts while the effect is pending", async () => {
   const { engine, open, events } = fixture();
   let enter!: (work: CommandWork) => void;

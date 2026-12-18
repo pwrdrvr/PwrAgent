@@ -7,6 +7,7 @@ import { computeApiKeySha256Prefix, type ApiKeyRecord } from "@pwragent/shared/a
 import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import { eligibleEmbeddingKey, embeddingSpaceForSettings, resolveEmbeddingSettings } from "./embedding-config";
 import { postEmbeddingBatch, requestEmbeddingHttp, type EmbeddingHttpRequest } from "./embedding-http";
+import type { ManagedEmbeddingConnection } from "./managed-embedding-process";
 
 type EmbeddingRuntimePorts = {
   readSettings(): EmbeddingSettings | undefined;
@@ -15,6 +16,7 @@ type EmbeddingRuntimePorts = {
   resolveKey(id: string, endpoint: string): Promise<string | undefined>;
   recordAuthError(id: string, status: number): void;
   request?: EmbeddingHttpRequest;
+  managedConnection?: () => ManagedEmbeddingConnection | undefined;
 };
 
 type OwnerEmbeddingSettings = Pick<import("../settings/desktop-settings-service").DesktopSettingsService,
@@ -24,6 +26,7 @@ export function createOwnerEmbeddingRuntime(
   settings: OwnerEmbeddingSettings,
   isRunning: () => boolean,
   request?: EmbeddingHttpRequest,
+  managedConnection?: () => ManagedEmbeddingConnection | undefined,
 ) {
   return createEmbeddingRuntime({
     readSettings: () => isRunning() ? settings.readModelsConfig().embeddings : undefined,
@@ -33,7 +36,7 @@ export function createOwnerEmbeddingRuntime(
     recordAuthError: (keyId, statusCode) => settings.recordApiKeyAuthError(keyId, {
       statusCode, feature: "embeddings", message: "The embedding provider rejected this API key.",
     }),
-    request,
+    request, managedConnection,
   });
 }
 
@@ -41,6 +44,8 @@ export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
   function selectProvider(requireMcp = false): EmbeddingProvider | null {
     const settings = resolveEmbeddingSettings(ports.readSettings());
     if (!settings) return null;
+    const managed = settings.managedLocal ? ports.managedConnection?.() : undefined;
+    if (settings.managedLocal && (!managed || managed.closed.aborted)) return null;
     if (requireMcp) {
       if (settings.mcpAccess === "off" || settings.mcpAccess !== settings.provider) return null;
       if (settings.provider === "openai") {
@@ -70,6 +75,12 @@ export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
           headers.Authorization = `Bearer ${key}`;
           if (provider === "openai" && record.organizationId) headers["OpenAI-Organization"] = record.organizationId;
           if (provider === "openai" && record.projectId) headers["OpenAI-Project"] = record.projectId;
+        }
+        if (managed) {
+          if (ports.managedConnection?.() !== managed || managed.closed.aborted) throw new EmbeddingError("unavailable");
+          return await postEmbeddingBatch({ ...settings, endpoint: managed.endpoint }, inputs,
+            { Authorization: managed.authorization }, AbortSignal.any([signal, managed.closed]),
+            ports.request ?? requestEmbeddingHttp, () => {});
         }
         return await postEmbeddingBatch(settings, inputs, headers, signal, ports.request ?? requestEmbeddingHttp, (status) => {
           const live = record && eligibleEmbeddingKey(settings, ports.readKeyRecords());

@@ -88,6 +88,7 @@ Direct audit of `~/github/t3code` (`docs/internals/04_environment-auth.md`, `05_
 4. **One Transport Retry Supervisor, In-Place Renewal & 20 s Reverse-Proxy Heartbeat (`09_connection-runtime.md`, `socketHeartbeat.ts`):** A single per-peer supervisor owns reconnects with jittered exponential backoff; foreground/network events probe the healthy session before replacing it; credential renewal happens in-place without dropping open streams; Control lane emits a 20 s `PING`/`PONG` so Cloudflare/nginx/ALB proxies never time out idle sockets at 60 s.
 5. **Narrowing-Only Scopes, Static Per-RPC Authorization & Fenced `linkOrigin` (`04_environment-auth.md`, `05_remote.md`):** Grants narrow only (never expand on split), every RPC statically declares its required `grant_scopes` bit, routes are untrusted hints (never fall back to loopback when a remote endpoint fails; never downgrade HTTPS→HTTP), and delegated remote threads carry immutable `link_origin` metadata fenced below full access.
 6. **URL Fragment Pairing Secrets (`05_remote.md:51-53`):** Pairing links place one-time CPace secrets strictly in the URL `#code=` fragment (never query parameters) so secrets never leak to HTTP access logs, proxies, or browser history.
+7. **Keep list and transcript reads independent.** In `t3code/packages/contracts/src/orchestrationV2.ts`, `OrchestrationV2ThreadShell` holds linked reviews, while `OrchestrationV2ThreadHistoryPage` carries items and continuation state. `threadPullRequest.ts` defines the linked snapshot and `rpc.ts` separates PR details and checks. PWF3 keeps one collection method, fetches more expensive fields only for a selected thread (§8.1), and derives reply controls from the authenticated grant.
 
 **What `PWF3` deliberately does NOT copy from `t3code`:** `t3code` relies on outer HTTPS + DPoP without inner E2EE (exposing plaintext to `cloudflared`/reverse proxies) and splits initial snapshots across separate HTTP GET endpoints with WebSocket fallbacks (maintaining dual HTTP+WS serialization & auth paths). `PWF3` keeps **one multiplexed, end-to-end encrypted wire protocol** across all carriers.
 
@@ -132,6 +133,7 @@ Carrier A runs over RFC 6455 WebSocket (binary frames only) or any reliable byte
 #### 3.2.1 WebSocket Upgrade Binding
 - **Canonical Endpoint:** `GET /v3/fed/ws` (exact path; legacy paths removed in 1.7.0).
 - Desktop, Outpost and mobile use this same endpoint. Retire `/v3/fed/lite`. Preserve separate device pins, explicit approval and ingress checks (§5.3a, §11.2). A device pin never inherits desktop trust.
+- On a shared listener, `X-PwrAgent-Device: 1` selects the device trust store before upgrade. Reject other header values and never retry a device handshake against desktop pins. The selector conveys no rights. Connect activation MUST verify that the authenticated upgrade probe reached this route and that the unauthenticated control never reached the origin.
 - **Mandatory Subprotocol:** Client MUST send `Sec-WebSocket-Protocol: pwragent-fed.v3`. Server MUST echo `Sec-WebSocket-Protocol: pwragent-fed.v3` or reject with HTTP `426 Upgrade Required` / `400 Bad Request`. The echo alone cannot admit a session. Both peers MUST enforce §6.1 on every carrier.
 - **Binary Frames Only:** Text WebSocket frames (`opcode 0x01`) MUST cause immediate close (`1003 Unsupported Data`).
 - **Pre-Auth Size Ceiling:** Before SIGMA-I handshake completes, each WebSocket message MUST NOT exceed **`4,096` bytes** (`4 KiB`).
@@ -604,6 +606,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | Profile ID and name | Extra feature | Grant | Method or topic | Direction | Request → result or stream |
 |---|---|---:|---|---|---|
 | 1 NAVIGATION | 2 for deltas | 1 | `collection.read` | R→O for lists and projects, R→G for directory | §§8.1–8.2 → CollectionResponse |
+| 1 NAVIGATION v2 | 2 for deltas | 1 | `collection.read` and corresponding collection subscription | R→O | THREAD_LIST `summary` (§8.1) |
 | 1 NAVIGATION | 3 | 1 | directory topic | G→interested peer | §8.4 PeerDirDelta |
 | 1 NAVIGATION | 5 | 3 | `search.content` | R→O | §8.2 scoped query → hits, end |
 | 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
@@ -699,9 +702,16 @@ export type Pwf3IpcResult<T> =
 1. **`ThreadIndexRow` (Sidebar / Attention / Lens Rows — Target ≤ 250 B/row in CBOR):**
    The full projection uses keys 1–17 in order. Required keys are 1 thread ID (text), 3 root ID (text), 4 title (text), 5 status flags (u32), 6 provider kind (u8), 7 attention rank (u64), 8 updated milliseconds (u64), 10 linked repo count, 11 unread count, 12 pending count, 14 queue depth (counts u16), 16 row revision (first 16 bytes of SHA-256 of the canonical row excluding 16) and 17 exact backend (text). Optional keys are 2 parent ID, 9 primary repo key, 13 PR badge count and 15 link origin. Field 6 groups Codex (1), Claude (2) and ACP (3). It cannot replace field 17 (e.g. `acp:antigravity`).
 
-   The compact projection requires only 1, 4, 6 and 17, permits 2 and 8, and forbids other keys. Both projections decode to distinct validated variants on every client. An omitted count is unknown. Revision and baseline keys include the projection.
+   The compact projection requires only 1, 4, 6 and 17, permits 2 and 8, and forbids other keys. The selected projection determines the closed row schema on every client. An omitted count is unknown. Revision and baseline keys include the projection.
    - **Prohibited in `ThreadIndexRow`:** Peer capability arrays, viewer-local UI state (collapse maps, local drafts), full `workspaceDirectories`, branch arrays, recent commits, audit logs, sub-agent transcripts, or full PR payloads.
    - Measure encoded sizes against the target at the codec boundary.
+
+   **NAVIGATION profile 1, version 2.** Add one `summary` projection. Only `{1:"lens", 2:"summary", 3:{1:"inventory"}}` and `{1:"exact", 2:"summary", 3:ThreadKey}` are valid. Require v2 at each hop for these reads and their subscriptions. Reject v1 with `ERR_PROFILE_UNSUPPORTED`. The existing `compact` and `full` shapes remain unchanged, including on the inventory lens.
+
+   - Start with the compact fields. Require 18 attention reason (`recent`, `approval`, `input`, `question`, `failed`, `held`, `blocked`, `running` or `review`) and 19 inbox membership (bool). Localize labels on the viewer. Optional fields are 20 project label (100 UTF-16 units), 21 linked reviews (1–8), 22 total reviews (u32, present exactly with 21 and at least its length), 23 preview (160 units), 25 pinned (true only) and 27 creation time (u64 milliseconds). Omit 24 and 26. Truncate only at a Unicode scalar boundary.
+   - Each link requires 1 provider, 2 organization, 3 repository, 4 positive u32 number, 6 check state and 7 lifecycle. Allow 5 title (160 units), 8 review state, 11 merge state, 13 forge kind, 14 checks running and 16 queue state. Use the closed enums and bounds in [the registry](../../packages/shared/src/contracts/pwf3-registry.ts).
+   - Only an exact selection for the authorized ThreadKey may also carry 9–10 base and head ref names, 12 head SHA, 15 queue kind, 17 removal reason, 18–21 file, addition, deletion and commit counts, 22 base SHA, 23 allowed merge methods and 24 queue position. The source is the owner's cached navigation snapshot. No forge URL, paths, commit lists, logs, live Git queries or merge authority. `THREAD_PRS` and Git operations keep their own profile and grants. A one-shot selection never advances or replaces the live list or history subscription.
+   - A device using this projection negotiates NAVIGATION v2 and THREADS_CORE v1. Its list window requests at most 50 rows. Read an updated title with `exact/compact`. `thread.history` remains keys 1–4. A device's authenticated receive grant at the owner must include all of mask 7 to submit a text turn. The owner rechecks policy at dispatch.
 
 2. **`ThreadDetailHeader` (Selected Thread Header — Guaranteed Bounded Regardless of Repo Count!):**
    - Core thread runtime metadata, active model/mode, provider session state, active lock/lease, compact **`workspace_summary_count: u16`**, inline **`WorkspaceGitSummary[]`** (at most **16** compact summaries inline; if `> 16`, additional repos load via `CollectionId.WORKSPACE_DIRS`!), and a **`collection_manifest: Map<CollectionId, CollectionSummary { count, rev }>`** for lazy-loaded panels (PRs, sub-agents, audit logs, queue, scheduled actions, todos, dependencies).
@@ -771,7 +781,7 @@ CollectionId: u16 =
     8?: resume: ReplayCursor         // Last applied collection cursor (§8.5)
   }
   ```
-- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..9`):**
+- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..10`):**
   1. **`1 = Unchanged`**: `{ 1: 1, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor) }` — entire collection matches `known_rev`.
   2. **`2 = RangeUnchanged`**: `{ 1: 2, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 7?: next_cursor (bstr <= 64 B) }` — requested page window matches `known_baseline.range_rev`.
   3. **`3 = Page`**: `{ 1: 3, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: items (Item[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — full page encoded in a single `O(k)` pass.
@@ -779,6 +789,8 @@ CollectionId: u16 =
      - `Keep(prior_idx: u16)` = `[1, prior_idx]`. Match duplicate rows with distinct prior slots.
      - `Insert(item: Item)` = `[2, item]`.
      - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
+
+Response key 10 is optional scope-specific metadata on any variant. For `summary` the only permitted shape is `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages and includes it in the collection revision. Never repeat coverage on each row.
 
 Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer in `0..4294967295`. Zero is present. Reject overflow, negative and noninteger values. One shared decoder MUST preserve this field through budget encoding, RPC, relay, IPC, cache and mobile. Never re-decode and patch it. On Unchanged or RangeUnchanged reject key 8. Request key 8 is a different field.
 
@@ -788,7 +800,7 @@ Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer i
 
 | Collection | Key 2 scope map (native target) | Projection |
 |---|---|---|
-| THREAD_LIST | `{1: kind, 2: projection, 3: selector}` | §8.1 `full` or `compact` |
+| THREAD_LIST | `{1: kind, 2: projection, 3: selector}` | §8.1 `full`, `compact` or `summary` (NAVIGATION v2) |
 | PROJECT_DIRS | `{1: roots}` or `{1: children, 2: projectKey}` | key, label, path |
 | WORKSPACE_DIRS / THREAD_PRS / THREAD_SUBAGENTS / THREAD_AUDIT_LOGS | ThreadKey | summary / PR org, repo, number, title / monitor, task, title / transition ID, modes, status, time |
 | WORKSPACE_BRANCHES / WORKSPACE_COMMITS | `{1: dirId}` | BranchEntry / commit summary |
@@ -879,6 +891,12 @@ A transport ACK confirms delivery only. States are `accepted`, `dispatching`, `d
 | Todo and dependency writes | Mask 8. Target, item or edge ID, revision and typed patch or action. Recheck action-specific authority. |
 | Git | Status and diff are bounded reads. `git.squashMerge` requires repository, PR, expected head and base, explicit squash strategy and mask 32. Owner rechecks revisions, mergeability, checks, permissions and policy at execution. Conflict cannot select another strategy. |
 | Service, PTY and other commands | Use the registered control inputs (§8.8) and §8.9 variant. Retain receipts independently of session-local stream IDs. |
+
+**Reviewed Daybreak starts.** A start card uses the selected destination’s model catalog. A Daybreak choice applies to one new thread, including its first turn. An unselected card MUST NOT inherit Cyber access from a source thread, dispatch history or an unconsumed destination draft. The destination MUST validate the explicit OpenAI model and program against its current catalog before starting. If the viewer executes the reviewed start, the choice stays with the viewer until launchpad materialization. If a separate card owner executes it, use the native profile 3 `todo.action` command with the reviewed start choices. A caller MUST NOT pass an extra Cyber field to a legacy to-do action or retry a rejected choice as Standard.
+
+For `todo.action` with actionId `start_thread`, optional typed-input key 4 carries the reviewed Daybreak start. Its integer keys are 1 model ID, 2 program (`daybreakBlue` or `daybreakRed`), 3 SHA-256 digest of the UTF-8 reviewed prompt, 4 reviewed execution mode, 5 optional reviewed native access mode, 6 optional destination instance, 7 optional reasoning effort, 8 optional work mode, 9 optional environment, 10 optional speed, 11 optional placement, 12 optional start-from-message flag and 13 optional allow-open-items flag. The target is the raising thread. The existing item revision binds the reviewed card (unsigned updatedAt milliseconds in the low eight bytes, high eight bytes zero). Reject other action IDs or scopes with these choices. Older decoders must refuse the unknown field. All ordinary execution-mode, stale-card and destination checks still apply. The completed receipt result retains revision at key 1 and may include key 2 started thread (1 backend, 2 threadId, 3 optional instanceId, 4 optional instance label, 5 optional setup failure), key 3 bounded operator-visible result or failure text, and optional key 4 indicating a known pre-launch refusal that permits a corrected submission. The owner compares the digest to the current action prompt before execution. After a deadline the viewer follows the existing receipt while work is pending. A corrected choice can acquire a new request ID after a confirmed pre-launch refusal. An uncertain start cannot be replaced this way. The viewer updates the reviewed card directly from this receipt.
+
+The desktop owner grants native thread management to pinned, full peers named in `[federation].native_thread_manage_peers` (an array of instance IDs). The default list is empty. Reconnect to negotiate the grant. The viewer may request management from the owner independently of its own reverse-direction grant. On a routed start, every receiving hop must authorize its ingress peer and the authenticated origin. An owner executing its own card can send the selected program in the existing destination launchpad.
 
 ### 8.7 Resources and raw bulk transfer
 
@@ -1131,6 +1149,8 @@ Expect Delta, epoch 7, seq 1, Keep(0) against one prior row and total 4294967295
 ### Vector 13 — Composite anchors
 
 For two rows with thread ID `t`, the complete request key 5 and value are `05 a2 01 61 74 02 65 636f646578` for codex and `05 a2 01 61 74 02 66 636c61756465` for claude. Anchor each independently in both projections and resume each subscription. Expect distinct rows, cache entries, receipts and independently tracked cursors. With the same caller, scope, projection, order rule and two-row window, refresh revision A at revision B using the retained A baseline. Reversing the rows uses `[Keep(1), Keep(0)]` (`82 82 01 01 82 01 00`). A stale A continuation instead returns `0x0401`. Changing projection invalidates the baseline and requires a Page. Reject `05 61 74` and an unsupported list scope with `0x0404`. An absent well-formed anchor yields `0x0403`.
+
+With profile 1 v1, reject `{1:1,2:{1:"lens",2:"summary",3:{1:"inventory"}},4:50}` and its SUB_OPEN. With v2, require the same row and metadata validation for Page, Delta inserts and events. Reject a link with key 12 in this list. Accept it only in the corresponding exact summary. Reject summary fields under `compact` and keys 5 or 6 on history in both versions.
 
 ### Vector 14 — Snapshot race, restart and closed events
 

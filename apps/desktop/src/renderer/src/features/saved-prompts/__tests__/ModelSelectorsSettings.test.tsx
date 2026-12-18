@@ -74,6 +74,53 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     expect(screen.getAllByText("No selector rules.")).toHaveLength(6);
   });
 
+  it("orders a group, saves the member preferences and previews a declared role", async () => {
+    const { requests } = renderSelectors([], {
+      original: { backend: "codex" }, effective: { backend: "codex", model: "gpt-5.5" },
+      auditReason: "no_match", changed: false, matchedRuleIds: [], matchedRules: [], diagnostics: [],
+      trace: {
+        worker: { kind: "role", role: "reviewer" }, source: "rule", phase: "preview",
+        requested: { model: { kind: "profile", name: "merge-low" } }, defaults: {}, chosenIndex: 1,
+        skipped: [{ index: 0, target: { backend: "codex", model: "gpt-5.5-mini" }, reason: "Unavailable" }],
+        hops: [0, 1],
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add rule to merge-low" }));
+    const dialog = screen.getByRole("dialog");
+    choose(dialog, "Route to", "Ordered group");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add model" }));
+    choose(dialog, "Effort 2", "low");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Move gpt-5.5-mini up" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(requests.at(-1)).toMatchObject({ action: "upsert", rule: { set: {}, group: [
+      { model: "gpt-5.5-mini", reasoningEffort: "low" }, { model: "gpt-5.5" },
+    ] } });
+    choose(document.body, "Selection", "Profile or group");
+    choose(document.body, "Dry run selector", "merge-low");
+    choose(document.body, "Runs as", "Assigned role");
+    fireEvent.change(screen.getByLabelText("Role slug"), { target: { value: "reviewer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dry run" }));
+    expect(await screen.findByText(/Skipped · Unavailable/)).toBeInTheDocument();
+    expect(screen.getByText("Profile merge-low")).toBeInTheDocument();
+    expect(requests.at(-1)).toMatchObject({ action: "preview", selection: {
+      model: { kind: "profile", name: "merge-low" }, worker: { kind: "role", role: "reviewer" },
+    } });
+  });
+
+  it("keeps focus in the group editor when a model is removed", async () => {
+    renderSelectors([]);
+    fireEvent.click(await screen.findByRole("button", { name: "Add rule to merge-low" }));
+    const dialog = screen.getByRole("dialog");
+    choose(dialog, "Route to", "Ordered group");
+    const add = within(dialog).getByRole("button", { name: "Add model" });
+    fireEvent.click(add);
+    const remove = within(dialog).getByRole("button", { name: "Remove gpt-5.5-mini" });
+    remove.focus();
+    fireEvent.click(remove);
+    expect(add).toHaveFocus();
+  });
+
   it("adds a rule to a merge selector that matches Forge workflows only", async () => {
     const { requests } = renderSelectors([]);
     const opener = await screen.findByRole("button", { name: "Add rule to merge-high" });
@@ -161,6 +208,25 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     });
   });
 
+  it("keeps an edited target visible and blocks saving if discovery drops it", async () => {
+    const { rerender, factoryRouting, requests } = renderSelectors([stored("team.merge-low")]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rule team.merge-low" }));
+    const dialog = screen.getByRole("dialog");
+    choose(dialog, "Model", "Codex · GPT-5.5");
+    choose(dialog, "Reasoning effort", "high");
+    const save = within(dialog).getByRole("button", { name: "Save rule" });
+    expect(save).toBeEnabled();
+    const refreshed = { ...codex, launchpadOptions: { models: codex.launchpadOptions!.models!.slice(1) } };
+    rerender(<ModelSelectorsSettings backends={[refreshed]} factoryRouting={factoryRouting} />);
+    expect(save).toBeDisabled();
+    expect(within(dialog).getByRole("combobox", { name: "Model" })).toHaveTextContent("GPT-5.5 (unavailable)");
+    fireEvent.submit(save.closest("form")!);
+    expect(requests.some(request => request.action === "upsert")).toBe(false);
+    choose(dialog, "Model", "Codex · GPT-5.5 Mini");
+    await act(async () => { fireEvent.click(save); });
+    expect(requests.at(-1)).toMatchObject({ action: "upsert", rule: { set: { backend: "codex", model: "gpt-5.5-mini" } } });
+  });
+
   it("deletes one rule after confirming", async () => {
     const { requests } = renderSelectors([stored("selector.merge-low.1"), stored("selector.merge-low.2", { priority: 5 })]);
     fireEvent.click(await screen.findByRole("button", { name: "Delete rule selector.merge-low.2" }));
@@ -196,6 +262,26 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     expect(within(result).getByText("codex · gpt-5.5")).toBeInTheDocument();
     expect(within(result).getByText("codex · gpt-5.5-mini")).toBeInTheDocument();
     expect(within(result).getByText("selector.merge-low.1 (v1)")).toBeInTheDocument();
+  });
+
+  it("submits only efforts offered by the current preview model after catalog changes", async () => {
+    const { rerender, factoryRouting, requests } = renderSelectors([]);
+    const run = await screen.findByRole("button", { name: "Dry run" });
+    choose(document.body, "Caller's effort", "high");
+    const mini = codex.launchpadOptions!.models![1]!;
+    const refresh = (model: typeof mini) => rerender(<ModelSelectorsSettings
+      backends={[{ ...codex, launchpadOptions: { models: [model] } }]} factoryRouting={factoryRouting} />);
+    refresh(mini);
+    await act(async () => { fireEvent.click(run); });
+    expect(requests.at(-1)).toMatchObject({ action: "preview", context: { model: mini.id } });
+    expect(requests.at(-1)).not.toHaveProperty("context.reasoningEffort");
+    choose(document.body, "Selection", "One model");
+    choose(document.body, "Caller's effort", "low");
+    refresh({ ...mini, supportsReasoning: false });
+    expect(screen.getByRole("combobox", { name: "Caller's effort" })).toHaveTextContent("Model default");
+    await act(async () => { fireEvent.click(run); });
+    expect(requests.at(-1)).toMatchObject({ selection: { model: { kind: "concrete", target: { model: mini.id } } } });
+    expect(requests.at(-1)).not.toHaveProperty("selection.model.target.reasoningEffort");
   });
 
   it("dry-runs an unsaved rule from its dialog", async () => {

@@ -11,6 +11,31 @@ export type TurnRouteTarget = {
   authProfileId?: string;
 };
 
+export type FactoryModel = Pick<TurnRouteTarget, "backend" | "reasoningEffort" | "serviceTier"> & {
+  model: string;
+  fastMode?: boolean;
+};
+export type FactoryWorker = { kind: "worker"; agent: string } | { kind: "role"; role: string } | { kind: "unassigned" };
+export type FactorySelection = {
+  worker?: FactoryWorker;
+  model?: { kind: "concrete"; target: FactoryModel } | { kind: "profile"; name: string }
+    | { kind: "group"; members: FactoryModel[] };
+  reason?: string;
+};
+export type FactoryDefaults = Partial<Record<"repository" | "role" | "engine" | "provider", TurnRouteTarget>>;
+export type FactoryRouteTrace = {
+  requested: FactorySelection;
+  worker: FactoryWorker;
+  source: keyof FactoryDefaults | "caller" | "rule";
+  defaults: FactoryDefaults;
+  phase: "preview" | "dispatch";
+  candidates?: FactoryModel[];
+  chosenIndex?: number;
+  skipped: { index: number; target: FactoryModel; reason: string }[];
+  hops: number[];
+  itemIndex?: number;
+};
+
 export type TurnRouteTags = {
   selector?: string;
   provenance?: string;
@@ -29,6 +54,7 @@ export type TurnRoutingRule = {
   enabled: boolean;
   match: TurnRouteMatch;
   set: TurnRouteAction;
+  group?: FactoryModel[];
 };
 export type StoredTurnRoutingRule = TurnRoutingRule & { version: number };
 
@@ -42,11 +68,12 @@ export type TurnRouteSelection = Omit<TurnRouteTags, "projectKey"> & {
 
 export type TurnRouteDecision = {
   /** Snapshot explanation for dry runs and script inference. */
+  trace?: FactoryRouteTrace;
   selection?: TurnRouteSelection;
   /** First compatible model in catalog order, with a bounded rejection trace. */
   fallback?: { chosen?: string; skipped: { model: string; reason: string }[]; omitted: number };
   original: TurnRouteTarget;
-  effective: TurnRouteTarget;
+  effective: TurnRouteTarget & { fastMode?: boolean };
   matchedRuleIds: string[];
   matchedRules: { id: string; version: number }[];
   changed: boolean;
@@ -118,22 +145,109 @@ export function parseTurnRouteContext(input: unknown): TurnRouteContext {
 }
 
 export function parseTurnRoutingRule(input: unknown): TurnRoutingRule {
-  const obj = routeObject(input, ["id", "priority", "enabled", "match", "set"]);
+  const obj = routeObject(input, ["id", "priority", "enabled", "match", "set", "group"]);
   const priority = obj.priority === undefined ? 0 : obj.priority;
   const enabled = obj.enabled === undefined ? true : obj.enabled;
   const match = parseFields(obj.match, routeMatchFields);
   const set = parseFields(obj.set, routeActionFields);
+  const group = obj.group === undefined ? undefined : parseFactoryGroup(obj.group);
   if (!Number.isSafeInteger(priority) || typeof priority !== "number" || typeof enabled !== "boolean"
-    || !Object.keys(set).length || (set.apiKeyId && set.authProfileId)) {
+    || (group ? !match.selector || !!match.projectKey || !!Object.keys(set).length : !Object.keys(set).length) || (set.apiKeyId && set.authProfileId)) {
     throw new Error("Invalid routing rule.");
   }
-  return { id: routeId(obj.id), priority, enabled, match, set };
+  return { id: routeId(obj.id), priority, enabled, match, set, ...(group ? { group } : {}) };
 }
 
 export type FactoryRoutingRequest =
   | { action: "list" }
   | { action: "upsert"; rule: TurnRoutingRule; expectedVersion?: number }
   | { action: "delete"; id: string; expectedVersion?: number }
-  | { action: "preview"; context: TurnRouteContext; rule?: TurnRoutingRule };
+  | { action: "preview"; context: TurnRouteContext; selection?: FactorySelection; rule?: TurnRoutingRule };
 
-export type FactoryRoutingResult = { rules: StoredTurnRoutingRule[]; decision?: TurnRouteDecision };
+export type FactoryRouteReceipt = {
+  decision: TurnRouteDecision;
+  threadId: string;
+  sequence: number;
+  createdAt: number;
+};
+export type FactoryRoutingResult = { recent?: FactoryRouteReceipt[]; rules: StoredTurnRoutingRule[]; decision?: TurnRouteDecision };
+
+const string = { type: "string" };
+const object = (properties: Record<string, unknown>, required: string[] = []) =>
+  ({ type: "object", additionalProperties: false, properties, required });
+const member = object({
+  backend: string, model: string, reasoningEffort: string, serviceTier: string, fastMode: { type: "boolean" },
+}, ["backend", "model"]);
+export const factoryGroupSchema = { type: "array", items: member, minItems: 1, maxItems: 16 };
+const variant = (kind: string, fields: Record<string, unknown> = {}) =>
+  object({ kind: { type: "string", enum: [kind] }, ...fields }, ["kind", ...Object.keys(fields)]);
+export const factorySelectionSchema = object({
+  model: { anyOf: [
+    variant("concrete", { target: member }), variant("profile", { name: string }),
+    variant("group", { members: factoryGroupSchema }),
+  ] },
+  worker: { anyOf: [variant("worker", { agent: string }), variant("role", { role: string }), variant("unassigned")] },
+  reason: { type: "string", minLength: 1, maxLength: 160 },
+});
+
+function parseFactoryModel(input: unknown): FactoryModel {
+  const { fastMode, ...fields } = routeObject(input, Object.keys(member.properties));
+  const { backend, model, ...settings } = parseTurnRouteContext(fields);
+  if (!model || (fastMode !== undefined && (typeof fastMode !== "boolean" || settings.serviceTier !== undefined))) {
+    throw new Error("Expected a model and at most one speed setting.");
+  }
+  return { backend, model, ...settings, ...(fastMode === undefined ? {} : { fastMode }) };
+}
+
+function parseFactoryGroup(input: unknown): FactoryModel[] {
+  if (!Array.isArray(input) || !input.length || input.length > factoryGroupSchema.maxItems) {
+    throw new Error("Expected 1–16 ordered models.");
+  }
+  const members = Array.from(input, parseFactoryModel);
+  const seen = new Map<string, number>();
+  for (const [index, target] of members.entries()) {
+    const key = JSON.stringify([target.backend, target.model, target.reasoningEffort, target.serviceTier, target.fastMode]);
+    const previous = seen.get(key);
+    if (previous !== undefined) throw Error(`Model ${index + 1} repeats model ${previous + 1}.`);
+    seen.set(key, index);
+  }
+  return members;
+}
+
+export function factoryAgent(worker?: FactoryWorker) {
+  return worker?.kind === "worker" ? worker.agent : worker?.kind === "role" ? worker.role : undefined;
+}
+
+// Callers own provenance. Never accept transport, project, identity or secret
+// fields from the guest. Validate every alternative even if the first wins.
+export function parseFactorySelection(input: unknown, legacy?: Record<string, unknown>): FactorySelection {
+  const { worker, model, reason } = routeObject(input, ["worker", "model", "reason"]);
+  if (legacy && ["backend", "model", "reasoningEffort", "serviceTier", "fastMode", "modelOptions", "selector", "role", "target"]
+    .some(key => legacy[key] !== undefined)) throw new Error("Conflicting Factory selectors.");
+  const result: FactorySelection = {};
+  if (worker !== undefined) {
+    const { kind } = routeObject(worker, ["kind", "agent", "role"]);
+    const value = routeObject(worker, ["kind", ...(kind === "worker" ? ["agent"] : kind === "role" ? ["role"] : [])]);
+    if (kind === "worker") result.worker = { kind, agent: routeId(value.agent) };
+    else if (kind === "role") result.worker = { kind, role: routeId(value.role) };
+    else if (kind === "unassigned") result.worker = { kind };
+    else throw new Error("Expected worker, role or unassigned.");
+  }
+  if (model !== undefined) {
+    const { kind } = routeObject(model, ["kind", "target", "name", "members"]);
+    if (kind === "concrete") result.model = { kind, target: parseFactoryModel(routeObject(model, ["kind", "target"]).target) };
+    else if (kind === "profile") {
+      const name = routeObject(model, ["kind", "name"]).name;
+      if (typeof name !== "string" || !isTurnRouteSelector(name)) throw Error("Expected a model profile.");
+      result.model = { kind, name };
+    }
+    else if (kind === "group") result.model = { kind, members: parseFactoryGroup(routeObject(model, ["kind", "members"]).members) };
+    else throw new Error("Expected concrete model, profile or group.");
+  }
+  if (reason !== undefined) {
+    if (typeof reason !== "string" || !reason.trim() || reason.length > 160 || secretLike(reason)
+      || Array.from(reason).some(char => char.charCodeAt(0) < 32)) throw new Error("Invalid selection reason.");
+    result.reason = reason;
+  }
+  return result;
+}

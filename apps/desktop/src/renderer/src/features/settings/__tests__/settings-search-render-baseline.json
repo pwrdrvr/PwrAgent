@@ -175,6 +175,8 @@
     "Base URL",
     "Configuration version",
     "Connection test",
+    "Cost",
+    "Destination",
     "Dimensions",
     "Document prefix",
     "Let agents request embeddings",

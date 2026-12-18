@@ -754,8 +754,9 @@ describe("backend MCP gateway dispatch", () => {
     expect(f.callTool).toHaveBeenCalledTimes(restoreBeforeResponse ? 1 : 0);
   });
 
-  it.each(["end", "revoke", "end during selection", "keep"] as const)("checks live script authority when approval settles (%s)", async change => {
+  it.each(["end", "revoke", "remove Agent", "end during selection", "keep"] as const)("checks live script authority when approval settles (%s)", async change => {
     const actor = { backend: "codex" as const, threadId: "thread-1", turnId: "turn-1" };
+    await store.setThreadAgent({ ...actor, agent: { name: "Probe" } });
     let allowed = true;
     Object.assign(registry, { messagingAgentToolService: {
       checkDynamicToolPermission: () => ({ allowed, permission: "tools.instance_management" }),
@@ -767,6 +768,7 @@ describe("backend MCP gateway dispatch", () => {
     const event = await Promise.race([pending, call.then(() => { throw new Error("Approval was skipped"); })]);
     if (change === "end") registryModules(registry).turnState.unregisterTurn("codex:thread-1:turn-1");
     if (change === "revoke") allowed = false;
+    if (change === "remove Agent") await store.setThreadAgent({ ...actor, agent: null });
     if (change === "end during selection") {
       const { turnState, threadMcpConnections } = registryModules(registry);
       vi.spyOn(threadMcpConnections, "readMcpGatewaySelection").mockImplementationOnce(async () => {

@@ -15087,6 +15087,7 @@ type ThreadUsageLineRow = {
   settings_confidence: ThreadUsageLineRecord["settingsConfidence"] | null;
   input_tokens: number;
   cache_write_input_tokens: number;
+  cache_reads_reported: number | null;
   cached_input_tokens: number;
   uncached_input_tokens: number;
   output_tokens: number;
@@ -15992,6 +15993,7 @@ const THREAD_USAGE_LINE_ACCOUNTING_BINDINGS = Object.entries({
   input_tokens: "inputTokens",
   cache_write_input_tokens: "cacheWriteInputTokens",
   cached_input_tokens: "cachedInputTokens",
+  cache_reads_reported: "cacheReadsReported",
   uncached_input_tokens: "uncachedInputTokens",
   output_tokens: "outputTokens",
   reasoning_output_tokens: "reasoningOutputTokens",
@@ -16099,6 +16101,7 @@ function toThreadUsageLineRowParams(line: ThreadUsageLineRecord): Record<string,
     cacheWriteInputTokens: line.cacheWriteInputTokens ?? 0,
     cachedInputCostMicros: line.cachedInputCostMicros,
     cachedInputTokens: line.cachedInputTokens,
+    cacheReadsReported: line.cacheReadsReported ? 1 : null,
     completedAt: line.completedAt ?? null,
     createdAt: line.createdAt,
     cumulativeCachedInputTokens: line.cumulativeCachedInputTokens ?? null,
@@ -16312,6 +16315,7 @@ function threadUsageLineFromRow(row: ThreadUsageLineRow): ThreadUsageLineRecord 
     cacheWriteInputTokens: row.cache_write_input_tokens,
     cachedInputCostMicros: row.cached_input_cost_micros,
     cachedInputTokens: row.cached_input_tokens,
+    ...(row.cache_reads_reported === 1 ? { cacheReadsReported: true } : {}),
     ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
     createdAt: row.created_at,
     ...(row.cumulative_cached_input_tokens !== null

@@ -76,10 +76,12 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
         status: "succeeded", source: "forge", setupRevision: 1, exit: "done",
       }));
     });
+    expect(await first.owner.desktop({ operation: "workflow_pr_runs", args: { prKey: event.context.prKey } }))
+      .toMatchObject([{ id: first.store.forgeRun(key), slug: graph.slug, actor: { threadId: actor.threadId } }]);
     expectSqliteWriteBudget({ scenario: "workflow-forge-admission", note: "Admit once and complete one Forge script step", writes });
     expect(workflow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: "author" }), "probe", {
       number: 8, head: "a".repeat(40), dry: false, limit: 0, project: "/b/repo",
-    }, expect.any(AbortSignal), undefined, undefined, event.context);
+    }, expect.any(AbortSignal), undefined, undefined, event.context, expect.any(Function), expect.any(Function));
     second.close();
     second = open();
     const stale = delivery("b");
@@ -166,8 +168,9 @@ it.each(["get_pull_request", "get_commit_checks", "get_pull_request_diff"])("bin
   const args = name === "get_commit_checks" ? { headSha: "a".repeat(40) } : { number: 8 };
   try {
     await engine["ports"].action({ type: "tool", name }, args, signal, vi.fn(),
-      { slug: graph.slug, node: "read" },
-      { runId: "run", slug: graph.slug, nodeId: "read" }, vi.fn());
+      { slug: graph.slug, node: "read", version: 1, seq: 1, status: "running", micros: 0, started: 0, deadline: 1000 },
+      { runId: "run", slug: graph.slug, nodeId: "read", iteration: 1, itemIndex: 0, version: 1 }, vi.fn(),
+      { units: 0, estimatedMicros: 0, measuredMicros: 0, tokens: 0 });
     expect(callScriptTool).toHaveBeenCalledWith(actor, name, { ...args, repository }, signal);
   } finally {
     owner.stop();

@@ -266,15 +266,22 @@ describe("embedding provider boundary", () => {
     f.setSettings({ provider: "openai", dimensions: 2, apiKeyId: keyId, mcpAccess: "openai" });
     const server = new AgentToolMcpServer({
       resolveCatalogs: () => [{ id: "embeddings", router: new AgentToolRouter([embeddingAgentTool(f.mcp, async () => true)!]) }],
+      discoverScriptTools: async (_caller, entries) => ({
+        visible: new Set(entries.map(entry => entry.tool)), executionMode: "full-access",
+      }),
       authorizeToolCall: async () => null,
       resolveCallContext: () => mcpCaller,
     });
     const args = { purpose: "query", inputs: ["test one", "test two"] };
     try {
+      await expect(server.scriptCatalog(mcpCaller, ["embeddings_embed"])).resolves.toMatchObject({ available: false });
       await expect(server.callFromScript(mcpCaller, "embeddings_embed", args, new AbortController().signal))
         .rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
       expect(f.request).not.toHaveBeenCalled();
       f.setSettings({ provider: "local", model: "fixture", dimensions: 2, endpoint: "http://127.0.0.1:8080", mcpAccess: "local" });
+      await expect(server.scriptCatalog(mcpCaller, ["embeddings_embed"])).resolves.toMatchObject({
+        available: true, inputSchema: { required: ["purpose", "inputs"] },
+      });
       await expect(server.callFromScript(mcpCaller, "embeddings_embed", args, new AbortController().signal))
         .resolves.toMatchObject({ provider: "local", vectors: [[0, 1], [1, 0]] });
       expect(f.request).toHaveBeenCalledOnce();

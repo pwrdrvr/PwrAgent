@@ -409,6 +409,7 @@ export type DesktopSettingsConfig = {
     allowFilePullOutsideThreadDirectories?: boolean;
     filePushDirectory?: string;
     remoteProjectRoots?: string[];
+    nativeThreadManagePeers?: string[];
     remoteProjectManagerIds?: string[];
     publicUrl?: string;
     gatewayUrl?: string;
@@ -791,6 +792,8 @@ export function acpAgentEnabledFor(
   return agents?.[registryId]?.enabled !== false;
 }
 
+export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined };
+
 /**
  * Apply a settings patch to the on-disk config by editing only the keys named
  * in the patch. Sections, comments, blank lines, and unknown keys outside the
@@ -800,12 +803,22 @@ export function acpAgentEnabledFor(
 export function applyDesktopSettingsPatch(
   configPath: string,
   patch: DesktopSettingsConfigPatch,
-  options?: { omitUnacknowledgedProviderEnables?: boolean; appVersion?: string },
+  options?: {
+    omitUnacknowledgedProviderEnables?: boolean;
+    appVersion?: string;
+    guard?: DesktopConfigWriteGuard;
+  },
 ): DesktopSettingsPatchWriteResult {
   const source = fs.existsSync(configPath)
     ? fs.readFileSync(configPath, "utf8")
     : "";
   const tables = parseTomlTables(source, configPath, { retainUnsupportedValuePaths: RETAIN_UNSUPPORTED_CONFIG_VALUES });
+  // The watcher can lag another instance. Compare the same saved table
+  // that supplies the edits, preserving unrelated changes during startup.
+  if (options?.guard && JSON.stringify(readEmbeddingsTable(tables["models.embeddings"]))
+    !== JSON.stringify(options.guard.expectedEmbeddings)) {
+    throw new Error("The saved embedding selection changed during setup.");
+  }
   const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion);
   if (edits.length === 0) {
     return { changed: false, text: source };
@@ -842,6 +855,15 @@ export function applyDesktopSettingsPatch(
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   const temporaryPath = `${configPath}.${process.pid}.tmp`;
   fs.writeFileSync(temporaryPath, next, "utf8");
+  if (options?.guard) {
+    // Avoid publishing a stale patch if another instance saved while we
+    // prepared the temporary file. Leave its new contents intact.
+    const latest = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
+    if (latest !== source) {
+      fs.rmSync(temporaryPath, { force: true });
+      throw new Error("Settings changed during embedding setup.");
+    }
+  }
   fs.renameSync(temporaryPath, configPath);
   return { changed: true, text: next };
 }
@@ -3273,6 +3295,7 @@ function normalizeDesktopConfig(
       allowFilePullOutsideThreadDirectories: readBoolean(federation?.allow_file_pull_outside_thread_directories),
       filePushDirectory: readString(federation?.file_push_directory),
       remoteProjectRoots: readStringArray(federation?.remote_project_roots),
+      nativeThreadManagePeers: readStringArray(federation?.native_thread_manage_peers),
       remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
       gatewayUrl: readString(federation?.gateway_url),
@@ -4971,13 +4994,14 @@ function appendDecisionAndOpenAIModelPatchEdits(
     if (!normalized && input?.provider !== "off") throw new Error("Invalid embedding provider settings.");
     const keys: [string, TomlEditScalar | undefined][] = [
       ["provider", normalized?.provider ?? "off"],
-      ["model", normalized?.model],
-      ["dimensions", normalized ? input.dimensions : undefined],
-      ["endpoint", normalized?.provider === "local" || normalized?.provider === "custom" ? normalized.endpoint : undefined],
+      ["managed_local", normalized?.managedLocal],
+      ["model", normalized?.managedLocal ? undefined : normalized?.model],
+      ["dimensions", normalized && !normalized.managedLocal ? input.dimensions : undefined],
+      ["endpoint", !normalized?.managedLocal && (normalized?.provider === "local" || normalized?.provider === "custom") ? normalized.endpoint : undefined],
       ["api_key_id", normalized?.apiKeyId],
-      ["query_prefix", normalized?.queryPrefix],
-      ["document_prefix", normalized?.documentPrefix],
-      ["config_version", normalized?.configVersion],
+      ["query_prefix", normalized?.managedLocal ? undefined : normalized?.queryPrefix],
+      ["document_prefix", normalized?.managedLocal ? undefined : normalized?.documentPrefix],
+      ["config_version", normalized?.managedLocal ? undefined : normalized?.configVersion],
       ["mcp_access", normalized?.mcpAccess],
     ];
     for (const [key, value] of keys) {
@@ -5314,6 +5338,9 @@ function readEmbeddingsTable(table?: Record<string, TomlScalar>): EmbeddingSetti
     return undefined;
   }
   const access = table?.mcp_access;
+  if (provider === "local" && table?.managed_local === true) {
+    return { provider, managedLocal: true, mcpAccess: access === "local" ? "local" : "off" };
+  }
   const dimensions = readNumber(table?.dimensions);
   const resolved = resolveEmbeddingSettings({
     provider,

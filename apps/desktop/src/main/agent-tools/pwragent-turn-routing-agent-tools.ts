@@ -4,7 +4,7 @@ import { stockSelectors } from "@pwragent/shared/factory-prompts";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  parseTurnRouteContext, parseTurnRoutingRule, routeActionFields, routeId, routeMatchFields, routeObject,
+  factoryGroupSchema, factorySelectionSchema, parseFactorySelection, parseTurnRouteContext, parseTurnRoutingRule, routeActionFields, routeId, routeMatchFields, routeObject,
 } from "@pwragent/shared/turn-routing";
 import type { TurnRoutingService } from "../turn-routing";
 import { checkAgentAccessRequest } from "./agent-access-ceiling";
@@ -23,17 +23,17 @@ const object = (properties: Record<string, unknown>, required: string[] = []) =>
 const fields = (keys: readonly string[]) => Object.fromEntries(keys.map((name) => [name, string]));
 const rule = object({
   id: string, enabled: { type: "boolean" }, priority: { type: "integer" },
-  match: object(fields(routeMatchFields)), set: object(fields(routeActionFields)),
+  match: object(fields(routeMatchFields)), group: factoryGroupSchema, set: object(fields(routeActionFields)),
 }, ["id", "match", "set"]);
 const byId = object({ id: string }, ["id"]);
 const expectedVersion = { type: "integer", minimum: 0, description: "Version from get/list, or 0 to require a new rule." };
 const operations = {
   routing_rule_list: [true, "List profile rules and versions plus stock selectors, prompt names and caller context for routing_rule_test. Use prompt_template_get to inspect a template.", object({})],
   routing_rule_get: [true, "Read one routing rule by id.", byId],
-  routing_rule_upsert: [false, "Replace a profile rule. Use match.selector to group a named model plan and match.provenance for desktop, messaging, federation, automation or forge. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule, expectedVersion }, ["rule"])],
+  routing_rule_upsert: [false, "Replace a profile rule. For fallbacks use group (ordered models) with set={} and match.selector. Use match.selector to group a named model plan and match.provenance for desktop, messaging, federation, automation or forge. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule, expectedVersion }, ["rule"])],
   routing_rule_delete: [false, "Delete a profile routing rule by id.", object({ id: string, expectedVersion }, ["id"])],
-  routing_rule_test: [true, "Test a saved or proposed selector rule without dispatch. Set context.backend, selector, role, callerKind, stepKind and provenance as at runtime. For script inference use script, prompt and workflow for those last three fields when run by a workflow. Omit model to test lightweight fallback. Inspect selection.modelSource, chosen, skipped and diagnostics.", object({
-    context: object(fields([...routeMatchFields, "apiKeyId", "authProfileId"]), ["backend"]), rule,
+  routing_rule_test: [true, "Dry run selection.model (concrete target, named profile or ordered group) and worker (worker agent slug, role or unassigned) without dispatch. Omit selection.model for defaults. Set context.backend, selector, role, callerKind, stepKind and provenance as at runtime. For script inference use script, prompt and workflow for those last three fields when run by a workflow. Omit model to test lightweight fallback. Inspect selection.modelSource, chosen, skipped and diagnostics.", object({
+    selection: factorySelectionSchema, context: object(fields([...routeMatchFields, "apiKeyId", "authProfileId"]), ["backend"]), rule,
   }, ["context"])],
 } as const;
 
@@ -84,10 +84,13 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
             }
             case "routing_rule_test": {
               const candidate = args.rule === undefined ? undefined : { ...readRule(service, args.rule), version: 0 };
-              const preview = await service.preview(parseTurnRouteContext(args.context), candidate);
+              const selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection);
+              const context = parseTurnRouteContext(args.context);
+              if (selection && (context.selector || context.apiKeyId || context.authProfileId)) throw Error();
+              const preview = await service.preview(context, candidate, undefined, selection);
               // A no-op route can share the original object. Keep both values
               // independent for in-process callers that redact repeated refs.
-              return agentToolSuccess({ ...preview, effective: { ...preview.effective } });
+              return agentToolSuccess(JSON.parse(JSON.stringify(preview)));
             }
           }
         } catch (error) {

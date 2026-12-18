@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
-import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
+import type { BackendSummary, ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import { SettingsSheet } from "../src/renderer/src/features/settings/SettingsSheet";
@@ -218,10 +218,27 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   return current;
 }
 
+type PairingListener = Parameters<NonNullable<DesktopApi["onFederationPairingEvent"]>>[0];
+const pairingListeners = new Set<PairingListener>();
 const desktopApi: DesktopApi = {
+  onFederationPairingEvent: (listener: PairingListener) => {
+    pairingListeners.add(listener);
+    return () => pairingListeners.delete(listener);
+  },
   platform: "darwin",
   configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };
+    if (request.action === "start-computer") {
+      for (const listener of pairingListeners) listener({ kind: "snapshot", session: {
+        id: "synthetic", code: "ABCD2345", formattedCode: "ABCD-2345", state: "open", permissionRole: "contained",
+        connectEndpoint: `wss://${request.hostname}`, attemptsLeft: 5, createdAt: Date.now(), expiresAt: Date.now() + 300_000,
+      } });
+      if (params.has("connectProgress")) return { ...base, connected: true, gate: "oauth", hostname: request.hostname,
+        phase: "Published", admissionVerified: true, gatewayListening: true,
+        gatewayConnection: { state: "connected", connector: "pwragent" } };
+    }
+    if (request.action === "join-computer") return { ...base,
+      clientConnection: { endpoint: "wss://studio.example.test", state: "connected", gateway: "Studio Mac" } };
     const scenario = await connectScenario(request);
     if (scenario) return scenario;
     if (!params.has("connectProgress") && !params.has("connect")) return base;
@@ -259,7 +276,8 @@ const desktopApi: DesktopApi = {
       }
     }
     if (request.action === "provision" || request.action === "validate") return {
-      ...connected, hostname: "lab.example.test", phase: "Published",
+      ...connected, hostname: "lab.example.test", phase: "Published", gate: "oauth", gatewayListening: true,
+      gatewayConnection: { state: "connected", connector: "pwragent" },
       gatewayProgress: window.connectProgress,
       // `?connectDns=1`: Cloudflare published the record, and the first lookup waits.
       dnsCheckAfter: request.action === "provision" && params.has("connectDns") ? Date.now() + 95_000 : undefined,
@@ -268,6 +286,7 @@ const desktopApi: DesktopApi = {
     };
     return connected;
   },
+  factoryRouting: async () => ({ rules: [] }),
   listBackends: async () => {
     if (window.catalogFails) throw new Error("Catalog read failed");
     return { fetchedAt: 1000, backends: [] };
@@ -597,6 +616,7 @@ declare global {
     finishAuthorization?: () => void;
     finishCheck?: () => void;
     checkSettingsHeading: typeof checkSettingsHeading;
+    checkModelSelectorHits: () => ReturnType<typeof checkInteractiveHitTests>;
     catalogFails?: boolean;
     finishDiscovery?: () => void;
     finishRead?: () => void;
@@ -628,6 +648,7 @@ function checkConnectLayout(selector: string) {
   if (!root) throw new Error(`${selector} is not on the page`);
   const surface = `Connect ${selector}`;
   const stacks = [...root.querySelectorAll(".cloudflare-setup, .connect-gateway, .cloudflare-setup__notice, .cloudflare-setup__funnel .automation-stage__body")];
+  if (root.matches(".connect-gateway")) stacks.unshift(root);
   const gaps = stacks.map(stack => checkStackedSectionGaps(stack, { surface, minGap: 8 }));
   const clearance = checkTextControlClearance(root, { surface, minGap: 6, controlSelector: CONNECT_CONTROLS });
   const overflow = checkNoHorizontalOverflow(root, { surface });
@@ -643,6 +664,10 @@ window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 window.networkProxyInvariants = { check: checkNetworkProxyInvariants };
 window.checkProviderCatalog = checkProviderCatalog;
 window.checkSettingsHeading = checkSettingsHeading;
+window.checkModelSelectorHits = () => checkInteractiveHitTests(
+  document.querySelector(".model-selectors__dry-run")!,
+  { surface: "Dry run", clipElement: document.querySelector(".settings-content") },
+);
 
 // `?appearance=1`: General draws its Appearance card, which needs a live
 // appearance controller. The setters change nothing; the card is under test.
@@ -680,6 +705,10 @@ function renderSection(section: SettingsSection | null) {
     <SettingsScreen
       key={section ?? "default"}
       appearanceController={section ? appearanceController : undefined}
+      cachedBackends={section === "saved-prompts" ? [{
+        kind: "codex", label: "Codex", available: true,
+        launchpadOptions: { models: [{ id: "amber", label: "Amber" }, { id: "blue", label: "Blue" }] },
+      } as BackendSummary] : undefined}
       desktopApi={section ? desktopApi : undefined}
       initialSection={section ?? undefined}
       presentation={inSheet ? "sheet" : undefined}

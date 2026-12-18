@@ -152,6 +152,14 @@ describe("Cloudflare Access sign-in", () => {
     expect((await h.oauth.status(ENDPOINT))?.state).toBe("signed-in");
   });
 
+  it("stages a pairing grant after PKCE without replacing the profile session", async () => {
+    const h = harness();
+    const stage = vi.fn();
+    await h.oauth.signIn(ENDPOINT, { stage });
+    expect(stage).toHaveBeenCalledWith(expect.objectContaining({ endpoint: ENDPOINT, accessToken: "oauth:access-2" }));
+    expect(h.stored()).toBeUndefined();
+  });
+
   it("refuses a mismatched state and keeps the previous grant", async () => {
     const previous: CloudflareAccessSession = { version: 1, endpoint: ENDPOINT, clientId: "old", redirectUri: "http://127.0.0.1:1/callback", refreshToken: "kept", signedInAt: 1 };
     const h = harness({

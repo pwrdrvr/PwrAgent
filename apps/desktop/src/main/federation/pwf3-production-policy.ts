@@ -76,7 +76,7 @@ export function pairingAuthorities(bound: string, advertised: readonly string[])
 // The configured gateway pin doubles as the migration offer. Preserve its
 // existing duplex transport limits. In particular, expanding the native
 // ceiling must not grant new authority to an already configured gateway.
-const gatewayOffer = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
+export const gatewayOffer = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
   | Pwf3GrantScope.SCOPE_GIT_READ | Pwf3GrantScope.SCOPE_PTY_OPERATE | Pwf3GrantScope.SCOPE_TCP_FORWARD
   | Pwf3GrantScope.SCOPE_BLOB_READ | Pwf3GrantScope.SCOPE_BLOB_WRITE;
 
@@ -87,11 +87,11 @@ export function gatewayPin(id: string, pem: string, scopes: bigint = gatewayOffe
 }
 
 export function trustedPeerPin(id: string, pem: string, role: FederationPeerRole | undefined,
-  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions): Pin {
+  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions, threadManage = false): Pin {
   const pin = gatewayPin(id, pem);
   // A legacy trust record has no explicit native administration grant.
   const scopes = role === "full"
-    ? capabilityMask(id, "", capabilities, { ...permissions, peerAdmin: undefined })
+    ? capabilityMask(id, "", capabilities, { ...permissions, peerAdmin: undefined }) | (threadManage ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n)
     : Pwf3GrantScope.SCOPE_NAV_READ;
   return { ...pin, scopes };
 }

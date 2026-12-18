@@ -851,6 +851,8 @@ export const OPENAI_DECISIONS_RATES_MICROS_PER_MILLION = {
 } as const;
 
 export type OpenAIDecisionsUsage = {
+  /** Preserve an absent read split even when pricing defaults that input to zero. */
+  cacheReadsMissing?: true;
   inputTokens: number;
   cachedTokens: number;
   cacheWriteTokens: number;
@@ -881,6 +883,7 @@ export function readOpenAIDecisionsUsage(usage: unknown): OpenAIDecisionsUsage |
   if (!isTokenCount(reasoningRaw)) return undefined;
   return {
     inputTokens,
+    ...(cachedRaw == null ? { cacheReadsMissing: true } : {}),
     cachedTokens,
     cacheWriteTokens,
     outputTokens,
@@ -902,6 +905,13 @@ export type OpenAIDecisionsPrice =
       totalCostMicros: number;
     }
   | { status: "unpriced"; reason: "insufficient-token-breakdown" };
+
+/** Price only observed cache reads, using the request's own context band.
+ * Cache writes are separate costs and never count as a cache hit. */
+export function decisionCacheSavingsMicros(usage: OpenAIDecisionsUsage, price: Extract<OpenAIDecisionsPrice, { status: "priced" }>) {
+  const rate = OPENAI_DECISIONS_RATES_MICROS_PER_MILLION.uncachedInput * (price.longContext ? 2 : 1);
+  return Math.max(0, costMicros(usage.cachedTokens, rate) - price.cachedInputCostMicros);
+}
 
 /**
  * Prices one measured Decisions response. `input_tokens` already includes

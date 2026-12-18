@@ -274,6 +274,7 @@ import {
   KEYBINDINGS_WRITE_CHANNEL,
   SAVED_PROMPTS_DELETE_CHANNEL,
   FACTORY_ROUTING_CHANNEL,
+  FACTORY_PROMPT_CHANNEL,
   SAVED_PROMPTS_LIST_CHANNEL,
   SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
@@ -1652,6 +1653,7 @@ import {
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
   SETTINGS_WRITE_CONFIG_CHANNEL,
+  SETTINGS_MANAGED_EMBEDDINGS_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCES_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCE_THREADS_CHANNEL,
   THREAD_MIGRATION_RETRY_CHANNEL,
@@ -2798,6 +2800,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
   discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
+  managedEmbeddings: async (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ): Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null> =>
+    await ipcRenderer.invoke(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL, action),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>
@@ -2815,6 +2821,10 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  factoryPrompt: async (
+    request: import("@pwragent/shared/prompt-template").PromptCommand,
+  ): Promise<import("@pwragent/shared/prompt-template").PromptCommandResult> =>
+    await ipcRenderer.invoke(FACTORY_PROMPT_CHANNEL, request),
   factoryRouting: async (
     request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
   ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>

@@ -1,3 +1,4 @@
+import { draftTurnId, waitForDraftEvent } from "./helpers/outpost-draft";
 import { ThreadTodoViewHub } from "../thread-todos/thread-todo-views";
 import { FEDERATION_THREAD_TODO_METHODS } from "../federation/federation-thread-todos";
 import fs from "node:fs";
@@ -73,19 +74,16 @@ describe.skipIf(process.platform === "win32")("the E2E Outpost's real Codex prot
       const submitDraft = (args: unknown) => client.startTurn({
         ...ref, input: [{ type: "text", text: "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true }) }],
       });
-      const waitForQueueEntry = (queueEntryId: string, status: "started" | "terminal") =>
-        outpost.waitForEvent("thread/turnQueue/updated", ({ backend, notification }) =>
-          backend === ref.backend && notification.method === "thread/turnQueue/updated"
-          && notification.params.threadId === threadId && notification.params.queueEntryId === queueEntryId
-          && notification.params.status === status, signal);
-      const finishDraft = async (queueEntryId: string, turnId: string) => {
+      const finishDraft = async (receipt: Awaited<ReturnType<typeof submitDraft>>) => {
+        const turnId = await draftTurnId(outpost, receipt, signal);
         expect((await client.resolveThreadAdmissionState(ref)).activeTurn?.turnId).toBe(turnId);
-        const count = responses().length;
         fs.writeFileSync(path.join(outpost.env.PWRAGENT_TEST_DATA!, turnId + ".admitted"), "ready");
-        const { notification } = await waitForQueueEntry(queueEntryId, "terminal");
-        expect(notification.params).toMatchObject({ turnId, terminalStatus: "turn/completed" });
-        const result = responses()[count].result;
+        const terminal = await waitForDraftEvent(outpost, receipt, "terminal", signal);
+        expect(terminal).toMatchObject({ turnId, terminalStatus: "turn/completed" });
+        const result = responses().find(call => call.id === `fixture-tool-${turnId}`)?.result;
+        expect(result).toBeDefined();
         expect(result.success, JSON.stringify(result.contentItems)).toBe(true);
+        return turnId;
       };
       const action = { type: "start_thread", prompt: "Review the documentation" };
       const first = await submitDraft({ title: "Checklist", items: ["Read", "Verify"] });
@@ -95,13 +93,8 @@ describe.skipIf(process.platform === "win32")("the E2E Outpost's real Codex prot
       const second = await submitDraft({ title: "Proposal", action });
       expect(second.queueStatus).toBe("queued");
       expect(second.turnId).toBe(second.queueEntryId);
-      await finishDraft(first.queueEntryId!, first.turnId);
-      const { notification } = await waitForQueueEntry(second.queueEntryId!, "started");
-      if (notification.method !== "thread/turnQueue/updated" || !notification.params.turnId) {
-        throw new Error("Queue dispatch did not identify the provider turn");
-      }
-      expect(notification.params.turnId).not.toBe(second.turnId);
-      await finishDraft(second.queueEntryId!, notification.params.turnId);
+      await finishDraft(first);
+      expect(await finishDraft(second)).not.toBe(second.turnId);
       const viewer = new ThreadTodoViewHub({
         local: { snapshot: async () => ({ epoch: "viewer", revision: 0, todos: [] }) },
         remote: {

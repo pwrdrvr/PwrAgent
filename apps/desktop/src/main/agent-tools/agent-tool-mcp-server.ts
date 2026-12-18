@@ -960,7 +960,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
 
   /** In-process owner call. The script cannot supply any field of the caller envelope. */
   async callFromScript(
-    context: ResolvedAgentToolMcpCallContext,
+    caller: ResolvedAgentToolMcpCallContext & Pick<ScriptPolicy, "scriptRouting">,
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
@@ -968,6 +968,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     checkAccess?: () => Promise<boolean>,
   ): Promise<unknown> {
     signal.throwIfAborted();
+    // A journaled workflow handoff carries its owner's routing context.
+    // Keep it out of both the guest arguments and the authorization identity.
+    const { scriptRouting, ...context } = caller;
     const binding = (await this.scriptOperations(context, [name])).get(name);
     if (binding === undefined) throw new ScriptToolError("UNKNOWN_OPERATION");
     if (!binding || (policy && !scriptOperationSupported(name))) throw new ScriptToolError("CAPABILITY_DENIED");
@@ -986,7 +989,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const load = async () => {
       const response = await catalog.router.handleMcpToolCall({
         ...context, callId: randomUUID(), tool: name, args, signal, source: "script",
-        scriptProject: policy?.scriptProject,
+        scriptProject: policy?.scriptProject, scriptRouting: policy?.scriptRouting ?? scriptRouting,
         ...(gateway ? { recheckScriptAccess: authorize } : {}),
       });
       if (response.isError) {

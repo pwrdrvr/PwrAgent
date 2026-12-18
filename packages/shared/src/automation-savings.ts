@@ -30,6 +30,8 @@ export type SavingsDay = {
   date: string;
   savedUsd: number;
   measuredUsd: number;
+  promptCacheSavedUsd?: number;
+  estimatedUsd?: number;
   llmUsd: number;
   substitutedUsd: number;
 };
@@ -47,6 +49,8 @@ export type AutomationSavingsSummary = SavingsRequest & {
   multiplier: number | null;
   measuredUsd: number;
   estimatedUsd: number;
+  /** Gross discount for reported cache reads, already reflected in measuredUsd. */
+  promptCacheSavedUsd?: number;
   measuredTokens: number;
   substitutions: number;
   partial: boolean;

@@ -1,3 +1,4 @@
+import { PromptSkipped } from "../saved-prompts/prompt-template-service";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { scriptObject, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
@@ -119,7 +120,8 @@ async function executeScript(
   const scope = scriptScope(caller.project, slug);
   const cursor = new ScriptCursor(scope, store);
   const record: ScriptRunRecord = {
-    runId: randomUUID(), slug, version, status: "failed", durationMs: 0,
+    ...(caller.routes ? { routes: caller.routes } : {}),
+    runId: randomUUID(), ...(caller.parentRunId ? { parentRunId: caller.parentRunId } : {}), slug, version, status: "failed", durationMs: 0,
     logs: [], toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0,
   };
   const controller = new AbortController();
@@ -132,7 +134,7 @@ async function executeScript(
     if (cancel?.aborted) throw new Error("Script cancelled");
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error("Invalid script timeout");
     if (running >= MAX_WORKERS) {
-      if (!caller.workflow) throw new Error("Script concurrency limit");
+      if (!caller.workflow || caller.parentRunId) throw new Error("Script concurrency limit");
       // The workflow's step signal bounds queue time, including cancellation.
       await waitForWorker(cancel);
     } else {
@@ -180,13 +182,13 @@ async function executeScript(
       isolate.once("exit", () => end("failed", "Script executor exited"));
       isolate.once("messageerror", () => violation("INVALID_FRAME"));
 
-      function reply(id: number, outcome: "ok" | ScriptError, data: unknown) {
+      function reply(id: number, outcome: "ok" | ScriptError, data: unknown, rendered = false) {
         if (signal.aborted) return;
         if (performance.now() >= deadline) return timeout();
         try {
           // Another owner can write a marker while the host call is pending.
           if (quarantine?.blocked()) return end("failed", "Script revision quarantined");
-          const wire = bridge.reply(id, outcome, data, redactField);
+          const wire = bridge.reply(id, outcome, data, rendered ? undefined : redactField);
           if (performance.now() >= deadline) return timeout();
           if (wire && !signal.aborted) isolate.postMessage(wire);
         } catch {
@@ -196,9 +198,16 @@ async function executeScript(
       async function respond(id: number, op: ScriptOperation, args: unknown) {
         try {
           const answer = await dispatch(op, args);
-          reply(id, "ok", answer);
+          // Dedicated render replies passed credential validation in dispatch.
+          // A display redactor here would change the attested input bytes.
+          reply(id, "ok", answer, op === "tools.call" && (args as ScriptData).name === "prompt_template_render");
         } catch (error) {
           if (signal.aborted) return;
+          if (error instanceof PromptSkipped) {
+            cursor.changes.clear();
+            record.result = { skipped: true };
+            return end("no_op");
+          }
           const code = callError(error);
           if (code === "UNKNOWN_OPERATION") return violation(code);
           if (code === "VALIDATION_ERROR" && ++invalid >= 8) return violation("VALIDATION_LIMIT");

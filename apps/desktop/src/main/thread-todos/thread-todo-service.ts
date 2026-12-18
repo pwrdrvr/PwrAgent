@@ -168,6 +168,7 @@ export type ThreadTodoStartChoices = {
   /** An environment id, or `none`. Absent keeps the default. */
   environment?: string;
   speed?: CodexSpeed;
+  cyberAccessProgram?: RunThreadTodoActionRequest["cyberAccessProgram"];
 };
 
 export type AddThreadTodoInput = {
@@ -1366,7 +1367,7 @@ export class ThreadTodoService {
       plan: startPlan(todo, action),
       action: { type: "start_thread", prompt: request.seenPrompt, executionMode: action.executionMode },
       todo: { id: todo.id, title: todo.title },
-      modelSettings: request.modelSettings, speed: request.speed,
+      modelSettings: request.modelSettings, speed: request.speed, cyberAccessProgram: request.cyberAccessProgram,
       environment: request.environment, workMode: request.workMode,
     });
   }
@@ -1434,7 +1435,7 @@ export class ThreadTodoService {
     this.assertNoUnconfirmedStart(todo);
     const runners = this.runners;
     if (!runners) {
-      throw new Error("Thread to-do actions are not available.");
+      throw new ThreadTodoError("invalid_arguments", "Thread to-do actions are not available.");
     }
     const directorDestination = action.type === "start_thread" ? action.directorDestination : undefined;
     const dispatchInstanceId = directorDestination
@@ -1447,7 +1448,7 @@ export class ThreadTodoService {
       ? runners.startThreadOnInstance
       : undefined;
     if (action.type === "start_thread" && dispatchInstanceId && !startOnInstance) {
-      throw new Error("Starting a thread on another PwrAgent is not available.");
+      throw new ThreadTodoError("invalid_arguments", "Starting a thread on another PwrAgent is not available.");
     }
     const project = threadTodoActionProject(todo);
     // A target project is a different repository: run there, not in the
@@ -1543,6 +1544,7 @@ export class ThreadTodoService {
       const choices: ThreadTodoStartChoices = {
         ...(options.workMode ? { workMode: options.workMode } : {}),
         ...(options.environment ? { environment: options.environment } : {}),
+        ...(options.cyberAccessProgram ? { cyberAccessProgram: options.cyberAccessProgram } : {}),
         ...(options.speed ? { speed: options.speed } : {}),
       };
       const plan = startPlan(todo, action);

@@ -213,7 +213,11 @@ export class CloudflareAccessOAuth {
    * Interactive sign-in: open the operator's browser at Access's authorization
    * endpoint and wait on 127.0.0.1 for the redirect.
    */
-  async signIn(endpoint: string, options: { lifetimeMs?: number } = {}): Promise<void> {
+  async signIn(endpoint: string, options: {
+    lifetimeMs?: number;
+    /** A new pairing must prove its code before replacing the profile's grant. */
+    stage?: (session: CloudflareAccessSession) => void;
+  } = {}): Promise<void> {
     if (this.signingIn) throw new Error("A Cloudflare sign-in is already waiting in your browser.");
     this.signingIn = true;
     this.cancelRequested = false;
@@ -283,14 +287,17 @@ export class CloudflareAccessOAuth {
           // need the browser again, which is not a usable gate.
           throw new Error("Cloudflare did not issue a refresh token. Check the application's Managed OAuth grant settings.");
         }
-        await this.deps.save({
+        if (this.cancelRequested) throw new CloudflareSignInCancelledError();
+        const session: CloudflareAccessSession = {
           version: 1, endpoint, clientId, redirectUri: listener.redirectUri,
           refreshToken: tokens.refreshToken, accessToken: tokens.accessToken,
           accessExpiresAt: tokens.expiresAt, signedInAt: this.now(),
           // A setup file states the lifetime; a later sign-in to the same
           // endpoint keeps the one it learned.
           signInLifetimeMs: options.lifetimeMs ?? reuse?.signInLifetimeMs,
-        });
+        };
+        if (options.stage) options.stage(session);
+        else await this.deps.save(session);
         this.deps.log?.("Cloudflare sign-in completed", { host });
       } finally {
         this.cancelSignIn = undefined;

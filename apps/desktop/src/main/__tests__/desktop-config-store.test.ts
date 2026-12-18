@@ -32,6 +32,42 @@ afterEach(() => {
 });
 
 describe("DesktopConfigStore", () => {
+  it("compares the saved embedding choice before activation even when the watcher lags", async () => {
+    const fixture = createFixture('[models.embeddings]\nprovider = "off"\n');
+    const store = fixture.createStore();
+    const expectedEmbeddings = store.read("models").embeddings;
+    const newer = '[models.embeddings]\nprovider = "openai"\nmodel = "text-embedding-3-small"\n';
+    fs.writeFileSync(fixture.configPath, newer);
+    const patch = { models: { embeddings: { provider: "local", managedLocal: true } } } as const;
+    await expect(store.write(patch, ["models"], { expectedEmbeddings })).rejects.toThrow(/embedding.*changed/i);
+    expect(fs.readFileSync(fixture.configPath, "utf8")).toBe(newer);
+  });
+
+  it("round trips manual, managed, manual and off through TOML without inheriting stale fields or grants", async () => {
+    const fixture = createFixture("");
+    const store = fixture.createStore();
+    const manual = { provider: "local", endpoint: "http://127.0.0.1:8080/v1", model: "manual",
+      dimensions: 72, documentPrefix: "d: ", queryPrefix: "q: ", mcpAccess: "local" } as const;
+    await store.write({ models: { embeddings: manual } }, ["models"]);
+    const expectedEmbeddings = store.read("models").embeddings;
+    expect(expectedEmbeddings).toMatchObject(manual);
+    fs.appendFileSync(fixture.configPath, "\n# unrelated edit\n");
+    const managed = { provider: "local", managedLocal: true, mcpAccess: "local" } as const;
+    await store.write({ models: { embeddings: managed } }, ["models"], { expectedEmbeddings });
+    expect(fixture.createStore().read("models").embeddings).toEqual(managed);
+    const text = fs.readFileSync(fixture.configPath, "utf8");
+    expect(text).toContain("# unrelated edit");
+    expect(text).toContain("managed_local = true");
+    expect(text).not.toMatch(/endpoint|model =|dimensions|_prefix|config_version/);
+    await store.write({ models: { embeddings: { ...manual, mcpAccess: "off" } } }, ["models"]);
+    expect(fixture.createStore().read("models").embeddings).toMatchObject({ ...manual, mcpAccess: "off" });
+    expect(fs.readFileSync(fixture.configPath, "utf8")).not.toContain("managed_local");
+    await store.write({ models: { embeddings: managed } }, ["models"]);
+    await store.write({ models: { embeddings: { provider: "off" } } }, ["models"]);
+    expect(fixture.createStore().read("models").embeddings).toEqual({ provider: "off" });
+    expect(fs.readFileSync(fixture.configPath, "utf8")).not.toMatch(/managed_local|mcp_access/);
+  });
+
   it("serves the latest valid Harness domain and blocks admission after invalid edits", () => {
     const fixture = createFixture("");
     const store = fixture.createStore();

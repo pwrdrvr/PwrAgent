@@ -14,6 +14,7 @@ type ModelPicker = {
   label: string;
   models: readonly BackendModelOption[];
   cyber?: CyberPickerSettings;
+  showCyberAvailability?: boolean;
 };
 
 export function cyberStatus(model: ModelPicker): string | undefined {
@@ -24,7 +25,7 @@ export function cyberStatus(model: ModelPicker): string | undefined {
 }
 
 export function hasCyberChoices(model: ModelPicker): boolean {
-  return Boolean(model.cyber && model.models.some((option) => modelCyberPrograms(option).some(isDaybreak)));
+  return Boolean((model.cyber || model.showCyberAvailability) && model.models.some((option) => modelCyberPrograms(option).some(isDaybreak)));
 }
 
 export function CyberAccess({ model, persistent, speed, undo }: {

@@ -15,6 +15,7 @@ import {
   DetachPullRequestWarning,
   shouldShowDetachPullRequestWarning,
 } from "../../pr-status/DetachPullRequestWarning";
+import { WorkflowNavigation } from "../../workflows/workflow-navigation";
 import { PrChip } from "../../pr-status/PrChip";
 import { PullRequestArtifactsSection } from "../../pr-status/PullRequestArtifactsSection";
 import { useThreadPullRequestMerge } from "../../pr-status/pull-request-merge-context";
@@ -96,6 +97,7 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
   // included, so one PR wears one eye in both places.
   const chipWatches = useThreadPrWatches(props.thread);
   // Its card merges as the sidebar row's does.
+  const workflows = useContext(WorkflowNavigation);
   const merge = useThreadPullRequestMerge(props.thread);
   const canReadHistory = (localWatches !== undefined || peerManaged)
     && Boolean(props.desktopApi?.manageThreadPrWatches);
@@ -282,6 +284,8 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                   {prTitle(pr)}
                 </p>
                 <p className="rail-card__meta">{repositoryLabel(pr)}</p>
+                {workflows && !props.thread.federation && <button type="button" className="button button--ghost"
+                  aria-label={"Workflow runs for #" + pr.number} onClick={() => workflows(undefined, statusKey)}>Workflow runs</button>}
                 <PullRequestArtifactsSection
                   pr={pr}
                   listArtifacts={props.desktopApi?.listPullRequestArtifacts}
