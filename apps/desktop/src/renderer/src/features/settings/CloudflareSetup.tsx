@@ -9,6 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopFederationMode, DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { FederationPairingSessionSnapshot } from "@pwragent/shared/contracts/federation";
+import { ComputerCode, JoinComputer } from "./ConnectComputer";
 import { AutomationFlow, AutomationStage } from "../automations/AutomationFunnel";
 import { ConnectGatewaySetup, DnsCountdown, DomainChoice } from "./ConnectGatewaySetup";
 import { SettingsCopyValue } from "./SettingsCopyValue";
@@ -19,6 +21,7 @@ type Props = {
   edgePolicyRevision?: number;
   phones?: (enabled: boolean, checking: boolean) => ReactNode;
   onPair?: () => void;
+  pairingSession?: FederationPairingSessionSnapshot | null;
   listenPort: string;
   listenHost?: string;
   mode?: DesktopFederationMode;
@@ -119,8 +122,8 @@ export function CloudflareSetup(props: Props) {
   const focusSection = useFocusSettingsSection();
   const [guideHost, setGuideHost] = useState<HTMLElement | null>(null);
   const guide = Boolean(guideHost);
+  const computerPanel = useRef<HTMLDivElement>(null);
   const advanced = useRef<HTMLDetailsElement>(null);
-  const share = useRef<HTMLDetailsElement>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [token, setToken] = useState("");
   const [draftAccountId, setAccountId] = useState("");
@@ -214,12 +217,13 @@ export function CloudflareSetup(props: Props) {
   const published = status?.phase === "Published";
   const dnsCheckAfter = status?.dnsCheckAfter;
   const gatewayEnabled = status?.gatewayEnabled !== false;
+  const waitingForClient = tab === "client" && status?.clientConnection?.state === "connecting";
   const gatewayConnected = gatewayEnabled && status?.gatewayConnection?.state === "connected";
   // Readiness is transient. Refresh while the published gateway is visible,
   // without overlapping requests or allowing an old poll to undo an action.
   useEffect(() => {
     const configure = api?.configureFederationCloudflare;
-    if (guide || dnsCheckAfter || !published || tab !== "gateway" || busy || listenerBusy || !configure) return;
+    if (guide || (!waitingForClient && (dnsCheckAfter || !published || tab !== "gateway")) || busy || listenerBusy || !configure) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
@@ -230,7 +234,7 @@ export function CloudflareSetup(props: Props) {
           setStatus((previous) => ({ ...next, message: previous?.message }));
         }
       } catch {
-        if (active && generation === operationGeneration.current) {
+        if (!waitingForClient && active && generation === operationGeneration.current) {
           setStatus((previous) => previous ? {
             ...previous,
             gatewayConnection: {
@@ -244,7 +248,7 @@ export function CloudflareSetup(props: Props) {
     };
     timer = setTimeout(() => { void poll(); }, 5000);
     return () => { active = false; clearTimeout(timer); };
-  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter]);
+  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter, waitingForClient]);
   // Once the account is connected, offer a free conventional name as a real
   // value. As a placeholder it read as already filled in, while Create stayed
   // disabled. The main process picks one nothing in the zone uses yet, since
@@ -333,6 +337,9 @@ export function CloudflareSetup(props: Props) {
         setCopyStatus("");
         setEmailsText((next.emails ?? []).join("\n"));
         setAllowlistText((next.emails ?? []).join("\n"));
+      }
+      if (request.action === "start-computer") {
+        requestAnimationFrame(() => computerPanel.current?.scrollIntoView?.({ block: "center" }));
       }
       if (request.action === "save-draft") setSavedDraft(currentDraftKey);
       // A removed setup's hostname goes with it, so the field takes the next
@@ -571,6 +578,16 @@ export function CloudflareSetup(props: Props) {
     {listenerMessage ? <p role="status">{listenerMessage}</p> : null}
   </>;
 
+  const session = props.pairingSession;
+  const computerReady = gatewayConnected && status?.gatewayListening && !failedChecks && !dnsCheckAfter && !status?.dnsValidationDue;
+  const computer = published && oauth && status.hostname && <>
+    {session?.connectEndpoint === `wss://${status.hostname}` && <ComputerCode panel={computerPanel} key={session.id} session={session} api={api} />}
+    {session?.state === "open" || session?.state === "claimed"
+      ? !session.connectEndpoint && <p>Finish or stop the current pairing code before opening another.</p>
+      : <div className="settings-button-row">
+        {action("Pair a computer", { action: "start-computer", hostname: status.hostname }, "Opening a one-time code…", true, !computerReady, "gateway")}
+      </div>}
+  </>;
   const importSteps = <div className="automation-funnel cloudflare-setup__funnel">
     <AutomationStage verb="Get" title="Setup file from the gateway">
       <p>On the gateway, open Settings → Federation → PwrAgent Connect → Add a computer or manage clients, and save a client setup file. Bring the <code>.pwrcf</code> file to this computer, and get its password from the person who made it.</p>
@@ -588,20 +605,14 @@ export function CloudflareSetup(props: Props) {
   </div>;
 
   return <SettingsSection sectionId="connect" eyebrow="Remote access · Cloudflare" title="PwrAgent Connect"
-    searchKeywords={["Choose your Cloudflare domain", "Gateway hostname"]}
+    searchKeywords={["Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
     description="Reach this computer from your iPhone and other computers through Cloudflare on your own domain." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
       {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
         status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error}
         listener={`${listenHost}:${port}`} listenPort={livePort} reachable={listenerReachable} modeChange={modeChange}
         onClose={() => { setGuideHost(null); setError(undefined); setTab("gateway"); }}
-        onComputer={() => {
-          setGuideHost(null);
-          if (share.current) {
-            share.current.open = true;
-            share.current.scrollIntoView?.({ block: "nearest" });
-          }
-        }}
+        computer={computer}
         onPair={() => { setGuideHost(null); focusSection?.("connect"); props.onPair?.(); }} />}
       {(!created || !published && oauth) && tab === "gateway" && <div className="settings-button-row">
         <button type="button" className="button button--primary" disabled={disabled || !status}
@@ -612,7 +623,7 @@ export function CloudflareSetup(props: Props) {
             setGuideHost(event.currentTarget.closest<HTMLElement>(".settings-screen") ?? document.body);
           }}>{created ? "Resume setup" : "Set up PwrAgent Connect"}</button>
         {!created && <button type="button" className="button button--secondary" disabled={disabled}
-          onClick={() => setTab("client")}>Use a setup file from another computer</button>}
+          onClick={() => setTab("client")}>Connect to a gateway</button>}
       </div>}
       {error && !error.stage && !guide ? <p className="cloudflare-setup__error" role="alert">{error.message}</p> : null}
       {tab === "client" && <button type="button" className="cloudflare-setup__link" onClick={() => setTab("gateway")}>
@@ -697,6 +708,7 @@ export function CloudflareSetup(props: Props) {
             </div>
             {!allowlistPristine && <button type="button" className="cloudflare-setup__link" disabled={disabled} onClick={() => setAllowlistText((status?.emails ?? []).join("\n"))}>Discard changes</button>}
           </> : null}
+          {!guide && computer}
           {outcome("gateway")}
         </div> : null}
         {!guide && !published && started && (created || !connected) ? <p className="cloudflare-setup__state" role="status">
@@ -880,15 +892,13 @@ export function CloudflareSetup(props: Props) {
           </AutomationStage>
         </div>
         </details>
-        <details className="cloudflare-setup__advanced" ref={share} hidden={!published}>
+        {!oauth && <details className="cloudflare-setup__advanced" hidden={!published}>
           <summary>Add a computer or manage clients</summary>
           <div className="automation-funnel cloudflare-setup__funnel">
 
           <AutomationStage verb="Share" title="Clients" progress={progress("share", false, "Ready")}>
             {published ? <>
-              <p>{oauth
-                ? "The setup file holds this endpoint and a one-time enrollment invite — no credential. The person opens it on their machine and signs in with an allowed email. Saving this file does not need a Cloudflare API token."
-                : `The setup file holds this endpoint, a one-time enrollment invite, and a new 90-day ${mtls ? "client certificate" : "service token"} for that client alone. Move it any way you like; it is encrypted with the transfer password.`}</p>
+              <p>{`The setup file holds this endpoint, a one-time enrollment invite, and a new 90-day ${mtls ? "client certificate" : "service token"} for that client alone. Move it any way you like; it is encrypted with the transfer password.`}</p>
               <SettingsField layout="trailing" label="Client name" sub="Shown in this list and in Federation." control={field("Cloudflare client name", label, setLabel, "Travel laptop")} />
               <SettingsField layout="trailing" label="Transfer password" sub="At least 12 characters. Send it separately from the file."
                 control={field("Cloudflare client transfer password", password, setPassword, "Password for the encrypted setup file", { secret: true })} />
@@ -898,8 +908,8 @@ export function CloudflareSetup(props: Props) {
                   {INVITE_HOURS.map((hours) => <option key={hours} value={hours}>{hours === 1 ? "1 hour" : `${hours} hours`}</option>)}
                 </select>} />
               <div className="settings-button-row">
-                {action(oauth ? "Save client setup file" : "Issue & save client setup", { action: "export-client", label, password, inviteTtlHours: inviteHours },
-                  oauth ? "Creating the invite and encrypting setup…" : `Issuing ${mtls ? "client certificate" : "service token"} and encrypting setup…`, false,
+                {action("Issue & save client setup", { action: "export-client", label, password, inviteTtlHours: inviteHours },
+                  `Issuing ${mtls ? "client certificate" : "service token"} and encrypting setup…`, false,
                   shareMissing.length > 0 || failedChecks)}
               </div>
               {needs(shareMissing)}
@@ -913,7 +923,7 @@ export function CloudflareSetup(props: Props) {
             {outcome("share")}
           </AutomationStage>
           </div>
-        </details>
+        </details>}
       </> : <>
         {/* Once this profile is a client, lead with whether it is connected; the
             first-time import steps are what it did once, not what it needs now. */}
@@ -944,10 +954,15 @@ export function CloudflareSetup(props: Props) {
             </AutomationStage>
           </> : null}
         </div> : null}
-        {connection ? <details className="cloudflare-setup__reimport" open={busy?.action === "import-client" || error?.stage === "import" || messageStage === "import"}>
-          <summary>Connect with a different setup file</summary>
+        {!connection && api?.configureFederationCloudflare && <JoinComputer configure={api.configureFederationCloudflare}
+          disabled={disabled} connected={next => {
+            adopt(next);
+            void onSettingsChanged();
+          }} />}
+        <details className="cloudflare-setup__reimport" open={busy?.action === "import-client" || error?.stage === "import" || messageStage === "import"}>
+          <summary>{connection ? "Connect with a different setup file" : "Use a setup file instead"}</summary>
           {importSteps}
-        </details> : importSteps}
+        </details>
       </>}
 
       {props.manual ? <details className="cloudflare-setup__manual">

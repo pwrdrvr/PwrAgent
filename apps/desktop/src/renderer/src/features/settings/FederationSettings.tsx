@@ -110,6 +110,7 @@ function FederationReach() {
 }
 
 export function FederationSettings(props: FederationSettingsProps) {
+  const focusSection = useFocusSettingsSection();
   const pairPhone = useRef<(() => void) | null>(null);
   const [edgePolicyRevision, setEdgePolicyRevision] = useState(0);
   const [health, setHealth] = useState<FederationHealthStatus>();
@@ -809,8 +810,9 @@ export function FederationSettings(props: FederationSettingsProps) {
                     }
                     type="button"
                     disabled={!launchGuidedSetup}
-                    onClick={() =>
-                      launchGuidedSetup?.({
+                    onClick={() => activePairingCodeOpen && pairingSession.connectEndpoint
+                      ? focusSection?.("connect")
+                      : launchGuidedSetup?.({
                         flow: "federation-pair-host",
                         startAt: activePairingCodeOpen ? "code" : undefined,
                       })
@@ -824,8 +826,10 @@ export function FederationSettings(props: FederationSettingsProps) {
                       type="button"
                       onClick={() => {
                         void props.desktopApi
-                          ?.cancelFederationPairing?.({})
-                          .then(() => setPairingSession(null))
+                          ?.cancelFederationPairing?.({ sessionId: pairingSession.id })
+                          .then(({ cancelled }) => {
+                            if (cancelled) setPairingSession(current => current?.id === pairingSession.id ? null : current);
+                          })
                           .catch((err: unknown) =>
                             setActionError(
                               err instanceof Error ? err.message : String(err),
@@ -1035,6 +1039,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           form folded inside it for endpoints configured by hand. Two sibling
           sections both titled "Cloudflare" read as a duplicate. */}
       <CloudflareSetup
+        pairingSession={pairingSession}
         edgePolicyRevision={edgePolicyRevision}
         phones={(enabled, checking) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} pairRef={pairPhone} />}
         onPair={() => pairPhone.current?.()}

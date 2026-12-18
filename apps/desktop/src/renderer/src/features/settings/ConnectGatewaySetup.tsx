@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -81,7 +81,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
   error?: { message: string; action?: CloudflareSetupRequest["action"] };
   onClose: () => void;
   onPair: () => void;
-  onComputer: () => void;
+  computer: ReactNode;
 }) {
   const { status, run, busy, configure } = props;
   const [step, setStep] = useState(status.connected ? 1 : 0);
@@ -194,7 +194,6 @@ export function ConnectGatewaySetup(props: SetupProps & {
       : published ? button("Check again", () => void run({ action: "validate" }, "Checking admission…"), true)
         : button("Review changes", review, true, disabled))}
     {step === 4 && button("Done", props.onClose)}
-    {step === 4 && button("Add a computer", props.onComputer, false, !verified)}
     {step === 4 && button("Pair iPhone", props.onPair, true, !verified)}
   </>;
   const title = step === 0 ? "Connect your Cloudflare account"
@@ -296,6 +295,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
       </>}
       {step === 4 && <>
         {status.hostname && <SettingsCopyValue label="hostname" value={status.hostname} />}
+        {props.computer}
         <p>HTTPS and WebSocket checks passed. PwrAgent will check the iPhone route before showing a QR code. Sign in on the phone and compare the codes on both devices.</p>
       </>}
     </div>

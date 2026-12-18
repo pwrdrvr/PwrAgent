@@ -403,28 +403,68 @@ describe("Cloudflare setup flow", () => {
   it.each(["oauth", "service-token", "mtls"] as const)(
     "requires an administration token for credential exports only (%s)", async (gate) => {
       const published: CloudflareSetupStatus = {
-        ...connected, connected: false, gate, tunnelId: "t", hostname: "federation.example.com", phase: "Published",
+        ...connected, connected: false, gate, gatewayListening: true, admissionVerified: true,
+        gatewayConnection: { state: "connected", connector: "pwragent" }, tunnelId: "t", hostname: "federation.example.com", phase: "Published",
       };
       const call = vi.fn(async (_request: CloudflareSetupRequest) => published);
       render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
         listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+      if (gate === "oauth") {
+        const button = await screen.findByRole("button", { name: "Pair a computer" });
+        expect(screen.queryByLabelText("Cloudflare client transfer password")).toBeNull();
+        fireEvent.click(button);
+        await waitFor(() => expect(call).toHaveBeenCalledWith({ action: "start-computer", hostname: published.hostname }));
+        return;
+      }
       await screen.findByLabelText("Cloudflare client name");
       fireEvent.change(screen.getByLabelText("Cloudflare client name"), { target: { value: "Travel laptop" } });
       fireEvent.change(screen.getByLabelText("Cloudflare client transfer password"), { target: { value: "long-enough-password" } });
-      const button = screen.getByRole("button", { name: gate === "oauth" ? "Save client setup file" : "Issue & save client setup" });
-      if (gate === "oauth") {
-        expect(button).toBeEnabled();
-        expect(screen.queryByText(/Still needed: a connected Cloudflare account \(step 2\)/)).not.toBeInTheDocument();
-        fireEvent.click(button);
-        await waitFor(() => expect(call).toHaveBeenCalledWith({
-          action: "export-client", label: "Travel laptop", password: "long-enough-password", inviteTtlHours: 1,
-        }));
-      } else {
-        expect(button).toBeDisabled();
-        expect(screen.getByText(/Still needed: a connected Cloudflare account \(step 2\)/)).toBeInTheDocument();
-      }
+      expect(screen.getByRole("button", { name: "Issue & save client setup" })).toBeDisabled();
+      expect(screen.getByText(/Still needed: a connected Cloudflare account \(step 2\)/)).toBeInTheDocument();
     },
   );
+
+  it("requires explicit address confirmation, ignores a cancelled login and retries the code without another login", async () => {
+    const first = Promise.withResolvers<CloudflareSetupStatus>();
+    let logins = 0;
+    let claims = 0;
+    const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+      if (request.action === "authorize-computer" && ++logins === 1) return first.promise;
+      if (request.action === "join-computer") {
+        if (++claims === 1) throw new Error("Code expired. Get a new code.");
+        return { ...connected, clientConnection: { state: "connected", endpoint: "wss://studio.example.test", gateway: "Studio" } };
+      }
+      return connected;
+    });
+    render(<CloudflareSetup api={{ configureFederationCloudflare: configure } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    await screen.findByLabelText("Cloudflare public hostname");
+    const click = async (name: string) => act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+    await click("Connect to a gateway");
+    const address = screen.getByLabelText("Connect address");
+    fireEvent.change(address, { target: { value: "http://bad.test/path" } });
+    await click("Review address");
+    expect(screen.getByRole("alert")).toHaveTextContent("gateway domain");
+    fireEvent.change(address, { target: { value: "https://Studio.example.test/" } });
+    await click("Review address");
+    expect(logins).toBe(0);
+    await click("Confirm and sign in");
+    await click("Cancel sign-in");
+    const cancelled = configure.mock.calls.find(([r]) => r.action === "cancel-computer")![0];
+    expect(cancelled).toMatchObject({ action: "cancel-computer", attempt: expect.any(String) });
+    await click("Review address");
+    await click("Confirm and sign in");
+    await act(async () => { first.resolve(connected); });
+    const code = await screen.findByLabelText("Connect pairing code");
+    fireEvent.change(code, { target: { value: "ABCD-2345" } });
+    await click("Pair this computer");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Code expired");
+    fireEvent.change(code, { target: { value: "BCDE-2345" } });
+    await click("Pair this computer");
+    expect(await screen.findByLabelText("Cloudflare client connection")).toHaveTextContent("connected to Studio");
+    expect([logins, claims]).toEqual([2, 2]);
+    expect(configure.mock.calls.map(([r]) => r.action)).not.toContain("import-client");
+  });
 
   it("passes the chosen invite lifetime when issuing a client", async () => {
     const events: CloudflareSetupRequest[] = [];

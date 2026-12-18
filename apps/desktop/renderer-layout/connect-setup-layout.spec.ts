@@ -69,6 +69,38 @@ for (const theme of ["dark", "light"] as const) {
 for (const viewport of [{ width: 1440, height: 920 }, { width: 650, height: 640 }]) {
   const at = `${viewport.width}px`;
 
+  test(`Connect pairs desktops with an address and code at ${at}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const section = card(page);
+    const checkPairing = async () => {
+      await section.getByRole("group", { name: "Computer pairing" }).evaluate(node => node.setAttribute("data-connect-card", ""));
+      await settle(page);
+      const result = await page.evaluate(() => window.checkConnectLayout("[data-connect-card]"));
+      expect(result.checkedGapPairs).toBeGreaterThan(0);
+      expect(result.checkedClearancePairs).toBeGreaterThan(0);
+      expect(result.violations).toEqual([]);
+    };
+    const click = (name: string) => section.getByRole("button", { name, exact: true }).click();
+    await page.goto("/settings-nav.html?pane=federation&sheet=1&connect=published");
+    await click("Pair a computer");
+    await expect(section.getByText("ABCD-2345", { exact: true })).toBeVisible();
+    await expect(section.getByRole("group", { name: "Computer pairing" }).getByText("wss://studio.example.test", { exact: true })).toBeVisible();
+    await expect(section.getByLabel("Cloudflare client transfer password")).toHaveCount(0);
+    await expect.poll(() => shown(section.getByRole("button", { name: "Copy pairing code" }))).toBe(true);
+    await checkPairing();
+
+    await page.goto("/settings-nav.html?pane=federation&sheet=1");
+    await click("Connect to a gateway");
+    await section.getByLabel("Connect address", { exact: true }).fill("studio.example.test");
+    await click("Review address");
+    await expect(section.getByText("wss://studio.example.test", { exact: true })).toBeVisible();
+    await click("Confirm and sign in");
+    await section.getByLabel("Connect pairing code").fill("ABCD-2345");
+    await checkPairing();
+    await click("Pair this computer");
+    await expect(section.getByRole("status", { name: "Cloudflare client connection" })).toContainText("Studio Mac");
+  });
+
   test(`a full invite that needs Access sign-in shows reachable recovery steps at ${at}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await page.clock.install();
@@ -200,6 +232,12 @@ for (const viewport of [{ width: 1440, height: 920 }, { width: 650, height: 640 
         await expect(dialog.getByRole("button", { name: "Continue to pairing" })).toBeVisible();
       }
       expect(await Promise.all(rows.map(top))).toEqual(before);
+      if (outcome === "succeeds") {
+        await click("Continue to pairing");
+        await click("Pair a computer");
+        await expect(dialog.getByText("ABCD-2345", { exact: true })).toBeVisible();
+        await expect(dialog.getByRole("button", { name: "Pair iPhone" })).toBeEnabled();
+      }
     });
   }
 }
