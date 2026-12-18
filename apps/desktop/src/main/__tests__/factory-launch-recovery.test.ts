@@ -5,7 +5,6 @@ import { conflictGraph } from "../workflows/merge-conflict-graph";
 import { resolveConflict } from "../workflows/merge-conflict-runner";
 import { createRecoveryClassifier } from "../factory-recovery-classifier";
 import { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
-import { RecoveryTurnAdmissions } from "../app-server/recovery-turn-admissions";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { fixture, forge } from "./helpers/factory-recovery";
 import { createFactoryLaunchRecovery } from "../factory-launch-recovery";
@@ -20,8 +19,9 @@ vi.mock("../scripts/script-runner", () => ({
   runScript: async () => ({ status: "succeeded", result: { approved: true } }),
 }));
 
-function conflictFixture(price = 0.01) {
+function conflictFixture(price = 0.01, resolver = "strong") {
   const f = fixture();
+  f.automation.models.repair = resolver;
   f.event.pr.mergeState = "conflicting";
   const data: unknown[] = [];
   const store: WorkflowStore = {
@@ -48,9 +48,10 @@ function conflictFixture(price = 0.01) {
       return { newHeadSha: f.candidate, localWorktreeSynced: true };
     },
   }, { ...DEFAULT_MERGE_CONFLICT_WORKFLOW, enabled: true }, {
-    ready: async () => true, model: async () => ({ backend: "codex", model: "strong" }),
+    ready: async () => true, model: async () => ({ backend: "codex", model: resolver, reasoningEffort: "low" }),
     render: async name => name, notice: () => {},
     turn: async (model, role) => {
+      if (resolver === "gpt-6.1-terra") expect(model.reasoningEffort).toBe("medium");
       await input.recovery!.admitTurn(model.model, model.backend);
       f.effects.push(role);
       return "resolved";
@@ -59,6 +60,13 @@ function conflictFixture(price = 0.01) {
   }, new Map());
   return f;
 }
+
+it("requests Terra medium from the graph even on the low-risk resolver path", async () => {
+  const f = conflictFixture(0, "gpt-6.1-terra");
+  const row = await createFactoryLaunchRecovery(f.deps).handle(f.event);
+  expect(row?.phase).toBe("published");
+  expect(f.effects).toContain("low-risk-resolver");
+});
 
 it("counts priced recovery decisions against the conflict workflow ceiling", async () => {
   const f = conflictFixture(DEFAULT_MERGE_CONFLICT_WORKFLOW.thresholds.maxCostUsd + 0.01);
@@ -212,24 +220,6 @@ it("stops once if a later check fails after attempt two passed", async () => {
   expect(f.posts).toHaveLength(1);
 });
 
-it.each(["model", "backend", "account", "thread", "match"])(
-  "pins owner billing and consumes the final turn admission once (%s)", async fault => {
-    const admissions = new RecoveryTurnAdmissions();
-    const owner = { backend: "codex" as const, threadId: "owner", model: "chosen" };
-    const reserve = vi.fn(async () => {});
-    await admissions.submit(owner, reserve, async id => {
-      const entry = { id, threadId: fault === "thread" ? "other" : "owner",
-        backend: fault === "backend" ? "claude" as const : "codex" as const };
-      const target = { model: fault === "model" ? "other" : "chosen",
-        routedApiKeyId: fault === "account" ? "other" : undefined };
-      if (fault === "match") await admissions.take(entry, target);
-      else expect(() => admissions.take(entry, target)).toThrow(/recovery/i);
-      expect(() => admissions.take({ ...owner, id }, owner)).toThrow(/recovery/i);
-    });
-    expect(reserve).toHaveBeenCalledTimes(fault === "match" ? 1 : 0);
-  },
-);
-
 it("relinquishes a busy conflict branch before claiming the PR", async () => {
   const f = fixture();
   f.event.pr.mergeState = "conflicting";
@@ -247,8 +237,10 @@ it("relinquishes a busy conflict branch before claiming the PR", async () => {
 it("charges both the initial resolver and the high-risk fallback exactly once across replay", async () => {
   const f = fixture();
   f.event.pr.mergeState = "conflicting";
+  f.automation.turnMaxUsd = 0;
   const charges: string[] = [];
   f.deps.reserveSpend = async request => {
+    expect(request.maxUsd).toBe(0);
     charges.push(request.kind + "/" + request.claimId);
     return async () => {};
   };

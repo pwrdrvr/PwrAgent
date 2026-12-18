@@ -9,6 +9,7 @@ import { matchesGlob } from "node:path";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WorkflowEngine, type WorkflowActor, type WorkflowStore, type WorkflowPorts, type WorkflowRequest } from "@pwragent/owner-core/workflow-graph-engine";
+import { factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { decisionSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import type { MergeConflictWorkflowSettings as Settings, MergeConflictWorkflowModel as Model } from "@pwragent/shared/contracts/settings";
 import { workflowCheck, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
@@ -139,7 +140,9 @@ export async function resolveConflict(
   async function turn(tier: Tier, role: string, selector: unknown, prompt: string, signal: AbortSignal, accepted: Accept) {
     // Same pre-admission estimates as stock BB-4 agent_turn nodes.
     reserve(tier === "highRisk" ? 1_000_000 : 100_000);
-    const model = modelPlan[tier] ?? await ports.model(tier);
+    const target = modelPlan[tier] ?? await ports.model(tier);
+    const effort = input.recovery && factoryReasoningEffort(target.model);
+    const model = effort ? { ...target, reasoningEffort: effort } : target;
     const selectorId = parseTurnRouteContext({ backend: model.backend, selector }).selector!;
     const request: WorkflowRequest = {
       ...requested, selector: selectorId, backend: model.backend, model: model.model, reasoningEffort: model.reasoningEffort,

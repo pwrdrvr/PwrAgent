@@ -127,8 +127,8 @@ it.each([{ model: "substitute" }, { model: "chosen", routedApiKeyId: "other" }])
     run.routing.route.mockResolvedValue(routed);
     const admitRecovery = vi.fn(async () => {});
     await expect(run.owner.startAutomationHeadlessTurn({
-      backend: "codex", agentThreadId: "agent", automationRunId: "run", model: "chosen",
-      input: [{ type: "text", text: "Resolve conflict" }], admitRecovery,
+      backend: "codex", agentThreadId: "agent", automationRunId: "run", model: "chosen", cwd: "/repo",
+      input: [{ type: "text", text: "Resolve conflict" }], factoryPin: { model: "chosen", worktreePath: "/repo", authorize: admitRecovery },
     })).rejects.toThrow(/recovery/i);
     expect(admitRecovery).not.toHaveBeenCalled();
     expect(run.startTurn).not.toHaveBeenCalled();
@@ -142,9 +142,29 @@ it("admits one exact conflict target only after routing", async () => {
     expect(run.startTurn).not.toHaveBeenCalled();
   });
   await run.owner.startAutomationHeadlessTurn({
-    backend: "codex", agentThreadId: "agent", automationRunId: "run", model: "chosen",
-    input: [{ type: "text", text: "Resolve conflict" }], admitRecovery,
+    backend: "codex", agentThreadId: "agent", automationRunId: "run", model: "chosen", cwd: "/repo",
+    input: [{ type: "text", text: "Resolve conflict" }], factoryPin: { model: "chosen", worktreePath: "/repo", authorize: admitRecovery },
   });
   expect(admitRecovery).toHaveBeenCalledOnce();
   expect(run.startTurn).toHaveBeenCalledWith(expect.objectContaining({ model: "chosen" }));
+});
+
+it.each(["medium", "high"])("binds a Terra resolver to the approved effort after routing (%s)", async effort => {
+  const run = fixture();
+  const model = "gpt-5.6-terra";
+  run.routing.route.mockResolvedValue({ model, reasoningEffort: effort });
+  const admitRecovery = vi.fn(async () => {});
+  const pending = run.owner.startAutomationHeadlessTurn({
+    backend: "codex", agentThreadId: "agent", automationRunId: "run", model, cwd: "/repo",
+    input: [{ type: "text", text: "Resolve conflict" }], factoryPin: { model, worktreePath: "/repo", authorize: admitRecovery },
+  });
+  if (effort === "medium") {
+    await pending;
+    expect(run.startTurn).toHaveBeenCalledWith(expect.objectContaining({ model, reasoningEffort: "medium" }));
+    expect(admitRecovery).toHaveBeenCalledOnce();
+  } else {
+    await expect(pending).rejects.toThrow(/effort/);
+    expect(run.startTurn).not.toHaveBeenCalled();
+    expect(admitRecovery).not.toHaveBeenCalled();
+  }
 });

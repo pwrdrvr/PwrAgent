@@ -677,6 +677,8 @@ export class WorkflowService {
           const highRisk = role === "high-risk-resolver";
           if (recovery) {
             workflowCheck(target.backend === model.backend && target.model === model.model
+              && target.reasoningEffort === model.reasoningEffort
+              && !("routedApiKeyId" in target && target.routedApiKeyId !== undefined)
               && (!highRisk || !isLightweightHelperModel(model.model)), "attested resolver model");
           }
           workflowCheck(await input.canAdmit(), "worker admission");
@@ -685,12 +687,15 @@ export class WorkflowService {
             const turn = await this.host.startAutomationHeadlessTurn({
               ...target, agentBackend: backend, agentThreadId: threadId, cwd: tree.cwd, input: [{ type: "text", text: prompt }],
               automationRunId, bindProviderSlot, automationName: "Merge conflict " + role, suppressBindingBroadcast: true,
-              admitRecovery: recovery && (async () => {
-                signal.throwIfAborted();
-                workflowCheck(await input.canAdmit(), "worker admission");
-                await recovery.admitTurn(model.model, model.backend, highRisk);
-                signal.throwIfAborted();
-              }),
+              factoryPin: recovery && {
+                model: model.model, reasoningEffort: model.reasoningEffort, worktreePath: tree.cwd,
+                authorize: async () => {
+                  signal.throwIfAborted();
+                  workflowCheck(await input.canAdmit(), "worker admission");
+                  await recovery.admitTurn(model.model, model.backend, highRisk);
+                  signal.throwIfAborted();
+                },
+              },
               routing,
             });
             const child = { backend: turn.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };

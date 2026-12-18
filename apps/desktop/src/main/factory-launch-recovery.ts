@@ -239,8 +239,9 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
         const maxUsd = automation.turnMaxUsd;
         if (!model || !(automation.spendUsd > 0) || maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0
           || !Object.values(automation.models).includes(model)) throw new Hold("Confirm the exact repair model and turn cost in Factory setup.");
-        await authorize();
         await deps.validateModel(model, backend);
+        await deps.check(event, cwd!);
+        await authorize();
         await deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd,
           kind: fallback ? "fallback" : "repair" });
         // No provider invoice is available for an owner turn. Retain the entire reservation.
@@ -274,7 +275,7 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
           recovery: {
             decide,
             admitTurn: async (model, backend, fallback) => {
-              await ready();
+              if (!deps.idle(event)) throw new Hold(stale);
               await admitTurn(model, backend, fallback);
               if (!deps.idle(event)) throw new Hold(stale);
             },

@@ -2,13 +2,14 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import type { DesktopBackendRegistry } from "./app-server/backend-registry";
+import { factoryReasoningEffort } from "./app-server/factory-turn-pin";
 import { readTurnStatus } from "./app-server/backend-registry-notifications";
 import type { RecoveryDeps } from "./factory-launch-recovery";
 import { normalizeBranch } from "./pr-status/pr-auto-dispatch";
 import { checkRecoveryCheckout, readRecoveryHead } from "./workflows/merge-conflict-git";
 
 export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
-  "resolveThreadWorkspaceCwd" | "hasActiveTurn" | "onEvent" | "submitTurnIfIdle" | "listBackends">,
+  "resolveThreadWorkspaceCwd" | "hasActiveTurn" | "onEvent" | "submitFactoryLaunchTurn" | "listBackends">,
 ): Pick<RecoveryDeps, "directory" | "idle" | "check" | "repair" | "validateModel"> {
   return {
     directory: event => registry.resolveThreadWorkspaceCwd(event.backend, event.threadId),
@@ -39,9 +40,9 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
       });
       const timeout = setTimeout(() => done.resolve(false), 30 * 60_000);
       try {
-        const result = await registry.submitTurnIfIdle({
-          backend, threadId, model, origin: "automation", admitRecovery,
-          canAdmit: async () => { await authorize(); return true; },
+        let prepared = false;
+        const result = await registry.submitFactoryLaunchTurn({
+          backend, threadId, model,
           messageOrigin: { kind: "pwragent", prAutomation: {
             kind: "auto-fix", prKey, prNumber: pr.number, headSha: pr.headSha!, eventKinds: ["ci-failure"],
           } },
@@ -53,6 +54,20 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
             "Fix only the regression, preserve edits, run relevant checks and commit signed local fixes.",
             "Do not push, retry CI, rebase, change branches or open a PR. Stop if the branch or checkout changed.",
           ].join("\n") }],
+        }, {
+          model, worktreePath: cwd, reasoningEffort: factoryReasoningEffort(model),
+          authorize: async reservation => {
+            // The queue checks eligibility first. Only the provider boundary
+            // owns the turn reservation and should consume the workload slot.
+            if (!prepared) {
+              if (reservation) throw new Error("Missing recovery preflight.");
+              await authorize();
+              prepared = true;
+              return;
+            }
+            if (backend === "codex" && reservation?.kind !== "turn") throw new Error("Missing recovery reservation.");
+            await admitRecovery();
+          },
         });
         if (result.status !== "started") throw new Error("Owner unavailable.");
         target = result.turnId;

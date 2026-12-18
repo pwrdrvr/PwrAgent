@@ -27,7 +27,7 @@ import {
   readTurnStatus,
   turnIdFromTerminalNotification,
 } from "./backend-registry-notifications";
-import { assertRecoveryTarget } from "./recovery-turn-admissions";
+import { assertFactoryTurnPin, factoryReasoningEffort, type FactoryTurnPin } from "./factory-turn-pin";
 import type { BackendClient } from "./backend-registry-types";
 import { executionModeSettings } from "./execution-mode-settings";
 import type { RegistryContext, RegistryHost } from "./registry-context";
@@ -114,7 +114,7 @@ export class HeadlessAutomationTurns {
     suppressBindingBroadcast?: boolean;
     /** The workflow journal must be able to read this exact turn after a restart. */
     persistWorkflowTurn?: true;
-    admitRecovery?: () => Promise<void>;
+    factoryPin?: FactoryTurnPin;
     bindProviderSlot?: (threadId: string) => void;
     workflowAdmission?: { signal: AbortSignal; authorize: () => Promise<void>; submitting?: (pending: boolean) => void };
   }): Promise<{
@@ -157,14 +157,19 @@ export class HeadlessAutomationTurns {
     const sandbox = modeSettings.sandbox;
     // Execution policy belongs to the Agent. Its model defaults only apply
     // to workers on the same provider.
-    const defaults = agentBackend === params.backend ? overlay : undefined;
+    const pin = params.factoryPin;
+    const defaults = !pin && agentBackend === params.backend ? overlay : undefined;
+    const pinnedEffort = pin && (factoryReasoningEffort(pin.model) ?? pin.reasoningEffort);
+    if (pin && (params.model !== pin.model || params.cwd !== pin.worktreePath || params.workflowAdmission)) {
+      throw new Error("Recovery worker model or checkout changed.");
+    }
     // An ordered selection is still provisional here. Admit the freshly
     // resolved member below, never the choice from before the slot wait.
     const selected = this.routing?.hasSelection?.(params.routing);
     const baseSettings = selected ? {} : await this.host().admitNewThreadModelSettings(params.backend, {
       model: params.model ?? defaults?.model,
       serviceTier: params.serviceTier ?? defaults?.serviceTier,
-      reasoningEffort: params.reasoningEffort ?? defaults?.reasoningEffort,
+      reasoningEffort: pinnedEffort ?? params.reasoningEffort ?? defaults?.reasoningEffort,
       fastMode:
         params.backend === "codex"
           ? params.fastMode ?? defaults?.fastMode
@@ -186,7 +191,16 @@ export class HeadlessAutomationTurns {
     let modelSettings = selected ? {
       ...routed, ...await this.host().admitNewThreadModelSettings(params.backend, routed),
     } : routed;
-    if (params.admitRecovery) assertRecoveryTarget(params.model, modelSettings);
+    const checkTarget = () => {
+      if (!pin) return;
+      if (modelSettings.model !== pin.model || ("routedApiKeyId" in modelSettings && modelSettings.routedApiKeyId !== undefined)) {
+        throw new Error("Recovery worker model or account changed during routing.");
+      }
+      if (pinnedEffort && modelSettings.reasoningEffort !== pinnedEffort) {
+        throw new Error("Recovery worker reasoning effort changed during routing.");
+      }
+    };
+    checkTarget();
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,
@@ -290,10 +304,10 @@ export class HeadlessAutomationTurns {
         return this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => {
           admission?.signal.throwIfAborted();
           if (retry && record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
-          if (params.admitRecovery) {
+          if (pin) {
             if (retry) throw new Error("Recovery workers cannot retry with a new selection.");
-            assertRecoveryTarget(params.model, modelSettings);
-            await params.admitRecovery();
+            checkTarget();
+            await assertFactoryTurnPin(pin, modelSettings, cwd);
           }
           params.bindProviderSlot?.(headlessThread.threadId);
           admission?.submitting?.(true);
