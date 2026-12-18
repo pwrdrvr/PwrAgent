@@ -3,11 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
+import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { ProductionPolicy } from "../federation/pwf3-production-policy";
+import { nativeScopes, ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 
 function pair() {
@@ -105,4 +106,44 @@ it("binds migration to both identities, the authenticated session and the narrow
   expect(() => check({ ...proof, key: "00".repeat(32) })).toThrow();
   expect(() => check({ ...proof, signature: "A".repeat(88) })).toThrow();
   expect(() => verifyMigration(proof, { ...pin, revoked: true }, keys.publicKeyPem, "gateway", "live")).toThrow();
+});
+
+const enabled = {
+  remoteShells: true, portForwarding: true, filePush: true, filePull: true,
+  peerAdmin: (viewer: string, target: string) => viewer === "operator" && target === "host",
+};
+
+it("requires each explicit capability and receiver permission independently", () => {
+  const expected: Partial<Record<FederationCapability, bigint>> = {
+    thread_navigation: 17n, thread_detail: 3n, turn_control: 4n, remote_project_management_v1: 8n,
+    thread_git_actions_v1: 32n, remote_pty: 64n, service_forward_v2: 128n, file_pull: 256n,
+    file_push: 512n, turn_input_blobs: 512n, messaging_files: 512n, factory_federation_v2: 1024n,
+    messaging_route: 2048n, peer_roles_v1: 4096n,
+  };
+  expect(Object.values(Pwf3GrantScope)).toHaveLength(13);
+  expect(nativeScopes("operator", "host", FEDERATION_CAPABILITIES, enabled)).toBe(8191n);
+  for (const cap of FEDERATION_CAPABILITIES) {
+    expect(nativeScopes("operator", "host", [cap], enabled), cap).toBe(expected[cap] ?? 0n);
+  }
+  for (let bits = 0; bits < 16; bits++) {
+    const permissions = {
+      remoteShells: !!(bits & 1), portForwarding: !!(bits & 2),
+      filePull: !!(bits & 4), filePush: !!(bits & 8),
+    };
+    const caps = ["remote_pty", "service_forward_v2", "file_pull", "file_push", "peer_roles_v1"] as const;
+    expect(nativeScopes("operator", "host", caps, permissions)).toBe(BigInt(bits) << 6n);
+    expect(nativeScopes("operator", "host", ["turn_input_blobs"], permissions)).toBe(512n);
+  }
+});
+
+it("binds administration to both identities and never infers it from a legacy role", () => {
+  const { publicKeyPem } = pair();
+  for (const [viewer, target] of [["guest", "host"], ["operator", "other"]]) {
+    expect(nativeScopes(viewer, target, FEDERATION_CAPABILITIES, enabled) & 4096n).toBe(0n);
+  }
+  for (const role of [undefined, "contained", "full"] as const) {
+    const pin = trustedPeerPin("operator", publicKeyPem, role, FEDERATION_CAPABILITIES, enabled);
+    expect(pin.scopes).toBe(role === "full" ? 4095n : 1n);
+  }
+  expect(trustedPeerPin("empty", publicKeyPem, "full", [], enabled).scopes).toBe(0n);
 });
