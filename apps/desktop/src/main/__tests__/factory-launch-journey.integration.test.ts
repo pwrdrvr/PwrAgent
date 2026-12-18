@@ -114,6 +114,17 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
       for (const attempt of attempts) expect(attempt).toMatchObject({
         model: "gpt-6.1-terra", reasoningEffort: "medium", reservedUsd: mode === "stop" ? 0 : 0.5,
       });
+      if (process.env.FACTORY_LAUNCH_METRICS === "1") {
+        const run = history(topic);
+        const branch = branches.find(row => row.threadId === topic)!;
+        const commits = project.git(branch.worktreePath, "log", "--reverse", "--format=%H %G?", base + "..HEAD").split("\n");
+        console.info(JSON.stringify({
+          fixture: "linked", mode, topic, base, commits, attempts, stoppedAt: run.failed?.stepId,
+          events: events.filter(event => event.startsWith(topic + ":")),
+          steps: run.done.map(({ stepId, headOid, reviewedHeadOid, reviewId, verification, prNumber }) =>
+            ({ stepId, headOid, reviewedHeadOid, reviewId, checks: verification?.commands, prNumber })),
+        }));
+      }
     }
     if (mode === "stop") {
       expect(history("north").failed?.stepId).toBe("verify");

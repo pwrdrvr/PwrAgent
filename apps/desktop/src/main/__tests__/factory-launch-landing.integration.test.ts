@@ -145,6 +145,11 @@ it("checks both revisions, current decision authority and the separate opt-in be
     expect((await deliver())?.status).toBe("merged");
     expect(merges).toEqual([headOid + "/" + baseOid]);
     expect(requests).toEqual([baseOid]);
+    if (process.env.FACTORY_LAUNCH_METRICS === "1") console.info(JSON.stringify({
+      fixture: "landing", headOid, baseOid, model, decisions: requests.length, merges: merges.length,
+      recommendation: initial.result?.recommendation, reservedUsd: initial.result?.assessment?.reservedUsd,
+      spendStatus: initial.result?.assessment?.spendStatus,
+    }));
   } finally {
     setup.dispose();
     db.close();

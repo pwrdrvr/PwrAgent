@@ -115,6 +115,10 @@ it.each(["transient", "regression", "shared"] as const)(
       const expected = cause === "shared" ? 0 : cause === "regression" ? 0.52 : 0.02;
       expect(record.counters.reservedUsd).toBeCloseTo(expected);
       expect((await owner.readRiskAutomation(projectKey, event.threadRef))?.spendUsd).toBeCloseTo(10 - expected);
+      if (process.env.FACTORY_LAUNCH_METRICS === "1") console.info(JSON.stringify({
+        fixture: "recovery", cause, base, head: branch.head, remoteHead, attempts,
+        decisions: fetcher.mock.calls.length, models: record.models, counters: record.counters, phase: reopened.receipt(event.pr)?.phase,
+      }));
     } finally {
       setup?.dispose();
       db.close();

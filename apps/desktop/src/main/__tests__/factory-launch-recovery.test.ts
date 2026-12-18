@@ -124,6 +124,13 @@ it.each(["transient", "regression", "priced", "conflict"] as const)("budgets the
     if (cause === "conflict") {
       expect(f.effects).toEqual(["low-risk-resolver", "verify/" + f.candidate, "push", "report/published", "report/held"]);
       expect(first.receipt(f.event.pr)?.counters).toMatchObject({ repairTurns: 1, estimatedUsd: 0.02, pushes: 1 });
+      if (process.env.FACTORY_LAUNCH_METRICS === "1") {
+        const receipt = first.receipt(f.event.pr)!;
+        console.info(JSON.stringify({
+          fixture: cause, head: receipt.head, base: receipt.base, candidate: f.candidate,
+          effects: f.effects, models: receipt.models, counters: receipt.counters, phase: receipt.phase,
+        }));
+      }
     } else {
       expect(f.effects.filter(x => x === "inspect")).toHaveLength(1);
     }
