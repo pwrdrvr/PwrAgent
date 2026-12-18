@@ -173,6 +173,10 @@ export type ThreadTurnQueueReleaseResult =
       entryId: string;
     };
 
+// Synchronous precondition under the FIFO mutation lock. Throwing rejects
+// just this edit, leaving the queued message and its delivery intact.
+export type ThreadTurnQueueEditGuard = (entry: Readonly<ThreadTurnQueueEntry>) => undefined;
+
 export type ThreadTurnQueueMoveResult = {
   disposition: "moved" | "unchanged" | "not_found" | "anchor_not_found" | "held";
   entryId: string;
@@ -1407,6 +1411,7 @@ export class ThreadTurnQueue {
   async moveEntry(
     entryId: string,
     beforeEntryId?: string,
+    assertCurrent?: ThreadTurnQueueEditGuard,
   ): Promise<ThreadTurnQueueMoveResult> {
     const found = this.findQueuedEntry(entryId);
     if (!found) return { disposition: "not_found", entryId };
@@ -1429,6 +1434,7 @@ export class ThreadTurnQueue {
       const from = queue.findIndex((entry) => entry.id === entryId);
       const entry = queue[from];
       if (!entry) return { disposition: "not_found", entryId };
+      assertCurrent?.(entry);
       // A restart continuation stays on top until it starts: the restart
       // gate holds everything behind it, so nothing may pass it.
       if (entry.manualReleaseRequired || entry.restartContinuation) return result("held");
@@ -1462,6 +1468,7 @@ export class ThreadTurnQueue {
     entryId: string,
     paused: boolean,
     checkRelease?: (entry: ThreadTurnQueueEntry) => string | undefined,
+    assertCurrent?: ThreadTurnQueueEditGuard,
   ): Promise<ThreadTurnQueuePauseResult> {
     const found = this.findQueuedEntry(entryId);
     if (!found) return { disposition: "not_found", entryId };
@@ -1474,6 +1481,7 @@ export class ThreadTurnQueue {
       const index = queue.findIndex((entry) => entry.id === entryId);
       const entry = queue[index];
       if (!entry) return { disposition: "not_found", entryId };
+      assertCurrent?.(entry);
       if (Boolean(entry.paused) === paused) {
         return { disposition: "unchanged", entryId, entry };
       }

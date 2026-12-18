@@ -1,6 +1,8 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { commands, PeerRole, queries } from "@pwragent/shared/contracts/pwf3-registry";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 
 const thread = { backend: "codex", threadId: "one" } as const;
@@ -199,4 +201,52 @@ it("pages stored accounting once without reanalyzing, writing or sharing a curso
   expect(readThreadToolAccounting).toHaveBeenCalledOnce();
   await expect(reads.toolsHistory(query, { ...caller, authenticatedOrigin: "bob" }))
     .rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+});
+
+it.each(["pause", "reorder", "anchor"] as const)("rejects a stale %s after a local FIFO edit", async operation => {
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+  });
+  onTestFinished(() => registry.close());
+  const queue = registry.constructionPorts().threadTurnQueue;
+  await registry.publishLocalEvent({ backend: thread.backend, notification: {
+    method: "turn/started", params: { threadId: thread.threadId, turn: { id: "active" } },
+  } });
+  for (const id of ["a", "b", "c"]) {
+    await registry.submitTurn({ ...thread, queueEntryId: id, input: [{ type: "text", text: id }] });
+  }
+  const checked = Promise.withResolvers<void>();
+  function queueRevision() {
+    checked.resolve();
+    const row = registry.getQueuedTurnsForThread(thread).find(entry => entry.queueEntryId === "a");
+    return row?.paused ? new Uint8Array(16).fill(1) : version;
+  }
+  const { writes } = handlers({ registry, turns: { queueRevision } });
+  // The local edit owns the next slot. Let the remote command read the
+  // original revision and position before the owner FIFO starts either edit.
+  const gate = Promise.withResolvers<void>();
+  const blocked = queue.withDispatchSuspended(thread, () => gate.promise);
+  const local = operation === "anchor"
+    ? registry.moveQueuedTurn({ queueEntryId: "c", beforeQueueEntryId: "b" })
+    : registry.setQueuedTurnPaused({ queueEntryId: "a", paused: true });
+  function submit(expectedRevision: Uint8Array) {
+    const input = { queueEntryId: "a", expectedRevision };
+    return operation === "pause"
+      ? writes.queuePause(thread, { ...input, paused: false }, caller, work)
+      : writes.queueReorder(thread, { ...input, position: 1 }, caller, work);
+  }
+  const remote = submit(version);
+  await checked.promise;
+  gate.resolve();
+  await blocked;
+  expect((await local).disposition).toBe(operation === "anchor" ? "moved" : "updated");
+  expect(await remote).toEqual(refused);
+  const rows = registry.getQueuedTurnsForThread(thread);
+  expect(rows.map(row => row.queueEntryId)).toEqual(operation === "anchor" ? ["a", "c", "b"] : ["a", "b", "c"]);
+  expect(Boolean(rows[0]?.paused)).toBe(operation !== "anchor");
+  // A fresh request uses the latest revision and resolves the new anchor.
+  expect(await submit(queueRevision())).toMatchObject({ outcome: "completed" });
+  const updated = registry.getQueuedTurnsForThread(thread);
+  expect(updated[operation === "pause" ? 0 : 1]?.queueEntryId).toBe("a");
+  if (operation === "pause") expect(updated[0]?.paused).toBeFalsy();
 });

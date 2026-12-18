@@ -849,6 +849,7 @@ import {
   ThreadTurnQueueDispatchDeferred,
   QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
+  type ThreadTurnQueueEditGuard,
   type ThreadTurnQueueEntry,
   type ThreadTurnQueueLifecycleEvent,
   type ThreadTurnQueueOrigin,
@@ -14407,10 +14408,12 @@ export class DesktopBackendRegistry {
    */
   async moveQueuedTurn(
     request: Omit<MoveQueuedTurnRequest, "federationTarget">,
+    assertCurrent?: ThreadTurnQueueEditGuard,
   ): Promise<MoveQueuedTurnResponse> {
     const result = await this.threadTurnQueue.moveEntry(
       request.queueEntryId,
       request.beforeQueueEntryId,
+      assertCurrent,
     );
     if (result.disposition === "moved" && result.backend && result.threadId) {
       this.refreshRestartQueuedEntries();
@@ -14445,6 +14448,7 @@ export class DesktopBackendRegistry {
   async setQueuedTurnPaused(
     request: Omit<SetQueuedTurnPausedRequest, "federationTarget">,
     checkRelease?: (entry: ThreadTurnQueueEntry) => string | undefined,
+    assertCurrent?: ThreadTurnQueueEditGuard,
   ): Promise<SetQueuedTurnPausedResponse> {
     const saved = this.durableRestartContinuations.get(request.queueEntryId);
     if (!request.paused && saved?.ownsScheduledTurn) {
@@ -14454,6 +14458,7 @@ export class DesktopBackendRegistry {
       request.queueEntryId,
       request.paused,
       checkRelease,
+      assertCurrent,
     );
     const entry = result.entry;
     // A control can retire or replace this row while the shared mutation

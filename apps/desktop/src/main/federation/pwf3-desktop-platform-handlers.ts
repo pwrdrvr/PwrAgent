@@ -542,13 +542,19 @@ async function confirm(result: Promise<boolean>) {
 // Different dispatchers can submit commands against the same registry.
 // Queue revisions are checked after the preceding PWF3 edit has settled.
 const queueLocks = new WeakMap<DesktopPlatformServices["registry"], PerKeyAsyncLock>();
+class StaleQueueEdit extends Error {}
 
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
-  function editQueue<T>(thread: ThreadKey, edit: () => Promise<T>) {
+  async function editQueue<T>(thread: ThreadKey, edit: () => Promise<T>) {
     let lock = queueLocks.get(registry);
     if (!lock) queueLocks.set(registry, lock = new PerKeyAsyncLock());
-    return lock.run(JSON.stringify([thread.backend, thread.threadId]), edit);
+    try {
+      return await lock.run(JSON.stringify([thread.backend, thread.threadId]), edit);
+    } catch (error) {
+      if (error instanceof StaleQueueEdit) return failed;
+      throw error;
+    }
   }
   function queued(t: ThreadKey, input: Input<"queue.cancel">) {
     const thread = local(t);
@@ -556,6 +562,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     if (!version || !Buffer.from(version).equals(input.expectedRevision)) return;
     const rows = registry.getQueuedTurnsForThread(thread);
     if (rows.some(row => row.queueEntryId === input.queueEntryId)) return rows;
+  }
+  function destination(t: ThreadKey, input: Input<"queue.reorder">) {
+    const rows = queued(t, input);
+    if (!rows || input.position >= rows.length) return;
+    const before = rows.filter(row => row.queueEntryId !== input.queueEntryId)[input.position];
+    return { queueEntryId: input.queueEntryId, beforeQueueEntryId: before?.queueEntryId };
   }
   return {
     async directoryRegister(_, { path, name }, { authenticatedOrigin: viewer }) {
@@ -601,15 +613,23 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return (await registry.releaseQueuedTurnWithDisposition(i.queueEntryId)).disposition === "started" ? completed : failed;
     }),
     queueReorder: (t, i) => editQueue(t, async () => {
-      const rows = queued(t, i);
-      if (!rows || i.position >= rows.length) return failed;
-      const before = rows.filter(row => row.queueEntryId !== i.queueEntryId)[i.position];
-      const { disposition } = await registry.moveQueuedTurn({ queueEntryId: i.queueEntryId, beforeQueueEntryId: before?.queueEntryId });
+      const move = destination(t, i);
+      if (!move) return failed;
+      const { disposition } = await registry.moveQueuedTurn(move, entry => {
+        // Another row can move while this command waits for a local editor,
+        // even if the requested entry's own revision is still current.
+        const current = destination(t, i);
+        if (!same(t, entry) || !current || current.beforeQueueEntryId !== move.beforeQueueEntryId) {
+          throw new StaleQueueEdit();
+        }
+      });
       return disposition === "moved" || disposition === "unchanged" ? completed : failed;
     }),
     queuePause: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
-      const result = await registry.setQueuedTurnPaused({ queueEntryId: i.queueEntryId, paused: i.paused });
+      const result = await registry.setQueuedTurnPaused({ queueEntryId: i.queueEntryId, paused: i.paused }, undefined, entry => {
+        if (!same(t, entry) || !queued(t, i)) throw new StaleQueueEdit();
+      });
       return result.disposition === "updated" || result.disposition === "unchanged" ? completed : failed;
     }),
     turnRecover: (t, i, c, w) => confirm(turns.recover({ ...local(t), ...i }, { ...c, ...w })),
