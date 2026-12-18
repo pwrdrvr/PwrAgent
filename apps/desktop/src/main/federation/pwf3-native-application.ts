@@ -239,18 +239,24 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     const { history, domain } = sessions.get(session)!;
     const route = session.peer === peer ? undefined : { target: peer, path: [local] };
     const allowed = () => next(peer) === session;
-    async function guard<T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>) {
+    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>) => {
+      if (session.signal.aborted) return failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
       if (!allowed()) return failure(E.ERR_SCOPE_DENIED);
       const task = new AbortController();
-      const check = () => { if (!allowed()) task.abort(); };
+      // The RPC owns transport closure, including the retryable outcome
+      // when a command was accepted but its receipt never arrived.
+      const check = () => { if (!session.signal.aborted && !allowed()) task.abort(); };
       checks.add(check);
       try {
         const result = await read(AbortSignal.any([signal, task.signal]));
+        if (!task.signal.aborted && session.signal.aborted) {
+          return result.ok ? failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED) : result;
+        }
         return !task.signal.aborted && allowed() ? result : failure(E.ERR_SCOPE_DENIED);
       } finally {
         checks.delete(check);
       }
-    }
+    };
     return {
       history: {
         read: (request: HistoryRequest, budget: number, signal: AbortSignal) =>
@@ -287,7 +293,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       view.failed(error);
     };
     const check = () => {
-      if (session && next(owner) !== session) failed(E.ERR_SCOPE_DENIED);
+      if (session?.signal.aborted) failed(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
+      else if (session && next(owner) !== session) failed(E.ERR_SCOPE_DENIED);
     };
     const client = new NativeSubscriptionClient<S, T>({
       ...view, caller: local, failed,

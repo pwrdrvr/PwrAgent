@@ -106,14 +106,14 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     const b: Session = connect(right, left, () => a);
     const a: Session = connect(left, right, () => b, true);
     await tick();
-    return b;
+    return { client: a, server: b };
   }
   const viewer = node(viewerId);
   const owner = node("owner");
   const gateway = routed ? node("gateway") : undefined;
-  const inbound = await link(gateway ?? viewer, owner);
+  const last = await link(gateway ?? viewer, owner);
+  const first = gateway ? await link(viewer, gateway) : last;
   if (gateway) {
-    await link(viewer, gateway);
     viewer.routes.set("owner", "gateway");
     owner.routes.set(viewerId, "gateway");
   }
@@ -122,7 +122,7 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     await link(viewer, other);
     return other.app;
   }
-  return { app: viewer.app, unrelated, owner, gateway, inbound, capture, historySearch, methods, turnActive, turnQueue,
+  return { app: viewer.app, unrelated, owner, gateway, inbound: last.server, first, capture, historySearch, methods, turnActive, turnQueue,
     bytes: () => bytes, turns };
 }
 
@@ -324,4 +324,37 @@ it("retires a viewer's gap cursors when its reverse path is withdrawn and restor
   owner.routes.set("viewer", "gateway");
   expect(await history.read(request, 3000, signal)).toMatchObject({ error: { code: E.ERR_CURSOR_EXPIRED } });
   expect(methods).not.toContain("federation.envelope");
+});
+
+it.each([false, true])("preserves a retryable disconnect after dispatch acceptance (routed %s)", async routed => {
+  const { app, first, turnQueue } = await network(routed);
+  turnQueue.mockImplementationOnce(async (_target, _input, _context, work) => {
+    first.client.close();
+    return { state: "dispatched", result: { queueEntryId: work.queueEntryId! } };
+  });
+  const command = { ...lookup, typedInput: { input: "go" }, payloadHash, createdAtMs: BigInt(Date.now()) };
+  expect(await app.domain("owner")!.dispatch(command, 3000, signal)).toMatchObject({
+    ok: false, error: { code: E.ERR_PEER_DISCONNECTED, retryable: true },
+  });
+  expect(turnQueue).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("reports subscription loss once and retains the replay cursor (routed %s)", async routed => {
+  const { app, owner, first } = await network(routed);
+  const target = { topic: "thread", owner: "owner", scope: thread };
+  const source = new ReplayLog<{ turnId: string; items: never[] }, number>(0, n => n + 1);
+  owner.app.subscriptions.register("viewer", target, source);
+  const failed = vi.fn();
+  const view = app.subscriptions.create({
+    ...target, failed, read: async () => source.snapshot(), apply: (count, batch) => count + batch.events.length,
+  });
+  await view.resume();
+  await tick();
+  source.append({ turnId: "one", items: [] });
+  await tick();
+  expect(view.current).toEqual(source.snapshot());
+  first.client.close();
+  await tick();
+  expect(failed).toHaveBeenCalledExactlyOnceWith(E.ERR_PEER_DISCONNECTED);
+  expect(view.cursor).toEqual(source.current);
 });
