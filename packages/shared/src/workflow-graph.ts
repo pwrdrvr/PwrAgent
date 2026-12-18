@@ -218,10 +218,14 @@ function checkWorkflowType(type: unknown) {
   workflowCheck(["string", "number", "boolean", "object", "array"].includes(type as string), "input type");
 }
 
-export function isWorkflowReference(value: object): value is { $ref: string; type: unknown } {
-  // Preserve literal JSON Schema documents passed as tool arguments.
-  return Object.hasOwn(value, "$ref") && Object.hasOwn(value, "type") && "$ref" in value
-    && typeof value.$ref === "string" && /^(aliases|nodes|setup|input|item)(\.|$)/.test(value.$ref);
+// A colon is outside the existing reference grammar. Literal argument
+// objects (including JSON Schema documents) never opt into binding.
+export function workflowReference(value: string) {
+  const separator = value.indexOf(":");
+  if (separator < 0) return { path: value.slice(1) };
+  const type = value.slice(separator + 1);
+  checkWorkflowType(type);
+  return { path: value.slice(1, separator), type };
 }
 
 export function workflowTypedValue(value: unknown, type: unknown) {
@@ -254,7 +258,7 @@ function checkJson(value: unknown, depth = 0) {
 }
 
 // The first node is the only entry. Every output port has exactly one destination.
-export function validateWorkflowGraph(value: unknown): WorkflowGraph {
+export function validateWorkflowGraph(value: unknown, tasksAvailable = true): WorkflowGraph {
   const g = workflowObject(value, ["id", "slug", "version", "inputs", "setup", "nodes", "edges", "limits"]);
   checkJson(value);
   workflowCheck(JSON.stringify(value).length <= 131072, "size");
@@ -299,6 +303,9 @@ export function validateWorkflowGraph(value: unknown): WorkflowGraph {
       if (!consumers.has(producer.id)) consumers.set(producer.id, new Set());
       consumers.get(producer.id)!.add(consumer);
       const [, , result, field, nested] = raw.split(".");
+      if (producer.type === "agent_turn" && result === "taskId") {
+        workflowCheck(tasksAvailable, "task identity unavailable on this owner");
+      }
       if (producer.type === "agent_turn" && producer.answerSchema && result === "answer" && field) {
         workflowCheck(Object.hasOwn(producer.answerSchema, field), "answer field " + field);
         if (!nested && expected) workflowCheck(producer.answerSchema[field] === expected, "answer type " + field);
@@ -311,13 +318,11 @@ export function validateWorkflowGraph(value: unknown): WorkflowGraph {
     workflowCheck(scope === "nodes" && key && remaining.has(key), "node reference");
   }
   function bindings(value: unknown, item: boolean) {
-    if (typeof value === "string" && value.startsWith("$")) reference(value.slice(1), item);
-    else if (value && typeof value === "object") {
-      if (isWorkflowReference(value)) {
-        const ref = workflowObject(value, ["$ref", "type"]);
-        checkWorkflowType(ref.type);
-        reference(ref.$ref as string, item, ref.type);
-      } else for (const part of Object.values(value)) bindings(part, item);
+    if (typeof value === "string" && value.startsWith("$")) {
+      const ref = workflowReference(value);
+      reference(ref.path, item, ref.type);
+    } else if (value && typeof value === "object") {
+      for (const part of Object.values(value)) bindings(part, item);
     }
   }
   for (const node of g.nodes as WorkflowNode[]) {
@@ -380,7 +385,7 @@ export function validateWorkflowGraph(value: unknown): WorkflowGraph {
 
 // An edit replaces whole outgoing edge sets, never positional array entries.
 // Validate once at the end so an insertion and its reroute are indivisible.
-export function patchWorkflowGraph(graph: WorkflowGraph, args: WorkflowData): WorkflowGraph {
+export function patchWorkflowGraph(graph: WorkflowGraph, args: WorkflowData, tasksAvailable = true): WorkflowGraph {
   workflowCheck((args.node === undefined) !== (args.changes === undefined), "supply node or changes");
   const changes = args.node === undefined ? args.changes : [{ id: workflowObject(args.node).id, node: args.node }];
   workflowCheck(Array.isArray(changes) && changes.length > 0 && changes.length <= 256, "changes");
@@ -416,5 +421,5 @@ export function patchWorkflowGraph(graph: WorkflowGraph, args: WorkflowData): Wo
     }
   }
   return validateWorkflowGraph({ ...graph, version: graph.version + 1,
-    nodes: [...nodes.values()], edges: [...outgoing.values()].flat() });
+    nodes: [...nodes.values()], edges: [...outgoing.values()].flat() }, tasksAvailable);
 }

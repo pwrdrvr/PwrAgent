@@ -27,7 +27,7 @@ const money = (micros: number) => "$" + (micros / 1e6).toFixed(micros > 0 && mic
 const cacheSavings = (micros?: number) => micros == null ? "unavailable" : money(micros);
 const message = (error: unknown) => error instanceof Error ? error.message : "Workflow request failed";
 
-function StepCost({ charge, request }: { charge: StepAccounting; request: TaskRequest }) {
+function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskRequest }) {
   const { requested, turn } = charge;
   const routed = requested?.effective;
   const model = requested && [requested.backend, requested.model, requested.reasoningEffort].filter(Boolean).join(" / ");
@@ -56,6 +56,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   request: Request; threads: NavigationThreadSummary[]; onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
 }) {
   const [links, setLinks] = useState<WorkflowPrRun[]>();
+  const [linkError, setLinkError] = useState(false);
+  const [navigation, navigate] = useState(0);
   const [filter, setFilter] = useState("");
   const inventory = useNavigationQueryResource({
     desktopApi, active: true,
@@ -77,8 +79,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     ? [{ label: t.agent.name + " · " + t.source + " · " + t.id.slice(-8), value: buildThreadIdentityKey(t.source, t.id),
       actor: { backend: t.source, threadId: t.id } }] : []), [threads, page, desktopApi]);
   const agents = [...inventoryAgents];
-  const linked = links?.find(row => row.id === target?.runId);
-  if (linked && !agents.some(option => option.value === actorKey) && actorKey === buildThreadIdentityKey(linked.actor.backend, linked.actor.threadId)) {
+  const linked = links?.find(row => buildThreadIdentityKey(row.actor.backend, row.actor.threadId) === actorKey);
+  if (linked && !agents.some(option => option.value === actorKey)) {
     agents.push({ label: linked.actor.backend + " · " + linked.actor.threadId.slice(-8), actor: linked.actor, value: actorKey });
   }
   useEffect(() => {
@@ -87,6 +89,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     void request({ operation: "workflow_pr_runs", args: { prKey } }).then(result => {
       if (!current) return;
       const rows = result as WorkflowPrRun[];
+      setLinkError(false);
       setLinks(rows);
       if (generation === 0 && rows.length) {
         const active = rows.filter(row => ["running", "waiting", "approval"].includes(row.status));
@@ -94,7 +97,9 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
         setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
         open({ action: "inspect", slug: link.slug, runId: link.id });
       }
-    }, e => { if (current) setError(message(e)); });
+    }, () => {
+      if (current) setLinkError(true);
+    });
     return () => { current = false; };
   }, [prKey, request, generation]);
   const agent = agents.find(a => a.value === actorKey) ?? (!actorKey && agents.length === 1 ? agents[0] : undefined);
@@ -115,18 +120,20 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
       { slug: graph.slug, version: graph.version, id: graph.id }]);
     open({ slug: graph.slug, action: "inspect", event: target?.event ?? (target && stockEvent(target.slug)) });
   };
-  if (prKey && !links && !error) return <p role="status">Loading pull request runs…</p>;
+  if (prKey && !links && !linkError && !error) return <p role="status">Loading pull request runs…</p>;
   return <section className="wf" aria-label="Workflow browser">
     {prKey && <div className="wf-tools">
       <strong>{prKey} · {workflowCount(links?.length ?? 0, "run")}</strong>
+      {linkError && <span role="alert">Couldn’t load pull request runs. Refresh to try again.</span>}
       {links?.length ? <Select aria-label="Pull request workflow run" disabled={!!draftEntry}
-        value={target?.runId ?? ""} placeholder="Open a run"
+        value={links.some(row => row.id === target?.runId) ? target?.runId ?? "" : ""} placeholder="Open a run"
         options={links.map(link => ({ value: link.id, label: link.slug + " · v" + link.version + " · " + link.status + " · " + link.id.slice(0, 8) }))}
         onChange={id => {
           const link = links.find(row => row.id === id)!;
           setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
+          navigate(value => value + 1);
           open({ action: "inspect", slug: link.slug, runId: id });
-        }} /> : <span role="status">{links ? "No accessible workflow runs for this pull request." : "Loading runs…"}</span>}
+        }} /> : !linkError && <span role="status">{links ? "No accessible workflow runs for this pull request." : "Loading runs…"}</span>}
     </div>}
     <div className="wf-tools">
       {target && <button type="button" disabled={!!draftEntry} onClick={() => open(undefined)}>All templates</button>}
@@ -158,7 +165,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {!catalog && !error && <p role="status">Loading workflows…</p>}
     {catalog && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog}
       actor={agent?.actor} request={request} project={project} open={open} />}
-    {catalog && entry && target && <WorkflowView catalog={catalog} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + target.runId}
+    {catalog && entry && target && <WorkflowView catalog={catalog} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
+      changeRun={id => open(active => active === target ? { ...target, runId: id } : active)}
       entry={entry} setDraftEntry={setDraftEntry} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
       onOpenAgent={agent && onOpenAgent ? () => onOpenAgent(agent.actor) : undefined}
@@ -167,8 +175,9 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
 }
 
 function WorkflowView({
-  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent,
+  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, changeRun,
 }: {
+  changeRun: (id: string) => void;
   setDraftEntry: (entry?: WorkflowEntry) => void;
   onOpenAgent?: () => void;
   catalog: WorkflowEntry[]; entry: WorkflowEntry; actor: WorkflowDesktopRequest["actor"]; agentName?: string; request: Request; generation: number;
@@ -192,14 +201,14 @@ function WorkflowView({
   const [previous, setPrevious] = useState<WorkflowGraph>();
   const [setup, setSetup] = useState<WorkflowPreview>();
   const [runs, setRuns] = useState<WorkflowRunInfo[]>([]);
-  const [runId, setRunId] = useState(target.runId ?? "");
+  const runId = target.runId;
   const [jump, setJump] = useState<{ node: string }>();
   const [pages, setPages] = useState<number[]>([]);
   const beforeSeq = pages.at(-1);
   function selectRun(id: string) {
     setJump(undefined);
     setPages([]);
-    setRunId(id);
+    changeRun(id);
   }
   const [receipt, setReceipt] = useState<WorkflowReceipt>();
   const [baseline, setBaseline] = useState("regular");
@@ -433,7 +442,7 @@ function WorkflowView({
         {run.version !== version && <p>This run stays on v{run.version}. The latest definition is v{version}.</p>}
         {run.error === "maxIterations" && <p>Iteration limit reached. No further loop steps started.</p>}
         {spend && <p>Run total · {money(spend.measured)} measured · {money(spend.estimated)} estimated. Child costs are included once.</p>}
-        <WorkflowInspector graph={pinned} steps={receipt.steps} current={run.node} jump={jump}
+        <WorkflowInspector graph={pinned} steps={receipt.steps} current={run.activeChild ? run.rootNode : run.node} jump={jump}
           focusCurrent={target.runId === run.id && !pages.length} />
         <div className="wf-tools">
           <h3>Step receipts</h3>
@@ -453,7 +462,7 @@ function WorkflowView({
           {step.slug === pinned.slug && step.version === pinned.version && <button type="button"
             onClick={() => setJump({ node: step.node })}>Show in graph</button>}
           <WorkflowStepDetails step={step} />
-          {step.accounting?.map((charge, i) => <StepCost key={charge.taskId ?? i} charge={charge} request={requestTask} />)}
+          {step.accounting?.map((charge, i) => <StepCost key={charge.taskId ?? i} charge={charge} request={setup?.availability.tasks ? requestTask : undefined} />)}
         </details>)}
       </>}
     </>}

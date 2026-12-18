@@ -114,6 +114,7 @@ import { type MessagingAttachmentPolicy } from "./messaging-attachment-processor
 import { MessagingOriginalAttachmentStore, type OriginalAttachmentConsumer } from "./messaging-original-attachment-store.js";
 import { PdfAttachmentStore } from "../../pdf/pdf-attachment-store.js";
 import { MessagingTurnAdmission, threadKeyForBinding } from "./messaging-turn-admission.js";
+import { buildSourceEventKey } from "../../automations/automation-trigger-matcher";
 import { renderAutomationDecisionForMessaging, renderAutomationOutputForMessaging } from "../../automations/automation-output-decision.js";
 import { registerAutomationSourceMessageDeliveryHandler, registerAutomationTargetMessageDeliveryHandler } from "../../automations/automation-action-executor.js";
 import { MessagingBindingService } from "./messaging-binding-service";
@@ -778,7 +779,7 @@ export class MessagingController {
       if (permitted()) {
         void this.options.workflowInboundHandler({
           platform: channel, connectionId, conversationId: conversation.id, actorId: event.actor.platformUserId,
-          id: event.id, text: event.text,
+          id: event.id, sourceKey: buildSourceEventKey(event), text: event.text,
         }, permitted)?.catch(() => this.logger.debug?.("workflow message not admitted"));
       }
     }

@@ -3,7 +3,7 @@ import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  checkWorkflowTool, isWorkflowReference, workflowAnswer, workflowTypedValue, workflowCheck, workflowKey, workflowObject,
+  checkWorkflowTool, workflowReference, workflowAnswer, workflowTypedValue, workflowCheck, workflowKey, workflowObject,
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
@@ -105,7 +105,7 @@ export type WorkflowRun = {
 };
 export type WorkflowSummary = Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
   & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
-  & { slug: string; version: number; node: string; activeChild?: { slug: string; version: number; node: string } };
+  & { slug: string; version: number; node: string; rootNode?: string; activeChild?: { slug: string; version: number; node: string } };
 
 export class StaleWorkflowCheckpoint extends Error {}
 export class WorkflowTaskCancelled extends Error {}
@@ -284,6 +284,11 @@ async function dispatch(
     return { port: "ok", value };
   }
   if (action.type !== "decision") {
+    // An accepted task may finish with only text and a backend turn ID.
+    // Keep the owner admission identity even across result replay.
+    if (action.type === "agent_turn" && receipt.taskId) {
+      value = { ...workflowObject(value), taskId: receipt.taskId };
+    }
     if (action.type === "agent_turn" && action.answerSchema) {
       const envelope = workflowObject(value);
       if (envelope.skipped === true && Object.keys(envelope).length === 1) return { port: "ok", value };
@@ -350,6 +355,7 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
     prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
     failedStepRetry: run.failedStepRetry, node: leaf.node,
+    ...(run.frames.length > 1 && { rootNode: run.frames[0]!.node }),
     activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
 }
 
@@ -498,10 +504,13 @@ export class WorkflowEngine {
       return lookup(cache.get(key), rest);
     };
     function bind(value: unknown, item?: unknown): unknown {
-      if (typeof value === "string" && value.startsWith("$")) return resolve(value.slice(1), item);
+      if (typeof value === "string" && value.startsWith("$")) {
+        const ref = workflowReference(value);
+        const resolved = resolve(ref.path, item);
+        return ref.type ? workflowTypedValue(resolved, ref.type) : resolved;
+      }
       if (Array.isArray(value)) return value.map((v) => bind(v, item));
       if (value && typeof value === "object") {
-        if (isWorkflowReference(value)) return workflowTypedValue(resolve(value.$ref, item), value.type);
         return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, bind(v, item)]));
       }
       return value;

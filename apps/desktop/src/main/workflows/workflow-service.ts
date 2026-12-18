@@ -332,7 +332,7 @@ export class WorkflowService {
       return runs.filter(row => access.get(JSON.stringify(row.actor)));
     }
     workflowCheck(isWorkflowOperation(operation) && ["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
-      "workflow_task_get", "workflow_task_cancel", "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions",
+      "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions", "workflow_task_get", "workflow_task_cancel",
       "workflow_copy", "workflow_upsert", "workflow_patch_node"].includes(operation), "desktop operation");
     const publicRead = ["workflow_list", "workflow_get", "workflow_versions", "workflow_validate"].includes(operation);
     workflowCheck(publicRead || (actor && isAppServerBackendKind(actor.backend)
@@ -341,6 +341,10 @@ export class WorkflowService {
     return this.handle(operation, args, {
       backend: actor?.backend ?? "codex", threadId: actor?.threadId ?? "", transport: "mcp",
     });
+  }
+
+  private get tasksAvailable() {
+    return isWorkflowOperation("workflow_task_get") && isWorkflowOperation("workflow_task_cancel");
   }
 
   private get pinsAvailable() {
@@ -360,7 +364,7 @@ export class WorkflowService {
       case "workflow_versions": return this.store.versions(workflowKey(args.slug));
       case "workflow_get": return redactWorkflowData(this.store.get(workflowKey(args.slug), version));
       case "workflow_validate":
-        validateWorkflowGraph(args.graph);
+        validateWorkflowGraph(args.graph, this.tasksAvailable);
         checkWorkflowData(args.graph);
         return { valid: true };
     }
@@ -387,6 +391,7 @@ export class WorkflowService {
       case "workflow_setup": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         const preview = configureWorkflow(this.store, actor, args, {
+          tasks: this.tasksAvailable,
           inbound_message: this.inboundEnabled(),
           schedule: this.scheduling?.available() ?? false,
           forge: this.scheduling?.eventsEnabled?.() ?? true,
@@ -413,14 +418,15 @@ export class WorkflowService {
       case "workflow_copy": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         checkWorkflowData(graph);
+        validateWorkflowGraph(graph, this.tasksAvailable);
         return this.store.publish({ ...graph, id: workflowKey(args.newId), slug: workflowKey(args.newSlug), version: 1 });
       }
       case "workflow_upsert":
         checkWorkflowData(args.graph);
-        return this.store.publish(validateWorkflowGraph(args.graph));
+        return this.store.publish(validateWorkflowGraph(args.graph, this.tasksAvailable));
       case "workflow_patch_node": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
-        const next = patchWorkflowGraph(graph, args);
+        const next = patchWorkflowGraph(graph, args, this.tasksAvailable);
         checkWorkflowData(next);
         return this.store.publish(next);
       }

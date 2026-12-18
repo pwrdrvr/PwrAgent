@@ -57,7 +57,7 @@ export function messageSource(event: WorkflowInbound) {
   return {
     selector, text,
     dynamic: { platform, connectionId: connectionId ?? "", conversationId, actorId, id, text },
-    fingerprint: createHash("sha256").update(JSON.stringify([selector, id])).digest("hex"),
+    fingerprint: createHash("sha256").update(JSON.stringify([selector, event.sourceKey ?? id])).digest("hex"),
   };
 }
 

@@ -7,6 +7,7 @@ import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-stor
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { ScriptService } from "../scripts/script-service";
+import { buildSourceEventKey } from "../automations/automation-trigger-matcher";
 import { StateDb } from "../state/state-db";
 import { WorkflowService } from "../workflows/workflow-service";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -189,8 +190,15 @@ it("charges one admission for overlapping inbound filters and rejects duplicates
   const event = { platform: "slack", conversationId: "local", actorId: "operator", text: "inspect 891", id: "a" };
   let now = 10000;
   let allowed = true;
-  const receive = (id: string, actorId = event.actorId) => active.owner.schedules.inbound(
-    { ...event, id, actorId }, () => allowed, () => now);
+  const receive = (id: string, actorId = event.actorId, ts = id) => {
+    const sourceKey = buildSourceEventKey({
+      kind: "text", id, receivedAt: now, text: event.text, actor: { platformUserId: actorId },
+      channel: { channel: "slack", conversation: { id: event.conversationId, kind: "channel" } },
+      routingState: { opaque: { ts, channelId: event.conversationId } },
+    });
+    const incoming = { ...event, id, actorId, sourceKey };
+    return active.owner.schedules.inbound(incoming, () => allowed, () => now);
+  };
   try {
     await active.call("workflow_upsert", { graph: { ...entry, inputs: { text: "string" },
       nodes: [{ id: "inspect", type: "match", path: "input.text", op: "eq", value: event.text, timeoutMs: 5000 }],
@@ -210,7 +218,8 @@ it("charges one admission for overlapping inbound filters and rejects duplicates
       now -= 1000;
       await receive("b");
       now += 2000;
-      await receive("a");
+      // Slack allocates a new adapter event ID after restart for the same ts.
+      await receive("redelivered", event.actorId, "a");
       await receive("c", "stranger");
       allowed = false;
       await receive("d");
@@ -224,5 +233,29 @@ it("charges one admission for overlapping inbound filters and rejects duplicates
     close();
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
+  }
+});
+
+it("requires registered task operations before advertising references to accepted task IDs", async () => {
+  const { dbPath, tempDir } = createTempStateDb("workflow-task-contract-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), []);
+  const { owner, call } = service(store);
+  const graph = { ...entry, nodes: [
+    { id: "review", alias: "verdict", type: "agent_turn", target: { agent: "reviewer" },
+      template: "review", costUsd: 1, timeoutMs: 5000 },
+    { ...inspect, args: { id: "$aliases.verdict.taskId" } },
+  ], edges: [{ from: "review", port: "ok", to: inspect.id }, ...entry.edges] };
+  try {
+    const { isWorkflowOperation } = await import("../agent-tools/pwragent-workflow-graph-agent-tools");
+    const supported = isWorkflowOperation("workflow_task_get") && isWorkflowOperation("workflow_task_cancel");
+    const result = await call("workflow_validate", { graph });
+    expect(!result.isError).toBe(supported);
+    expect(!(await call("workflow_upsert", { graph })).isError).toBe(supported);
+    if (!supported) expect(store.list()).toHaveLength(0);
+  } finally {
+    owner.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
   }
 });

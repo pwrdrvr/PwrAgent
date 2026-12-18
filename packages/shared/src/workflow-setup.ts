@@ -61,6 +61,8 @@ export type WorkflowBinding = { enabled: boolean; input: WorkflowValues } & (
   | { kind: "turn_completed"; turnId: string }
 );
 export type WorkflowInbound = {
+  /** Owner-derived provider identity for deduplication, never a graph argument. */
+  sourceKey?: string;
   platform: string;
   connectionId?: string;
   conversationId: string;
@@ -70,7 +72,7 @@ export type WorkflowInbound = {
 };
 
 export type WorkflowEventRule = { enabled: boolean; input: WorkflowValues; cooldownMs?: number } & (
-  | (Omit<WorkflowInbound, "text" | "id"> & { kind: "inbound_message"; prefix?: string })
+  | (Omit<WorkflowInbound, "text" | "id" | "sourceKey"> & { kind: "inbound_message"; prefix?: string })
   | { kind: "turn_completed"; turnId: string }
 );
 
@@ -112,6 +114,7 @@ export type WorkflowPreview = WorkflowSetup & {
   /** Uncommitted Git Settings import. Pass its revision back on the first save. */
   legacy?: { revision: string; invalid: string[] };
   availability: {
+    tasks?: boolean;
     inbound_message?: boolean;
     schedule: boolean;
     turn_completed: boolean;
@@ -222,6 +225,7 @@ export type WorkflowRunInfo = {
   slug: string; id: string; version: number; node: string; count: number; micros: number;
   exit?: string; status: string; error?: string; source?: string; setupRevision?: number; retryOf?: string;
   retryFrom?: "entry" | "failed_step";
+  rootNode?: string;
   activeChild?: { slug: string; version: number; node: string };
   failedStepRetry?: boolean;
 };

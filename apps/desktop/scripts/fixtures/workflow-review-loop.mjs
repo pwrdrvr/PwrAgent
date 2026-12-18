@@ -32,7 +32,7 @@ const graph = {
     ...checks,
     review,
     { id: "choose", type: "match", op: "eq", path: "aliases.verdict.approved", value: true, timeoutMs },
-    { ...action, id: "repair", args: { action: "repair", approved: { $ref: "aliases.verdict.approved", type: "boolean" } }, timeoutMs },
+    { ...action, id: "repair", args: { action: "repair", approved: "$aliases.verdict.approved:boolean" }, timeoutMs },
     { id: "continue", type: "wait", when: "timer", delayMs: 2000, timeoutMs },
     { id: "confirm", type: "approval", message: "Run the fixture review again?", timeoutMs: 1800000 },
   ],

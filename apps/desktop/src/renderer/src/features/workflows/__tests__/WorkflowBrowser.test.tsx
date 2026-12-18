@@ -38,7 +38,10 @@ function fixture(options: {
   runs?: boolean;
   prKey?: string;
   refuseEntry?: boolean;
-  task?: "denied" | "unknown";
+  task?: "denied" | "unknown" | "unavailable";
+  prFails?: boolean;
+  nested?: boolean;
+  second?: boolean;
   unavailable?: boolean;
   project?: string;
   onOpenPrompts?: (section: string) => void;
@@ -46,6 +49,7 @@ function fixture(options: {
   const custom = { ...stock, slug: "review-copy", id: "review-copy" };
   const graphs = [stock, custom];
   let retried = false;
+  let rejectPr = options.prFails;
   const schema = stock.setup!;
   const imported = options.importedAttempts === undefined ? {} : { attempts: options.importedAttempts };
   const bySlug = new Map<string, WorkflowPreview>();
@@ -58,15 +62,17 @@ function fixture(options: {
       priorForge: { kind: "forge" as const, enabled: options.prior !== "paused", event: "merge-conflict" as const, scope: "only" as const,
         projects: ["/src/Example"], input: { notify: false } },
     } : {}),
-    scope: "agent", availability: { scriptPins: true, forge: true, schedule: true, turn_completed: true }, history: [],
+    scope: "agent", availability: { tasks: options.task !== "unavailable", scriptPins: true, forge: true, schedule: true, turn_completed: true }, history: [],
   };
   const request = vi.fn(async ({ operation, args }: WorkflowDesktopRequest) => {
     const graph = graphs.find(item => item.slug === args.slug && item.version === args.version);
     switch (operation) {
-      case "workflow_list": return [
-        { slug: stock.slug, version: options.prior ? 2 : 1, id: stock.id, builtin: true },
-        ...(options.custom ? [{ slug: custom.slug, version: options.custom.version, id: custom.id }] : []),
-      ];
+      case "workflow_list":
+        if (options.prFails) await Promise.resolve();
+        return [
+          { slug: stock.slug, version: options.prior ? 2 : 1, id: stock.id, builtin: true },
+          ...(options.custom ? [{ slug: custom.slug, version: options.custom.version, id: custom.id }] : []),
+        ];
       case "workflow_get":
         if (options.unavailable) throw new Error("Definition unavailable.");
         if (options.custom && args.slug === custom.slug) return { ...custom, version: args.version };
@@ -86,8 +92,15 @@ function fixture(options: {
       case "workflow_upsert":
         graphs.push(args.graph as WorkflowGraph);
         return args.graph;
-      case "workflow_pr_runs": return [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", actor: { backend: "codex", threadId: "agent-1" } }];
+      case "workflow_pr_runs":
+        if (rejectPr) {
+          rejectPr = false;
+          throw new Error("Lookup failed");
+        }
+        return [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", actor: { backend: "codex", threadId: "agent-1" } }];
       case "workflow_runs":
+        if (!args.runId && options.second && !retried) return { runs: ["run-1", "run-2"].map(id =>
+          ({ slug: stock.slug, version: 1, id, status: "failed", node: "approve", count: 1, micros: 0 })) };
         if (args.beforeSeq === 101) return {
           runs: [{ id: "run-1", slug: stock.slug, version: 1, status: "failed", count: 200, micros: 0 }],
           steps: [{ slug: stock.slug, node: "approve", seq: 1, started: 1, version: 1, recovered: 1,
@@ -103,7 +116,8 @@ function fixture(options: {
         if (!options.runs) return { runs: [] };
         return {
           runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
-            node: "approve", count: 1, micros: 132000, completion: "Merge acknowledged" }],
+            ...(options.nested ? { rootNode: "approve", node: "child-action",
+              activeChild: { slug: "child", version: 1, node: "child-action" } } : { node: "approve" }), count: 1, micros: 132000, completion: "Merge acknowledged" }],
           proposal: "Prepare release notes", beforeSeq: 101,
           spend: { baseline: args.baseline, saved: 450000, measured: 12300, estimated: 21000, promptCacheSavedMicros: 9 },
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
@@ -553,4 +567,44 @@ it("treats unknown task outcomes as terminal and never retries automatically", a
   await screen.findByText("Task task-one · Unconfirmed outcome");
   expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
   expect(request.mock.calls.filter(([call]) => call.operation === "workflow_retry")).toHaveLength(0);
+});
+
+it.each(["picker", "retry"])("clears PR selection after a %s and permits returning to that run", async method => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", second: true });
+  await screen.findByText("Prepare release notes");
+  const pr = () => screen.getByLabelText("Pull request workflow run");
+  if (method === "picker") chooseSelectOption(screen.getByLabelText("Workflow run"), /run-2/);
+  else fireEvent.click(button("Retry approve"));
+  await screen.findByText(/Retry of run-1/);
+  expect(pr().textContent).not.toContain("run-1");
+  chooseSelectOption(pr(), /run-1/);
+  await screen.findByText("Prepare release notes");
+  expect(screen.getByLabelText("Workflow run").textContent).toContain("run-1");
+});
+
+it("does not lose a PR lookup failure when the catalog loads afterward", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", prFails: true });
+  await screen.findByRole("alert");
+  expect(button("Refresh")).toBeTruthy();
+  expect(screen.queryByText("Loading pull request runs…")).toBeNull();
+  fireEvent.click(button("Refresh"));
+  const picker = await screen.findByLabelText("Pull request workflow run");
+  expect(screen.queryByText(/Couldn’t load pull request runs/)).toBeNull();
+  chooseSelectOption(picker, /run-1/);
+  await screen.findByText("Prepare release notes");
+});
+
+it("shows the root call site when the active step belongs to a child graph", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", nested: true });
+  await screen.findByText(/Running sub-workflow/);
+  expect(document.querySelector('[aria-current="step"]')?.textContent).toContain("approve");
+});
+
+it("does not offer task operations on an owner without the registered task contract", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "unavailable" });
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  await screen.findByText(/1 recovered failure/);
+  expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open task" })).toBeNull();
+  expect(screen.getByText("Task task-one · running")).toBeTruthy();
 });

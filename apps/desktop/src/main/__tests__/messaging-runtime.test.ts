@@ -194,10 +194,15 @@ describe("DesktopMessagingRuntime", () => {
       await adapter.listener!(buildTextEvent("disabled"));
       expect(check).not.toHaveBeenCalled();
       policy.setEnforced(true, [{ subject, roleIds: ["admin"] }]);
-      await adapter.listener!({ ...buildTextEvent("enabled"), id: "active" });
+      const incoming = { ...buildTextEvent("enabled"), id: "active", routingState: { opaque: { messageId: "provider-id" } } };
+      await adapter.listener!(incoming);
       expect(check).toHaveBeenCalledOnce();
       const [event, permitted] = check.mock.calls[0]!;
       expect(event).toMatchObject({ platform: "telegram", actorId: "user-1", id: "active", text: "enabled" });
+      await adapter.listener!({ ...incoming, id: "adapter-retry" });
+      const { buildSourceEventKey } = await import("../automations/automation-trigger-matcher");
+      const sourceKey = buildSourceEventKey(incoming);
+      expect(check.mock.calls.map(([value]) => value)).toMatchObject([{ sourceKey }, { sourceKey }]);
       policy.upsertAttachment({ subject, roleIds: [] });
       expect(permitted()).toBe(false);
     } finally {

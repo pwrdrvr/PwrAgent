@@ -10,7 +10,7 @@ type TaskDetail = {
 };
 export type TaskRequest = (operation: "workflow_task_get" | "workflow_task_cancel", taskId: string) => Promise<unknown>;
 
-export function WorkflowTask({ charge, request }: { charge: Charge; request: TaskRequest }) {
+export function WorkflowTask({ charge, request }: { charge: Charge; request?: TaskRequest }) {
   const [task, setTask] = useState<TaskDetail>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -18,6 +18,7 @@ export function WorkflowTask({ charge, request }: { charge: Charge; request: Tas
   const status = task?.status ?? charge.taskStatus ?? "unknown";
   const active = status === "running" || status === "dispatching";
   const refresh = async (cancel: boolean) => {
+    if (!request) return;
     setBusy(true);
     try {
       const detail = await request(cancel ? "workflow_task_cancel" : "workflow_task_get", charge.taskId!) as TaskDetail;
@@ -40,10 +41,10 @@ export function WorkflowTask({ charge, request }: { charge: Charge; request: Tas
       {task.turn && <small>Thread {task.turn.threadId} · turn {task.turn.turnId}</small>}
       {task.todoId && <small>Sent to to-do {task.todoId}</small>}
     </>}
-    <div className="wf-tools">
+    {request && <div className="wf-tools">
       <button type="button" disabled={busy} onClick={() => void refresh(false)}>{task ? "Refresh status" : "Open task"}</button>
       {active && <button type="button" disabled={busy} onClick={() => void refresh(true)}>Cancel task</button>}
-    </div>
+    </div>}
     {error && <p role="status">{error} Showing its last known status.</p>}
   </div>;
 }
