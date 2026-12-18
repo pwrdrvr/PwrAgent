@@ -339,7 +339,43 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
     expect(screen.getByRole("button", { name: "Import invite" })).toBeTruthy();
   });
 
-  it("full-invite fallback polls health to report paired-not-connected on failure and real label/role on active connection", async () => {
+  it.each([
+    { name: "Access refused the upgrade", pending: true, other: false, active: false },
+    { name: "the old gateway is still active", pending: false, other: true, active: true },
+    { name: "the invite is still pending on an active transport", pending: true, other: false, active: true },
+  ])("never claims enrollment from a local import when $name", async ({ pending, other, active }) => {
+    const gatewayInstanceId = "pwr_11111111-1111-4111-8111-111111111111";
+    const gatewayUrl = "wss://connect.example.com";
+    const id = other ? "pwr_22222222-2222-4222-8222-222222222222" : gatewayInstanceId;
+    const desktopApi: Partial<DesktopApi> = {
+      importFederationInvite: vi.fn().mockResolvedValue({
+        accepted: true, gatewayInstanceId, gatewayUrl, gatewayEndpoints: [gatewayUrl],
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: {
+          clientEnrollment: { gatewayInstanceId: id, pendingInvite: pending },
+          peers: active ? [{ id, status: "connected" }] : [],
+          gatewayEndpoints: [active ? { url: gatewayUrl, state: "active" }
+            : { url: gatewayUrl, state: "failed", lastError: "Unexpected server response: 401" }],
+        },
+      }),
+    };
+    render(
+      <FederationPairJoinFlow settings={makeSettingsState({ mode: "disabled" })}
+        desktopApi={desktopApi as DesktopApi} onClose={vi.fn()} fallbackConnectWaitMs={0} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Paste a full invite instead" }));
+    fireEvent.change(screen.getByLabelText("Full invite"), {
+      target: { value: "pwragent-federation:eyJ2ZXJzaW9uIjoxfQ" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Import invite" }));
+    await screen.findByRole("button", { name: "Done" });
+    expect(screen.queryAllByText(/Paired with|is enrolled|Code accepted|Connected to/i)).toHaveLength(0);
+    expect(screen.getByRole("heading", { name: "Enrollment pending" })).toBeTruthy();
+    if (!active) expect(screen.getByText(/Access sign-in/)).toBeTruthy();
+  });
+
+  it("distinguishes an enrolled but disconnected gateway from a live full-invite connection", async () => {
     const gatewayId = "pwr_11111111-1111-4111-8111-111111111111";
 
     // Case 1: WebSocket stays failed -> reports paired-not-connected, not Connected/Contained.
@@ -356,6 +392,7 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
           enabled: true,
           role: "client",
           status: "connecting",
+          clientEnrollment: { gatewayInstanceId: gatewayId, pendingInvite: false },
           peers: [],
           gatewayEndpoints: [
             {
@@ -413,6 +450,7 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
           enabled: true,
           role: "client",
           status: "connected",
+          clientEnrollment: { gatewayInstanceId: gatewayId, pendingInvite: false },
           memberContainment: {
             configuredRole: "full",
             gatewayAssignedRole: "full",

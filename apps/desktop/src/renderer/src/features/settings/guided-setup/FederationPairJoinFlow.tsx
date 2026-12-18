@@ -99,7 +99,7 @@ export function FederationPairJoinFlow(props: {
     endpoint?: string;
     endpointStatuses?: FederationEndpointStatus[];
     helloReachedHost: boolean;
-    viaFullInvite?: boolean;
+    fullInvite?: "pending" | "enrolled";
   }>();
 
   const activeClaimIdRef = useRef<string | undefined>(undefined);
@@ -308,12 +308,17 @@ export function FederationPairJoinFlow(props: {
       let resolvedGatewayLabel = res.gatewayInstanceId;
       let resolvedPermissionRole: FederationPeerRole | undefined;
       let activeEndpoint: string | undefined;
+      let enrolled = false;
       let lastEndpointStatuses: FederationEndpointStatus[] | undefined;
 
       while (activeClaimIdRef.current === claimId) {
         const healthRes = await desktopApi.readFederationHealth?.({}).catch(() => undefined);
         const health = healthRes?.health;
-        if (health) {
+        // Import pins a gateway locally. Only redemption enrolls this client.
+        // A previous gateway may still be active while the runtime switches.
+        const enrollment = health?.clientEnrollment;
+        if (health && enrollment?.gatewayInstanceId === res.gatewayInstanceId) {
+          enrolled = enrollment.pendingInvite === false;
           lastEndpointStatuses = health.gatewayEndpoints;
           const gatewayPeer = health.peers.find(
             (peer) => peer.id === res.gatewayInstanceId,
@@ -329,7 +334,7 @@ export function FederationPairJoinFlow(props: {
           const active = health.gatewayEndpoints?.find(
             (entry) => entry.state === "active",
           );
-          if (active) {
+          if (enrolled && active && gatewayPeer?.status === "connected") {
             activeEndpoint = active.url;
             break;
           }
@@ -348,7 +353,7 @@ export function FederationPairJoinFlow(props: {
         endpoint: activeEndpoint ?? res.gatewayUrl,
         endpointStatuses: lastEndpointStatuses,
         helloReachedHost: false,
-        viaFullInvite: true,
+        fullInvite: enrolled ? "enrolled" : "pending",
       });
       setStep(activeEndpoint ? "connected" : "paired-not-connected");
     } catch (err) {
@@ -500,10 +505,11 @@ export function FederationPairJoinFlow(props: {
       buildJoinRailSteps({
         step,
         hostLabel,
+        viaFullInvite: usingFallbackInvite,
         formattedCode:
           normalizedCode.kind === "code" ? normalizedCode.formatted : codeValue,
       }),
-    [step, hostLabel, normalizedCode, codeValue],
+    [step, hostLabel, normalizedCode, codeValue, usingFallbackInvite],
   );
 
   let footerHint: string;
@@ -688,7 +694,8 @@ export function FederationPairJoinFlow(props: {
 
       {step === "connecting" ? (
         <JoinConnectingStep
-          hostLabel={hostLabel}
+          hostLabel={usingFallbackInvite ? foundHostDisplay ?? "gateway" : hostLabel}
+          viaFullInvite={usingFallbackInvite}
           stage={connectingStage}
           foundHostDisplay={foundHostDisplay}
         />
@@ -708,7 +715,7 @@ export function FederationPairJoinFlow(props: {
           foundHostDisplay={foundHostDisplay}
           endpointStatuses={connectedResult.endpointStatuses}
           helloReachedHost={connectedResult.helloReachedHost}
-          viaFullInvite={connectedResult.viaFullInvite}
+          fullInvite={connectedResult.fullInvite}
         />
       ) : null}
     </GuidedSetupFrame>
