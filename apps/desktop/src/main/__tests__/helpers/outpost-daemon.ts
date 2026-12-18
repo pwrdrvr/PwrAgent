@@ -1,4 +1,5 @@
 import { buildOwnerFixture } from "./built-owner-fixture";
+import { createOwnerEventLog } from "./owner-event-log";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
@@ -160,8 +161,7 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
     const gateway = new URL(invite.gatewayUrl);
     const identity = generateFederationIdentityKeyPair();
     const viewerId = randomUUID();
-    const events: AgentEvent[] = [];
-    const eventWaiters = new Set<(event: AgentEvent) => void>();
+    const eventLog = createOwnerEventLog();
     let rpc: FederationRpcEndpoint;
     const connected = await connectFederationClient({ url: invite.gatewayUrl, mode: "enroll", ...identity,
       peerInstanceId: viewerId, role: "client", inviteToken: invite.token,
@@ -173,9 +173,7 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
       createSocket: signal && (() => createConnection({ host: gateway.hostname, port: Number(gateway.port), signal })),
       onEnvelope: (envelope) => {
         if (envelope.kind === "notification" && envelope.method === "backend.event") {
-          const event = envelope.params as AgentEvent;
-          events.push(event);
-          for (const waiter of eventWaiters) waiter(event);
+          eventLog.append(envelope.params as AgentEvent);
           return;
         }
         rpc.receiveEnvelope(envelope);
@@ -186,26 +184,9 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
       sendEnvelope: (envelope) => connected.sendEnvelope(envelope), defaultTimeoutMs: 3000 });
     connected.startReceiving();
     return {
-      client: new FederationRemoteBackendClient(rpc), rpc, events, viewerId, ownerInstanceId: invite.gatewayInstanceId,
+      client: new FederationRemoteBackendClient(rpc), rpc, events: eventLog.events, viewerId, ownerInstanceId: invite.gatewayInstanceId,
       close: async () => { connected.close(); connections.delete(connected); },
-      waitForEvent: (method, matches, signal) => {
-        if (signal?.aborted) return Promise.reject(signal.reason);
-        const found = events.find(event => event.notification.method === method && matches(event));
-        if (found) return Promise.resolve(found);
-        return new Promise((resolve, reject) => {
-          const waiter = (event: AgentEvent) => {
-            if (event.notification.method !== method || !matches(event)) return;
-            eventWaiters.delete(waiter);
-            abort?.[Symbol.dispose]();
-            resolve(event);
-          };
-          const abort = signal && addAbortListener(signal, () => {
-            eventWaiters.delete(waiter);
-            reject(signal.reason);
-          });
-          eventWaiters.add(waiter);
-        });
-      },
+      waitForEvent: eventLog.waitForEvent,
       subscribe: (eventClasses) => connected.sendEnvelope({ kind: "notification", method: "federation.eventSubscription",
         id: randomUUID(), params: { eventClasses, threadSelection: { kind: "all" } }, protocolVersion: FEDERATION_PROTOCOL_VERSION,
         sourceInstanceId: viewerId, targetInstanceId: invite.gatewayInstanceId, createdAt: Date.now() }),
