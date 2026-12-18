@@ -133,7 +133,7 @@ import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } fro
 import { initializeDesktopConfigStore } from "./settings/config-store/desktop-config-store-singleton";
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
-import { readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "./app-server/navigation-query-source";
+import { readCreationNavigationIndex, readPublishedCreationNavigationIndex, resetNavigationIndexReads } from "./app-server/navigation-query-source";
 import { appendViewerNavigationPins, loadViewerNavigationPins } from "./app-server/navigation-viewer-pins";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { disposeDesktopAppServerService, getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
@@ -2969,6 +2969,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   try {
     await appServerService?.close();
   } finally {
+    resetNavigationIndexReads();
     disposeOperatorRequestService();
   }
 }

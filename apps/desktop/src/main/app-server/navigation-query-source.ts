@@ -62,6 +62,12 @@ import { readNavigationCheckout, readNavigationCheckouts } from "../git-info/dir
 // window and the provider/filesystem validation on its expiry still apply.
 const indexReads = new NavigationIndexReadPool(1_000, 15_000);
 const actionIndexReads = new NavigationIndexReadPool();
+
+export function resetNavigationIndexReads(): void {
+  indexReads.reset();
+  actionIndexReads.reset();
+}
+
 const stackReader = getDesktopStackReader();
 const navigationQueryLog = getMainLogger("pwragent:navigation-query");
 

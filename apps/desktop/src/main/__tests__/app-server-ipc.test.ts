@@ -1922,6 +1922,35 @@ describe("app server ipc", () => {
     overlayStoreFixture.stable = undefined;
   });
 
+  it("releases retained navigation reads before another owner changes the clock", async () => {
+    const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const unsubscribe = vi.fn();
+    registerAppServerIpcHandlers();
+    const registry = getDesktopBackendRegistry();
+    onEvent.mockImplementationOnce(() => unsubscribe);
+    // Advance timers independently of the next fixture's fixed Date.now().
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_797_575_201_966);
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await loadLocalNavigationQueryIndex({ registry, callerReason: "owner-disposal" });
+      expect(unsubscribe).not.toHaveBeenCalled();
+      expect(schedule).toHaveBeenCalledWith(expect.any(Function), 1_000);
+      await disposeAppServerIpcHandlers();
+      const released = unsubscribe.mock.calls.length;
+      schedule.mockClear();
+      now.mockReturnValue(20_000_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(schedule.mock.calls.map(([, delay]) => delay)).toEqual([]);
+      expect(released).toBe(1);
+    } finally {
+      schedule.mockRestore();
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("does not construct a backend registry during disposal", async () => {
     backendRegistryLifecycle.existing = false;
 

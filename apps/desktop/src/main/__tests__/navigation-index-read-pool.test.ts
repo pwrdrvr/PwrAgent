@@ -13,6 +13,26 @@ function deferred() {
 }
 
 describe("shared owner index reads", () => {
+  it("keeps running and queued reads from replacing a new owner's lease after reset", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const running = pool.read("owner", () => pending.promise, undefined, "v1");
+    const queued = pool.read("owner", async () => index, undefined, "v2");
+    pool.reset();
+
+    const fresh = { ...index };
+    const load = vi.fn(async () => fresh);
+    const current = pool.read("owner", load, undefined, "v2");
+    pending.resolve(index);
+    expect(await running).toBe(index);
+    expect(await queued).toBe(index);
+    expect(await current).toBe(fresh);
+    expect(await pool.read("owner", load, undefined, "v2")).toBe(fresh);
+    expect(load).toHaveBeenCalledTimes(1);
+    pool.reset();
+    expect(pool.retainedUsage()).toEqual({ entries: 0, bytes: 0 });
+  });
+
   it("charges multilayer stack backing exactly across layer batches", async () => {
     const pool = new NavigationIndexReadPool(1_000);
     const fixture: NavigationQueryIndex = { directories: [], threads: [], stacks: Array.from({ length: 3 }, (_, i) => ({

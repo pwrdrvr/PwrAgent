@@ -197,6 +197,16 @@ export class NavigationIndexReadPool {
     return { entries: this.retained.size, bytes };
   }
 
+  /** Detach outgoing scans without rejecting their readers or retaining late results. */
+  reset(): void {
+    for (const { current, next } of this.slots.values()) {
+      if (current) current.stale = true;
+      if (next) next.stale = true;
+    }
+    this.slots.clear();
+    for (const key of this.retained.keys()) this.evict(key);
+  }
+
   /** A change landed: the running scan stops admitting readers. */
   invalidate(key: string): void {
     const current = this.slots.get(key)?.current;
