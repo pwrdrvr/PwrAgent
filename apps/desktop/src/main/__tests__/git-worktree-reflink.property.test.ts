@@ -378,7 +378,7 @@ it("does not split an old NUL field again for each new path fragment", () => {
     for (const char of input) reader.push(char);
     let scanned = 0;
     split.mock.calls.forEach(([delimiter], index) => {
-      if (delimiter === "\0") scanned += String(split.mock.contexts[index]).length;
+      if (String(delimiter) === "\0") scanned += String(split.mock.contexts[index]).length;
     });
     expect(scanned).toBeLessThanOrEqual(input.length);
   } finally {

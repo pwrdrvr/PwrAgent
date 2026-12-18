@@ -531,7 +531,8 @@ describe("federation transport", () => {
       },
     }).finally(() => {
       // Wait for the real client socket to queue the entire burst before draining.
-      socket = listen.mock.contexts.find(candidate => candidate.url === new URL(url).href)!;
+      socket = listen.mock.contexts.find((candidate): candidate is WebSocket =>
+        candidate instanceof WebSocket && candidate.url === new URL(url).href)!;
       listen.mockRestore();
     });
     const ready = Promise.withResolvers<void>();
