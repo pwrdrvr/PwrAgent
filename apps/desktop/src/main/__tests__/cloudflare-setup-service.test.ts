@@ -372,6 +372,16 @@ describe.each<Gate>(["service-token", "mtls"])("Cloudflare provisioning (%s)", (
     ? ["certificates", "apps", "policies", "cfd_tunnel", "dns_records"]
     : ["service_tokens", "apps", "policies", "cfd_tunnel", "dns_records"];
 
+  it("retains the audited verification target immediately after DNS publication", async () => {
+    const h = harness(gate);
+    await h.connect();
+    await h.provision();
+    const cache = new CloudflareAccessVerificationTargetCache({
+      loadSetup: async () => h.state(), getVersion: () => 1, warn: vi.fn(),
+    });
+    expect(await cache.resolve()).toEqual({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  });
+
   it("creates and audits admission before DNS publication, keeps secrets out of later API calls", async () => {
     const h = harness(gate);
     await h.connect();

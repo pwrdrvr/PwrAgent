@@ -604,7 +604,9 @@ export class CloudflareSetupService {
     this.deps.verifyListener(listenPort);
     await api.request(`${base}/cfd_tunnel/${state.tunnelId}/configurations`, "PUT", { config: { ingress: this.ingress(state) } });
     progress?.("Checking Access policies and tunnel configuration");
-    const checks = await this.audit(false);
+    // The audit can backfill the audience and issuer. Publish from that same
+    // record so saving the DNS id cannot overwrite the verified metadata.
+    const checks = await this.auditState(state, false);
     if (checks.some((check) => !check.passed)) throw new Error("Cloudflare policy audit failed. DNS was not published; inspect the checks below.");
     if (!state.dnsId) {
       if (gate === "oauth") this.requireGatewayEnabled();
@@ -647,7 +649,10 @@ export class CloudflareSetupService {
   }
 
   async audit(requireDns = true): Promise<CloudflareSecurityCheck[]> {
-    const state = await this.state();
+    return this.auditState(await this.state(), requireDns);
+  }
+
+  private async auditState(state: CloudflareSetupState, requireDns: boolean): Promise<CloudflareSecurityCheck[]> {
     const api = this.apiClient();
     this.invalidateChecks();
     const base = `/accounts/${state.accountId}`;
