@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
-import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
+import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectRepairStop } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { BackendSummary, ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
@@ -144,6 +144,48 @@ function succeededRun(revision: number): ProviderCatalogRefreshState {
   };
 }
 const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
+// `?cloudflare=older|refreshed|mismatch`: a sign-in gateway running with no
+// account API token loaded. `older` was saved before PwrAgent recorded the
+// Access audience and team domain; `refreshed` is the same gateway after an
+// audit saved them; `mismatch` is linked and has seen a phone break the
+// session role exchange. Invented hostnames only; no credential is present.
+const cloudflareScenario = params.get("cloudflare");
+const olderDetail = "The saved gateway is missing the Access application audience and Access team domain. "
+  + "The tunnel and computer federation keep working without them; iPhone pairing needs them to check each phone’s Cloudflare sign-in. "
+  + "Choose Repair and pair iPhone: it signs in to Cloudflare only if this computer is not, reads the values back and checks Connect. "
+  + "Nothing in Cloudflare changes and nothing is re-paired.";
+// `&repair=<step|stop>` with `older`: Repair and pair iPhone either stays on
+// that step (sign-in, read, check) or stops for that reason.
+const repairScenario = params.get("repair");
+const repairSteps = ["sign-in", "read", "check"] as const;
+let repairStep: (typeof repairSteps)[number] | undefined;
+async function cloudflareRepair(request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> {
+  if (request.action === "connect-status" && repairStep) return { ...cloudflareStatus(), connectRepair: { step: repairStep } };
+  if (request.action !== "connect-repair" || !repairScenario) return cloudflareStatus();
+  const step = repairSteps.find(name => name === repairScenario);
+  if (step) {
+    repairStep = step;
+    return new Promise(() => undefined);
+  }
+  return { ...cloudflareStatus(), connectRepair: { stopped: repairScenario as ConnectRepairStop } };
+}
+const mismatchDetail = "A paired iPhone signed in through Cloudflare but closed before the Connect session role exchange this computer requires."
+  + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
+function cloudflareStatus(): CloudflareSetupStatus {
+  const older = cloudflareScenario === "older";
+  return {
+    connected: false, connectorInstalled: true, connectorRunning: true, connectorVersion: "2026.11.0", clients: [],
+    hostname: "federation.example.com", listenPort: 47830, tunnelId: "tunnel", phase: "Published", gate: "oauth",
+    emails: ["operator@example.com"], gatewayEnabled: true, gatewayListening: true,
+    gatewayConnection: { state: "connected", connector: "pwragent" },
+    accessVerification: { missing: older ? ["audience", "team-domain"] : [] },
+    connect: older
+      ? { linked: false, state: "failed", detail: olderDetail,
+          readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] } }
+      : { linked: true, state: "online", hostname: "phone-gateway.example.com", devices: [{ key: "A".repeat(43), send: true }],
+          ...(cloudflareScenario === "mismatch" ? { compatibility: { observedAt: 1000, detail: mismatchDetail } } : {}) },
+  };
+}
 
 /**
  * `?connect=<state>`: a saved PwrAgent Connect gateway or client in one state,
@@ -227,6 +269,7 @@ const desktopApi: DesktopApi = {
   },
   platform: "darwin",
   configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (cloudflareScenario) return cloudflareRepair(request);
     const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };
     if (request.action === "start-computer") {
       for (const listener of pairingListeners) listener({ kind: "snapshot", session: {

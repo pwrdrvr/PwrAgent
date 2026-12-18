@@ -19,7 +19,7 @@ import { SettingsField, SettingsPendingIndicator, SettingsSection, useFocusSetti
 type Props = {
   api?: DesktopApi;
   edgePolicyRevision?: number;
-  phones?: (enabled: boolean, checking: boolean) => ReactNode;
+  phones?: (enabled: boolean, checking: boolean, repair: boolean) => ReactNode;
   onPair?: () => void;
   pairingSession?: FederationPairingSessionSnapshot | null;
   listenPort: string;
@@ -268,6 +268,9 @@ export function CloudflareSetup(props: Props) {
   const listenHost = props.listenHost || "127.0.0.1";
   const listenerReachable = listenHost === "127.0.0.1" || listenHost === "0.0.0.0";
   const connected = Boolean(status?.connected);
+  // A sign-in gateway saved without the Access values phones are checked
+  // against. Computer federation and the tunnel do not use them.
+  const phoneRefresh = published ? status?.accessVerification?.missing ?? [] : [];
   const installed = Boolean(status?.connectorInstalled);
   const connectorVersion = status?.connectorVersion ? ` ${status.connectorVersion}` : "";
   // Validation has run — not just the audit — and nothing failed.
@@ -668,6 +671,12 @@ export function CloudflareSetup(props: Props) {
             {busy?.action === "authorize-account" && <button type="button" className="button button--secondary"
               onClick={() => void api?.configureFederationCloudflare?.({ action: "cancel-authorization" })}>Cancel sign-in</button>}
           </div>}
+          {phoneRefresh.length ? <div className="cloudflare-setup__phone" aria-label="iPhone pairing">
+            <p><strong>iPhone pairing needs a refresh.</strong> This saved gateway lacks the {phoneRefresh.map((field) => field === "audience" ? "Access application audience" : "Access team domain").join(" and ")}, which PwrAgent Connect checks each phone’s sign-in against. The tunnel and computer federation keep working without them.</p>
+            {connected && status?.accessVerification?.teamDomainRead === "refused"
+              ? <p>Cloudflare refused this connection’s read of the Access organization. The repair then offers Sign in with Cloudflare; a token needs Access: Organizations, Identity Providers, and Groups Read.</p> : null}
+            <p>Choose <strong>Repair and pair iPhone</strong> under iPhones below. It signs in to Cloudflare only if this computer is not, reads the values back, checks Connect and shows the pairing code. Nothing in Cloudflare changes.</p>
+          </div> : null}
           {status?.checks?.length ? <small className="connect-check-summary">
             {busy?.action === "validate" ? <SettingsPendingIndicator pending label={busy.progress} />
               : `${status.checks.filter(check => check.passed).length} of ${status.checks.length} checks passed`}
@@ -718,7 +727,7 @@ export function CloudflareSetup(props: Props) {
               ? <><strong>Incomplete.</strong> Still needed: {missing.join(", ")}. Save a draft to finish later; nothing is enabled until you create the endpoint.</>
               : <><strong>Ready.</strong> Everything needed to create the endpoint is in place.</>}
         </p> : null}
-        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks, busy?.action === "validate")}
+        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks, busy?.action === "validate", phoneRefresh.length > 0)}
         <details ref={advanced} hidden={guide} className="cloudflare-setup__advanced" open={created && !published || undefined}>
           <summary>Advanced · authorization, connector, policies and removal</summary>
         <div className="automation-funnel cloudflare-setup__funnel">
@@ -763,7 +772,8 @@ export function CloudflareSetup(props: Props) {
           <AutomationFlow caption="PwrAgent creates everything in your Cloudflare account through a scoped API token" />
 
           <AutomationStage verb="Connect" title="Cloudflare account" progress={published && !connected
-            ? { state: "waiting", label: "Optional · manage endpoint" } : progress("account", connected, "Connected")}>
+            ? phoneRefresh.length ? { state: "current", label: "Needed · iPhone pairing" } : { state: "waiting", label: "Optional · manage endpoint" }
+            : progress("account", connected, "Connected")}>
             {connected ? <div className="cloudflare-setup__account">
               <span>Connected · {status?.zoneName}</span>
               {action("Disconnect account", { action: "disconnect" }, "Disconnecting…")}

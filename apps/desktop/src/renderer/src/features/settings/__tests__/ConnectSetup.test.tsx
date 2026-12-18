@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
+import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { ConnectSetup } from "../ConnectSetup";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -43,6 +44,241 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   fireEvent.click(button);
   await screen.findByText("Access unavailable");
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
+});
+
+it("repairs an older sign-in gateway in one click, showing each step, then shows the pairing code", async () => {
+  const detail = "The saved gateway is missing the Access application audience and Access team domain.";
+  let current = off;
+  let step: "sign-in" | "read" | "check" | undefined;
+  const repaired = Promise.withResolvers<void>();
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-gateway") current = { ...off, connect: {
+      linked: false, state: "failed", detail, readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] },
+    } };
+    if (request.action === "connect-status" && step) return { ...current, connectRepair: { step } };
+    if (request.action === "connect-repair") {
+      await repaired.promise;
+      current = { ...off, connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [] } };
+    }
+    if (request.action === "connect-pair") current = { ...off, connect: { ...current.connect!, invite: {
+      nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example",
+    } } };
+    return current;
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const use = screen.getByRole("button", { name: "Use protected gateway" });
+  await waitFor(() => expect(use).toBeEnabled());
+  fireEvent.click(use);
+  await screen.findByText(detail);
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(/iPhone.*Cloudflare Access.*This Mac.*Access values missing/);
+  expect(screen.queryByRole("button", { name: "Use protected gateway" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
+  expect(screen.queryByRole("note")).toBeNull();
+  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  step = "read";
+  fireEvent.click(repair);
+  const steps = await screen.findByRole("list", { name: "Repair steps" });
+  await waitFor(() => expect(steps.querySelector("[aria-current=step]")).toHaveTextContent("Read Access values"));
+  // An account already connected skips the browser.
+  expect(steps.querySelector("li")).toHaveTextContent("Sign in to CloudflareNot needed");
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent("Saving values…");
+  expect(screen.queryByText(detail)).toBeNull();
+  step = undefined;
+  repaired.resolve();
+  await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
+  expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
+    .toEqual(["connect-gateway", "connect-repair", "connect-pair"]);
+});
+
+// Caught in review: the gateway pane re-reads the saved values on its own
+// timer, so for up to five seconds it still says they are missing; the repair
+// view must not sit beside the pairing code it just produced.
+it("hides the repair once it succeeds, before the gateway pane re-reads the saved values", async () => {
+  const online: CloudflareSetupStatus = { ...off, connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [] } };
+  let current = off;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") current = online;
+    if (request.action === "connect-pair") current = { ...online, connect: { ...online.connect!, invite: {
+      nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example",
+    } } };
+    return current;
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled repair />);
+  const repair = await screen.findByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  fireEvent.click(repair);
+  await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Repair and pair iPhone" })).toBeNull();
+});
+
+it("cancels the repair's browser sign-in from its step", async () => {
+  const signingIn = Promise.withResolvers<CloudflareSetupStatus>();
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") return signingIn.promise;
+    if (request.action === "cancel-authorization") signingIn.resolve(off);
+    if (request.action === "connect-status") return { ...off, connectRepair: { step: "sign-in" } };
+    return off;
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
+  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  fireEvent.click(repair);
+  await screen.findByText("Finish in your browser…");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(await screen.findByRole("button", { name: "Repair and pair iPhone" })).toBeEnabled();
+  expect(screen.queryByRole("list", { name: "Repair steps" })).toBeNull();
+  expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
+    .toEqual(["connect-repair", "cancel-authorization"]);
+});
+
+const stopCases = [
+  { stopped: "account-token", node: "Signed out", failed: undefined, actions: ["Connect with an account token", "Repair again"],
+    follow: { action: "account-token-link", gate: "oauth" } },
+  { stopped: "refused", node: "Read refused", failed: "Read Access values", actions: ["Sign in with Cloudflare instead"],
+    follow: { action: "connect-repair", reauthorize: true } },
+  { stopped: "no-organization", node: "No organization", failed: "Read Access values", actions: ["Open Zero Trust", "Repair again"],
+    follow: { action: "open-link", link: "dash-zero-trust" } },
+  { stopped: "unavailable", node: "No answer", failed: "Read Access values", actions: ["Repair again"],
+    follow: { action: "connect-repair" } },
+  { stopped: "missing", node: "Values not returned", failed: "Read Access values", actions: ["Repair again"],
+    follow: { action: "connect-repair" } },
+] as const;
+
+it.each(stopCases)("names the $stopped stop on the route and offers only its way on", async ({ stopped, node, failed, actions, follow }) => {
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> =>
+    request.action === "connect-repair" ? { ...off, connect: { linked: false, state: "failed" }, connectRepair: { stopped } } : off);
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
+  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  fireEvent.click(repair);
+  await screen.findByRole("alert");
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(node);
+  expect(screen.getByText(/iPhones/)).toHaveTextContent("iPhones · Stopped");
+  const steps = screen.queryByRole("list", { name: "Repair steps" });
+  if (failed) {
+    expect(steps?.querySelector(".connect-repair__step--failed")).toHaveTextContent(failed);
+    expect(steps?.querySelectorAll(".connect-repair__step--done")).toHaveLength(1);
+  } else expect(steps).toBeNull();
+  const offered = screen.getAllByRole("button").map(button => button.textContent);
+  expect(offered).toEqual(actions);
+  const before = configure.mock.calls.length;
+  fireEvent.click(screen.getByRole("button", { name: actions[0] }));
+  await waitFor(() => expect(configure.mock.calls.slice(before).map(([call]) => call)
+    .filter(call => call.action !== "connect-status")).toEqual([follow]));
+});
+
+type RepairRun = {
+  /** Whether the repair had to open the browser. */
+  signIn: boolean;
+  /** The steps that ran which a 500 ms status poll happened to catch as current. */
+  seen: { "sign-in": boolean; read: boolean };
+  /** Connect checked, or the read stopped for a reason. */
+  end: "check" | "refused" | "no-organization" | "unavailable" | "missing";
+};
+const repairRun: fc.Arbitrary<RepairRun> = fc.record({
+  signIn: fc.boolean(),
+  seen: fc.record({ "sign-in": fc.boolean(), read: fc.boolean() }),
+  end: fc.constantFrom("check", "refused", "no-organization", "unavailable", "missing"),
+});
+
+/**
+ * Replays a repair whose steps can finish between two status polls. The main
+ * process reports every step it reached; "Not needed" must mark exactly the
+ * steps that did not run, whatever the polls caught.
+ */
+async function replayRepair({ signIn, seen, end }: RepairRun) {
+  const phase: { step?: Step; reached: Step[] } = { reached: [] };
+  const repaired = Promise.withResolvers<CloudflareSetupStatus>();
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") return repaired.promise;
+    if (request.action === "connect-status" && phase.step) {
+      return { ...off, connectRepair: { step: phase.step, reached: [...phase.reached] } };
+    }
+    return off;
+  });
+  const view = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
+  try {
+    const repair = view.getByRole("button", { name: "Repair and pair iPhone" });
+    await waitFor(() => expect(repair).toBeEnabled());
+    fireEvent.click(repair);
+    const list = await view.findByRole("list", { name: "Repair steps" });
+    const ran: Step[] = [...signIn ? ["sign-in" as const] : [], "read", ...end === "check" ? ["check" as const] : []];
+    for (const step of ran) {
+      phase.reached.push(step);
+      // A long gateway check is always caught; a quick step may finish unseen.
+      if (step !== "check" && !seen[step]) continue;
+      phase.step = step;
+      const title = repairStepTitles[step];
+      await waitFor(() => expect(list.querySelector("[aria-current=step]")).toHaveTextContent(title));
+    }
+    if (end !== "check") {
+      repaired.resolve({ ...off, connect: { linked: false, state: "failed" }, connectRepair: { stopped: end, reached: [...phase.reached] } });
+      await view.findByRole("alert");
+    }
+    const steps = view.getByRole("list", { name: "Repair steps" });
+    const done = [...steps.querySelectorAll(".connect-repair__step--done")];
+    expect(done.map(item => ({ text: item.textContent, skipped: item.textContent?.includes("Not needed") })))
+      .toEqual(done.map((item, index) => ({ text: item.textContent, skipped: !ran.includes((["sign-in", "read"] as const)[index]) })));
+  } finally {
+    if (end === "check") repaired.resolve(off);
+    view.unmount();
+  }
+}
+
+type Step = "sign-in" | "read" | "check";
+const repairStepTitles: Record<Step, string> = {
+  "sign-in": "Sign in to Cloudflare", read: "Read Access values", check: "Check Connect",
+};
+
+// Caught first: the values were read between two polls, so the read step
+// showed "Not needed" while Connect was being checked.
+it("does not call a read that finished between polls not needed", () =>
+  replayRepair({ signIn: false, seen: { "sign-in": false, read: false }, end: "check" }));
+
+// Caught second: a browser sign-in that returned before the first poll was
+// called not needed when the read then stopped.
+it("does not call a quick sign-in not needed when the read stops", () =>
+  replayRepair({ signIn: true, seen: { "sign-in": false, read: true }, end: "no-organization" }));
+
+it("marks exactly the repair steps that did not run as not needed, whatever the polls caught", async () => {
+  await fc.assert(fc.asyncProperty(repairRun, replayRepair), { numRuns: 5 });
+});
+
+it("shows build-mismatch evidence beside a working link without blocking pairing", async () => {
+  const detail = "Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...off, connect: {
+    linked: true, state: "online", hostname: "gateway.example.com", devices: [], compatibility: { observedAt: 1, detail },
+  } }));
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByRole("note")).toHaveTextContent(detail);
+  expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeInTheDocument();
+});
+
+it("offers no repair for a link repaired by unlinking, and replaces Retry Connect for a linked refresh", async () => {
+  let connect: CloudflareSetupStatus["connect"] = {
+    linked: true, state: "failed", hostname: "gateway.example.com", devices: [], readiness: { kind: "legacy-link" },
+  };
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...off, connect }));
+  const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  await screen.findByRole("button", { name: "Retry Connect" });
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
+  unmount();
+  connect = { ...connect, readiness: { kind: "verification-metadata", missing: ["team-domain"] } };
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  await screen.findByRole("group", { name: "iPhone route" });
+  expect(screen.getByRole("button", { name: "Repair and pair iPhone" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry Connect" })).toBeNull();
+});
+
+it("points to the repair while gateway checks keep pairing closed", async () => {
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => off);
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled={false} repair />);
+  await waitFor(() => expect(configure).toHaveBeenCalled());
+  expect(await screen.findByRole("status")).toHaveTextContent("Repair and pair iPhone appears here once the gateway checks pass.");
+  expect(screen.queryByRole("button")).toBeNull();
 });
 
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {

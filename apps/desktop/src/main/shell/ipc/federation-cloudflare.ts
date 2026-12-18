@@ -8,6 +8,8 @@ import fs from "node:fs/promises";
 import type {
   CloudflareSetupRequest,
   CloudflareSetupStatus,
+  ConnectRepairStep,
+  ConnectRepairStop,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { FEDERATION_CLOUDFLARE_SETUP_CHANNEL } from "../../../shared/ipc";
 import { CloudflareSetupService, cloudflareSetupGate, cloudflareSetupResources } from "../../federation/cloudflare-setup-service";
@@ -23,6 +25,8 @@ import {
 } from "../../federation/cloudflare-setup-storage";
 import { cloudflareConnector } from "../../federation/cloudflare-connector";
 import { getManagedConnect } from "../../federation/connect-service";
+import { repairConnect } from "../../federation/connect-repair";
+import { phoneVerificationMessage } from "../../federation/connect-readiness";
 import { CLOUDFLARE_LINKS, cloudflareAccountTokenUrl, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
 import { compareCloudflaredVersions, createCloudflaredReleaseCheck } from "../../federation/cloudflared-release";
 import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
@@ -106,6 +110,9 @@ const log = getMainLogger("pwragent:federation-cloudflare");
 let busy = false;
 let authorization: AbortController | undefined;
 let gatewayProgress: string[] = [];
+let repairStep: ConnectRepairStep | undefined;
+/** Every step the running repair reached, so a step that ends between two polls still shows it ran. */
+let repairReached: ConnectRepairStep[] = [];
 
 /** The pane shows each failed check; the log keeps why, for a report after the fact. */
 function logFailedChecks(run: string, checks: CloudflareSetupStatus["checks"]): void {
@@ -192,7 +199,14 @@ function emptyStatus(): CloudflareSetupStatus {
 
 // Status polling must never repeat the gateway's network checks.
 function connectStatus(): CloudflareSetupStatus {
-  return { connect: getManagedConnect().status, connected: false, connectorRunning: false, connectorInstalled: false, clients: [] };
+  return {
+    connect: getManagedConnect().status,
+    connected: false,
+    connectorRunning: false,
+    connectorInstalled: false,
+    clients: [],
+    ...repairStep ? { connectRepair: { step: repairStep, reached: [...repairReached] } } : {},
+  };
 }
 
 export function registerCloudflareSetupIpc(): void {
@@ -263,6 +277,43 @@ export function registerCloudflareSetupIpc(): void {
           if (request.action === "connect-pair" || request.action === "connect-approve") setup.requirePhonePairingAllowed();
           await getManagedConnect().run(request);
           return connectStatus();
+        // One click from a phone that cannot reach this Mac: sign in only when
+        // the Access values are missing and no account is held, read them,
+        // then check Connect. The renderer pairs once Connect is online.
+        case "connect-repair": {
+          authorization = new AbortController();
+          const signal = authorization.signal;
+          let stopped: ConnectRepairStop | undefined;
+          let reached: ConnectRepairStep[] = [];
+          try {
+            stopped = await repairConnect({
+              accountConnected: async () => (await setup.status()).connected,
+              browserAuthorization: Boolean(setupClientId),
+              authorize: async (abort) => {
+                const token = await authorizeCloudflareAccount(openExternal, abort);
+                await setup.connect(token, "", "", "oauth", abort);
+              },
+              verification: async () => (await setup.status()).accessVerification,
+              audit: async () => { logFailedChecks("audit", await setup.audit()); },
+              linked: () => getManagedConnect().status.linked,
+              connect: (action) => getManagedConnect().run({ action }),
+              step: (step) => {
+                repairStep = step;
+                repairReached.push(step);
+              },
+            }, { reauthorize: request.reauthorize === true, signal });
+          } catch (error) {
+            if (!signal.aborted) throw error;
+          } finally {
+            authorization = undefined;
+            repairStep = undefined;
+            reached = repairReached;
+            repairReached = [];
+          }
+          if (!stopped) return connectStatus();
+          const accessVerification = (await setup.status()).accessVerification;
+          return { ...connectStatus(), accessVerification, connectRepair: { stopped, reached } };
+        }
         case "authorize-account": {
           authorization = new AbortController();
           try {
@@ -341,7 +392,13 @@ export function registerCloudflareSetupIpc(): void {
         case "set-emails":
           await setup.setEmails(request.emails);
           return describe("Sign-in allowlist updated. A removed person's PwrAgent disconnects at its next access refresh, within 15 minutes.");
-        case "audit": logFailedChecks("audit", await setup.audit()); break;
+        case "audit": {
+          const before = (await setup.status()).accessVerification?.missing ?? [];
+          logFailedChecks("audit", await setup.audit());
+          const message = phoneVerificationMessage(before, (await setup.status()).accessVerification);
+          if (message) return describe(message);
+          break;
+        }
         case "validate":
           await setup.validate();
           logFailedChecks("validation", (await setup.status()).checks);
