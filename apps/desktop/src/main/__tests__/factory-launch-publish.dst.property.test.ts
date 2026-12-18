@@ -1,0 +1,171 @@
+import fc from "fast-check";
+import { beforeEach, expect, it, vi } from "vitest";
+import type { ThreadGitRunner } from "../app-server/thread-git-actions";
+import { createFactoryLaunchPublisher } from "../factory-launch-publish";
+import { factoryLaunchDescription } from "../factory-launch-forge";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { checkpoint, recordingForge } from "./helpers/factory-publish-fixture";
+
+// Keep the same exclusive-create semantics and schedule every owner-facing await.
+// Named Git regressions exercise the real filesystem, signed work and remote.
+const files = vi.hoisted(() => new Map<string, string>());
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    mkdir: async (path: string) => String(path).replaceAll("\\", "/") === "/profile/publication" ? undefined : fs.mkdir(path),
+    readFile: async (path: string) => {
+      if (!String(path).replaceAll("\\", "/").startsWith("/profile/publication/")) return fs.readFile(path);
+      if (!files.has(path)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      return files.get(path);
+    },
+    writeFile: async (path: string, data: string, options: { flag: string }) => {
+      if (!String(path).replaceAll("\\", "/").startsWith("/profile/publication/")) return fs.writeFile(path, data, options);
+      if (options.flag !== "wx" || files.has(path)) throw new Error("collision");
+      files.set(path, data);
+    },
+  };
+});
+
+beforeEach(() => files.clear());
+
+function simulation(schedule = async (_label: string) => {}) {
+  const input = checkpoint();
+  const { state, ports } = recordingForge(input, "/profile");
+  const model = { remote: "", base: input.baseOid, pushes: 0, starts: 0, revoked: false, dirty: false };
+  const git: ThreadGitRunner = async (_, args) => {
+    model.starts++;
+    await schedule(args.join(" "));
+    switch (args[0]) {
+      case "remote": return "https://github.com/test/demo.git";
+      case "ls-remote": return (args.includes("refs/heads/main") ? `${model.base}\trefs/heads/main\n` : "") + (model.remote ? `${model.remote}\trefs/heads/topic` : "");
+      case "status": return `# branch.oid ${input.headOid}\n# branch.head topic\n` + (model.dirty ? "? mine" : "");
+      case "--no-replace-objects": return "G";
+      case "show": return "fix(tests): cover publication";
+      case "ls-tree": return "";
+      case "push":
+        model.pushes++;
+        model.remote = input.headOid;
+        return "";
+      default: throw new Error(args.join(" "));
+    }
+  };
+  input.authorize = async () => {
+    await schedule("authorize");
+    if (model.revoked) throw new Error("revoked");
+  };
+  const publisher = () => createFactoryLaunchPublisher({
+    ...ports, git,
+    resolveOrigin: async () => { await schedule("origin"); return ports.resolveOrigin(); },
+    validate: () => schedule("validate"), validateReview: () => schedule("review"),
+    requestGithub: async (repo, request) => {
+      await schedule(request.method ?? "GET");
+      return ports.requestGithub(repo, request);
+    },
+  });
+  return { publisher, input, state, model, ports };
+}
+
+it("two owners and duplicate wakeups cause one push and one ready PR across interleavings", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), async (scheduler, alreadyPushed) => {
+    files.clear();
+    const clock = createSimulatedClock();
+    try {
+      const { publisher, input, state, model } = simulation((label) => scheduler.schedule(Promise.resolve(), label));
+      if (alreadyPushed) model.remote = input.headOid;
+      const owner = publisher();
+      const other = publisher();
+      let done = false;
+      const outcomes = Promise.all([
+        owner.advance(input), owner.advance(input), other.advance({ ...input, claimId: "racing" }),
+      ]).finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      expect((await outcomes).some((result) => result.status === "completed")).toBe(true);
+      expect(model.pushes).toBe(alreadyPushed ? 0 : 1);
+      expect(state.posts).toHaveLength(1);
+      expect(state.publications).toHaveLength(1);
+      expect(state.attachments).toHaveLength(1);
+    } finally {
+      clock.restore();
+    }
+  }), { numRuns: dstRunCount(12) });
+});
+
+it("checks the actual authority again after forge admission", async () => {
+  const { publisher, input, state, model } = simulation();
+  state.beforePost = async () => { model.revoked = true; };
+  expect(await publisher().advance(input)).toMatchObject({ status: "blocked" });
+  expect(model.pushes).toBe(1);
+  expect(state.posts).toHaveLength(0);
+});
+
+it("a second owner seeing the first owner's PR cannot replay the CI and merge handoff", async () => {
+  const { publisher, input, state } = simulation();
+  expect(await publisher().advance(input)).toMatchObject({ status: "completed" });
+  expect(await publisher().advance({ ...input, resume: true, claimId: "racing" })).toMatchObject({ status: "blocked" });
+  expect(await publisher().advance({ ...input, resume: true })).toMatchObject({ status: "completed" });
+  expect(state.publications).toHaveLength(1);
+});
+
+it("an ambiguous response and missing PR never authorize a second POST", async () => {
+  const { publisher, input, state } = simulation();
+  state.afterPost = async () => { throw new Error("lost response"); };
+  expect(await publisher().advance(input)).toMatchObject({ status: "running" });
+  state.rows = [];
+  expect(await publisher().advance({ ...input, resume: true })).toMatchObject({ status: "blocked" });
+  expect(state.posts).toHaveLength(1);
+  expect(state.publications).toHaveLength(0);
+});
+
+it("fills the repository template only when the required evidence can be supplied", async () => {
+  const input = checkpoint();
+  const description = (file: string, template: string) => factoryLaunchDescription(input, async (_, args) => {
+    if (args[0] === "ls-tree") return args.includes("--") ? ".github/PULL_REQUEST_TEMPLATE.md\0" : ".github\0";
+    if (args[0] === "diff") return file;
+    return args[1] === "-s" ? "fix(desktop): correct a typo" : template;
+  });
+  const known = "## Summary\n-\n## Screenshots\n## Verification\n-\n## Notes\n-";
+  expect((await description("docs/help.md", known)).body).toContain("## Screenshots\n\nNo UI change.");
+  await expect(description("src/renderer/Button.tsx", known)).rejects.toThrow("screenshots");
+  await expect(description("docs/help.md", "## Special approval")).rejects.toThrow("custom PR template");
+});
+
+it.each(["stale review", "missing tests", "policy", "base", "running", "dirty", "draft", "early PR", "unknown owner"])(
+  "holds before either write on %s", async (reason) => {
+    const { publisher, input, state, model } = simulation();
+    switch (reason) {
+      case "stale review": input.item.run!.done[1]!.reviewedHeadOid = input.baseOid; break;
+      case "missing tests": input.item.run!.done.pop(); break;
+      case "policy": input.item.run!.done[2]!.policyKey = "old"; break;
+      case "base": model.base = "e".repeat(40); break;
+      case "running": input.item.agentRunning = true; break;
+      case "dirty": model.dirty = true; break;
+      case "draft": input.step.draft = true; break;
+      case "early PR": state.rows.push({ ...state.pull, draft: true }); break;
+      case "unknown owner": model.revoked = true; break;
+    }
+    expect((await publisher().advance(input)).status).toBe("blocked");
+    expect(model.pushes).toBe(0);
+    expect(state.posts).toHaveLength(0);
+  },
+);
+
+it("allows one exact operator approval for ask and always sends ready", async () => {
+  const { publisher, input, state, model } = simulation();
+  input.openPrAuthority = "ask";
+  input.step.gate = "ask";
+  expect(await publisher().advance(input)).toMatchObject({ status: "blocked" });
+  expect(model.pushes).toBe(0);
+  const result = await publisher().advance({ ...input, approved: true });
+  expect(result.status, JSON.stringify(result)).toBe("completed");
+  expect(state.posts).toMatchObject([{ draft: false }]);
+});
+
+it("coalesces duplicate wakes before Git and forge fanout", async () => {
+  const { publisher, input, state, model } = simulation();
+  const owner = publisher();
+  await Promise.all(Array.from({ length: 8 }, () => owner.advance(input)));
+  expect(state.reads).toBe(3);
+  expect(model.starts).toBe(18);
+  expect(state.posts).toHaveLength(1);
+});
