@@ -29,6 +29,18 @@ const delta = {
 };
 const metadata = { length: 0n, name: "notes.txt", mediaType: "text/plain", purpose: "threadFile" } as const;
 const owner = "o";
+// Lane 3 change streams, independent of the original RFC fixture set.
+// Keep the integer-key layouts explicit for other implementations.
+export const changeVectors = [
+  { topic: "operator", scope: { owner }, event: { owner, kind: "questions", thread },
+    wire: [[1, owner], [2, "questions"], [3, new Map([[1, "t"], [2, "codex"]])]] },
+  { topic: "notifications", scope: { owner }, event: { owner, kind: "updated" },
+    wire: [[1, owner], [2, "updated"]] },
+  { topic: "factory", scope: { owner, projectKey: "p" }, event: { owner, projectKey: "p", kind: "prStates" },
+    wire: [[1, owner], [2, "p"], [3, "prStates"]] },
+  { topic: "checkout", scope: { owner, resourceId: "r" }, event: { owner, resourceId: "r", kind: "status" },
+    wire: [[1, owner], [2, "r"], [3, "status"]] },
+] as const;
 const callerScope = "phone:device-k";
 const git = getPwf3Operation("events.subscribe", "git")!;
 const summary = {

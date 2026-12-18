@@ -29,6 +29,12 @@ function projection(caller: string, target: SubscriptionTarget, scope: DetCbor) 
   return JSON.stringify([caller, target.owner, target.topic, encodeCbor(scope).toString("base64")]);
 }
 
+// Check the decoded field, never a positional key that may instead hold
+// a thread, directory or run ID. A gateway compares against the final owner.
+function matchesOwner({ owner, scope }: SubscriptionTarget) {
+  return !scope || typeof scope !== "object" || !("owner" in scope) || scope.owner === owner;
+}
+
 export class NativeSubscriptionServer {
   private readonly sources = new Map<string, Registration>();
   private readonly checks = new Set<() => boolean>();
@@ -41,7 +47,9 @@ export class NativeSubscriptionServer {
   // Register the very same log that supplies the corresponding Lane 2 read.
   // Unrelated producers never run a subscriber callback or serialize a frame.
   register(caller: string, target: SubscriptionTarget, source: Source) {
-    if (target.owner !== this.policy.localId) throw new RangeError("Foreign subscription source");
+    if (!caller || target.owner !== this.policy.localId || !matchesOwner(target)) {
+      throw new RangeError("Invalid subscription source");
+    }
     const { topic, scope } = target;
     const params = openParams({ subId: 0, topic, scope, resume: { epoch: 0n, seq: 0n } });
     const key = projection(caller, target, params.get(3)!);
@@ -94,8 +102,7 @@ export class NativeSubscriptionServer {
       || (path.length === 1 && route?.delegatedCaller !== undefined)
       || (path.length > 1 && session.peerRole !== PeerRole.gateway && session.peerRole !== PeerRole.dual)
       || (owner !== localId && (path.length >= 8 || (session.role !== PeerRole.gateway && session.role !== PeerRole.dual)))
-      || ((topic === "shutdown" || topic === "update") && wireScope instanceof Map
-        && wireScope.get(1) !== owner)) return reject(E.ERR_SCOPE_DENIED);
+      || !matchesOwner(target)) return reject(E.ERR_SCOPE_DENIED);
 
     const access = () => this.policy.authorize(session, path, target);
     const identity = access();

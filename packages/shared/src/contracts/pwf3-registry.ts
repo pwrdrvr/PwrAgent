@@ -93,6 +93,20 @@ export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: id });
 const ownerTarget = row({ owner: peer });
+
+// Owner-authored change markers. Sensitive state stays behind the matching
+// authenticated read. A missing thread denotes a change to the owner inbox.
+const factoryScope = row({ owner: peer, projectKey: id });
+const checkoutScope = row({ owner: peer, resourceId: id });
+export const subscriptionChanges = {
+  operator: row({ owner: peer, kind: one("requests", "questions", "seen"), thread: opt(threadKey) }),
+  notifications: row({ owner: peer, kind: lit("updated"), thread: opt(threadKey) }),
+  factory: row({ owner: peer, projectKey: id, kind: one("items", "prStates", "policies") }),
+  checkout: row({ owner: peer, resourceId: id, kind: one("status", "discovery") }),
+};
+export type SubscriptionChange = {
+  [K in keyof typeof subscriptionChanges]: Infer<(typeof subscriptionChanges)[K]>
+};
 const directory = row({ dirId: id });
 const threadScope = row({ kind: lit("thread"), thread: threadKey });
 // A bare ThreadKey can contain any two strings, including ["project", "p"].
@@ -942,6 +956,18 @@ function buildRegistry() {
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
   subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);
+  const operator = queries["operator.requests"];
+  const notifications = queries["notifications.snapshot"];
+  const factoryRead = queries["factory.items"];
+  const checkout = queries["checkout.status"];
+  subscribe("operator", operator.profileId, operator.mask, ownerTarget, subscriptionChanges.operator,
+    (scope, event) => event.owner === scope.owner);
+  subscribe("notifications", notifications.profileId, notifications.mask, ownerTarget, subscriptionChanges.notifications,
+    (scope, event) => event.owner === scope.owner);
+  subscribe("factory", factoryRead.profileId, factoryRead.mask, factoryScope, subscriptionChanges.factory,
+    (scope, event) => event.owner === scope.owner && event.projectKey === scope.projectKey);
+  subscribe("checkout", checkout.profileId, checkout.mask, checkoutScope, subscriptionChanges.checkout,
+    (scope, event) => event.owner === scope.owner && event.resourceId === scope.resourceId);
   for (const topic of ["shutdown", "update"]) subscribe(topic, 1, 4096n, ownerTarget, lifecycle);
 
   // Subscriptions inherit the exact same access and projection as their read.
