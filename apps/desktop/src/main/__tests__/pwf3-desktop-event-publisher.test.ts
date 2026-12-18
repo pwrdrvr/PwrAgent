@@ -10,11 +10,14 @@ import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-pu
 const { SUB_OPEN, SUB_RESET, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
 const thread = { backend: "codex", threadId: "same" } as const;
 
-function fixture() {
+function fixture(onAccess?: () => void) {
   const abort = new AbortController();
   const server = new NativeSubscriptionServer({
     localId: "owner",
-    authorize: (_, path) => ({ caller: path[0], grants: 8191n }),
+    authorize: (_, path) => {
+      onAccess?.();
+      return { caller: path[0], grants: 8191n };
+    },
   });
   const authorized = vi.fn((_viewer: string) => true);
   const publisher = createDesktopEventPublisher({ owner: "owner", server, authorized });
@@ -289,4 +292,20 @@ it("bounds viewer-specific lookup work independently of other viewers on the sam
   } finally {
     publisher.dispose();
   }
+});
+
+it("ends live streams once before unregistering their sources during disposal", async () => {
+  const access = vi.fn();
+  const { publisher, watch, signal } = fixture(access);
+  const receivers = [];
+  for (let i = 0; i < 8; i++) {
+    const viewer = String(i);
+    const feed = publisher.thread(viewer, thread, signal);
+    receivers.push(await watch(viewer, "thread", thread, feed.cursor()));
+  }
+  access.mockClear();
+  publisher.dispose();
+  publisher.dispose();
+  for (const receiver of receivers) expect(receiver.types()).toEqual([SUB_ACK, SUB_RESET]);
+  expect(access.mock.calls.length).toBeLessThanOrEqual(receivers.length);
 });

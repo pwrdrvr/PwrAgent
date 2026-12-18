@@ -57,6 +57,8 @@ function key(viewer: string, target: Target) {
 export function createDesktopEventPublisher({ owner, server, authorized, registry }: Options) {
   type Feed = { close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
+  const liveStreams = new Set<() => void>();
+  let disposed = false;
 
   const interests = new Map<string, Map<string, Set<Feed>>>();
   function index(topic: string, viewer: string, feed: Feed) {
@@ -86,6 +88,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   function install<T>(viewer: string, interest: Target, signal: AbortSignal,
     source: Pick<ReplayLog<unknown, unknown>, "current" | "follow">, emit: (value: T) => void) {
     signal.throwIfAborted();
+    if (disposed) throw new Error("Desktop publisher is closed");
     const target = structuredClone(interest);
     if (!viewer || viewer === owner || !authorized(viewer, target)) throw new CommandError(E.ERR_SCOPE_DENIED);
     const id = key(viewer, target);
@@ -93,7 +96,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const unregister = server.register(viewer, { ...target, owner }, {
       get current() { return source.current; },
       follow(after, abort, ack, deliver, expired) {
-        if (!authorized(viewer, target)) return expired(source.current);
+        if (disposed || abort.aborted || !authorized(viewer, target)) return expired(source.current);
+        const end = () => expired(source.current);
+        liveStreams.add(end);
+        abort.addEventListener("abort", () => liveStreams.delete(end), { once: true });
         return source.follow(after, abort, ack, update => {
           if (!authorized(viewer, target)) return close();
           return deliver(update);
@@ -326,7 +332,13 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       feeds.get(key(viewer, { topic: "command", scope: request }))?.emit(undefined);
     },
     dispose() {
+      if (disposed) return;
+      disposed = true;
       unsubscribe?.();
+      // Unregister refreshes every remaining stream on the server. End our
+      // followers first so shutdown does not reauthorize each pair of feeds.
+      for (const end of liveStreams) end();
+      liveStreams.clear();
       for (const feed of feeds.values()) feed.close();
     },
   };
