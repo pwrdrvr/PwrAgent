@@ -233,6 +233,7 @@ export class StreamRelay {
       const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
       const setup = new AbortController();
       stop = this.bind({ session, id }, source, kind, allowed, setup, other);
+      if (!other && kind === "relay.tcp") session.bindTcpRelay(id, setup.signal);
       const remaining = remainingBudget(started, uint(rpc.get(2)));
       if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
       const remote = other ? await this.request(other, kind, target, [...path, routing.local], remaining,

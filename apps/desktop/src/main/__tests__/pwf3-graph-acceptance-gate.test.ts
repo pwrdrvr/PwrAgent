@@ -22,6 +22,7 @@ import { PeerRole, type Dispatch, type ResourceRef } from "@pwragent/shared/cont
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import { historySegments } from "../app-server/pwf3-history-projection";
 import type { FederationPtyService, FederationRemotePtyOperations } from "../federation/federation-pty-service";
+import type { FederationServices } from "../federation/federation-services";
 import { bindApplication } from "../federation/pwf3-application";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { StreamRelay } from "../federation/pwf3-stream-relay";
@@ -34,14 +35,14 @@ const target = { kind: "thread", thread } as const;
 const callerScope = "phone:" + C;
 const signal = new AbortController().signal;
 const budget = 3000;
-const grant = 895n; // navigation, detail, commands, Git, PTY and resources
+const grant = 1023n; // navigation, detail, commands, Git, PTY, TCP and resources
 const revision = Buffer.alloc(16, 1);
 const preview = Buffer.from("preview");
 const shell = { sessionId: "shell", lease: "lease", columns: 80, rows: 24, outputSeq: 0n };
 const opened = { sessionId: shell.sessionId, status: "running", cwd: "/", shell: "sh" } as const;
 const terminal = { sessionId: shell.sessionId };
 const caps: FederationCapability[] = ["thread_navigation", "thread_detail", "turn_control", "gateway_relay",
-  "remote_pty", "turn_input_blobs", "file_pull"];
+  "remote_pty", "service_forward_v2", "turn_input_blobs", "file_pull"];
 const KiB = 1024;
 const MiB = 1024 * KiB;
 
@@ -131,6 +132,13 @@ class Trace {
 
   watch(session: Session, from: string, to: string) {
     this.sessions.push(session);
+    // Observe decoded data before Session.dispatch drops unknown stream
+    // IDs. Keep payload inspection test-only and out of production telemetry.
+    const deliver = session["deliver"].bind(session);
+    session["deliver"] = (frame, bytes) => {
+      this.receive(session, frame);
+      deliver(frame, bytes);
+    };
     session.observeFrames({
       selected() {}, received() {},
       sent: (lane, type, bytes, method) => {
@@ -221,7 +229,7 @@ class Trace {
   }
 }
 
-function endpoint(id: NodeId, root: string, trace: Trace) {
+function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<FederationServices, "openRaw">) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const key = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
   const identity = { id, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
@@ -298,8 +306,12 @@ function endpoint(id: NodeId, root: string, trace: Trace) {
     routing: { local: id, next: peer => routes.get(peer), revoked: () => false,
       source: (peer, via) => routes.get(peer) === via ? caps : undefined },
     connected() {}, disconnected() {}, callbacks: () => ({ onEnvelope: () => trace.errors.push("envelope") }),
-    permissions: () => ({ remoteShells: true, filePull: true, filePush: true, portForwarding: false }),
-    services() { throw new Error("Unexpected TCP"); }, todos: async () => [], dependencies: async () => [],
+    permissions: () => ({ remoteShells: true, filePull: true, filePush: true, portForwarding: id === C || !!services }),
+    services() {
+      if (!services) throw new Error("Unexpected TCP");
+      return services as FederationServices;
+    },
+    todos: async () => [], dependencies: async () => [],
     async commit() { throw new Error("Legacy blob"); },
     resources: { inbox, download: async () => ({ bytes: preview, name: "file", mediaType: "text/plain" }) },
     pty: () => ({ open: attach, snapshot: attach, resize } as unknown as FederationPtyService), output,
@@ -320,14 +332,14 @@ function endpoint(id: NodeId, root: string, trace: Trace) {
 }
 type Endpoint = ReturnType<typeof endpoint>;
 
-async function graph() {
+async function graph(services?: Pick<FederationServices, "openRaw">) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-graph-"));
   const trace = new Trace();
   const path = "/v3/fed/ws";
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0, path });
   const sockets = new Set<WebSocket>();
   const nodes = [C, "G1", "G2", "A", "B"] as const;
-  const endpoints = nodes.map(id => endpoint(id, root, trace));
+  const endpoints = nodes.map(id => endpoint(id, root, trace, id === "A" ? services : undefined));
   const [phone, g1, g2, a, b] = endpoints;
   onTestFinished(async () => {
     for (const node of endpoints) node.close();
@@ -347,7 +359,6 @@ async function graph() {
       ...here.carrier, identity: here.identity, role: roles[here.id], scopes: pin.scopes, receiveScopes: pin.scopes,
       pins: () => [pin],
       async handle(frame, abort, link) {
-        trace.receive(link, frame);
         if (!abort.aborted && !link.signal.aborted) await here.carrier.handle(frame, abort, link);
       },
       ready(link) {
@@ -428,6 +439,69 @@ async function graph() {
   await connectG2();
   return { phone, a, b, g1, trace, bindings, directory, connectG2, disconnectG2, prefer };
 }
+
+// Retirement must fence pending socket work while preserving unrelated RPCs
+// on the same authenticated gateway link.
+it.each(["open", "write"])("retires only the routed TCP stream during a pending %s", async step => {
+  const opening = Promise.withResolvers<void>();
+  const connected = Promise.withResolvers<void>();
+  const writing = Promise.withResolvers<(error: Error) => void>();
+  const closed = Promise.withResolvers<void>();
+  const close = vi.fn(() => closed.resolve());
+  const read = vi.fn();
+  const socket = {
+    async *[Symbol.asyncIterator]() {
+      read();
+      yield Buffer.of(1);
+      await closed.promise;
+    },
+    write(_bytes: Uint8Array, done: (error: Error) => void) { writing.resolve(done); },
+  };
+  const net = await graph({
+    async openRaw() {
+      opening.resolve();
+      await connected.promise;
+      return { socket, check() {}, close } as unknown as Awaited<ReturnType<FederationServices["openRaw"]>>;
+    },
+  });
+  net.prefer(false);
+  const owner = net.trace.sessions.find(s => s.localId === "A" && s.peer === "G1")!;
+  const received = vi.fn();
+  const stream = await net.phone.app.connectTcp("A", "lease", 80, received);
+  await opening.promise;
+  if (step === "write") {
+    connected.resolve();
+    await until(() => received.mock.calls.length === 1, "TCP readiness");
+    await stream.write(Buffer.from("pending"));
+    await writing.promise;
+  }
+  const pending = [...owner["deliveries"]].filter(([key]) => key.startsWith("4/")).map(([, work]) => work);
+  expect(pending).toHaveLength(1);
+  net.prefer(true);
+  if (step === "open") connected.resolve();
+  else (await writing.promise)(new Error("socket closed"));
+  await Promise.all(pending);
+  expect(close).toHaveBeenCalled();
+  expect(read).toHaveBeenCalledTimes(step === "open" ? 0 : 1);
+  expect(received).toHaveBeenCalledTimes(step === "open" ? 0 : 1);
+  expect(owner.signal.aborted).toBe(false);
+  expect(owner["tcpRelays"].size).toBe(0);
+  net.prefer(false);
+  const status = ok(await net.phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+  expect(status.typedState.headShaShort).toBe("head");
+  await vi.waitFor(() => expect(net.bindings()).toEqual(Array(5).fill([0, 0])), { interval: 2 });
+});
+
+it("accounts for a misrouted B Git reply even when C has no matching RPC", async () => {
+  const { trace, phone, prefer } = await graph();
+  prefer(false);
+  const gateway = trace.sessions.find(s => s.localId === "G1" && s.peer === C)!;
+  const payload = encodeCbor(tuple(tuple([tuple("file", "+busy-B-1")])));
+  gateway.send({ lane: 2, frameType: 2, streamId: 999, flags: 0, payload });
+  // A following successful RPC is a receive fence on the same ordered socket.
+  ok(await phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+  expect(trace.laneBytes.get(C + "/B/2")).toBe(16 + payload.length);
+});
 
 type Input<T> = T extends Dispatch ? Pick<T, "tag" | "target" | "typedInput"> : never;
 
@@ -606,11 +680,14 @@ async function transfer({ phone, a, trace }: Graph, { domain, view }: Client) {
   trace.upload = bytes;
   const upload = resources.upload(ref, bytes);
   const prior = phone.output.mock.calls.length;
+  let statusReceived = 0;
   const concurrent = async () => {
     await trace.firstChunk.promise;
     a.log.append(event("upload"));
     for (let i = 0; i < 16; i++) a.emit(10 + i, Buffer.alloc(32 * KiB, i));
     ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+    // Only completion of this specific RPC proves foreground progress.
+    statusReceived = trace.frames.length;
     await until(() => phone.output.mock.calls.length === prior + 16 && view.cursor?.seq === a.log.current.seq, "foreground lanes");
   };
   await Promise.all([upload, concurrent()]);
@@ -619,7 +696,9 @@ async function transfer({ phone, a, trace }: Graph, { domain, view }: Client) {
   const frames = trace.frames.slice(start).filter(f => f.to === C || f.from === C);
   const bulk = frames.map(f => f.lane === 5 && f.type === 2);
   const during = frames.slice(bulk.indexOf(true), bulk.lastIndexOf(true));
-  for (const lane of [2, 3, 4]) expect(during.some(f => f.lane === lane), "lane " + lane).toBe(true);
+  expect(trace.frames.slice(statusReceived).some(f => f.from === C && f.lane === 5 && f.type === 2),
+    "git.status must complete before the final upload chunk").toBe(true);
+  for (const lane of [3, 4]) expect(during.some(f => f.to === C && f.lane === lane && f.type === 1), "lane " + lane).toBe(true);
   expect((await resources.status(ref)).verifiedOffset).toBe(BigInt(bytes.length));
   expect(await resources.commit(ref)).toEqual(ref);
   const [folder] = readdirSync(a.inbox);

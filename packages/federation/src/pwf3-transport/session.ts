@@ -235,6 +235,17 @@ export class Session {
   // by both ID and protocol so a stale PTY cannot authorize a TCP frame.
   private readonly retiredDirect = new Map<number, bigint>();
 
+  // TCP owner work can outlive its reverse route even while the session
+  // grant stays valid. The relay aborts this signal on either retirement.
+  private readonly tcpRelays = new Map<number, AbortSignal>();
+
+  bindTcpRelay(streamId: number, lifetime: AbortSignal) {
+    lifetime.throwIfAborted();
+    if (streamId < 0x40000000 || this.tcpRelays.has(streamId)) throw protocol;
+    this.tcpRelays.set(streamId, lifetime);
+    lifetime.addEventListener("abort", () => this.tcpRelays.delete(streamId), { once: true });
+  }
+
   retireDirectStream(scope: bigint, streamId: number) {
     if (this.closed || !this.options.directionalStreams || streamId <= 0 || streamId >= 0x40000000) return;
     this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
@@ -844,6 +855,17 @@ export class Session {
           // always requests a new binding, even if it reuses a retired ID.
           if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
           return this.close(E.ERR_SCOPE_DENIED);
+        }
+        const relay = scope === 128n && this.tcpRelays.get(streamId);
+        if (relay && (frameType === 3 || frameType === 4)) {
+          try {
+            await this.options.handle(frame, relay, this);
+          } catch (error) {
+            // Retirement can destroy a socket during connect or write.
+            // Errors on a still-live binding retain normal failure handling.
+            if (!relay.aborted) throw error;
+          }
+          return;
         }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
