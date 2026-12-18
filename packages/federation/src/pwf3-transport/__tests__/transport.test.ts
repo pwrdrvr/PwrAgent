@@ -1,9 +1,9 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_HEADER_BYTES, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { decodeClientInit, decodeServerAccept } from "../../pwf3-crypto/index";
-import { decodeWireError } from "../../pwf3/codec";
+import { decodeWireError, encodeWireError } from "../../pwf3/codec";
 import { Mux, Credit, unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
 import { RetrySupervisor } from "../retry";
@@ -350,6 +350,88 @@ it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", asy
   p.client.request(1, "backend.readThread", 1000, null, p.client.signal);
   await p.drain();
   expect(received).toEqual([5, 2]);
+});
+
+it.each([2, 3])("replaces blocked items and terminal type %i while preserving a crossed request", async terminal => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const replies: number[] = [];
+  const errors: E[] = [];
+  const crossed = vi.fn();
+  const interrupted = vi.fn();
+  const p = pair(async ({ frameType, streamId, payload }, signal, session) => {
+    if (frameType !== 1) {
+      if (session.peer === viewer.id) return crossed(frameType);
+      replies.push(frameType);
+      if (frameType === 5) await gate;
+      if (frameType === 3) errors.push(unwrap(decodeWireError(payload)).code);
+      return;
+    }
+    const frame = { lane: 2 as const, streamId, flags: 0 };
+    if (session.peer === host.id) {
+      session.send({ ...frame, frameType: 2, payload: fields(true) });
+      return;
+    }
+    // Each item fills half the window including the header and CBOR envelope.
+    const data = Buffer.alloc(262144 - PWF3_HEADER_BYTES - 9);
+    const item = (seq: number) => ({ ...frame, frameType: 5, payload: fields(seq, data) });
+    await session.sendStream(item(0));
+    await session.sendStream(item(1));
+    // With no credit left, interleave a reverse call on the same ID.
+    const blocked = session.sendStream(item(2));
+    session.request(streamId, "navigation.read", 1000, null, session.signal);
+    session.send({ ...frame, frameType: terminal, payload: terminal === 2
+      ? fields(true) : encodeWireError({ code: E.ERR_INTERNAL, retryable: true }) });
+    await blocked.catch(() => interrupted(signal.aborted));
+  });
+  await p.drain();
+  p.client.request(1, "navigation.read", 1000, null, p.client.signal);
+  await p.drain();
+  expect(replies).toEqual([5]);
+  expect(crossed).not.toHaveBeenCalled();
+  p.server.abortReply(1, E.ERR_SCOPE_DENIED);
+  p.server.abortReply(1, E.ERR_CANCELLED);
+  await p.drain();
+  expect(interrupted).toHaveBeenCalledWith(true);
+  release();
+  await p.drain();
+  expect(crossed).toHaveBeenCalledWith(2);
+  expect(replies).toEqual([5, 5, 3]);
+  expect(errors).toEqual([E.ERR_SCOPE_DENIED]);
+  expect(p.close).not.toHaveBeenCalled();
+});
+
+it("retires every reply on a shared route before flushing the first denial", async () => {
+  const route = new AbortController();
+  const received: [number, number][] = [];
+  let start!: () => void;
+  const gate = new Promise<void>(resolve => { start = resolve; });
+  const p = pair(async ({ frameType, streamId }, _, session) => {
+    if (frameType !== 1) {
+      received.push([streamId, frameType]);
+      return;
+    }
+    await gate;
+    const frame = { lane: 2 as const, streamId, flags: 0 };
+    if (streamId === 1) {
+      session.send({ ...frame, frameType: 2, payload: fields(true) });
+      return;
+    }
+    route.signal.addEventListener("abort", () => session.abortReply(streamId, E.ERR_SCOPE_DENIED));
+    await session.sendStream({ ...frame, frameType: 5, payload: fields(0, true) });
+  });
+  await p.drain();
+  for (const id of [1, 2, 3]) p.client.request(id, "navigation.read", 1000, null, p.client.signal);
+  await p.drain();
+  // The unrelated reply releases the writer with both route hits ready to send.
+  p.server.observeFrames({
+    selected() {}, received() {},
+    sent(lane, type) { if (lane === 2 && type === 2) route.abort(); },
+  });
+  start();
+  await p.drain();
+  expect(received).toEqual([[1, 2], [2, 3], [3, 3]]);
+  expect(p.close).not.toHaveBeenCalled();
 });
 
 it("delivers a terminal RPC reply only after earlier stream items settle", async () => {

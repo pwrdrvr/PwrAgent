@@ -759,10 +759,23 @@ export class Session {
     }
   }
 
-  private cancelReply(streamId: number) {
-    this.running.get(streamId)?.task.abort();
-    this.mux.cancelReply(streamId);
-    this.scheduleFlush();
+  /** Fail one running or queued reply without cancelling a crossed call on the same ID. */
+  abortReply(streamId: number, code: E) {
+    this.cancelReply(streamId, code);
+  }
+
+  private cancelReply(streamId: number, code?: E) {
+    const task = this.running.get(streamId)?.task;
+    if (code !== undefined && task?.signal.aborted) return;
+    // A relay handler can settle while its last send still waits for credit.
+    // Unlink queued data before synchronous abort listeners can trigger a flush.
+    const discarded = this.mux.cancelReply(streamId);
+    if (!task && !discarded) return;
+    task?.abort();
+    if (code === undefined) return this.scheduleFlush();
+    // Sending an error flushes the mux. Let all listeners on a shared route
+    // unlink their replies before any of those writes can start.
+    queueMicrotask(() => this.dispatchError(streamId, code, true));
   }
 
   private async dispatch(frame: Pwf3Frame) {
