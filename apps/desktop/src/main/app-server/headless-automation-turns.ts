@@ -153,7 +153,10 @@ export class HeadlessAutomationTurns {
     // Execution policy belongs to the Agent. Its model defaults only apply
     // to workers on the same provider.
     const defaults = agentBackend === params.backend ? overlay : undefined;
-    const baseSettings = await this.host().admitNewThreadModelSettings(params.backend, {
+    // An ordered selection is still provisional here. Admit the freshly
+    // resolved member below, never the choice from before the slot wait.
+    const selected = this.routing?.hasSelection?.(params.routing);
+    const baseSettings = selected ? {} : await this.host().admitNewThreadModelSettings(params.backend, {
       model: params.model ?? defaults?.model,
       serviceTier: params.serviceTier ?? defaults?.serviceTier,
       reasoningEffort: params.reasoningEffort ?? defaults?.reasoningEffort,
@@ -174,7 +177,10 @@ export class HeadlessAutomationTurns {
     const request = {
       backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
     };
-    const modelSettings = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
+    const routed = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
+    const modelSettings = selected ? {
+      ...routed, ...await this.host().admitNewThreadModelSettings(params.backend, routed),
+    } : routed;
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,

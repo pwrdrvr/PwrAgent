@@ -1,0 +1,238 @@
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
+import type { FactorySelection } from "@pwragent/shared/turn-routing";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
+import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
+import { resolveAgentToolCatalogs, type ResolvedAgentToolCatalog } from "../agent-tools/agent-tool-catalog-registry";
+import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { factoryRouting } from "../factory-routing";
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { ScriptFileStore } from "../scripts/script-file-store";
+import { ScriptService } from "../scripts/script-service";
+import { compileScript } from "../scripts/script-worker";
+import { StateDb } from "../state/state-db";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
+import { WorkflowService } from "../workflows/workflow-service";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { MockBackendClient, createOverlayStoreMock, createTestDesktopBackendRegistry } from "./helpers/backend-registry-fixture";
+
+const actor = { backend: "codex", threadId: "parent", turnId: "turn", transport: "mcp" } as const;
+const group = ["offline", "first", "second"].map(model => ({ backend: actor.backend, model, reasoningEffort: "low" }));
+const selection: FactorySelection = { worker: { kind: "unassigned" }, model: { kind: "profile", name: "test" } };
+const rule = { id: "plan", match: { selector: "test" }, enabled: true, priority: 1, group, set: {} };
+
+async function fixture() {
+  const { dbPath, tempDir } = createTempStateDb("selection-");
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  vi.stubEnv("PWRAGENT_HOME", tempDir);
+  const db = StateDb.open(dbPath);
+  const store = new TurnRoutingStore(db);
+  const models = ["first", "second"].map(id => ({
+    id, supportsReasoning: true, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "low",
+  }));
+  let offered = models;
+  const routing = new TurnRoutingService(store, undefined, async () => ({ models: offered }), () => true);
+  const client = new MockBackendClient({ models, threads: [
+    { id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 },
+  ] });
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => catalogs, resolveCallContext: () => actor, authorizeToolCall: () => null,
+    discoverScriptTools: async (_, entries) => ({
+      visible: new Set(entries.map(e => e.tool)), executionMode: "full-access",
+    }),
+  });
+  const host = createTestDesktopBackendRegistry({
+    codexClient: client, turnRouting: routing, overlayStore: createOverlayStoreMock(),
+    threadTitleGenerationService: null, createScratchProjectDirectory: async () => tempDir,
+  });
+  const prompt = new PromptTemplateService(tempDir);
+  await prompt.upsert({ name: "work", body: "PRIVATE TASK" });
+  Object.assign(host, {
+    resolveThreadFileAccessRoots: async () => [tempDir], resolveThreadWorkspaceCwd: async () => tempDir,
+    resolveAgentCallerExecutionMode: async () => "full-access", getThreadAgentMetadata: async () => ({ name: "Parent" }),
+    promptTemplateOwner: async () => ({ service: prompt }), currentTurnInputSource: () => "desktop",
+  });
+  host.assignedAgents = new DesktopAssignedAgents(host, new AssignedAgentStore(db, () => true));
+  const scripts = new ScriptService(host, new ScriptRegistry(
+    new ScriptStore(db), new ScriptFileStore(tempDir, tempDir), [], compileScript,
+  ));
+  const finished = Promise.withResolvers<WorkflowRun>();
+  class ObservedStore extends WorkflowGraphStore {
+    override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+      super.save(run, ...steps);
+      if (run.status !== "running") finished.resolve(run);
+    }
+  }
+  const graphs = new ObservedStore(db, path.join(tempDir, "graphs"), []);
+  const workflows = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, graphs, scripts);
+  const catalogs: ResolvedAgentToolCatalog[] = resolveAgentToolCatalogs({
+    scriptHandler: scripts.handle, workflowHandler: workflows.handle, assignedAgentHandler: host.assignedAgents.handle,
+    routingTools: { access: async () => "full-access", service: routing },
+    threadOrchestrationHandler: host["threadOrchestrationHandler"],
+  });
+  const call = async (tool: string, args: Record<string, unknown>) => {
+    const router = catalogs.find(c => c.router.acceptsMcpToolCall({ tool }))!.router;
+    const response = await router.handleMcpToolCall({ ...actor, tool, args });
+    expect(response.isError, JSON.stringify(response.structuredContent)).toBeFalsy();
+    return response.structuredContent!;
+  };
+  onTestFinished(async () => {
+    workflows.stop();
+    await host.close();
+    await server.close();
+    db.close();
+    vi.unstubAllEnvs();
+    removeTempStateDbDir(tempDir);
+  });
+  await host.publishLocalEvent({ backend: "codex", notification: {
+    method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
+  } });
+  await factoryRouting(routing, { action: "upsert", rule, expectedVersion: 0 });
+  return { host, call, server, client, store, routing, graphs, finished, tempDir,
+    offer: (from: number) => { offered = models.slice(from); } };
+}
+
+it("rechecks an ordered profile through the QuickJS guest, MCP handoff and actual registry admission", async () => {
+  const { host, call, server, client, store, routing, offer } = await fixture();
+  const context = { callerKind: "script", provenance: "desktop", stepKind: "handoff", backend: actor.backend };
+  const { writes: preview } = await measureSqliteWrites(async () => {
+    const dry = await factoryRouting(routing, { action: "preview", context, selection });
+    expect(await call("routing_rule_test", { context, selection })).toEqual(JSON.parse(JSON.stringify(dry.decision)));
+    expect(dry.decision?.trace?.chosenIndex).toBe(1);
+  });
+  expect(preview.commits).toBe(0);
+  const capabilities = { tools: ["routing_rule_test", "handoff_task"] };
+  const slug = "delegate";
+  await call("script_upsert", { slug, scope: "agent", capabilities, source: `export default async function(ctx) {
+    const selection = ctx.input.selection;
+    const dry = await ctx.agent.select({ selection, stepKind: "handoff" });
+    const child = await ctx.agent.start({ selection, task: "PRIVATE TASK", workspaceMode: "none" });
+    return { preview: dry.trace.chosenIndex, child: child.threadId };
+  }` });
+  const dispatch = host.callScriptTool.bind(host);
+  // Route through the in-process MCP server while keeping the registry's
+  // live caller, argument validation, grants and launch path.
+  Object.assign(host, { agentToolMcpServer: server });
+  vi.spyOn(host, "callScriptTool").mockImplementation((actor, name, ...args) => {
+    if (name === "handoff_task") offer(1);
+    return dispatch(actor, name, ...args);
+  });
+  const result = await call("script_run", { slug, scope: "agent", input: { selection } });
+  expect(result).toMatchObject({ status: "succeeded", result: { preview: 1 },
+    routes: [{ trace: { chosenIndex: 2, phase: "dispatch" }, matchedRules: [{ id: "plan", version: 1 }] }] });
+  expect(client.startTurnCalls.map(call => call.model)).toEqual(["second"]);
+  store.delete(rule.id);
+  expect(store.recent()[0]).toMatchObject({ effective: { model: "second" }, selection: { callerKind: "script" } });
+  expect(JSON.stringify(store.recent())).not.toContain("PRIVATE TASK");
+});
+
+it.each([1, 2])("rechecks workflow admission with %i models removed, never charging a blocked turn", async removed => {
+  const { host, call, client, store, graphs, finished, offer } = await fixture();
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const start = host.startAutomationHeadlessTurn.bind(host);
+  Object.assign(host, {
+    onEvent: (listener: (event: AgentEvent) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    startAutomationHeadlessTurn: async (params: Parameters<typeof start>[0]) => {
+      offer(removed);
+      const response = await start(params);
+      for (const listener of listeners) listener({ backend: "codex", notification: {
+        method: "thread/turnQueue/updated", params: {
+          automationRunId: params.automationRunId, status: "terminal", terminalStatus: "turn/completed", turnId: response.turnId,
+        },
+      } } as AgentEvent);
+      return response;
+    },
+  });
+  graphs.publish({
+    id: "route", slug: "route", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ type: "agent_turn", id: "step", template: "work", selection, timeoutMs: 60000, costUsd: 1 }],
+    edges: [{ from: "step", port: "ok", exit: "done" }],
+  });
+  await call("workflow_trigger", { slug: "route", input: {} });
+  const run = await finished.promise;
+  expect(client.startTurnCalls.map(call => call.model)).toEqual(removed === 1 ? ["second"] : []);
+  expect(run.status).toBe(removed === 1 ? "succeeded" : "failed");
+  store.delete(rule.id);
+  const detail = await call("workflow_runs", { runId: run.id });
+  expect(detail).toMatchObject({ steps: [{ routes: [{ trace: { itemIndex: 0, phase: "dispatch" },
+    matchedRules: [{ id: "plan", version: 1 }] }] }] });
+  expect(JSON.stringify(detail)).not.toContain("PRIVATE TASK");
+});
+
+it("retains one receipt commit for a selector with no matching rule", async () => {
+  const { routing } = await fixture();
+  const { writes } = await measureSqliteWrites(() => routing.admitSelection({
+    context: { backend: "codex", callerKind: "workflow" },
+    selection: { model: { kind: "group", members: group } },
+  }, "thread"));
+  expectSqliteWriteBudget({ scenario: "factory-selector-admission", note: "One audited selection across all fallback hops", writes });
+});
+
+it("distinguishes declared workers, role and repository defaults from the engine and provider", async () => {
+  const { host, call } = await fixture();
+  const role = {
+    slug: "lead", name: "Lead", description: "Review", mode: "isolated", scope: "profile",
+    defaultBackend: "codex", defaultModel: "first", defaultReasoningEffort: "low",
+  } as const;
+  const projectKey = "directory:/B";
+  host.assignedAgents!.store.upsert(role);
+  host.assignedAgents!.store.upsert({ ...role, scope: "project", projectKey, defaultModel: "second" });
+  const context = { backend: "codex", callerKind: "workflow" };
+  const preview = (worker: FactorySelection["worker"], extra = {}) =>
+    call("routing_rule_test", { context: { ...context, ...extra }, selection: { worker, reason: "Review" } });
+  const named = { kind: "worker", agent: "lead" } as const;
+  const byRole = { kind: "role", role: "lead" } as const;
+  const free = { kind: "unassigned" } as const;
+  expect(await preview(named)).toMatchObject({ trace: { worker: named, source: "role" }, effective: { model: "first" } });
+  expect(await preview(byRole, { projectKey })).toMatchObject({
+    trace: { worker: byRole, source: "repository", defaults: { role: { model: "first" }, repository: { model: "second" } } },
+    effective: { model: "second" },
+  });
+  expect(await preview(free, { model: "second" })).toMatchObject({ trace: { source: "engine" }, effective: { model: "second" } });
+  expect(await preview(free)).toMatchObject({ trace: { source: "provider" }, effective: { model: "first" } });
+  expect(await preview({ kind: "role", role: "removed" })).toMatchObject({ auditReason: "rejected" });
+});
+
+it.each(["worker", "role"] as const)("starts an assigned %s on its authorized model through handoff_task", async kind => {
+  const { host, call, client, tempDir } = await fixture();
+  host.assignedAgents!.store.upsert({
+    slug: "reviewer", name: "Reviewer", description: "Review", mode: "isolated", scope: "profile",
+    defaultBackend: "codex", defaultModel: "second", defaultReasoningEffort: "low", toolAllowlist: [],
+  });
+  const worker = kind === "worker" ? { kind, agent: "reviewer" } : { kind, role: "reviewer" };
+  const response = await call("handoff_task", { task: "PRIVATE TASK", selection: { worker } });
+  expect(response).toMatchObject({ assigned: true, route: { trace: { worker, source: "role" } } });
+  expect(client.lastStartThreadParams).toMatchObject({ cwd: tempDir, model: "second" });
+  expect(client.lastStartTurnParams).toMatchObject({ model: "second", reasoningEffort: "low" });
+  const { threadId, turnId } = response as { threadId: string; turnId: string };
+  expect(host.assignedAgents!.store.tools({ backend: "codex", threadId })).toEqual([]);
+  await host.publishLocalEvent({ backend: "codex", notification: {
+    method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+  } });
+});
+
+it("blocks an ineligible bounded prompt without model spend", async () => {
+  const { call, host, offer } = await fixture();
+  offer(2);
+  const generate = vi.spyOn(host, "generateStructuredObject").mockRejectedValue(new Error("Unexpected model call"));
+  const slug = "prompt";
+  await call("script_upsert", { slug, scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      return await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection });
+    }` });
+  const result = await call("script_run", { slug, scope: "agent", input: { selection } });
+  expect(result).toMatchObject({ status: "failed", frontierCostMicros: 0, agentPromptCount: 0,
+    routes: [{ auditReason: "rejected", trace: { hops: [0, 1, 2] } }] });
+  expect(generate).not.toHaveBeenCalled();
+});

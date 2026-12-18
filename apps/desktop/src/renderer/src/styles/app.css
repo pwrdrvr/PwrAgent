@@ -20490,6 +20490,8 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .model-selectors__target {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 7px;
   color: var(--text-primary);
@@ -20574,6 +20576,47 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 12px;
+}
+
+.model-selectors__order {
+  display: grid;
+  grid-column: 1 / -1;
+  min-width: 0;
+  gap: 12px;
+  padding-block: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.model-selectors__member {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.model-selectors__member-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+
+.model-selectors__order {
+  container-type: inline-size;
+}
+
+@container (max-width: 400px) {
+  .model-selectors__member {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.model-selectors__result--section summary {
+  padding-block: 8px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
 }
 
 .model-selectors__enabled {

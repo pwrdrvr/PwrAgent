@@ -1,4 +1,4 @@
-import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
+import { parseFactorySelection, parseTurnRouteContext, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { checkWorkflowTool, type WorkflowNode } from "@pwragent/shared/workflow-graph";
 import type { WorkflowConnector } from "@pwragent/shared/workflow-setup";
 import { pinnedConnectors } from "./script-connectors";
@@ -145,7 +145,7 @@ export class ScriptService {
   async workflow(
     actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin,
     reportSpend?: ScriptCaller["reportSpend"],
-    forge?: ForgeContext,
+    forge?: ForgeContext, reportRoute?: (decision: TurnRouteDecision) => void,
   ) {
     const location = await this.location(actor);
     signal.throwIfAborted();
@@ -169,7 +169,7 @@ export class ScriptService {
     if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
       input = { ...input, feedbackRevision: forge.feedbackRevision };
     }
-    const execute = () => this.execute(script, project, actor, input, signal, { workflow: true, pinned: !!pin?.revision, forge, reportSpend });
+    const execute = () => this.execute(script, project, actor, input, signal, { workflow: true, pinned: !!pin?.revision, forge, reportSpend, reportRoute });
     const result = script.scope === "builtin" && slug === "pr-ci-classify"
       ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute, input)
       : await execute();
@@ -200,7 +200,8 @@ export class ScriptService {
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs, reportSpend, pinned, parentRunId, nestedBudget = { remaining: 8 } }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend, reportRoute, pinned, parentRunId, nestedBudget = { remaining: 8 } }: {
+      reportRoute?: (decision: TurnRouteDecision) => void;
       pinned?: boolean;
       parentRunId?: string;
       nestedBudget?: { remaining: number };
@@ -213,6 +214,12 @@ export class ScriptService {
     // selector, never impersonate the operator, a project or a transport.
     const provenance = workflow ? "workflow" : actor.turnId
       ? this.host.currentTurnInputSource?.(context) ?? "unknown" : "automation";
+    const routes: TurnRouteDecision[] = [];
+    const report = (decision: TurnRouteDecision) => {
+      if (signal?.aborted) return;
+      routes.push(structuredClone(decision));
+      reportRoute?.(decision);
+    };
     const route = (spec: ScriptData, stepKind: "prompt" | "handoff") => {
       const fallback = stepKind === "handoff" || hasAcpStructuredHelper(actor.backend) ? actor.backend : "codex";
       return parseTurnRouteContext(Object.fromEntries(Object.entries({
@@ -225,7 +232,11 @@ export class ScriptService {
     };
     const select = async (spec: ScriptData, stepKind: "prompt" | "handoff") => {
       const request = route(spec, stepKind);
-      const decision = await this.host.turnRouting?.test(request, undefined, true);
+      const routing = this.host.turnRouting;
+      if (spec.selection !== undefined && !routing) throw Error("Script routing unavailable");
+      const decision = spec.selection === undefined
+        ? await routing?.test(request, undefined, true)
+        : await routing!.admitSelection({ context: request, selection: parseFactorySelection(spec.selection, spec), report }, actor.threadId);
       if (decision?.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
       const { backend, model, reasoningEffort, serviceTier, apiKeyId, authProfileId } = decision?.effective ?? request;
       if (apiKeyId || authProfileId || (stepKind === "prompt" && serviceTier)) {
@@ -241,6 +252,7 @@ export class ScriptService {
         || !scriptDeclared(script.manifest.capabilities, name, args, pinned))) {
         throw new ScriptToolError("CAPABILITY_DENIED");
       }
+      if (name === "handoff_task" && args.selection !== undefined) parseFactorySelection(args.selection, args);
       if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {
         const { selector, role, ...task } = args;
         const selected = await select({ ...task, selector, role }, "handoff");
@@ -253,12 +265,15 @@ export class ScriptService {
         ? this.ciHistory.reader(name, args, JSON.stringify([project, actor.backend, actor.threadId])) : undefined;
       return this.host.callScriptTool(context, name, args, abort, {
         capabilities: script.manifest.capabilities, profile, readThrough,
+        ...(args.selection !== undefined ? { scriptRouting: {
+          provenance, projectKey: project.startsWith("[") ? undefined : "directory:" + project, report,
+        } } : {}),
         scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
       });
     };
     const merge = script.scope === "builtin" && script.manifest.slug === "pr-ci-classify" ? mergeCiVerdict : undefined;
     return runScript(script, input, {
-      workflow, reportSpend, parentRunId,
+      workflow, reportSpend, parentRunId, routes, deferPromptAdmission: true,
       nested: async (spec, parent, abort) => {
         if (nestedBudget.remaining-- <= 0 || (profile?.toolAllowlist?.length && !profile.toolAllowlist.includes("script_run"))) {
           throw new ScriptToolError("CAPABILITY_DENIED");
@@ -296,29 +311,33 @@ export class ScriptService {
       select: async (spec, abort) => {
         const step = spec.stepKind ?? "prompt";
         if (step !== "prompt" && step !== "handoff") throw new Error("Invalid script step");
-        const result = await tool("routing_rule_test", { context: route(spec, step) }, abort);
+        const selection = spec.selection === undefined ? undefined : parseFactorySelection(spec.selection, spec);
+        const result = await tool("routing_rule_test", {
+          context: route(spec, step), ...(selection ? { selection } : {}),
+        }, abort);
         const preview = scriptObject(result);
-        if (!Array.isArray(preview.diagnostics) || preview.diagnostics.length) throw new Error("Script routing unavailable");
+        if (!Array.isArray(preview.diagnostics) || (!selection && preview.diagnostics.length)) throw new Error("Script routing unavailable");
         return { ...preview, provenance };
       },
-      prompt: async (spec, abort, remainingMs) => {
+      prompt: async (spec, abort, remainingMs, admit) => {
         const deadline = performance.now() + remainingMs;
         const selected = await select(spec, "prompt");
         const timeoutMs = Math.floor(deadline - performance.now());
         if (timeoutMs <= 0) throw Error("Script deadline exceeded");
-        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs);
+        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs, admit);
       },
     }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge), signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 
-  private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number) {
+  private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number, admit?: () => void) {
     const backend = spec.backend ?? "codex";
     if ((backend !== "codex" && !hasAcpStructuredHelper(backend)) || (spec.cwd && spec.cwd !== project)) {
       throw new Error("Expected a supported data-only helper and the current project");
     }
     signal.throwIfAborted();
     assertDesktopProviderAutomationAllowed({ provider: backend, callerOrigin: "automation" });
+    admit?.();
     const limit = spec.maxTokens ?? 1024;
     const request = {
       signal,

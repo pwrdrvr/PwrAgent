@@ -11,6 +11,7 @@
   "workflow-item-journal": {"commits": 10, "note": "Claim and return four tool items before a lost checkpoint", "observedWalBytes": 168920, "rowsChanged": 11, "statements": 11},
   "workflow-task-failed": {"commits": 5, "note": "Reserve, admit and journal child before lost checkpoint", "observedWalBytes": 90640, "rowsChanged": 7, "statements": 7},
   "workflow-task-succeeded": {"commits": 5, "note": "Reserve, admit and journal child before lost checkpoint", "observedWalBytes": 90640, "rowsChanged": 7, "statements": 7},
+  "factory-selector-admission": {"commits": 1, "note": "One audited selection across all fallback hops", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 2},
   "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "workflow-forge-duplicate": {"commits": 0, "note": "Reject duplicate and unauthorized Forge deliveries", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-forge-admission": {"commits": 5, "note": "Admit once and complete one Forge script step", "observedWalBytes": 107120, "rowsChanged": 10, "statements": 10},

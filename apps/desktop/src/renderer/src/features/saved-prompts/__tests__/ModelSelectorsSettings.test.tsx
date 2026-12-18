@@ -74,6 +74,40 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     expect(screen.getAllByText("No selector rules.")).toHaveLength(6);
   });
 
+  it("orders a group, saves the member preferences and previews a declared role", async () => {
+    const { requests } = renderSelectors([], {
+      original: { backend: "codex" }, effective: { backend: "codex", model: "gpt-5.5" },
+      auditReason: "no_match", changed: false, matchedRuleIds: [], matchedRules: [], diagnostics: [],
+      trace: {
+        worker: { kind: "role", role: "reviewer" }, source: "rule", phase: "preview",
+        requested: { model: { kind: "profile", name: "merge-low" } }, defaults: {}, chosenIndex: 1,
+        skipped: [{ index: 0, target: { backend: "codex", model: "gpt-5.5-mini" }, reason: "Unavailable" }],
+        hops: [0, 1],
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add rule to merge-low" }));
+    const dialog = screen.getByRole("dialog");
+    choose(dialog, "Route to", "Ordered group");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add model" }));
+    choose(dialog, "Effort 2", "low");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Move gpt-5.5-mini up" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(requests.at(-1)).toMatchObject({ action: "upsert", rule: { set: {}, group: [
+      { model: "gpt-5.5-mini", reasoningEffort: "low" }, { model: "gpt-5.5" },
+    ] } });
+    choose(document.body, "Selection", "Profile or group");
+    choose(document.body, "Dry run selector", "merge-low");
+    choose(document.body, "Runs as", "Assigned role");
+    fireEvent.change(screen.getByLabelText("Role slug"), { target: { value: "reviewer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dry run" }));
+    expect(await screen.findByText(/Skipped · Unavailable/)).toBeInTheDocument();
+    expect(screen.getByText("Profile merge-low")).toBeInTheDocument();
+    expect(requests.at(-1)).toMatchObject({ action: "preview", selection: {
+      model: { kind: "profile", name: "merge-low" }, worker: { kind: "role", role: "reviewer" },
+    } });
+  });
+
   it("adds a rule to a merge selector that matches Forge workflows only", async () => {
     const { requests } = renderSelectors([]);
     const opener = await screen.findByRole("button", { name: "Add rule to merge-high" });

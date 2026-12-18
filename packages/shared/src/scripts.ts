@@ -1,7 +1,7 @@
 import type { ScriptToolDefinitions, ScriptTools } from "./script-tools";
 import type { PromptValues, previewPromptTemplate } from "./prompt-template";
 import type { SavedPromptSaveRequest } from "./saved-prompts";
-import type { TurnRouteTarget } from "./turn-routing";
+import { factorySelectionSchema, type FactorySelection, type TurnRouteDecision, type TurnRouteTarget } from "./turn-routing";
 
 export type ScriptData = Record<string, unknown>;
 
@@ -50,6 +50,7 @@ export type ScriptManifest = {
 export type ScriptDefinition = { manifest: ScriptManifest; source: string };
 
 export type ScriptRunRecord = {
+  routes?: TurnRouteDecision[];
   runId: string;
   parentRunId?: string;
   sourceHash?: string;
@@ -70,6 +71,7 @@ export type ScriptRunRecord = {
 };
 
 export type ScriptModelRequest = {
+  selection?: FactorySelection;
   selector?: string;
   role?: string;
   backend?: string;
@@ -115,7 +117,7 @@ export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefine
   };
   agent: {
     select(spec: ScriptModelRequest & { stepKind?: "prompt" | "handoff" }): Promise<{
-      effective: TurnRouteTarget; matchedRuleIds: string[]; provenance: string;
+      effective: TurnRouteTarget; matchedRuleIds: string[]; provenance: string; trace?: TurnRouteDecision["trace"];
     }>;
     prompt(spec: ScriptPrompt | (Omit<ScriptPrompt, "prompt"> & ScriptTemplate)): Promise<string>;
     start(spec: ScriptTask): Promise<ScriptTaskHandle
@@ -142,6 +144,7 @@ export const promptSchema = {
     backend: { type: "string", maxLength: 1024, default: "codex" },
     model: { type: "string", maxLength: 1024 },
     reasoningEffort: { type: "string", maxLength: 1024 },
+    selection: factorySelectionSchema,
     selector: { type: "string", maxLength: 1024 },
     role: { type: "string", maxLength: 1024 },
     serviceTier: { type: "string", maxLength: 1024 },

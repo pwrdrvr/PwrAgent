@@ -1,6 +1,6 @@
 import { factoryPrompt } from "./factory-prompts";
 import { isSavedPromptName } from "./saved-prompts";
-import { parseTurnRouteContext } from "./turn-routing";
+import { parseFactorySelection, type FactorySelection, parseTurnRouteContext } from "./turn-routing";
 import { validateSetupSchema, type WorkflowPin, type WorkflowSchema } from "./workflow-setup";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import { isAppServerBackendKind } from "./contracts/navigation";
@@ -11,8 +11,9 @@ export type WorkflowAction =
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
   | ({ type: "agent_turn"; waitForCompletion?: boolean; template: string; vars?: WorkflowData; costUsd: number } & (
-      | { target: { agent: string }; backend?: never; model?: never; reasoningEffort?: never; role?: never }
-      | { target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string; selector?: string; serviceTier?: string }
+      | { selection: FactorySelection; target?: never; backend?: never; model?: never; role?: never; reasoningEffort?: never; selector?: never; serviceTier?: never }
+      | { selection?: never; target: { agent: string }; selector?: never; serviceTier?: never; backend?: never; model?: never; reasoningEffort?: never; role?: never }
+      | { selection?: never; target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string; selector?: string; serviceTier?: string }
     ));
 
 export type WorkflowNode = { id: string; timeoutMs: number } & (
@@ -121,7 +122,10 @@ function ports(raw: unknown, actionOnly = false): string[] {
       workflowCheck(n.waitForCompletion === undefined || typeof n.waitForCompletion === "boolean", "task wait mode");
       workflowCheck(typeof n.template === "string" && (isSavedPromptName(n.template) || factoryPrompt(n.template)),
         "prompt template name");
-      if (n.target !== undefined) {
+      if (n.selection !== undefined) {
+        fields("waitForCompletion", "template", "vars", "costUsd", "selection");
+        parseFactorySelection(n.selection, n);
+      } else if (n.target !== undefined) {
         fields("waitForCompletion", "template", "target", "vars", "costUsd");
         workflowKey(workflowObject(n.target, ["agent"]).agent);
       } else {

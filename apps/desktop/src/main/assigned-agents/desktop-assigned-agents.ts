@@ -1,3 +1,6 @@
+import {
+  factoryAgent, parseFactorySelection, type FactorySelection, type TurnRouteDecision, type TurnRouteTarget,
+} from "@pwragent/shared/turn-routing";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
@@ -45,6 +48,15 @@ export class DesktopAssignedAgents {
 
   constructor(private readonly host: DesktopBackendRegistry, readonly store = assignedAgentStorage()) {
     this.lifecycle = new AssignedAgentService(store);
+    if (host.turnRouting) host.turnRouting.workerDefaults = (slug, projectKey) => {
+      const model = (agent?: AgentDefinition) => agent && ({
+        backend: agent.defaultBackend, model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
+      });
+      return {
+        role: model(store.get(slug, undefined, true)),
+        repository: projectKey ? model(store.get(slug, projectKey, true)) : undefined,
+      };
+    };
   }
 
   stop() {
@@ -90,8 +102,11 @@ export class DesktopAssignedAgents {
     const projectKey = args.scope === "profile" ? undefined : project;
     const slug = args.slug as string;
     if (operation === "assigned_agent_dispatch") {
+      const selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection);
+      if (selection && (selection.worker || args.scope)) throw Error("Conflicting assigned worker or scope");
       return this.dispatch(actor, slug, args.task as string, args.vars as PromptValues ?? {}, "assigned_agent",
-        caller.signal, args.title as string | undefined, args.scope as AgentDefinition["scope"] | undefined);
+        caller.signal, args.title as string | undefined, args.scope as AgentDefinition["scope"] | undefined, undefined,
+        selection && { ...selection, worker: { kind: "role", role: slug } }, caller.scriptRouting?.report, caller.scriptRouting);
     }
     await this.authorize(actor);
     switch (operation) {
@@ -116,10 +131,14 @@ export class DesktopAssignedAgents {
   };
 
   dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
-    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch) {
+    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch,
+    selection?: FactorySelection, report?: (decision: TurnRouteDecision) => void,
+    script?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"],
+    admitted?: WorkflowDispatch["accepted"]) {
     const signal = cancellation ? AbortSignal.any([this.shutdown.signal, cancellation]) : this.shutdown.signal;
+    if (selection && factoryAgent(selection.worker) !== slug) throw Error("Conflicting assigned worker.");
     const forgeProject = workflow?.forgeProject;
-    const project = forgeProject === undefined ? this.project(actor) : "directory:" + forgeProject;
+    const project = forgeProject !== undefined ? "directory:" + forgeProject : script?.projectKey ?? this.project(actor);
     const projectKey = scope === "profile" ? undefined : project;
     const initial = this.store.get(slug, projectKey, scope !== undefined);
     if (!initial || (scope && initial.scope !== scope)) throw new Error("Unknown assigned agent");
@@ -135,6 +154,26 @@ export class DesktopAssignedAgents {
       return mode;
     };
     let prompt = task;
+    const routing = {
+      callerKind: script ? "script" : admitted ? "handoff" : callerKind,
+      ...(selection?.worker?.kind === "role" ? { role: slug } : {}),
+      stepKind: script ? "handoff" : admitted ? "subagent" : selection?.worker?.kind === "worker" ? "agent_turn" : slug,
+      projectKey: project,
+      provenance: workflow?.forgeProject ? "forge" : script?.provenance ?? this.host.currentTurnInputSource?.(actor) ?? "unknown",
+    };
+    let selected: TurnRouteTarget | undefined;
+    let effective: TurnRouteTarget | undefined;
+    const choose = async (agent: AgentDefinition, pinned?: TaskThread["backend"]) => {
+      if (!selection) return;
+      if (!this.host.turnRouting) throw Error("Turn routing unavailable");
+      const { projectKey, ...tags } = routing;
+      selected = await this.host.turnRouting.prepareSelection(routing, {
+        ...tags, ...(projectKey ? { projectKey } : {}), backend: agent.defaultBackend,
+      }, selection, decision => {
+        effective = decision.effective;
+        report?.(decision);
+      }, pinned);
+    };
     return this.lifecycle.dispatch(slug, projectKey, {
       caller: actor,
       wait: async (signal) => { await sleep(200, undefined, { signal }); },
@@ -154,11 +193,13 @@ export class DesktopAssignedAgents {
         }
       },
       create: async (agent) => {
-        const cwd = forgeProject ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+        const cwd = workflow?.forgeProject ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+        await choose(agent, agent.mode === "singleton" ? agent.defaultBackend : undefined);
         const executionMode = await authorizeRole(agent);
         signal.throwIfAborted();
         const { backend, threadId } = await this.host.startThread({
-          backend: agent.defaultBackend, model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
+          backend: selected?.backend ?? agent.defaultBackend, model: selected?.model ?? agent.defaultModel,
+          reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
           executionMode, rejectExecutionModePromotion: true, cwd, agent: { name: agent.name },
           mcpConnectionIds: [], mcpProviderServersEnabled: false,
           ...(agent.mode === "isolated" ? { parentThreadBackend: actor.backend, parentThreadId: actor.threadId } : {}),
@@ -175,24 +216,25 @@ export class DesktopAssignedAgents {
         if (forgeProject !== undefined && await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId) !== forgeProject) {
           throw new Error("Assigned worker is outside the Forge project");
         }
+        await choose(agent, ref.backend);
         await authorizeRole(agent);
         signal.throwIfAborted();
         const startedAt = Date.now();
         return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
           const turn = await this.host.startAssignedTurn({
             ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
-            model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
-            routing: { callerKind, role: slug, stepKind: slug, projectKey: project,
+            model: selected?.model ?? agent.defaultModel, reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
+            serviceTier: selected?.serviceTier, routing: selection ? routing : { callerKind, role: slug, stepKind: slug, projectKey: project,
               ...(forgeProject !== undefined ? { provenance: "forge" } : {}) },
           }, callerKind === "workflow" ? "automation" : "agent");
           if (turn === "busy") return turn;
           return {
             parent: actor, child: { ...ref, turnId: turn.turnId }, workflow: workflow?.origin,
             roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
-            model: agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
+            model: effective?.model ?? selected?.model ?? agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
           };
-        }, workflow?.accepted);
+        }, workflow?.accepted ?? admitted);
       },
     }, signal);
   }

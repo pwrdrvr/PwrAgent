@@ -1,5 +1,5 @@
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
-import { isTurnRouteSelector } from "@pwragent/shared/turn-routing";
+import { factoryAgent, isTurnRouteSelector } from "@pwragent/shared/turn-routing";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
 import { deliverForge, forgeFingerprint, forgeInput, sameSelection, type ForgeDelivery } from "./forge-delivery";
@@ -585,7 +585,7 @@ export class WorkflowService {
         return this.wait(actor, node, signal);
       },
       journaled: true,
-      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend) => {
+      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
@@ -611,7 +611,7 @@ export class WorkflowService {
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
             const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
-              node.inference === "bounded" ? reportSpend : undefined, forge);
+              node.inference === "bounded" ? reportSpend : undefined, forge, reportRoute);
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());
             if (step.slug !== "dreaming") return drafts;
@@ -641,27 +641,38 @@ export class WorkflowService {
               [key, ["string", "boolean", "number"].includes(typeof value) ? value as string | boolean | number : JSON.stringify(value)]));
             const prompt = await service.render(node.template, { vars });
             const assigned = this.host.assignedAgents;
-            if (node.target) {
+            const agent = node.target?.agent ?? factoryAgent(node.selection?.worker);
+            if (agent) {
               workflowCheck(assigned, "assigned agent service");
-              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined,
-                { origin, accepted, forgeProject: forge?.project });
+              return assigned.dispatch(actor, agent, prompt, vars, "workflow", signal, node.template, undefined,
+                { origin, accepted, forgeProject: forge?.project }, node.selection, reportRoute);
             }
             const cwd = forge?.project ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
             const automationRunId = origin.taskId ?? randomUUID();
-            const role = isTurnRouteSelector(node.role) ? node.role : undefined;
+            const role = node.role && isTurnRouteSelector(node.role) ? node.role : undefined;
             const routing = { callerKind: "workflow", role, stepKind: role ?? "agent_turn", selector: node.selector,
               provenance: forge ? "forge" : this.host.currentTurnInputSource?.(actor) ?? "unknown", projectKey: "directory:" + cwd };
-            const selected = node.selector && await this.host.turnRouting?.handoff(routing, node.backend, node);
-            const model = selected || node;
+            const serviceRouting = this.host.turnRouting;
+            const model = await (async () => {
+              if (node.selection) {
+                workflowCheck(serviceRouting, "turn routing unavailable");
+                return serviceRouting.prepareSelection(routing, {
+                  backend: actor.backend, callerKind: routing.callerKind, stepKind: routing.stepKind,
+                  projectKey: routing.projectKey, provenance: routing.provenance,
+                }, node.selection, reportRoute);
+              }
+              workflowCheck(node.backend, "worker backend");
+              return node.selector && await serviceRouting?.handoff(routing, node.backend, node, undefined, reportRoute) || node;
+            })();
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
             const execute = () => this.terminal(automationRunId, signal, forge ? "worker" : "step", async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
                 backend: model.backend, agentBackend: actor.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
-                automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
+                automationRunId, automationName: "Workflow " + (node.role ?? step.node), suppressBindingBroadcast: true,
                 ...(origin.taskId ? { persistWorkflowTurn: true } : {}),
                 routing,
               });

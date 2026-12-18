@@ -21,6 +21,7 @@ export type WorkflowRequest = {
   effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
 };
 export type WorkflowStep = {
+  routes?: import("@pwragent/shared/turn-routing").TurnRouteDecision[];
   port?: string;
   replayedFrom?: string;
   // Set only when the owner failed to save a reservation before dispatch.
@@ -138,6 +139,7 @@ export type WorkflowPorts = {
     accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: WorkflowStep, origin: WorkflowOrigin,
     reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }) => void,
     receipt: WorkflowAccounting,
+    reportRoute?: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
@@ -208,7 +210,7 @@ function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin
 }
 
 async function dispatch(
-  ports: WorkflowPorts, { action, args, micros, origin }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
+  ports: WorkflowPorts, { action, args, micros, origin }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission, itemIndex = 0,
 ): Promise<Result> {
   signal.throwIfAborted();
   const accounting = step.accounting ??= [];
@@ -244,7 +246,12 @@ async function dispatch(
     }, step, origin, usage => {
       Object.assign(receipt, usage);
       attach();
-    }, receipt);
+    }, receipt, decision => {
+      if (signal.aborted) return;
+      const route = structuredClone(decision);
+      if (route.trace) route.trace.itemIndex = origin.itemIndex;
+      (step.routes ??= []).push(route);
+    });
   } catch (error) {
     // A host may reject an already priced response at its post-call budget gate.
     if (receipt.taskId || (receipt.replayed && (receipt.measuredMicros || receipt.estimatedMicros || receipt.tokens))) attach();

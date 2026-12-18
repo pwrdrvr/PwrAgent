@@ -49,6 +49,7 @@ export function scriptDispatch(
   capabilities: ScriptCapabilities, caller: ScriptCaller, cursor: ScriptCursor,
   record: ScriptRunRecord, signal: AbortSignal, deadline: number,
 ) {
+  let promptReserved = false;
   function kv(method: "get" | "set" | "delete" | "digest", args: ScriptData) {
     if (capabilities.kv !== true) denied();
     return cursor.call(method, args);
@@ -58,7 +59,7 @@ export function scriptDispatch(
     if (capabilities.decisions !== true || record.decisionCallCount >= 8) denied();
     const request = validate(decode);
     // Reserve before crossing an async boundary, including calls that later reject.
-    if (caller.workflow && (record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
+    if (caller.workflow && (promptReserved || record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
     record.decisionCallCount++;
     caller.reportSpend?.({ estimatedMicros: 1000, measuredMicros: 0, tokens: 0 });
     return caller.decision(request, signal).then((answer) => {
@@ -116,12 +117,18 @@ export function scriptDispatch(
       case "decisions.invokeBatch": return decision(() => decisionArgs("invokeBatch", args));
       case "decisions.classify": return decision(() => classification(args));
       case "agent.prompt": {
-        if (capabilities.agentPrompt !== true || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
+        if (capabilities.agentPrompt !== true || promptReserved || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
         const spec = validate(() => scriptPrompt(args));
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) throw Error("Script deadline exceeded");
-        record.agentPromptCount++;
-        caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
+        promptReserved = true;
+        const admit = () => {
+          signal.throwIfAborted();
+          record.agentPromptCount++;
+          caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
+        };
+        if (caller.deferPromptAdmission) return caller.prompt(spec, signal, remainingMs, admit);
+        admit();
         return caller.prompt(spec, signal, remainingMs);
       }
       default: {

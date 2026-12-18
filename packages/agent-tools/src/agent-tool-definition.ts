@@ -15,6 +15,12 @@ export type AgentToolCallContext = {
   transport: AgentToolTransport;
   /** Owner-selected Forge project. Never copied from script or MCP arguments. */
   scriptProject?: string;
+  /** Owner-only selection context, never serialized into guest arguments. */
+  scriptRouting?: {
+    provenance: string;
+    projectKey?: string;
+    report: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision) => void;
+  };
   /** Owner-only hook for script calls crossing a connector approval. */
   recheckScriptAccess?: () => Promise<void>;
   /** Trusted origin for in-process script calls. */

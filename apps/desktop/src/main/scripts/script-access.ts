@@ -12,6 +12,7 @@ export type ScriptPolicy = {
   capabilities: ScriptCapabilities;
   profile?: AutomationExecutionProfile;
   scriptProject?: string;
+  scriptRouting?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"];
   readThrough?: (load: () => Promise<unknown>) => Promise<unknown>;
 };
 
@@ -64,6 +65,11 @@ export function scriptRequestAllowed(
     || (profile?.executionMode && (!scriptOperationAllowed(name, profile.executionMode)
       || checkAgentAccessRequest(profile.executionMode, args)))) return false;
   if (capabilities && !scriptDeclared(capabilities, name, args)) return false;
+  if (name === "handoff_task" && args.selection) {
+    const worker = (args.selection as { worker?: { kind?: string } }).worker;
+    if (worker && worker.kind !== "unassigned"
+      && !scriptRequestAllowed(mode, "assigned_agent_dispatch", args, profile, servers, capabilities, role)) return false;
+  }
   if (role && !role.includes(name)) return false;
   if (name === EMBEDDINGS_EMBED_TOOL) return automationMcpToolAllowed(profile?.toolAllowlist, ["pwragent"], name);
   if (name !== "call_mcp_tool") return !profile?.toolAllowlist?.length || profile.toolAllowlist.includes(name);

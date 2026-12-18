@@ -138,7 +138,7 @@ export class ScriptStore implements ScriptStorePort {
     const db = this.state.raw;
     // Never store script output, agent answers, error text or log bodies in the profile DB.
     const { runId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend } = record;
-    const metadata = { runId, parentRunId: record.parentRunId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend };
+    const metadata = { routes: record.routes, runId, parentRunId: record.parentRunId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend };
     db.transaction(() => {
       const successful = status === "succeeded" || status === "no_op";
       const units = successful && !agentPromptCount ? 1 : 0;

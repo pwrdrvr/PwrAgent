@@ -2723,6 +2723,7 @@ export class DesktopBackendRegistry {
       admitNewThreadModelSettings: (...args: Parameters<typeof this.admitNewThreadModelSettings>) => this.admitNewThreadModelSettings(...args),
       get agentThreadActions() { return current().agentThreadActions; },
       get turnRouting() { return current().turnRouting; },
+      get assignedAgents() { return current().assignedAgents; },
       get appManagementHandler() { return current().appManagementHandler; },
       get currentTurnInputSource() { return current().currentTurnInputSource; },
       get isReviewFixTurn() { return current().isReviewFixTurn; },
@@ -27368,6 +27369,7 @@ export class DesktopBackendRegistry {
       if (
         response.ok
         && "threadId" in response.data
+        && !("assigned" in response.data)
         && typeof response.data.threadId === "string"
         && this.agentCreatedThreadObserver
       ) {

@@ -52,7 +52,7 @@ const outputs = new Map<string, [string, string]>([
   ["workflow_task_get", ["Current state of a single task, without output.", taskOutput]],
   ["workflow_task_cancel", ["Task state after requesting interruption.", taskOutput]],
   ["handoff_task", ["Child handle or a redirected to-do. For a child, save backend, threadId and turnId for status or Continue After. Starting a child does not wait for its answer.",
-    "{ redirectedToTodo: true; disposition: \"redirected_to_todo\"; backend: string; todo: unknown } | { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string; handoffId?: string; threadUrl: string; [key: string]: unknown }"]],
+    "{ redirectedToTodo: true; disposition: \"redirected_to_todo\"; backend: string; todo: unknown } | { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string; handoffId?: string; threadUrl?: string; route?: Record<string, unknown>; [key: string]: unknown }"]],
   ["get_thread_status", ["Current thread metadata, outstanding approvals and PR automation status.",
     "{ thread: Record<string, unknown> }"]],
   ["prompt_template_preview", ["Rendered text with unresolved variables and errors. Check errors before using text.",
@@ -60,7 +60,7 @@ const outputs = new Map<string, [string, string]>([
   ["get_forge_status", ["PR/MR observations with source, freshness and errors.",
     "{ observations: Array<{ pr: Record<string, unknown>; freshness: string; fetchedAt: number | null }>; source: string; truncated: boolean; error: { code: string; message: string } | null }"]],
   ["routing_rule_test", ["Routing preview without dispatch or an audit write.",
-    "{ original: Record<string, unknown>; effective: Record<string, unknown>; diagnostics: string[]; [key: string]: unknown }"]],
+    "{ original: Record<string, unknown>; effective: Record<string, unknown>; trace?: { phase: string; worker: Record<string, unknown>; chosenIndex?: number; source: string; skipped: Array<{ index: number; reason: string }>; hops: number[]; [key: string]: unknown }; diagnostics: string[]; [key: string]: unknown }"]],
   ["decisions_list", ["Registered decisions available to this caller, with input schemas and versions.",
     "{ decisions: Array<{ decisionId: string; name: string; version: number; [key: string]: unknown }> }"]],
   ["decisions_invoke", ["One structured answer or a batch summary with indexed results.", "Record<string, unknown>"]],
@@ -157,7 +157,7 @@ export type ScriptContext = {
 }
 
 const methods = new Map([
-  ["routing_rule_test", "ctx.agent.select({selector,role,backend,model,reasoningEffort,serviceTier,stepKind})"],
+  ["routing_rule_test", "ctx.agent.select({selection,stepKind}) or legacy {selector,role,backend,model,reasoningEffort,serviceTier,stepKind}"],
   ["handoff_task", "ctx.agent.start({task,selector,continueAfter})"],
   ["get_thread_status", "ctx.agent.status(handle)"],
   ["prompt_template_render", "ctx.prompts.render(name,vars) or {template,vars} instead of task or prompt"],

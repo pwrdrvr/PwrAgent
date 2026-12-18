@@ -46,6 +46,10 @@ export class TurnRoutingStore implements TurnRoutingStorage {
       const rule = decode(row);
       Object.freeze(rule.match);
       Object.freeze(rule.set);
+      if (rule.group) {
+        rule.group.forEach(member => Object.freeze(member));
+        Object.freeze(rule.group);
+      }
       return Object.freeze(rule);
     }));
     // An enclosing transaction may roll back and reuse its version.
@@ -97,13 +101,22 @@ export class TurnRoutingStore implements TurnRoutingStorage {
   }
 
   record(decision: TurnRouteDecision, threadId: string) {
-    if (!decision.matchedRules.length) return;
+    if (!decision.matchedRules.length && !decision.trace) return;
     const db = this.state.raw;
     db.transaction(() => {
       const result = db.prepare("INSERT INTO turn_routing_receipts (thread_id, created_at, decision) VALUES (?, ?, ?)")
         .run(threadId, Date.now(), JSON.stringify(decision));
       db.prepare("DELETE FROM turn_routing_receipts WHERE sequence <= ?").run(Number(result.lastInsertRowid) - 256);
     })();
+  }
+
+  recentSelections() {
+    const rows = this.state.raw.prepare(`
+      SELECT sequence, thread_id AS threadId, created_at AS createdAt, decision
+      FROM turn_routing_receipts WHERE json_type(decision, '$.trace') = 'object'
+      ORDER BY sequence DESC LIMIT 16
+    `).all() as { sequence: number; threadId: string; createdAt: number; decision: string }[];
+    return rows.map(row => ({ ...row, decision: JSON.parse(row.decision) as TurnRouteDecision }));
   }
 
   recent() {

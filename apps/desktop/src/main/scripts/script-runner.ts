@@ -119,6 +119,7 @@ async function executeScript(
   const scope = scriptScope(caller.project, slug);
   const cursor = new ScriptCursor(scope, store);
   const record: ScriptRunRecord = {
+    ...(caller.routes ? { routes: caller.routes } : {}),
     runId: randomUUID(), ...(caller.parentRunId ? { parentRunId: caller.parentRunId } : {}), slug, version, status: "failed", durationMs: 0,
     logs: [], toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0,
   };
