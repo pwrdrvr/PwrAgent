@@ -93,6 +93,7 @@ export function SetupForm({
 }: SetupProps) {
   const [changes, setChanges] = useState<WorkflowValues>({});
   const [preview, setPreview] = useState<WorkflowPreview>();
+  const [connectorPreview, setConnectorPreview] = useState<{ base: WorkflowPreview; result: WorkflowPreview }>();
   const [draft, setDraft] = useState<ForgeDraft>();
   const [error, setError] = useState("");
   const saved = setup.binding?.kind === "forge" ? setup.binding : undefined;
@@ -144,13 +145,20 @@ export function SetupForm({
       const result = await save({ action, revision: setup.revision, values: changes, ...trigger,
         ...(source && { legacyRevision: source.revision }) });
       if (!result) return;
-      if (action === "preview") setPreview(result);
-      else clear();
+      if (action === "preview") {
+        setPreview(result);
+        setConnectorPreview({ base: setup, result });
+      } else clear();
     } catch (e) {
       setError(e instanceof SyntaxError ? "Check the JSON inputs." : e instanceof Error ? e.message : "Check the inputs.");
     }
   };
   const currentPreview = !stale && preview?.revision === setup.revision && preview.version === setup.version ? preview : undefined;
+  // Selection and role are independent of form edits. A refreshed owner
+  // snapshot supersedes a preview even when the setup revision is unchanged.
+  const connectorSnapshot = !stale && connectorPreview?.base === setup
+    && connectorPreview.result.version === setup.version && connectorPreview.result.revision === setup.revision
+    ? connectorPreview.result : setup;
   const available = setup.availability.forge;
   const fixedInputs = Object.entries(graph?.inputs ?? {}).filter(([key]) => !workflowForgeInputType(key));
   const injected = Object.keys(graph?.inputs ?? {}).filter(key => workflowForgeInputType(key));
@@ -272,7 +280,7 @@ export function SetupForm({
       {!event ? "Choose an event to preview." : binding.scope !== "all" && !binding.projects.length
         ? "Select at least one project to preview." : "Preview the current settings and project scope before enabling."}
     </small>}
-    <WorkflowConnectors connectors={setup.connectors} unavailable={setup.connectorsUnavailable}
+    <WorkflowConnectors connectors={connectorSnapshot.connectors} unavailable={connectorSnapshot.connectorsUnavailable}
       onOpenAgent={onOpenAgent} busy={busy} dirty={dirty || !!otherDraft} />
     <details><summary>Reset setup and remove trigger</summary>
       <p>Clears saved values and stops this workflow from handling new events. Other matching workflows can still run.</p>

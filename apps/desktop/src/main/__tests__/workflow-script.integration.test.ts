@@ -280,7 +280,7 @@ it("keeps a desktop copy and an MCP-authored graph isolated across two projects 
   expect(forge).toHaveBeenCalledTimes(2);
 });
 
-it("executes a pinned script through the stdio gateway across restart and counts zero downstream calls on denial", async () => {
+async function connectorFixture(pinned = true) {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const selected: string[] = [];
   const grants = new Set(["script_sdk", "script_upsert", "script_get", "script_run", "script_runs",
@@ -314,7 +314,7 @@ it("executes a pinned script through the stdio gateway across restart and counts
   const graph: WorkflowGraph = {
     ...ref, id: ref.slug, inputs: { override: "object" },
     nodes: [
-      { id: "read", type: "script", slug, pin, args: { override: "$input.override" }, timeoutMs: 5000 },
+      { id: "read", type: "script", slug, ...(pinned ? { pin } : {}), args: { override: "$input.override" }, timeoutMs: 5000 },
       { id: "check", type: "match", path: "nodes.read.code", op: "eq", value: "B", timeoutMs: 5000 },
       { id: "denied", type: "match", path: "nodes.read.code", op: "eq", value: "CAPABILITY_DENIED", timeoutMs: 5000 },
     ],
@@ -330,7 +330,6 @@ it("executes a pinned script through the stdio gateway across restart and counts
   await call("workflow_upsert", { graph });
   const args = { ...ref, action: "read" };
   const preview = await call("workflow_setup", args);
-  expect(preview).toMatchObject({ connectors: [{ nodeIds: ["read"], grants: [{ ...grant, state: "selected" }] }] });
   const trigger = async (exit: "verified" | "refused", override = {}, viewer?: WorkflowService) => {
     const count = probe().calls().length;
     const request = { ...ref, input: { override } };
@@ -345,6 +344,55 @@ it("executes a pinned script through the stdio gateway across restart and counts
     const history = await call("script_runs", { slug });
     expect((history.result as unknown[])[0]).toMatchObject({ status: "succeeded", revision: pin.revision });
   };
+  return { probe, call, reopen, tempDir, selected, grants, target, connectionId, search, initial, grant, args, preview, trigger };
+}
+
+it("refuses an unpinned workflow even when the latest script declares the exact connector", async () => {
+  const { trigger, preview } = await connectorFixture(false);
+  expect(preview.connectors).toBeUndefined();
+  await trigger("refused");
+});
+
+it("preserves a stdio pin through approval and new-thread preference changes", async () => {
+  const { probe, connectionId, search, initial, trigger, reopen } = await connectorFixture();
+  await probe().connections.setConnectionSelectForNewThreads(connectionId, true);
+  expect((await search()).scriptSchemaRevision).toBe(initial.scriptSchemaRevision);
+  await probe().connections.setConnectionToolApproval(connectionId, "prompt");
+  await reopen();
+  expect((await search()).scriptSchemaRevision).toBe(initial.scriptSchemaRevision);
+  await trigger("verified");
+  // Keep the same tool definition, but alter the local command's arguments.
+  const { connections, stdio } = probe();
+  await connections.updateConnection({ connectionId, stdio: { ...stdio, args: [...stdio.args, "second"] } });
+  expect((await search()).scriptSchemaRevision).not.toBe(initial.scriptSchemaRevision);
+  await trigger("refused");
+});
+
+it("includes grants from nested, repeated child versions and marks incomplete inspection", async () => {
+  const { call, grant, selected, probe } = await connectorFixture();
+  const child = (id: string, slug: string) => ({ id, type: "sub_workflow", slug, version: 1, timeoutMs: 5000,
+    args: slug === "read-probe" ? { override: {} } : {} });
+  const parent = async (slug: string, first: string, other = first) => call("workflow_upsert", { graph: {
+    id: slug, slug, version: 1, inputs: {}, nodes: [child("one", first), child("two", other)],
+    edges: [{ from: "one", port: "ok", to: "two" }, { from: "two", port: "ok", exit: "done" }],
+    limits: { maxStepsPerRun: 12, maxIterations: 1 },
+  } });
+  await parent("middle", "read-probe");
+  await parent("outer", "middle");
+  const read = (slug: string) => call("workflow_setup", { slug, version: 1, action: "read" });
+  const state = (name: string) => ({ connectors: [{ nodeIds: ["read-probe@1/read"], grants: [{ ...grant, state: name }] }] });
+  expect(await read("outer")).toMatchObject(state("selected"));
+  selected.pop();
+  expect(await read("outer")).toMatchObject(state("not_selected"));
+  await parent("partial", "middle", "absent");
+  expect(await read("partial")).toMatchObject({ ...state("not_selected"), connectorsUnavailable: true });
+  expect(probe().calls()).toEqual([]);
+});
+
+it("executes a pinned script through the stdio gateway across restart and counts zero downstream calls on denial", async () => {
+  const { probe, call, reopen, tempDir, selected, grants, target, connectionId, search, initial, grant, args, preview, trigger } =
+    await connectorFixture();
+  expect(preview).toMatchObject({ connectors: [{ nodeIds: ["read"], grants: [{ ...grant, state: "selected" }] }] });
   await trigger("verified");
   const desktop = await reopen();
   const current = await search();

@@ -161,10 +161,13 @@ and its capabilities without editing the checkout.
   that last field. Pass the same three fields and `arguments` to
   `ctx.tools.call_mcp_tool`. A restricted role must allow both tool entries
   and script execution. The manifest can only narrow those permissions.
-- `script_get` reads the verified manifest. Pin the returned script revision
-  in a workflow. `workflow_setup` and the desktop Setup tab show the pinned
-  tools and Agent selection without connecting to the server. Deselecting
-  the connection revokes it for the thread. Re-selecting it still requires
+- `script_get` reads the verified manifest. Workflow connector calls require
+  an exact script revision pin. `workflow_setup` and the desktop Setup tab
+  show pinned tools and Agent selection without connecting to the server.
+  Child nodes use `slug@version/node`. Inspection marks partial results
+  when a child is missing or the search exceeds eight levels, 32 graph
+  versions or 128 pinned nodes. Deselecting the connection revokes it for
+  the thread. Re-selecting it still requires
   the same schema, role and approval. Review any changed definition, then
   publish a new script revision and update the workflow pin.
 - Start the workflow via `workflow_trigger` in a live Agent turn. Desktop
@@ -174,4 +177,6 @@ and its capabilities without editing the checkout.
   A missing or stale grant returns `CAPABILITY_DENIED` before dispatch.
   Direct unpinned legacy scripts can still supply the current session's
   `schemaRevision`. Ordinary gateway calls continue to require that value.
-  Fixture calls check declared grants without contacting a connector.
+  Fixture calls enforce the same pin requirement as `script_run` without
+  contacting a connector. Changing approval preferences or defaults for new
+  threads preserves the pin. Changing the target or tool definition does not.

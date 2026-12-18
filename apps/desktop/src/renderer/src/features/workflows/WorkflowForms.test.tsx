@@ -61,6 +61,35 @@ it("offers Agent search even on short continuation pages and refreshes the inven
   expect(refresh).toHaveBeenCalledOnce();
 });
 
+it("uses current preview grants and incomplete readback without losing a draft", async () => {
+  const connectors = (state: "selected" | "not_selected") => [{
+    nodeIds: ["load"], slug: "check", version: 1, revision: "b".repeat(64),
+    grants: [{ connectionId: "local", toolName: "read_probe", schemaRevision: "script-v1:" + "a".repeat(64), state }],
+  }];
+  const setup: WorkflowPreview = {
+    scope: "agent", revision: 1, version: 2, history: [], valid: true, missing: [],
+    schema: { size: { type: "integer", label: "Batch size" } }, values: {}, effective: {},
+    availability: { schedule: false, scriptPins: true, turn_completed: false }, connectors: connectors("selected"),
+  };
+  const save = vi.fn().mockResolvedValueOnce({ ...setup, connectors: connectors("not_selected") })
+    .mockResolvedValueOnce({ ...setup, connectors: undefined, connectorsUnavailable: true });
+  const { rerender } = render(<SetupForm setup={setup} save={save} busy={false} />);
+  const input = screen.getByLabelText("Batch size") as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "4" } });
+  const preview = screen.getByRole("button", { name: "Preview" });
+  fireEvent.click(preview);
+  expect(await screen.findByText("Not selected for Agent")).toBeTruthy();
+  fireEvent.change(input, { target: { value: "5" } });
+  expect(screen.getByText("Not selected for Agent")).toBeTruthy();
+  fireEvent.click(preview);
+  expect(await screen.findByText(/Couldn’t read all pinned scripts/)).toBeTruthy();
+  expect(screen.queryByText("Selected for Agent")).toBeNull();
+  // Selection may change without an edit to this workflow's setup.
+  rerender(<SetupForm setup={{ ...setup }} save={save} busy={false} />);
+  expect(screen.getByText("Selected for Agent")).toBeTruthy();
+  expect(input.value).toBe("5");
+});
+
 it("shows the exact saved connector pin without claiming approval or changing a setup draft", () => {
   const grant = { connectionId: "local", toolName: "read_probe", schemaRevision: "script-v1:" + "a".repeat(64) };
   const setup: WorkflowPreview = {

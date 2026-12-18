@@ -30,20 +30,20 @@ export function openProbe(root: string, selected: string[]) {
     },
   });
   const calls = path.join(root, "calls.jsonl");
+  const stdio = {
+    command: process.execPath, cwd: root, env: [],
+    args: [path.resolve(import.meta.dirname, "../../../../scripts/fixtures/workflow-connector-probe.mjs"), root],
+  };
   return {
+    connections,
+    stdio,
     gateway: new McpGatewayToolService({
       connections,
       selectedConnections: async () => selected,
       approve: async (request) => selected.includes(request.connectionId) && request.toolName === "read_probe",
     }),
     async connect() {
-      const connection = await connections.createConnection({
-        displayName: "Workflow probe",
-        stdio: {
-          command: process.execPath, cwd: root, env: [],
-          args: [path.resolve(import.meta.dirname, "../../../../scripts/fixtures/workflow-connector-probe.mjs"), root],
-        },
-      });
+      const connection = await connections.createConnection({ displayName: "Workflow probe", stdio });
       selected.push(connection.id);
       return connection.id;
     },

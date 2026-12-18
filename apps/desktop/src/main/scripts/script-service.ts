@@ -43,6 +43,10 @@ type ForgeContext = {
 
 export const forgeReads: ReadonlySet<string> = new Set([...FORGE_PR_READ_OPERATIONS, ...FORGE_READ_OPERATIONS]);
 
+function selectsRevision(args: ScriptData) {
+  return args.revision !== undefined || args.version !== undefined;
+}
+
 function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
     const values = scriptObject(stubs ?? {});
@@ -54,7 +58,9 @@ function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller
     decisionsAvailable: () => args.mockDecisions !== undefined,
     select: async () => mock(args.mockTools, "routing_rule_test"),
     tool: async (name, params) => {
-      if (!scriptDeclared(script.manifest.capabilities, name, params)) throw new ScriptToolError("CAPABILITY_DENIED");
+      if (!scriptDeclared(script.manifest.capabilities, name, params, selectsRevision(args))) {
+        throw new ScriptToolError("CAPABILITY_DENIED");
+      }
       return mock(args.mockTools, name);
     },
     decision: async (spec) => mock(args.mockDecisions, String(spec.decisionId ?? "classify")),
@@ -121,17 +127,14 @@ export class ScriptService {
       }
       case "script_run":
         return this.execute(this.registry.get(args.slug, root, args, access, true), project, context,
-          scriptObject(args.input ?? {}), context.signal, { pinned: args.revision !== undefined || args.version !== undefined });
+          scriptObject(args.input ?? {}), context.signal, { pinned: selectsRevision(args) });
       default:
         return manageScript(this.registry, operation, args, root, access);
     }
   };
 
   async connectors(actor: Actor, nodes: WorkflowNode[], selection: () => Promise<string[]>): Promise<WorkflowConnector[]> {
-    if (!nodes.some(node => {
-      const action = node.type === "foreach" ? node.action : node;
-      return action.type === "script" && action.pin;
-    })) return [];
+    if (!nodes.length) return [];
     const location = await this.location(actor, "script_get").catch(() => undefined);
     return pinnedConnectors(nodes, (slug, pin) => {
       if (!location) return undefined;
@@ -166,7 +169,9 @@ export class ScriptService {
     if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
       input = { ...input, feedbackRevision: forge.feedbackRevision };
     }
-    const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge, reportSpend });
+    const result = await this.execute(script, project, actor, input, signal, {
+      workflow: true, pinned: !!pin?.revision, forge, reportSpend,
+    });
     if (!result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
     }
@@ -229,8 +234,8 @@ export class ScriptService {
       return { backend, model, reasoningEffort, serviceTier };
     };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
-      if (name === "call_mcp_tool" && (workflow || pinned)
-        && !script.manifest.capabilities.connectorGrants?.length) {
+      if (name === "call_mcp_tool" && ((workflow && !pinned)
+        || !scriptDeclared(script.manifest.capabilities, name, args, pinned))) {
         throw new ScriptToolError("CAPABILITY_DENIED");
       }
       if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {

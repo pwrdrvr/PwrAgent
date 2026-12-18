@@ -18,7 +18,7 @@ export function WorkflowConnectors({ connectors = [], unavailable, onOpenAgent, 
   const visible = connectors.filter(row => !row.unavailable);
   return <section className="wf-connectors">
     <h4>Connector access</h4>
-    {(unavailable || visible.length !== connectors.length) && <p>Couldn’t read all pinned scripts. Check the pins and the Agent’s read access.</p>}
+    {(unavailable || visible.length !== connectors.length) && <p>Couldn’t read all pinned scripts or child workflows. Check the pins and the Agent’s read access.</p>}
     {!!visible.length && <>
       <p>Connector calls require a live Agent turn. Automatic runs and desktop runs can’t call these tools.
         The gateway checks the current role, selection, approval and tool definition on every call.</p>

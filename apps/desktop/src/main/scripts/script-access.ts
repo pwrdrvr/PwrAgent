@@ -41,7 +41,7 @@ export function scriptGatewayAvailable(connectionIds: readonly string[], role?: 
   return false;
 }
 
-export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData) {
+export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData, pinnedScript = false) {
   if (name === "decisions_invoke") return capabilities.decisions === true;
   if (!scriptOperationSupported(name) || !capabilities.tools?.includes(name)) return false;
   if (name !== "call_mcp_tool") return true;
@@ -50,7 +50,7 @@ export function scriptDeclared(capabilities: ScriptCapabilities, name: string, a
   // Older direct scripts can present a live session revision. Never let one
   // opt into a durable pin just by supplying it as an argument.
   const pinned = typeof args.schemaRevision === "string" && SCRIPT_SCHEMA_REVISION_PATTERN.test(args.schemaRevision);
-  if (capabilities.connectorGrants === undefined) return !pinned;
+  if (capabilities.connectorGrants === undefined) return !pinnedScript && !pinned;
   return pinned && capabilities.connectorGrants.some(entry => entry.connectionId === args.connectionId
     && entry.toolName === args.toolName && entry.schemaRevision === args.schemaRevision);
 }

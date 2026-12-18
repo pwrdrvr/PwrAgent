@@ -1,6 +1,8 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { defineScript } from "@pwragent/owner-core/script-registry";
+import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { connectorNodes } from "../workflows/workflow-setup";
 import { pinnedConnectors } from "../scripts/script-connectors";
 import { scriptRequestAllowed } from "../scripts/script-access";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
@@ -74,6 +76,40 @@ it("rechecks authority after the last selection await and dispatches only the li
     expect(sent).toEqual(await result ? [false] : []);
     expect(lists).toBe(1);
   }), { numRuns: dstRunCount(20) });
+});
+
+it("bounds Setup reads by unique graph version, depth and total pins", () => {
+  const child = (version: number, i: number) => ({
+    id: "child" + i, type: "sub_workflow" as const, slug: "nested", version, timeoutMs: 1000,
+  });
+  const graph = (nodes: WorkflowGraph["nodes"], slug = "root", version = 1): WorkflowGraph => ({
+    id: slug, slug, version, inputs: {}, nodes, edges: [], limits: { maxIterations: 1, maxStepsPerRun: 128 },
+  });
+  for (const size of [32, 64, 128]) {
+    const reads: number[] = [];
+    const root = graph(Array.from({ length: size }, (_, i) => child(i % 4 + 1, i)));
+    const result = connectorNodes(root, (slug, version) => {
+      reads.push(version);
+      return graph([child(version, 0)], slug, version);
+    });
+    expect(reads).toEqual([1, 2, 3, 4]);
+    expect(result).toEqual({ nodes: [], incomplete: false });
+  }
+  let reads = 0;
+  const wide = graph(Array.from({ length: 128 }, (_, i) => child(i + 1, i)));
+  expect(connectorNodes(wide, () => { reads++; throw new Error("missing child"); }).incomplete).toBe(true);
+  expect(reads).toBe(31);
+  reads = 0;
+  expect(connectorNodes(graph([child(1, 0)]), (slug, version) => {
+    reads++;
+    return graph([child(version + 1, 0)], slug, version);
+  }).incomplete).toBe(true);
+  expect(reads).toBe(7);
+  const many = connectorNodes(wide, (slug, version) => graph(Array.from({ length: 64 }, (_, i) => ({
+    id: "load" + i, timeoutMs: 1000, type: "script", slug: "load", pin: { revision: "a".repeat(64) },
+  })), slug, version));
+  expect(many.nodes).toHaveLength(128);
+  expect(many.incomplete).toBe(true);
 });
 
 it("reads each distinct script once and the selection once across repeated script and foreach nodes", async () => {

@@ -90,6 +90,41 @@ function bindingOf(raw: unknown, graph: WorkflowGraph): WorkflowBinding {
   return { kind: b.kind, enabled: b.enabled, input, schedule };
 }
 
+/** Inspect the shortest path to each pinned graph once. Limit synchronous
+ * reads even if a small graph references many other large graphs. */
+export function connectorNodes(root: WorkflowGraph, load: (slug: string, version: number) => WorkflowGraph) {
+  const nodes: WorkflowGraph["nodes"] = [];
+  const pending = [{ graph: root, depth: 1 }];
+  const seen = new Set([root.slug + "@" + root.version]);
+  let incomplete = false;
+  for (const { graph, depth } of pending) {
+    for (const node of graph.nodes) {
+      if (node.type === "sub_workflow") {
+        const key = node.slug + "@" + node.version;
+        if (seen.has(key)) continue;
+        // The engine admits eight frames. Bound a Setup read to 32 graph
+        // definitions (including failures) and one graph's worth of pins.
+        if (depth >= 8 || seen.size >= 32) {
+          incomplete = true;
+          continue;
+        }
+        seen.add(key);
+        try {
+          pending.push({ graph: load(node.slug, node.version), depth: depth + 1 });
+        } catch {
+          incomplete = true;
+        }
+        continue;
+      }
+      const action = node.type === "foreach" ? node.action : node;
+      if (action.type !== "script" || !action.pin) continue;
+      if (nodes.length >= 128) return { nodes, incomplete: true };
+      nodes.push(graph === root ? node : { ...node, id: graph.slug + "@" + graph.version + "/" + node.id });
+    }
+  }
+  return { nodes, incomplete };
+}
+
 export function configureWorkflow(
   store: WorkflowGraphStore, actor: WorkflowActor, args: WorkflowData,
   availability: WorkflowPreview["availability"], changed: () => void,

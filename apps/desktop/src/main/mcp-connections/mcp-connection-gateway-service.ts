@@ -1,7 +1,7 @@
 import { resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 import { externalLinks as shell } from "../owner-host";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
@@ -6227,9 +6227,12 @@ export class McpConnectionGatewayService {
     const scope = this.gatewaySelectionScope(grant);
     const owner = scope.delegation?.selectionOwner ?? scope;
     const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
-    // Preserve the authorization/session fence below. Only this independent
-    // definition fingerprint survives a clean restart of the same connection.
-    const scriptIdentity = JSON.stringify([connection.id, connection.kind, connection.createdAt, connection.updatedAt]);
+    // Pin the configured target. Selection, approval and session changes
+    // are checked live and don't change which tool the author reviewed.
+    const scriptIdentity = createHash("sha256").update(JSON.stringify([
+      connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
+      connection.stdio, connection.github, connection.headers, connection.oauthClient,
+    ])).digest("hex");
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
     const cursors = new Set<string>();

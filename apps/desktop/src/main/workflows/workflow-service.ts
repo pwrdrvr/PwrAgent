@@ -7,7 +7,7 @@ import type { WorkflowForgeContext } from "@pwragent/owner-core/workflow-graph-e
 import type { WorkflowDesktopRequest, WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { WorkflowDelivery } from "../storage/desktop-workflow-graph-storage";
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
-import { checkWorkflowData, configureWorkflow, redactWorkflowData } from "./workflow-setup";
+import { checkWorkflowData, configureWorkflow, connectorNodes, redactWorkflowData } from "./workflow-setup";
 import { AUTOMATION_EVALUATION_RETRY_MS } from "../automations/automation-scheduler";
 import { DEFAULT_MERGE_CONFLICT_WORKFLOW, type MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
 import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
@@ -318,9 +318,12 @@ export class WorkflowService {
         }
         if (!this.pinsAvailable) return preview;
         try {
-          const connectors = await this.scripts.connectors(actor, graph.nodes,
+          const { nodes, incomplete } = connectorNodes(graph, (slug, childVersion) => this.store.get(slug, childVersion));
+          const connectors = await this.scripts.connectors(actor, nodes,
             async () => (await this.host.readThreadMcpConnections(actor)).connectionIds);
-          return connectors.length ? { ...preview, connectors } : preview;
+          if (connectors.length) preview.connectors = connectors;
+          if (incomplete) preview.connectorsUnavailable = true;
+          return preview;
         } catch {
           // A setup edit may already be committed. Keep its receipt intact.
           return { ...preview, connectorsUnavailable: true };
