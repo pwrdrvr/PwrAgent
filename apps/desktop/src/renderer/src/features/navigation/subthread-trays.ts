@@ -1,5 +1,5 @@
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { sortSubthreadSummaries } from "@pwragent/shared/subthreads";
+import { compareUnrankedSubthreads, sortSubthreadSummaries } from "@pwragent/shared/subthreads";
 import { threadSummaryIdentityKey, threadSupportsFederationCapability } from "../../lib/federated-thread-events";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 
@@ -277,6 +277,6 @@ function sortTrayChildren(
     if (leftRank !== undefined || rightRank !== undefined) {
       return (leftRank ?? Number.MAX_SAFE_INTEGER) - (rightRank ?? Number.MAX_SAFE_INTEGER);
     }
-    return (right.createdAt ?? 0) - (left.createdAt ?? 0);
+    return compareUnrankedSubthreads(left, right);
   });
 }

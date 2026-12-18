@@ -40,6 +40,10 @@ export function comparePinnedThreads<T extends PinSortableThread>(
 
   // A tie can survive a migration or a mount from another owner. Activity
   // must never reorder pins; use the stable thread identity to break the tie.
+  return compareThreadIdentity(left, right);
+}
+
+export function compareThreadIdentity(left: PinSortableThread, right: PinSortableThread): number {
   const leftTarget = left.federation?.ref.target;
   const rightTarget = right.federation?.ref.target;
   return left.id.localeCompare(right.id)

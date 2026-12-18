@@ -209,20 +209,35 @@ it("keeps a cross-project audit and its fixes in their own directory", () => {
   expect(project(index, { kind: "children", parent: root }).entries.map(({ row }) => row.id)).toEqual(["thread-1"]);
 });
 
+it.each([undefined, 123])("preserves sibling positions across inventory refreshes with tied creation time %s", (createdAt) => {
+  const index = inventory([0, 0, 0], [-1, 0, 0]);
+  for (const child of index.threads.slice(1)) child.createdAt = createdAt;
+  const parent = { backend: "codex" as const, threadId: "thread-0" };
+  const page = project(index, { kind: "children", parent, directoryKey: "directory:/project-0" });
+  const refreshed = { ...index, threads: [...index.threads].reverse() };
+  expect(page.entries).toHaveLength(2);
+  for (const [position, { row }] of page.entries.entries()) {
+    const selected = project(refreshed, { kind: "exact", identities: [{ backend: row.source, threadId: row.id }] });
+    expect(selected.entries[0]?.siblingOrder).toBe(position);
+  }
+});
+
 // The native owner's complete child query is the ordering oracle. Exact
 // metadata batches must retain that order even when most siblings are absent.
 it("gives exact owner rows their position in the native parent's complete child order", () => {
   fc.assert(fc.property(fc.uniqueArray(fc.integer(), { minLength: 2, maxLength: 32 }), (permutation) => {
     const index = inventory(Array(permutation.length + 1).fill(0), [-1, ...permutation.map(() => 0)]);
     const parent = index.threads[0]!;
-    index.threads.slice(1).forEach((thread, position) => { thread.createdAt = position; });
+    index.threads.slice(1).forEach((thread, position) => { thread.createdAt = position % 3; });
     parent.subthreadOrder = permutation.map((value, position) => ({ value, id: index.threads[position + 1]!.id }))
       .sort((a, b) => a.value - b.value).filter((_, position) => position % 3 !== 0).map(({ id }) => id);
     const oracle = project(index, { kind: "children", parent: { backend: "codex", threadId: parent.id } });
+    const refreshed = { ...index, threads: [parent, ...permutation.map((value, position) =>
+      ({ value, thread: index.threads[position + 1]! })).sort((a, b) => a.value - b.value).map(({ thread }) => thread)] };
     for (let offset = 1; offset < index.threads.length; offset += 3) {
       const query = { kind: "exact" as const, identities: index.threads.slice(offset, offset + 3)
         .map((thread) => ({ backend: thread.source, threadId: thread.id })) };
-      const owner = projectNavigationQuery({ index, request: { protocol: 2, inventory: "owner", consumer: "main-sidebar", query } });
+      const owner = projectNavigationQuery({ index: refreshed, request: { protocol: 2, inventory: "owner", consumer: "main-sidebar", query } });
       for (const entry of owner.entries) {
         expect(entry.siblingOrder).toBe(oracle.entries.findIndex(({ row }) => row.id === entry.row.id));
       }
