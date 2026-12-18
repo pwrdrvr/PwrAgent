@@ -11,9 +11,11 @@ const SECRET = "gw_live_fixture_value_0001";
 
 class MockChild extends EventEmitter {
   readonly writes: string[] = [];
+  readonly firstWrite = Promise.withResolvers<void>();
   readonly stdin = new Writable({
     write: (chunk, _encoding, callback) => {
       this.writes.push(chunk.toString());
+      this.firstWrite.resolve();
       callback();
     },
   });
@@ -81,7 +83,8 @@ describe("ACP Settings environment", () => {
       },
     });
     void transport.request("initialize").catch(() => {});
-    await vi.waitFor(() => expect(child.writes).toHaveLength(1));
+    await child.firstWrite.promise;
+    expect(child.writes).toHaveLength(1);
     expect(calls[0]?.[2].env).toMatchObject({
       ACP_TEST: "1",
       OPENAI_BASE_URL: "https://llm.corp.example/v1",
@@ -91,22 +94,52 @@ describe("ACP Settings environment", () => {
     await transport.close();
   });
 
-  it("masks the vault value in an exited agent's stderr", async () => {
+  async function exitWithDiagnostic(text: string, delivery: "bytes" | "single" = "bytes") {
     const child = new MockChild();
+    const resolved = (await overlay())!;
+    const redact = vi.spyOn(resolved, "redact");
     const transport = new AcpStdioJsonRpcTransport({
       launchDescriptor: descriptor(),
       baseEnv: { PATH: "/usr/bin" },
-      resolveProviderEnvOverlay: overlay,
+      resolveProviderEnvOverlay: async () => resolved,
       spawn: () => child,
     });
     const request = transport.request("initialize");
-    await vi.waitFor(() => expect(child.writes).toHaveLength(1));
-    const reason = writeDiagnostic(child.stderr, `401 Unauthorized: é雪🚧 https://user:pass@example.org key ${SECRET}`);
+    await child.firstWrite.promise;
+    expect(child.writes).toHaveLength(1);
+    if (delivery === "single") child.stderr.write(Buffer.from(text));
+    const reason = delivery === "single" ? text : writeDiagnostic(child.stderr, text);
     child.exitCode = 1;
     child.emit("close", 1, null);
     const error = await request.then(() => undefined, (failure: unknown) => failure);
-    expect(String(error)).toContain(reason.replace("user:pass", "***").replace(SECRET, "[redacted]"));
-    expect(String(error)).not.toContain("user:pass");
-    expect(String(error)).not.toContain(SECRET);
+    await transport.close();
+    return {
+      reason,
+      message: String(error),
+      scanned: redact.mock.calls.reduce((total, [input]) => total + input.length, 0),
+    };
+  }
+
+  it("masks the vault value and URL without rescanning each new stderr prefix", async () => {
+    const { reason, message, scanned } = await exitWithDiagnostic(
+      `401 Unauthorized: é雪🚧 https://user:pass@example.org key ${SECRET}`,
+    );
+    expect(message).toContain(reason.replace("user:pass", "***").replace(SECRET, "[redacted]"));
+    expect(message).not.toContain("user:pass");
+    expect(message).not.toContain(SECRET);
+    expect(scanned).toBeLessThanOrEqual(2 * reason.length);
+  });
+
+  it("masks the displayed text when terminal colors split a vault value", async () => {
+    const { message } = await exitWithDiagnostic(`denied: ${SECRET.slice(0, 6)}\x1b[0m${SECRET.slice(6)}`);
+    expect(message).toContain("denied: [redacted]");
+    expect(message).not.toContain(SECRET);
+  });
+
+  it("withholds a clipped vault value but keeps the next complete diagnostic", async () => {
+    const detail = "x".repeat(3980);
+    const { message } = await exitWithDiagnostic(`${SECRET}\n${detail}`, "single");
+    expect(message).toContain(detail);
+    expect(message).not.toContain(SECRET.slice(-10));
   });
 });
