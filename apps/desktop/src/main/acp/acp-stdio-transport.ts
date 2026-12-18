@@ -779,6 +779,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           return false;
         }
       } catch (error) {
+        // Cancellation ends the whole launch. Only verification failures can fall back to a worker.
+        if (error instanceof Error && error.name === "AbortError") throw error;
         // execFile kills a timed-out child. Never include its output or command in diagnostics.
         const failure = error as { killed?: boolean; code?: string } | null;
         this.probe = failure?.killed && !failure.code ? "timeout" : "error";
