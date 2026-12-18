@@ -1449,14 +1449,19 @@ describe("McpConnectionGatewayService", () => {
         // A gh account switch can be seen first by a Settings list (once the
         // minute's answer expires), not by Reauthorize. The row's revision
         // follows the account the row shows; Reauthorize closes thread
-        // sessions whose account differs from the one they were reset for.
+        // sessions whose account differs from the one they connect with. An
+        // edit closes them too, so the next ones connect with the account
+        // GitHub answers next. `overtaken` holds a Settings list's GitHub
+        // answer while gh switches and Reauthorize reads the new account.
         type Token = "first" | "second" | "wider" | "bogus" | "none";
         type Command =
           | { kind: "gh"; token: Token }
           | { kind: "offline"; value: boolean }
           | { kind: "list" }
           | { kind: "authorize" }
-          | { kind: "authorizeTwice" };
+          | { kind: "authorizeTwice" }
+          | { kind: "edit" }
+          | { kind: "overtaken"; token: Token };
         type Scenario = [ttlMs: number, commands: Command[]];
         const accounts: Record<string, { login: string; scopes: string }> = {
           gho_model_first: { login: "octo-first", scopes: "repo, read:org" },
@@ -1477,7 +1482,13 @@ describe("McpConnectionGatewayService", () => {
         async function replay([ttlMs, commands]: Scenario): Promise<void> {
           let token: Token = "first";
           let offline = false;
+          let holdNext = false;
+          let release: (() => void) | undefined;
           const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+            if (holdNext) {
+              holdNext = false;
+              await new Promise<void>((resolve) => { release = resolve; });
+            }
             if (offline) throw new TypeError("fetch failed");
             const url = new URL(String(input));
             if (url.href !== "https://api.github.com/user") throw new Error(`unexpected request to ${url.href}`);
@@ -1507,8 +1518,12 @@ describe("McpConnectionGatewayService", () => {
             github: { account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: false },
           });
           let shown = identity(created.githubAccount);
-          let sessions = shown;
+          // Unknown after an edit closed the sessions, until GitHub answers.
+          let sessions: string | undefined = shown;
+          let widerToolsets = false;
           let lastRevision = created.discovery?.revision;
+          const settledRevision = async () =>
+            (await service.listConnections()).find((row) => row.id === created.id)?.discovery?.revision;
           expect(shown).toBe(identity({ state: "ready", login: "octo-first", scopes: ["repo", "read:org"] }));
 
           for (const [step, command] of commands.entries()) {
@@ -1521,32 +1536,90 @@ describe("McpConnectionGatewayService", () => {
               continue;
             }
             const closedBefore = closes.mock.calls.length;
+            if (command.kind === "edit") {
+              widerToolsets = !widerToolsets;
+              const status = await service.updateConnection({
+                connectionId: created.id,
+                github: {
+                  account: "gh_cli",
+                  server: "hosted",
+                  toolsets: widerToolsets ? ["repos", "issues"] : ["repos"],
+                  readOnly: false,
+                  skills: false,
+                },
+              });
+              const account = status.githubAccount;
+              const reachable = account !== undefined && account.state !== "unreachable";
+              const revision = await settledRevision();
+              expect({
+                step,
+                command: command.kind,
+                closes: closes.mock.calls.length - closedBefore,
+                revisionMoved: revision !== lastRevision,
+              }).toEqual({ step, command: command.kind, closes: 1, revisionMoved: true });
+              if (reachable) shown = identity(account);
+              sessions = reachable ? shown : undefined;
+              lastRevision = revision;
+              continue;
+            }
+            let held: Promise<Awaited<ReturnType<typeof service.listConnections>>> | undefined;
+            let listMoved = false;
+            if (command.kind === "overtaken") {
+              // Hold the list's GitHub answer, if it asks, under the old gh.
+              holdNext = true;
+              let listed = false;
+              held = service.listConnections().finally(() => { listed = true; });
+              for (let attempt = 0; attempt < 200 && !release && !listed; attempt++) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
+              holdNext = false;
+              if (!release) {
+                // A cached or signed-out answer asks GitHub nothing, so
+                // nothing was held: the list is an ordinary read.
+                const listed = (await held).find((row) => row.id === created.id)?.githubAccount;
+                held = undefined;
+                if (listed && listed.state !== "unreachable") {
+                  listMoved = identity(listed) !== shown;
+                  shown = identity(listed);
+                  sessions ??= shown;
+                }
+              }
+              token = command.token;
+            }
             const statuses = command.kind === "list"
               ? (await service.listConnections()).filter((status) => status.id === created.id)
-              : command.kind === "authorize"
-                ? [await service.authorizeConnection(created.id)]
-                : await Promise.all([service.authorizeConnection(created.id), service.authorizeConnection(created.id)]);
+              : command.kind === "authorizeTwice"
+                ? await Promise.all([service.authorizeConnection(created.id), service.authorizeConnection(created.id)])
+                : [await service.authorizeConnection(created.id)];
             const status = statuses.at(-1)!;
             const account = status.githubAccount;
             const reachable = account !== undefined && account.state !== "unreachable";
             const seen = reachable ? identity(account) : shown;
             const rowChanged = seen !== shown;
+            if (reachable) sessions ??= seen;
             const closed = command.kind !== "list" && reachable && seen !== sessions;
-            const settledRevision = (await service.listConnections()).find((row) => row.id === created.id)?.discovery?.revision;
+            const revision = await settledRevision();
             expect({
               step,
               command: command.kind,
               closes: closes.mock.calls.length - closedBefore,
-              revisionMoved: settledRevision !== lastRevision,
+              revisionMoved: revision !== lastRevision,
             }).toEqual({
               step,
               command: command.kind,
               closes: closed ? 1 : 0,
-              revisionMoved: rowChanged || closed,
+              revisionMoved: rowChanged || closed || listMoved,
             });
+            if (held) {
+              // The held answer is older than Reauthorize's and moves nothing.
+              release?.();
+              release = undefined;
+              await held;
+              expect({ step, afterHeldList: await settledRevision() }).toEqual({ step, afterHeldList: revision });
+            }
             shown = seen;
             if (closed) sessions = seen;
-            lastRevision = settledRevision;
+            lastRevision = revision;
           }
         }
 
@@ -1556,6 +1629,8 @@ describe("McpConnectionGatewayService", () => {
           fc.constant({ kind: "list" as const }),
           fc.constant({ kind: "authorize" as const }),
           fc.constant({ kind: "authorizeTwice" as const }),
+          fc.constant({ kind: "edit" as const }),
+          fc.record({ kind: fc.constant("overtaken" as const), token: fc.constantFrom<Token>("first", "second", "wider", "bogus", "none") }),
         );
         const scenario: fc.Arbitrary<Scenario> = fc.tuple(
           fc.constantFrom(0, 60_000),
@@ -1589,6 +1664,20 @@ describe("McpConnectionGatewayService", () => {
         // the threads' sessions.
         it("closes the sessions once when two reauthorizations find a rejected token", async () => {
           await replay([0, [{ kind: "gh", token: "bogus" }, { kind: "authorizeTwice" }]]);
+        });
+
+        // A Settings list read the old account and answered after Reauthorize
+        // read the new one. Its stale answer settled the row back, so the
+        // revision moved twice and the tools were dropped for nothing.
+        it("keeps the revision when a list's older answer lands after Reauthorize", async () => {
+          await replay([0, [{ kind: "overtaken", token: "second" }]]);
+        });
+
+        // An edit closed the sessions after gh switched; the next ones
+        // connected as the new account. Reauthorize still compared with the
+        // account from before the edit and closed them again.
+        it("leaves sessions an edit reopened under the new account to Reauthorize", async () => {
+          await replay([0, [{ kind: "gh", token: "second" }, { kind: "edit" }, { kind: "authorize" }]]);
         });
 
         it("agrees with the account model across reads", async () => {

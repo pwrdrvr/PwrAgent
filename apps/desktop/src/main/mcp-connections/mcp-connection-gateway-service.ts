@@ -894,13 +894,15 @@ export class McpConnectionGatewayService {
   /**
    * Per GitHub row, for one account configuration (`key`): the account its
    * tools and revision were last read under (`row`), and the one its thread
-   * sessions were last reset for (`sessions`). Only answers from GitHub land
-   * here: an unreachable one says nothing about the account.
+   * sessions connect with (`sessions`). Closing the sessions clears
+   * `sessions`: the next ones connect with whatever account GitHub answers
+   * next. Only answers from GitHub land here: an unreachable one says
+   * nothing about the account.
    */
   private readonly githubSettledAccounts = new Map<string, {
     key: string;
     row: GithubMcpAccountCheck;
-    sessions: GithubMcpAccountCheck;
+    sessions?: GithubMcpAccountCheck;
   }>();
   /** Live local command processes, per connection, on this machine. */
   private readonly stdioProcessCounts = new Map<string, number>();
@@ -2039,9 +2041,10 @@ export class McpConnectionGatewayService {
       // row's revision when the account or its grant changed. A thread's
       // open session connected with the account it was last reset for, so
       // it closes when that one differs, as it does when a connection's
-      // headers or secrets change. With no earlier answer to compare, the
-      // change cannot be ruled out. An unreachable GitHub says nothing about
-      // the account, so it changes nothing.
+      // headers or secrets change. Sessions an edit already closed connect
+      // with the account this read finds. With no earlier answer to compare,
+      // the change cannot be ruled out. An unreachable GitHub says nothing
+      // about the account, so it changes nothing.
       const key = githubAccountCacheKey(connection.github!);
       const before = this.githubSettledAccounts.get(connection.id);
       const compared = before?.key === key;
@@ -2052,10 +2055,11 @@ export class McpConnectionGatewayService {
       if (!current || current.state === "unreachable" || !settled || settled.key !== key) {
         return this.announced(status);
       }
-      if (compared && sameGithubMcpAccount(settled.sessions, current)) return this.announced(status);
-      settled.sessions = current;
+      if (compared && settled.sessions && sameGithubMcpAccount(settled.sessions, current)) {
+        return this.announced(status);
+      }
       // Closing also drops the tools and moves the revision.
-      await this.closeConnectionSessions(connection.id);
+      await this.closeConnectionSessions(connection.id, false, current);
       return this.announced({ ...status, discovery: this.discoveryStatus(connection.id) });
     }
     if (isPwrSuiteRelayKind(connection.kind)) {
@@ -4269,13 +4273,18 @@ export class McpConnectionGatewayService {
       this.githubAccounts.forget(connection.id);
       account = undefined;
     }
+    // A read that a newer answer overtook, such as a Reauthorize's, shows
+    // its caller what it found but must not settle the row back to it.
+    const version = this.githubAccounts.version(connection.id);
     if (!account && cachedOnly) {
       void this.githubAccounts.read(connection.id, cacheKey, read)
         .then(() => this.announceChanged([connection.id]), () => undefined);
     } else if (!account) {
       account = await this.githubAccounts.read(connection.id, cacheKey, read);
     }
-    if (account) this.settleGithubAccount(connection.id, cacheKey, account);
+    if (account && this.githubAccounts.version(connection.id) === version) {
+      this.settleGithubAccount(connection.id, cacheKey, account);
+    }
     let githubSetupProblem: "server_missing" | "needs_local_server" | undefined;
     let setupDetail: string | undefined;
     if (github.server === "hosted" && !githubMcpHostedUrl(host)) {
@@ -4324,6 +4333,7 @@ export class McpConnectionGatewayService {
       this.githubSettledAccounts.set(connectionId, { key, row: account, sessions: account });
       return;
     }
+    settled.sessions ??= account;
     if (sameGithubMcpAccount(settled.row, account)) return;
     settled.row = account;
     this.evictConnectionToolInventory(connectionId);
@@ -5491,9 +5501,20 @@ export class McpConnectionGatewayService {
     ]);
   }
 
-  private async closeConnectionSessions(connectionId: string, preserveBridge = false): Promise<void> {
+  /**
+   * `githubSessions` is the GitHub account the next sessions connect with,
+   * when the caller just read it; otherwise the next answer from GitHub
+   * records it.
+   */
+  private async closeConnectionSessions(
+    connectionId: string,
+    preserveBridge = false,
+    githubSessions?: GithubMcpAccountCheck,
+  ): Promise<void> {
     // Invalidate before awaiting close, including sessions still opening.
     this.invalidateConnectionTools(connectionId);
+    const settled = this.githubSettledAccounts.get(connectionId);
+    if (settled) settled.sessions = githubSessions;
     await Promise.all([
       ...[...this.grants.entries()]
         .filter(([, grant]) => grant.connectionId === connectionId)

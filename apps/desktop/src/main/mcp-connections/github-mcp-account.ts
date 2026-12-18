@@ -257,6 +257,14 @@ export class GithubMcpAccountStatusCache {
     return next;
   }
 
+  /**
+   * Moves whenever an answer is recorded or dropped. A caller that saw the
+   * same version before and after its read knows no newer answer overtook it.
+   */
+  version(connectionId: string): number {
+    return this.generation(connectionId);
+  }
+
   cached(connectionId: string, key: string): GithubMcpAccountCheck | undefined {
     const entry = this.entries.get(connectionId);
     if (!entry || entry.key !== key) return undefined;
