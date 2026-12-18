@@ -2,7 +2,8 @@ import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
-  allFactoryWorkflows, BUILTIN_PR_EARLY_WORKFLOW_ID, factoryOpenPrAuthority, normalizeWorkflowSteps,
+  allFactoryWorkflows, BUILTIN_PR_EARLY_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS,
+  factoryOpenPrAuthority, normalizeWorkflowSteps,
   resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, resolvePromptSnippet,
   type FactoryProjectAutomation, type FactoryProjectSetupRequest, type FactoryProjectSetupSnapshot,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
@@ -16,7 +17,15 @@ type Setup = FactoryProjectSetupSnapshot;
 type Assignment = FactoryProjectWorkflowAssignment;
 type Plan = Setup["plan"];
 
+export interface FactorySetupOrigin {
+  host: string;
+  owner: string;
+  repo: string;
+}
+
 export interface FactorySetupEnvironment {
+  repositoryKey?: string;
+  decisionRevision?(model?: string): string | undefined;
   owner: Setup["owner"];
   ownership: Setup["ownership"];
   localThreadRefs: string[];
@@ -26,9 +35,11 @@ export interface FactorySetupEnvironment {
 }
 
 export interface FactorySetupOwnerPorts {
-  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
-  environment(projectKey: string): Promise<FactorySetupEnvironment>;
-  saveAssignment(key: string, assignment: Assignment, revision: string, operatorTracking?: boolean): Promise<FactoryWorkflowLibrarySnapshot>;
+  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy & { origin?: FactorySetupOrigin }>;
+  environment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment>;
+  saveAssignment(
+    key: string, assignment: Assignment, revision: string, operatorTracking?: boolean, decisionRevision?: string,
+  ): Promise<FactoryWorkflowLibrarySnapshot>;
 }
 
 /** No probe, credentials, provider fallback, or machine-specific account data on the wire. */
@@ -72,7 +83,7 @@ export function factoryModelPlan(
 }
 
 export function setupRevision(key: string, env: FactorySetupEnvironment, { policy }: ParsedFactoryPolicy) {
-  return setupDigest([factorySettingsRevision(env.config, key), env.owner.instanceId, env.localOnly,
+  return setupDigest([factorySettingsRevision(env.config, key), env.owner.instanceId, env.localOnly, env.repositoryKey,
     policy.source, policy.workflow, policy.autopilot]);
 }
 
@@ -98,7 +109,7 @@ function applyAttestation(
 
 export function projectSetupSnapshot(
   projectKey: string, env: FactorySetupEnvironment, parsed: ParsedFactoryPolicy,
-  proposed?: { assignment: Assignment; tracked: boolean; reattestCosts?: boolean },
+  proposed?: { assignment: Assignment; tracked: boolean; reattestCosts?: boolean; preserveAutomation?: boolean },
 ): Setup {
   const { config, owner, ownership, localThreadRefs, localOnly } = env;
   const { policy } = parsed;
@@ -107,13 +118,17 @@ export function projectSetupSnapshot(
   const tracked = proposed?.tracked ?? isFactoryProjectTracked(projectKey, config);
   const selected = proposed?.assignment ?? current ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };
   const plan = env.modelPlan(resolveFactoryProjectAutomation(selected).models);
-  const assignment = proposed ? applyAttestation(current, selected, plan, proposed.reattestCosts === true) : selected;
+  // An Agent editing only the workflow cannot erase approvals during a temporary discovery outage.
+  // Runtime eligibility is still checked against the current model plan below.
+  const assignment = proposed?.preserveAutomation
+    ? { ...selected, ...(current?.attestedPlanDigest ? { attestedPlanDigest: current.attestedPlanDigest } : {}) }
+    : proposed ? applyAttestation(current, selected, plan, proposed.reattestCosts === true) : selected;
   const effective = proposed ? { ...library, assignments: { ...library.assignments, [projectKey]: assignment } } : library;
   const workflow = resolveEffectiveProjectWorkflow(projectKey, effective, policy.workflow, localOnly);
   const profileWorkflow = resolveEffectiveProjectWorkflow(projectKey, effective, undefined, localOnly);
   const localPolicy = config.projectPolicies?.[projectKey];
   const automation = { ...resolveFactoryProjectAutomation(assignment) };
-  if (localPolicy?.dailySpendUsd !== undefined) automation.spendUsd = Math.min(automation.spendUsd, localPolicy.dailySpendUsd);
+  automation.spendUsd = Math.min(automation.spendUsd, policy.autopilot.dailySpendUsd, localPolicy?.dailySpendUsd ?? Infinity);
   if (plan.holds.length || assignment.attestedPlanDigest !== plan.digest) {
     delete automation.jevMaxUsd;
     delete automation.turnMaxUsd;
@@ -135,12 +150,18 @@ export function projectSetupSnapshot(
     if (!hold && (step.kind === "prompt" || step.kind === "review")
       && (!automation.spendUsd || automation.turnMaxUsd === undefined)) hold = "Authorize a daily budget and confirm the per-turn maximum.";
     if (!hold && step.gate === "ask") hold = "Operator approval required.";
-    const reason = hold ?? (step.gate === "pause" ? "Run automatically, then pause." : "Automatic after required checks.");
-    const automatic = !hold;
+    const manualCommit = step.kind === "commit" && step.autoCommitIdleMin == null;
+    const reason = hold ?? (manualCommit ? "Wait for a clean commit. Auto-commit is off."
+      : step.gate === "pause" ? "Run automatically, then pause." : "Automatic after required checks.");
+    const automatic = !hold && !manualCommit;
     if (!hold && step.gate === "pause") hold = "Resume the previous step first.";
+    if (step.kind === "open_pr" && automatic) {
+      return { stepId: step.id, automatic, reason: "Requires Allow for pull requests in Settings → Git → Agent forge tools for this repository and thread." };
+    }
     return { stepId: step.id, automatic, reason };
   });
   return { projectKey, owner, ownership, tracked, eligibleThreadRefs, localPolicy, effectiveMode, assignment,
+    requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS,
     automation, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };
 }
 
@@ -148,7 +169,8 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
   const { operatorSetup } = await import("../agent-tools/factory-project-setup-validation");
   const request = operatorSetup.parse(input);
   const { projectKey } = request;
-  const [parsed, env] = await Promise.all([ports.readRegisteredPolicy(projectKey), ports.environment(projectKey)]);
+  const parsed = await ports.readRegisteredPolicy(projectKey);
+  const env = await ports.environment(projectKey, parsed.origin);
   if (!("action" in request)) return projectSetupSnapshot(projectKey, env, parsed);
   if (request.expectedRevision !== setupRevision(projectKey, env, parsed)) throw new Error("Refresh Factory setup. The policy changed.");
   const library = env.config.workflowLibrary;
@@ -166,6 +188,16 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
   if (request.reattestCosts && (request.expectedPlanDigest !== preview.plan.digest || preview.plan.holds.length)) {
     throw new Error("Preview the verified model plan again before confirming costs.");
   }
-  await ports.saveAssignment(projectKey, preview.assignment, factorySettingsRevision(env.config, projectKey), request.tracked);
-  return operatorProjectSetup(ports, { projectKey });
+  const decisionRevision = preview.assignment.attestedPlanDigest
+    ? env.decisionRevision?.(preview.assignment.automation?.models.decision)
+    : undefined;
+  const saved = await ports.saveAssignment(
+    projectKey, preview.assignment, factorySettingsRevision(env.config, projectKey), request.tracked, decisionRevision,
+  );
+  // An untrack can revoke access to the directory. Acknowledge the write from its committed result.
+  return projectSetupSnapshot(projectKey, {
+    ...env, config: {
+      ...env.config, workflowLibrary: saved, tracking: { ...env.config.tracking, [projectKey]: request.tracked },
+    },
+  }, parsed);
 }

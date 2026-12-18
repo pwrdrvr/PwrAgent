@@ -43,7 +43,7 @@ const setupStep = z.strictObject({
 const automation = z.strictObject({
   mode: z.enum(["observe", "live"]),
   paused: z.boolean(),
-  excludedThreadRefs: z.array(z.string().min(1).max(1024)).max(4096),
+  excludedThreadRefs: z.array(z.string().trim().min(1).max(1024)).max(4096),
   repairAuthority: z.enum(["ask", "auto_push"]),
   mergeAuthority: z.enum(["observe", "auto_low"]),
   spendUsd: z.number().nonnegative(),

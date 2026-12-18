@@ -72,9 +72,7 @@ import {
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { checkedPeerInventory } from "../factory/factory-setup-inventory";
-import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment } from "../factory/factory-project-setup";
-import { setupDigest } from "../settings/factory-project-automation";
-import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
+import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
@@ -4994,65 +4992,49 @@ class DesktopAppServerService {
     return { directory, origin, ...result, policy };
   }
 
-  async readFactorySetupEnvironment(projectKey: string, localOnly: boolean): Promise<FactorySetupEnvironment> {
+  async readFactorySetupEnvironment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment> {
     const store = getDesktopConfigStore();
     const identity = getExistingDesktopFederationRuntime()?.factoryLocalIdentity();
     const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
     const warnings: string[] = [];
-    const [rows, summaries] = await Promise.all([
-      this.factoryOwnershipInventory(projectKey, label, warnings).catch(() => {
+    const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
+    if (origin && !repositoryKey) warnings.push("Cannot verify the delivery repository for this project.");
+    const [rows, summaries, bindings] = await Promise.all([
+      this.factoryOwnershipInventory(projectKey, label, { warnings, repositoryKey }).catch(() => {
         warnings.push("Local ownership inventory unavailable.");
         return [];
       }),
       getDesktopBackendRegistry().listBackends().catch(() => undefined),
+      getDesktopSettingsService().readFactoryDecisionBindings().catch(() => undefined),
     ]);
     if (!identity?.instanceId || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
       warnings.push("This instance does not hold the Factory owner lease.");
     }
-    const models = store.read("models");
-    const keys = store.read("apiKeys").keys ?? [];
-    const decisions = resolveDecisionModelSettings(models.decisionModels);
+    const decision = (model?: string) => model === OPENAI_DECISIONS_MODEL ? bindings?.openai : bindings?.jev;
     return {
       owner: { instanceId: identity?.instanceId ?? "", label },
       ownership: { complete: !warnings.length, warnings },
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
-      config: store.read("factory"), localOnly,
-      modelPlan: (choices) => {
-        const openai = choices.decision === OPENAI_DECISIONS_MODEL;
-        const setting = openai ? models.openaiDecisions : models.decisionModels?.jev;
-        const key = keys.find((k) => k.id === setting?.apiKeyId && k.provider === (openai ? "openai" : "typesafe")
-          && k.allowedFeatures.includes(openai ? "openai_decisions" : "decision_jev"));
-        const enabled = openai ? models.openaiDecisions?.enabled : decisions.enabled.jev;
-        return factoryModelPlan(choices, summaries?.backends ?? [], enabled && key ? {
-          model: openai ? OPENAI_DECISIONS_MODEL : decisions.jevModel,
-          accountRevision: setupDigest([key.id, key.updatedAt, key.organizationId, key.projectId, setting]),
-        } : undefined);
-      },
+      config: store.read("factory"), localOnly: !origin, repositoryKey,
+      decisionRevision: (model) => decision(model)?.accountRevision,
+      modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
     };
   }
 
   async saveFactorySetupAssignment(
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
+    decisionRevision?: string,
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
-    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking);
+    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking, decisionRevision);
   }
 
   async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {
-    const projects = new Map<string, ReturnType<typeof this.readFactorySetupProject>>();
-    const read = (key: string) => {
-      const result = projects.get(key) ?? this.readFactorySetupProject(key);
-      projects.set(key, result);
-      return result;
-    };
     return operatorProjectSetup({
-      readRegisteredPolicy: read,
-      environment: async (key) => this.readFactorySetupEnvironment(key, !(await read(key)).origin),
-      saveAssignment: (...args) => {
-        projects.clear();
-        return this.saveFactorySetupAssignment(...args);
-      },
+      readRegisteredPolicy: (key) => this.readFactorySetupProject(key),
+      environment: (key, origin) => this.readFactorySetupEnvironment(key, origin),
+      saveAssignment: (...args) => this.saveFactorySetupAssignment(...args),
     }, request);
   }
 
@@ -5162,12 +5144,15 @@ class DesktopAppServerService {
     return this.factoryOwnershipInventory(projectKey, localHostLabel);
   }
 
-  private async factoryOwnershipInventory(projectKey: string, localHostLabel: string, warnings?: string[]) {
+  private async factoryOwnershipInventory(
+    projectKey: string, localHostLabel: string, setup?: { warnings: string[]; repositoryKey?: string },
+  ) {
+    const warnings = setup?.warnings;
     const registry = getDesktopBackendRegistry();
     const [localIndex, cachedIndex, repositoryKey] = await Promise.all([
       this.readFactoryOwnershipObservation(),
       this.readFactoryCachedPeerOwnershipObservation(),
-      this.resolveCanonicalRepositoryKeyForProject(projectKey),
+      setup ? setup.repositoryKey : this.resolveCanonicalRepositoryKeyForProject(projectKey),
     ]);
     const federation = getExistingDesktopFederationRuntime();
     const peers = federation?.connectedPeerTargets().filter((peer) =>

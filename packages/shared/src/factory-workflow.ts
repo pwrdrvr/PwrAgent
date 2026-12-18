@@ -130,7 +130,13 @@ export type FactoryProjectSetupRequest =
     tracked: boolean;
   };
 
+/** Maximum daily admissions independent of cost or subscription. */
+export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
+  threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
+} as const;
+
 export interface FactoryProjectSetupSnapshot {
+  requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
   plan: { digest: string; summaries: string[]; holds: string[] };

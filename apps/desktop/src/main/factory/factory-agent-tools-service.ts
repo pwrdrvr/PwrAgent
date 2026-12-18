@@ -61,7 +61,7 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
-import { projectSetupSnapshot, setupRevision, type FactorySetupEnvironment } from "./factory-project-setup";
+import { projectSetupSnapshot, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
 import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
 import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -117,8 +117,8 @@ export interface FactoryGithubTrackerStatus {
 }
 
 export interface FactoryProjectSetupPorts {
-  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy & { directory?: string; origin?: unknown }>;
-  environment?(projectKey: string, localOnly: boolean): Promise<FactorySetupEnvironment>;
+  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy & { directory?: string; origin?: FactorySetupOrigin }>;
+  environment?(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment>;
   authorizedAgent?(caller: PwrAgentFactoryRequest["context"]["caller"]): Promise<boolean>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
   saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment, revision: string): Promise<FactoryWorkflowLibrarySnapshot>;
@@ -152,7 +152,7 @@ export async function handleFactoryProjectSetup(
   const project = await ports.readRegisteredPolicy(projectKey);
   const { policy, warnings } = project;
   const route = "Open Factory → Project setup on the owning machine or ask an authorized full-access Agent. A coding thread cannot change setup. Only the local operator can grant authority.";
-  const environment = await ports.environment?.(projectKey, !project.origin);
+  const environment = await ports.environment?.(projectKey, project.origin);
   const authorized = await ports.authorizedAgent?.(request.context.caller) ?? false;
   if (request.operation === "read_factory_project_setup") {
     const library = ports.readLibrary();
@@ -375,7 +375,7 @@ export async function handleFactoryProjectSetup(
   const previous = library.assignments[projectKey];
   const revision = setupRevision(projectKey, environment, project);
   if ((args.expectedRevision !== undefined && args.expectedRevision !== revision)
-    || (!args.preview && args.expectedRevision === undefined && (args.automation || previous?.automation))) {
+    || (!args.preview && args.expectedRevision === undefined && args.automation)) {
     return { ok: false, error: { code: "policy_blocked", message: "Read Factory setup and supply the current expectedRevision." } };
   }
   const automation = args.automation ? { ...previous?.automation, ...args.automation } : previous?.automation;
@@ -385,7 +385,9 @@ export async function handleFactoryProjectSetup(
     ...(automation ? { automation } : {}),
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
-  const proposed = projectSetupSnapshot(projectKey, environment, project, { assignment, tracked: true });
+  const proposed = projectSetupSnapshot(projectKey, environment, project, {
+    assignment, tracked: true, preserveAutomation: !args.automation,
+  });
   if (args.preview) return { ok: true, data: { ...proposed } };
   if (raisesProjectAutomation(previous, proposed.assignment)) {
     return { ok: false, error: { code: "policy_blocked", message: route } };

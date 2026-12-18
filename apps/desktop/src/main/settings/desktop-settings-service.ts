@@ -297,6 +297,7 @@ import {
   type DesktopConfigWriteGuard,
   type DesktopSettingsConfig,
 } from "./desktop-config";
+import { factoryDecisionBinding } from "./factory-project-automation";
 import { DesktopConfigStore } from "./config-store/desktop-config-store";
 import type { ConfigUpdateResult } from "./config-store/desktop-config-store";
 import {
@@ -3217,13 +3218,29 @@ export class DesktopSettingsService {
     }
   }
 
+  async readFactoryDecisionBindings() {
+    const models = this.readModelsConfig();
+    const keys = this.readApiKeyRecords();
+    const openai = factoryDecisionBinding(true, models, keys);
+    const jev = factoryDecisionBinding(false, models, keys);
+    // Match provider precedence without resolving any secret. Neither environment nor
+    // legacy fallback has a verifiable association with the operator's named account.
+    const [openaiPresent, jevPresent] = await Promise.all([
+      openai && !readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV)
+        && this.hasBoundApiKey("openai_decisions", models.openaiDecisions?.apiKeyId),
+      jev && this.hasBoundApiKey("decision_jev", models.decisionModels?.jev?.apiKeyId),
+    ]);
+    return { openai: openaiPresent ? openai : undefined, jev: jevPresent ? jev : undefined };
+  }
+
   async saveFactoryProjectSetup(
     projectWorkflow: NonNullable<NonNullable<DesktopSettingsConfigPatch["factory"]>["projectWorkflow"]>,
     expectedFactoryRevision: string,
     operatorTracking?: boolean,
+    expectedDecisionRevision?: string,
   ) {
     const saved = await this.writeConfigPatchUnheld({ factory: { projectWorkflow } }, undefined, {
-      expectedFactoryRevision, operatorTracking,
+      expectedFactoryRevision, operatorTracking, expectedDecisionRevision,
     });
     return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
   }

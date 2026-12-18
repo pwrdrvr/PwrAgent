@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
+import type { DesktopOpenAIDecisionsSettings } from "@pwragent/shared/contracts/settings";
+import { resolveDecisionModelSettings, type DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import {
   resolveFactoryProjectAutomation, type FactoryProjectAutomation, type FactoryProjectModelRole,
@@ -13,6 +17,23 @@ export type FactorySetupConfig = {
 
 export function setupDigest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/** Only non-secret provider metadata enters the model plan. Presence and precedence are checked separately. */
+export function factoryDecisionBinding(
+  openai: boolean,
+  models: { openaiDecisions?: DesktopOpenAIDecisionsSettings; decisionModels?: DesktopDecisionModelSettings } | undefined,
+  keys: readonly ApiKeyRecord[] | undefined,
+) {
+  const setting = openai ? models?.openaiDecisions : models?.decisionModels?.jev;
+  if (!setting?.apiKeyId || setting.enabled === false) return undefined;
+  const key = keys?.find((k) => k.id === setting.apiKeyId && k.provider === (openai ? "openai" : "typesafe")
+    && k.allowedFeatures.includes(openai ? "openai_decisions" : "decision_jev"));
+  if (!key) return undefined;
+  const model = openai ? OPENAI_DECISIONS_MODEL : resolveDecisionModelSettings(models?.decisionModels).jevModel;
+  return {
+    model, accountRevision: setupDigest([key.id, key.updatedAt, key.organizationId, key.projectId, setting]),
+  };
 }
 
 /** Include referenced presets and snippets but allow other projects to save independently. */

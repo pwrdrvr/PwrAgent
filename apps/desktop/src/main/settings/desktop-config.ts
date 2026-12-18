@@ -229,7 +229,8 @@ import {
   readFactoryProjectSettings,
   readFactoryRefineryAssignments,
 } from "./factory-project-policy";
-import { factorySettingsRevision } from "./factory-project-automation";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import { factoryDecisionBinding, factorySettingsRevision } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
@@ -794,7 +795,11 @@ export function acpAgentEnabledFor(
   return agents?.[registryId]?.enabled !== false;
 }
 
-export type FactorySetupWriteGuard = { expectedFactoryRevision: string; operatorTracking?: boolean };
+export type FactorySetupWriteGuard = {
+  expectedFactoryRevision: string;
+  operatorTracking?: boolean;
+  expectedDecisionRevision?: string;
+};
 export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined } | FactorySetupWriteGuard;
 
 /**
@@ -2823,6 +2828,14 @@ export function desktopSettingsPatchToEdits(
       ...readFactoryProjectSettings(currentTables.factory?.projects),
       workflowLibrary: readFactoryWorkflowLibrary(currentTables.factory),
     }, projectKey)) throw new Error("Project settings changed. Refresh Factory setup.");
+    if (setup?.expectedDecisionRevision !== undefined) {
+      const config = normalizeDesktopConfig(currentTables);
+      const model = assignment.automation?.models.decision;
+      const current = factoryDecisionBinding(model === OPENAI_DECISIONS_MODEL, config.models, config.apiKeys?.keys);
+      if (current?.accountRevision !== setup.expectedDecisionRevision || current.model !== model) {
+        throw new Error("The decision account changed. Preview Factory setup again.");
+      }
+    }
     edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectKey, assignment, setup?.operatorTracking));
   }
   if (projectPolicy || projectTracking) {

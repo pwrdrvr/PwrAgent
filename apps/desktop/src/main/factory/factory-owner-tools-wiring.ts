@@ -655,12 +655,14 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const factoryHandler = createFactoryAgentToolsHandler({
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
       readRegisteredPolicy: (projectKey) => service.readFactorySetupProject(projectKey),
-      environment: (projectKey, localOnly) => service.readFactorySetupEnvironment(projectKey, localOnly),
+      environment: (projectKey, origin) => service.readFactorySetupEnvironment(projectKey, origin),
       authorizedAgent: async (caller) => {
         if (!caller || !isAppServerBackendKind(caller.backend) || !caller.threadId) return false;
+        const activeTurnId = registry.getActiveTurnForThread(caller)?.turnId;
+        if (caller.backend === "codex" && (!activeTurnId || (caller.turnId && caller.turnId !== activeTurnId))) return false;
         const grants = registry.assignedAgents?.store.tools(caller, { liveAssignment: true });
         return (!grants || grants.includes("configure_factory_project_workflow"))
-          && await registry.resolveAgentCallerExecutionMode(caller) === "full-access"
+          && await registry.resolveAgentCallerExecutionMode({ ...caller, turnId: caller.turnId ?? activeTurnId }) === "full-access"
           && Boolean(await registry.getThreadAgentMetadata(caller));
       },
       readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },

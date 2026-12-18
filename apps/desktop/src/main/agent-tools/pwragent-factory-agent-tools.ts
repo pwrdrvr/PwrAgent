@@ -166,7 +166,10 @@ export function buildPwrAgentFactoryToolDefinitions(
       }
       const response = await handler({
         operation,
-        context: { caller: { backend: context.backend, threadId: context.threadId } },
+        context: { caller: {
+          backend: context.backend, threadId: context.threadId,
+          ...(context.turnId ? { turnId: context.turnId } : {}),
+        } },
         args: parsed.args,
       } as PwrAgentFactoryRequest);
       if (response.ok) return agentToolSuccess(response.data);

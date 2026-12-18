@@ -181,6 +181,8 @@ export type PwrAgentFactoryContext = {
   caller?: {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
+    /** Trusted dispatch metadata, never supplied in tool arguments. */
+    turnId?: string;
   };
 };
 
