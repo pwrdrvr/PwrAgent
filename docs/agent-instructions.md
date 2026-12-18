@@ -215,7 +215,8 @@ separately. The catalog and ranking tests alone cannot measure agent choices.
 | Route | Delivery | Discovery and invocation |
 |---|---|---|
 | Codex native and Codex with a third-party model | Keyed application context on `turn/start`, independent of developer instructions | Native `tool_search` and the returned tool. When using Code Mode, call `tools.tool_search` inside `exec` and invoke the selected callable. |
-| Codex portable Code Mode, including Kimi K3 | Same application context through the portable Responses adapter | Use `tools.tool_search` inside the bridged `exec`, then invoke the selected callable. |
+| Codex portable Code Mode (compatibility) | Same application context through the portable Responses adapter | Use `tools.tool_search` inside the bridged `exec`, then invoke the selected callable. |
+| OpenCode ACP with Kimi K3 or DeepSeek | Marked first-prompt block in Chat Completions history | Use PwrAgent MCP `tool_search` and `call_pwragent_tool` for capabilities and `search_mcp_tools` and `call_mcp_tool` for managed connections. |
 | Claude Agent SDK | Appended ahead of any Agent persona in the `claude_code` preset | Claude `ToolSearch` loads the named PwrAgent MCP tool when deferred. |
 | Antigravity with negotiated system append | `session/new._meta.antigravity.systemPrompt.append` | Use the PwrAgent MCP `tool_search` and `call_pwragent_tool` over the registered HTTP or stdio route. |
 | Gemini CLI, Grok, Kimi Code, Qwen Code and other ACP agents | Marked first-prompt block, also used for existing Antigravity sessions and agents without the extension | Use the same PwrAgent MCP search and call tools. Registered HTTP catalogs can offer direct calls when the discovery pair is unavailable. |
