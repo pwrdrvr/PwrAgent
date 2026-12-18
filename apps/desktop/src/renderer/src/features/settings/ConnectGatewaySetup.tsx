@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -33,10 +33,15 @@ export function DnsCountdown({ deadline }: { deadline: number }) {
 
 export function DomainChoice({ status, busy, run }: SetupProps) {
   const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
-  const zones = status.zones ?? [];
+  const [requestedPage, setPage] = useState(0);
   const filter = query.trim().toLowerCase();
-  const matches = zones.filter(zone => zone.name.includes(filter) || zone.account.toLowerCase().includes(filter));
+  const matches = useMemo(() => {
+    const zones = status.zones ?? [];
+    if (!filter) return zones;
+    return zones.filter(zone => zone.name.includes(filter) || zone.account.toLowerCase().includes(filter));
+  }, [status.zones, filter]);
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(matches.length / domainsPerPage) - 1));
+  if (page !== requestedPage) setPage(page);
   const start = page * domainsPerPage;
   const end = Math.min(start + domainsPerPage, matches.length);
   return <>

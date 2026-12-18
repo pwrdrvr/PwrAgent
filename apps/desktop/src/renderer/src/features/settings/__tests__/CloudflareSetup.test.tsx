@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import "@testing-library/jest-dom/vitest";
 import { describe, expect, it, vi } from "vitest";
 import { CloudflareSetup } from "../CloudflareSetup";
+import { DomainChoice } from "../ConnectGatewaySetup";
 import type {
   CloudflareSetupRequest,
   CloudflareSetupStatus,
@@ -1013,6 +1014,35 @@ it("resumes a saved gateway after restart and keeps pairing locked when the poli
   await dialog.findByText("Unexpected policy");
   expect(dialog.getByText("Remove what was created…")).toBeEnabled();
   expect(dialog.queryByText("Continue to pairing")).toBeNull();
+});
+
+it("visits only the next page of matches when paging through a filtered domain list", () => {
+  let reads = 0;
+  const zones = Array.from({ length: 24 }, (_, i) => ({
+    key: String(i), account: "Example",
+    get name() { reads++; return `sub${i}.example.com`; },
+  }));
+  render(<DomainChoice status={{ ...connected, zones }} run={vi.fn()} configure={undefined} />);
+  fireEvent.change(screen.getByLabelText("Choose your Cloudflare domain"), { target: { value: "example" } });
+  reads = 0;
+  fireEvent.click(screen.getByText("Next domains"));
+  expect(screen.getByText("sub8.example.com · Example")).toBeEnabled();
+  expect(reads).toBe(8);
+});
+
+it("keeps domain choices reachable when refreshed results lose the current page", () => {
+  const zones = Array.from({ length: 17 }, (_, i) => ({
+    key: String(i), name: `sub${i}.example.com`, account: "Example",
+  }));
+  const picker = (count: number) => <DomainChoice status={{ ...connected, zones: zones.slice(0, count) }}
+    run={vi.fn()} configure={undefined} />;
+  const view = render(picker(17));
+  fireEvent.click(screen.getByText("Next domains"));
+  fireEvent.click(screen.getByText("Next domains"));
+  view.rerender(picker(13));
+  expect(screen.getByText("sub8.example.com · Example")).toBeEnabled();
+  view.rerender(picker(2));
+  expect(screen.getByText("sub0.example.com · Example")).toBeEnabled();
 });
 
 it("can select a parent domain beyond the first page of matching subdomains", async () => {
