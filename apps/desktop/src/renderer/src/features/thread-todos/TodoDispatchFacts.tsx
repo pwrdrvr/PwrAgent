@@ -1,4 +1,4 @@
-import { isDaybreak, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { CodexSpeed } from "@pwragent/shared/codex-speed";
@@ -95,6 +95,7 @@ export type TodoDispatchTarget = {
   placement: TodoDispatchPlacement;
   environment: EnvironmentState & { selected?: string; changed: boolean };
   setMachine: (key: string) => void;
+  clearUnavailableProgram?: () => void;
   program?: CyberAccessProgram;
   pickModel: (settings: ThreadTodoModelSettings, program?: CyberAccessProgram) => void;
   setSpeed: (speed: CodexSpeed) => void;
@@ -201,6 +202,12 @@ export function useTodoDispatchTarget(params: {
   const backend = model ? machineBackends?.find((entry) => entry.kind === model.settings.backend) : undefined;
   const pick = choices.cyber?.[machine.key];
   const program = pick && pick.model === model?.settings.model && model.settings.backend === "codex" ? pick.program : undefined;
+  const unavailableProgram = pick && (!program || !backend?.available
+    || !modelCyberPrograms(backend.launchpadOptions?.models?.find(option => option.id === pick.model)).includes(pick.program));
+  const programNotice = unavailableProgram
+    ? machineBackends === undefined && !machineBackendsError ? `Checking Daybreak availability on ${machine.label}…`
+      : `The selected Daybreak program is unavailable on ${machine.label} for ${pick.model}.`
+    : undefined;
   const fastAllowed = backend?.codexFastAllowed !== false
     && (machine.key !== LOCAL_DISPATCH_MACHINE || context.localCodexFastAllowed);
   const inheritsSpeed = onOwner && model?.settings.backend === todo.backend;
@@ -234,7 +241,7 @@ export function useTodoDispatchTarget(params: {
 
   const missingProject = (!onOwner || director) && environmentState.status === "ready" && !environmentState.response.projectFound;
   const canLoadBackends = context.api?.listBackends !== undefined;
-  const startBlockedReason = fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
+  const startBlockedReason = programNotice ?? (fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
     : missingProject
       ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
     : legacy || onOwner ? undefined
@@ -244,7 +251,7 @@ export function useTodoDispatchTarget(params: {
       ? `No provider on ${machine.label} can start a thread.`
     : canLoadBackends && !model
       ? `Loading providers on ${machine.label}…`
-    : undefined;
+    : undefined);
 
   const access = useDispatchAccess({
     todo,
@@ -308,6 +315,9 @@ export function useTodoDispatchTarget(params: {
     ...(access ? { access } : {}),
     setMachine: (key) => choose((current) => ({ ...current, machine: key === owner.key ? undefined : key })),
     program,
+    ...(programNotice ? { clearUnavailableProgram: () => choose(current => ({
+      ...current, cyber: { ...current.cyber, [machine.key]: undefined },
+    })) } : {}),
     pickModel: (settings, selectedProgram) => {
       choose((current) => ({
         ...current,
@@ -874,7 +884,12 @@ export function TodoDispatchFacts(props: {
       : null;
   const accessNotes = (
     <>
-      {blockedNote}
+      {target.clearUnavailableProgram ? (
+        <p className="todo-model-picker__provenance" role="status">
+          {target.startBlockedReason}{" "}
+          <button type="button" disabled={props.disabled} onClick={target.clearUnavailableProgram}>Clear Daybreak selection</button>
+        </p>
+      ) : blockedNote}
       {accessNote ? (
         <p className="todo-model-picker__provenance" role="status" data-testid="todo-dispatch-access-note">{accessNote}</p>
       ) : null}

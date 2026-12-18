@@ -298,6 +298,27 @@ describe("to-do dispatch model picker", () => {
     }));
   });
 
+  it("blocks a stale Daybreak choice until the operator clears it", async () => {
+    const todo = { ...base, dispatchDefaults: { thread: codex } };
+    const onRun = vi.fn();
+    const tree = (catalog: BackendSummary[]) => <TodoDispatchProvider backends={catalog} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} onRun={onRun} onResolve={vi.fn()}
+        onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>;
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const { rerender } = render(tree([{ ...backends[1]!, launchpadOptions: { models: [{ ...model,
+      availableAccessPrograms: { cyber: ["daybreakBlue"], daybreakAvailability: "available" } }] } }]));
+    fireEvent.click(within(await openPicker()).getByRole("button", { name: "Daybreak Blue" }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    rerender(tree(backends));
+    const start = screen.getByRole("button", { name: "Start thread" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Clear Daybreak selection" }));
+    expect(start.disabled).toBe(false);
+    fireEvent.click(start);
+    expect(onRun.mock.calls[0]?.[1]).not.toHaveProperty("cyberAccessProgram");
+  });
+
   it("does not borrow Daybreak eligibility from the mounted thread when opening a local card", async () => {
     const todo = { ...base, dispatchDefaults: { thread: codex } };
     const model = backends[1]!.launchpadOptions!.models![0]!;
