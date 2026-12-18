@@ -264,3 +264,34 @@ it.each(["review", "verify"])("replaces a stale %s receipt on the same range bef
   expect(ids(events)).toEqual(step === "review" ? ["review", "rebase", "verify"] : ["verify"]);
   expect(item().disposition.nextStep?.step.kind).toBe("open_pr");
 });
+
+it("refuses a replaced reservation after an async ownership read, including a forged review ID", async () => {
+  const { ports, errors, events } = automaticFixture();
+  const observed: string[] = [];
+  let reserved = false;
+  let owned = true;
+  const setup = ports.owner.readSetup;
+  ports.owner.readSetup = async (key) => {
+    if (reserved) owned = false;
+    return setup(key);
+  };
+  ports.owner.advance = async (input) => {
+    reserved = true;
+    for (const reservation of [
+      { kind: "review", turnId: "not-this-claim" },
+      { kind: "turn", turnId: `pending:${input.threadId}` },
+    ] as const) {
+      owned = true;
+      const request = input.authorizeReserved!({ ...reservation, ownsReservation: () => owned });
+      await expect(request).rejects.toThrow("reservation");
+      observed.push(reservation.kind);
+    }
+    return { status: "blocked", reason: "Replaced" };
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  expect(errors).toEqual([]);
+  expect(events).toEqual([]);
+  expect(observed).toEqual(["review", "turn"]);
+});

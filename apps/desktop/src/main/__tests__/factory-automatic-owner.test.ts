@@ -116,10 +116,29 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
       workflow: restrict,
       source: { ref: "refs/remotes/origin/main", commitOid: base }, autopilot: { mode: "semi_auto" },
     }]]);
-    vi.spyOn(appServerService, "readFactoryDeliveryRepoThreads").mockResolvedValue([{
-      threadRef: setup.eligibleThreadRefs[0]!, title: "Work", hostLabel: "local", status: "idle", adoptionAllowed: true,
+    vi.spyOn(appServerService, "readFactoryDeliveryRepoThreads").mockImplementation(async () => [{
+      threadRef: setup.eligibleThreadRefs[0]!, title: "Work", hostLabel: "local", status: active ? "active" : "idle", adoptionAllowed: true,
       worktreePath: linked, branches: ["topic"], issueReferences: [], pullRequests: [],
     }]);
+    const complete = ports.owner.advance;
+    const authorized: string[] = [];
+    ports.owner.advance = async (input) => {
+      if (input.step.kind === "prompt" || input.step.kind === "review") {
+        await input.authorize();
+        active = true;
+        const review = input.step.kind === "review";
+        try {
+          await input.authorizeReserved!({
+            kind: review ? "review" : "turn", turnId: review ? input.claimId : `pending:${input.threadId}`,
+            ownsReservation: () => active,
+          });
+          authorized.push(input.step.kind);
+        } finally {
+          active = false;
+        }
+      }
+      return complete(input);
+    };
     appServerService.installFactoryLaunchOwner(ports.owner);
     await appServerService.requestFactoryLaunch();
     active = false;
@@ -134,6 +153,7 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     expect(events).toEqual([]);
     rmSync(path.join(linked, "unfinished"));
     await appServerService.requestFactoryLaunch();
+    expect(authorized).toEqual(["prompt", "review"]);
     expect(events.map((input) => input.step.id)).toEqual(["investigate", "review", "rebase", "verify"]);
     const { headOid, baseOid, policyKey } = events[0]!;
     await appServerService.approveFactoryLaunch({

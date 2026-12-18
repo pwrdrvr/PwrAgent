@@ -67,11 +67,11 @@ export interface FactoryAutomaticSchedulerPorts {
   owner: FactoryLaunchOwner;
   discover(): Promise<FactoryLocalItem[]>;
   /** Synchronous final lease, activity and grant fence. */
-  ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot): boolean;
+  ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot, reservation?: FactoryLaunchReservation): boolean;
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
   /** Fresh owner activity, intended checkout, branch, head, base and cleanliness. */
-  confirm(item: FactoryLocalItem): Promise<void>;
+  confirm(item: FactoryLocalItem, reservation?: FactoryLaunchReservation): Promise<void>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
     compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean;
@@ -227,21 +227,35 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       const run = read(item);
       if (run?.running?.claim?.claimId !== claim.claimId) return;
-      const authorize = async () => {
+      const authorize = async (reservation?: FactoryLaunchReservation) => {
+        const checkReservation = () => {
+          if (!reservation) return;
+          const exact = reservation.kind === "review"
+            ? step.kind === "review" && reservation.turnId === claim.claimId
+            : reservation.kind === "turn" && (step.kind === "prompt" || step.kind === "review")
+              && reservation.turnId === `pending:${threadId}`;
+          if (backend !== "codex" || !exact || !reservation.ownsReservation()) {
+            throw new Error("Factory dispatch reservation changed.");
+          }
+        };
+        checkReservation();
         const live = await owner.readSetup(projectKey);
+        checkReservation();
         if (!authorized(live, item, step, approved) || live.revision !== setup.revision
           || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
         }
-        await ports.confirm(item);
-        if (disposed || !ports.ready(item, live) || !isDeepStrictEqual(read(item), run)) {
+        await ports.confirm(item, reservation);
+        checkReservation();
+        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), run)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
       const input: FactoryLaunchInput = {
         item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch, ...selection,
         automation: setup.automation, openPrAuthority: setup.openPrAuthority, planDigest,
-        claimId: claim.claimId, resume: Boolean(previous), authorize,
+        claimId: claim.claimId, resume: Boolean(previous),
+        authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
       };
       const result = await owner.advance(input);
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.

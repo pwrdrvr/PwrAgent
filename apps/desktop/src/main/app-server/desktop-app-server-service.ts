@@ -139,7 +139,9 @@ import {
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { defaultThreadGitRunner } from "./thread-git-actions";
 import { normalizeWorktreePathForComparison, resolveExpectedThreadBranch, resolveThreadWorkspaceCwd } from "./linked-directory-identity";
-import { createFactoryAutomaticScheduler, type FactoryLaunchOwner } from "../factory-automatic-scheduler";
+import {
+  createFactoryAutomaticScheduler, type FactoryLaunchOwner, type FactoryLaunchReservation,
+} from "../factory-automatic-scheduler";
 import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
@@ -6154,9 +6156,9 @@ class DesktopAppServerService {
           .map(([key]) => key);
         return this.readLocalOnlyFactoryItems(keys, { launch: true });
       },
-      ready: (item, setup) => this.factoryLaunchReady(item, setup),
+      ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
       ownsClaim: () => this.factoryLaunchLeaseHeld(),
-      confirm: (item) => this.confirmFactoryLaunch(item),
+      confirm: (item, reservation) => this.confirmFactoryLaunch(item, reservation),
       failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
     });
     this.factoryLaunchScheduler = scheduler;
@@ -6174,7 +6176,9 @@ class DesktopAppServerService {
     return !registry.isRestartGateClosed() && registry.getStartupProviderRefreshStatus()?.state === "ready";
   }
 
-  private factoryLaunchReady(item: FactoryLocalItem, setup?: Awaited<ReturnType<FactoryLaunchOwner["readSetup"]>>): boolean {
+  private factoryLaunchReady(
+    item: FactoryLocalItem, setup?: Awaited<ReturnType<FactoryLaunchOwner["readSetup"]>>, reservation?: FactoryLaunchReservation,
+  ): boolean {
     if (!this.factoryLaunchLeaseHeld()) return false;
     const config = getExistingDesktopConfigStore()?.read("factory");
     const library = config?.workflowLibrary;
@@ -6191,15 +6195,16 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     const key = buildThreadIdentityKey(item.backend, item.threadId);
     return !this.runningFactoryWorkflowSteps.has(key) && !this.openingFactoryPullRequests.has(key)
-      && !registry.stackThreadActive(item) && !registry.threadSettleBusy(item) && !registry.resolvePausedThreadProject(item);
+      && !registry.resolvePausedThreadProject(item)
+      && (reservation ? reservation.ownsReservation() : !registry.stackThreadActive(item) && !registry.threadSettleBusy(item));
   }
 
-  private async confirmFactoryLaunch(item: FactoryLocalItem) {
+  private async confirmFactoryLaunch(item: FactoryLocalItem, reservation?: FactoryLaunchReservation) {
     const registry = getDesktopBackendRegistry();
     const [project, threads, activity, locked, cwd] = await Promise.all([
       this.resolveFactoryProject(item.projectKey),
       this.readFactoryDeliveryRepoThreads(item.projectKey, "local"),
-      this.readDependencyPrerequisiteActivity(item),
+      reservation ? undefined : this.readDependencyPrerequisiteActivity(item),
       registry.isThreadLocked(item),
       registry.resolveThreadWorkspaceCwd(item.backend, item.threadId),
     ]);
@@ -6210,11 +6215,13 @@ class DesktopAppServerService {
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch)
         || thread.branches.includes(item.branch!) && (thread.status === "active" || thread.adoptionAllowed)));
     if (!project?.path || !project.origin || !item.worktreePath || !item.branch || !cwd
-      || own.length !== 1 || !owner?.adoptionAllowed || !owner.worktreePath || owner.status !== "idle"
+      || own.length !== 1 || !owner?.adoptionAllowed || !owner.worktreePath
+      || (owner.status !== "idle" && !(reservation && owner.status === "active"))
       || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
-      || locked || !activity || activity.working || (!item.run?.running?.claim && activity.latestStatus !== "completed")) {
+      || locked || (reservation ? !reservation.ownsReservation()
+        : !activity || activity.working || (!item.run?.running?.claim && activity.latestStatus !== "completed"))) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;
