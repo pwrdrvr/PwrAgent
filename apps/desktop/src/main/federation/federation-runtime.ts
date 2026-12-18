@@ -7,7 +7,7 @@ import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { bindDesktopEngine, DesktopRemoteBackend } from "./pwf3-desktop-engine";
+import { bindDesktopEngine, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayOffer, gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
@@ -119,6 +119,7 @@ import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/sha
 import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION_METHODS,
   registerFederationOperatorQuestionHandlers, type OperatorQuestionOperation,
   type OperatorQuestionOperationRequest, type OperatorQuestionOperationResponse } from "./federation-operator-questions";
+import { localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
 import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { localResearchOperations } from "../research/research-operations";
 import { manageLocalAgentNotifications } from "../scheduled-actions/agent-notification-operations";
@@ -4573,7 +4574,7 @@ export class DesktopFederationRuntime {
   }
 
   threadServices(): FederationServices {
-    this.services ??= new FederationServices({
+    this.services ??= new DesktopThreadServices({
       instanceId: this.ensureLocalInstanceId(),
       allowForwarding: () => this.receiverPermissions().portForwarding,
       blockedPorts: () => {
@@ -6493,6 +6494,11 @@ export class DesktopFederationRuntime {
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
             desktop: {
               registry: getDesktopBackendRegistry(),
+              backend: localBackendOperations(() => this.receiverPermissions()),
+              reviews: localThreadTodoOperations,
+              questions: localOperatorQuestionOperations,
+              notices: manageLocalAgentNotifications,
+              research: localResearchOperations,
               turnViewers: this.turnViewers,
               preview: filePullReader,
               overlay: {

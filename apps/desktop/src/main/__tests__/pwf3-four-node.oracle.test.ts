@@ -239,6 +239,8 @@ topologyTest("projects thread features across every directed PWF3 route", async 
       return result.seq;
     };
     await call(owner, "seedDetail", ref);
+    await expect(remote("readDesktop", { tag: "git.pullRequests", selector: { thread: ref } }))
+      .resolves.toMatchObject({ items: [expect.objectContaining({ number: 27, title: "Fixture pull request" })] });
     await expect(remote("attachDirectoryToThread", { ...ref, path: folder })).resolves.toMatchObject({ ok: true });
     await wait(async () => {
       const detail = await remote<{ workspaceDirectories?: Array<{ path: string }> }>("getNavigationSelectedDetail", {

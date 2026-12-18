@@ -14,7 +14,7 @@ import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-
 import { canonicalDurableSteerRequest } from "@pwragent/shared/durable-turn-request";
 import * as navigation from "../app-server/navigation-query-source";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
-import { bindDesktopEngine, DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
+import { bindDesktopEngine, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
 import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
 import { FederationFilePullReader, pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { TurnInputViewers } from "../federation/turn-input-viewers";
@@ -55,6 +55,10 @@ async function network(routed: boolean, queued = false) {
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
     ];
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
+    const services = new DesktopThreadServices({
+      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists: async () => true,
+    });
+    close.push(() => services.dispose());
     const routes = new Map<string, string>();
     type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
     const listeners = new Set<Listener>();
@@ -67,6 +71,21 @@ async function network(routed: boolean, queued = false) {
     });
     const desktop = {
       turnViewers, preview,
+      backend: {
+        listMcpConnections: async () => ({ connections: [] }),
+        listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
+      },
+      questions: {
+        list: () => ({ questions: [{ ...thread, messageId: "q", createdAt: 10, questions: [{ title: "Continue?" }] }] }),
+        listPending: () => [],
+      },
+      notices: async () => ({ ok: true, snapshot: { unread: [{ ...thread, id: "n", title: "Ready", deliveredAt: 11 }],
+        scheduled: [], earlier: [] } }),
+      reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
+      research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
+      factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example" }] }),
+      messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
+      recents: { listModelSettingsRecents: () => [{ backend: "codex", model: "model" }] },
       projects: {
         handle: async (_viewer: string, action: string) => action === "listRoots"
           ? { action, roots: [root] }
@@ -74,6 +93,9 @@ async function network(routed: boolean, queued = false) {
       },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
+        getLocalFilePrivateStorageRoots: () => [],
+        describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
+        accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         steerTurn: async () => ({ turnId: "active" }),
         getActiveTurnForThread: () => ({ turnId: "active" }),
@@ -98,10 +120,10 @@ async function network(routed: boolean, queued = false) {
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
       callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
       todos: async () => [], dependencies: async () => [], commit: legacy,
-      services: () => ({} as ReturnType<Host["services"]>), pty: () => undefined, output: legacy,
+      services: () => services, pty: () => undefined, output: legacy,
     });
     close.push(() => engine.dispose());
-    return { identity, engine, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, engine, services, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;
@@ -143,7 +165,7 @@ async function network(routed: boolean, queued = false) {
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { backend: openBackend(), openBackend, viewer, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
 
 it.each([false, true])("routes desktop project reads without a compatibility RPC (gateway %s)", async routed => {
@@ -156,6 +178,59 @@ it.each([false, true])("routes desktop project reads without a compatibility RPC
   owner.caps.splice(owner.caps.indexOf("remote_project_management_v1"), 1);
   await expect(backend.remoteProject({ action: "listRoots" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("preserves typed desktop projections and lease identity (gateway %s)", async routed => {
+  const { backend, root, owner, gateway, legacy } = await network(routed);
+  owner.caps.push("thread_mcp_connections", "agent_notifications", "operator_requests", "pending_request_control",
+    "thread_todos", "thread_research", "factory_federation_v2", "service_forward_v2", "peer_roles_v1");
+  owner.permissions.portForwarding = true;
+  if (gateway) {
+    await expect(backend.readDesktop({ tag: "factory.projects", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    gateway.caps.push("factory_federation_v2", "service_forward_v2");
+    gateway.permissions.portForwarding = true;
+  }
+  const path = join(root, "example.txt");
+  writeFileSync(path, bytes);
+  await expect(backend.readDesktop({ tag: "files.browse", selector: { thread, path: root } }))
+    .resolves.toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ path, length: 4n })]) });
+  await expect(backend.readDesktop({ tag: "files.recent", selector: { thread } }))
+    .resolves.toMatchObject({ items: [{ path, length: 4n }] });
+  await expect(backend.readDesktop({ tag: "mcp.describe", selector: { thread } }))
+    .resolves.toEqual({ items: [{ id: "conn", name: "Local" }] });
+  await expect(backend.readDesktop({ tag: "agent.memory", selector: thread })).resolves.toMatchObject({ text: "memory" });
+  await expect(backend.readDesktop({ tag: "todo.review", selector: target }))
+    .resolves.toMatchObject({ items: [{ reviewId: "r", thread }] });
+  await expect(backend.readDesktop({ tag: "operator.requests", selector: { thread, filter: "all" } }))
+    .resolves.toMatchObject({ items: [{ requestId: "q", text: "Continue?" }] });
+  await expect(backend.readDesktop({ tag: "notifications.snapshot", selector: { thread } }))
+    .resolves.toMatchObject({ items: [{ requestId: "n", text: "Ready" }] });
+  await expect(backend.readDesktop({ tag: "research.listMathosSwarms", selector: {} }))
+    .resolves.toEqual({ items: [{ id: "s", name: "alpha" }] });
+  await expect(backend.readDesktop({ tag: "factory.projects", selector: {} }))
+    .resolves.toEqual({ items: [{ id: "pr", name: "Example" }] });
+  await expect(backend.readDesktop({ tag: "messaging.platforms", selector: {} }))
+    .resolves.toMatchObject({ items: [{ id: "slack", status: "connected" }] });
+  await expect(backend.readDesktop({ tag: "admin.load", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  const { serviceId, port } = await owner.services.advertise(thread, { name: "docs", protocol: "http", port: 8000 });
+  await expect(backend.readDesktop({ tag: "tcp.services", selector: {} }))
+    .resolves.toEqual({ items: [{ serviceId, name: "docs", port }] });
+  const createdAtMs = BigInt(Date.now());
+  const lease = await backend.dispatchDesktop({ tag: "tcp.lease", target: { serviceId }, requestId: "lease", createdAtMs,
+    typedInput: { port, requestedExpiry: createdAtMs + 10000n } });
+  if (lease.tag !== "tcp.lease" || !lease.result) throw new Error("Missing native lease");
+  expect(owner.services.ownsLease("viewer", lease.result.lease, serviceId, port)).toBe(true);
+  await expect(backend.desktopReceipt({ tag: "tcp.lease", target: { serviceId }, owner: "owner", requestId: "lease" }))
+    .resolves.toEqual(lease);
+  await expect(backend.dispatchDesktop({ tag: "tcp.release", target: { serviceId }, requestId: "release", createdAtMs,
+    typedInput: lease.result })).resolves.toMatchObject({ outcome: "completed" });
+  expect(owner.services.ownsLease("viewer", lease.result.lease, serviceId, port)).toBe(false);
+  owner.permissions.filePull = false;
+  await expect(backend.readDesktop({ tag: "files.recent", selector: { thread } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(legacy).not.toHaveBeenCalled();
+  const { emissions, innerMethods } = snapshotPwf3Telemetry();
+  expect(innerMethods).toEqual({});
+  for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
 });
 
 it.each([false, true])("keeps reads, receipts and binary transfers native (gateway %s)", async routed => {

@@ -1,6 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { basename, join, posix, win32 } from "node:path";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { basename, isAbsolute, join, posix, relative, sep, win32 } from "node:path";
+import { lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
+import { checkHostFilePathSafety, resolveCanonicalPwragentRoots } from "../host-path-safety";
+import { FederationServices } from "./federation-services";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
@@ -27,7 +30,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
 import { bindApplication } from "./pwf3-application";
-import { createDesktopDomainDispatcher, type DesktopServices } from "./pwf3-desktop-domain-adapter";
+import { createDesktopDomainDispatcher, local, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
@@ -48,6 +51,12 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   registry: DesktopBackendRegistry;
   overlay: DesktopPlatformServices["overlay"];
   reviewedStart: ReviewedTodoWorkflow;
+  backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
+    "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
+  reviews: typeof import("../thread-todos/thread-todo-operations").localThreadTodoOperations;
+  questions: typeof import("../operator-requests/operator-request-runtime").localOperatorQuestionOperations;
+  notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
+  research: typeof import("../research/research-operations").localResearchOperations;
   store?: CommandReceiptStore;
   inbox?: string;
   turnViewers: import("./turn-input-viewers").TurnInputViewers;
@@ -72,13 +81,19 @@ function unwrap<T>(result: Pwf3IpcResult<T>) {
 
 // No adapter may acquire a receipt for a platform operation before its
 // desktop authority exists. In particular, a full peer is not a host admin.
-const enabled = new Set<string>([
+const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.backends", "thread.admission", "turn.active", "tools.history", "output.inspect",
   "turn.start", "turn.queue", "turn.steer", "turn.interrupt", "thread.rename", "thread.seen",
   "thread.snooze", "thread.settle", "thread.lock", "thread.tokenMiser", "thread.jobMonitor",
   "model.recents", "model.record", "directory.roots", "directory.browse", "directory.pin",
   "mcp.servers", "mcp.describe", "mcp.threadConnections", "factory.projects", "messaging.platforms",
-  "messaging.upload", "todo.action",
+  "messaging.upload", "todo.action", "directory.register", "git.clone", "git.cancelClone",
+  "git.status", "git.workingState", "git.pullRequests", "git.forge",
+  "thread.skills", "files.browse", "files.recent", "mcp.connections", "agent.memory", "agent.writeMemory",
+  "thread.model", "mcp.configure", "environment.run", "environment.set", "environment.stop",
+  "todo.review", "todo.autoFix", "operator.requests", "notifications.snapshot", "research.listMathosSwarms",
+  "admin.workspace", "admin.applications", "admin.load",
+  "tcp.services", "tcp.lease", "tcp.renew", "tcp.release", "tcp.remove",
 ]);
 
 export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
@@ -242,7 +257,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       ...ports, ...createDesktopPlatformHandlers(ports), owner, capabilities,
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       authorize(context, request) {
-        if (!enabled.has(request.tag)) unsupported();
+        if (!enabled.has(request.tag) || (request.tag === "todo.review" && !("selector" in request))) unsupported();
+        if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
+        if (request.tag === "operator.requests" && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
+        if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
+          if (!capabilities(context.authenticatedOrigin).includes("thread_detail")) return false;
+        }
         if (request.tag === "todo.action" && "typedInput" in request && !request.typedInput.start) unsupported();
         const viewer = context.authenticatedOrigin;
         const target = "selector" in request ? request.selector : request.target;
@@ -250,7 +271,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
           || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
         if ("target" in request && (request.tag.startsWith("turn.") || request.tag === "thread.rename"
-          || request.tag === "thread.lock" || request.tag === "thread.tokenMiser")) {
+          || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
+          || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
           const origin = app.origins.get(target.backend, target.threadId);
@@ -368,6 +390,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       register(viewer, target, source) {
         const unregister = app.subscriptions.register(viewer, target, {
           get current() { return source.current; },
+          authorized: source.authorized?.bind(source),
           follow(after, abort, ack, deliver, expired) {
             const group = feeds.get(viewer);
             const scope = target.scope;
@@ -413,8 +436,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "command": return target.scope.owner === owner && caps.length > 0;
         case "operator":
         case "notifications":
+          return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
+            && caps.includes("thread_detail") && (!target.thread || visible(viewer, target.thread));
         case "factory":
-        case "checkout":
+        case "checkout": return caps.includes("factory_federation_v2");
         case "terminal": return false;
       }
     },
@@ -537,18 +562,128 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
   };
 }
 
-function platformServices(host: DesktopHost, input: DesktopServices["input"],
+// Index declarations only. The service still validates thread membership
+// and expiry on list and lease, including removal during a concurrent probe.
+export class DesktopThreadServices extends FederationServices {
+  private readonly advertised = new Map<string, ThreadKey>();
+
+  override async advertise(...args: Parameters<FederationServices["advertise"]>) {
+    const record = await super.advertise(...args);
+    this.advertised.set(record.serviceId, { backend: record.backend, threadId: record.threadId });
+    return record;
+  }
+
+  override remove(...args: Parameters<FederationServices["remove"]>) {
+    super.remove(...args);
+    this.advertised.delete(args[1]);
+  }
+
+  threads() {
+    const unique = new Map<string, ThreadKey>();
+    for (const thread of this.advertised.values()) unique.set(JSON.stringify(thread), thread);
+    return unique.values();
+  }
+
+  hasThread(thread: ThreadKey) {
+    for (const item of this.advertised.values()) {
+      if (item.threadId === thread.threadId && item.backend === thread.backend) return true;
+    }
+    return false;
+  }
+
+  override dispose() {
+    this.advertised.clear();
+    super.dispose();
+  }
+}
+
+function desktopFiles({ registry, backend }: Services): DesktopPlatformServices["files"] {
+  async function scope(thread: ThreadKey) {
+    const row = await registry.resolveThread(local(thread));
+    if (!row || row.id !== thread.threadId || row.source !== thread.backend) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const approvedRoots = row.linkedDirectories.flatMap(dir => [dir.worktreePath, dir.path])
+      .filter((root): root is string => !!root && isAbsolute(root));
+    const canonicalRoots = await Promise.all(approvedRoots.map(root => realpath(root).catch(() => undefined)));
+    const canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
+    const safe = (path: string) => isAbsolute(path) && approvedRoots.some(root => {
+      const suffix = relative(root, path);
+      return suffix !== ".." && !suffix.startsWith(".." + sep) && !isAbsolute(suffix);
+    }) && checkHostFilePathSafety(path, { approvedRoots, canonicalPwragentRoots }).ok;
+    return async (path: string, directory = false) => {
+      if (!safe(path)) return;
+      const source = await resolveReadableLocalFilePath(path, {
+        allowedRoots: directory && approvedRoots.includes(path) ? undefined : approvedRoots,
+        privateStorageRoots: registry.getLocalFilePrivateStorageRoots(),
+      });
+      if (!source.ok || !checkHostFilePathSafety(source.path, { approvedRoots, canonicalPwragentRoots }).ok) return;
+      // A mount may itself have a canonical spelling (e.g. /var on macOS).
+      // No component below that mount may redirect the viewer elsewhere.
+      if (!approvedRoots.some((root, index) => {
+        const canonical = canonicalRoots[index];
+        const suffix = relative(root, path);
+        return canonical && suffix !== ".." && !suffix.startsWith(".." + sep) && !isAbsolute(suffix)
+          && join(canonical, suffix) === source.path;
+      })) return;
+      const info = await lstat(path).catch(() => undefined);
+      if (!info || (directory ? !info.isDirectory() : !info.isFile())) return;
+      return { path, size: info.size, canonical: source.path };
+    };
+  }
+  return {
+    listSkills: thread => backend.listSkills(thread),
+    async recent(thread, { signal }) {
+      const inspect = await scope(thread);
+      const items = [];
+      for (const file of (await backend.listRecentFileReferences()).files) {
+        signal.throwIfAborted();
+        const entry = await inspect(file.path);
+        if (entry) items.push(entry);
+      }
+      return items;
+    },
+    async browse(thread, path, { signal }) {
+      const inspect = await scope(thread);
+      const directory = await inspect(path, true);
+      if (!directory) throw new CommandError(E.ERR_SCOPE_DENIED);
+      const items = [];
+      let scanned = 0;
+      for await (const entry of await opendir(directory.canonical)) {
+        signal.throwIfAborted();
+        if (++scanned > 2048) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        if (!entry.isFile()) continue;
+        const file = await inspect(join(path, entry.name));
+        if (file) items.push(file);
+      }
+      if (await realpath(path) !== directory.canonical) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return items.sort((a, b) => a.path.localeCompare(b.path));
+    },
+    record: unsupported,
+    async size(thread, path) {
+      const file = await (await scope(thread))(path);
+      if (!file) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return file.size;
+    },
+  };
+}
+
+function platformServices(host: DesktopHost,
+  input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
   const { desktop } = host;
   const registry = desktop.registry;
   const pty = () => host.pty() ?? unsupported();
+  const services = host.services();
   return {
     ...desktop, input,
     async inventory(_viewer, signal) {
       const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
       return { index, snapshot: { epoch: BigInt(Date.now()), seq: 0n } };
     },
-    tcp: { services: host.services(), threads: unsupported, hasThread: unsupported },
+    tcp: {
+      services,
+      threads: () => services instanceof DesktopThreadServices ? services.threads() : unsupported(),
+      hasThread: (_, thread) => services instanceof DesktopThreadServices && services.hasThread(thread),
+    },
     pty: {
       service: {
         resize: (...args) => pty().resize(...args),
@@ -557,13 +692,12 @@ function platformServices(host: DesktopHost, input: DesktopServices["input"],
       },
       owns: () => false, sessions: unsupported, state: unsupported, open: unsupported, detach: unsupported, reattach: unsupported,
     },
-    files: { listSkills: unsupported, recent: unsupported, browse: unsupported, record: unsupported,
-      size: unsupported },
+    files: desktopFiles(desktop),
     usage: { activity: unsupported, pricing: unsupported, analysis: unsupported },
-    mcp: { listConnections: unsupported, resolve: unsupported, reload: unsupported },
+    mcp: { listConnections: async () => (await desktop.backend.listMcpConnections()).connections, resolve: unsupported, reload: unsupported },
     workspace: { launchpad: unsupported, remove: unsupported, archive: unsupported, seen: unsupported,
       settle: unsupported, ensure: unsupported, attach: unsupported, detach: unsupported,
-      materialize: unsupported, manage: unsupported, available: unsupported },
+      materialize: unsupported, manage: unsupported, available: dir => desktop.backend.applicationWorkspaceExists(dir) },
     placement: { releaseAttention: unsupported, archive: unsupported, restore: unsupported,
       undoArchive: unsupported, react: unsupported, pin: unsupported, undo: unsupported,
       reorderThreads: unsupported, reorderDirectories: unsupported, mount: unsupported, parent: unsupported,
@@ -575,7 +709,19 @@ function platformServices(host: DesktopHost, input: DesktopServices["input"],
       queueExecution: unsupported, cancelExecution: unsupported, option: unsupported, agent: unsupported,
       decide: unsupported, guardian: unsupported, continueEnvironment: unsupported,
       acknowledgeEnvironment: unsupported, dependency: unsupported },
-    git: { pulls: unsupported, preflight: unsupported, heldWakes: unsupported, drift: unsupported,
+    git: {
+      async pulls(projectKey, { signal }) {
+        const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
+        const seen = new Set<string>();
+        return index.threads.flatMap(row => row.federation || row.projectKey !== projectKey ? [] :
+          (row.prs ?? []).flatMap(({ org, repo, number, title }) => {
+            const id = JSON.stringify([org, repo, number]);
+            if (seen.has(id)) return [];
+            seen.add(id);
+            return [{ org, repo, number, title: title ?? "" }];
+          }));
+      },
+      preflight: unsupported, heldWakes: unsupported, drift: unsupported,
       plan: unsupported, commits: unsupported, diff: unsupported, lock: unsupported, detach: unsupported,
       autoDispatch: unsupported, cancelDispatch: unsupported, dispatch: unsupported, watch: unsupported,
       automation: unsupported, resolveWake: unsupported, squashMerge: unsupported, expectBranch: unsupported,
@@ -583,19 +729,47 @@ function platformServices(host: DesktopHost, input: DesktopServices["input"],
       handoff: unsupported, newWorktree: unsupported, recreate: unsupported, moveMain: unsupported,
       remove: unsupported },
     streams: { open: unsupported, close: unsupported },
-    todos: { reviews: unsupported, environment: unsupported, autoFix: unsupported, write: unsupported,
+    todos: {
+      async reviews(scope) {
+        if (scope.kind !== "thread") return unsupported();
+        return desktop.reviews.listReviews({ ...local(scope.thread), status: "all" }).reviews;
+      },
+      async autoFix(thread) {
+        const { status } = desktop.reviews.readReviewAutoFix(thread);
+        return { enabled: status.armedTurnIds.length > 0, version: JSON.stringify(status) };
+      },
+      environment: unsupported, write: unsupported,
       review: unsupported, resolve: unsupported, batch: unsupported, check: unsupported, project: unsupported,
       access: unsupported, action: unsupported, reviewedStart: desktop.reviewedStart, plan: unsupported,
       disarm: unsupported, deploy: unsupported, acknowledge: unsupported },
-    operator: { requests: unsupported, reply: unsupported },
-    notifications: { snapshot: unsupported, seen: unsupported, dismiss: unsupported, manage: unsupported },
+    operator: {
+      async requests(thread, filter) {
+        if (filter === "dismissed") return unsupported();
+        const response = desktop.questions.list(thread);
+        return { ...response, serverRequests: desktop.questions.listPending(thread) };
+      },
+      reply: unsupported,
+    },
+    notifications: {
+      async snapshot() {
+        const result = await desktop.notices({ action: "snapshot" }, { titled: true });
+        if (!result.ok) throw new CommandError(E.ERR_INTERNAL);
+        return result.snapshot;
+      },
+      seen: unsupported, dismiss: unsupported, manage: unsupported },
     handoff: { prepare: unsupported, send: unsupported, import: unsupported },
     messaging: { supportsPdf: unsupported, destinations: unsupported, binding: unsupported, deliver: unsupported,
       upload },
     factory: { items: unsupported, pulls: unsupported, policies: unsupported, step: unsupported,
       openPr: unsupported, continuation: unsupported, autopilot: unsupported, refinery: unsupported },
     research: { snapshot: unsupported, changes: unsupported, events: unsupported, search: unsupported,
-      item: unsupported, harnessStatus: unsupported, harnessCheck: unsupported, swarms: unsupported,
+      item: unsupported, harnessStatus: unsupported, harnessCheck: unsupported,
+      async swarms() {
+        const result = await desktop.research.listMathosSwarms();
+        if (!result.ok) throw new CommandError(E.ERR_INTERNAL);
+        if (result.truncated) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        return result.swarms.map(({ session, swarm }) => ({ id: session, name: swarm }));
+      },
       work: unsupported, prepare: unsupported, withdraw: unsupported, update: unsupported, start: unsupported,
       reconcile: unsupported },
     checkout: { discover: unsupported, status: unsupported, request: unsupported, extend: unsupported,
