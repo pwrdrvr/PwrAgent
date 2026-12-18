@@ -36,6 +36,10 @@ async function dispatch(
   round = 0, repair?: ThreadReview,
 ): Promise<Result> {
   const model = roleModel(input, role);
+  const provider = await ports.backendForModel?.(model) ?? input.backend;
+  if (role !== "review" && provider !== input.backend) {
+    return blocked(`Select a ${role} model on the implementing thread's ${input.backend} provider.`);
+  }
   const maxUsd = ports.maxTurnUsd(input, role, model);
   if (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0 || !input.planDigest) {
     return blocked(`Confirm the guaranteed maximum cost for ${model} in Factory project settings.`);
@@ -49,7 +53,7 @@ async function dispatch(
   // Keep the full reservation unless a charge can be proven.
   await ports.reserveSpend({
     projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
-    claimId: id, planDigest: input.planDigest, maxUsd,
+    claimId: id, planDigest: input.planDigest, maxUsd, kind: role,
   });
   await input.authorize();
   const base = { id, headOid: input.headOid, round, role, model, maxUsd };
@@ -60,7 +64,7 @@ async function dispatch(
   } else {
     const response = await ports.startReview(input, {
       backend: input.backend, threadId: input.threadId, cwd: input.worktreePath, model,
-      runMode: "pwragent-sub-agent", afterReview: "auto-fix",
+      runMode: "pwragent-sub-agent", afterReview: "auto-fix", reviewBackend: provider,
       // Never let a moving branch name change the requested diff.
       target: { type: "baseBranch", branch: input.baseOid },
     });
@@ -68,7 +72,7 @@ async function dispatch(
       || !response.reviewThreadId || response.reviewThreadId === input.threadId) {
       return blocked("Independent review did not start in a distinct managed thread.");
     }
-    attempt = { ...base, turnId: response.turnId, reviewThreadId: response.reviewThreadId };
+    attempt = { ...base, turnId: response.turnId, reviewThreadId: response.reviewThreadId, reviewBackend: provider };
   }
   journal.accept(input, attempt);
   return running(attempt);
@@ -96,7 +100,7 @@ function validateReview(
   const context = entry.context;
   if (entry.id !== `managed-review:${attempt.turnId}:result` || entry.turn?.id !== attempt.turnId
     || entry.turn.status !== "completed" || entry.couldNotRun || !entry.output
-    || entry.reviewer?.backend !== input.backend || entry.reviewer.model !== attempt.model
+    || !entry.reviewer || entry.reviewer.backend !== attempt.reviewBackend || entry.reviewer.model !== attempt.model
     || context?.workspacePath !== input.worktreePath || context.gitBranch !== input.branch
     || context.headCommit !== attempt.headOid || context.baseBranch !== input.baseOid
     || !context.baseCommit || !review || review.sourceKey !== entry.id || review.origin !== "automatic"

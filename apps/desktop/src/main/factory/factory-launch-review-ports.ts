@@ -8,6 +8,7 @@ export type LaunchTerminal = Parameters<FactoryLaunchOwner["onTerminal"]>[0];
 
 export interface FactoryLaunchSpend {
   reserveSpend(request: {
+    kind: LaunchRole;
     projectKey: string;
     threadRef: string;
     claimId: string;
@@ -25,6 +26,7 @@ export interface LaunchAttempt {
   round: number;
   turnId: string;
   reviewThreadId?: string;
+  reviewBackend?: FactoryLaunchInput["backend"];
   reviewId?: string;
   maxUsd: number;
 }
@@ -35,6 +37,7 @@ export interface LaunchReviewPorts extends FactoryLaunchSpend {
   inspect(input: FactoryLaunchInput): Promise<string>;
   verifySignedRange(input: FactoryLaunchInput, from: string, to: string, commits: string[]): Promise<void>;
   listSkills(input: FactoryLaunchInput): Promise<AppServerSkillSummary[]>;
+  backendForModel?(model: string): Promise<FactoryLaunchInput["backend"]>;
   savedPrompt(input: FactoryLaunchInput): string;
   startTurn(input: FactoryLaunchInput, request: {
     id: string;

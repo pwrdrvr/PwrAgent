@@ -154,3 +154,25 @@ it("stops stale, unrelated or inconclusive reviews before issuing repairs", asyn
   expect(await resume()).toMatchObject({ status: "blocked" });
   expect(ports.startTurn).not.toHaveBeenCalled();
 });
+
+it("admits one charged turn and one skill lookup per owner for racing wakes of the same claim", async () => {
+  const { input, ports, owner } = fixture("prompt");
+  const skills = vi.spyOn(ports, "listSkills");
+  const worker = owner();
+  await Promise.all([worker.advance(input), worker.advance(input), owner().advance(input)]);
+  expect(skills).toHaveBeenCalledTimes(2);
+  expect(ports.reserveSpend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: "investigation" }));
+  expect(ports.startTurn).toHaveBeenCalledTimes(1);
+});
+
+it("does not auto-fix in a non-independent child or with a missing cost bound", async () => {
+  const { input, ports, owner, resume } = fixture();
+  ports.maxTurnUsd = () => undefined;
+  expect(await owner().advance(input)).toMatchObject({ status: "blocked" });
+  expect(ports.reserveSpend).not.toHaveBeenCalled();
+  ports.maxTurnUsd = () => 0;
+  ports.startReview = async () => ({ ...identity, turnId: "r", reviewThreadId: identity.threadId });
+  expect(await owner().advance(input)).toMatchObject({ status: "blocked" });
+  expect(await resume()).toMatchObject({ status: "blocked" });
+  expect(ports.startTurn).not.toHaveBeenCalled();
+});

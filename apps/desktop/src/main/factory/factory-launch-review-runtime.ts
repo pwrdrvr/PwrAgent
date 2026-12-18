@@ -53,10 +53,15 @@ export const verifyLaunchSignatures: LaunchReviewPorts["verifySignedRange"] = as
 export function createOwnerFactoryLaunchReview(
   registry: DesktopBackendRegistry, evidenceDir: string, spend: FactoryLaunchSpend,
 ) {
-  async function guard(input: FactoryLaunchInput, model: string) {
-    const backend = (await registry.listBackends()).backends.find((entry) => entry.kind === input.backend);
-    if (!backend?.available || !backend.launchpadOptions?.models?.some((entry) => entry.id === model)) {
-      throw new Error(`Select an available ${input.backend} model for the implementing thread. Missing ${model}.`);
+  async function backendForModel(model: string) {
+    const matches = (await registry.listBackends()).backends.filter((entry) =>
+      entry.available && entry.launchpadOptions?.models?.some((candidate) => candidate.id === model));
+    if (matches.length !== 1) throw new Error(`Select one unambiguous provider for ${model} in Factory settings.`);
+    return matches[0]!.kind;
+  }
+  async function guard(input: FactoryLaunchInput, model: string, provider = input.backend) {
+    if (await backendForModel(model) !== provider) {
+      throw new Error(`The provider for ${model} changed. Confirm the execution plan.`);
     }
     if (await registry.resolveThreadWorkspaceCwd(input.backend, input.threadId) !== input.worktreePath) {
       throw new Error("The implementing thread no longer owns this worktree.");
@@ -64,7 +69,7 @@ export function createOwnerFactoryLaunchReview(
     await input.authorize();
   }
   return createFactoryLaunchReview({
-    evidenceDir, ...spend, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
+    evidenceDir, ...spend, backendForModel, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
     async listSkills(input) {
       const cwd = input.worktreePath;
       const { data } = await registry.listSkills({ ...identity(input), cwd, cwds: [cwd], catalog: "skills", refresh: true });
@@ -98,7 +103,7 @@ export function createOwnerFactoryLaunchReview(
       }
       return registry.startFactoryLaunchReview(request, {
         headOid: input.headOid, baseOid: input.baseOid, investigationTurnId: investigation.turnId,
-        authorize: () => guard(input, request.model!),
+        authorize: () => guard(input, request.model!, request.reviewBackend),
       });
     },
     async readReview(input, { turnId }) {

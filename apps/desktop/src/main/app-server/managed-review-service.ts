@@ -1189,7 +1189,7 @@ export class ManagedReviewService {
           || params.target.type !== "baseBranch" || params.target.branch !== launch.baseOid
           || !params.cwd || reviewContext?.workspacePath !== params.cwd || reviewContext.headCommit !== launch.headOid
           || reviewContext.baseBranch !== launch.baseOid || !reviewContext.baseCommit
-          || !params.model || modelSettings.model !== params.model || reviewBackendDiffers) {
+          || !params.model || modelSettings.model !== params.model) {
           throw new Error("Factory review workspace, model or revision changed before launch.");
         }
         await launch.authorize();

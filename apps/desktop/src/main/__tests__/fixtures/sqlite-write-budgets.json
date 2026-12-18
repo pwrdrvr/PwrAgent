@@ -12,6 +12,7 @@
   "factory-recovery-transient": {"commits": 5, "note": "One PR Late transient with a repeated failure after restart. Duplicate deliveries do not write.", "observedWalBytes": 41232, "rowsChanged": 5, "statements": 5},
   "factory-launch-manual-commit": {"commits": 3, "note": "One Commit reservation, concurrent operator hold and settlement. Rejected competing initiators cost zero.", "observedWalBytes": 16512, "rowsChanged": 3, "statements": 3},
   "factory-launch-owner": {"commits": 11, "note": "Five claim and completion pairs plus one turn ID. Duplicate observations and stale competing writes cost zero.", "observedWalBytes": 49472, "rowsChanged": 11, "statements": 11},
+  "factory-launch-managed-review": {"commits": 4, "note": "Start one independent managed review, including the owner admission claim. No callback polling writes.", "observedWalBytes": 74192, "rowsChanged": 4, "statements": 4},
   "workflow-script-fallback": {"commits": 17, "note": "Pinned nested failure and one accepted group helper after refusal", "observedWalBytes": 284280, "rowsChanged": 18, "statements": 22},
   "workflow-script-retire": {"commits": 12, "note": "Checkpoint script result and retire its raw handoff payload", "observedWalBytes": 218360, "rowsChanged": 20, "statements": 21},
   "workflow-script-cancel": {"commits": 10, "note": "Cancel admitted task and retire abandoned script label", "observedWalBytes": 193640, "rowsChanged": 15, "statements": 15},
