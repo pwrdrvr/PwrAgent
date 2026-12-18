@@ -410,8 +410,15 @@ function claudeSessionReadsSee(env: NodeJS.ProcessEnv | undefined): boolean {
  * it is nearly always there.
  */
 async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionReads, dir?: string): Promise<boolean> {
+  if (dir) {
+    try {
+      if (await reader.getSessionInfo(sdkSessionId, { dir }) !== undefined) return false;
+    } catch (error) {
+      if (error instanceof ClaudeSessionReaderError) throw error;
+      // One unreadable folder says nothing about the others.
+    }
+  }
   try {
-    if (dir && await reader.getSessionInfo(sdkSessionId, { dir }) !== undefined) return false;
     return await reader.getSessionInfo(sdkSessionId) === undefined;
   } catch (error) {
     // A failed reader knows nothing of the session; say why it failed.
@@ -5105,7 +5112,9 @@ export class ClaudeBackend {
       if (session.ephemeral || !target || this.sessions.has(threadId) || this.closing) return false;
       if (this.recovering.has(threadId)) continue;
       const revision = this.options.providerEnvRevision?.();
-      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader, session.sdkSessionDir ?? session.cwd));
+      // A fork's source was written in its own thread's folder, not this one.
+      const dir = session.sdkSessionId ? session.sdkSessionDir ?? session.cwd : undefined;
+      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader, dir));
       if (this.recovering.has(threadId) || revision !== this.options.providerEnvRevision?.()) continue;
       if (!gone || this.sessions.has(threadId) || this.closing) return false;
       const current = await this.store.read(threadId);

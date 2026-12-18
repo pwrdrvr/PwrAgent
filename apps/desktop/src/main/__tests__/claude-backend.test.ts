@@ -2977,7 +2977,9 @@ describe("Claude SDK backend", () => {
       delete session.forkFromSdkSessionId;
       session.sdkSessionId = SDK_SESSION;
       await f.store.save(session);
-      read.mockRejectedValueOnce(new Error("unreadable")).mockResolvedValueOnce({ sessionId: SDK_SESSION });
+      // The folder lookup, then the full search: both unreadable.
+      read.mockRejectedValueOnce(new Error("unreadable")).mockRejectedValueOnce(new Error("unreadable"))
+        .mockResolvedValueOnce({ sessionId: SDK_SESSION });
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
@@ -3004,6 +3006,21 @@ describe("Claude SDK backend", () => {
         options?.dir ? undefined : { sessionId: SDK_SESSION });
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
       expect(read.mock.calls).toEqual([[SDK_SESSION, { dir: session.sdkSessionDir }], [SDK_SESSION]]);
+      // One unreadable folder still leaves the full search to decide.
+      read.mockReset();
+      read.mockImplementation(async (_id: string, options?: { dir?: string }) => {
+        if (options?.dir) throw new Error("EACCES");
+        return undefined;
+      });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      // A fork's source lives in its own thread's folder, so only the full search can find it.
+      delete session.sdkSessionId;
+      session.forkFromSdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      read.mockReset();
+      read.mockResolvedValue({ sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read.mock.calls).toEqual([[SDK_SESSION]]);
     });
 
     it.each([true, false])("recovers only the resumed session when startup rejects before init (matches: %s)", async (matches) => {

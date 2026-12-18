@@ -139,6 +139,23 @@ describe("ThreadView with a Claude session", () => {
     expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledTimes(2);
   });
 
+  it("checks again when a turn settles, so a reply sent into a deleted session shows the card", async () => {
+    const desktopApi = {
+      isClaudeResumeSessionMissing: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
+      continueClaudeThreadInNewSession: vi.fn(),
+    };
+    const props = { ...baseProps, desktopApi, selectedThread: claude };
+    const view = render(<ThreadView {...props} />);
+    await waitFor(() => expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledTimes(1));
+    expect(view.container.querySelector(".composer")).not.toBeNull();
+    view.rerender(<ThreadView {...props} activeTurnId="turn-1" />);
+    expect(view.container.querySelector(".composer")).not.toBeNull();
+    view.rerender(<ThreadView {...props} activeTurnId={undefined} />);
+    await screen.findByRole("button", { name: "Continue in a new session" });
+    expect(view.container.querySelector(".composer")).toBeNull();
+    expect(desktopApi.isClaudeResumeSessionMissing).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the editor while the session is checked and replaces it once the session is missing", async () => {
     const check = Promise.withResolvers<boolean>();
     const recovery = Promise.withResolvers<{ threadId: string }>();
