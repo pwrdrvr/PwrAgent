@@ -13,8 +13,21 @@ import {
 } from "./subscriptions";
 
 const { SUB_OPEN, SUB_CLOSE, SUB_ACK, SUB_RESET, EVENT_BATCH } = Pwf3FrameType.EventStream;
-type Source = Pick<ReplayLog<unknown, unknown>, "current" | "follow">;
-type Registration = { source: Source; checks: Set<() => boolean> };
+type Source<T = unknown> = Pick<ReplayLog<T, unknown>, "current" | "follow"> & {
+  // Owner-local visibility can narrow independently of the link grant.
+  // Without an event, check access to the projection itself.
+  authorized?(event?: T): boolean;
+};
+type Registration = { source: Source; resets: Set<(code: E) => void> };
+
+function permits(source?: Source, event?: unknown) {
+  try {
+    return !source?.authorized || source.authorized(event);
+  } catch {
+    // A failed owner projection must not interrupt revocation of other feeds.
+    return false;
+  }
+}
 
 export interface SubscriptionPolicy {
   localId: string;
@@ -29,6 +42,12 @@ function projection(caller: string, target: SubscriptionTarget, scope: DetCbor) 
   return JSON.stringify([caller, target.owner, target.topic, encodeCbor(scope).toString("base64")]);
 }
 
+// Check the decoded field, never a positional key that may instead hold
+// a thread, directory or run ID. A gateway compares against the final owner.
+function matchesOwner({ owner, scope }: SubscriptionTarget) {
+  return !scope || typeof scope !== "object" || !("owner" in scope) || scope.owner === owner;
+}
+
 export class NativeSubscriptionServer {
   private readonly sources = new Map<string, Registration>();
   private readonly checks = new Set<() => boolean>();
@@ -40,20 +59,24 @@ export class NativeSubscriptionServer {
 
   // Register the very same log that supplies the corresponding Lane 2 read.
   // Unrelated producers never run a subscriber callback or serialize a frame.
-  register(caller: string, target: SubscriptionTarget, source: Source) {
-    if (target.owner !== this.policy.localId) throw new RangeError("Foreign subscription source");
+  register<T>(caller: string, target: SubscriptionTarget, source: Source<T>) {
+    if (!caller || target.owner !== this.policy.localId || !matchesOwner(target)) {
+      throw new RangeError("Invalid subscription source");
+    }
     const { topic, scope } = target;
     const params = openParams({ subId: 0, topic, scope, resume: { epoch: 0n, seq: 0n } });
     const key = projection(caller, target, params.get(3)!);
     if (this.sources.has(key)) throw new Error("Duplicate subscription source");
     // The same log may back several projections or be registered again
     // after a detach. Only this registration owns its followers.
-    const registration: Registration = { source, checks: new Set() };
+    const registration: Registration = { source, resets: new Set() };
     this.sources.set(key, registration);
-    return () => {
+    return (reason: typeof E.ERR_SCOPE_DENIED | typeof E.ERR_CURSOR_EXPIRED = E.ERR_CURSOR_EXPIRED) => {
       if (this.sources.get(key) !== registration) return;
       this.sources.delete(key);
-      for (const check of registration.checks) check();
+      // A failed projection can unregister from inside its authorization
+      // callback. Detach followers without invoking the removed policy again.
+      for (const reset of registration.resets) reset(reason);
     };
   }
 
@@ -94,8 +117,7 @@ export class NativeSubscriptionServer {
       || (path.length === 1 && route?.delegatedCaller !== undefined)
       || (path.length > 1 && session.peerRole !== PeerRole.gateway && session.peerRole !== PeerRole.dual)
       || (owner !== localId && (path.length >= 8 || (session.role !== PeerRole.gateway && session.role !== PeerRole.dual)))
-      || ((topic === "shutdown" || topic === "update") && wireScope instanceof Map
-        && wireScope.get(1) !== owner)) return reject(E.ERR_SCOPE_DENIED);
+      || !matchesOwner(target)) return reject(E.ERR_SCOPE_DENIED);
 
     const access = () => this.policy.authorize(session, path, target);
     const identity = access();
@@ -123,13 +145,14 @@ export class NativeSubscriptionServer {
       return error;
     };
     if (owner === localId && !source) return reject(E.ERR_RESOURCE_NOT_FOUND);
+    if (!permits(source)) return reject(E.ERR_SCOPE_DENIED);
     const leg = owner !== localId ? upstream() : undefined;
     if (typeof leg === "number") return reject(leg);
 
     const task = new AbortController();
     const stop = () => {
       this.checks.delete(check);
-      registration?.checks.delete(check);
+      registration?.resets.delete(reset);
       signal.removeEventListener("abort", stop);
       task.abort();
     };
@@ -138,6 +161,9 @@ export class NativeSubscriptionServer {
       stop();
       session.send(subscriptionReset(subId, code, source?.current));
     };
+    // ReplayLog waits for each send before pulling another event. Retain
+    // its visibility check until the mux has finished that specific write.
+    let pendingEvent: unknown;
     const check = () => {
       if (task.signal.aborted) return false;
       // The selected link disappears from routing before watchSubscription
@@ -147,17 +173,18 @@ export class NativeSubscriptionServer {
         return false;
       }
       const current = access();
-      if (!current || current.caller !== identity.caller || (mask(current.grants) & required) !== required) {
+      if (!current || current.caller !== identity.caller || (mask(current.grants) & required) !== required
+        || !permits(source, pendingEvent)) {
         reset(E.ERR_SCOPE_DENIED);
       } else if (leg) {
         const selected = upstream();
         if (typeof selected === "number") reset(selected);
         else if (selected.next !== leg.next) reset(E.ERR_PEER_DISCONNECTED);
-      } else if (this.sources.get(key) !== registration) reset(E.ERR_CURSOR_EXPIRED);
+      }
       return !task.signal.aborted;
     };
     this.checks.add(check);
-    registration?.checks.add(check);
+    registration?.resets.add(reset);
     signal.addEventListener("abort", stop, { once: true });
     const send = (type: number, value: DetCbor) => {
       if (!check()) return;
@@ -185,9 +212,11 @@ export class NativeSubscriptionServer {
           current => send(SUB_ACK, encodeValue(op.responseSchema, { subId, current })),
           ({ epoch, seq, event }) => {
             try {
-              return send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
+              pendingEvent = event;
+              const write = send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
                 subId, epoch, baseSeq: seq - 1n, newSeq: seq, events: [event],
               }));
+              return write?.finally(() => { pendingEvent = undefined; });
             } catch {
               reset(E.ERR_INVALID_REQUEST);
             }
