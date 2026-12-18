@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type { DurableRequestReceipt } from "@pwragent/owner-core/durable-turn-request-storage";
-import type { CommandReceiptStore, StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
+import {
+  hasTransientResult, legacyReceipt, type CommandReceiptStore, type StoredCommand,
+} from "@pwragent/owner-core/pwf3-command-receipts";
 import { commandSchemas, type Receipt, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { legacyCommandKey, SqliteDurableTurnRequestStore } from "./durable-turn-request-store";
 import type { StateDb } from "./state-db";
@@ -16,7 +18,7 @@ type Row = {
 // Validate before projecting so unexpected command fields still fail closed.
 function metadata(receipt: Receipt) {
   const { value } = commandSchemas(receipt.tag).receipt.parse(receipt, "encode", []);
-  if (value.tag === "pty.reattach" || value.tag === "git.draft") delete value.result;
+  if (hasTransientResult(value.tag)) delete value.result;
   return value;
 }
 
@@ -85,7 +87,24 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
     this.legacy.write(scope, receipt);
   }
 
-  snapshot(key: string): ReplayCursor {
+  snapshot(key: string, legacy?: DurableRequestReceipt): ReplayCursor {
+    if (legacy) {
+      // V1 queue updates need not append to this log. Start and steer can
+      // each contribute one stale transition. Reuse their shared head only
+      // when this lookup's exact projection still matches its event.
+      const rows = this.stateDb.raw.prepare(`
+        SELECT epoch, seq, receipt_json FROM pwf3_command_events
+        WHERE command_key = ? AND work_id IS NULL ORDER BY seq DESC LIMIT 2
+      `).safeIntegers().all(key) as { epoch: string; seq: bigint; receipt_json: string }[];
+      const head = rows[0];
+      for (const row of rows) {
+        const event = legacyReceipt(legacy, { epoch: BigInt(row.epoch), seq: row.seq });
+        if (row.epoch === head.epoch && serialize(event) === row.receipt_json) {
+          return { epoch: BigInt(head.epoch), seq: head.seq };
+        }
+      }
+      return { epoch: newEpoch(), seq: 0n };
+    }
     const row = this.stateDb.raw.prepare(`
       SELECT epoch, seq FROM pwf3_command_events WHERE command_key = ? ORDER BY seq DESC LIMIT 1
     `).safeIntegers().get(key) as { epoch: string; seq: bigint } | undefined;

@@ -232,13 +232,41 @@ it("returns a generated Git draft only to the live caller and never stores the m
   const result = { message: "private helper-generated commit message" };
   const run = vi.fn(async (_work: CommandWork) => ({ state: "dispatched" as const, result }));
   expect((await service.dispatch(viewer, dispatch, run)).result).toEqual(result);
-  service.update(run.mock.calls[0][0], { state: "completed", outcome: "completed" });
+  const work = run.mock.calls[0][0];
+  const before = service.lookup(viewer, identity);
+  attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
+  const duplicate = await measureSqliteWrites(() => service.update(work, { state: "dispatched", result }));
+  expect(duplicate.writes.commits).toBe(0);
+  expect(duplicate.result).toEqual(before);
+  const completed = service.update(work, { state: "completed", outcome: "completed" });
+  // A deliberately omitted result isn't missing evidence to backfill on a late ACK.
+  const replay = service.update(work, { state: "dispatched", result });
+  expect(replay.snapshot).toEqual(completed.snapshot);
+  expect(replay.result).toBeUndefined();
   const events = db.raw.prepare("SELECT receipt_json FROM pwf3_command_events").pluck().all();
   expect(JSON.stringify(events)).not.toContain(result.message);
   const reopened = engine(new SqliteCommandReceiptStore(open()));
   expect(reopened.lookup(viewer, identity).result).toBeUndefined();
   expect((await reopened.dispatch(viewer, dispatch, run)).result).toBeUndefined();
   expect(run).toHaveBeenCalledOnce();
+});
+
+it("retires the stale command cursor when a second WAL owner proves a legacy turn started", () => {
+  const open = profile();
+  const db = open();
+  seedLegacy(db);
+  const commands = engine(new SqliteCommandReceiptStore(db), 300100);
+  const start = { ...lookup, tag: "turn.start" as const };
+  const before = commands.lookup(caller, start);
+  expect(before.state).toBe("uncertain");
+  const legacy = new DurableTurnRequestService({
+    storage: new SqliteDurableTurnRequestStore(open()), ownerInstanceId: "owner",
+    authorize: async () => {}, now: () => 300100, dispatch: async () => { throw new Error("unexpected dispatch"); },
+  });
+  legacy.observeQueueEvent({ ...target, queueEntryId: "old", status: "started", turnId: "turn" });
+  const after = commands.lookup(caller, start);
+  expect(after).toMatchObject({ state: "dispatched", result: { turnId: "turn" } });
+  expect(after.snapshot).not.toEqual(before.snapshot);
 });
 
 it("never reuses either legacy replay epoch after another writer prunes a shorter-lived steer", () => {
@@ -253,6 +281,7 @@ it("never reuses either legacy replay epoch after another writer prunes a shorte
   service.lookup(caller, start);
   const head = service.lookup(caller, { ...lookup, tag: "turn.steer" }).snapshot;
   expect(head.seq).toBe(2n);
+  expect(service.lookup(caller, start).snapshot).toEqual(head);
   const writer = new SqliteCommandReceiptStore(open());
   writer.transaction(() => writer.pruneExpired(BigInt(expiry - 1)));
   const remaining = engine(store, expiry - 1).lookup(caller, start);
@@ -286,6 +315,32 @@ it("prunes at expiry and starts a new log incarnation for a reused key", async (
   expect(next.snapshot.epoch).not.toBe(first.snapshot.epoch);
   expect(next.snapshot.seq).toBe(3n);
   expect(next.queueEntryId).not.toBe(first.queueEntryId);
+});
+
+it("admits a new incarnation at expiry while the old provider call is still pending", async () => {
+  const open = profile();
+  let now = expiry - 1;
+  const owner = new CommandReceipts("owner", new SqliteCommandReceiptStore(open()), encode, () => now);
+  let enter!: (work: CommandWork) => void;
+  let release!: () => void;
+  const entered = new Promise<CommandWork>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const first = owner.dispatch(caller, await command(), async work => {
+    enter(work);
+    await gate;
+    return dispatched();
+  });
+  const old = await entered;
+  try {
+    now = expiry;
+    const replacement = await owner.dispatch(caller, await command("req", now, "fresh"), dispatched);
+    expect(replacement.queueEntryId).not.toBe(old.queueEntryId);
+    expect(replacement.state).toBe("dispatched");
+  } finally {
+    release();
+    await expect(first).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  }
+  expect(engine(new SqliteCommandReceiptStore(open()), now).lookup(caller, lookup).state).toBe("dispatched");
 });
 
 it("models a single effect and stable receipt per ID across two owner handles", async () => {
