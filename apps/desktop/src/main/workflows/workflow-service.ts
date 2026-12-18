@@ -1,5 +1,7 @@
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
 import { factoryAgent, isTurnRouteSelector } from "@pwragent/shared/turn-routing";
+import { isPromptValues, type PromptReceipt } from "@pwragent/shared/prompt-template";
+import { checkPromptData, promptReceipt, PromptSkipped } from "../saved-prompts/prompt-template-service";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
 import { deliverForge, forgeFingerprint, forgeInput, sameSelection, type ForgeDelivery } from "./forge-delivery";
@@ -21,7 +23,7 @@ import { readAutomationSavings, readDreaming } from "../automation-savings/summa
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  StaleWorkflowCheckpoint, WorkflowEngine, workflowSummary, type WorkflowActor, type WorkflowRun,
+  StaleWorkflowCheckpoint, WorkflowEngine, workflowSummary, suppressedScript, type WorkflowActor, type WorkflowRun,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
@@ -461,11 +463,11 @@ export class WorkflowService {
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
     const unavailable = new Map<string, string[]>();
     return withConflictWorktree({ ...input, requireDatabaseMigrationCheck }, tree => resolveConflict(this.store, actor, input, tree, settings, {
-      render: async (name, vars) => {
+      render: async (name, vars, record) => {
         const { service } = await this.host.promptTemplateOwner({
           ...actor, transport: "mcp", ...(event ? { scriptProject: event.context.project } : {}),
         }, false);
-        return service.render(name, { vars });
+        return service.render(name, { vars, record });
       },
       ready: () => this.host.isResearchDecisionsReady(),
       model: async tier => {
@@ -588,6 +590,13 @@ export class WorkflowService {
       action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
+        let latest: PromptReceipt | undefined;
+        const record = (receipt: PromptReceipt) => {
+          latest = receipt;
+          signal.throwIfAborted();
+          if (origin.itemIndex !== undefined) receipt.itemIndex = origin.itemIndex;
+          (step.prompts ??= []).push(receipt);
+        };
         switch (node.type) {
           case "script": {
             workflowCheck(!node.pin || this.pinsAvailable, "script revision pinning unavailable");
@@ -611,7 +620,8 @@ export class WorkflowService {
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
             const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
-              node.inference === "bounded" ? reportSpend : undefined, forge, reportRoute);
+              node.inference === "bounded" ? reportSpend : undefined, forge, record, reportRoute);
+            if (latest?.skipped) return suppressedScript;
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());
             if (step.slug !== "dreaming") return drafts;
@@ -632,21 +642,47 @@ export class WorkflowService {
             }
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             if (forge && forgeReads.has(node.name)) args = { ...args, repository: forge.repository };
+            if (node.name.startsWith("prompt_template_")) {
+              const output = await this.host.callScriptTool(actor, node.name, args, signal, {
+                scriptProject: forge?.project, capabilities: { tools: [node.name] },
+              });
+              if (node.name === "prompt_template_render") {
+                const { receipt } = output as { receipt: PromptReceipt };
+                record(receipt);
+              }
+              return output;
+            }
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
             const { service } = await this.host.promptTemplateOwner({
               ...actor, transport: "mcp", ...(forge ? { scriptProject: forge.project } : {}),
             }, true);
-            const vars = Object.fromEntries(Object.entries(args).map(([key, value]) =>
-              [key, ["string", "boolean", "number"].includes(typeof value) ? value as string | boolean | number : JSON.stringify(value)]));
-            const prompt = await service.render(node.template, { vars });
-            const assigned = this.host.assignedAgents;
-            const agent = node.target?.agent ?? factoryAgent(node.selection?.worker);
-            if (agent) {
-              workflowCheck(assigned, "assigned agent service");
-              return assigned.dispatch(actor, agent, prompt, vars, "workflow", signal, node.template, undefined,
-                { origin, accepted, forgeProject: forge?.project }, node.selection, reportRoute);
+            const vars = args;
+            workflowCheck(isPromptValues(vars), "prompt variables");
+            let prompt: string;
+            try {
+              if (node.template !== undefined) {
+                const allowed = this.host.assignedAgents?.store.tools(actor);
+                workflowCheck(!allowed || allowed.includes("prompt_template_render"), "prompt tool grant");
+                prompt = await service.render(node.template, { vars, record });
+              } else {
+                checkPromptData(node.prompt);
+                prompt = node.prompt;
+                record(promptReceipt(prompt));
+              }
+              const assigned = this.host.assignedAgents;
+              const agent = node.target?.agent ?? factoryAgent(node.selection?.worker);
+              if (agent) {
+                workflowCheck(assigned, "assigned agent service");
+                const receipt = latest;
+                return await assigned.dispatch(actor, agent, prompt, vars, "workflow", signal, node.template, undefined,
+                  { origin, accepted, forgeProject: forge?.project, prompt: receipt }, node.selection, reportRoute);
+              }
+            } catch (error) {
+              if (error instanceof PromptSkipped) return { skipped: true };
+              throw error;
             }
+            const assigned = this.host.assignedAgents;
             const cwd = forge?.project ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
@@ -679,7 +715,7 @@ export class WorkflowService {
               const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
               const record = () => accepted(target, turn.effectiveModel);
               if (assigned) {
-                assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
+                assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template ?? "Workflow turn", roleSlug: node.role,
                   model: turn.effectiveModel?.model ?? model.model, agentMode: "isolated",
                   navigable: !!origin.taskId || (model.backend !== "codex" && model.backend !== "claude"),
                   status: "running", startedAt }, record);

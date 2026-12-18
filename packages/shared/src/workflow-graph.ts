@@ -10,7 +10,10 @@ export type WorkflowAction =
   | { type: "script"; slug: string; pin?: WorkflowPin; inference?: "bounded"; args?: WorkflowData }
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
-  | ({ type: "agent_turn"; waitForCompletion?: boolean; template: string; vars?: WorkflowData; costUsd: number } & (
+  | ({ type: "agent_turn"; waitForCompletion?: boolean; costUsd: number } & (
+      | { template: string; vars?: WorkflowData; prompt?: never }
+      | { prompt: string; template?: never; vars?: never }
+    ) & (
       | { selection: FactorySelection; target?: never; backend?: never; model?: never; role?: never; reasoningEffort?: never; selector?: never; serviceTier?: never }
       | { selection?: never; target: { agent: string }; selector?: never; serviceTier?: never; backend?: never; model?: never; reasoningEffort?: never; role?: never }
       | { selection?: never; target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string; selector?: string; serviceTier?: string }
@@ -120,16 +123,19 @@ function ports(raw: unknown, actionOnly = false): string[] {
     }
     case "agent_turn":
       workflowCheck(n.waitForCompletion === undefined || typeof n.waitForCompletion === "boolean", "task wait mode");
-      workflowCheck(typeof n.template === "string" && (isSavedPromptName(n.template) || factoryPrompt(n.template)),
+      if (n.prompt !== undefined) {
+        workflowCheck(typeof n.prompt === "string" && n.prompt.trim() && n.prompt.length <= 65536
+          && n.template === undefined && n.vars === undefined, "literal prompt");
+      } else workflowCheck(typeof n.template === "string" && (isSavedPromptName(n.template) || factoryPrompt(n.template)),
         "prompt template name");
       if (n.selection !== undefined) {
-        fields("waitForCompletion", "template", "vars", "costUsd", "selection");
+        fields("waitForCompletion", "prompt", "template", "vars", "costUsd", "selection");
         parseFactorySelection(n.selection, n);
       } else if (n.target !== undefined) {
-        fields("waitForCompletion", "template", "target", "vars", "costUsd");
+        fields("waitForCompletion", "prompt", "template", "target", "vars", "costUsd");
         workflowKey(workflowObject(n.target, ["agent"]).agent);
       } else {
-        fields("waitForCompletion", "template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd", "selector", "serviceTier");
+        fields("waitForCompletion", "prompt", "template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd", "selector", "serviceTier");
         // Immutable pre-selector graphs use a display label for the role.
         // Keep those labels readable even when they aren't routing tokens.
         if (n.selector !== undefined) {

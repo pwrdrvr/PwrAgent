@@ -46,6 +46,9 @@ function typeOfSchema(value: unknown): string {
 const taskOutput = '{ taskId: string; runId: string; stepId: string; iteration: number; itemIndex: number; version: number; deadline: number; '
   + 'status: "dispatching" | "running" | "completed" | "failed" | "timeout" | "cancelled" | "redirected_to_todo" | "unknown"; '
   + 'turn?: { backend: string; threadId: string; turnId: string }; redirectedToTodo?: true; todoId?: string; output?: unknown }';
+const templateOutput = "{ id?: string; filePath?: string; projectPath?: string; updatedAt?: number; name: string; scope: Scope | 'builtin'; source: 'personal' | 'repository' | 'builtin'; version: string; body: string; description?: string; mode?: 'render' | 'skip' | 'fallback'; variables?: Array<{ name: string; required?: boolean; default?: string; description?: string; enum?: string[] }> }";
+const revisionOutput = "{ author: string; version: string; timestamp: number; reason: string; deleted?: boolean; restoredFrom?: string }";
+const renderOutput = "{ text: string; receipt: { selections: Array<{ key: string; scope: Scope | 'builtin'; version: string }>; digest: string; skipped?: boolean } }";
 
 const outputs = new Map<string, [string, string]>([
   ["workflow_task_start", ["Durable task handle or terminal receipt. Check status before using output.", taskOutput]],
@@ -56,7 +59,14 @@ const outputs = new Map<string, [string, string]>([
   ["get_thread_status", ["Current thread metadata, outstanding approvals and PR automation status.",
     "{ thread: Record<string, unknown> }"]],
   ["prompt_template_preview", ["Rendered text with unresolved variables and errors. Check errors before using text.",
-    "{ text: string; missing: string[]; resolved: string[]; errors: string[] }"]],
+    renderOutput + " & { missing: string[]; resolved: string[]; errors: string[] }"]],
+  ["prompt_template_render", ["Rendered prompt or skip receipt.", renderOutput]],
+  ["prompt_template_list", ["Templates and revisions by scope.", "{ prompts: Array<Omit<" + templateOutput + ", 'body' | 'variables' | 'id' | 'filePath' | 'projectPath' | 'updatedAt'>>; errors?: Array<{ filePath: string; message: string }>; unreadable: number }"]],
+  ["prompt_template_get", ["Effective definition or saved revision.", templateOutput + " | (" + revisionOutput + " & { snapshot?: Pick<" + templateOutput + ", 'body' | 'variables' | 'mode' | 'description'> })"]],
+  ["prompt_template_history", ["Changes in reverse publication order.", "{ history: Array<" + revisionOutput + ">; next?: string }"]],
+  ["prompt_template_upsert", ["New definition.", templateOutput]],
+  ["prompt_template_restore", ["Restored definition.", templateOutput]],
+  ["prompt_template_delete", ["Reset key.", "{ deleted: string }"]],
   ["get_forge_status", ["PR/MR observations with source, freshness and errors.",
     "{ observations: Array<{ pr: Record<string, unknown>; freshness: string; fetchedAt: number | null }>; source: string; truncated: boolean; error: { code: string; message: string } | null }"]],
   ["routing_rule_test", ["Routing preview without dispatch or an audit write.",
@@ -108,9 +118,12 @@ function scriptDefinitions(details: Detail[]): string {
   const agent: string[] = [];
   const template = available.has("prompt_template_render");
   for (const [action, signature] of [
-    ["list", "()"], ["get", "(name: string)"], ["delete", "(name: string, expectedVersion?: string)"],
+    ["list", "(scope?: Scope)"], ["get", "(name: string, scope?: Scope, version?: string)"],
+    ["delete", "(name: string, expectedVersion?: string, reason?: string, scope?: Scope)"],
+    ["history", '(spec: Definitions["prompt_template_history"]["input"])'],
+    ["restore", '(spec: Definitions["prompt_template_restore"]["input"])'],
     ["upsert", '(spec: Definitions["prompt_template_upsert"]["input"])'],
-    ["preview", "(name: string, vars?: Vars)"], ["render", "(name: string, vars?: Vars)"],
+    ["preview", '(name: string | Definitions["prompt_template_preview"]["input"], vars?: Vars)'], ["render", "(name: string, vars?: Vars)"],
   ] as const) {
     const name = "prompt_template_" + action;
     if (available.has(name)) {
@@ -136,7 +149,9 @@ ${entries.join("\n")}
 };
 type Args<T> = Record<never, never> extends T ? [args?: T] : [args: T];
 type Prompt = ${typeOfSchema(promptSchema)};
-type Vars = Record<string, string | number | boolean>;
+type Scope = "agent" | "repository" | "global";
+type Binding = string | number | boolean | Vars | Binding[] | null;
+type Vars = { [key: string]: Binding };
 type Template = { template: string; vars?: Vars };
 type Model = Omit<Prompt, "prompt" | "cwd" | "maxTokens">;
 export type ScriptContext = {
@@ -165,7 +180,9 @@ const methods = new Map([
   ["prompt_template_get", "ctx.prompts.get(name)"],
   ["prompt_template_preview", "ctx.prompts.preview(name,vars)"],
   ["prompt_template_upsert", "ctx.prompts.upsert(spec)"],
-  ["prompt_template_delete", "ctx.prompts.delete(name,expectedVersion?)"],
+  ["prompt_template_delete", "ctx.prompts.delete(name,expectedVersion?,reason?,scope?)"],
+  ["prompt_template_history", "ctx.prompts.history(spec)"],
+  ["prompt_template_restore", "ctx.prompts.restore(spec)"],
   ["decisions_invoke", "ctx.decisions.available()/invoke(id,input)/invokeBatch(id,inputs)/classify(spec)"],
   ["call_mcp_tool", "ctx.embeddings.embed({connectionId,toolName,schemaRevision,arguments})"],
 ]);

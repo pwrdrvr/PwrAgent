@@ -60,11 +60,13 @@ export const guestBootstrap = String.raw`
     if (++logs <= 64) send("log", [level, args]);
   };
   const prompts = {
-    list: () => invoke("prompt_template_list"),
-    get: name => invoke("prompt_template_get", { name }),
+    list: scope => invoke("prompt_template_list", { scope }),
+    get: (name, scope, version) => invoke("prompt_template_get", { name, scope, version }),
+    history: spec => invoke("prompt_template_history", spec),
+    restore: spec => invoke("prompt_template_restore", spec),
     upsert: spec => invoke("prompt_template_upsert", spec),
-    delete: (name, expectedVersion) => invoke("prompt_template_delete", { name, expectedVersion }),
-    preview: (name, vars) => invoke("prompt_template_preview", { name, vars }),
+    delete: (name, expectedVersion, reason, scope) => invoke("prompt_template_delete", { name, expectedVersion, reason, scope }),
+    preview: (name, vars) => invoke("prompt_template_preview", typeof name === "string" ? { name, vars } : name),
     render: async (name, vars) => {
       const result = await invoke("prompt_template_render", { name, vars });
       if (typeof result?.text !== "string") throw Error("Invalid template result");
@@ -74,6 +76,7 @@ export const guestBootstrap = String.raw`
   const expand = async (spec, field, submit) => {
     const { template, vars, ...args } = spec;
     delete args.provenance;
+    if (template === undefined && vars !== undefined) throw Error("Vars require a template");
     if (template !== undefined) {
       if (args[field] !== undefined) throw Error("Choose inline text or a template");
       args[field] = await prompts.render(template, vars);

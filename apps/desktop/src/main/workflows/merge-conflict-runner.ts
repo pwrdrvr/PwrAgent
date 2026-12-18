@@ -1,4 +1,4 @@
-import type { PromptValues } from "@pwragent/shared/prompt-template";
+import type { PromptReceipt, PromptValues } from "@pwragent/shared/prompt-template";
 import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
 import { isSavedPromptName } from "@pwragent/shared/saved-prompts";
 import { scriptRevision } from "@pwragent/owner-core/script-registry";
@@ -28,7 +28,7 @@ type Stage = "preflight" | "classify" | "resolve" | "inspect" | "judge" | "polic
 type Tier = "lowRisk" | "highRisk" | "testRunner";
 type Accept = Parameters<WorkflowPorts["action"]>[3];
 export type ConflictPorts = {
-  render: (name: string, vars: PromptValues) => Promise<string>;
+  render: (name: string, vars: PromptValues, record?: (receipt: PromptReceipt) => void) => Promise<string>;
   ready: () => Promise<boolean>;
   model: (tier: Tier) => Promise<Model>;
   invoke: (args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
@@ -199,7 +199,7 @@ export async function resolveConflict(
     const render = async (vars: PromptValues) => {
       const template = args.template;
       workflowCheck(typeof template === "string" && isSavedPromptName(template), "prompt template name");
-      const body = await ports.render(template, vars);
+      const body = await ports.render(template, vars, receipt => (step.prompts ??= []).push(receipt));
       requested = { template, renderedSha256: createHash("sha256").update(body).digest("hex") };
       return body;
     };

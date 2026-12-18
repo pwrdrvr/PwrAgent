@@ -1,3 +1,4 @@
+import type { PromptReceipt } from "@pwragent/shared/prompt-template";
 import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -22,6 +23,7 @@ export type WorkflowRequest = {
 };
 export type WorkflowStep = {
   routes?: import("@pwragent/shared/turn-routing").TurnRouteDecision[];
+  prompts?: PromptReceipt[];
   port?: string;
   replayedFrom?: string;
   // Set only when the owner failed to save a reservation before dispatch.
@@ -192,8 +194,10 @@ function matches(node: Extract<WorkflowNode, { type: "match" }>, actual: unknown
   }
 }
 
-type Result = { port: string; value: unknown };
-type Task = { action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
+// Only an owner can suppress the rest of a classification branch.
+export const suppressedScript = Symbol("suppressed script");
+type Result = { port: string; value: unknown; suppressed?: boolean };
+type Task = { suppressed?: boolean; action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
 function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin): Task {
   if (action.type === "tool") checkWorkflowTool(action.name);
   let micros = 0;
@@ -210,9 +214,10 @@ function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin
 }
 
 async function dispatch(
-  ports: WorkflowPorts, { action, args, micros, origin }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission, itemIndex = 0,
+  ports: WorkflowPorts, task: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
 ): Promise<Result> {
   signal.throwIfAborted();
+  const { action, args, micros, origin } = task;
   const accounting = step.accounting ??= [];
   origin.iteration = step.iteration ?? 1;
   const receipt: typeof accounting[number] = { units: 0, measuredMicros: 0, estimatedMicros: micros, tokens: 0 };
@@ -263,7 +268,13 @@ async function dispatch(
     throw error;
   }
   attach();
-  if (action.type === "agent_turn" && value && typeof value === "object" && "skipped" in value && value.skipped === true) {
+  if (action.type === "script" && value === suppressedScript) {
+    // A prior paid decision in the same script still counts.
+    task.suppressed = !receipt.estimatedMicros && !receipt.tokens && !receipt.measuredMicros;
+    return { port: "ok", value: { skipped: true }, suppressed: true };
+  }
+  if (action.type === "agent_turn" && !receipt.turn && (value as { skipped?: boolean })?.skipped === true) {
+    task.suppressed = true;
     receipt.estimatedMicros = 0;
     return { port: "ok", value };
   }
@@ -482,7 +493,7 @@ export class WorkflowEngine {
       case "foreach": {
         const items = resolve(node.items);
         workflowCheck(Array.isArray(items) && items.length <= 256, "fan-out size");
-        for (const item of items) tasks.push(build(node.action, item));
+        for (const [index, item] of items.entries()) tasks.push(build(node.action, item, index));
         break;
       }
       case "script": case "tool": case "decision": case "agent_turn":
@@ -554,7 +565,8 @@ export class WorkflowEngine {
     for (;;) {
       const f = run.frames.at(-1)!;
       const step = f.step!;
-      const edge = this.index(f).edges.get(f.node + ":" + result.port);
+      const edge = result.suppressed ? { exit: "skipped", to: undefined }
+        : this.index(f).edges.get(f.node + ":" + result.port);
       workflowCheck(edge, "unwired result");
       step.port = result.port;
       step.outputShape = result.value === null ? "port " + result.port : shape(result.value);
@@ -679,6 +691,13 @@ export class WorkflowEngine {
           if (!this.ports.publicationStarted?.(node)) {
             signal.throwIfAborted();
             if (!replay && this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          }
+          // A suppressed turn is not a spend. Return only its own reservation.
+          for (const task of prepared.tasks) {
+            if (!task.suppressed) continue;
+            for (const frame of run.frames) frame.micros -= task.micros;
+            run.micros -= task.micros;
+            f.step.micros -= task.micros;
           }
           run.status = "running";
           this.finish(run, result);

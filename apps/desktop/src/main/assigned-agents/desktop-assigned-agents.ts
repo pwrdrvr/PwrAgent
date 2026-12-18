@@ -1,12 +1,13 @@
 import {
   factoryAgent, parseFactorySelection, type FactorySelection, type TurnRouteDecision, type TurnRouteTarget,
 } from "@pwragent/shared/turn-routing";
+import { promptReceipt } from "../saved-prompts/prompt-template-service";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import { taskPhase, type AgentDefinition, type TaskActor, type TaskEdge, type TaskThread } from "@pwragent/shared/assigned-agents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
-import type { PromptValues } from "@pwragent/shared/prompt-template";
+import type { PromptReceipt, PromptValues } from "@pwragent/shared/prompt-template";
 import type { ReadThreadFamilyPricingRequest } from "@pwragent/shared/thread-family-pricing";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { AssignedAgentHandler } from "../agent-tools/pwragent-assigned-agent-tools";
@@ -23,6 +24,7 @@ type WorkflowDispatch = {
   accepted: (turn: WorkflowActor) => void;
   // Only the owner can supply the project selected by a Forge binding.
   forgeProject?: string;
+  prompt?: PromptReceipt;
 };
 
 // Persist an allowlisted reason only. Backends can echo task content in
@@ -181,6 +183,7 @@ export class DesktopAssignedAgents {
         report?.(decision);
       }, pinned);
     };
+    const selections = workflow?.prompt?.selections ?? [];
     return this.lifecycle.dispatch(slug, projectKey, {
       caller: actor,
       wait: async (signal) => { await sleep(200, undefined, { signal }); },
@@ -194,9 +197,23 @@ export class DesktopAssignedAgents {
       prepare: async (agent) => {
         await authorizeRole(agent);
         if (!this.host.turnRouting) throw new Error("Turn routing unavailable");
+        const allowed = this.store.tools(actor);
+        prompt = task;
         if (agent.instructionsTemplateId) {
-          const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp", scriptProject: forgeProject }, true);
-          prompt = (await service.render(agent.instructionsTemplateId, { vars })) + "\n\n" + task;
+          if (allowed && !allowed.includes("prompt_template_render")) throw new Error("Role lacks prompt access");
+          const { service } = await this.host.promptTemplateOwner({
+            ...actor, transport: "mcp", scriptProject: workflow?.forgeProject,
+          }, true);
+          let role: PromptReceipt | undefined;
+          prompt = (await service.render(agent.instructionsTemplateId, { vars, record(receipt) {
+            role = receipt;
+            if (receipt.skipped && workflow?.prompt) {
+              Object.assign(workflow.prompt, promptReceipt("", [...selections, ...receipt.selections], true));
+            }
+          } })) + "\n\n" + task;
+          if (workflow?.prompt && role) {
+            Object.assign(workflow.prompt, promptReceipt(prompt, [...selections, ...role.selections]));
+          }
         }
       },
       create: async (agent) => {

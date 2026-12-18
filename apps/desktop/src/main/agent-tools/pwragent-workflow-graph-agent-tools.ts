@@ -13,7 +13,7 @@ const runId = { type: "string", pattern: "^[a-f0-9-]{36}$" };
 const data = { type: "object", additionalProperties: true };
 const node = {
   ...data, required: ["id", "type", "timeoutMs"],
-  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. Use waitForCompletion:false to request a taskId. For agent_turn specify template, vars, costUsd and selection with optional worker (worker, role or unassigned), reason and model (concrete, profile or group). Use routing_rule_test for schema and preview. Do not combine selection with target.agent or inline model fields. Use $setup.key, $input.key, $nodes.id.key and $item in args. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
+  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. Use waitForCompletion:false to request a taskId. For agent_turn specify template with optional nested vars or a literal prompt alone, costUsd and selection with optional worker (worker, role or unassigned), reason and model (concrete, profile or group). Use routing_rule_test for schema and preview. Do not combine selection with target.agent or inline model fields. Use $setup.key, $input.key, $nodes.id.key and $item in args. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
 };
 const graph = {
   type: "object", additionalProperties: false, required: ["id", "slug", "version", "inputs", "nodes", "edges", "limits"],

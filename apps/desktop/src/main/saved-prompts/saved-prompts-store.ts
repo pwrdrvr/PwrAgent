@@ -8,9 +8,10 @@
  * Reads happen when the composer's `/` picker opens, so there is no watcher:
  * a hand edit shows the next time the picker opens.
  */
-import { createHash, randomUUID } from "node:crypto";
-import { link, lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { link, lstat, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promptHistory, promptVersion, rejectLink, type PromptChange } from "./prompt-history";
 import { lock } from "proper-lockfile";
 import { parsePromptVariables } from "@pwragent/shared/prompt-template";
 import {
@@ -43,9 +44,7 @@ export function resolveSavedPromptsDirectory(pwragentRoot: string): string {
   return path.join(pwragentRoot, SAVED_PROMPTS_DIRECTORY_NAME);
 }
 
-export function promptVersion(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
+export { promptVersion };
 
 export function expectedPromptVersion(value: unknown) {
   if (value === undefined) return {};
@@ -154,7 +153,9 @@ function readRepositoryPrompts(projectPath: string): Promise<SavedPromptsListRes
 export async function listSavedPrompts(params: {
   directory: string;
   request: SavedPromptsListRequest;
+  includeRules?: boolean;
 }): Promise<SavedPromptsListResult> {
+  const visible = (prompt: SavedPrompt) => params.includeRules || (!prompt.mode && !prompt.name.includes("*"));
   const { projectPath, includeRepository } = params.request;
   if (params.request.allProjects) {
     const results = await Promise.all([
@@ -162,7 +163,7 @@ export async function listSavedPrompts(params: {
       ...(params.request.repositoryProjectPaths ?? []).map(readRepositoryPrompts),
     ]);
     const errors = results.flatMap((result) => result.errors ?? []);
-    return { prompts: results.flatMap((result) => result.prompts), ...(errors.length ? { errors } : {}) };
+    return { prompts: results.flatMap((result) => result.prompts).filter(visible), ...(errors.length ? { errors } : {}) };
   }
   const [personal, repository] = await Promise.all([
     readPromptDirectory({ directory: params.directory, source: "personal" }),
@@ -172,7 +173,7 @@ export async function listSavedPrompts(params: {
   ]);
   const errors = [...personal.errors ?? [], ...repository.errors ?? []];
   return {
-    prompts: savedPromptsForProject([...personal.prompts, ...repository.prompts], projectPath),
+    prompts: savedPromptsForProject([...personal.prompts, ...repository.prompts], projectPath).filter(visible),
     ...(errors.length ? { errors } : {}),
   };
 }
@@ -234,48 +235,34 @@ function personalPromptFile(directory: string, id: string): string {
   return path.resolve(filePath);
 }
 
-/** Claim `<name>.md`, or `<name>-2.md` and so on when that file exists. */
-async function claimNewPromptFile(directory: string, name: string): Promise<string> {
-  for (let suffix = 1; suffix <= MAX_NAME_SUFFIX; suffix += 1) {
-    const filePath = path.join(directory, `${suffix === 1 ? name : `${name}-${suffix}`}${SAVED_PROMPT_FILE_EXTENSION}`);
-    try {
-      // `wx` fails when the file exists, so two saves never share a file.
-      const handle = await open(filePath, "wx");
-      await handle.close();
-      return filePath;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-  }
-  throw new Error(`Too many saved prompts are named ${name}.`);
-}
-
-// Publish complete files exclusively, including across owner processes. A
-// concurrent creator wins the name, then our upsert replaces that same file.
-// A filename already used by another scope still needs a distinct suffix.
-async function publishNewTemplate(directory: string, name: string, temporary: string, createOnly: boolean): Promise<string> {
-  for (let suffix = 1; suffix <= MAX_NAME_SUFFIX; suffix += 1) {
+/** Choose an unused name under the directory lease. Publish with an
+ * exclusive link so even an outside writer cannot be overwritten. */
+async function newPromptPath(directory: string, name: string) {
+  for (let suffix = 1; suffix <= MAX_NAME_SUFFIX; suffix++) {
     const filePath = path.join(directory, (suffix === 1 ? name : name + "-" + suffix) + SAVED_PROMPT_FILE_EXTENSION);
     try {
-      await link(temporary, filePath);
-      await unlink(temporary);
-      return filePath;
+      await lstat(filePath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-    const info = await lstat(filePath);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
-    const existing = parseSavedPromptFile({ filePath, source: "personal", text: await readFile(filePath, "utf8") });
-    if (existing.name === name && !existing.projectPath && existing.body.trim()) {
-      if (createOnly) throw new Error(promptConflict);
-      await rename(temporary, filePath);
-      return filePath;
+      if (isMissing(error)) return filePath;
+      throw error;
     }
   }
   throw new Error("Too many saved prompts are named " + name);
 }
 
-/** Whether a file is the one `claimNewPromptFile` would name for `name`. */
+async function captureCurrent(directory: string, filePath: string) {
+  const info = await rejectLink(filePath);
+  if (!info) return;
+  if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new Error(promptConflict);
+  const text = await readFile(filePath, "utf8");
+  const { name, projectPath, body, variables, description, mode } =
+    parseSavedPromptFile({ text, filePath, source: "personal" });
+  const history = promptHistory(directory, name, projectPath);
+  await history.capture(promptVersion(text), info.mtimeMs, { body, variables, description, mode });
+  return history;
+}
+
+/** Whether a file is the one `newPromptPath` would name for `name`. */
 function fileFitsName(filePath: string, name: string): boolean {
   // Case-blind: on a case-insensitive disk `Review.md` is `review.md`.
   const stem = path.basename(filePath).slice(0, -SAVED_PROMPT_FILE_EXTENSION.length).toLowerCase();
@@ -291,6 +278,7 @@ const writes = new Map<string, Promise<void>>();
 async function writePrompt<T>(directory: string, write: (assertCurrent: () => void) => Promise<T>): Promise<T> {
   const key = path.resolve(directory);
   const result = (writes.get(key) ?? Promise.resolve()).then(async () => {
+    await rejectLink(key);
     await mkdir(key, { recursive: true });
     let compromised = false;
     const busy = "Prompts are busy in another window. Try again.";
@@ -340,23 +328,38 @@ export async function saveSavedPrompt(params: {
   directory: string;
   request: SavedPromptSaveRequest;
   upsertByName?: boolean;
+  mode?: SavedPrompt["mode"];
+  change?: PromptChange;
 }): Promise<SavedPrompt> {
   return writePrompt(params.directory, assertCurrent => saveFile(params, assertCurrent));
 }
 
 async function saveFile(params: Parameters<typeof saveSavedPrompt>[0], assertCurrent: () => void): Promise<SavedPrompt> {
   const { directory, request } = params;
-  const name = toSavedPromptName(request.name);
+  const wildcard = params.upsertByName && request.name.endsWith("*");
+  const name = wildcard ? request.name : toSavedPromptName(request.name);
+  const stem = wildcard ? "rule-" + promptVersion(name) : name;
   const body = request.body.replace(/\r\n?/g, "\n");
-  const text = serializeSavedPromptFile({
+  const serialized = serializeSavedPromptFile({
     name,
     description: request.description,
     variables: request.variables,
     body,
     projectPath: request.projectPath,
   });
+  const mode = params.mode;
+  const extra = mode && mode !== "render" ? "promptMode: " + mode + "\n" : "";
+  // A restore is a new revision even when its Markdown body is identical.
+  const text = !params.change ? serialized : serialized.replace("---\n", "---\n# revision " + randomUUID() + "\n" + extra);
   if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Prompt metadata is too large.");
-  const replacing = request.id ? personalPromptFile(directory, request.id) : undefined;
+  let replacing = request.id ? personalPromptFile(directory, request.id) : undefined;
+  if (params.upsertByName && !replacing && !request.expectedVersion) {
+    // A concurrent first save may have won since the owner's lookup.
+    const { prompts } = await readPromptDirectory({ directory, source: "personal" });
+    const current = prompts.filter(p => p.name === name && sameSavedPromptProject(p.projectPath, request.projectPath));
+    if (current.length > 1) throw new Error(promptConflict);
+    replacing = current[0]?.filePath;
+  }
   const target = request.replace ? personalPromptFile(directory, request.replace.id) : undefined;
   if (replacing) await checkFileVersion(replacing, request.expectedVersion);
   if (request.expectedVersion && !replacing && request.expectedVersion !== "new") throw new Error(promptConflict);
@@ -374,36 +377,36 @@ async function saveFile(params: Parameters<typeof saveSavedPrompt>[0], assertCur
   }
   const moving = replacing !== undefined && (target || (!params.upsertByName && !fileFitsName(replacing, name)));
   const temporary = path.join(directory, randomUUID() + ".tmp");
-  let filePath: string;
+  const existing = target ?? (moving ? undefined : replacing);
+  const filePath = existing ?? await newPromptPath(directory, stem);
+  if (params.change) {
+    if (replacing) await captureCurrent(directory, replacing);
+    if (target) await captureCurrent(directory, target);
+  }
+  const publish = params.change && await promptHistory(directory, name, request.projectPath).stage(
+    params.change, promptVersion(text), { body, variables: request.variables, description: request.description, mode }, filePath,
+  );
+  const backup = temporary + ".source";
+  let staged = false;
   try {
     await writeFile(temporary, text, { encoding: "utf8", flag: "wx" });
     assertCurrent();
-    if ((params.upsertByName || request.expectedVersion === "new") && !replacing && !request.projectPath) {
-      filePath = await publishNewTemplate(directory, name, temporary, request.expectedVersion === "new");
-    } else {
-      filePath = target ?? (replacing && !moving ? replacing : await claimNewPromptFile(directory, name));
-      // Stage the source outside the picker. A failed publication restores
-      // the original name and leaves the previous destination untouched.
-      const backup = temporary + ".source";
-      let staged = false;
-      try {
-        if (moving && replacing) {
-          await rename(replacing, backup);
-          staged = true;
-        }
-        assertCurrent();
-        await rename(temporary, filePath);
-      } catch (error) {
-        if (staged && replacing) await rename(backup, replacing);
-        if (!target && filePath !== replacing) await unlink(filePath).catch(() => undefined);
-        throw error;
-      }
-      if (staged) await unlink(backup).catch(() => undefined);
+    if (moving && replacing) {
+      await rename(replacing, backup);
+      staged = true;
     }
+    assertCurrent();
+    if (existing) await rename(temporary, filePath);
+    else await link(temporary, filePath);
   } catch (error) {
-    await unlink(temporary).catch(() => undefined);
+    if (staged && replacing) await rename(backup, replacing);
+    await publish?.(false);
     throw error;
+  } finally {
+    await unlink(temporary).catch(() => undefined);
   }
+  await publish?.(true);
+  if (staged) await unlink(backup).catch(() => undefined);
   const info = await stat(filePath);
   const prompt = parseSavedPromptFile({ text, filePath, source: "personal", updatedAt: info.mtimeMs });
   return { ...prompt, version: promptVersion(text) };
@@ -423,13 +426,25 @@ export function parseSavedPromptDeleteRequest(payload: unknown): SavedPromptDele
 export async function deleteSavedPrompt(params: {
   directory: string;
   request: SavedPromptDeleteRequest;
+  change?: PromptChange;
 }): Promise<void> {
   const filePath = personalPromptFile(params.directory, params.request.id);
   await writePrompt(params.directory, async assertCurrent => {
     await checkFileVersion(filePath, params.request.expectedVersion);
-    assertCurrent();
-    await unlink(filePath).catch((error: unknown) => {
-      if (!isMissing(error)) throw error;
-    });
+    if (!params.change) {
+      assertCurrent();
+      return unlink(filePath).catch(error => { if (!isMissing(error)) throw error; });
+    }
+    const history = await captureCurrent(params.directory, filePath);
+    if (!history) return;
+    const publish = await history.stage(params.change, promptVersion(randomUUID()), undefined, filePath);
+    try {
+      assertCurrent();
+      await unlink(filePath);
+    } catch (error) {
+      await publish?.(false);
+      throw error;
+    }
+    await publish?.(true);
   });
 }

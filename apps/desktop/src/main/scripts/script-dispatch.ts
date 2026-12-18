@@ -1,3 +1,5 @@
+import { checkPromptData, promptReceipt, PromptSkipped } from "../saved-prompts/prompt-template-service";
+import type { PromptReceipt } from "@pwragent/shared/prompt-template";
 import { decisionSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import { scriptObject } from "@pwragent/owner-core/script-registry";
 import {
@@ -50,6 +52,11 @@ export function scriptDispatch(
   record: ScriptRunRecord, signal: AbortSignal, deadline: number,
 ) {
   let promptReserved = false;
+  function recordText(text: string) {
+    const receipt = promptReceipt(text);
+    if (record.prompts?.at(-1)?.digest !== receipt.digest) (record.prompts ??= []).push(receipt);
+  }
+
   function kv(method: "get" | "set" | "delete" | "digest", args: ScriptData) {
     if (capabilities.kv !== true) denied();
     return cursor.call(method, args);
@@ -99,7 +106,18 @@ export function scriptDispatch(
         if (!permitsScriptTool(name, capabilities.tools, caller.toolAllowlist)) denied();
         const input = validate(() => scriptObject(args.args));
         record.toolCallCount++;
-        return caller.tool(name, input, signal);
+        const result = caller.tool(name, input, signal);
+        if (name === "prompt_template_render") return result.then(value => {
+          signal.throwIfAborted();
+          // Read only the dedicated owner's result, never guest metadata.
+          const receipt = (value as { receipt?: PromptReceipt })?.receipt;
+          checkPromptData(value);
+          if (receipt) (record.prompts ??= []).push(receipt);
+          if (receipt?.skipped) throw new PromptSkipped();
+          return value;
+        });
+        if (name === "handoff_task" && typeof input.task === "string") recordText(input.task);
+        return result;
       }
       case "kv.get": return kv("get", args);
       case "kv.set": return kv("set", args);
@@ -124,6 +142,7 @@ export function scriptDispatch(
         promptReserved = true;
         const admit = () => {
           signal.throwIfAborted();
+          recordText(spec.prompt);
           record.agentPromptCount++;
           caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
         };

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -27,8 +28,8 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
   try {
     const store = new AssignedAgentStore(db, () => true);
     const service = new PromptTemplateService(tempDir, { thread: { id: actor.threadId } });
-    await service.upsert({ name: "guide", body: "Plan {{count}} for {{thread.id}}" });
-    await service.upsert({ name: "work", body: "Implement {{count}}" });
+    const guide = await service.upsert({ name: "guide", body: "Plan {{count}} for {{thread.id}}" });
+    const work = await service.upsert({ name: "work", body: "Implement {{count}}" });
     const listeners = new Set<(event: AgentEvent) => void>();
     let turn = 0;
     let mode = "full-access";
@@ -132,6 +133,13 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     expect((await call("workflow_trigger", { slug: "test", input: {} })).isError).toBeFalsy();
     expect.soft(await finished.promise).toMatchObject({ status: "succeeded", exit: "done" });
     expect.soft(receipts(await finished.promise)).toEqual([{ thread_id: "persistent", turn_id: "3", units: 1 }]);
+    expect(graphs.runs(actor, (await finished.promise).id).steps?.find(s => s.node === "step")?.prompts).toEqual([{
+      selections: [
+        { key: "work", scope: "global", version: work.version },
+        { key: "guide", scope: "global", version: guide.version },
+      ],
+      digest: createHash("sha256").update("Plan 4 for manager\n\nImplement 4").digest("hex"),
+    }]);
     expect.soft(startTurn.mock.calls[2]).toMatchObject([{
       messageOrigin: { kind: "agent", sourceThread: { threadId: "manager" } },
     }, "automation"]);

@@ -1,3 +1,5 @@
+import { promptReceipt } from "../saved-prompts/prompt-template-service";
+import type { PromptReceipt } from "@pwragent/shared/prompt-template";
 import { ProviderConcurrencyScheduler, type ProviderConcurrencyWaitEntry } from "@pwragent/owner-core/provider-concurrency-scheduler";
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -44,6 +46,8 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     admitTurn(_run, step, index) {
       const receipt = step.accounting![index]!;
       expect(receipt.units).toBe(0);
+      const itemIndex = Number(receipt.turn!.turnId);
+      expect(step.prompts).toContainEqual({ ...promptReceipt(String(itemIndex)), itemIndex });
       expect(receipt.requested).toMatchObject({ model: "test", effective: { backend: provider, model: "routed" } });
       admissions.push(receipt.turn!.turnId);
     },
@@ -91,7 +95,11 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     resolveAgentCallerExecutionMode: () => step("full-access", "mode"),
     getThreadAgentMetadata: () => step({}, "metadata"),
     promptTemplateOwner: () => step({ service: {
-      render: (_: string, { vars }: { vars: { index: string } }) => step(vars.index, "render"),
+      render: async (_: string, { vars, record }: { vars: { index: number }; record: (receipt: PromptReceipt) => void }) => {
+        const text = await step(String(vars.index), "render");
+        record(promptReceipt(text));
+        return text;
+      },
     } }, "template"),
     resolveThreadWorkspaceCwd: () => step("cwd", "workspace"),
     interruptTurn: async () => {},

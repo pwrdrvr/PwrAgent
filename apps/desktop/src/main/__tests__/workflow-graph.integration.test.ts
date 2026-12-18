@@ -168,7 +168,7 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     promptTemplateOwner: async () => ({ service: new PromptTemplateService(tempDir) }),
     callScriptTool: async (_actor: unknown, tool: string) => {
       tools.push(tool);
-      if (tool === "read_ci_job_log") return { text: "failure" };
+      if (tool === "read_ci_job_log") return { log: { failureExcerpts: ["failure"], next: null } };
       if (tool === "decisions_invoke") return { answers: [{ choice }] };
       return { ok: true };
     },

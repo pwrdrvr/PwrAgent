@@ -26,7 +26,7 @@ export function scriptOperationSupported(name: string): boolean {
 export function scriptOperationAllowed(name: string, mode: unknown): boolean {
   return isThreadExecutionMode(mode) && scriptOperationSupported(name)
     && (mode === "full-access" || (!assignedAgentRequiresFullAccess(name) && !workflowRequiresFullAccess(name)
-      && !/^(prompt_template|routing_rule)_(upsert|delete)$/.test(name)));
+      && !/^(prompt_template|routing_rule)_(upsert|delete|restore)$/.test(name)));
 }
 
 /** Check saved selections without opening a connector. The exact tool and

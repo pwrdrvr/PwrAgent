@@ -2213,9 +2213,11 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
-  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject }, preview) => {
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject, source }, preview) => {
     const ref = { backend, threadId };
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    const author = buildThreadIdentityKey(backend, threadId);
+    const identity = { author: (source === "script" ? "Script · " : "MCP · ") + author, agentId: overlay?.agent ? JSON.stringify([resolveActiveProfileName(), author]) : undefined };
     if (scriptProject !== undefined) {
       const roots = await this.resolveThreadFileAccessRoots(backend, threadId);
       if (!scriptProject || !roots.includes(scriptProject)) throw new Error("Prompt project outside worker scope");
@@ -2228,7 +2230,7 @@ export class DesktopBackendRegistry {
           projectPath: scriptProject, repo: { path: scriptProject },
           thread: { id: threadId, title: overlay?.title },
           git: { base: live?.baseBranch },
-        }),
+        }, identity),
       };
     }
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
@@ -2250,7 +2252,7 @@ export class DesktopBackendRegistry {
     }
     return {
       mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
-      service: new PromptTemplateService(resolvePwragentRoot(), context),
+      service: new PromptTemplateService(resolvePwragentRoot(), context, identity),
     };
   };
 

@@ -79408,3 +79408,58 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   max-height: 12rem;
   overflow: auto;
 }
+
+.prompt-library,
+.prompt-library label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.prompt-library {
+  padding: 16px;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.prompt-library__fields,
+.prompt-library__actions {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.prompt-library__fields label,
+.prompt-library__actions span {
+  flex: 1 1 180px;
+}
+
+.prompt-library__actions {
+  align-items: center;
+}
+
+.prompt-library textarea.settings-input,
+.prompt-library pre {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  font-size: var(--editor-text-size);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  color: var(--text-primary);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.prompt-library pre {
+  max-height: 20rem;
+  overflow: auto;
+  padding: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}

@@ -143,7 +143,7 @@ function fixture(decisions?: (db: StateDb) => OpenAIDecisionsService) {
     await Promise.resolve();
     return result;
   }
-  return { run, terminal, completion, heads, db, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
+  return { prompts: new PromptTemplateService(tempDir), run, terminal, completion, heads, db, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
 }
 
 it("shares the baseline and decision across distinct and repeated heads while rechecking each PR", async () => {
@@ -635,4 +635,14 @@ it.each([false, true])("screens only the admitted feedback revision (edited: %s)
   });
   expect(await f.terminal.promise).toMatchObject({ exit: edited ? "withheld" : "screened" });
   expect(f.decision).toHaveBeenCalledTimes(edited ? 0 : 1);
+});
+
+it("ends a suppressed CI classification without a decision, model call or fabricated result", async () => {
+  const f = fixture();
+  await f.prompts.upsert({ name: "ci-compare", body: "skip", mode: "skip" });
+  const run = await f.run("pr-ci-failure", { number: 1, headSha });
+  expect(run).toMatchObject({ status: "succeeded", exit: "skipped", micros: 0 });
+  expect(f.decision).not.toHaveBeenCalled();
+  expect(f.generate).not.toHaveBeenCalled();
+  expect(f.notice).not.toHaveBeenCalled();
 });

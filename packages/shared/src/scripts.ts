@@ -51,6 +51,7 @@ export type ScriptDefinition = { manifest: ScriptManifest; source: string };
 
 export type ScriptRunRecord = {
   routes?: TurnRouteDecision[];
+  prompts?: import("./prompt-template").PromptReceipt[];
   runId: string;
   parentRunId?: string;
   sourceHash?: string;

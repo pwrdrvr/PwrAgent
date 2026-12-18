@@ -145,7 +145,9 @@ export class ScriptService {
   async workflow(
     actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin,
     reportSpend?: ScriptCaller["reportSpend"],
-    forge?: ForgeContext, reportRoute?: (decision: TurnRouteDecision) => void,
+    forge?: ForgeContext,
+    reportPrompt?: (receipt: import("@pwragent/shared/prompt-template").PromptReceipt) => void,
+    reportRoute?: (decision: TurnRouteDecision) => void,
   ) {
     const location = await this.location(actor);
     signal.throwIfAborted();
@@ -173,10 +175,12 @@ export class ScriptService {
     const result = script.scope === "builtin" && slug === "pr-ci-classify"
       ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute, input)
       : await execute();
+    result.prompts?.forEach(receipt => reportPrompt?.(receipt));
     if (!result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
     }
     if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
+    if (!reportPrompt && result.prompts?.some(p => p.skipped)) throw new Error("Missing required script evidence");
     return result.result;
   }
 
