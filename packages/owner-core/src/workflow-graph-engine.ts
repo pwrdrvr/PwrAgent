@@ -93,7 +93,7 @@ export type WorkflowRun = {
   actor: WorkflowActor;
   forge?: WorkflowForgeContext;
   prKey?: string;
-  source?: "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
+  source?: "event" | "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
   retryFrom?: "entry" | "failed_step";
