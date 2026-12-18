@@ -115,6 +115,7 @@ import {
 import {
   findAdvertisedAcpCompactCommand,
   formatAcpCompactCommandPrompt,
+  isAcpCompactPromptBlocks,
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
@@ -4496,6 +4497,15 @@ export class DesktopBackendRegistry {
   }
 
   async publishLocalEvent(event: AgentEvent): Promise<void> {
+    // A refused compact handoff leaves the original Antigravity turn running.
+    // There may be no turn end to wake a steer queued during the handoff.
+    if (event.backend === "acp:antigravity" && event.federationTarget?.scope !== "remote"
+      && event.notification.method === "thread/autoCompaction/updated") {
+      const { threadId, phase } = event.notification.params;
+      if (phase !== "steering" && phase !== "starting" && phase !== "compacting") {
+        this.threadTurnQueue.scheduleThreadDrain({ backend: event.backend, threadId });
+      }
+    }
     if (event.notification.method === "directory/threadsCollapsed/updated"
       && event.federationTarget?.scope !== "remote") {
       const params = readRecord(event.notification.params);
@@ -18281,7 +18291,8 @@ export class DesktopBackendRegistry {
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
 
-  private isCodexSteerTargetCompacting(request: SteerTurnRequest): boolean {
+  private isSteerTargetCompacting(request: SteerTurnRequest): boolean {
+    if (request.backend !== "codex" && request.backend !== "claude" && request.backend !== "acp:antigravity") return false;
     if (!this.isActiveTurnCompacting(request)) return false;
     // A different turn's compact must take the stale-target fallback.
     this.assertExpectedSteerTurn(request);
@@ -18297,7 +18308,7 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
-    isCodexCompacting: (request) => this.isCodexSteerTargetCompacting(request),
+    isSteerTargetCompacting: (request) => this.isSteerTargetCompacting(request),
     isQueueDispatch: (request) => this.threadTurnQueue.isAdmittedEntry(request.requestId),
     recordCompactTurn: (request) => {
       this.assertExpectedSteerTurn(request);
@@ -18308,11 +18319,12 @@ export class DesktopBackendRegistry {
       && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
-    queue: async (params, messageOrigin, origin) => {
+    queue: async (params, messageOrigin, origin, compact) => {
       // Recovery belongs only to the compacted assignment, never a later turn.
       if (messageOrigin?.systemReason === "compaction-recovery") throw new CompactionRecoveryRevoked();
       // Only take composer settings. The steer owns its input and origin.
-      const settings = params.backend === "codex" ? params.fallback?.turn : undefined;
+      const deferStart = compact || params.backend === "codex";
+      const settings = deferStart ? params.fallback?.turn : undefined;
       const queued = await this.admitThreadAttachments(
         { backend: params.backend, threadId: params.threadId, input: params.input },
         (input, onAdmission) => this.threadTurnQueue.submitSteer({
@@ -18321,6 +18333,8 @@ export class DesktopBackendRegistry {
           input,
           messageOrigin,
           origin,
+          ...(compact && params.backend === "claude" && params.delivery === "now"
+            ? { interruptTurnId: params.expectedTurnId } : {}),
           ...(settings ? {
             executionMode: settings.executionMode,
             collaborationMode: settings.collaborationMode,
@@ -18329,7 +18343,7 @@ export class DesktopBackendRegistry {
             serviceTier: settings.serviceTier,
             fastMode: settings.fastMode,
           } : {}),
-        }, { onAdmission, deferStart: params.backend === "codex" }),
+        }, { onAdmission, deferStart }),
       );
       return queued.entry;
     },
@@ -18347,7 +18361,7 @@ export class DesktopBackendRegistry {
       ...params,
       input,
       messageOrigin,
-      ...(this.threadTurnQueue.isAdmittedEntry(params.requestId) ? { rejectIfCompacting: true } : {}),
+      rejectIfCompacting: true,
     }),
     retainClaude: async (params, messageId, messageOrigin) => {
       await this.persistThreadMessageOrigin({ backend: "claude", threadId: params.threadId,
@@ -18393,7 +18407,12 @@ export class DesktopBackendRegistry {
             threadId: params.threadId,
             expectedTurnId: params.expectedTurnId,
           });
-          const rejectIfCompacting = this.threadTurnQueue.isAdmittedEntry(params.requestId);
+          // The monitor can claim this turn during prompt preparation or lock acquisition.
+          if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+            && this.isSteerTargetCompacting(params)) {
+            throw new CompactTurnSteerDeferred();
+          }
+          const rejectIfCompacting = acpBackend === "acp:antigravity" || this.threadTurnQueue.isAdmittedEntry(params.requestId);
           return await this.acpBackend.steerSession({
             backend: acpBackend,
             content: promptPayload.promptContent,
@@ -18406,6 +18425,15 @@ export class DesktopBackendRegistry {
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
             text,
+          }).catch((error: unknown) => {
+            // A rejected manual replacement leaves the original turn running
+            // without a monitor transition or terminal to wake deferred steers.
+            if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+              && isAcpCompactPromptBlocks(promptPayload.promptContent,
+                this.acpBackend.getSession(acpBackend, params.threadId)?.availableCommands)) {
+              this.threadTurnQueue.scheduleThreadDrain(params);
+            }
+            throw error;
           });
         },
       ),
@@ -18449,7 +18477,7 @@ export class DesktopBackendRegistry {
           throw new Error("Selected backend does not support turn/steer");
         }
         const checkCompaction = () => {
-          if (this.isCodexSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
+          if (this.isSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
         };
         if (messageOrigin?.systemReason !== "compaction-recovery") checkCompaction();
         return await client.steerTurn({
