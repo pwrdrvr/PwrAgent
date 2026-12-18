@@ -27,6 +27,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryProjectSetupRequest,
+  FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
   FactoryOpenLocalPrRequestPayload,
@@ -64,6 +66,7 @@ import {
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
+  FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
@@ -115,6 +118,7 @@ const channels = [
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
+  FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
@@ -172,6 +176,7 @@ export function registerFactoryIpcHandlers(
     openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
     controlFactoryThreadContinuation?(request: FactoryControlThreadContinuationRequest): Promise<FactoryControlThreadContinuationResult>;
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
+    factoryProjectSetup?(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot>;
     readFactoryWorkflowLibrary?(): Promise<FactoryWorkflowLibrarySnapshot>;
     saveFactoryWorkflowLibrary?(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
     readFactoryFederationPolicies?(
@@ -296,6 +301,7 @@ export function registerFactoryIpcHandlers(
     [FACTORY_OPEN_LOCAL_PR_CHANNEL, "openFactoryLocalPullRequest"],
     [FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, "controlFactoryThreadContinuation"],
     [FACTORY_LIST_PROJECT_SKILLS_CHANNEL, "listFactoryProjectSkills"],
+    [FACTORY_PROJECT_SETUP_CHANNEL, "factoryProjectSetup"],
     [FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, "saveFactoryWorkflowLibrary"],
     [FACTORY_READ_FEDERATION_POLICIES_CHANNEL, "readFactoryFederationPolicies"],
     [FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, "setFactoryPeerAutopilotMode"],

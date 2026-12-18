@@ -182,7 +182,7 @@ import {
   WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, AUTOMATION_SAVINGS_CHANNEL, FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
-  FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_PROJECT_SETUP_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
@@ -197,6 +197,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryProjectSetupRequest,
+  FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
   FactoryOpenLocalPrRequestPayload,
@@ -3310,6 +3312,8 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, request),
   listFactoryProjectSkills: (request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> =>
     ipcRenderer.invoke(FACTORY_LIST_PROJECT_SKILLS_CHANNEL, request),
+  factoryProjectSetup: (request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> =>
+    ipcRenderer.invoke(FACTORY_PROJECT_SETUP_CHANNEL, request),
   readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>
     ipcRenderer.invoke(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL),
   saveFactoryWorkflowLibrary: (library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> =>

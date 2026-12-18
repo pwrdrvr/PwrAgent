@@ -39,6 +39,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryProjectSetupRequest,
+  FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
   FactoryOpenLocalPrRequestPayload,
@@ -1829,6 +1831,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: FactoryControlThreadContinuationRequest,
   ) => Promise<FactoryControlThreadContinuationResult>;
   listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
+  factoryProjectSetup?: (request: FactoryProjectSetupRequest) => Promise<FactoryProjectSetupSnapshot>;
   readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
   saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
   readFactoryFederationPolicies?: (

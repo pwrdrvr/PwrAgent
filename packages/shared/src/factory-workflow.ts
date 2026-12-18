@@ -125,11 +125,15 @@ export type FactoryProjectSetupRequest =
     action: "preview" | "save";
     expectedRevision: string;
     reattestCosts?: boolean;
+    expectedPlanDigest?: string;
     assignment: FactoryProjectWorkflowAssignment;
     tracked: boolean;
   };
 
 export interface FactoryProjectSetupSnapshot {
+  localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
+  effectiveMode: FactoryAutopilotMode;
+  plan: { digest: string; summaries: string[]; holds: string[] };
   projectKey: string;
   revision: string;
   tracked: boolean;
@@ -145,6 +149,8 @@ export interface FactoryProjectSetupSnapshot {
 }
 
 export interface FactoryProjectWorkflowAssignment {
+  /** Set only by the owner after verifying an operator's cost attestation. */
+  attestedPlanDigest?: string;
   automation?: FactoryProjectAutomation;
   workflowId: string;
   openPrAuthority?: FactoryOpenPrAuthority;
