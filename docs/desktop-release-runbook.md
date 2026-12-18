@@ -273,13 +273,16 @@ This job has no npm publish credentials/OIDC permission. Its tested package is
 retained for the protected npm job; failure prevents desktop packaging.
 
 1. `Install macOS dependencies` populates the GitHub dependency cache only on
-   a miss (`lookup-only`). The parallel jobs restore it after this job
+   a miss (`lookup-only`). Lint and signing input preparation restore it after this job
    succeeds.
 2. `Lint and typecheck` restores dependencies, checks release metadata and
    authoritative Homebrew/Winget channels, and runs `pnpm lint`, including
    native typecheck, licensing, syntax and typed Oxlint, and the repository's
    correctness gates. There is no formatting pass.
-3. `macOS unit tests (lane N of 4)` runs the complete workspace suite using
+3. `macOS unit tests (lane N of 4)` starts after Outpost validation. Each
+   lane disables Spotlight during checkout, then selects Xcode while installing
+   dependencies without transferring the pnpm store archive. Corepack caching
+   stays enabled. The lanes run the complete workspace suite using
    `vitest.macos-ci.mts` and `--shard=<lane>/4`. Full macOS CI uses the same
    config. It assigns files to the lightest lane in descending order of
    estimated work, using timings from the first-attempt JSON artifacts in

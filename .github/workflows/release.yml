@@ -213,7 +213,7 @@ jobs:
     name: macOS unit tests (lane ${{ matrix.lane }} of 4)
     runs-on: macos-26
     needs:
-      - install-deps
+      - outpost-validate
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -226,31 +226,36 @@ jobs:
       # (16-20 to 7) in run 41734854288; peak load and lane time did not
       # change. Nothing in the suite uses Spotlight, so a failure here must
       # not stop the tests.
-      - name: Turn off Spotlight indexing
-        continue-on-error: true
-        timeout-minutes: 2
-        run: sudo mdutil -a -i off
+      - parallel:
+          - name: Turn off Spotlight indexing
+            continue-on-error: true
+            timeout-minutes: 2
+            run: sudo mdutil -a -i off
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
+          - name: Checkout repository
+            uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+            with:
+              ref: ${{ github.sha }}
+              persist-credentials: false
 
-      - name: Install Node.js and dependencies
-        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
-        timeout-minutes: 10
-        with:
-          node-version: "^24.22.1"
-          cache-electron: "true"
+      # Join checkout before reading the lockfile or loading the local action.
+      # The store restore plus install was slower than a fresh install in run 50305832476.
+      - parallel:
+          - name: Install Node.js and dependencies
+            uses: pwrdrvr/configure-nodejs@2b621a374bd6cf1bace864c4bb51d23800fd9b47 # configure-nodejs PR 16
+            timeout-minutes: 10
+            with:
+              node-version: "^24.22.1"
+              dependency-cache: none
+              cache-electron: "true"
 
-      # electron-builder compiles build/icon.icon with actool 26. The macos-26
-      # host supplies the matching AssetCatalogAgent runtime; this action
-      # verifies the selected Xcode still has actool 26+. Only the test steps
-      # set DEVELOPER_DIR, so native setup keeps the image toolchain and SDK.
-      - name: Select an Xcode with actool 26
-        id: xcode
-        uses: ./.github/actions/select-xcode-for-actool
+          # electron-builder compiles build/icon.icon with actool 26. The macos-26
+          # host supplies the matching AssetCatalogAgent runtime; this action
+          # verifies the selected Xcode still has actool 26+. Only the test steps
+          # set DEVELOPER_DIR, so native setup keeps the image toolchain and SDK.
+          - name: Select an Xcode with actool 26
+            id: xcode
+            uses: ./.github/actions/select-xcode-for-actool
 
       - name: Test (unit)
         id: unit-tests
