@@ -5790,10 +5790,18 @@ class DesktopAppServerService {
           || !getDesktopSettingsService().isForgeEnabled("github")) {
           throw new Error("Confirm the project's GitHub delivery remote and enable GitHub before publication.");
         }
-        return origin;
+        if (input.step.kind !== "open_pr") return origin;
+        const registry = getDesktopBackendRegistry();
+        const repository = { ...origin, provider: "github" as const };
+        const assertForge = input.approved
+          ? await registry.prepareOperatorPullRequestPolicy(input.threadId, repository, input.backend)
+          : await registry.prepareFactoryStandingForgePolicy(input.threadId, repository, "pull_requests", input.backend);
+        assertForge();
+        return { ...origin, assertForge };
       },
       requestGithub: (...args) => this.getForgeCiClient().requestGithub(...args),
       attach: async ({ backend, threadId }, url) => {
+        if (this.getOverlayStore().readThreadPullRequestUrls({ backend, threadId }).includes(url)) return;
         const result = await getDesktopBackendRegistry().attachThreadPullRequest({ backend, threadId, url });
         if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true) {
           throw new Error("The ready PR exists. Resume publication to attach it to this thread.");

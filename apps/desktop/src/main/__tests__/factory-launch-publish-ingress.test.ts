@@ -15,9 +15,10 @@ const context = { backend: "codex", threadId: "coding", transport: "mcp" } as co
 const repository = { provider: "github", host: "github.com", owner: "sample", repo: "project" } as const;
 const projectKey = "directory:/controlled/project";
 
-function owner(mode: "live" | "observe") {
+function owner(mode: "live" | "observe", workflowId = "pr-late", excluded = false) {
   resetAppServerServiceForTests();
-  const assignment = { workflowId: "pr-late", automation: { mode, excludedThreadRefs: [] } };
+  const threadRef = "pwragent://thread/coding?backend=codex";
+  const assignment = { workflowId, automation: { mode, excludedThreadRefs: excluded ? [threadRef] : [] } };
   vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
     read: () => ({
       tracking: { [projectKey]: true },
@@ -25,8 +26,7 @@ function owner(mode: "live" | "observe") {
     }),
   } as unknown as ReturnType<typeof settings.getExistingDesktopConfigStore>);
   const item = {
-    ...context, workflowId: "pr-late", projectKey, branch: "topic", worktreePath: "/controlled/wt",
-    threadRef: "pwragent://thread/coding?backend=codex",
+    ...context, workflowId, projectKey, branch: "topic", worktreePath: "/controlled/wt", threadRef,
   };
   const execute = vi.fn(async () => ({ number: 42 }));
   const prepare = vi.fn(async () => ({ repository }));
@@ -63,6 +63,15 @@ it("refuses create_pull_request before approval and again at dispatch after enro
 
 it("preserves ordinary create_pull_request for a project in observation mode", async () => {
   const { execute } = owner("observe");
+  await appServerService.runForgePrToolForAgent("create_pull_request", { repository, head: "topic" }, context);
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["pr-early", false],
+  ["pr-late", true],
+] as const)("preserves %s when excluded=%s", async (workflowId, excluded) => {
+  const { execute } = owner("live", workflowId, excluded);
   await appServerService.runForgePrToolForAgent("create_pull_request", { repository, head: "topic" }, context);
   expect(execute).toHaveBeenCalledTimes(1);
 });

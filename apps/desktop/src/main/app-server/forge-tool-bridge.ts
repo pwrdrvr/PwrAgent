@@ -554,8 +554,8 @@ export class ForgeToolBridge {
   }
 
   /** The local operator's confirmation supplies consent for Ask and Auto. Settings still bind. */
-  async prepareOperatorPullRequestPolicy(threadId: string, repository: ForgeRepository): Promise<() => void> {
-    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+  async prepareOperatorPullRequestPolicy(threadId: string, repository: ForgeRepository, backend: AppServerBackendKind = "codex"): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend, threadId });
     return () => {
       const access = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), "pull_requests", repository, identity);
       if (access.level === "off") {

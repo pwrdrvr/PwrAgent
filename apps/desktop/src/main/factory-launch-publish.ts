@@ -31,7 +31,7 @@ export interface FactoryLaunchPublication {
 }
 
 export interface FactoryLaunchPublicationPorts {
-  resolveOrigin(input: FactoryLaunchInput): Promise<GitHubRepoRef & { remoteName?: string }>;
+  resolveOrigin(input: FactoryLaunchInput): Promise<GitHubRepoRef & { remoteName?: string; assertForge?: () => void }>;
   requestGithub: ForgeCiClient["requestGithub"];
   attach(input: FactoryLaunchInput, prUrl: string): Promise<void>;
 }
@@ -96,7 +96,7 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
   const root = join(dir, "publication");
   const path = (effect: string) => join(root, `${key}.${effect}`);
   const identity = digest([input.backend, input.threadId, input.ownerProjectKey, input.worktreePath,
-    input.headOid, input.baseOid, input.policyKey, input.baseBranch]);
+    input.headOid, input.baseOid, input.policyKey, input.baseBranch, input.claimId]);
   const prior = async (effect: string) => {
     try {
       return await readFile(path(effect), "utf8");
@@ -120,14 +120,15 @@ async function publishFactoryLaunch(
   ports: PublisherPorts, input: FactoryLaunchInput, target: FactoryLaunchTarget, git: ThreadGitRunner,
 ): Promise<FactoryLaunchResult> {
   const review = reviewFor(input);
-  if (!input.approved && (input.openPrAuthority !== "auto_ready" || factoryOpenPrAuthority(input.step) !== "auto_ready")) {
+  const authority = input.approved ? "ask" : "auto_ready";
+  if (input.step.draft || input.openPrAuthority !== authority || factoryOpenPrAuthority(input.step) !== authority) {
     return { status: "blocked", reason: `Approve one ready PR for ${input.headOid} against ${input.baseOid} in Factory.` };
   }
   const authorize = async () => {
     assertEligible(input);
     await ports.validateReview(input);
     await ports.validate(input);
-    await input.authorize();
+    await target.authorize();
   };
   await authorize();
   await assertFactoryLaunchSignatures(target, git);
@@ -136,63 +137,115 @@ async function publishFactoryLaunch(
   const remote = () => readFactoryLaunchRemote(target, git);
   const head = await remote();
   let pull = await lookup();
+  const pushKey = `push-${input.headOid}`;
+  const pushOwner = await receipts.prior(pushKey);
+  if (pushOwner !== undefined && pushOwner !== receipts.identity) {
+    throw new Error("A different publication owns this push. Reconcile its claim before opening a PR.");
+  }
   const prior = await receipts.prior("create");
   if (pull) {
-    if (head !== input.headOid || prior !== receipts.identity) {
+    if (!input.resume || head !== input.headOid || prior !== receipts.identity) {
       throw new Error("This branch already has a PR. Reconcile it before any further publication.");
+    }
+    if (await receipts.prior("delivered") === receipts.identity) {
+      return completed(input, `Ready PR #${pull.prNumber} • ${pull.prUrl}`);
     }
   } else {
     if (prior !== undefined) throw new Error("A previous PR request is unconfirmed. Check the forge before retrying.");
     const description = await factoryLaunchDescription(input, git);
     if (head !== input.headOid) {
-      if (head !== null) {
-        // Never turn initial publication into an authorized repair or overwrite unseen work.
-        await git(input.worktreePath, ["merge-base", "--is-ancestor", head, input.headOid]);
-      }
+      let dispatched = false;
       await pushFactoryLaunchHead({
         ...target, expectedRemoteOid: head,
         authorize: async () => {
           if (await lookup() || await remote() !== head) throw new Error("PR or remote branch changed before pushing.");
           await authorize();
-          await receipts.reserve(`push-${input.headOid}`);
+          await receipts.reserve(pushKey);
+          dispatched = true;
         },
-      }, git);
+      }, git).catch((error: unknown) => {
+        if (!dispatched) throw error;
+        throw new PendingPublication("Confirming the remote push before opening the PR.");
+      });
     }
     if (await lookup()) throw new Error("A PR appeared for this branch. Refresh Factory.");
+    let dispatched = false;
     pull = await createFactoryLaunchPull(target, ports.requestGithub, description, async () => {
-      if (await remote() !== input.headOid) throw new Error("The remote no longer contains the verified commit.");
       await authorize();
+      if (await remote() !== input.headOid) throw new Error("The remote no longer contains the verified commit.");
+      await target.authorize();
       await receipts.reserve("create");
+      dispatched = true;
+    }).catch((error: unknown) => {
+      if (!dispatched) throw error;
+      throw new PendingPublication("Confirming the PR result with GitHub.");
     });
   }
-  await ports.attach(input, pull.prUrl);
-  await ports.observePublication({
-    ...pull, projectKey: input.ownerProjectKey, repository: `${target.origin.owner}/${target.origin.repo}`,
-    threadRef: input.item.threadRef, threadBackend: input.backend, threadId: input.threadId,
-    headOid: input.headOid, baseOid: input.baseOid, reviewedHeadOid: review.reviewedHeadOid,
-  });
+  try {
+    await ports.attach(input, pull.prUrl);
+    await ports.observePublication({
+      ...pull, projectKey: input.ownerProjectKey, repository: `${target.origin.owner}/${target.origin.repo}`,
+      threadRef: input.item.threadRef, threadBackend: input.backend, threadId: input.threadId,
+      headOid: input.headOid, baseOid: input.baseOid, reviewedHeadOid: review.reviewedHeadOid,
+    });
+    await receipts.reserve("delivered");
+  } catch (error) {
+    if (prior !== undefined) throw error;
+    throw new PendingPublication(`Confirming the handoff for ${pull.prUrl}.`);
+  }
   return completed(input, `Ready PR #${pull.prNumber} • ${pull.prUrl}`);
 }
 
+// Preserve the scheduler claim. Its next sweep reads actual remote state before
+// doing anything else. A missing result is never a license to retry the write.
+class PendingPublication extends Error {}
+
 export function createFactoryLaunchPublisher(ports: PublisherPorts) {
   const git = ports.git ?? defaultThreadGitRunner;
-  async function advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult> {
+  const active = new Map<string, Promise<FactoryLaunchResult>>();
+  async function execute(input: FactoryLaunchInput): Promise<FactoryLaunchResult> {
     try {
       assertEligible(input);
       await input.authorize();
-      const origin = await ports.resolveOrigin(input);
-      const target = { ...input, origin, remote: origin.remoteName ?? "origin" };
+      const { assertForge, ...origin } = await ports.resolveOrigin(input);
+      const target = {
+        ...input, origin, remote: origin.remoteName ?? "origin",
+        authorize: async () => {
+          await input.authorize();
+          assertForge?.();
+        },
+      };
       if (input.step.kind === "open_pr") return await publishFactoryLaunch(ports, input, target, git);
       if (input.step.kind !== "rebase") throw new Error("Expected a refresh or publication step.");
+      const claim = input.item.run?.running?.claim;
+      if (input.resume && claim?.claimId === input.claimId && (claim.headOid !== input.headOid || claim.baseOid !== input.baseOid)) {
+        return completed(input, "Branch or base changed during refresh. Repeat investigation, review and checks.");
+      }
       reviewFor(input);
       await ports.validateReview(input);
       if (await findFactoryLaunchPull(target, ports.requestGithub)) throw new Error("This branch already has a PR.");
-      const { headOid, baseOid } = await refreshFactoryLaunchBase(target, git);
+      const { headOid, baseOid } = await refreshFactoryLaunchBase(target, git, async () => {
+        await ports.validateReview(input);
+        if (await findFactoryLaunchPull(target, ports.requestGithub)) throw new Error("A PR appeared before the local rebase.");
+        await input.authorize();
+        await publicationReceipts(ports.evidenceDir, target, input).reserve(`rebase-${input.headOid}-${input.baseOid}`);
+      });
       const changed = headOid !== input.headOid || baseOid !== input.baseOid;
       return completed(input, changed ? "Branch or base changed. Repeat investigation, review and checks." : "Base refreshed.", headOid, baseOid);
     } catch (error) {
+      if (error instanceof PendingPublication) return { status: "running", detail: error.message };
       return { status: "blocked", reason: error instanceof Error ? error.message : "Cannot verify publication. Refresh Factory." };
     }
   }
-  return { advance };
+  return {
+    advance(input: FactoryLaunchInput) {
+      const key = JSON.stringify([input.claimId, input.backend, input.threadId, input.ownerProjectKey, input.step.id,
+        input.branch, input.headOid, input.baseBranch, input.baseOid, input.policyKey, input.approved]);
+      const pending = active.get(key);
+      if (pending) return pending;
+      const next = execute(input).finally(() => active.delete(key));
+      active.set(key, next);
+      return next;
+    },
+  };
 }

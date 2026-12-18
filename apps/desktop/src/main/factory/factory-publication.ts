@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { factoryWorkItemKey, parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { guardFactoryLaunchLocalPr } from "../factory-launch-ingress";
+import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { FORGE_BODY_MAX_CHARS } from "../pr-status/forge-pr-tool-contract";
@@ -376,7 +379,14 @@ export function createOwnerFactoryPublication(options: {
     let checkPolicy: (() => void) | undefined;
     if (opensPr) {
       try {
-        checkPolicy = await options.prepareCreatePolicy(row.target.threadId, factoryGithubRepository(selection.repository), standing !== undefined);
+        const checkForge = await options.prepareCreatePolicy(row.target.threadId, factoryGithubRepository(selection.repository), standing !== undefined);
+        checkPolicy = () => {
+          checkForge();
+          guardFactoryLaunchLocalPr(getExistingDesktopConfigStore()?.read("factory"), {
+            projectKey: selection.projectKey,
+            threadRef: buildThreadUrl({ backend: "codex", threadId: row.target.threadId }),
+          });
+        };
         checkPolicy();
       } catch (error) {
         return stopped("blocked", error instanceof Error ? error.message : "The forge policy could not be read.");

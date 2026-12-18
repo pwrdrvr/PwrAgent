@@ -1987,8 +1987,8 @@ export class DesktopBackendRegistry {
     return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered);
   }
 
-  prepareOperatorPullRequestPolicy(threadId: string, repository: Parameters<ForgeToolBridge["prepareOperatorPullRequestPolicy"]>[1]): Promise<() => void> {
-    return this.forgeToolBridge.prepareOperatorPullRequestPolicy(threadId, repository);
+  prepareOperatorPullRequestPolicy(...args: Parameters<ForgeToolBridge["prepareOperatorPullRequestPolicy"]>): Promise<() => void> {
+    return this.forgeToolBridge.prepareOperatorPullRequestPolicy(...args);
   }
 
   async trackFactoryPullRequest(threadId: string, url: string, fence: { prepareDispatch(): Promise<void>; assertCurrent(): void }): Promise<boolean> {

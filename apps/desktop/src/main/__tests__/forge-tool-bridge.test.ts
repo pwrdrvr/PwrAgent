@@ -106,6 +106,20 @@ describe("ForgeToolBridge", () => {
   });
 
   describe("policy gate", () => {
+    it("keeps PR Late bound to the implementing backend for both standing and one-off authority", async () => {
+      const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
+      policy.access.pull_requests = "allow";
+      const { bridge } = createBridge({ handlers: { forgeToolPolicyResolver: () => policy } });
+      const manual = await bridge.prepareOperatorPullRequestPolicy(callContext.threadId, repository, "claude");
+      const standing = await bridge.prepareFactoryStandingForgePolicy(callContext.threadId, repository, "pull_requests", "claude");
+      policy.rules = [{ repository: "github.com/fixture/project", agent: { backend: "claude" }, access: { pull_requests: "ask" } }];
+      expect(manual).not.toThrow();
+      expect(standing).toThrow("requires an operator");
+      policy.rules[0]!.access.pull_requests = "off";
+      expect(manual).toThrow("does not permit opening");
+      expect(standing).toThrow("requires an operator");
+    });
+
     it("uses the live pull request settings and applicable project rule after operator confirmation", async () => {
       const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
       const { bridge, pendingServerRequests } = createBridge({ handlers: { forgeToolPolicyResolver: () => policy } });

@@ -15,7 +15,9 @@ function enrolled(config: Config | undefined, key: string) {
     && isFactoryProjectTracked(key, config) ? assignment.automation : undefined;
 }
 
-export function guardFactoryLaunchLocalPr(config: Config | undefined, item: FactoryLocalItem) {
+export function guardFactoryLaunchLocalPr(
+  config: Config | undefined, item: Pick<FactoryLocalItem, "ownerProjectKey" | "projectKey" | "threadRef">,
+) {
   const automation = enrolled(config, item.ownerProjectKey ?? item.projectKey);
   if (automation && !automation.excludedThreadRefs.includes(item.threadRef)) {
     throw new Error("PR Late owns publication for this branch. Finish review and checks, then use the Factory approval.");

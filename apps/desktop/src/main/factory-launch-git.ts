@@ -102,7 +102,11 @@ export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: T
 
 // Refresh the configured remote even when the local tracking ref appears current.
 // Unrelated upstream changes invalidate evidence but do not justify rewriting the branch.
-export async function refreshFactoryLaunchBase(input: FactoryLaunchTarget, git: ThreadGitRunner = defaultThreadGitRunner) {
+export async function refreshFactoryLaunchBase(
+  input: FactoryLaunchTarget,
+  git: ThreadGitRunner = defaultThreadGitRunner,
+  beforeRebase?: () => Promise<void>,
+) {
   await checkRemote(input, git);
   await cleanHead(input, git);
   await input.authorize();
@@ -111,17 +115,24 @@ export async function refreshFactoryLaunchBase(input: FactoryLaunchTarget, git: 
   if (baseOid !== input.baseOid) return { headOid, baseOid };
   const fork = (await git(cwd, ["merge-base", headOid, baseOid])).trim();
   if (fork === headOid || !oid.test(fork)) throw new Error("No work commits ahead of the delivery base.");
-  if (fork === baseOid) return { headOid, baseOid };
   const paths = async (tip: string) => (await git(cwd, [
     "diff", "--no-renames", "--name-only", "-z", fork, tip, "--",
   ])).split("\0").filter(Boolean);
   const changed = new Set(await paths(headOid));
+  if (!changed.size) throw new Error("There are no changes to publish on this branch.");
+  if (fork === baseOid) return { headOid, baseOid };
   if (!(await paths(baseOid)).some((path) => changed.has(path))) return { headOid, baseOid };
 
+  // Do not re-sign unsigned work or silently discard merge resolutions.
+  await assertFactoryLaunchSignatures(input, git);
+  if ((await git(cwd, ["rev-list", "--merges", "--max-count=1", `${baseOid}..${headOid}`])).trim()) {
+    throw new Error("Preserve local merge resolutions by refreshing this branch manually.");
+  }
   if (await readFactoryLaunchRemote(input, git)) {
     throw new Error("This branch is already on the remote. Reconcile it before rewriting any commits.");
   }
   await input.authorize();
+  await beforeRebase?.();
   try {
     await git(cwd, [
       "-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--gpg-sign", baseOid,
@@ -143,6 +154,11 @@ export async function pushFactoryLaunchHead(
   const { head } = await remoteHeads(input, git);
   if (head === input.headOid) return;
   if (head !== input.expectedRemoteOid) throw new Error("The remote branch moved. Refresh the push lease.");
+  if (head) {
+    // A lease protects against races, not data loss. Publication and regression
+    // repair both require a descendant of the observed remote branch.
+    await git(input.worktreePath, ["merge-base", "--is-ancestor", head, input.headOid]);
+  }
   await cleanHead(input, git);
   await input.authorize();
   const ref = `refs/heads/${input.branch}`;

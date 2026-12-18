@@ -2,6 +2,7 @@ import type { FactoryLaunchInput } from "./factory-automatic-scheduler";
 import type { FactoryLaunchTarget } from "./factory-launch-git";
 import type { ThreadGitRunner } from "./app-server/thread-git-actions";
 import type { ForgeCiClient } from "./pr-status/forge-ci-client";
+import { createGithubPullRequest } from "./pr-status/github-pr-tool-client";
 
 type Request = ForgeCiClient["requestGithub"];
 type Ref = { ref?: string; sha?: string; repo?: { full_name?: string } };
@@ -46,10 +47,8 @@ export async function createFactoryLaunchPull(
   description: { title: string; body: string },
   prepareDispatch: () => Promise<void>,
 ) {
-  const created = await request({ ...target.origin, provider: "github" }, {
-    method: "POST", path: route(target), prepareDispatch,
-    body: { ...description, head: target.branch, base: target.baseBranch, draft: false },
-  });
+  const created = await createGithubPullRequest(request, { ...target.origin, provider: "github" },
+    { ...description, head: target.branch, base: target.baseBranch, draft: false }, { prepareDispatch });
   return confirmedPull(target, created as Pull);
 }
 
@@ -58,10 +57,18 @@ export async function factoryLaunchDescription(input: FactoryLaunchInput, git: T
   const { worktreePath: cwd, headOid, baseOid } = input;
   const title = (await git(cwd, ["show", "-s", "--format=%s", headOid])).trim();
   if (!title || title.length > 250) throw new Error("Give the final commit a usable PR title.");
-  const listing = await git(cwd, [
-    "ls-tree", "-r", "--name-only", "-z", baseOid, "--", ".github", "docs", "PULL_REQUEST_TEMPLATE.md", "pull_request_template.md",
-  ]);
-  const templates = listing.split("\0").filter((path) => /^(?:(?:.github|docs)\/)?pull_request_template(?:\.md|\/.*)$/i.test(path));
+  // Read just the top level of the three supported locations (including
+  // mixed-case filenames and template directories), not the entire docs tree.
+  const listing = await git(cwd, ["ls-tree", "--name-only", "-z", baseOid]);
+  const root = listing.split("\0");
+  const paths = [...root];
+  for (const folder of [".github", "docs"]) {
+    if (root.includes(folder)) {
+      const entries = await git(cwd, ["ls-tree", "--name-only", "-z", baseOid, "--", folder + "/"]);
+      paths.push(...entries.split("\0"));
+    }
+  }
+  const templates = paths.filter((path) => /^(?:(?:\.github|docs)\/)?pull_request_template(?:\..*)?$/i.test(path));
   const summary = `- ${title}`;
   const checks = input.item.run?.done.findLast((step) => step.stepId === "verify")?.verification;
   if (!checks?.commands.length || checks.commands.some((command) => command.exitCode !== 0)) {
@@ -70,13 +77,14 @@ export async function factoryLaunchDescription(input: FactoryLaunchInput, git: T
   const verification = checks.commands.map(({ command }) => `- \`${command}\` passed`).join("\n");
   const notes = `Independent review and verification covered \`${headOid}\` against \`${baseOid}\`.`;
   if (templates.length === 0) return { title, body: `${summary}\n\n## Verification\n\n${verification}\n\n${notes}` };
-  const template = (await git(cwd, ["show", `${baseOid}:${templates[0]}`])).trim();
-  const shape = template.replace(/<!--[^]*?-->/g, "").replace(/\s+/g, " ").trim();
-  if (templates.length !== 1 || shape !== "## Summary - ## Screenshots ## Verification - ## Notes -") {
+  const template = templates.length === 1 && /\.md$/i.test(templates[0]!)
+    ? (await git(cwd, ["show", `${baseOid}:${templates[0]}`])).trim() : "";
+  const shape = template.replace(/<!-- UI change: before\/after screenshots with completely made-up data\. See docs\/pull-request-guidance\.md\. No visible UI change: write "No UI change\." Never leave this empty\. -->/, "").replace(/\s+/g, " ").trim();
+  if (shape !== "## Summary - ## Screenshots ## Verification - ## Notes -") {
     throw new Error("This project requires a custom PR template. Complete its required sections before publication.");
   }
-  const paths = (await git(cwd, ["diff", "--no-renames", "--name-only", "-z", `${baseOid}...${headOid}`])).split("\0");
-  if (paths.some((path) => /(^|\/)(renderer|ui|assets)\/|\.(tsx|jsx|css|html|svg)$/i.test(path))) {
+  const changed = (await git(cwd, ["diff", "--no-renames", "--name-only", "-z", `${baseOid}...${headOid}`])).split("\0");
+  if (changed.some((path) => /(^|\/)(renderer|ui|assets)\/|\.(tsx|jsx|css|html|svg)$/i.test(path))) {
     throw new Error("Attach the required before and after screenshots before opening this PR.");
   }
   return { title, body: [
