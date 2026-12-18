@@ -54,3 +54,211 @@ export interface FactoryLaunchOwner {
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
   onTerminal(event: { backend: AppServerBackendKind; threadId: string; turnId: string; status: string }): void;
 }
+
+export interface FactoryAutomaticSchedulerPorts {
+  owner: FactoryLaunchOwner;
+  discover(): Promise<FactoryLocalItem[]>;
+  /** Synchronous final lease, activity and grant fence. */
+  ready(item: FactoryLocalItem): boolean;
+  /** Fresh owner activity, intended checkout, branch, head, base and cleanliness. */
+  confirm(item: FactoryLocalItem): Promise<void>;
+  store: {
+    get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
+    compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean;
+  };
+  failed(error: unknown): void;
+  now?: () => number;
+}
+
+function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvanceLocalStepRequestPayload) {
+  const { git, disposition, run } = item;
+  if (item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || item.prMode !== "late"
+    || item.peer || item.agentRunning || item.detached || !item.branch || item.branch === item.baseBranch
+    || !item.worktreePath || !item.headOid || !git.baseTipCommit || !item.policyKey
+    || git.dirtyFiles !== 0 || git.untrackedFiles !== 0 || !(Number(git.baseAheadCommitCount) > 0)
+    || git.rebaseInProgress || git.conflictedFiles?.length || item.continuation
+    || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now
+    || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
+    || disposition.pausedAfter || disposition.pillKind === "paused") return;
+  const claim = run?.running?.claim;
+  if (run?.running && (!claim || run.workflowId !== item.workflowId)) return;
+  const current = claim ? item.plan.find((entry) => entry.step.id === run?.running?.stepId) : disposition.nextStep;
+  if (!current || current.phase !== "pre_pr" || current.step.enabled === false) return;
+  const step = current.step;
+  if (step.kind === "commit" || step.kind === "land_local") return;
+  if (claim) {
+    if (approval || claim.projectKey !== item.projectKey || claim.worktreePath !== item.worktreePath
+      || claim.branch !== item.branch || claim.baseBranch !== item.baseBranch || claim.policyKey !== item.policyKey
+      || (step.kind !== "rebase" && claim.baseOid !== git.baseTipCommit)
+      || ((step.kind === "open_pr" || step.kind === "verify") && claim.headOid !== item.headOid)) return;
+  } else {
+    if (current.status !== "current" || item.review.status === "running" || (!approval && !disposition.auto)) return;
+    if (approval && (step.kind !== "open_pr" || approval.stepId !== step.id
+      || approval.approval?.headOid !== item.headOid || approval.approval.baseOid !== git.baseTipCommit
+      || approval.approval.policyKey !== item.policyKey)) return;
+    if (run?.failed?.stepId === step.id && (!run.failed.headOid || run.failed.headOid === item.headOid)
+      && (!run.failed.baseOid || run.failed.baseOid === git.baseTipCommit)
+      && (!run.failed.policyKey || run.failed.policyKey === item.policyKey)) return;
+    if (run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
+      && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
+  }
+  const approved = Boolean(approval || claim?.approved);
+  if (step.kind === "open_pr" && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
+  return {
+    step, approved, headOid: item.headOid, baseOid: git.baseTipCommit,
+    policyKey: item.policyKey, branch: item.branch, worktreePath: item.worktreePath,
+  };
+}
+
+function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, step: FactoryWorkflowStep, approved: boolean) {
+  const { automation, plan, workflow } = setup;
+  const saved = workflow.steps.find((entry) => entry.id === step.id);
+  // The owner resolves the snippet into item.plan and binds its text in policyKey.
+  const effective = saved?.snippetId && saved.kind === "prompt" ? { ...saved, text: step.text } : saved;
+  return setup.projectKey === item.projectKey && setup.tracked && setup.ownership.complete && Boolean(setup.owner.instanceId)
+    && setup.eligibleThreadRefs.includes(item.threadRef)
+    && setup.localPolicy?.autopilotMode === "semi_auto"
+    && (setup.effectiveMode === "semi_auto" || setup.effectiveMode === "enforce")
+    && automation.mode === "live" && !automation.paused && !automation.excludedThreadRefs.includes(item.threadRef)
+    && (step.kind !== "review" && step.kind !== "prompt" || (Number.isFinite(automation.spendUsd) && automation.spendUsd > 0))
+    && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
+    && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
+    && isDeepStrictEqual(effective, step)
+    && (step.kind !== "open_pr" || setup.openPrAuthority === (approved ? "ask" : "auto_ready"));
+}
+
+function append(run: FactoryWorkflowRun, step: FactoryWorkflowStep, event: FactoryWorkflowLogEntry["event"],
+  headOid: string, at: number, detail?: string): FactoryWorkflowRun {
+  const entry = { stepId: step.id, stepLabel: step.label, event, headOid, at, detail };
+  return { ...run, log: [...(run.log ?? []), entry].slice(-24), updatedAt: at };
+}
+
+function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: FactoryLaunchResult, at: number) {
+  const { step, headOid, baseOid, policyKey } = input;
+  if (result.status === "running") {
+    if (!result.turnId || run.running?.turnId === result.turnId) return;
+    return append({ ...run, running: { ...run.running!, turnId: result.turnId } }, step, "note", headOid, at, result.detail);
+  }
+  const stopped = { ...run, running: undefined };
+  if (result.status === "completed") {
+    const { evidence, investigation } = result;
+    const valid = evidence.stepId === step.id && evidence.policyKey === policyKey && evidence.headOid && evidence.baseOid
+      && (step.kind === "rebase" || evidence.baseOid === baseOid)
+      && (step.kind === "prompt" || step.kind === "rebase" || step.kind === "review" || evidence.headOid === headOid)
+      && (step.kind !== "review" || evidence.reviewedHeadOid === evidence.headOid)
+      && (!investigation || (step.kind === "review" && investigation.stepId === "investigate"
+        && investigation.policyKey === policyKey && investigation.headOid === evidence.headOid && investigation.baseOid === baseOid));
+    if (valid) {
+      const receipts = investigation ? [investigation, evidence] : [evidence];
+      const done = run.done.filter((prior) => !receipts.some((receipt) => receipt.stepId === prior.stepId));
+      return append({ ...stopped, done: [...done, ...receipts], failed: undefined },
+        step, "passed", evidence.headOid, at, result.detail);
+    }
+  }
+  const reason = result.status === "blocked" ? result.reason : "The step returned evidence for a different commit, base or policy.";
+  return append({ ...stopped, failed: { stepId: step.id, headOid, baseOid, policyKey, reason, at } },
+    step, "failed", headOid, at, reason);
+}
+
+/** One coalesced observation stream. Only the persistent CAS winner may initiate an effect. */
+export function createFactoryAutomaticScheduler(ports: FactoryAutomaticSchedulerPorts) {
+  const { store, owner, now = Date.now } = ports;
+  let disposed = false;
+  let requested = false;
+  let pending: Promise<void> | undefined;
+  const busy = new Set<string>();
+  const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
+
+  async function advance(item: FactoryLocalItem, approval?: FactoryAdvanceLocalStepRequestPayload) {
+    const selection = launchStep(item, now(), approval);
+    if (!selection || disposed || busy.has(item.key) || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) return;
+    const { step, approved, branch, worktreePath, headOid, baseOid, policyKey } = selection;
+    const { projectKey, backend, threadId, baseBranch } = item;
+    busy.add(item.key);
+    try {
+      const setup = await owner.readSetup(projectKey);
+      const planDigest = setup.plan.digest;
+      const previous = item.run?.running?.claim;
+      if (!authorized(setup, item, step, approved) || (previous && previous.planDigest !== planDigest)) return;
+      await ports.confirm(item);
+      if (disposed || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) return;
+      const claim = previous ?? {
+        claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
+      };
+      if (!previous) {
+        const at = now();
+        const base = item.run ?? { backend, threadId, workflowId: item.workflowId, done: [], resumedGates: [], updatedAt: at };
+        const next = append({
+          ...base, workflowId: item.workflowId,
+          running: { stepId: step.id, startedAt: at, claim },
+        }, step, "started", headOid, at);
+        if (!store.compareAndSet(item.run, next)) return;
+      }
+      const run = read(item);
+      if (run?.running?.claim?.claimId !== claim.claimId) return;
+      const authorize = async () => {
+        const live = await owner.readSetup(projectKey);
+        if (!authorized(live, item, step, approved) || live.revision !== setup.revision
+          || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
+          throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
+        }
+        await ports.confirm(item);
+        if (disposed || !ports.ready(item) || !isDeepStrictEqual(read(item), run)) {
+          throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
+        }
+      };
+      const input: FactoryLaunchInput = {
+        item, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch, ...selection,
+        automation: setup.automation, openPrAuthority: setup.openPrAuthority, planDigest,
+        claimId: claim.claimId, resume: Boolean(previous), authorize,
+      };
+      const result = await owner.advance(input);
+      // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
+      if (disposed || !ports.ready(item)) return;
+      const next = settle(run, input, result, now());
+      if (next && !store.compareAndSet(run, next)) return;
+      if (result.status === "completed" && !next?.failed && step.kind !== "open_pr") request();
+      return next?.failed ? { status: "blocked" as const, reason: next.failed.reason } : result;
+    } finally {
+      busy.delete(item.key);
+    }
+  }
+
+  async function sweep() {
+    while (requested && !disposed) {
+      requested = false;
+      try {
+        const items = await ports.discover();
+        for (const item of items) {
+          if (disposed) return;
+          try { await advance(item); }
+          catch (error) { ports.failed(error); }
+        }
+      } catch (error) { ports.failed(error); }
+    }
+  }
+
+  function request() {
+    if (disposed) return;
+    requested = true;
+    pending ??= Promise.resolve().then(sweep).finally(() => {
+      pending = undefined;
+      if (requested) request();
+    });
+  }
+
+  return {
+    request,
+    async drain() { while (pending) await pending; },
+    dispose() { disposed = true; requested = false; },
+    async approve(payload: FactoryAdvanceLocalStepRequestPayload) {
+      if (!payload.approval || payload.instanceId || payload.ownerProjectKey && payload.ownerProjectKey !== payload.projectKey
+        || payload.override || payload.draft || disposed) throw new Error("A local operator approval is required.");
+      const item = (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
+        && entry.backend === payload.backend && entry.threadId === payload.threadId);
+      const result = item && await advance(item, payload);
+      if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+      if (result.status === "blocked") throw new Error(result.reason);
+    },
+  };
+}
