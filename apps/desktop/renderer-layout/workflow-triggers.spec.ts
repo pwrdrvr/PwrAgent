@@ -14,6 +14,8 @@ test("incoming triggers stay operable at narrow widths in both themes", async ({
   await page.keyboard.press("Escape");
   await expect(catalog).toBeFocused();
   await activate("Add event rule");
+  await expect(page.getByRole("switch", { name: "Enable rule 1" })).toBeDisabled();
+  await expect(page.getByText(/Catalog events and signed webhooks require/)).toBeVisible();
   await activate("Add payload field");
   await activate("Add header filter");
   await page.getByLabel("Header filter name 1").fill("x-branch");

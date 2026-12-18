@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { WorkflowEventSample } from "@pwragent/shared/workflow-event-catalog";
 import type { WorkflowEventRule, WorkflowPreview } from "@pwragent/shared/workflow-setup";
-import { NamedFields, TextField, WorkflowValue } from "./WorkflowFields";
+import { NamedFields, TextField } from "./WorkflowFields";
+import { BoundedWorkflowValue } from "./BoundedWorkflowValue";
 import { checkEventDraft } from "./workflow-event-draft";
 
 export function WorkflowEventExample({ sample, update, disabled, test, rows, result }: {
@@ -18,7 +19,7 @@ export function WorkflowEventExample({ sample, update, disabled, test, rows, res
     <p>Test all rules in order. No run starts, delivery ID is recorded or cooldown is spent.
       Use sample data only. The owner checks filters and inputs without verifying a signature.</p>
     {paste === undefined ? <>
-      <WorkflowValue label="Example payload" fixed value={sample.payload} disabled={disabled}
+      <BoundedWorkflowValue label="Example payload" fixed value={sample.payload} disabled={disabled}
         change={payload => update({ ...sample, payload: payload as WorkflowEventSample["payload"] })} />
       <NamedFields label="Example header" value={sample.headers ?? {}} disabled={disabled}
         create={() => ""} change={headers => update({ ...sample, headers })} render={(key, value, change) =>

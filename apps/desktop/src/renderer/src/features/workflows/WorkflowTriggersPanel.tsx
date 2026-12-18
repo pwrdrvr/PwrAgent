@@ -8,7 +8,7 @@ import { CatalogFields, EventInputs } from "./WorkflowEventFields";
 import { WorkflowEventExample } from "./WorkflowEventExample";
 import { WorkflowWebhook, type EndpointRequest } from "./WorkflowWebhook";
 import { WorkflowRead } from "./workflow-draft";
-import { eventRequest, eventExample, parseEventRules, type EventMode } from "./workflow-event-draft";
+import { allowsIncomingEvents, eventRequest, eventExample, parseEventRules, type EventMode } from "./workflow-event-draft";
 import "./workflow-triggers.css";
 
 const cooldownUnits = { seconds: 1000, minutes: 60000, hours: 3600000 };
@@ -67,12 +67,15 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
   const [pending, setPending] = useState(false);
   const [open, setOpen] = useState(false);
   const hint = useId();
+  const eligibilityHint = useId();
+  const eligible = allowsIncomingEvents(graph, availability.scriptPins);
   const rows = draft?.rows ?? setup.triggers ?? [];
   const stale = !!draft && draft.revision !== revision;
   const locked = busy || primaryDraft || pending || stale || !!setup.priorBinding;
   const disabled = locked || !!draft?.invalid;
   const full = disabled || rows.length >= 16;
-  const approved = !!draft && validated === draft && !stale;
+  const blocked = !eligible && rows.some(row => row.enabled && (row.kind === "event" || row.kind === "inbound_message"));
+  const approved = !!draft && validated === draft && !stale && !blocked;
   useEffect(() => onDirty(!!draft), [onDirty, draft]);
   useEffect(() => {
     setPreview(undefined);
@@ -103,7 +106,7 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
     write(next, to);
   }
   async function submit(mode: EventMode) {
-    if (disabled || (mode === "save" && !approved)) return;
+    if (disabled || blocked || (mode === "save" && !approved)) return;
     setError("");
     setPreview(undefined);
     if (mode === "validate") setValidated(undefined);
@@ -145,6 +148,8 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
     <h3>Incoming triggers · v{graph.version}</h3>
     <p>{rows.length} of 16 rules · The first enabled match sets the inputs and cooldown.
       {" "}Saving rules keeps the primary trigger on this version.</p>
+    {!eligible && <p id={eligibilityHint}>Catalog events and signed webhooks require only conditions or pinned scripts
+      without inference, tool or data access. Reserved scripts are unavailable. You can save paused rules or remove them.</p>}
     {!availability.events && <p>Signed events are unavailable on this owner.</p>}
     {endpoint && availability.events !== undefined && <WorkflowWebhook key={String(availability.events)}
       request={endpoint} agent={agent} revokeOnly={!availability.events} />}
@@ -179,14 +184,15 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
         const change = (next: WorkflowEventRule) => write(rows.map((r, i) => i === index ? next : r));
         const name = "Rule " + (index + 1);
         const action = "rule " + (index + 1);
-        const available = rule.kind === "event" ? availability.events : availability[rule.kind];
+        const restricted = rule.kind !== "turn_completed" && !eligible;
+        const available = !restricted && (rule.kind === "event" ? availability.events : availability[rule.kind]);
         return <div className="wf-rule" key={index}>
           <div className="wf-tools">
             <button type="button" aria-expanded={selected === index} onClick={() => select(selected === index ? undefined : index)}>
               {name} · {label(rule)}
             </button>
             {rule.enabled ? available ? "Enabled" : "Unavailable" : "Paused"}
-            <SettingsSwitch label={"Enable " + action} checked={rule.enabled} disabled={disabled || (!available && !rule.enabled)}
+            <SettingsSwitch describedBy={restricted ? eligibilityHint : undefined} label={"Enable " + action} checked={rule.enabled} disabled={disabled || (!available && !rule.enabled)}
               onChange={enabled => change({ ...rule, enabled })} />
             <small>{rule.cooldownMs ? rule.cooldownMs / 1000 + " s cooldown" : "No cooldown"}</small>
             {index > 0 && <button type="button" disabled={disabled} onClick={() => move(index, index - 1)}>Move {action} up</button>}
@@ -205,7 +211,7 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
             <EventInputs rule={rule} inputs={graph.inputs} disabled={disabled} change={change} />
             <Cooldown value={rule.cooldownMs ?? 0} disabled={disabled} change={cooldownMs => change({ ...rule, cooldownMs })} />
             <div className="wf-tools">
-              {rule.kind === "event" && <button type="button" disabled={disabled || !available} onClick={() => {
+              {rule.kind === "event" && <button type="button" disabled={disabled || !availability.events || blocked} onClick={() => {
                 setPreview(undefined);
                 setSample(eventExample(rule, graph.inputs));
               }}>Try with example</button>}
@@ -216,7 +222,7 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
           </fieldset>}
         </div>;
       })}
-      {sample && <WorkflowEventExample sample={sample} disabled={disabled} rows={rows} result={preview}
+      {sample && <WorkflowEventExample sample={sample} disabled={disabled || blocked} rows={rows} result={preview}
         update={value => { setPreview(undefined); setSample(value); }} test={() => void submit("test")} />}
       <details>
         <summary>Advanced event rules JSON</summary>
@@ -236,7 +242,7 @@ export function WorkflowTriggersPanel({ setup, graph, save, busy, primaryDraft, 
         : draft && <p role="status">{approved ? "Rules validated." : "Validate rules before saving."}</p>}
       {error && <p role="alert">{error}</p>}
       <div className="wf-tools">
-        <button type="button" disabled={disabled || !draft} onClick={() => void submit("validate")}>Validate rules</button>
+        <button type="button" disabled={disabled || blocked || !draft} onClick={() => void submit("validate")}>Validate rules</button>
         <button type="button" className="wf-primary" disabled={disabled || !approved || !!setup.missing.length}
           onClick={() => void submit("save")}>Save event rules</button>
         <button type="button" disabled={busy || pending || !draft} onClick={() => edit()}>Discard event edits</button>

@@ -1,7 +1,8 @@
 import type { WorkflowCatalogRule, WorkflowEventFields } from "@pwragent/shared/workflow-event-catalog";
 import type { WorkflowEventRule } from "@pwragent/shared/workflow-setup";
 import { Select } from "../../components/Select";
-import { NamedFields, TextField, without, WorkflowValue } from "./WorkflowFields";
+import { NamedFields, TextField, without } from "./WorkflowFields";
+import { BoundedWorkflowValue } from "./BoundedWorkflowValue";
 import { WorkflowInputField } from "./WorkflowInputField";
 import { catalog, eventTypes, messageInputs } from "./workflow-event-draft";
 
@@ -71,9 +72,14 @@ export function CatalogFields({ rule, disabled, change }: {
     change({ ...rule, filter: next.body || next.headers ? next : undefined });
   }
   const webhook = rule.eventName === "webhook";
-  const allowed = rule.eventName.startsWith("github.") ? ["repo", "label", "assignee"]
-    : rule.eventName.startsWith("app.row.") ? ["appId", "model"]
-    : /^(jira|azure-devops)\./.test(rule.eventName) ? ["project", "status", "label", "assignee"] : [];
+  const allowed = (Object.keys(filters) as (keyof typeof filters)[]).filter(key => {
+    if (Object.hasOwn(match, key)) return true;
+    if (key === "appId" || key === "model") return rule.eventName.startsWith("app.row.");
+    if (key === "status" && rule.eventName === "swarm:task.updated") return false;
+    if (key === "label") return fields.label || fields.labels;
+    if (key === "assignee") return fields.assignee || fields.assignees || fields.assigned_to;
+    return fields[key];
+  });
   return <>
     {webhook ? <>
       <h4>Required payload fields</h4>
@@ -89,10 +95,7 @@ export function CatalogFields({ rule, disabled, change }: {
     </details>}
     <h4>Match all filters</h4>
     <div className="wf-controls">
-      {(Object.keys(filters) as (keyof typeof filters)[]).map(key => {
-        if (!allowed.includes(key)) return null;
-        if (!Object.hasOwn(fields, key) && !Object.hasOwn(match, key)
-          && !(key === "label" && fields.labels) && !(key === "assignee" && (fields.assignees || fields.assigned_to))) return null;
+      {allowed.map(key => {
         return <TextField key={key} label={filters[key]} value={match[key] ?? ""} disabled={disabled}
           hint={key === "appId" && rule.eventName.startsWith("app.row.") ? "Required" : "Any"}
           change={v => change({ ...rule, match: nonempty(v ? { ...match, [key]: v } : without(match, key)) })} />;
@@ -109,7 +112,7 @@ export function CatalogFields({ rule, disabled, change }: {
     <NamedFields<unknown> limit={32} label="Body filter" disabled={disabled} value={match.where ?? {}} create={() => ""}
       change={where => change({ ...rule, match: nonempty(nonempty(where) ? { ...match, where } : without(match, "where")) })}
       render={(key, value, update) =>
-        <WorkflowValue label={"Equals " + key} disabled={disabled} value={value} change={update} />} />
+        <BoundedWorkflowValue label={"Equals " + key} disabled={disabled} value={value} change={update} />} />
     <details>
       <summary>Match any of several values{rule.filter && " · active"}</summary>
       <small>Each field must match one of its alternatives. Use one header value per line.</small>
@@ -123,7 +126,7 @@ export function CatalogFields({ rule, disabled, change }: {
           const choices = Array.isArray(value) ? value : [value];
           return <>
             {choices.map((choice, index) => <div key={index} className="wf-controls">
-              <WorkflowValue primitive label={name + " option " + (index + 1)} value={choice} disabled={disabled}
+              <BoundedWorkflowValue primitive label={name + " option " + (index + 1)} value={choice} disabled={disabled}
                 change={next => update(choices.map((v, i) => i === index ? next as typeof choice : v))} />
               <button type="button" disabled={disabled || choices.length === 1}
                 onClick={() => update(choices.filter((_, i) => i !== index))}>Remove option {index + 1}</button>

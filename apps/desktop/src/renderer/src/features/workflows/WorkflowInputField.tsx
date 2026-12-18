@@ -1,6 +1,6 @@
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { Select } from "../../components/Select";
-import { WorkflowValue } from "./WorkflowFields";
+import { BoundedWorkflowValue } from "./BoundedWorkflowValue";
 
 export function WorkflowInputField({ label, type, disabled, value, change }: {
   label: string; type: WorkflowGraph["inputs"][string]; disabled: boolean; value: unknown;
@@ -8,9 +8,15 @@ export function WorkflowInputField({ label, type, disabled, value, change }: {
 }) {
   if (type === "array" || type === "object") {
     const empty = type === "array" ? [] : {};
+    if (value != null && (typeof value !== "object" || Array.isArray(value) !== (type === "array"))) {
+      return <div>
+        <small>The previous value for {label} is incompatible with this {type} input.</small>
+        <button type="button" disabled={disabled} onClick={() => change(empty)}>Replace with empty {type}</button>
+      </div>;
+    }
     return <div>
       {value == null && <button type="button" disabled={disabled} onClick={() => change(empty)}>Use empty {type}</button>}
-      <WorkflowValue fixed disabled={disabled} label={label} value={value ?? empty} change={change} />
+      <BoundedWorkflowValue fixed disabled={disabled} label={label} value={value ?? empty} change={change} />
     </div>;
   }
   if (type === "boolean") return <Select aria-label={label} value={String(value ?? "")} disabled={disabled}

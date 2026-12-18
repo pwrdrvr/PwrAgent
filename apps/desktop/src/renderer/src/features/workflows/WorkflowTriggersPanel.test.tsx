@@ -173,3 +173,80 @@ it("keeps agent-wide key issuance explicit, scoped and absent from previews, eve
   expect(document.body.innerHTML).not.toContain(secret);
   expect(screen.getByText(/owner declined/)).toBeTruthy();
 });
+
+it("requires an explicit replacement when an inherited Forge input changes type", async () => {
+  const save = vi.fn(async () => setup);
+  const priorForge = { kind: "forge" as const, enabled: true, event: "ci-failure" as const, scope: "all" as const,
+    projects: [], input: { options: [1] } };
+  render(<SetupForm setup={{ ...setup, binding: undefined, priorForge }} busy={false} save={save}
+    graph={{ ...graph, inputs: { options: "object" } }} />);
+  expect(save).not.toHaveBeenCalled();
+  click("Replace with empty object");
+  click("Add field");
+  change("Field name 1", "mode");
+  change("options.mode", "safe");
+  await act(async () => click("Preview applicability"));
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({
+    binding: { ...priorForge, input: { options: { mode: "safe" } } },
+  }));
+  expect(priorForge.input.options).toEqual([1]);
+});
+
+it("explains an unsupported graph and allows pausing or removing a catalog rule without re-enabling it", () => {
+  const rule = { kind: "event" as const, enabled: true, eventName: "webhook", input: {} };
+  const save = vi.fn();
+  render(<TriggerForm setup={{ ...setup, triggers: [rule] }} busy={false} save={save} run={vi.fn()}
+    graph={{ ...graph, nodes: [{ id: "manual", type: "tool", name: "lookup", timeoutMs: 1000 }] }} />);
+  click("Edit event rules");
+  const toggle = screen.getByRole("switch", { name: "Enable rule 1" });
+  fireEvent.click(toggle);
+  expect(toggle.matches(":disabled")).toBe(true);
+  expect(screen.getByText(/Catalog events and signed webhooks require/)).toBeTruthy();
+  click("Rule 1 · Signed webhook");
+  click("Try with example");
+  expect(screen.getByRole("button", { name: "Test preview" })).toBeTruthy();
+  click("Remove rule 1");
+  expect(screen.queryByRole("switch", { name: "Enable rule 1" })).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it.each(["github.check_suite.completed", "azure-devops.work_item.commented"])("only offers supported filters for %s", eventName => {
+  const rule = { kind: "event" as const, enabled: false, eventName, input: {} };
+  render(<TriggerForm setup={{ ...setup, triggers: [rule] }} busy={false} save={vi.fn()} run={vi.fn()} graph={graph} />);
+  click("Edit event rules");
+  click("Rule 1 · " + eventName);
+  expect(screen.queryByLabelText("Assignee")).toBeNull();
+  expect(screen.queryByLabelText("Label")).toBeNull();
+  expect(screen.getByLabelText("Status")).toBeTruthy();
+});
+
+it("bounds the mounted controls for large structured inputs and keeps untouched members", () => {
+  const batches = Array.from({ length: 512 }, (_, i) => i);
+  const run = vi.fn();
+  const { container } = render(<TriggerForm setup={{ ...setup, binding: { kind: "turn_completed", turnId: "turn",
+    enabled: true, input: { batches } } }} busy={false} save={vi.fn()} run={run} graph={{ ...graph, inputs: { batches: "array" } }} />);
+  expect(container.querySelectorAll("input, button, textarea").length).toBeLessThan(40);
+  click("Edit batches");
+  change("Item number", "512");
+  change("batches 512", "42");
+  click("Run now");
+  expect(run).toHaveBeenCalledWith({ batches: [...batches.slice(0, -1), 42] });
+  expect(batches[511]).toBe(511);
+});
+
+it("bounds nested objects and keeps the editor on the field being renamed", () => {
+  const options = { data: Object.fromEntries(Array.from({ length: 80 }, (_, i) => ["key" + i, i])) };
+  const run = vi.fn();
+  const { container } = render(<TriggerForm setup={{ ...setup, binding: { kind: "turn_completed", turnId: "turn",
+    enabled: true, input: { options } } }} busy={false} save={vi.fn()} run={run} graph={{ ...graph, inputs: { options: "object" } }} />);
+  expect(container.querySelectorAll("input, button, textarea").length).toBeLessThan(40);
+  click("Edit options");
+  click("Edit options.data");
+  const nested = within(screen.getByRole("group", { name: "options.data · 80 fields" }));
+  fireEvent.change(nested.getByLabelText("Field name"), { target: { value: "first" } });
+  change("options.data.first", "42");
+  click("Run now");
+  const { key0, ...remaining } = options.data;
+  expect(key0).toBe(0);
+  expect(run).toHaveBeenCalledWith({ options: { data: { first: 42, ...remaining } } });
+});
