@@ -32,10 +32,25 @@ async function mount(configure: (request: CloudflareSetupRequest) => Promise<Clo
   return view;
 }
 
-it("keeps the browser retry available when a refresh reports the refused read that needs repair", async () => {
+it("enables pairing when validation overlaps the initial phone status read", async () => {
+  const initial = Promise.withResolvers<CloudflareSetupStatus>();
+  const api = { configureFederationCloudflare: () => initial.promise } as DesktopApi;
+  const view = render(<ConnectSetup api={api} />);
+  expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeDisabled();
+  view.rerender(<ConnectSetup api={api} enabled={false} checking />);
+  await act(async () => { initial.resolve(older); });
+  view.rerender(<ConnectSetup api={api} />);
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeEnabled();
+  view.unmount();
+});
+
+it("keeps the browser retry available and focuses the QR when eligibility arrives after the invite", async () => {
+  const eligibility = Promise.withResolvers<CloudflareSetupStatus>();
   let current = older;
   const writes: string[] = [];
   const view = await mount(async request => {
+    if (request.action === "status" && current === online) return eligibility.promise;
     if (request.action === "connect-repair") {
       writes.push(request.reauthorize ? "reauthorize" : "repair");
       if (request.reauthorize) {
@@ -64,7 +79,10 @@ it("keeps the browser retry available when a refresh reports the refused read th
   fireEvent.click(retry);
   await act(async () => {});
   expect(writes).toEqual(["repair", "reauthorize", "pair"]);
-  expect(screen.getByTitle("Pair this computer with PwrAgent on iPhone")).toBeInTheDocument();
+  const title = "Pair this computer with PwrAgent on iPhone";
+  expect(screen.queryByTitle(title)).toBeNull();
+  await act(async () => { eligibility.resolve(online); });
+  expect(screen.getByTitle(title).closest(".connect-qr")).toHaveFocus();
   view.unmount();
 });
 

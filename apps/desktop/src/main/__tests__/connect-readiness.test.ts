@@ -68,8 +68,7 @@ it("reports what an audit did for iPhone pairing, staying quiet when nothing was
   expect(phoneVerificationMessage(both, undefined)).toBeUndefined();
   expect(phoneVerificationMessage([], { missing: [] })).toBeUndefined();
   expect(phoneVerificationMessage(both, { missing: [] })).toBe(
-    "Saved the Access application audience and Access team domain from Cloudflare. "
-    + "Choose Pair iPhone to add a phone. Existing pairings still work.");
+    "Saved the Access application audience and Access team domain from Cloudflare.");
   expect(phoneVerificationMessage(both, { missing: ["team-domain"] })).toMatch(/^Cloudflare did not return the Access team domain, so/);
   expect(phoneVerificationMessage([], { missing: ["audience"] })).toContain("iPhone pairing stays unavailable");
   // A refusal names the permission; only an outage is worth simply retrying.

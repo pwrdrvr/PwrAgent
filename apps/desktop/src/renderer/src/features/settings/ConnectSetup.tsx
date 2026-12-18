@@ -124,7 +124,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     };
     void poll();
     return () => { active = false; clearTimeout(timer); };
-  }, [configure, busy, polling, interval]);
+  }, [configure, busy, polling, interval, available]);
 
   // The repair holds the setup latch for a browser sign-in; its step is read
   // from the status the main process keeps for it. A step can finish between
@@ -206,11 +206,20 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   const candidate = invite?.candidate;
   const readiness = status?.readiness?.kind;
   const qr = useRef<HTMLDivElement>(null);
-  // Rechecking an existing invite must not take focus back from Cancel.
-  const qrNonce = status?.invite?.candidate ? undefined : status?.invite?.nonce;
+  // The invite can arrive before the gateway refresh makes its QR visible.
+  // Only focus it once, so a recheck never takes focus back from Cancel.
+  const focusedNonce = useRef<string | undefined>(undefined);
+  const qrNonce = candidate ? undefined : invite?.nonce;
   const checkingQr = checking && status?.invite && !status.invite.candidate;
   useEffect(() => {
-    if (qrNonce) qr.current?.focus();
+    const node = qr.current;
+    if (!node || !qrNonce || focusedNonce.current === qrNonce) return;
+    node.focus({ preventScroll: true });
+    if (node.ownerDocument.activeElement !== node) return;
+    focusedNonce.current = qrNonce;
+    // Keep the code and its copy control in view together. Scrolling on
+    // the next Tab would dismiss the keyboard tooltip as it opens.
+    node.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
   const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);

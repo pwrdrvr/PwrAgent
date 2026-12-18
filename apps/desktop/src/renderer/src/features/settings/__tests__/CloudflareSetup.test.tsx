@@ -1364,6 +1364,10 @@ it("uses the Settings switch and standard copy icons for gateway details", async
   await statusApplied(call);
   expect(screen.getByRole("switch", { name: "Cloudflare Access for this gateway" })).toHaveClass("settings-switch");
   for (const name of ["Copy hostname", "Copy address"]) {
-    expect(screen.getByRole("button", { name }).querySelector("svg")).toBeInTheDocument();
+    const button = screen.getByRole("button", { name });
+    expect(button.querySelector("svg")).toBeInTheDocument();
+    expect(button).toHaveClass("tooltip-target");
+    expect(button).toHaveAttribute("data-tooltip", name);
+    expect(button).not.toHaveAttribute("title");
   }
 });

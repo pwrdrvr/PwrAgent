@@ -78,10 +78,10 @@ export function SettingsCopyButton(props: SettingsCopyValueProps & { disabled?: 
       type="button"
       disabled={props.disabled}
       className={`button button--ghost${props.compact ? " settings-copyvalue__button--compact" : ""}${
-        props.iconOnly ? " settings-copyvalue__icon" : ""
+        props.iconOnly ? " settings-copyvalue__icon tooltip-target" : ""
       }`}
       aria-label={props.iconOnly ? feedback ?? label : props.label && label}
-      title={props.iconOnly ? feedback ?? label : undefined}
+      data-tooltip={props.iconOnly ? feedback ?? label : undefined}
       onClick={() => {
         const value = typeof props.copyValue === "function" ? props.copyValue() : props.copyValue ?? props.value;
         const copy = props.copyAsCodeBlock ? copyTextAsCodeBlock : copyText;

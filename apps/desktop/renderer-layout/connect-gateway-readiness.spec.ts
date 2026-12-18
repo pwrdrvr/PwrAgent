@@ -81,8 +81,12 @@ test("one repair action reaches the QR without opening Advanced or asking for a 
   // The repair result should refresh account management without waiting for the five-second poll.
   await expect(connect.getByRole("button", { name: "Sign in with Cloudflare", exact: true })).toHaveCount(0, { timeout: 1500 });
   await expect(connect.getByRole("button", { name: "Check now" })).toBeVisible();
-  await expect(connect.getByRole("button", { name: "Copy pairing link" })).toBeVisible();
-  await expect(connect.locator(".connect-qr svg")).toBeVisible();
+  const copy = connect.getByRole("button", { name: "Copy pairing link" });
+  await expect(connect.locator(".connect-qr")).toBeFocused();
+  await expect(connect.locator(".connect-qr svg")).toBeInViewport({ ratio: 1 });
+  await expect(copy).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
+  await expect(copy).toBeFocused();
   await expect(connect.locator(".cloudflare-setup__advanced")).toHaveJSProperty("open", false);
   await expect(connect.getByLabel("Cloudflare setup API token")).toBeHidden();
   await expect(connect.getByRole("switch", { name: "Cloudflare Access for this gateway" })).toBeVisible();

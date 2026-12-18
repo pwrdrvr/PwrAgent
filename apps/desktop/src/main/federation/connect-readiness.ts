@@ -116,6 +116,6 @@ export function phoneVerificationMessage(
         : "Run the audit again; if this repeats, check that the token can read Access applications.");
   }
   return before.length
-    ? `Saved the ${names(before)} from Cloudflare. Choose Pair iPhone to add a phone. Existing pairings still work.`
+    ? `Saved the ${names(before)} from Cloudflare.`
     : undefined;
 }
