@@ -3,22 +3,6 @@ import type { ScriptObjectState } from "@pwragent/owner-core/script-actions";
 import type { ScriptObjectSummary } from "@pwragent/shared/script-services";
 import type { StateDb } from "./state-db";
 
-export const SCRIPT_SERVICE_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS script_apis (
-    id TEXT PRIMARY KEY, scope TEXT NOT NULL, binding TEXT NOT NULL, digest TEXT
-  ) WITHOUT ROWID;
-  CREATE INDEX IF NOT EXISTS script_api_scope ON script_apis(scope);
-  CREATE INDEX IF NOT EXISTS script_api_live ON script_apis(id) WHERE digest IS NOT NULL;
-  CREATE TABLE IF NOT EXISTS script_objects (
-    scope TEXT NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL,
-    updated_at INTEGER NOT NULL, PRIMARY KEY(scope, key)
-  ) WITHOUT ROWID;
-  CREATE TABLE IF NOT EXISTS script_object_leases (
-    scope TEXT NOT NULL, key TEXT NOT NULL, lease TEXT NOT NULL, until INTEGER NOT NULL,
-    PRIMARY KEY(scope, key)
-  ) WITHOUT ROWID;
-`;
-
 type ApiRow = { binding: string; digest: string | null };
 
 function decode(row: ApiRow): StoredEndpoint {
@@ -83,6 +67,12 @@ export class ScriptObjects implements ScriptObjectsPort {
       WHERE script_object_leases.until <= ?
     `).run(scope, key, lease, until, now);
     if (!claimed.changes) throw new Error("Script object busy on another owner");
+  }
+
+  owns(scope: string, key: string, lease: string, now: number) {
+    return !!this.state.raw.prepare(`
+      SELECT 1 FROM script_object_leases WHERE scope = ? AND key = ? AND lease = ? AND until > ?
+    `).get(scope, key, lease, now);
   }
 
   release(scope: string, key: string, lease: string) {

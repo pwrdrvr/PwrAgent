@@ -1,4 +1,4 @@
-import { ScriptObjects, SCRIPT_SERVICE_SCHEMA } from "./script-services";
+import { ScriptObjects } from "./script-services";
 import { privatePrefix } from "@pwragent/owner-core/script-selection";
 import { scriptRevision, scriptSlug, type ScriptCursorMerge, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
 import type { ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
@@ -6,7 +6,19 @@ import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const SCRIPT_SCHEMA = `
-  ${SCRIPT_SERVICE_SCHEMA}
+  CREATE TABLE IF NOT EXISTS script_apis (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, binding TEXT NOT NULL, digest TEXT
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS script_api_scope ON script_apis(scope);
+  CREATE INDEX IF NOT EXISTS script_api_live ON script_apis(json_extract(binding, '$.revision')) WHERE digest IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS script_objects (
+    scope TEXT NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL,
+    updated_at INTEGER NOT NULL, PRIMARY KEY(scope, key)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS script_object_leases (
+    scope TEXT NOT NULL, key TEXT NOT NULL, lease TEXT NOT NULL, until INTEGER NOT NULL,
+    PRIMARY KEY(scope, key)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS script_versions (
     slug TEXT NOT NULL, version INTEGER NOT NULL, manifest TEXT NOT NULL, active INTEGER NOT NULL,
     PRIMARY KEY (slug, version)
@@ -101,6 +113,11 @@ export class ScriptStore implements ScriptStorePort {
   // Archiving an original flat-file head also indexes its existing digest.
   // The manifest itself remains byte-for-byte equivalent for scheduled pins.
   private retire(slug: string, previous?: ScriptManifest) {
+    if (previous?.services) {
+      this.state.raw.prepare(`
+        UPDATE script_apis SET digest = NULL WHERE digest IS NOT NULL AND json_extract(binding, '$.revision') = ?
+      `).run(scriptRevision(previous));
+    }
     const archived = previous && !previous.publication
       ? JSON.stringify({ ...previous, revision: scriptRevision(previous) }) : null;
     this.state.raw.prepare(`

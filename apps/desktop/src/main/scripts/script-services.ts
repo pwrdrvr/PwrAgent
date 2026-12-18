@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { declaredAction, runAction, scriptServiceRequest, type ScriptSurface } from "@pwragent/owner-core/script-actions";
+import { declaredAction, runAction, scriptServiceRequest, validateAction, type ScriptSurface } from "@pwragent/owner-core/script-actions";
 import { scriptRevision, type SelectedScript, type ScriptRegistry, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
 import { storageKey } from "@pwragent/owner-core/script-selection";
 import {
@@ -25,11 +25,12 @@ type Run = (script: SelectedScript, project: string, actor: Actor, input: Script
 export class ScriptServicesController {
   private readonly queue = new ScriptObjectQueue();
   private readonly api: ScriptApiServer;
+  private closed = false;
   private readonly store: ScriptObjectsPort;
 
   constructor(
     private readonly registry: ScriptRegistry,
-    private readonly authorize: (actor: Actor, surface: ScriptSurface) => Promise<Access>,
+    private readonly authorize: (actor: Actor, surface: ScriptSurface, destroying?: boolean) => Promise<Access>,
     private readonly execute: Run,
   ) {
     const store = registry.store.services;
@@ -47,16 +48,19 @@ export class ScriptServicesController {
   }
 
   stop() {
+    this.closed = true;
     this.api.stop();
   }
 
-  private async resolve(actor: Actor, target: ScriptServiceTarget, surface: ScriptSurface) {
-    const { project, root, access } = await this.authorize(actor, surface);
+  private async resolve(actor: Actor, target: ScriptServiceTarget, surface: ScriptSurface, destroying = false) {
+    const { project, root, access } = await this.authorize(actor, surface, destroying);
+    if (this.closed) throw new Error("Script services stopped");
     const script = this.registry.get(target.slug, root, { scope: target.scope }, access);
     if (script.revision !== target.revision || !script.manifest.publication) throw new Error("Stale script service revision");
     const scope = serviceScope(actor, project, target);
     const publication = storageKey(target.slug, target.scope, access);
     const check = () => {
+      if (this.closed) throw new Error("Script services stopped");
       const current = this.registry.store.current(publication);
       if (!current || scriptRevision(current) !== script.revision) throw new Error("Stale script service revision");
     };
@@ -77,7 +81,7 @@ export class ScriptServicesController {
       }
       case "inspect": return { op, object: store.read(scope, request.key) };
       case "destroy": return this.queue.run(scope, request.key, async () => {
-        const live = await this.resolve(actor, request, "owner");
+        const live = await this.resolve(actor, request, "owner", true);
         if (live.scope !== scope) throw new Error("Script owner changed");
         store.transaction(() => {
           check();
@@ -144,14 +148,17 @@ export class ScriptServicesController {
     const { script, scope, project, check } = await this.resolve(actor, request, surface);
     const services = script.manifest.services;
     if (!services) throw new Error("Missing script services");
-    declaredAction(services, surface, request);
+    const action = validateAction(services, surface, request);
+    const quarantine = scriptQuarantine(script.manifest, randomUUID());
     const { store } = this;
+    let lease: string | undefined;
     const guard = () => {
       signal?.throwIfAborted();
       check();
+      if (key && lease && !store.owns(scope, key, lease, Date.now())) throw new Error("Script object lease lost");
       if (endpoint && (!endpoint.digest || endpoint.project !== project
         || store.endpoint(endpoint.id)?.digest !== endpoint.digest)) throw new Error("Script API revoked");
-      if (scriptQuarantine(script.manifest, "check").blocked()) throw new Error("Script revision quarantined");
+      if (quarantine.blocked()) throw new Error("Script revision quarantined");
     };
     const recheck = async () => {
       const live = await this.authorize(actor, surface);
@@ -179,33 +186,34 @@ export class ScriptServicesController {
       }
     };
     const execute = async (args: ScriptData) => {
-      await recheck();
+      if (receipts.length) await recheck();
       const record = await run(script, project, actor, args, signal, session);
       if (record.status !== "succeeded" || record.prompts?.some(p => p.skipped)) throw new Error("Script action failed");
       return record.result;
     };
     const invoke = async () => {
       await recheck();
-      const lease = randomUUID();
+      const claim = randomUUID();
       if (key) {
         const now = Date.now();
-        store.claim(scope, key, lease, now, now + 2 * script.manifest.timeoutMs + 10_000);
+        store.claim(scope, key, claim, now, now + 2 * script.manifest.timeoutMs + 10_000);
+        lease = claim;
       }
       try {
-        const result = await runAction(services, surface, request, key ? store.read(scope, key) : undefined, execute);
+        const result = await runAction(services, action, request, key ? store.read(scope, key) : undefined, execute);
         await recheck();
         store.transaction(() => {
           guard();
           if (key) {
             if (!result.next) throw new Error("Missing script object state");
-            store.commit(scope, key, lease, result.next, Date.now());
+            store.commit(scope, key, claim, result.next, Date.now());
           }
           finish(true);
         });
         return result.value;
       } catch (error) {
         store.transaction(() => {
-          if (key) store.release(scope, key, lease);
+          if (key) store.release(scope, key, claim);
           finish(false);
         });
         throw error;

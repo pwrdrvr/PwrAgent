@@ -91,15 +91,20 @@ export function declaredAction(services: ScriptServices | undefined, surface: Sc
   return action;
 }
 
+export function validateAction(services: ScriptServices, surface: ScriptSurface, call: ScriptActionCall) {
+  const action = declaredAction(services, surface, call);
+  if (!validateOpenAIDecisionInput(schema(action.inputSchema, true), call.args).ok
+    || Buffer.byteLength(JSON.stringify(call.args)) > 32_000) throw new Error("Invalid script action arguments");
+  return action;
+}
+
 export type ScriptObjectState = { version: number; state: ScriptData };
 
 /** Only the validated return envelope may advance state. Never persist a partial migration. */
 export async function runAction(
-  services: ScriptServices, surface: ScriptSurface, call: ScriptActionCall, prior: ScriptObjectState | undefined,
+  services: ScriptServices, action: ScriptServices["actions"][number], call: ScriptActionCall, prior: ScriptObjectState | undefined,
   execute: (input: ScriptData) => Promise<unknown>,
 ) {
-  const action = declaredAction(services, surface, call);
-  if (!validateOpenAIDecisionInput(schema(action.inputSchema, true), call.args).ok) throw new Error("Invalid script action arguments");
   const version = services.objectVersion;
   let state = prior?.state ?? {};
   function readState(result: ScriptData): ScriptData {

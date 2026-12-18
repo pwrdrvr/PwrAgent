@@ -25,6 +25,7 @@ export type ScriptObjectsPort = {
   list(scope: string, after: string): ScriptObjectSummary[];
   read(scope: string, key: string): (ScriptObjectSummary & ScriptObjectState) | undefined;
   claim(scope: string, key: string, lease: string, now: number, until: number): void;
+  owns(scope: string, key: string, lease: string, now: number): boolean;
   release(scope: string, key: string, lease: string): void;
   commit(scope: string, key: string, lease: string, next: ScriptObjectState, now: number): void;
   destroy(scope: string, key: string, now: number): void;

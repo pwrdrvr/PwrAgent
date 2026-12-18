@@ -28,6 +28,7 @@ export class ScriptApiServer {
     server.maxRequestsPerSocket = 1;
     server.on("clientError", (_error, socket) => socket.destroy());
     this.binding = new Promise<number>((resolve, reject) => {
+      server.once("close", () => reject(new Error("Script API listener stopped")));
       server.on("error", () => {
         if (this.server === server) this.stop();
         reject(new Error("Script API listener unavailable"));

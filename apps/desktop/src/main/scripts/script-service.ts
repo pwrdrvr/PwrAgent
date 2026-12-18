@@ -93,10 +93,10 @@ export class ScriptService {
   private controller() {
     let controller = controllers.get(this.host);
     if (!controller) {
-      controller = new ScriptServicesController(this.registry, async (actor, surface) => {
-        if (surface === "mcp") await this.location(actor, "script_action_call");
-        return this.location(actor);
-      }, (script, project, actor, args, signal, actionSession) =>
+      controller = new ScriptServicesController(this.registry, (actor, surface, destroying) =>
+        this.location(actor, "script_run", destroying ? ["script_get", "script_delete"]
+          : surface === "mcp" ? ["script_action_call"] : surface === "owner" ? ["script_get"] : []),
+      (script, project, actor, args, signal, actionSession) =>
         this.execute(script, project, actor, args, signal, { pinned: true, actionSession }));
       controllers.set(this.host, controller);
     }
@@ -114,12 +114,10 @@ export class ScriptService {
 
   async services(actor: AutomationAgentAssignment, request: ScriptServiceRequest): Promise<ScriptServiceResponse> {
     const owner = { backend: actor.backend, threadId: actor.threadId };
-    await this.location(owner, "script_get");
-    if (request.op === "destroy") await this.location(owner, "script_upsert");
     return this.controller().manage(owner, request);
   }
 
-  private async location(actor: Actor, operation: ScriptOperation = "script_run") {
+  private async location(actor: Actor, operation: ScriptOperation = "script_run", required: ScriptOperation[] = []) {
     const { backend, threadId } = actor;
     const roots = await this.host.resolveThreadFileAccessRoots(backend, threadId);
     const [root] = roots;
@@ -128,9 +126,9 @@ export class ScriptService {
       throw new Error("Expected an authorized Agent thread");
     }
     const allowed = this.host.assignedAgents?.store.tools(actor);
-    if (allowed && (!allowed.includes(operation)
+    if (allowed && (!allowed.includes(operation) || required.some(name => !allowed.includes(name))
       || ((operation === "script_copy" || operation === "script_restore") && !allowed.includes("script_upsert"))
-      || (operation === "script_copy" && !allowed.includes("script_get")))) {
+      || ((operation === "script_copy" || operation === "script_action_list") && !allowed.includes("script_get")))) {
       throw new Error("Tool outside assigned role");
     }
     const author = buildThreadIdentityKey(backend, threadId);
@@ -139,11 +137,14 @@ export class ScriptService {
   }
 
   readonly handle: ScriptHandler = async (operation, args, context) => {
+    if (operation === "script_action_call") {
+      return { value: await this.controller().call(context,
+        { ...args, op: "call" } as Extract<ScriptServiceRequest, { op: "call" }>, "mcp", context.signal) };
+    }
     const { root, project, access } = await this.location(context, operation);
     context.signal?.throwIfAborted();
     switch (operation) {
       case "script_action_list": {
-        await this.location(context, "script_get");
         if (args.scope !== "agent" && args.scope !== "profile") throw new Error("Expected managed script scope");
         const script = this.registry.get(args.slug, root, { scope: args.scope }, access);
         const services = script.manifest.services;
@@ -152,9 +153,6 @@ export class ScriptService {
           actions: services?.actions.filter(action => action.expose?.includes("mcp")) ?? [],
         };
       }
-      case "script_action_call":
-        return { value: await this.controller().call(context,
-          { ...args, op: "call" } as Extract<ScriptServiceRequest, { op: "call" }>, "mcp", context.signal) };
       case "script_runs": {
         if (args.scope === "repository") {
           if (!root) throw new Error("Expected an authorized workspace");
