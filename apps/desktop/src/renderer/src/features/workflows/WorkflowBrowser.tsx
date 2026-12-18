@@ -23,6 +23,7 @@ import { WorkflowWebhook, type EndpointRequest } from "./WorkflowWebhook";
 import { WorkflowRead } from "./workflow-draft";
 import type { WorkflowProjects } from "./WorkflowProjects";
 import { WorkflowEditor, WorkflowChanges } from "./WorkflowEditor";
+import { WorkflowCreation } from "./WorkflowCreation";
 import "./workflows.css";
 
 type Request = NonNullable<DesktopApi["workflow"]>;
@@ -88,6 +89,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const [target, open] = useState<WorkflowTarget>();
   // Pin the mounted definition across catalog refreshes while any tab has edits.
   const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
+  const [creating, setCreating] = useState<WorkflowDesktopRequest["actor"]>();
   const [actorKey, setActorKey] = useState("");
   const [runActor, setRunActor] = useState<WorkflowDesktopRequest["actor"]>();
   const [setupRoute, setSetupRoute] = useState<WorkflowSetupTarget>();
@@ -131,7 +133,19 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     });
     return () => { current = false; };
   }, [prKey, headSha, request, generation]);
-  const agent = agents.find(a => a.value === actorKey) ?? (!actorKey && agents.length === 1 ? agents[0] : undefined);
+  const selectedAgent = agents.find(a => a.value === actorKey) ?? (!actorKey && agents.length === 1 ? agents[0] : undefined);
+  // Inventory changes must not remount an editor or transfer a draft to
+  // another implicit single-Agent selection.
+  const [draftAgent, setDraftAgent] = useState<typeof selectedAgent>();
+  const agent = draftEntry ? draftAgent : selectedAgent;
+  const markDraft = useCallback((next?: WorkflowEntry) => {
+    setDraftEntry(next);
+    setDraftAgent(previous => next ? previous ?? agent : undefined);
+  }, [agent]);
+  const mode = (desktopApi.getNavigationQueryPage ? (page?.entries ?? []).map(({ row }) => row) : threads)
+    .find(t => !t.federation && t.id === agent?.actor.threadId && t.source === agent?.actor.backend)?.executionMode;
+  const allowed = !!agent && agents.some(option => option.value === agent.value) && (!mode || mode === "full-access");
+  const locked = !!draftEntry || !!creating;
   useEffect(() => {
     void catalogRead.load(request({ operation: "workflow_list", args: {} }), result => {
       setCatalog(result as WorkflowEntry[]);
@@ -147,7 +161,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const newer = draftEntry && latest && latest.version > draftEntry.version ? latest : undefined;
   const published = (graph: WorkflowGraph) => {
     catalogRead.invalidate();
-    setDraftEntry(undefined);
+    setCreating(undefined);
+    markDraft(undefined);
     setCatalog(items => [...(items ?? []).filter(item => item.slug !== graph.slug),
       { slug: graph.slug, version: graph.version, id: graph.id }]);
     open({ slug: graph.slug, action: "inspect", event: target?.event ?? (target && stockEvent(target.slug)) });
@@ -162,7 +177,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
       {linkError && <span role="alert">Couldn’t load pull request runs. Refresh to try again.</span>}
       {headSha && <Identity label="PR rail head" value={headSha} />}
       {!!links?.length && !target && <span>Choose an exact run to inspect.</span>}
-      {links?.length ? <Select aria-label="Pull request workflow run" disabled={!!draftEntry}
+      {links?.length ? <Select aria-label="Pull request workflow run" disabled={locked}
         value={links.some(row => row.id === target?.runId) ? target?.runId ?? "" : ""} placeholder="Open a run"
         options={links.map(link => ({ value: link.id, label: link.slug + " · v" + link.version + " · " + link.status + " · " + (link.headSha ?? "No head") + " · " + link.id }))}
         onChange={id => {
@@ -174,39 +189,46 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
         }} /> : !linkError && <span role="status">{links ? "No accessible workflow runs for this pull request." : "Loading runs…"}</span>}
     </div>}
     <div className="wf-tools">
-      {target && <button type="button" disabled={!!draftEntry} onClick={() => { setSetupRoute(undefined); open(undefined); }}>All templates</button>}
-      <Select aria-label="Workflow definition" disabled={!!draftEntry} placeholder="Browse workflows" value={entry?.slug ?? ""}
+      {target && <button type="button" disabled={locked} onClick={() => { setSetupRoute(undefined); open(undefined); }}>All templates</button>}
+      <Select aria-label="Workflow definition" disabled={locked} placeholder="Browse workflows" value={entry?.slug ?? ""}
         onChange={slug => { setSetupRoute(undefined); open({ slug, action: "inspect" }); }}
         options={(catalog ?? []).map(item => ({ value: item.slug, label: item.slug + " · v" + (item.slug === entry?.slug ? entry.version : item.version) }))} />
-      {(filter || page?.nextCursor) && <input type="search" disabled={!!draftEntry} aria-label="Find local Agent"
+      {(filter || page?.nextCursor) && <input type="search" disabled={locked} aria-label="Find local Agent"
         value={filter} onChange={e => setFilter(e.target.value)} placeholder="Find Agent" />}
-      <Select aria-label="Run as Agent" disabled={!!draftEntry} value={agent?.value ?? ""} placeholder="Choose a local Agent"
+      <Select aria-label="Run as Agent" disabled={locked} value={agent?.value ?? ""} placeholder="Choose a local Agent"
         options={agents} onChange={key => {
           setActorKey(key);
           if (target?.runId) open({ ...target, runId: undefined });
         }} />
       <button type="button" onClick={() => {
         // A changed Agent list can replace an implicit single-Agent selection.
-        if (!draftEntry) void inventory.refresh();
+        if (!locked) void inventory.refresh();
         refresh(v => v + 1);
       }}>Refresh</button>
     </div>
     {draftEntry && <div className="wf-tools">
       {newer ? <>
         <span>Your edits are on v{draftEntry.version}. A newer version is available.</span>
-        <button type="button" onClick={() => { setSetupRoute(undefined); setDraftEntry(undefined); }}>Discard edits and open v{newer.version}</button>
+        <button type="button" onClick={() => { setSetupRoute(undefined); markDraft(undefined); }}>Discard edits and open v{newer.version}</button>
       </> : <small>Save or discard edits before changing workflows or Agents.</small>}
     </div>}
     {inventory.state?.error && <p role="alert">{inventory.state.error}</p>}
     {error && <p role="alert">{error}</p>}
     {project && <small>New triggers start with this project · {project}</small>}
     {!catalog && !error && <p role="status">Loading workflows…</p>}
-    {catalog && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog}
+    {catalog && !entry && !prKey && !creating && <div className="wf-tools">
+      <button type="button" className="wf-primary" disabled={!allowed} onClick={() => setCreating(agent?.actor)}>New workflow</button>
+      {!allowed && <small>Choose a local full-access Agent to create workflows.</small>}
+    </div>}
+    {creating && catalog && <WorkflowCreation actor={creating} catalog={catalog} request={request} desktopApi={desktopApi}
+      allowed={allowed && agent?.actor.threadId === creating.threadId && agent.actor.backend === creating.backend}
+      cancel={() => setCreating(undefined)} published={published} />}
+    {catalog && !creating && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog} canCopy={allowed}
       actor={agent?.actor} request={request} project={project} open={open} />}
-    {catalog && entry && target && <WorkflowView catalog={catalog} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
+    {catalog && !creating && entry && target && <WorkflowView catalog={catalog} allowed={allowed} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
       prKey={prKey} headSha={headSha} onOpenTurn={onOpenTurn}
       changeRun={id => open(active => active === target ? { ...target, runId: id } : active)}
-      entry={entry} setDraftEntry={setDraftEntry} actor={agent?.actor} agentName={agent?.label} target={target}
+      entry={entry} setDraftEntry={markDraft} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
       onOpenAgent={agent && onOpenAgent ? () => onOpenAgent(agent.actor) : undefined}
       request={request} generation={generation} published={published} />}
@@ -214,11 +236,12 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
 }
 
 function WorkflowView({
-  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, changeRun,
+  catalog, entry, setDraftEntry, allowed, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, changeRun,
 }: {
   onOpenTurn?: OpenTurn;
   prKey?: string;
   headSha?: string;
+  allowed: boolean;
   changeRun: (id: string) => void;
   setDraftEntry: (entry?: WorkflowEntry) => void;
   onOpenAgent?: () => void;
@@ -391,6 +414,7 @@ function WorkflowView({
   }
 
   async function publish(operation: "workflow_copy" | "workflow_upsert" | "workflow_patch_node", args: WorkflowValues) {
+    if (!allowed || busy) return;
     setBusy(true);
     setError("");
     // Finishing a copy in the background must not navigate away from the
@@ -423,8 +447,8 @@ function WorkflowView({
         {" · "}{workflowCount(graph.limits.maxIterations, "iteration")} · {workflowCount(graph.limits.maxStepsPerRun, "step")}
         {graph.limits.maxCostUsd !== undefined && " · $" + graph.limits.maxCostUsd + " limit"}</small>
     </header>
-    {!actor && <p>Choose a local full-access Agent above to copy, edit or set up a workflow.</p>}
-    {copying && <WorkflowCopy catalog={catalog} graph={graph} busy={busy || !actor || formDirty || !!editing} cancel={() => setCopying(false)}
+    {!allowed && <p>Choose a local full-access Agent above to copy, edit or set up a workflow.</p>}
+    {copying && <WorkflowCopy catalog={catalog} graph={graph} busy={busy} blocked={!allowed || formDirty || !!editing} cancel={() => setCopying(false)}
       copy={newSlug => void publish("workflow_copy", { slug, version, newSlug, newId: newSlug })} />}
     <div className="wf-tabs">
       {sections.map(label => <button type="button" key={label} aria-pressed={section === label}
@@ -438,8 +462,8 @@ function WorkflowView({
     {section === "Definition" && !editing && <>
       <div className="wf-tools">
         <button type="button" className="wf-primary" onClick={() => setSection("Setup")}>{entry.builtin ? "Use template" : "Set up"}</button>
-        {!copying && <button type="button" onClick={() => setCopying(true)}>{entry.builtin ? "Copy template" : "Copy workflow"}</button>}
-        {!entry.builtin && <button type="button" disabled={!actor || busy || copying} onClick={() => setEditing(graph.nodes[0]!.id)}>Edit graph</button>}
+        {!copying && <button type="button" disabled={!allowed} onClick={() => setCopying(true)}>{entry.builtin ? "Copy template" : "Copy workflow"}</button>}
+        {!entry.builtin && <button type="button" disabled={!allowed || busy || copying} onClick={() => setEditing(graph.nodes[0]!.id)}>Edit graph</button>}
       </div>
       {!entry.builtin && <details>
         <summary>Customize with an Agent</summary>
@@ -452,11 +476,16 @@ function WorkflowView({
         node.type === "script" && node.pin || node.type === "foreach" && node.action.type === "script" && node.action.pin)
         && <p role="alert">This owner cannot execute pinned script revisions.</p>}
       <WorkflowInspector key={graph.version} graph={graph}
-        editNode={!entry.builtin && actor && !busy && !copying ? setEditing : undefined} />
+        editNode={!entry.builtin && allowed && !busy && !copying ? setEditing : undefined} />
     </>}
     {editing && !entry.builtin && <div hidden={section !== "Definition"}>
       {formDirty && <p>Save or discard changes in Setup and Triggers before publishing a version.</p>}
-      <WorkflowEditor graph={graph} initialNode={editing} busy={busy} blockSave={formDirty || copying} cancel={() => setEditing(undefined)} publish={publish} />
+      <WorkflowEditor graph={graph} initialNode={editing} busy={busy} catalog={catalog}
+        tasksAvailable={setup?.availability.tasks} validate={value => call("workflow_validate", { graph: value })}
+        source={allowed && actor && projects.desktopApi.scriptWorkbench ? { api: projects.desktopApi.scriptWorkbench, actor } : undefined}
+        blockSave={!allowed || formDirty || copying || graph.version !== version || !catalog.some(item =>
+          item.id === entry.id && item.slug === slug && item.version === version)}
+        cancel={() => setEditing(undefined)} publish={publish} />
     </div>}
     {setup?.version === version && setup.priorBinding && <div className="wf-tools">
       <strong>Automatic trigger still runs v{setup.activeVersion}.</strong>

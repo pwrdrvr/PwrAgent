@@ -528,6 +528,7 @@ it("guards prompt and Agent links while another tab owns a draft", async () => {
   expect(onOpenPrompts).not.toHaveBeenCalled();
   fireEvent.click(button("Definition"));
   fireEvent.click(button("Cancel editing"));
+  fireEvent.click(button("Discard changes"));
   fireEvent.click(button("Triggers"));
   fireEvent.change(screen.getByLabelText("project"), { target: { value: "/draft/path" } });
   fireEvent.click(button("Definition"));

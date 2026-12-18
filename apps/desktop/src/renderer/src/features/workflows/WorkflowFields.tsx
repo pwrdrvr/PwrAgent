@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { Select } from "../../components/Select";
 import "./workflow-fields.css";
 
@@ -80,6 +80,17 @@ export function NamedFields<T>({ label, value, change, create, render, disabled,
   </>;
 }
 
+export const WorkflowReferences = createContext<(() => string[]) | undefined>(undefined);
+
+function ReferencePicker({ label, change }: Pick<Field<unknown>, "label" | "change">) {
+  const references = useContext(WorkflowReferences);
+  const [open, setOpen] = useState(false);
+  if (!references) return null;
+  if (!open) return <button type="button" onClick={() => setOpen(true)}>Use reference</button>;
+  return <Choice label={label + " reference"} value="" options={["", ...references()]}
+    change={v => { if (v) change(v); setOpen(false); }} />;
+}
+
 const types = ["string", "number", "boolean", "null", "array", "object"];
 export function initialValue(type: string): unknown {
   switch (type) {
@@ -104,6 +115,7 @@ export function WorkflowValue({ label, value, change, fixed, disabled, primitive
       {typeof value === "number" && <Numeric {...{ label, value, change, disabled }} />}
       {typeof value === "boolean" && <Toggle {...{ label, value, change, disabled }} />}
       {typeof value === "string" && <TextField {...{ label, value, change, disabled }} multiline />}
+      {typeof value === "string" && !fixed && !primitive && !disabled && <ReferencePicker label={label} change={change} />}
     </div>
     {Array.isArray(value) ? <fieldset disabled={disabled}>
       <legend>{label}</legend>
