@@ -1,4 +1,4 @@
-import type { ScriptData } from "./scripts";
+import type { ScriptData } from "./script-data";
 
 export type ScriptAction = {
   name: string;

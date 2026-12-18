@@ -51,9 +51,10 @@ function open(dbPath: string, root: string) {
   const store = new ScriptStore(db);
   const registry = new ScriptRegistry(store, new ScriptFileStore(root), [], compileScript);
   const policy = { agent: true, project: root, mode: "full-access", role: undefined as string[] | undefined };
-  const tool = vi.fn(async () => ({ n: 1 }));
+  const tool = vi.fn(async (): Promise<unknown> => ({ n: 1 }));
+  const metadata = vi.fn(async () => policy.agent ? { name: "Test" } : undefined);
   const service = new ScriptService({
-    getThreadAgentMetadata: async () => policy.agent ? { name: "Test" } : undefined,
+    getThreadAgentMetadata: metadata,
     resolveThreadFileAccessRoots: async () => [policy.project],
     resolveAgentCallerExecutionMode: async () => policy.mode,
     assignedAgents: { store: { tools: () => policy.role } },
@@ -68,7 +69,7 @@ function open(dbPath: string, root: string) {
     return { slug, revision, scope };
   };
   return {
-    service, policy, tool, publish, store, db,
+    service, policy, tool, publish, store, db, metadata,
     mcp: (name: string, args: Record<string, unknown>) => router.handleMcpToolCall({ ...actor, tool: name, args }),
     manage: (request: ScriptServiceRequest) => service.services(actor, request),
     close() {
@@ -310,5 +311,146 @@ it("denies an in-flight RPC after rotation and retires its endpoints with the pu
     owner.close();
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
+  }
+});
+
+it("keeps the newly issued endpoint reachable if the last binding is disabled during reauthorization", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-create-");
+  const owner = open(dbPath, tempDir);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    const pin = await owner.publish();
+    const request = { ...pin, op: "create", action: "add", key: "a" } as const;
+    const existing = await owner.manage(request);
+    if (existing.op !== "create") throw Error("Expected endpoint");
+    owner.metadata.mockResolvedValueOnce({ name: "Test" }).mockImplementationOnce(async () => {
+      entered.resolve();
+      await resume.promise;
+      return { name: "Test" };
+    });
+    const creating = owner.manage({ ...request, key: "b" });
+    await entered.promise;
+    await owner.manage({ ...pin, op: "disable", id: existing.api.id });
+    resume.resolve();
+    const created = await creating;
+    if (created.op !== "create") throw Error("Expected new endpoint");
+    const response = await fetch(created.api.url, {
+      method: "POST", headers: { authorization: "Bearer " + created.token, "content-type": "application/json" },
+      body: JSON.stringify({ n: 1 }),
+    });
+    expect(await response.json()).toEqual({ value: { n: 1 } });
+  } finally {
+    resume.resolve();
+    owner.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("commits state only when it fits in the next invocation's input envelope", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-depth-");
+  const owner = open(dbPath, tempDir);
+  try {
+    const pin = await owner.publish({
+      source: `export default function(ctx) {
+        let state = 1;
+        for (let i = 0; i < ctx.input.args.n; ++i) state = {child:state};
+        return {state, value:ctx.input.args};
+      }`,
+    });
+    const invoke = (n: number) => owner.manage({ ...pin, ...call, op: "call", args: { n } });
+    await invoke(30);
+    await expect(invoke(31)).rejects.toThrow();
+    expect(await invoke(1)).toMatchObject({ value: { n: 1 } });
+  } finally {
+    owner.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("counts the migration and its method as one avoided turn with two execution receipts", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-savings-");
+  const owner = open(dbPath, tempDir);
+  try {
+    const original = await owner.publish();
+    await owner.manage({ ...original, ...call, op: "call" });
+    const next = await owner.publish({ services: { ...services, objectVersion: 2 } });
+    await owner.manage({ ...next, ...call, op: "call" });
+    const receipts = await owner.service.handle("script_runs", next, actor);
+    expect(receipts).toMatchObject([{ version: 2 }, { version: 2 }, { version: 1 }]);
+    expect(owner.db.raw.prepare("SELECT SUM(units) AS saved FROM automation_savings WHERE slug = ?").get(slug))
+      .toEqual({ saved: 2 });
+  } finally {
+    owner.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each([false, true])("shares the migration's measured usage across invocation (tries more inference: %s)", async (retry) => {
+  const { dbPath, tempDir } = createTempStateDb("script-inference-");
+  const owner = open(dbPath, tempDir);
+  try {
+    const original = await owner.publish();
+    await owner.manage({ ...original, ...call, op: "call" });
+    const pin = await owner.publish({
+      services: { ...services, objectVersion: 2 }, capabilities: { decisions: true, agentPrompt: true },
+      source: `export default async function(ctx) {
+        if (ctx.input.action === "$migrate") {
+          await ctx.decisions.invoke("check", {});
+          return {state:ctx.input.object.state};
+        }
+        if (${retry}) {
+          try { await ctx.decisions.invoke("second", {}); } catch {}
+          try { await ctx.agent.prompt({prompt:"second"}); } catch {}
+        }
+        return {state:ctx.input.object.state, value:ctx.input.args};
+      }`,
+    });
+    owner.tool.mockResolvedValue({ usage: { estimatedCostUsd: 0.003, inputTokens: 10 } });
+    const spend = vi.fn();
+    const result = await owner.service.workflow(actor, slug, call, new AbortController().signal, pin, spend);
+    expect(result).toEqual({ n: 1 });
+    expect.soft(owner.tool).toHaveBeenCalledOnce();
+    expect(spend.mock.calls.map(([usage]) => usage)).toEqual([
+      { estimatedMicros: 1000, measuredMicros: 0, tokens: 0 },
+      { estimatedMicros: 0, measuredMicros: 3000, tokens: 10 },
+    ]);
+  } finally {
+    owner.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("preserves workflow suppression and discards a staged migration when a prompt is skipped", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-suppression-");
+  const owner = open(dbPath, tempDir);
+  try {
+    const original = await owner.publish();
+    await owner.manage({ ...original, ...call, op: "call" });
+    const pin = await owner.publish({
+      services: { ...services, objectVersion: 2 }, capabilities: { tools: ["prompt_template_render"] },
+      source: `export default async function(ctx) {
+        if (ctx.input.action === "$migrate") return {state:{n:10}};
+        await ctx.tools.prompt_template_render({name:"skip"});
+        return {state:{n:20}, value:{n:20}};
+      }`,
+    });
+    const receipt = { skipped: true, digest: "a".repeat(64), selections: [] };
+    owner.tool.mockResolvedValue({ receipt, text: "" });
+    const report = vi.fn();
+    const invoke = (notify?: typeof report) =>
+      owner.service.workflow(actor, slug, call, new AbortController().signal, pin, undefined, undefined, notify);
+    await expect(invoke(report)).resolves.toEqual({ skipped: true });
+    expect(report).toHaveBeenLastCalledWith(receipt);
+    expect(await owner.manage({ ...pin, op: "inspect", key: call.key })).toMatchObject({
+      object: { version: 1, state: { n: 1 } },
+    });
+    expect(await owner.service.handle("script_runs", pin, actor)).toMatchObject([
+      { status: "no_op", prompts: [receipt] }, { status: "failed" }, { status: "succeeded" },
+    ]);
+    await expect(invoke()).rejects.toThrow("Missing required script evidence");
+  } finally {
+    owner.close();
+    removeTempStateDbDir(tempDir);
   }
 });

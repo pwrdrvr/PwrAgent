@@ -244,9 +244,12 @@ export class ScriptService {
         const record = await this.execute(service, project, caller, args, abort,
           { workflow: true, pinned: true, forge, reportSpend, reportRoute, actionSession });
         record.prompts?.forEach(receipt => reportPrompt?.(receipt));
-        if (!record.agentPromptCount && !record.decisionCallCount) {
+        // The workflow receipt is absolute. Only the final execution may release
+        // the step reservation, and only when neither execution used inference.
+        if (!actionSession.inferenceUsed && (args.action !== "$migrate" || record.status !== "succeeded")) {
           reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
         }
+        if (!reportPrompt && record.prompts?.some(p => p.skipped)) throw new Error("Missing required script evidence");
         return record;
       });
     }
@@ -393,6 +396,7 @@ export class ScriptService {
     const merge = script.scope === "builtin" && script.manifest.slug === "pr-ci-classify" ? mergeCiVerdict : undefined;
     return runScript(script, input, {
       workflow, reportSpend, parentRunId, routes, deferPromptAdmission: true,
+      workflowInferenceUsed: actionSession?.inferenceUsed,
       nested: async (spec, parent, abort) => {
         if (nestedBudget.remaining-- <= 0 || (profile?.toolAllowlist?.length && !profile.toolAllowlist.includes("script_run"))) {
           throw new ScriptToolError("CAPABILITY_DENIED");

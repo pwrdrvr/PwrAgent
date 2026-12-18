@@ -110,7 +110,9 @@ export async function runAction(
   function readState(result: ScriptData): ScriptData {
     const next = result.state;
     check(next && typeof next === "object" && !Array.isArray(next)
-      && validateOpenAIDecisionInput(undefined, next).ok && Buffer.byteLength(JSON.stringify(next)) <= 32_768);
+      // The next QuickJS input wraps state two levels below the root.
+      && validateOpenAIDecisionInput(undefined, { object: { state: next } }).ok
+      && Buffer.byteLength(JSON.stringify(next)) <= 32_768);
     return next as ScriptData;
   }
   if (version && prior && prior.version !== version) {

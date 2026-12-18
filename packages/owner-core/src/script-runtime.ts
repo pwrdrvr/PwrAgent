@@ -12,6 +12,8 @@ export type ScriptCaller = {
   parentRunId?: string;
   nested?(args: ScriptData, parentRunId: string, signal: AbortSignal): Promise<unknown>;
   workflow?: boolean;
+  /** A prior execution within this workflow step already admitted an inference. */
+  workflowInferenceUsed?: boolean;
   /** Absolute usage for this step. Reserve on admission and replace with measured spend. */
   reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }): void;
   decisionsAvailable?(): boolean | Promise<boolean>;

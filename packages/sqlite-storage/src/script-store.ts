@@ -1,6 +1,6 @@
 import { ScriptObjects } from "./script-services";
 import { privatePrefix } from "@pwragent/owner-core/script-selection";
-import { scriptRevision, scriptSlug, type ScriptCursorMerge, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
+import { scriptRevision, scriptSlug, type ScriptCursorMerge, type ScriptReceipt, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
 import type { ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
 import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
@@ -156,14 +156,14 @@ export class ScriptStore implements ScriptStorePort {
     return row?.value;
   }
 
-  finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void {
+  finish(scope: string, record: ScriptReceipt, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void {
     const db = this.state.raw;
     // Never store script output, agent answers, error text or log bodies in the profile DB.
     const { runId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend } = record;
     const metadata = { prompts: record.prompts, routes: record.routes, runId, parentRunId: record.parentRunId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend };
     db.transaction(() => {
       const successful = status === "succeeded" || (status === "no_op" && !record.prompts?.some(p => p.skipped));
-      const units = successful && !agentPromptCount ? 1 : 0;
+      const units = successful && !agentPromptCount && !record.suppressTurnCredit ? 1 : 0;
       // Workflow steps earn credit in their parent. Paid decisions survive even a rolled-back script.
       if (!record.workflow && !record.parentRunId && (decisionSpend || units)) {
         new AutomationSavingsStore(this.state).record("script:" + runId, {

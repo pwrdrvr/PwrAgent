@@ -9,6 +9,9 @@ import {
 /** Owner-only merge of a staged cursor write with its latest committed value. */
 export type ScriptCursorMerge = (key: string, value: string, prior: string | undefined) => string;
 
+/** Internal accounting applies to the logical action, while each worker keeps a receipt. */
+export type ScriptReceipt = ScriptRunRecord & { suppressTurnCredit?: boolean };
+
 export type ScriptStorePort = {
   services?: import("./script-services").ScriptObjectsPort;
   current(slug: string): ScriptManifest | undefined;
@@ -21,7 +24,7 @@ export type ScriptStorePort = {
   publish(slug: string, build: (version: number, head?: ScriptManifest) => ScriptManifest): ScriptManifest;
   remove(slug: string, beforeRemove: (head: ScriptManifest) => void): void;
   read(scope: string, key: string): string | undefined;
-  finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void;
+  finish(scope: string, record: ScriptReceipt, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void;
   runs(scope: string): ScriptRunRecord[];
 };
 

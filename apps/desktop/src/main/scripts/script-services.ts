@@ -15,6 +15,7 @@ type Actor = AutomationAgentAssignment & { turnId?: string };
 type Access = { project: string; access: { author: string; canShare: boolean }; root?: string };
 type Call = Extract<ScriptServiceRequest, { op: "call" }>;
 export type ActionSession = {
+  readonly inferenceUsed: boolean;
   guard: () => void;
   authorize: () => Promise<void>;
   store: Pick<ScriptStorePort, "read" | "finish">;
@@ -26,6 +27,7 @@ export class ScriptServicesController {
   private readonly queue = new ScriptObjectQueue();
   private readonly api: ScriptApiServer;
   private closed = false;
+  private pendingCreates = 0;
   private readonly store: ScriptObjectsPort;
 
   constructor(
@@ -50,6 +52,10 @@ export class ScriptServicesController {
   stop() {
     this.closed = true;
     this.api.stop();
+  }
+
+  private stopIdleListener() {
+    if (!this.closed && !this.pendingCreates && !this.store.port()) this.api.stop();
   }
 
   private async resolve(actor: Actor, target: ScriptServiceTarget, surface: ScriptSurface, destroying = false) {
@@ -90,13 +96,15 @@ export class ScriptServicesController {
             if (entry.key === request.key && entry.digest) store.update(entry.id, null);
           }
         });
-        if (!store.port()) this.api.stop();
+        this.stopIdleListener();
         return { op };
       });
       case "create": {
         if (!access.canShare) throw new Error("Local APIs require an unrestricted Full Access Agent");
         declaredAction(script.manifest.services, "api", request);
         if (scriptQuarantine(script.manifest, randomUUID()).blocked()) throw new Error("Script revision quarantined");
+        // Keep the socket bound while a new endpoint awaits live owner authorization.
+        this.pendingCreates++;
         try {
           const port = await this.api.start(store.port() ?? 0);
           const live = await this.resolve(actor, request, "api");
@@ -114,7 +122,8 @@ export class ScriptServicesController {
             return { op, api: publicEndpoint({ ...entry, digest }), token };
           });
         } finally {
-          if (!store.port()) this.api.stop();
+          this.pendingCreates--;
+          this.stopIdleListener();
         }
       }
       default: {
@@ -132,7 +141,7 @@ export class ScriptServicesController {
           else store.remove(entry.id);
           return { op };
         });
-        if (!store.port()) this.api.stop();
+        this.stopIdleListener();
         return result;
       }
     }
@@ -168,7 +177,11 @@ export class ScriptServicesController {
     // A migration and method are one logical operation. Stage their metadata, never
     // their output. The lease release, receipts and validated state commit together.
     const receipts: { scope: string; record: ScriptRunRecord }[] = [];
+    const suppressed = Symbol("skipped workflow action");
     const session: ActionSession = {
+      get inferenceUsed() {
+        return receipts.some(({ record }) => record.agentPromptCount > 0 || record.decisionCallCount > 0);
+      },
       guard,
       authorize: recheck,
       store: {
@@ -180,14 +193,24 @@ export class ScriptServicesController {
       },
     };
     const finish = (success: boolean) => {
-      for (const { scope, record } of receipts) {
-        const failed = !success && (record.status === "succeeded" || record.status === "no_op");
-        this.registry.store.finish(scope, failed ? { ...record, status: "failed" } : record, new Map());
+      // Keep measured spend for every execution. Only the requested method can
+      // save a turn, and a paid Agent prompt in either execution rules that out.
+      const prompted = receipts.some(({ record }) => record.agentPromptCount > 0);
+      for (const [index, { scope, record }] of receipts.entries()) {
+        const skipped = record.status === "no_op" && record.prompts?.some(p => p.skipped);
+        const rolledBack = !success && !skipped && (record.status === "succeeded" || record.status === "no_op");
+        this.registry.store.finish(scope, {
+          ...record, status: rolledBack ? "failed" : record.status,
+          suppressTurnCredit: prompted || index !== receipts.length - 1,
+        }, new Map());
       }
     };
     const execute = async (args: ScriptData) => {
       if (receipts.length) await recheck();
       const record = await run(script, project, actor, args, signal, session);
+      if (surface === "workflow" && record.status === "no_op" && record.prompts?.some(p => p.skipped)) {
+        throw suppressed;
+      }
       if (record.status !== "succeeded" || record.prompts?.some(p => p.skipped)) throw new Error("Script action failed");
       return record.result;
     };
@@ -216,6 +239,7 @@ export class ScriptServicesController {
           if (key) store.release(scope, key, claim);
           finish(false);
         });
+        if (error === suppressed) return { skipped: true };
         throw error;
       }
     };

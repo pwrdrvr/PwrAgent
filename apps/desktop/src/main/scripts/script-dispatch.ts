@@ -66,7 +66,8 @@ export function scriptDispatch(
     if (capabilities.decisions !== true || record.decisionCallCount >= 8) denied();
     const request = validate(decode);
     // Reserve before crossing an async boundary, including calls that later reject.
-    if (caller.workflow && (promptReserved || record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
+    if (caller.workflow && (caller.workflowInferenceUsed || promptReserved || record.agentPromptCount
+      || record.decisionCallCount || request.inputs !== undefined)) denied();
     record.decisionCallCount++;
     caller.reportSpend?.({ estimatedMicros: 1000, measuredMicros: 0, tokens: 0 });
     return caller.decision(request, signal).then((answer) => {
@@ -135,7 +136,8 @@ export function scriptDispatch(
       case "decisions.invokeBatch": return decision(() => decisionArgs("invokeBatch", args));
       case "decisions.classify": return decision(() => classification(args));
       case "agent.prompt": {
-        if (capabilities.agentPrompt !== true || promptReserved || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
+        if (capabilities.agentPrompt !== true || promptReserved || record.agentPromptCount >= 1
+          || (caller.workflow && (caller.workflowInferenceUsed || record.decisionCallCount))) denied();
         const spec = validate(() => scriptPrompt(args));
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) throw Error("Script deadline exceeded");

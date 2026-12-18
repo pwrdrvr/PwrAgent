@@ -1,9 +1,10 @@
+import type { ScriptData } from "./script-data";
 import type { ScriptToolDefinitions, ScriptTools } from "./script-tools";
 import type { PromptValues, previewPromptTemplate } from "./prompt-template";
 import type { SavedPromptSaveRequest } from "./saved-prompts";
 import { factorySelectionSchema, type FactorySelection, type TurnRouteDecision, type TurnRouteTarget } from "./turn-routing";
 
-export type ScriptData = Record<string, unknown>;
+export type { ScriptData } from "./script-data";
 
 export type ScriptConnectorGrant = {
   connectionId: string;

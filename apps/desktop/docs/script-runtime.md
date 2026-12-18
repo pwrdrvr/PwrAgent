@@ -68,6 +68,9 @@ For MCP, `script_action_list` takes a slug and managed scope. Supply the
 returned revision, slug, scope, action name, args and optional key to
 `script_action_call`. A pinned workflow script node supplies the same
 `{action,args,key?}` in its input. The workflow receives the value directly.
+Migration and invocation share one workflow inference allowance. A skipped
+prompt template suppresses the step and leaves the stored version and state
+unchanged. A migration keeps its own receipt but earns no extra turn credit.
 Regular script tools, connector grants, quarantine and workflow spend checks
 apply on these paths. A changed or retired head invalidates the pin.
 
