@@ -109,7 +109,9 @@ export async function resolveFactorySelection(
   }
   if (group || (!candidates && matches.some(rule => rule.set.model))) trace.source = "rule";
   trace.candidates = candidates?.map(member => ({ ...member }));
-  const targets = candidates?.map(targetOf) ?? [base.model ? base : defaults.provider ?? base];
+  // The provider's effort belongs to its own model. Apply an implicit effort
+  // only after model rules resolve the destination and its offered options.
+  const targets = candidates?.map(targetOf) ?? [{ ...base, model: base.model ?? defaults.provider?.model }];
   let last: TurnRouteDecision | undefined;
   for (const [index, target] of targets.entries()) {
     trace.hops.push(index);
@@ -121,7 +123,7 @@ export async function resolveFactorySelection(
         .map((rule, i) => {
           // Freeze predicates at the original request. Retain project scope
           // for the effort ceiling and never drop credential restrictions.
-          if (rule.match.projectKey) return rule;
+          if (rule.match.projectKey) return { ...rule, match: { projectKey: rule.match.projectKey } };
           const set = i === groupIndex ? target : i < groupIndex ? rule.set
             : { apiKeyId: rule.set.apiKeyId, authProfileId: rule.set.authProfileId };
           return { ...rule, match: {}, set };
@@ -132,6 +134,13 @@ export async function resolveFactorySelection(
     const restriction = restricted(kind);
     const options = restriction ? undefined : await load(kind);
     const id = destination.apiKeyId;
+    // A project can only lower a known ceiling. When the engine specified
+    // neither model nor effort, derive that ceiling from the selected model.
+    if (!candidates && !base.model && !input.reasoningEffort && defaults.provider) {
+      const selected = applicable.find(rule => rule.set.model)?.set.model ?? target.model;
+      const offered = findOfferedModelOption(options?.models ?? [], selected);
+      if (offered?.supportsReasoning) input.reasoningEffort = defaultReasoningEffort(options, offered);
+    }
     const decision = resolveTurnRoute(input, applicable, {
       ...options, requireOfferedModel: true, allowBackendChange: true, fastAllowed: ports.fastAllowed(),
       eligibleKeyIds: !restriction && id && context.callerKind !== "script" && ports.eligibleKey(kind, id) ? new Set([id]) : undefined,

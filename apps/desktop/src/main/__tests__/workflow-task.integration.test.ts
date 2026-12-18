@@ -168,6 +168,11 @@ it.each([true, false])("replays child terminal success=%s twice across lost fina
     const original = await owner.terminal;
     const status = success ? "succeeded" : "failed";
     expect(original.status).toBe(status);
+    if (success) {
+      const id = f.dispatch.mock.calls[0]![0].automationRunId;
+      const task = owner.store.task(actor, id);
+      expect(owner.store.read(task.result!)).toEqual({ value: { text: "fixture answer", turnId: id } });
+    }
     for (const crash of [true, false]) {
       owner.close();
       owner = f.open(crash);
@@ -337,7 +342,7 @@ it.each(["completed", "failed"] as const)("recovers an admitted turn from Contin
       if (outcome === "completed") {
         if (crash) {
           payload = task.result;
-          expect(owner.store.read(payload!)).toMatchObject({ value: { text: "fixture answer" } });
+          expect(owner.store.read(payload!)).toEqual({ value: { text: "fixture answer", turnId: id } });
         } else {
           expect(task.result).toBeUndefined();
           expect(() => owner.store.read(payload!)).toThrow();

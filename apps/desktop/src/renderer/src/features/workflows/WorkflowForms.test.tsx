@@ -118,6 +118,46 @@ it("shows the exact saved connector pin without claiming approval or changing a 
   expect(save).not.toHaveBeenCalled();
 });
 
+it("pauses the whole workflow when the primary Forge binding has additional event rules", () => {
+  const setup: WorkflowPreview = {
+    scope: "agent", revision: 2, version: 1, history: [], valid: true, missing: [],
+    schema: {}, values: {}, effective: {},
+    binding: { kind: "forge", event: "ci-failure", scope: "all", enabled: true, projects: [], input: {} },
+    triggers: [{ kind: "turn_completed", turnId: "turn", enabled: true, input: {} }],
+    availability: { schedule: false, scriptPins: true, turn_completed: true },
+  };
+  const save = vi.fn(async () => setup);
+  render(<SetupForm setup={setup} save={save} busy={false} />);
+  fireEvent.click(screen.getByText("Pause workflow"));
+  expect(save).toHaveBeenCalledWith({ action: "pause_all", revision: 2 });
+});
+
+it("keeps either trigger draft saveable by locking the other editor until save or discard", () => {
+  const setup: WorkflowPreview = {
+    scope: "agent", revision: 2, version: 1, history: [], valid: true, missing: [],
+    schema: {}, values: {}, effective: {},
+    availability: { schedule: true, scriptPins: true, turn_completed: true, inbound_message: true },
+  };
+  render(<TriggerForm setup={setup} save={vi.fn()} busy={false} run={vi.fn()} graph={{
+    slug: "inspect", id: "inspect", version: 1, inputs: { count: "number" }, nodes: [], edges: [],
+    limits: { maxStepsPerRun: 1, maxIterations: 1 },
+  }} />);
+  fireEvent.click(screen.getByText("Edit event rules"));
+  const interval = screen.getByLabelText("Repeat interval");
+  const add = screen.getByText("Add message rule");
+  fireEvent.change(interval, { target: { value: "2" } });
+  expect(add.matches(":disabled")).toBe(true);
+  expect(screen.getByLabelText("Event rules JSON").matches(":disabled")).toBe(true);
+  expect(screen.getByText("Enable trigger").matches(":disabled")).toBe(false);
+  fireEvent.click(screen.getByText("Discard trigger edits"));
+  fireEvent.click(add);
+  expect(interval.matches(":disabled")).toBe(true);
+  expect(screen.getByLabelText("count").matches(":disabled")).toBe(true);
+  expect(screen.getByText("Validate rules").matches(":disabled")).toBe(false);
+  fireEvent.click(screen.getByText("Discard event edits"));
+  expect(interval.matches(":disabled")).toBe(false);
+});
+
 it("validates exactly the saved opt-in message rule and invalidates preview on edit", async () => {
   const setup: WorkflowPreview = {
     scope: "agent", revision: 2, version: 1, history: [], valid: true, missing: [],

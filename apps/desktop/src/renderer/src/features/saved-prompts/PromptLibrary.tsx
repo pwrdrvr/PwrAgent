@@ -100,7 +100,7 @@ export function PromptLibrary({ command, listAgents, onChange, copy }: {
     setConflict(undefined);
     setEvent("");
     void (async () => {
-      const list = await call("list", {});
+      const list = await call("list", { includeShadowed: true });
       if (!current || !("prompts" in list)) return;
       setCatalog(list);
       const exact = list.prompts.find(p => p.name === name && p.scope === scope);

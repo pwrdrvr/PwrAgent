@@ -185,7 +185,10 @@ export function SetupForm({
     {saved && <div className="wf-tools">
       <strong>{saved.enabled ? "Enabled" : "Paused"} · {forgeLabels[saved.event]}</strong> {scopeLabel(saved)}
       {saved.enabled && <button type="button" disabled={busy} onClick={async () => {
-        if (await save({ action: "bind", revision: setup.revision, binding: { ...saved, enabled: false } })) setPreview(undefined);
+        const result = await save(setup.triggers?.length
+          ? { action: "pause_all", revision: setup.revision }
+          : { action: "bind", revision: setup.revision, binding: { ...saved, enabled: false } });
+        if (result) setPreview(undefined);
       }}>Pause workflow</button>}
     </div>}
     {!forge && available && <button type="button" disabled={busy} onClick={() => update({})}>Set up Forge event</button>}
@@ -382,6 +385,9 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
   }
   const stale = !!draft && current !== draft;
   const staleEvents = !!events && setup.revision !== events.revision;
+  const primaryLocked = busy || !!events;
+  const rulesLocked = busy || !!draft;
+  const rowsLocked = rulesLocked || staleEvents || !parsed;
   async function submitEvents(action: "preview" | "bind_events") {
     try {
       setError("");
@@ -441,7 +447,7 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
     <p>Each manual run uses these inputs once. A saved trigger reuses them until replaced or paused.</p>
     {Object.entries(graph.inputs).map(([key, type]) => <div className="wf-field" key={key}>
       <strong>{key} · {type}</strong>
-      <Field field={{ label: key, type: type === "array" || type === "object" ? "string" : type }}
+      <Field disabled={primaryLocked} field={{ label: key, type: type === "array" || type === "object" ? "string" : type }}
         value={typeof values[key] === "object" ? JSON.stringify(values[key]) : values[key]}
         change={value => { edit(); setValues({ ...values, [key]: value }); }} />
     </div>)}
@@ -453,31 +459,34 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
       {binding.kind === "schedule" ? formatAutomationScheduleSummary(binding.schedule)
         : binding.kind === "turn_completed" ? "Turn " + binding.turnId : forgeLabels[binding.event] + " · " + scopeLabel(binding)}
       {setup.nextAt && " · Next " + new Date(setup.nextAt).toLocaleString()}
-      {binding.enabled && !setup.delivered && <button type="button" disabled={busy}
-        onClick={() => void save({ action: "bind", revision: setup.revision, binding: { ...binding, enabled: false } })}>Pause</button>}
+      {binding.enabled && !setup.delivered && <button type="button" disabled={primaryLocked}
+        onClick={() => void save({ action: "bind", revision: setup.revision, binding: { ...binding, enabled: false } })}>
+        {setup.triggers?.length ? "Pause primary trigger" : "Pause"}
+      </button>}
     </div>}
-    <Select aria-label="Trigger source" value={source} onChange={value => { edit(); setSource(value); }} options={[
+    <Select aria-label="Trigger source" disabled={primaryLocked} value={source} onChange={value => { edit(); setSource(value); }} options={[
       { value: "schedule", label: "Schedule" }, { value: "turn_completed", label: "Local turn completed" },
     ]} />
     {source === "schedule" ? <>
       <div className="wf-tools">
-        <Select aria-label="Schedule format" value={advanced ? "advanced" : "interval"}
+        <Select aria-label="Schedule format" disabled={primaryLocked} value={advanced ? "advanced" : "interval"}
           options={[{ value: "interval", label: "Repeat every" }, { value: "advanced", label: "Advanced schedule" }]}
           onChange={v => { edit(); setAdvanced(v === "advanced"); }} />
         {!advanced && <>
-          <input inputMode="numeric" aria-label="Repeat interval" value={every}
+          <input inputMode="numeric" aria-label="Repeat interval" disabled={primaryLocked} value={every}
             onChange={e => { if (/^\d*$/.test(e.target.value)) { edit(); setEvery(e.target.value); } }} />
-          <Select aria-label="Interval unit" value={unit} options={[
+          <Select aria-label="Interval unit" disabled={primaryLocked} value={unit} options={[
             { value: "minutes", label: "minutes" }, { value: "hours", label: "hours" },
           ]} onChange={v => { edit(); setUnit(v); }} />
         </>}
       </div>
       {advanced && <>
         <p>Use an interval, weekdays or weekly automation schedule in local time.</p>
-        <textarea aria-label="Automation schedule JSON" rows={6} value={schedule} onChange={e => { edit(); setSchedule(e.target.value); }} />
+        <textarea aria-label="Automation schedule JSON" disabled={primaryLocked} rows={6} value={schedule}
+          onChange={e => { edit(); setSchedule(e.target.value); }} />
       </>}
     </> : <label>Turn ID · one successful completion in this Agent while the owner is online
-      <input value={turnId} onChange={e => { edit(); setTurn(e.target.value); }} /></label>}
+      <input disabled={primaryLocked} value={turnId} onChange={e => { edit(); setTurn(e.target.value); }} /></label>}
     {!availability[source] && <p>This trigger source is unavailable on this owner.</p>}
     {availability.forge && <p>{binding?.kind === "forge"
       ? forgeLabels[binding.event] + (binding.enabled ? " · enabled" : " · paused") + " · v" + setup.version + ". "
@@ -501,7 +510,7 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
         <summary>Edit event rules</summary>
         <p>Use an empty array to clear additional rules. Message inputs may declare text, platform, connectionId, conversationId, actorId and id as strings.</p>
         <div className="wf-tools">
-          {(["turn_completed", "inbound_message"] as const).map(kind => <button type="button" key={kind} disabled={busy || staleEvents || !parsed}
+          {(["turn_completed", "inbound_message"] as const).map(kind => <button type="button" key={kind} disabled={rowsLocked}
             onClick={() => {
               try {
                 const rules = JSON.parse(eventText);
@@ -524,22 +533,21 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
           function update(key: string, value: unknown) {
             writeEvents(rows.map((row, i) => i === index ? { ...row, [key]: value } : row));
           }
-          const disabled = busy || staleEvents || !parsed;
-          return <fieldset key={index} disabled={disabled}>
+          return <fieldset key={index} disabled={rowsLocked}>
             <legend>Rule {index + 1} · {rule.kind === "turn_completed" ? "Local turn completed" : "Inbound message"}</legend>
             {Object.entries(fields).map(([key, label]) => <label key={key} className="wf-field">{label}
               <input value={String(rule[key] ?? "")} onChange={event => update(key, event.target.value || undefined)} />
             </label>)}
-            <Cooldown value={Number(rule.cooldownMs ?? 0)} disabled={disabled} change={ms => update("cooldownMs", ms)} />
+            <Cooldown value={Number(rule.cooldownMs ?? 0)} disabled={rowsLocked} change={ms => update("cooldownMs", ms)} />
             <div className="wf-tools">Enabled
-              <SettingsSwitch label={"Enable rule " + (index + 1)} checked={rule.enabled === true} disabled={disabled}
+              <SettingsSwitch label={"Enable rule " + (index + 1)} checked={rule.enabled === true} disabled={rowsLocked}
                 onChange={enabled => update("enabled", enabled)} />
             </div>
             <button type="button" onClick={() => writeEvents(rows.filter((_, i) => i !== index))}>Remove rule {index + 1}</button>
           </fieldset>;
         })}
         <p>Use the JSON below for fixed input values and rule order.</p>
-        <textarea aria-label="Event rules JSON" rows={10} disabled={busy} value={eventText}
+        <textarea aria-label="Event rules JSON" rows={10} disabled={rulesLocked} value={eventText}
           aria-invalid={!parsed} aria-describedby={parsed ? undefined : eventHint} onChange={event => {
             setValidated(undefined);
             setEvents({ revision: events?.revision ?? setup.revision, text: event.target.value, previous: rows });
@@ -550,9 +558,9 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
             setValidated(undefined);
             setEvents({ revision: setup.revision, text: eventText, previous: rows });
           }}>Keep event edits</button></p>}
-        {draft ? <p>Save or discard trigger edits before validating event rules.</p>
+        {draft ? <p>Save or discard trigger edits before editing event rules.</p>
           : events && <p role="status">{validated === eventText ? "Rules validated." : "Validate rules before saving."}</p>}
-        <button type="button" disabled={busy || staleEvents || !events || !!draft || !parsed} onClick={() => void submitEvents("preview")}>Validate rules</button>
+        <button type="button" disabled={rowsLocked || !events} onClick={() => void submitEvents("preview")}>Validate rules</button>
         <button type="button" disabled={!ready || staleEvents || !!draft || validated !== eventText}
           onClick={() => void submitEvents("bind_events")}>Save event rules</button>
         <button type="button" disabled={busy || !events} onClick={() => {

@@ -99,6 +99,53 @@ it("uses lightweight fallback for an effort-only profile and rejects a flagship-
   expect((await service.preview(request, undefined, rules, profile)).auditReason).toBe("rejected");
 });
 
+it("keeps project limits matched against the worker request when the group replaces its model", async () => {
+  const { service } = fixture(async () => [{ id: "dest", supportsReasoning: true, reasoningEfforts: ["low", "high"] }]);
+  const projectKey = "directory:/B";
+  const limit = { id: "limit", version: 1, priority: 20, enabled: true,
+    match: { projectKey, model: "orig" }, set: { reasoningEffort: "low" } };
+  const group = { id: "group", version: 7, priority: 10, enabled: true, match: { selector: "named" },
+    group: [{ backend: "codex" as const, model: "dest", reasoningEffort: "high" }], set: {} };
+  const profile = { model: { kind: "profile", name: "named" } } as const;
+  const request = { ...context, model: "orig", projectKey };
+  const result = await service.preview(request, undefined, [limit, group], profile);
+  expect(result.effective).toMatchObject({ model: "dest", reasoningEffort: "low" });
+  expect(result.matchedRuleIds).toEqual(["limit", "group"]);
+  const raised = await service.preview(request, undefined, [
+    { ...limit, set: { reasoningEffort: "high" } },
+    { ...group, group: [{ backend: "codex", model: "dest", reasoningEffort: "low" }] },
+  ], profile);
+  expect(raised.auditReason).toBe("rejected");
+});
+
+it("uses the profile destination's default effort without overriding explicit effort", async () => {
+  const { service } = fixture(async () => [
+    { id: "first", current: true, supportsReasoning: true, reasoningEfforts: ["high"], defaultReasoningEffort: "high" },
+    { id: "second", supportsReasoning: true, reasoningEfforts: ["low"], defaultReasoningEffort: "low" },
+  ]);
+  const profile = { model: { kind: "profile", name: "named" } } as const;
+  const rules = [{ id: "dest", version: 1, priority: 10, enabled: true, match: { selector: "named" }, set: { model: "second" } }];
+  const result = await service.preview(context, undefined, rules, profile);
+  expect(result.effective).toMatchObject({ model: "second", reasoningEffort: "low" });
+  const explicit = await service.preview({ ...context, reasoningEffort: "high" }, undefined, rules, profile);
+  expect(explicit.auditReason).toBe("rejected");
+});
+
+it("checks a project reduction against the selected model's default when the worker omitted effort", async () => {
+  const { service } = fixture(async () => [
+    { id: "first", current: true, supportsReasoning: true, reasoningEfforts: ["minimal"], defaultReasoningEffort: "minimal" },
+    { id: "second", supportsReasoning: true, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "high" },
+  ]);
+  const profile = { model: { kind: "profile", name: "named" } } as const;
+  const projectKey = "directory:/B";
+  const rules = [
+    { id: "limit", version: 1, priority: 20, enabled: true, match: { projectKey }, set: { reasoningEffort: "low" } },
+    { id: "dest", version: 1, priority: 10, enabled: true, match: { selector: "named" }, set: { model: "second" } },
+  ];
+  const result = await service.preview({ ...context, projectKey }, undefined, rules, profile);
+  expect(result.effective).toMatchObject({ model: "second", reasoningEffort: "low" });
+});
+
 it("credits the group rule and keeps a lower priority catch-all out of the selected tuple", async () => {
   const { service } = fixture(async () => [{ id: "m1" }, { id: "other" }]);
   const rules = [{ id: "group", version: 7, priority: 10, enabled: true, match: { selector: "named" },

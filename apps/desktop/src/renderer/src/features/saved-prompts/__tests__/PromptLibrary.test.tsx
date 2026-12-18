@@ -27,6 +27,7 @@ it("shows the owner winner and digest, keeps a conflicted draft and gates restor
   const reason = "Reason for change";
   render(<PromptLibrary command={command} listAgents={undefined} onChange={vi.fn()} copy={vi.fn()} />);
   expect(await screen.findByLabelText("Template source")).toHaveValue("Saved");
+  expect(command).toHaveBeenCalledWith(expect.objectContaining({ action: "list", args: { includeShadowed: true } }));
   click("Preview effective");
   expect(await screen.findByText("Owner bytes")).toBeVisible();
   expect(screen.getByText("merge.* · agent · abc")).toBeVisible();

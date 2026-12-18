@@ -158,11 +158,12 @@ export class PromptTemplateService {
     return { find, lookup, prompts, errors };
   }
 
-  async catalog(scope?: PromptScope) {
+  async catalog(scope?: PromptScope, includeShadowed = false) {
     if (scope) this.location(scope);
     const { prompts, errors } = await this.index();
     const visible = prompts.filter(p => (!scope || p.scope === scope) && !(p.source === "repository" && factoryPrompt(p.name)));
-    const defaults = scope ? [] : factoryPrompts.map(builtin);
+    const overrides = new Set(visible.filter(p => p.mode !== "fallback").map(p => p.name));
+    const defaults = scope ? [] : factoryPrompts.filter(p => includeShadowed || !overrides.has(p.name)).map(builtin);
     return { prompts: [...visible, ...defaults], errors };
   }
 
@@ -179,8 +180,12 @@ export class PromptTemplateService {
 
   private async writable(name: string, scope?: PromptScope) {
     const { lookup } = await this.index(this.context, undefined, !!factoryPrompt(name));
-    const current = scope ? lookup(name, scope)
-      : lookup(name, "global") ?? (factoryPrompt(name) ? undefined : lookup(name, "repository"));
+    // A legacy caller has no way to identify which override it meant to edit.
+    const candidates = scope ? [lookup(name, scope)] : [
+      lookup(name, "agent"), lookup(name, "repository"), lookup(name, "global"),
+    ].filter(Boolean);
+    if (candidates.length > 1) throw new Error("Ambiguous prompt name: " + name + ". Specify a scope.");
+    const current = candidates[0];
     if (current?.source === "repository") throw new Error("Repository prompts are read-only.");
     return current;
   }

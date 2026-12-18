@@ -3373,6 +3373,12 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(RESEARCH_SCHEMA);
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
+    if (!tableColumnExists(db, "workflow_event_claims", "rule_key")) {
+      // Existing claims still deduplicate events but cannot identify the matching filter.
+      db.exec("ALTER TABLE workflow_event_claims ADD COLUMN rule_key BLOB");
+      db.exec("DROP INDEX IF EXISTS workflow_event_recent");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS workflow_event_cooldown ON workflow_event_claims(scope, slug, rule_key, at)");
     db.exec(ASSIGNED_AGENT_SCHEMA);
     if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
       db.exec(TASK_HANDOFF_SCHEMA);
@@ -5044,7 +5050,8 @@ function tableColumnExists(
     | "thread_search_fts"
     | "thread_todos"
     | "thread_usage_lines"
-    | "thread_usage_turns",
+    | "thread_usage_turns"
+    | "workflow_event_claims",
   columnName: string,
 ): boolean {
   const rows = readTableInfo(db, tableName);
@@ -5162,7 +5169,8 @@ function readTableInfo(
     | "thread_search_fts"
     | "thread_todos"
     | "thread_usage_lines"
-    | "thread_usage_turns",
+    | "thread_usage_turns"
+    | "workflow_event_claims",
 ): Array<{ name: string }> {
   switch (tableName) {
     case "thread_todos":
@@ -5173,6 +5181,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(openai_decision_versions)").all() as Array<{
         name: string;
       }>;
+    case "workflow_event_claims":
+      return db.prepare("PRAGMA table_info(workflow_event_claims)").all() as Array<{ name: string }>;
     case "assigned_waiters":
       return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
     case "task_handoffs":

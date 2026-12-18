@@ -32,10 +32,9 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS workflow_event_owner ON workflow_event_rules(scope, slug);
   CREATE TABLE IF NOT EXISTS workflow_event_claims (
-    scope TEXT NOT NULL, slug TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, at INTEGER NOT NULL,
+    scope TEXT NOT NULL, slug TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, rule_key BLOB, at INTEGER NOT NULL,
     PRIMARY KEY (scope, slug, source, fingerprint)
   ) WITHOUT ROWID;
-  CREATE INDEX IF NOT EXISTS workflow_event_recent ON workflow_event_claims(scope, slug, source, at);
   CREATE TABLE IF NOT EXISTS workflow_forge_bindings (
     scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
     event TEXT NOT NULL, filter TEXT NOT NULL, projects TEXT NOT NULL,

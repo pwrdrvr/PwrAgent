@@ -35,7 +35,7 @@ const variables = {
 const vars = { type: "object", additionalProperties: { anyOf: [stringField, { type: "number" }, { type: "boolean" }, { type: "object" }] } };
 const ruleMode = { type: "string", enum: ["render", "skip", "fallback"] };
 const inputs = {
-  list: objectSchema({ scope }, []),
+  list: objectSchema({ scope, includeShadowed: { type: "boolean" } }, []),
   get: objectSchema({ name: nameField, scope, version }, ["name"]),
   upsert: objectSchema({
     name: nameField, body: stringField, description: stringField, variables, expectedVersion, reason, scope,
@@ -50,7 +50,7 @@ const inputs = {
 };
 
 const descriptions = {
-  list: "List prompt overrides in a scope or all visible definitions and built-in defaults.",
+  list: "List prompt overrides and active built-in defaults. Set includeShadowed to also see overridden defaults.",
   render: "Render a template with nested vars and live context. Never dispatch a skipped result.",
   get: "Inspect the effective prompt or a specific scope. Include scope and version to inspect history.",
   upsert: 'Save with a reason and expectedVersion (new to create). Use {{pr.count}}, {{> fragment}}, {{value | default: "main"}}. Use event.* or * for broader rules, fallback to continue, skip to suppress. Requires Full Access.',
@@ -76,7 +76,10 @@ async function executePromptCommand(
   }
   const scope: PromptScope | undefined = requested;
   if (action === "list") {
-    const { prompts, errors } = await service.catalog(scope);
+    if (args.includeShadowed !== undefined && typeof args.includeShadowed !== "boolean") {
+      throw new Error("Expected a boolean for includeShadowed.");
+    }
+    const { prompts, errors } = await service.catalog(scope, args.includeShadowed === true);
     return { prompts: prompts.map(p => ({ name: p.name, source: p.source, scope: p.scope, description: p.description && safePromptLabel(p.description),
       version: p.version, mode: "mode" in p ? p.mode : undefined })), errors, unreadable: errors?.length ?? 0 };
   }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { WorkflowActor, WorkflowRun } from "@pwragent/owner-core/workflow-graph-engine";
 import type {
   WorkflowBinding, WorkflowForgeBinding, WorkflowForgeEvent, WorkflowForgeMatch, WorkflowSetup,
@@ -88,11 +89,15 @@ export class WorkflowSetupStore {
         WHERE selector = ? AND scope = ? AND slug = ? AND revision = ?`).get(selector, scope, slug, revision)) return;
       if (db.prepare(`SELECT 1 FROM workflow_event_claims
         WHERE scope = ? AND slug = ? AND source = ? AND fingerprint = ?`).get(scope, slug, rule.kind, fingerprint)) return;
+      // Reordering or editing inputs must not reset a filter's cooldown.
+      // Keep source fingerprints workflow-wide even across overlapping filters.
+      const prefix = rule.kind === "inbound_message" ? rule.prefix ?? "" : "";
+      const ruleKey = createHash("sha256").update(JSON.stringify([selector, prefix])).digest();
       if (rule.cooldownMs && db.prepare(`SELECT 1 FROM workflow_event_claims
-        WHERE scope = ? AND slug = ? AND source = ? AND at > ? LIMIT 1`).get(scope, slug, rule.kind, now - rule.cooldownMs)) return;
+        WHERE scope = ? AND slug = ? AND rule_key = ? AND at > ? LIMIT 1`).get(scope, slug, ruleKey, now - rule.cooldownMs)) return;
       const run = create();
-      if (run) db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
-        VALUES (?, ?, ?, ?, ?)`).run(scope, slug, rule.kind, fingerprint, now);
+      if (run) db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, rule_key, at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(scope, slug, rule.kind, fingerprint, ruleKey, now);
       return run;
     }).immediate();
   }

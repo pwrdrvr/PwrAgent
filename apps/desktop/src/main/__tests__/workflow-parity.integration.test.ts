@@ -172,6 +172,27 @@ it("reopens a 106-node PR review at approval on v1, pages to a recovered failure
   }
 });
 
+it("keeps old event fingerprints without assigning their cooldown to an unrelated filter", () => {
+  const { dbPath, tempDir } = createTempStateDb("workflow-claim-upgrade-");
+  let db = StateDb.open(dbPath);
+  try {
+    db.raw.exec(`
+      DROP INDEX workflow_event_cooldown;
+      ALTER TABLE workflow_event_claims DROP COLUMN rule_key;
+      CREATE INDEX workflow_event_recent ON workflow_event_claims(scope, slug, source, at);
+      INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
+        VALUES ('owner', 'example', 'inbound_message', 'seen', 1000);
+    `);
+    db.close();
+    db = StateDb.open(dbPath);
+    expect(db.raw.prepare("SELECT fingerprint, rule_key FROM workflow_event_claims").all())
+      .toEqual([{ fingerprint: "seen", rule_key: null }]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("charges one admission for overlapping inbound filters and rejects duplicates after restart, clock jumps and revocation", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("workflow-message-");
@@ -190,13 +211,13 @@ it("charges one admission for overlapping inbound filters and rejects duplicates
   const event = { platform: "slack", conversationId: "local", actorId: "operator", text: "inspect 891", id: "a" };
   let now = 10000;
   let allowed = true;
-  const receive = (id: string, actorId = event.actorId, ts = id) => {
+  const receive = (id: string, actorId = event.actorId, ts = id, text = event.text) => {
     const sourceKey = buildSourceEventKey({
-      kind: "text", id, receivedAt: now, text: event.text, actor: { platformUserId: actorId },
+      kind: "text", id, receivedAt: now, text, actor: { platformUserId: actorId },
       channel: { channel: "slack", conversation: { id: event.conversationId, kind: "channel" } },
       routingState: { opaque: { ts, channelId: event.conversationId } },
     });
-    const incoming = { ...event, id, actorId, sourceKey };
+    const incoming = { ...event, id, actorId, sourceKey, text };
     return active.owner.schedules.inbound(incoming, () => allowed, () => now);
   };
   try {
@@ -229,6 +250,21 @@ it("charges one admission for overlapping inbound filters and rejects duplicates
     allowed = true;
     await receive("e");
     await vi.waitFor(() => expect(active.store.runs(actor).runs).toMatchObject([{ exit: "done" }, { exit: "done" }]));
+    // Different prefixes on the same conversation have independent cooldowns.
+    // "item" matches the second rule only. "inspect" matches both, first wins.
+    await receive("f", event.actorId, "f", "item");
+    await vi.waitFor(() => expect(active.store.runs(actor).runs.map(run => run.exit)).toContain("other"));
+    await receive("g");
+    expect(active.store.runs(actor).runs).toHaveLength(3);
+    now += 1000;
+    await receive("duplicate", event.actorId, "f");
+    expect(active.store.runs(actor).runs).toHaveLength(3);
+    expect(await active.owner.desktop({ operation: "workflow_setup", actor,
+      args: { ...ref, action: "pause_all", revision: 1 } })).toMatchObject({
+      triggers: [{ enabled: false }, { enabled: false }],
+    });
+    await receive("after-pause");
+    expect(active.store.runs(actor).runs).toHaveLength(3);
   } finally {
     close();
     removeTempStateDbDir(tempDir);

@@ -30,6 +30,11 @@ it("typechecks author code against live declarations and rejects missing, misspe
       if (!handle.redirectedToTodo) ctx.agent.status(handle);
     });
     ctx.prompts.render("work");
+    ctx.prompts.render("work", { batch: { items: [1, null], ready: false } });
+    // @ts-expect-error arrays are only permitted inside object bindings
+    ctx.prompts.render("work", { items: [1, 2] });
+    // @ts-expect-error top-level null is rejected by prompt rendering
+    ctx.agent.prompt({ template: "work", vars: { value: null } });
     // @ts-expect-error absent owner tool
     ctx.prompts.delete("work");
     // @ts-expect-error mutually exclusive prompt sources

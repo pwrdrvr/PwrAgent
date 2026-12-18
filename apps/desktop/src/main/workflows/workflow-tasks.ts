@@ -253,6 +253,11 @@ export class WorkflowTasks {
         delete receipt.taskStatus;
         receipt.estimatedMicros = 0;
       }
+      // Inline notifications may omit turnId and replay has additional
+      // transport fields. Publish the same admitted turn on either path.
+      if (entry.kind === "child" && !entry.assigned && entry.turn) {
+        value = { text: workflowObject(value).text, turnId: entry.turn.turnId };
+      }
       // Keep owner suppression outside the guest-controlled value. Symbols
       // disappear in JSON and a guest may itself return { suppressed: true }.
       const result = entry.detached && !skip ? undefined

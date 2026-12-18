@@ -150,8 +150,9 @@ ${entries.join("\n")}
 type Args<T> = Record<never, never> extends T ? [args?: T] : [args: T];
 type Prompt = ${typeOfSchema(promptSchema)};
 type Scope = "agent" | "repository" | "global";
-type Binding = string | number | boolean | Vars | Binding[] | null;
-type Vars = { [key: string]: Binding };
+type PromptValue = string | number | boolean | { [key: string]: Binding };
+type Binding = PromptValue | Binding[] | null;
+type Vars = { [key: string]: PromptValue };
 type Template = { template: string; vars?: Vars };
 type Model = Omit<Prompt, "prompt" | "cwd" | "maxTokens">;
 export type ScriptContext = {

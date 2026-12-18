@@ -45,6 +45,33 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+it("refuses unscoped edits when the same personal key exists in two scopes", async () => {
+  const name = "review";
+  await service.upsert({ name, scope: "global", body: "global" });
+  const local = await service.upsert({ name, scope: "repository", body: "local" });
+  expect(await service.render(name)).toBe("local");
+  expect.soft((await call("delete", { name })).isError).toBe(true);
+  expect.soft((await call("upsert", { name, body: "oops" })).isError).toBe(true);
+  expect((await service.get(name, undefined, "global")).body).toBe("global");
+  expect((await service.get(name, undefined, "repository")).body).toBe("local");
+  await service.delete(name, local.version, "repository");
+  expect(await service.render(name)).toBe("global");
+});
+
+it("lists only the active stock override unless the editor requests shadowed defaults", async () => {
+  const name = "merge-verify";
+  const saved = await service.upsert({ name, body: "check", scope: "global" });
+  async function listed(options: Record<string, unknown>) {
+    const result = await call("list", options);
+    const { prompts } = result.structuredContent as { prompts: { name: string; version: string }[] };
+    return prompts.filter(p => p.name === name);
+  }
+  expect((await listed({})).map(p => p.version)).toEqual([saved.version]);
+  expect(await listed({ includeShadowed: true })).toHaveLength(2);
+  await service.delete(name, saved.version, "global");
+  expect(await listed({})).toMatchObject([{ source: "builtin" }]);
+});
+
 it("authors, previews with owner context, updates and deletes through MCP", async () => {
   const name = "review";
   const body = "{{repo.name}} {{pr.number}} {{pr.title}} {{task}}";
