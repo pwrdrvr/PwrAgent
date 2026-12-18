@@ -169,7 +169,9 @@ it("a burst of duplicate observations pays for one discovery, including the last
   };
   ports.discover = async () => {
     discoveries++;
-    return [...Array.from({ length: 15 }, (_, index) => ({ ...held, key: String(index), threadId: String(index) })), item()];
+    return [...Array.from({ length: 15 }, (_, index) => ({
+      ...held, key: `thread:codex:${index}` as const, threadId: String(index),
+    })), item()];
   };
   const owner = createFactoryAutomaticScheduler(ports);
   for (let event = 0; event < 16; event++) owner.request();
