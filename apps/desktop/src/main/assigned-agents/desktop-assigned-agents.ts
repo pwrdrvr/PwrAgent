@@ -78,6 +78,18 @@ export class DesktopAssignedAgents {
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
   }
 
+  /** Project election for a manual run. Never create or claim a singleton here. */
+  previewWorker(actor: TaskThread, slug: string, allowed?: ReadonlySet<string>) {
+    const projectKey = this.project(actor);
+    const agent = this.store.get(slug, projectKey);
+    if (!agent || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
+      || (agent.activeSingletonThreadRef?.threadId === actor.threadId && agent.defaultBackend === actor.backend)) return;
+    return {
+      projectKey, backend: agent.defaultBackend, model: agent.defaultModel,
+      reasoningEffort: agent.defaultReasoningEffort, pinned: agent.mode === "singleton",
+    };
+  }
+
   private async authorize(actor: TaskActor, project?: string) {
     const mode = await this.host.resolveAgentCallerExecutionMode(actor);
     if (mode !== "full-access" || checkAgentAccessRequest(mode, { executionMode: "full-access" })

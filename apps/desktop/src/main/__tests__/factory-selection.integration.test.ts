@@ -308,6 +308,33 @@ function completeAssignedTurns(host: Awaited<ReturnType<typeof fixture>>["host"]
   });
 }
 
+it("previews the same repository role, model and scoped prompt as manual dispatch without starting a child", async () => {
+  const { host, graphs, workflows, finished, tempDir } = await fixture();
+  const projectKey = "directory:" + tempDir;
+  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey }) });
+  host.assignedAgents!.store.upsert(singleton);
+  host.assignedAgents!.store.upsert({ ...singleton, mode: "isolated", scope: "project", projectKey, defaultModel: "second" });
+  const turns = completeAssignedTurns(host);
+  const ref = { slug: "review", version: 1 };
+  graphs.publish({
+    ...ref, id: ref.slug, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ type: "agent_turn", id: "step", template: "work", selection: { worker: reviewer }, timeoutMs: 60000, costUsd: 1 }],
+    edges: [{ from: "step", port: "ok", exit: "done" }],
+  });
+  const args = { ...ref, setupRevision: 0 };
+  const preview = await workflows.desktop({ actor, operation: "workflow_run_preview", args });
+  expect(preview).toMatchObject({ rows: [{
+    worker: "reviewer", prompt: { key: "work", version: expect.any(String) },
+    route: { backend: "codex", source: "repository", model: "second" },
+  }] });
+  expect(JSON.stringify(preview)).not.toContain("PRIVATE TASK");
+  expect(turns).not.toHaveBeenCalled();
+  await workflows.desktop({ actor, operation: "workflow_trigger", args });
+  expect(await finished.promise).toMatchObject({ status: "succeeded" });
+  expect(turns).toHaveBeenCalledOnce();
+  expect(turns.mock.calls[0]![0].model).toBe("second");
+});
+
 it.each(["singleton", "isolated"] as const)("keeps a new %s role out of Auto-fix when its checkout changes PRs", async mode => {
   const { host, client, overlays, tempDir } = await fixture(undefined, { defaultAutoFix: true });
   if (!overlays) throw new Error("Missing PR fixture");

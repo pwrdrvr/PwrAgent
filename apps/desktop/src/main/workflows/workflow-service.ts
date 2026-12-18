@@ -330,8 +330,9 @@ export class WorkflowService {
       const allowed = initial && new Set(initial);
       const plan = await previewWorkflowRun(graph, effective, caller, this.host, this.scripts, allowed);
       await this.authorize(caller);
-      const current = grants();
-      workflowCheck(allowed ? current && current.length === allowed.size && current.every(name => allowed.has(name))
+      const live = grants();
+      const current = live && new Set(live);
+      workflowCheck(allowed ? current && current.size === allowed.size && [...current].every(name => allowed.has(name))
         : !current, "access changed. Preview the workflow again.");
       workflowCheck(!this.stopped && read().revision === saved.revision, "setup changed. Refresh before previewing.");
       return plan;

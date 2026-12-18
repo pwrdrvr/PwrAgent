@@ -8,7 +8,7 @@ import type { ScriptService } from "../scripts/script-service";
 type Row = WorkflowRunPreview["rows"][number];
 type ResolveScript = Awaited<ReturnType<ScriptService["previewResolver"]>>;
 type Turn = Extract<WorkflowAction, { type: "agent_turn" }>;
-type Host = Pick<DesktopBackendRegistry, "turnRouting" | "currentTurnInputSource"
+type Host = Pick<DesktopBackendRegistry, "turnRouting" | "assignedAgents" | "currentTurnInputSource"
   | "promptTemplateOwner" | "resolveThreadWorkspaceCwd">;
 
 // Pick only display fields. In particular never forward catalog errors,
@@ -22,21 +22,38 @@ function modelSummary({ effective, trace, selection }: TurnRouteDecision): Row["
   };
 }
 
-function routeReader(host: Host, actor: WorkflowActor) {
+function routeReader(host: Host, actor: WorkflowActor, allowed?: ReadonlySet<string>) {
   let project: Promise<string | undefined> | undefined;
   const results = new Map<string, Promise<Row["route"]>>();
   return (turn: Turn, selector?: string) => {
     const role = turn.role && isTurnRouteSelector(turn.role) ? turn.role : undefined;
-    const key = JSON.stringify([role, selector, turn.backend, turn.model, turn.reasoningEffort, turn.serviceTier, turn.selection]);
+    const worker = turn.target?.agent ?? factoryAgent(turn.selection?.worker);
+    const key = JSON.stringify([role, selector, worker, turn.backend, turn.model, turn.reasoningEffort, turn.serviceTier, turn.selection]);
     async function resolve() {
       const routing = host.turnRouting;
       if (!routing) return;
+      const provenance = host.currentTurnInputSource?.(actor) ?? "unknown";
+      if (worker) {
+        const initial = host.assignedAgents?.previewWorker(actor, worker, allowed);
+        if (!initial) return;
+        const { projectKey, backend, model, reasoningEffort } = initial;
+        const context = {
+          callerKind: "workflow", provenance, backend, projectKey,
+          stepKind: turn.selection?.worker?.kind === "worker" ? "agent_turn" : worker,
+          role: turn.selection?.worker?.kind === "role" || turn.target ? worker : undefined,
+        };
+        const result = await routing.test(turn.selection ? context : { ...context, model, reasoningEffort },
+          undefined, !!turn.selection && !initial.pinned, turn.selection);
+        const current = host.assignedAgents?.previewWorker(actor, worker, allowed);
+        if (!result.diagnostics.length && JSON.stringify(initial) === JSON.stringify(current)) return modelSummary(result);
+        return;
+      }
       project ??= Promise.resolve(host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId));
       const cwd = await project;
       if (!cwd) return;
       const context = {
         callerKind: "workflow", stepKind: role ?? "agent_turn", projectKey: "directory:" + cwd,
-        provenance: host.currentTurnInputSource?.(actor) ?? "unknown",
+        provenance,
       };
       const result = await routing.test(turn.selection ? { ...context, backend: actor.backend } : {
         ...context, backend: turn.backend!, role, selector, model: turn.model,
@@ -57,7 +74,7 @@ export async function previewWorkflowRun(
 ): Promise<WorkflowRunPreview> {
   const rows: Row[] = [];
   const permits = (tool: string) => !allowed || allowed.has(tool);
-  const route = routeReader(host, actor);
+  const route = routeReader(host, actor, allowed);
   const resolve = async () => (await host.promptTemplateOwner({ ...actor, transport: "mcp" }, false)).service.selectionReader();
   let prompts: ReturnType<typeof resolve> | undefined;
   let inspect: Promise<ResolveScript> | undefined;
@@ -103,8 +120,7 @@ export async function previewWorkflowRun(
       row.literal = action.prompt !== undefined;
       row.selector = selector ? field(selector) : action.selector;
       row.worker = action.target?.agent ?? factoryAgent(action.selection?.worker);
-      if (row.worker) row.runtimeModel = true;
-      else if (!permits("routing_rule_test")) unavailable.push("Model route");
+      if (!permits("routing_rule_test")) unavailable.push("Model route");
       else {
         row.route = await route(action, row.selector);
         if (!row.route) unavailable.push("Model route");
