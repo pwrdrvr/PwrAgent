@@ -477,9 +477,9 @@ describe("managed local model settings", () => {
   it("shows each download and their total in one unit before any download", async () => {
     const setup = owner(IDLE);
     renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
-    expect(await screen.findByText("64 MB")).toBeVisible();
-    expect(screen.getByText("17 MB")).toBeVisible();
-    expect(screen.getByText("81 MB")).toBeVisible();
+    expect(await screen.findByText("67.6 MB")).toBeVisible();
+    expect(screen.getByText("17.8 MB")).toBeVisible();
+    expect(screen.getByText("85.4 MB")).toBeVisible();
     expect(screen.getByText("Total download")).toBeVisible();
     expect(screen.getByText("Setup switches to this model only after it answers a test input on this Mac."))
       .toBeVisible();
@@ -494,7 +494,7 @@ describe("managed local model settings", () => {
     start.focus();
     fireEvent.click(start);
     expect(setup.actions()).toEqual([]);
-    expect(screen.getByText("Download 81 MB and enable?")).toBeVisible();
+    expect(screen.getByText("Download 85.4 MB and enable?")).toBeVisible();
     const confirm = screen.getByRole("button", { name: "Download and enable" });
     expect(confirm).toHaveAccessibleDescription(/OpenAI stays in use until then\./);
     expect(confirm).toHaveFocus();
@@ -502,7 +502,7 @@ describe("managed local model settings", () => {
     await act(async () => fireEvent.click(confirm));
     expect(setup.actions()).toEqual(["enable"]);
     expect(screen.getByRole("progressbar", { name: "Download 49%" })).toBeVisible();
-    expect(screen.getByText("40 MB of 81 MB")).toBeVisible();
+    expect(screen.getByText("41.9 MB of 85.4 MB")).toBeVisible();
     expect(screen.getByText("OpenAI stays in use until this finishes. Saving a change below cancels setup."))
       .toBeVisible();
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
@@ -517,7 +517,7 @@ describe("managed local model settings", () => {
     const cancel = screen.getByRole("button", { name: "Cancel" });
     cancel.focus();
     fireEvent.click(cancel);
-    expect(screen.queryByText("Download 81 MB and enable?")).not.toBeInTheDocument();
+    expect(screen.queryByText("Download 85.4 MB and enable?")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Set up local embeddings" })).toHaveFocus();
     expect(setup.actions()).toEqual([]);
   });
@@ -549,7 +549,7 @@ describe("managed local model settings", () => {
     renderScreen(MANAGED_SAVED, {}, { managedEmbeddings: setup.request });
     const start = await screen.findByRole("button", { name: "Start local model" });
     expect(inUseValue()).toContain("This model, stopped");
-    expect(screen.getByText("Starts the saved local model. It downloads only files that are missing, up to 81 MB."))
+    expect(screen.getByText("Starts the saved local model. It downloads only files that are missing, up to 85.4 MB."))
       .toBeVisible();
     await act(async () => fireEvent.click(start));
     expect(setup.actions()).toEqual(["enable"]);

@@ -2,9 +2,11 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent } 
 import type { ManagedEmbeddingAction, ManagedEmbeddingStatus } from "@pwragent/shared/managed-embeddings";
 import { ProgressStrip, type ProgressStripStep } from "../../components/ProgressStrip";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { formatDownloadMeter } from "../../lib/download-meter";
-import { formatByteCount } from "../../lib/format-bytes";
 import { SettingsField, SettingsSection } from "./SettingsLayout";
+
+function formatDownloadSize(bytes: number): string {
+  return `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
 
 type Phase = ManagedEmbeddingStatus["phase"];
 
@@ -182,7 +184,7 @@ export function ManagedEmbeddingsSettings({
 
   if (!status) return null;
   const total = status.model.bytes + status.runtime.bytes;
-  const totalText = formatByteCount(total);
+  const totalText = formatDownloadSize(total);
   const chip = chipFor(status.phase, status.selected);
   const stage = stageOf(status, total);
   const enabling = !status.selected || status.phase === "activating";
@@ -220,7 +222,7 @@ export function ManagedEmbeddingsSettings({
         </>
       )}
       line={stage === "downloading"
-        ? formatDownloadMeter({ receivedBytes: status.downloadedBytes, totalBytes: total })
+        ? `${formatDownloadSize(status.downloadedBytes)} of ${totalText}`
         : LINES[stage]}
       lineIsMeter={stage === "downloading"}
       reservedLines={RESERVED_LINES}
@@ -305,10 +307,10 @@ export function ManagedEmbeddingsSettings({
       <div className="settings-fields">
         <SettingsField layout="value" label="Model download"
           sub={status.model.name + " · Up to " + status.model.context + " tokens per input"}
-          control={<span>{formatByteCount(status.model.bytes)}</span>}
+          control={<span>{formatDownloadSize(status.model.bytes)}</span>}
         />
         <SettingsField layout="value" label="Runtime download" sub={status.runtime.name + " for Apple Silicon"}
-          control={<span>{formatByteCount(status.runtime.bytes)}</span>}
+          control={<span>{formatDownloadSize(status.runtime.bytes)}</span>}
         />
         <SettingsField layout="value" label="Total download" sub="Checked against pinned hashes before it runs."
           control={<span>{totalText}</span>}
