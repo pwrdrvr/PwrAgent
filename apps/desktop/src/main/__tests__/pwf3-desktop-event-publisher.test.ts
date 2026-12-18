@@ -184,3 +184,109 @@ it("indexes owner bus changes by exact projection and releases the listener", ()
   publisher.dispose();
   expect(off).toHaveBeenCalledOnce();
 });
+
+type Delivery = "start" | "cancel" | "previous" | "empty" | "text";
+
+async function replayDeliveries(deliveries: Delivery[]) {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const initial = feed.cursor();
+  const receiver = await watch("a", "thread", thread, initial);
+  const expected = [{ turnId: "current", items: [] as { offset: number; content: string }[] }];
+  let text = "";
+  try {
+    for (const step of ["start", "text", ...deliveries, "text"] as const) {
+      if (step === "start") {
+        publisher.agent("a", { backend: "codex", notification: {
+          method: "turn/started", params: { threadId: thread.threadId, turn: { id: "current" } },
+        } });
+      } else if (step === "cancel") {
+        publisher.agent("a", { backend: "codex", notification: {
+          method: "turn/cancelled", params: {
+            threadId: thread.threadId, turnId: "old", turn: { id: "old", status: "cancelled" },
+          },
+        } });
+      } else if (step === "previous") {
+        publisher.agent("a", { backend: "codex", notification: {
+          method: "turn/completed", params: {
+            threadId: thread.threadId, turnId: "old", turn: { id: "old", status: "completed", output: [] },
+          },
+        } });
+      } else {
+        const delta = step === "text" ? "λ" : "";
+        publisher.agent("a", { backend: "codex", notification: {
+          method: "item/agentMessage/delta", params: {
+            threadId: thread.threadId, turnId: "current", itemId: "i", delta,
+          },
+        } });
+        if (delta) expected.push({ turnId: "current", items: [{ offset: Buffer.byteLength(text), content: delta }] });
+        text += delta;
+      }
+    }
+    expect(feed.cursor()).toEqual({ ...initial, seq: BigInt(expected.length) });
+    const replay = await watch("a", "thread", thread, initial);
+    await vi.waitFor(() => expect(replay.batches()).toHaveLength(expected.length));
+    expect(receiver.batches()).toEqual(replay.batches());
+    expect(receiver.batches()).toMatchObject(expected.map(event => ({ events: [event] })));
+  } finally {
+    publisher.dispose();
+  }
+}
+
+it("preserves UTF-8 offsets across duplicate starts", () => replayDeliveries(["start"]));
+it("keeps the current stream alive after a delayed completion", () => replayDeliveries(["previous"]));
+it("keeps the current stream alive after a delayed cancellation", () => replayDeliveries(["cancel"]));
+it("does not consume an item offset for an empty delta", () => replayDeliveries(["empty"]));
+
+const todoScope = { collectionId: Id.THREAD_TODOS, scope: { kind: "thread", thread } } as const;
+const todoEvent = { backend: "codex", notification: {
+  method: "thread/todos/changed", params: { ...thread, at: 1 },
+} } as const;
+const todoPage = (_viewer: string, _scope: unknown, snapshot: ReplayCursor) => ({
+  kind: 3 as const, items: [], collectionRev: new Uint8Array(32), rangeRev: new Uint8Array(32),
+  baselineToken: new Uint8Array(16), snapshot,
+});
+
+it("isolates a throwing viewer projection from other owner bus subscribers", () => {
+  let notify!: (event: typeof todoEvent) => void;
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", authorized: () => true,
+    server: new NativeSubscriptionServer({ localId: "owner", authorize: () => undefined }),
+    registry: { onEvent(listener) { notify = listener; return () => {}; } },
+  });
+  const { signal } = new AbortController();
+  const broken = vi.fn((): never => { throw new Error("Expired page"); });
+  publisher.collection("a", todoScope, signal, broken);
+  const healthy = publisher.collection("b", todoScope, signal, todoPage);
+  try {
+    notify(todoEvent);
+    notify(todoEvent);
+    expect(broken).toHaveBeenCalledOnce();
+    expect(healthy.cursor().seq).toBe(2n);
+  } finally {
+    publisher.dispose();
+  }
+});
+
+it("bounds viewer-specific lookup work independently of other viewers on the same thread", () => {
+  const { publisher, signal } = fixture();
+  const target = publisher.collection("target", todoScope, signal, todoPage);
+  function lookups() {
+    // Count synchronous lookups, including skipped feeds that never authorize or project.
+    const get = vi.spyOn(Map.prototype, "get");
+    try {
+      publisher.agent("target", todoEvent);
+      return get.mock.calls.length;
+    } finally {
+      get.mockRestore();
+    }
+  }
+  try {
+    const baseline = lookups();
+    for (let i = 0; i < 8; i++) publisher.collection(String(i), todoScope, signal, todoPage);
+    expect(lookups()).toBe(baseline);
+    expect(target.cursor().seq).toBe(2n);
+  } finally {
+    publisher.dispose();
+  }
+});

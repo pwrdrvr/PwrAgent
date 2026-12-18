@@ -12,6 +12,7 @@ import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { historySegments, type HistoryWindow } from "../app-server/pwf3-history-projection";
+import { getMainLogger } from "../log";
 import type { FederationPtyExitParams } from "./federation-pty-service";
 
 type Collection = typeof Id.THREAD_LIST | typeof Id.PROJECT_DIRS | typeof Id.THREAD_TODOS;
@@ -54,16 +55,20 @@ function key(viewer: string, target: Target) {
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
 export function createDesktopEventPublisher({ owner, server, authorized, registry }: Options) {
-  const feeds = new Map<string, { viewer: string; close(): void; emit(value: unknown): void }>();
+  type Feed = { close(): void; emit(value: unknown): void };
+  const feeds = new Map<string, Feed>();
 
-  const interests = new Map<string, Set<string>>();
-  function index(topic: string, id: string) {
-    let bucket = interests.get(topic);
-    if (!bucket) interests.set(topic, bucket = new Set());
-    bucket.add(id);
+  const interests = new Map<string, Map<string, Set<Feed>>>();
+  function index(topic: string, viewer: string, feed: Feed) {
+    let viewers = interests.get(topic);
+    if (!viewers) interests.set(topic, viewers = new Map());
+    let bucket = viewers.get(viewer);
+    if (!bucket) viewers.set(viewer, bucket = new Set());
+    bucket.add(feed);
     return () => {
-      bucket.delete(id);
-      if (!bucket.size) interests.delete(topic);
+      bucket.delete(feed);
+      if (!bucket.size) viewers.delete(viewer);
+      if (!viewers.size) interests.delete(topic);
     };
   }
   function threadKey(domain: string, t: ThreadKey) {
@@ -96,7 +101,6 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       },
     });
     const topic = dependency(target);
-    const unindex = topic && index(topic, id);
     function close() {
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
@@ -104,16 +108,19 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       feeds.delete(id);
       unregister();
     }
-    feeds.set(id, { viewer, close, emit(value) {
-      if (!authorized(viewer, target)) return close();
+    const feed: Feed = { close, emit(value) {
+      if (feeds.get(id) !== feed) return;
       try {
+        if (!authorized(viewer, target)) return close();
         emit(value as T);
       } catch (error) {
         // A failed projection cannot leave a replayable gap.
         close();
         throw error;
       }
-    } });
+    } };
+    feeds.set(id, feed);
+    const unindex = topic && index(topic, viewer, feed);
     signal.addEventListener("abort", close, { once: true });
     return { close, cursor: () => source.current };
   }
@@ -146,6 +153,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         case "turn/started": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
+          if (active === turn.id) return;
           active = turn.id;
           offsets.clear();
           log.append({ turnId: active, items: [] });
@@ -154,6 +162,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         case "item/agentMessage/delta": {
           const { itemId, delta, turnId = active } = notification.params;
           if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
+          // History keeps the first segment at an offset. An empty segment
+          // would shadow the next real text at that same byte position.
+          if (!delta) return;
           const offset = offsets.get(itemId) ?? 0;
           offsets.set(itemId, offset + Buffer.byteLength(delta));
           for (const item of historySegments([{ itemId, offset, content: delta, role: "assistant", origin: "message" }])) {
@@ -163,10 +174,15 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         }
         case "turn/completed":
           if (!notification.params.turnId) return reset();
+          if (active && notification.params.turnId !== active) return;
           log.append({ turnId: notification.params.turnId, items: [] });
           offsets.clear();
           active = undefined;
           return;
+        case "turn/failed":
+        case "turn/cancelled":
+          if (active && notification.params.turnId && notification.params.turnId !== active) return;
+          return reset();
         default:
           reset();
       }
@@ -181,9 +197,21 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (event.federationLocalOnly || event.federationTarget) return;
     const { method, params } = event.notification;
     function notify(topic: string) {
-      for (const id of interests.get(topic) ?? []) {
-        const feed = feeds.get(id);
-        if (feed && (viewer === undefined || feed.viewer === viewer)) feed.emit(event);
+      const viewers = interests.get(topic);
+      if (!viewers) return;
+      // Freeze the recipients before a projection can close or replace a feed.
+      const recipients = viewer === undefined
+        ? Array.from(viewers.values()).flatMap(bucket => [...bucket])
+        : [...(viewers.get(viewer) ?? [])];
+      for (const feed of recipients) {
+        try {
+          feed.emit(event);
+        } catch (error) {
+          if (viewer !== undefined) throw error;
+          // The failed projection has closed. Keep the owner bus running
+          // without logging viewer data or the underlying read error.
+          getMainLogger("pwragent:pwf3").warn("Closed a failed desktop subscription", { method });
+        }
       }
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
