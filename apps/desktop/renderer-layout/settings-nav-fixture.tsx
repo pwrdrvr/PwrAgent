@@ -153,6 +153,7 @@ const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line
  * `partial` stopped before publishing; `client` needs a fresh Access sign-in;
  * `import` is a first import whose browser sign-in is waiting.
  */
+let inviteDismissed = false;
 async function connectScenario(request: CloudflareSetupRequest): Promise<CloudflareSetupStatus | undefined> {
   const state = params.get("connect");
   if (!state || state === "zones") return undefined;
@@ -174,7 +175,7 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   const invite = { url: "https://studio.example.test/pair#synthetic-invite", nonce: "nonce-1", expires: Date.now() + 300_000 };
   const status: Record<string, CloudflareSetupStatus> = {
     published: { ...gateway, connect: phones },
-    invite: { ...gateway, connected: true, connect: { ...phones, invite } },
+    invite: { ...gateway, connected: true, connect: inviteDismissed ? phones : { ...phones, invite } },
     candidate: { ...gateway, connect: { ...phones, invite: { ...invite, candidate: { key: "a9b8c7d6e5f4", code: "482 913" } } } },
     failing: {
       ...gateway, admissionVerified: false, connectorRunning: false,
@@ -206,6 +207,10 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   };
   const current = status[state];
   if (!current) return undefined;
+  if (request.action === "connect-dismiss") {
+    inviteDismissed = true;
+    return { ...current, connect: phones };
+  }
   if (request.action === "validate" && state === "invite") await new Promise<void>(resolve => { window.finishCheck = resolve; });
   // A browser sign-in that has not come back yet, so its help stays up.
   if (request.action === "sign-in" || request.action === "import-client") await new Promise(() => undefined);

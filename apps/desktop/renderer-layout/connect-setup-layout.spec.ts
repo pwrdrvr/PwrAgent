@@ -135,6 +135,13 @@ for (const viewport of [{ width: 1440, height: 920 }, { width: 650, height: 640 
     await expect(qr).toBeVisible();
     await expect(cancel).toBeFocused();
     expect(await top(cancel)).toBe(start);
+    await check.click();
+    await expect(qr).toHaveCount(0);
+    await cancel.click();
+    await expect(cancel).toHaveCount(0);
+    await page.evaluate(() => window.finishCheck!());
+    await expect(section.getByRole("button", { name: "Pair iPhone" })).toBeEnabled();
+    await expect(qr).toHaveCount(0);
   });
 
   test(`Connect setup shows a running choice on screen at ${at}`, async ({ page }) => {

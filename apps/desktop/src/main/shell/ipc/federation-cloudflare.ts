@@ -152,6 +152,12 @@ export function registerCloudflareSetupIpc(): void {
       return describe();
     }
     if (request.action === "connect-status") return connectStatus();
+    // Cancel only the outstanding phone invite. ManagedConnect serializes
+    // this with pairing operations independently of the gateway checks.
+    if (request.action === "connect-dismiss") {
+      await getManagedConnect().run(request);
+      return connectStatus();
+    }
     // Outside the latch: it exists to release a sign-in that holds it.
     if (request.action === "cancel-sign-in") {
       getCloudflareAccessSignIn().cancel();
@@ -188,7 +194,6 @@ export function registerCloudflareSetupIpc(): void {
         case "connect-unlink":
         case "connect-retry":
         case "connect-pair":
-        case "connect-dismiss":
         case "connect-approve":
         case "connect-revoke":
           if (request.action === "connect-pair" || request.action === "connect-approve") setup.requirePhonePairingAllowed();
