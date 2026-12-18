@@ -21,9 +21,9 @@ function describeCloudflareErrors(payload: unknown, token: string): string {
   for (const entry of errors.slice(0, 3)) {
     if (!entry || typeof entry !== "object") continue;
     const { code, message } = entry as { code?: unknown; message?: unknown };
-    if (typeof message !== "string" || !message) continue;
+    if (typeof message !== "string" || !message || message.includes(token)) continue;
     const clean = message.replace(/\p{Cc}/gu, " ").trim().slice(0, 200);
-    if (!clean || clean.includes(token)) continue;
+    if (!clean) continue;
     parts.push(typeof code === "number" ? `${clean} (code ${code})` : clean);
   }
   return parts.join("; ");
@@ -64,10 +64,19 @@ export class CloudflareApiError extends Error {
 }
 
 export class CloudflareApi {
-  constructor(private readonly token: string, private readonly fetcher: typeof fetch = fetch) {}
+  private rejected = false;
+  get authorizationRejected() { return this.rejected; }
+
+  constructor(
+    private readonly token: string,
+    private readonly fetcher: typeof fetch = fetch,
+    private readonly cancellation?: AbortSignal,
+  ) {}
 
   async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-    if (!/^\/(accounts|zones)\/[a-f0-9]{32}(\/|\?|$)/.test(path)) {
+    if (this.rejected) throw new Error("Cloudflare authorization expired. Connect your account again.");
+    const discovery = method === "GET" && /^\/zones\?status=active&per_page=50&page=[1-9]\d{0,2}$/.test(path);
+    if (!discovery && !/^\/(accounts|zones)\/[a-f0-9]{32}(\/|\?|$)/.test(path)) {
       throw new Error("Invalid Cloudflare resource path.");
     }
     let response: Response;
@@ -77,10 +86,16 @@ export class CloudflareApi {
         headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "error",
-        signal: AbortSignal.timeout(20_000),
+        signal: this.cancellation
+          ? AbortSignal.any([this.cancellation, AbortSignal.timeout(20_000)])
+          : AbortSignal.timeout(20_000),
       });
     } catch {
       throw new Error("Cloudflare API could not be reached. Check your connection and try again.");
+    }
+    if (response.status === 401) {
+      this.rejected = true;
+      throw new CloudflareApiError("Cloudflare authorization expired or was refused. Connect your account again.", 401);
     }
     if (!response.ok) {
       // Bounded read: an error body is small, and a hostile one must not be
