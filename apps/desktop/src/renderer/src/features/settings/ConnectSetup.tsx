@@ -3,6 +3,7 @@ import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
+import { SettingsCopyButton } from "./SettingsCopyValue";
 import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
@@ -29,7 +30,7 @@ const steps: readonly [Step, string, string][] = [
 const stops: Record<Stop, { access: Node; failed: Step; message: string }> = {
   "account-token": {
     access: ["idle", "Signed out"], failed: "sign-in",
-    message: "This build can’t sign in through the browser. Connect an account token in step 2 once; after that the repair takes one click.",
+    message: "Browser sign-in is unavailable in this build. Connect your Cloudflare account, then retry the repair.",
   },
   refused: {
     access: ["fail", "Read refused"], failed: "read",
@@ -73,12 +74,14 @@ function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; lab
   </div>;
 }
 
-export function ConnectSetup({ api, enabled = true, checking = false, repair = false, pairRef }: {
+export function ConnectSetup({ api, enabled = true, checking = false, repair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
   /** The saved sign-in gateway lacks the values Connect checks phones against. */
   repair?: boolean;
+  showToken?: () => void;
+  onRepaired?: () => void;
   pairRef?: Ref<() => void>;
 }) {
   const configure = api?.configureFederationCloudflare;
@@ -156,13 +159,15 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     }
     try {
       const result = await configure(request);
+      const online = !result.connectRepair?.stopped && result.connect?.state === "online";
       if (request.action === "connect-repair") {
         reach(result.connectRepair?.reached);
         setStopped(result.connectRepair?.stopped);
         // A cancel also ends without a stop; only a running Connect proves the values were saved.
-        setRepaired(!result.connectRepair?.stopped && result.connect?.state === "online");
+        setRepaired(online);
+        if (online) onRepaired?.();
       }
-      if (pairAfterCheck && result.connect?.state === "online") {
+      if (pairAfterCheck && online && !result.connect?.invite) {
         const pairing = await configure({ action: "connect-pair" });
         setStatus(pairing.connect);
       } else setStatus(result.connect);
@@ -173,15 +178,15 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       setBusy(undefined);
       setStep(undefined);
     }
-  }, [busy, configure, reach]);
-  const open =(request: CloudflareSetupRequest) => {
+  }, [busy, configure, onRepaired, reach]);
+  const open = (request: CloudflareSetupRequest) => {
     void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
   };
   const cancelRepair = () => void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
 
   useImperativeHandle(pairRef, () => () => {
-    if (enabled) void run({ action: "connect-gateway" }, true);
-  }, [enabled, run]);
+    if (enabled) void run({ action: repair ? "connect-repair" : "connect-gateway" }, true);
+  }, [enabled, repair, run]);
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
@@ -232,7 +237,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       <RouteNode glyph={glyphs.mac} label="This Mac" node={route.mac} />
     </div>
     {stop ? <p role="alert" className="cloudflare-setup__error">{stop.message}</p>
-      : !repairing && !status?.detail && <p>This gateway is missing the values Connect checks each iPhone’s sign-in against. Computers are unaffected.</p>}
+      : !repairing && <p role="status">{status?.detail ?? "Repair reads the missing Access values from Cloudflare and checks this gateway before showing the QR code."}</p>}
     {(repairing || (stop && stopped !== "account-token")) && <ol className="connect-repair__steps" aria-label="Repair steps">
       {steps.map(([id, title, note], index) => {
         const state = index < position ? "done" : index > position ? "pending" : repairing ? "current" : "failed";
@@ -252,7 +257,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     {!repairing && <div className="settings-button-row">
       {!stop && repairButton("Repair and pair iPhone", true)}
       {stopped === "account-token" && <button type="button" className="button button--primary"
-        onClick={() => open({ action: "account-token-link", gate: "oauth" })}>Connect with an account token</button>}
+        onClick={showToken ?? (() => open({ action: "account-token-link", gate: "oauth" }))}>Connect with an account token</button>}
       {stopped === "refused" && repairButton("Sign in with Cloudflare instead", true, true)}
       {stopped === "no-organization" && <button type="button" className="button button--primary"
         onClick={() => open({ action: "open-link", link: "dash-zero-trust" })}>Open Zero Trust</button>}
@@ -266,7 +271,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       {!status?.linked ? !showRepair && <>
         <p>Cloudflare checks sign-in before traffic reaches this computer. You approve each phone here.</p>
         <div className="settings-button-row">
-          {button("Use protected gateway", { action: "connect-gateway" }, true)}
+          <button type="button" className="button button--primary" disabled={!configure || !status || !!busy}
+            onClick={() => void run({ action: "connect-gateway" }, true)}>Pair iPhone</button>
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.hostname}</p>
@@ -282,10 +288,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
             : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
           <div className="settings-button-row">
-            <button type="button" className="button button--secondary" disabled={!invite} onClick={() => {
-              if (!invite) return;
-              void navigator.clipboard.writeText(invite.url).catch(() => setError("Could not copy the link. Scan the code instead."));
-            }}>Copy pairing link</button>
+            <span>Pairing link</span>
+            <SettingsCopyButton iconOnly label="pairing link" desktopApi={api} disabled={!invite} value={invite?.url ?? ""} />
           </div>
         </>}
         {invite && candidate && <>
@@ -297,7 +301,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         </>}
         <div className="settings-button-row">
           {status.state === "failed" && !showRepair && button("Retry Connect", { action: "connect-retry" }, true)}
-          {enabled && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
+          {enabled && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"
             onClick={() => setConfirmUnlink(true)}>Unlink this computer</button>}
@@ -311,7 +315,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         </>}
       </>}
       <SettingsPendingIndicator pending={!!busy && !repairing} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
-      {status?.detail && !repairing && !stop && <p role="status">{status.detail}</p>}
+      {status?.detail && !showRepair && <p role="status">{status.detail}</p>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}
     </div>;
