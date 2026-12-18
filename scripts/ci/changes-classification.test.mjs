@@ -509,9 +509,24 @@ function testGate(env) {
   const gate = jobSection("test-result");
   const script = gate.split("        run: |\n")[1].split("\n").map((line) => line.slice(10)).join("\n");
   return spawnSync("bash", ["-c", script], {
-    env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null", ...env }, encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null",
+      LINUX_REPLAY: env.TEST_RESULT === "success" ? "success" : "skipped",
+      MACOS_RESULT: "skipped", MACOS_REPLAY: "skipped",
+      WINDOWS_MAIN: "skipped", WINDOWS_RENDERER: "skipped", WINDOWS_REPLAY: "skipped",
+      ...env,
+    }, encoding: "utf8",
   }).status === 0;
 }
+
+it("blocks unresolved unit failures on every selected platform", () => {
+  const green = { IOS_REQUIRED: "false", WORKSPACE_REQUIRED: "true", TEST_RESULT: "success", LAYOUT_RESULT: "success" };
+  expect(testGate({ ...green, LINUX_REPLAY: "failure" })).toBe(false);
+  expect(testGate({ ...green, MACOS_RESULT: "success", MACOS_REPLAY: "skipped" })).toBe(false);
+  expect(testGate({ ...green, WINDOWS_MAIN: "success", WINDOWS_REPLAY: "failure" })).toBe(false);
+  expect(testGate({ ...green, WINDOWS_RENDERER: "success", WINDOWS_REPLAY: "success" })).toBe(true);
+  expect(testGate({ ...green, WINDOWS_MAIN: "failure", WINDOWS_RENDERER: "success", WINDOWS_REPLAY: "success" })).toBe(false);
+});
 
 it("requires the iPhone job for iOS-only and mixed changes even if the job skipped", () => {
   expect(jobSection("ios")).toContain("if: needs.changes.outputs.ios == 'true'");

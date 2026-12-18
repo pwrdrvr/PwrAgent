@@ -177,17 +177,25 @@ export function verifyE2eRetry(plan, report) {
     && expected.size === 0;
 }
 
-export function verifyUnitRetry(plan, report) {
-  if (!report?.complete || report.shutdownComplete !== true || report.unhandledErrors !== 0 || !Array.isArray(report.suites)) return false;
-  const expected = new Set(plan.tests.map((test) => test.id));
-  const seen = new Set();
+export function unresolvedUnitTests(plan, report, status) {
+  if (report?.complete !== true || report.shutdownComplete !== true || report.unhandledErrors !== 0
+    || !Array.isArray(report.suites)) throw new Error("Unit retry did not finish cleanly");
+  const remaining = new Map(plan.tests.map((test) => [test.id, test]));
+  const failed = [];
   for (const suite of report.suites) {
-    if (suite.errors || !Array.isArray(suite.tests)) return false;
+    if (suite.errors !== 0 || !Array.isArray(suite.tests)) throw new Error("Unit retry suite failed");
     for (const test of suite.tests) {
       if (test.state === "skipped") continue;
-      if (!expected.has(test.id) || test.state !== "passed" || seen.has(test.id)) return false;
-      seen.add(test.id);
+      const expected = remaining.get(test.id);
+      if (!expected || expected.name !== test.name || expected.file !== suite.file || expected.project !== suite.project
+        || !["passed", "failed"].includes(test.state)) throw new Error("Unexpected test in unit retry");
+      remaining.delete(test.id);
+      if (test.state === "failed") failed.push(expected);
     }
   }
-  return seen.size === expected.size;
+  if (remaining.size) throw new Error("Unit retry missed selected tests");
+  if (status !== (failed.length ? 1 : 0) || report.reason !== (failed.length ? "failed" : "passed")) {
+    throw new Error("Unit retry process and test results disagree");
+  }
+  return failed;
 }
