@@ -73,7 +73,7 @@ jobs:
       - parallel:
           - name: Install Node.js and dependencies
             if: steps.collect.outputs.count != '0' && runner.os == 'macOS'
-            uses: pwrdrvr/configure-nodejs@2b621a374bd6cf1bace864c4bb51d23800fd9b47 # configure-nodejs PR 16
+            uses: pwrdrvr/configure-nodejs@2b052650176a940c4aaf67b88ba87b4f58ed5c46 # v1.8.0
             timeout-minutes: 10
             with:
               node-version: "^24.22.1"
