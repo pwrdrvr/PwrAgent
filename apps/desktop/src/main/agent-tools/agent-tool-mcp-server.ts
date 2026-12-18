@@ -1230,7 +1230,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
           throw new ScriptToolError("CAPABILITY_DENIED");
         }
-        if (!policy && workflowRetryTools.includes(name)) throw new WorkflowReadFailed(Date.now());
+        const data = response.structuredContent?.data;
+        if (!policy && !signal.aborted && workflowRetryTools.includes(name) && data && typeof data === "object"
+          && "providerFailure" in data && data.providerFailure === true) throw new WorkflowReadFailed(Date.now());
         throw new Error("Script tool failed: " + name);
       }
       return response.structuredContent ?? response.content;

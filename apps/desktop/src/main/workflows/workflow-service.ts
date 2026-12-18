@@ -1,4 +1,3 @@
-import type { WorkflowEventDelivery } from "@pwragent/shared/workflow-event-catalog";
 import { WorkflowEventWaits } from "./workflow-event-waits";
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
 import { previewWorkflowRun } from "./workflow-run-preview";
@@ -109,11 +108,11 @@ export async function withConflictWorkerSlot<T>(
 export class WorkflowService {
   private readonly subscriptions = new WorkflowEventWaits();
 
-  eventWaits(actor: WorkflowActor, event: WorkflowEventDelivery) {
+  eventWaits(actor: WorkflowActor, event: WorkflowEventDelivery, current = () => true) {
     return this.subscriptions.deliver(actor, event, async () => {
       await this.authorize(actor);
       return !this.stopped && (this.scheduling?.eventsEnabled?.() ?? true);
-    });
+    }, current);
   }
 
   private readonly endpoints = new WorkflowEventEndpoints(() => this.catalogEnabled(),
@@ -270,10 +269,6 @@ export class WorkflowService {
     return !this.stopped && !!this.scheduling && (this.scheduling.eventsEnabled?.() ?? true);
   }
 
-  // The wait engine consumes the same scoped delivery and independently
-  // claims its fingerprint with the suspended run checkpoint.
-  eventWaits?(actor: WorkflowActor, event: WorkflowEventDelivery): Promise<void>;
-
   async publishEvent(actor: WorkflowActor, eventName: string, id: string, payload: WorkflowData) {
     if (!this.catalogEnabled()) return;
     workflowCheck(eventName === "swarm:task.updated" || eventName.startsWith("app.row."), "owner event");
@@ -284,8 +279,8 @@ export class WorkflowService {
   private async receiveEvent(actor: WorkflowActor, event: WorkflowEventDelivery, current: () => boolean) {
     await this.authorize(actor);
     if (!current()) return;
-    const { eventName, payload, fingerprint } = event;
-    await this.eventWaits?.(actor, { eventName, payload, fingerprint });
+    const { eventName, fingerprint } = event;
+    await this.eventWaits(actor, event, current);
     if (!current()) return;
     const selector = workflowEventKey({ kind: "event", eventName, enabled: true, input: {} });
     await this.dispatchEvents(selector, fingerprint, current, Date.now, actor, undefined, event);
@@ -304,7 +299,7 @@ export class WorkflowService {
         const rule = saved.triggers?.find(candidate => candidate.enabled && workflowEventKey(candidate) === selector
           && (candidate.kind !== "event" || event && catalogMatches(candidate, event))
           && (candidate.kind !== "inbound_message" || message?.text.startsWith(candidate.prefix ?? "")));
-        if (!rule || rule.kind === "event") continue;
+        if (!rule) continue;
         const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
         const actor = { backend, threadId, turnId: randomUUID() };
         await this.authorize(actor);

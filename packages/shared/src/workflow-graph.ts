@@ -236,7 +236,7 @@ function ports(raw: unknown, actionOnly = false): string[] {
                 const [root, nested] = key.split(".");
                 const field = Object.hasOwn(event.fields, root) && event.fields[root];
                 workflowCheck(validWorkflowEventPath(key) && (n.event === "webhook"
-                  || (nested ? field === "object" || field === "array" : field === typeof value)), "filter path or type");
+                  || (nested ? field === "object" || field === "array" : value !== null && field === typeof value)), "filter path or type");
                 workflowCheck(value === null || typeof value === "boolean" || Number.isFinite(value)
                   || (typeof value === "string" && value.length <= 1024), "filter value");
               }

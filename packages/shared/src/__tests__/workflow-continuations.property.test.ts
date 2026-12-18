@@ -22,6 +22,8 @@ it("accepts exactly nonempty lists of integers in range inside a closed answer",
 it("admits a typed subscription, a retryable read and a validation node", () => {
   for (const node of [
     { type: "wait", when: "event", event: "github.issue.opened", filter: { repo: "org/project" } },
+    { type: "wait", when: "event", event: "webhook", filter: { before: null } },
+    { type: "wait", when: "event", event: "app.row.updated", filter: { "before.value": null } },
     { type: "tool", name: "get_pull_request", retry: { maxAttempts: 2, delayMs: 1, backoff: "static" } },
     { type: "validate", path: "input", schema },
   ]) expect(validateWorkflowGraph(graph(node))).toEqual(graph(node));
@@ -36,6 +38,7 @@ it("rejects unsupported JSON keywords, unsafe effects, invalid bounds and untype
     { type: "wait", when: "event", event: "webhook", filter: { "x.constructor": true } },
     { type: "wait", when: "event", event: "github.issue.opened", filter: { number: "1" } },
     { type: "wait", when: "event", event: "invented" },
+    { type: "wait", when: "event", event: "app.row.updated", filter: { before: null } },
     { type: "tool", name: "notify_operator", retry },
     { type: "script", slug: "script", retry },
     { type: "agent_turn", prompt: "ask", target: { agent: "helper" }, costUsd: 1, retry },

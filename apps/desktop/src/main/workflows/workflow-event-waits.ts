@@ -22,7 +22,7 @@ export class WorkflowEventWaits {
     };
   }
 
-  async deliver(actor: WorkflowActor, event: WorkflowEventDelivery, authorize: () => Promise<boolean>) {
+  async deliver(actor: WorkflowActor, event: WorkflowEventDelivery, authorize: () => Promise<boolean>, current = () => true) {
     const group = this.listeners.get(key(actor, event.eventName));
     if (!group?.size || !event.fingerprint) return;
     const definition = workflowEventCatalog.find(e => e.name === event.eventName);
@@ -36,7 +36,9 @@ export class WorkflowEventWaits {
         || (type === "number" && !Number.isFinite(value))) return;
     }
     const audience = [...group];
-    if (!await authorize()) return;
+    // A signed request loses authority if the endpoint rotates while the
+    // owner checks Agent access. Recheck the route after the final await.
+    if (!await authorize() || !current()) return;
     for (const receive of audience) if (group.has(receive)) receive(event);
   }
 }

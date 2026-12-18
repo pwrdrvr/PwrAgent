@@ -1,10 +1,15 @@
+import { createHmac } from "node:crypto";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
+import type { WorkflowEventEndpoint } from "@pwragent/shared/workflow-event-catalog";
 import { validateWorkflowGraph, workflowModelPin, WorkflowReadFailed } from "@pwragent/shared/workflow-graph";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
+import { ForgeReadError } from "../pr-status/forge-tool-contract";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { builtinScripts } from "../scripts/builtin-scripts";
 import { ScriptFileStore } from "../scripts/script-file-store";
@@ -19,6 +24,25 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const actor = { backend: "codex" as const, threadId: "author", turnId: "turn" };
 const timeoutMs = 120_000;
+const scheduling = { available: () => true, changed() {}, eventsEnabled: () => true };
+
+async function signedWait(service: WorkflowService, owner = actor) {
+  const endpoint = await service.desktop({
+    operation: "workflow_event_endpoint", actor: owner, args: { action: "rotate" },
+  }) as WorkflowEventEndpoint;
+  return async (id: string, tamper = false) => {
+    const body = JSON.stringify({ eventName: "webhook", payload: { issue: { number: 7 } } });
+    const stamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac("sha256", Buffer.from(endpoint.signingKey!.slice(6), "base64"))
+      .update([id, stamp, body].join(".")).digest("base64");
+    const response = await fetch(endpoint.url!, { method: "POST", body: tamper ? body + " " : body,
+      headers: { "content-type": "application/json", "webhook-id": id,
+        "webhook-timestamp": stamp, "webhook-signature": "v1," + signature } });
+    await response.text();
+    return response.status;
+  };
+}
+
 function graph(...nodes: object[]) {
   return validateWorkflowGraph({
     id: "demo", slug: "demo", version: 1, inputs: {}, limits: { maxStepsPerRun: 10, maxIterations: 2 },
@@ -60,7 +84,7 @@ function fixture() {
   let owner = open();
   return {
     call, model, get owner() { return owner; },
-    reopen() { owner.close(); owner = open(); owner.service.start(); },
+    reopen() { owner.close(); owner = open(); owner.service.start(scheduling); },
     close() { owner.close(); vi.unstubAllEnvs(); removeTempStateDbDir(tempDir); },
   };
 }
@@ -184,4 +208,63 @@ it("executes the pinned helper without tools, validates extraction and preserves
     expect(f.call).not.toHaveBeenCalled();
     expectSqliteWriteBudget({ scenario: "workflow-extraction", note: "Run the pinned helper and validate its extracted array", writes });
   } finally { f.close(); }
+});
+
+it("a signed delivery is consumed only once across expiry, failed-step retry and reopen", async () => {
+  const clock = createSimulatedClock();
+  const f = fixture();
+  const wait = { type: "wait", when: "event", event: "webhook", filter: { "issue.number": 7 } };
+  try {
+    f.owner.service.start(scheduling);
+    f.owner.store.publish(graph(wait, wait));
+    await f.owner.start();
+    const { id } = await f.owner.parked;
+    const send = await signedWait(f.owner.service);
+    const other = await signedWait(f.owner.service, { ...actor, threadId: "other" });
+    expect(await send("a", true)).toBe(401);
+    expect(await other("a")).toBe(202);
+    expect(f.owner.store.load(actor, id).frames[0].node).toBe("n0");
+    expect(await send("a")).toBe(202);
+    expect(f.owner.store.load(actor, id).frames[0].step?.node).toBe("n1");
+    clock.advance(timeoutMs);
+    f.reopen();
+    expect(await f.owner.terminal).toMatchObject({ status: "failed", error: "timeout", failedStepRetry: true });
+    const { writes, result } = await measureSqliteWrites(async () => {
+      return await f.owner.service.desktop({ operation: "workflow_retry", actor,
+        args: { runId: id, from: "failed_step" } }) as { id: string };
+    });
+    expect(result.id).not.toBe(id);
+    f.reopen();
+    const retry = await signedWait(f.owner.service);
+    expect(await retry("a")).toBe(202);
+    expect(f.owner.store.load(actor, result.id).status).toBe("waiting");
+    expect(await retry("b")).toBe(202);
+    expect(await f.owner.terminal).toMatchObject({ id: result.id, status: "succeeded", count: 2 });
+    expectSqliteWriteBudget({ scenario: "workflow-wait-fork", note: "Fork an expired wait with one inherited event claim", writes });
+  } finally { f.close(); clock.restore(); }
+});
+
+it("only explicit provider read failures cross the MCP boundary as retryable", async () => {
+  let failure: Error;
+  const fail = async () => { throw failure; };
+  const catalogs = resolveAgentToolCatalogs({ forgeReadHandler: fail, forgePrToolHandler: fail });
+  const caller = { ...actor, transport: "mcp" as const };
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => catalogs, resolveCallContext: () => caller, authorizeToolCall: () => null,
+  });
+  try {
+    for (const name of ["get_pull_request", "list_ci_runs"]) {
+      const read = () => server.callFromScript(caller, name, {}, new AbortController().signal);
+      for (const code of ["ambiguous_repository", "provider_disabled", "rate_limited", "cancelled", "unknown"]) {
+        failure = new ForgeReadError(code, "blocked");
+        await expect(read()).rejects.not.toBeInstanceOf(WorkflowReadFailed);
+      }
+      failure = Error("unknown outcome");
+      await expect(read()).rejects.not.toBeInstanceOf(WorkflowReadFailed);
+      for (const code of ["provider_error", "invalid_response"]) {
+        failure = new ForgeReadError(code, "forge request failed");
+        await expect(read()).rejects.toBeInstanceOf(WorkflowReadFailed);
+      }
+    }
+  } finally { await server.close(); }
 });

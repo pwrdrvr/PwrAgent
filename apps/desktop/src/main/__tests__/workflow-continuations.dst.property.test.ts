@@ -135,7 +135,7 @@ it("does not infer retry permission from a missing receipt, a timeout, or a part
 it("only visits subscriptions in the addressed Agent and event bucket", async () => {
   const { WorkflowEventWaits } = await import("../workflows/workflow-event-waits");
   const delivery = { eventName: "webhook", payload: {}, fingerprint: "a" };
-  for (const n of [32, 64, 128]) {
+  for (const [n, deliveries] of [[32, 32], [64, 64], [128, 128], [32, 128], [128, 32]] as const) {
     const waits = new WorkflowEventWaits();
     let delivered = 0;
     const count = () => { delivered++; };
@@ -143,8 +143,18 @@ it("only visits subscriptions in the addressed Agent and event bucket", async ()
       waits.subscribe({ ...actor, threadId: "other" + i }, "webhook", count);
       waits.subscribe(actor, "slack.message", () => count());
     }
+    let lookups = 0;
+    await waits.deliver(actor, delivery, async () => { lookups++; return true; });
+    expect(lookups).toBe(0);
     const unsubscribe = waits.subscribe(actor, "webhook", count);
     await waits.deliver(actor, delivery, async () => false);
+    expect(delivered).toBe(0);
+    const rotated = Promise.withResolvers<boolean>();
+    let current = true;
+    const pending = waits.deliver(actor, delivery, () => rotated.promise, () => current);
+    rotated.resolve(true);
+    current = false;
+    await pending;
     expect(delivered).toBe(0);
     const authority = Promise.withResolvers<boolean>();
     const stale = waits.deliver(actor, delivery, () => authority.promise);
@@ -153,7 +163,7 @@ it("only visits subscriptions in the addressed Agent and event bucket", async ()
     authority.resolve(true);
     await stale;
     expect(delivered).toBe(0);
-    for (let i = 0; i < n; i++) await waits.deliver(actor, delivery, async () => true);
-    expect(delivered).toBe(n);
+    for (let i = 0; i < deliveries; i++) await waits.deliver(actor, delivery, async () => true);
+    expect(delivered).toBe(deliveries);
   }
 });

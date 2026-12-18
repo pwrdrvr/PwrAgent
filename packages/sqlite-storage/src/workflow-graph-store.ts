@@ -429,6 +429,15 @@ export class WorkflowGraphStore implements WorkflowStore {
               SELECT ?, seq, status, json_insert(metadata, '$.replayedFrom', run) FROM workflow_graph_steps
               WHERE run = ? AND status = 'succeeded'`)
               .run(run.id, run.retryOf);
+            // A failed-step fork inherits the prefix, including every delivery
+            // already consumed by that prefix. Entry retries start fresh.
+            const owner = scope(run.actor);
+            if (db.prepare(`SELECT 1 FROM workflow_event_claims
+              WHERE scope = ? AND slug = ? AND source = 'wait' LIMIT 1`).get(owner, run.retryOf)) {
+              db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
+                SELECT scope, ?, source, fingerprint, at FROM workflow_event_claims
+                WHERE scope = ? AND slug = ? AND source = 'wait'`).run(run.id, owner, run.retryOf);
+            }
           }
           if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
           db.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
