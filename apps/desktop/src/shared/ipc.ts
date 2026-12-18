@@ -1236,6 +1236,7 @@ export const FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL = "factory:takeSettingsRestor
 /** Main → an already-open Factory window: a Settings place is ready to take (raising a window fires no focus event). */
 export const FACTORY_SETTINGS_RESTORE_READY_CHANNEL = "factory:settingsRestoreReady";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
+export const FACTORY_READ_STAGE_HISTORY_CHANNEL = "factory:readStageHistory";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";
 export const FACTORY_UI_COMMAND_RESULT_CHANNEL = "factory:uiCommandResult";

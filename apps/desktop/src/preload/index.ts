@@ -168,7 +168,7 @@ import {
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
-  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
   FACTORY_SNOOZE_PR_CHANNEL,
@@ -3352,6 +3352,8 @@ const desktopApi = Object.freeze({
     };
   },
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
+  readFactoryStageHistory: (reference: string): Promise<import("@pwragent/shared/factory-workflow").FactoryWorkflowRun | undefined> =>
+    ipcRenderer.invoke(FACTORY_READ_STAGE_HISTORY_CHANNEL, reference),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   onFactoryUiCommand: (
     callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,

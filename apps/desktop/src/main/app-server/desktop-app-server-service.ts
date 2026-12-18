@@ -7804,6 +7804,10 @@ class DesktopAppServerService {
     };
   }
 
+  async readFactoryStageHistory(backend: AppServerBackendKind, threadId: string) {
+    return createFactoryWorkflowRunStorage().get(backend, threadId);
+  }
+
   async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const localProjects = await this.listLocalFactoryProjects(includePinned);
     const config = getExistingDesktopConfigStore();

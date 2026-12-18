@@ -1847,6 +1847,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   readFactoryLinearScopeOptions?: (teamKey?: string) => Promise<FactoryLinearScopeOptions>;
   readFactoryAtlassianScopeOptions?: (site?: string) => Promise<FactoryAtlassianScopeOptions>;
+  readFactoryStageHistory?: (reference: string) => Promise<import("@pwragent/shared/factory-workflow").FactoryWorkflowRun | undefined>;
   openFactoryThread?: (reference: string) => Promise<void>;
   onFactoryUiCommand?: (
     callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,

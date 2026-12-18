@@ -31,6 +31,7 @@ import type {
   FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
+  FactoryWorkflowRun,
   FactoryOpenLocalPrRequestPayload,
   FactoryOpenLocalPrResultPayload,
   FactoryProjectSkillsResponse,
@@ -57,6 +58,7 @@ import {
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
+  FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
@@ -111,6 +113,7 @@ const channels = [
   FACTORY_LANDING_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
+  FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
@@ -170,6 +173,7 @@ export function registerFactoryIpcHandlers(
     listFactoryQueueSnoozes?(): Promise<FactoryQueueSnoozeRecord[]>;
     snoozeFactoryPullRequest?(request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord>;
     unsnoozeFactoryPullRequest?(request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }>;
+    readFactoryStageHistory?(backend: FactoryWorkflowRun["backend"], threadId: string): Promise<FactoryWorkflowRun | undefined>;
     listFactoryProjects(includePinned?: boolean): Promise<FactoryProjectOption[]>;
     readFactoryLocalItems?(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]>;
     advanceFactoryLocalStep?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
@@ -338,6 +342,15 @@ export function registerFactoryIpcHandlers(
   ipcMain.handle(FACTORY_PROJECTS_CHANNEL, (event) => {
     requireFactoryWindow(event);
     return owner.listFactoryProjects(true);
+  });
+  ipcMain.handle(FACTORY_READ_STAGE_HISTORY_CHANNEL, (event, reference: unknown) => {
+    requireFactoryWindow(event);
+    const ref = typeof reference === "string" && reference.length <= 1024 ? parseThreadUrl(reference) : undefined;
+    if (!ref?.backend || ref.profile || (ref.instanceId && ref.instanceId !== getDesktopFederationRuntime().localFederationInstanceId())) {
+      throw new Error("Open stage history on the machine that owns this local thread.");
+    }
+    if (!owner.readFactoryStageHistory) throw new Error("Stage history requires an active owner profile.");
+    return owner.readFactoryStageHistory(ref.backend, ref.threadId);
   });
   ipcMain.handle(FACTORY_OPEN_THREAD_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);

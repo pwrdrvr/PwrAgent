@@ -1,6 +1,7 @@
 import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
+  BUILTIN_PR_LATE_WORKFLOW_ID,
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
@@ -96,6 +97,7 @@ function FactoryLocalDrawerSheet(props: {
 
   const nextStep = item.disposition.nextStep;
   const pausedAfter = item.disposition.pausedAfter;
+  const protectedLate = item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
@@ -539,7 +541,7 @@ function FactoryLocalDrawerSheet(props: {
                 </button>
               ) : null}
 
-              {!localOnly && nextStep?.step.kind === "prompt" && !item.agentRunning ? (
+              {!protectedLate && !localOnly && nextStep?.step.kind === "prompt" && !item.agentRunning ? (
                 <button
                   type="button"
                   className="button button--secondary"
@@ -550,7 +552,7 @@ function FactoryLocalDrawerSheet(props: {
                 </button>
               ) : null}
 
-              {!localOnly && nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
+              {!protectedLate && !localOnly && nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
                 <button
                   type="button"
                   className="button button--secondary"
@@ -625,7 +627,7 @@ function FactoryLocalDrawerSheet(props: {
             </div>
           ) : null}
 
-          {item.prMode === "late" && !item.agentRunning && nextStep?.step.kind !== "open_pr" && totalDirty === 0 ? (
+          {!protectedLate && item.prMode === "late" && !item.agentRunning && nextStep?.step.kind !== "open_pr" && totalDirty === 0 ? (
             <div className="factory-decision-card__override">
               <button
                 type="button"
@@ -641,7 +643,7 @@ function FactoryLocalDrawerSheet(props: {
             </div>
           ) : null}
 
-          {confirmOpenPrNow ? (
+          {!protectedLate && confirmOpenPrNow ? (
             <div className="factory-workflow-banner" role="alertdialog" aria-label="Confirm Open PR now">
               <span>
                 Skip paused {overrideInfo.skippedPauseGates.length === 1 ? "gate" : "gates"} (

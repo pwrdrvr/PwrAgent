@@ -316,6 +316,17 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.getByText(/1 PR and 1 local thread/)).toBeInTheDocument();
   });
 
+  it("offers no skip or parallel publisher on the protected PR Late path", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    render(
+      <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+        drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+        onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={vi.fn()} />,
+    );
+    expect(screen.queryAllByRole("button", { name: /Open PR now|Skip step|Continue without fixing/ })).toHaveLength(0);
+  });
+
   it("requires confirmation before Open PR now skips a pause-gated step and supports local commit-only", () => {
     const customSteps: FactoryWorkflowStep[] = [
       ...BUILTIN_FACTORY_WORKFLOWS[1]!.steps.slice(0, 2),
