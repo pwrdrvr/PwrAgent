@@ -34,13 +34,18 @@ export function MarkdownFilesWindow() {
     federationTarget && isRemoteFederationTarget(federationTarget)
       ? federationTarget : undefined,
   ), [desktopApi, federationTarget]);
-  const selectedFile = snapshot?.files.find(
+  const selectedFile = useMemo(() => snapshot?.files.find(
     (file) => file.path === snapshot.selectedPath,
-  ) ?? snapshot?.files[0];
+  ) ?? snapshot?.files[0], [snapshot]);
   const selectedPath = selectedFile?.path;
-  const [sidebarMenu, setSidebarMenu] = useState<FileLinkMenuRequest>();
+  const [menuState, setSidebarMenu] = useState<{
+    source: MarkdownFileViewerSnapshot | undefined;
+    menu: FileLinkMenuRequest;
+  }>();
+  // Only an action from this exact snapshot can use its owner and loaded content.
+  const sidebarMenu = menuState?.source === snapshot ? menuState?.menu : undefined;
   const closeSidebarMenu = useCallback(() => setSidebarMenu(undefined), []);
-  const menuFile = snapshot?.files.find((file) => file === sidebarMenu?.target);
+  const menuFile = sidebarMenu?.target;
   const viewerKind = selectedFile?.viewerKind ?? fileViewerKind(selectedPath ?? "") ?? "markdown";
   // A PDF has its own owner-side read; it never goes through the text read.
   const pdfSelected = viewerKind === "pdf";
@@ -84,7 +89,9 @@ export function MarkdownFilesWindow() {
         if (!cancelled) {
           // An open notification can arrive before this initial read resolves.
           const next = response.snapshot;
-          setSnapshot((current) => (current?.openSequence ?? 0) > (next?.openSequence ?? 0)
+          // Equal sequences describe the same open. The viewer may have
+          // selected a different row since receiving the notification.
+          setSnapshot((current) => current && (current.openSequence ?? 0) >= (next?.openSequence ?? 0)
             ? current
             : next);
         }
@@ -107,7 +114,9 @@ export function MarkdownFilesWindow() {
       if (!contextKey || response.snapshot?.context.key !== contextKey) {
         return;
       }
-      setSnapshot(response.snapshot);
+      const next = response.snapshot;
+      setSnapshot((current) => current?.openSequence !== undefined && next.openSequence !== undefined
+        && current.openSequence >= next.openSequence ? current : next);
     });
   }, [contextKey, desktopApi]);
 
@@ -190,6 +199,59 @@ export function MarkdownFilesWindow() {
     return paths.length > 0 ? [...new Set(paths)] : undefined;
   }, [snapshot?.context]);
 
+  useEffect(() => {
+    if (menuState && !sidebarMenu) closeSidebarMenu();
+  }, [menuState, sidebarMenu, closeSidebarMenu]);
+
+  const sidebar = useMemo(() => (
+    <aside className="markdown-files-window__sidebar" aria-label="Open files">
+      <p className="markdown-files-window__sidebar-label">Files</p>
+      <div className="markdown-files-window__file-list">
+        {(snapshot?.files ?? []).map((file) => (
+          <button
+            key={file.path}
+            type="button"
+            className={[
+              "markdown-files-window__file-button",
+              "tooltip-target",
+              file.path === selectedPath
+                ? "markdown-files-window__file-button--active"
+                : undefined,
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            data-tooltip={tildifyPath(file.path)}
+            onClick={() => selectFile(file)}
+            onContextMenu={(event) => {
+              if (file.viewerKind === "pdf" || fileViewerKind(file.path) !== "markdown") return;
+              event.preventDefault();
+              const rect = event.currentTarget.getBoundingClientRect();
+              setSidebarMenu({
+                source: snapshot,
+                menu: {
+                  target: file,
+                  canPreview: true,
+                  trigger: event.currentTarget,
+                  x: event.clientX || rect.left,
+                  y: event.clientY || rect.bottom,
+                },
+              });
+            }}
+          >
+            <span>{file.label}</span>
+            <span>
+              {formatThreadFilePath(
+                file.path,
+                viewerDirectoryPaths,
+                remoteSource ? undefined : getHomeDir(),
+              )}
+            </span>
+          </button>
+        ))}
+      </div>
+    </aside>
+  ), [snapshot, selectedPath, selectFile, viewerDirectoryPaths, remoteSource]);
+
   return (
     <div className="document-window markdown-files-window">
       {/* Not a landmark: the window is the Files view, and a named section
@@ -225,49 +287,7 @@ export function MarkdownFilesWindow() {
         </header>
 
         <main className="markdown-files-window__shell">
-          <aside className="markdown-files-window__sidebar" aria-label="Open files">
-            <p className="markdown-files-window__sidebar-label">Files</p>
-            <div className="markdown-files-window__file-list">
-              {(snapshot?.files ?? []).map((file) => (
-                <button
-                  key={file.path}
-                  type="button"
-                  className={[
-                    "markdown-files-window__file-button",
-                    "tooltip-target",
-                    file.path === selectedFile?.path
-                      ? "markdown-files-window__file-button--active"
-                      : undefined,
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  data-tooltip={tildifyPath(file.path)}
-                  onClick={() => selectFile(file)}
-                  onContextMenu={(event) => {
-                    if (file.viewerKind === "pdf" || fileViewerKind(file.path) !== "markdown") return;
-                    event.preventDefault();
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    setSidebarMenu({
-                      target: file,
-                      canPreview: true,
-                      trigger: event.currentTarget,
-                      x: event.clientX || rect.left,
-                      y: event.clientY || rect.bottom,
-                    });
-                  }}
-                >
-                  <span>{file.label}</span>
-                  <span>
-                    {formatThreadFilePath(
-                      file.path,
-                      viewerDirectoryPaths,
-                      remoteSource ? undefined : getHomeDir(),
-                    )}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </aside>
+          {sidebar}
           <FileLinkContextMenu
             desktopApi={viewerApi}
             editorApplication={snapshot?.editorApplication}
