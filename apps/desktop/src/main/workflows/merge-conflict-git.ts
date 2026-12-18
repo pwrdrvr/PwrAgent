@@ -7,7 +7,7 @@ import { getMainLogger } from "../log";
 import { computeWorktreePath } from "../app-server/git-directory-service";
 import { runGitCommand } from "../app-server/git-executable";
 import { addManagedWorktree, removeManagedWorktree } from "../app-server/managed-worktree";
-import { checkDatabaseMigration } from "./database-migration-check";
+import { checkDatabaseMigration, DatabaseMigrationError } from "./database-migration-check";
 
 export interface ConflictWorktreeInput {
   cwd: string;
@@ -255,7 +255,7 @@ export async function withConflictWorktree<T>(
           if (input.requireDatabaseMigrationCheck) {
             await checkDatabaseMigration(worktreePath, newHeadSha, baseSha, signal);
             if (await verifyHead(worktreePath, baseSha) !== newHeadSha) {
-              throw new Error("Invalid workflow database-migration result for a changed candidate");
+              throw new DatabaseMigrationError("changed");
             }
           }
           await requireRemote(worktreePath, input, headSha);

@@ -19,7 +19,7 @@ const setup = {
   maxCostUsd: { type: "number", label: "Spending limit per run (USD)", default: thresholds.maxCostUsd, min: 0.000001 },
   requireDatabaseMigrationCheck: {
     type: "boolean", label: "Require database migration check", default: false,
-    description: "Before every push, the owner runs checks/database-migration in the active profile against the rebased commit. Missing or stale results block publication, even when other checks are skipped.",
+    description: "Before every push, the owner runs checks/database-migration from the active profile. It must pass for the exact rebased commit, even when Verification is set to never.",
   },
   verificationPolicy: {
     type: "choice", label: "Verification", choices: ["auto", "always", "never"], default: defaults.verificationPolicy,

@@ -410,36 +410,41 @@ export function GitSettings(props: {
       <SettingsSection
         eyebrow="GitHub"
         title="Pull request automation"
-        description="Auto-fix sends CI failures and merge conflicts to the workflow enabled for that project. If none applies, the thread handles the repair."
-        chip={prAutoDispatchAllowed.value ? "Allowed" : "Off"}
-        chipKind={prAutoDispatchAllowed.value ? "ok" : "default"}
+        description="For CI failures and merge conflicts, Auto-fix uses the enabled workflow that matches the project and event. Without a match, the thread handles the repair."
+        chip={backgroundPrPolling.value && prAutoDispatchAllowed.value ? "Allowed" : "Off"}
+        chipKind={backgroundPrPolling.value && prAutoDispatchAllowed.value ? "ok" : "default"}
       >
         <div className="settings-fields">
-          {props.onOpenWorkflows && (
-            <SettingsField
-              layout="trailing"
-              label="Pull request workflows"
-              sub={props.snapshot.git?.mergeConflictWorkflow?.enabled
-                ? "The old Git setting no longer starts rebases. Review your imported settings and enable a merge conflict workflow for the projects you choose."
-                : "Choose templates for merge conflicts, CI failures, reviews and merged pull requests. Set the projects each workflow handles."}
-              control={<button className="button button--secondary" type="button"
-                onClick={() => props.onOpenWorkflows?.()}>Open workflows</button>}
-            />
-          )}
           <ToggleField
             checked={prAutoDispatchAllowed.value}
             disabled={props.saving || !backgroundPrPolling.value}
             label="Allow Auto-fix PR"
             sub={
-              backgroundPrPolling.value
-                ? "Keep this and thread Auto-fix on for automatic dispatch. PR activity shows which workflow handled the event."
-                : "Turn on background pull request status above before allowing automatic PR repairs."
+              !backgroundPrPolling.value
+                ? "Turn on background pull request status above before allowing automatic PR repairs."
+                : prAutoDispatchAllowed.value
+                  ? "Turn on Auto-fix PR on the thread and allow the event in Forge Automation. PR activity shows which workflow ran."
+                  : "No workflow or repair turn starts for CI failures or merge conflicts while Auto-fix PR is off."
             }
             source={sourceBadge(prAutoDispatchAllowed)}
             onChange={(enabled) => {
               return props.onPrAutoDispatchAllowedChange(enabled);
             }}
           />
+          {props.onOpenWorkflows && (
+            <SettingsField
+              layout="trailing"
+              label="Pull request workflows"
+              sub="Choose templates for merge conflicts, CI failures, reviews and merged pull requests. Set the projects each workflow handles."
+              help={props.snapshot.git?.mergeConflictWorkflow?.enabled && <>
+                <strong>The legacy Git setting no longer starts rebases.</strong>{" "}
+                Its limits apply only as starting values for {props.snapshot.git.mergeConflictWorkflow.workflowSlug}.
+                Saved workflow settings take precedence.
+              </>}
+              control={<button className="button button--secondary" type="button"
+                onClick={() => props.onOpenWorkflows?.()}>Open workflows</button>}
+            />
+          )}
           <ToggleField
             checked={watchMergeBuilds.value}
             disabled={props.saving || !backgroundPrPolling.value || !props.onWatchMergeBuildsChange}

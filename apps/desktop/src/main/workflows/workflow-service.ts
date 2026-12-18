@@ -12,6 +12,7 @@ import { AUTOMATION_EVALUATION_RETRY_MS } from "../automations/automation-schedu
 import { DEFAULT_MERGE_CONFLICT_WORKFLOW, type MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
 import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
 import { withConflictWorktree } from "./merge-conflict-git";
+import { findDatabaseMigrationChecker } from "./database-migration-check";
 import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
 import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
@@ -303,13 +304,20 @@ export class WorkflowService {
         const proposal = key && workflowObject(this.store.read(key)).proposal;
         return typeof proposal === "string" ? { ...history, proposal: redactWorkflowData(proposal.slice(0, 4096)) } : history;
       }
-      case "workflow_setup":
-        return configureWorkflow(this.store, actor, args, {
+      case "workflow_setup": {
+        const preview = configureWorkflow(this.store, actor, args, {
           schedule: this.scheduling?.available() ?? false,
           forge: this.scheduling?.eventsEnabled?.() ?? true,
           turn_completed: !!this.unsubscribeEvents && (this.scheduling?.eventsEnabled?.() ?? true),
           scriptPins: this.pinsAvailable,
         }, () => this.scheduling?.changed(), this.scheduling?.legacyConflict?.());
+        if (args.action === "preview" && preview.binding?.kind === "forge" && preview.binding.event === "merge-conflict"
+          && preview.effective.requireDatabaseMigrationCheck === true && this.store.get(workflowKey(args.slug), preview.version)
+            .nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
+          preview.availability.databaseMigrationCheck = !!await findDatabaseMigrationChecker();
+        }
+        return preview;
+      }
       case "workflow_copy": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         checkWorkflowData(graph);
@@ -410,7 +418,6 @@ export class WorkflowService {
         const result = await this.dispatchForge(event);
         return result ? "Merge conflict workflow · " + match.slug + " · " + result.id : null;
       }
-      await this.authorize(actor);
       requireDatabaseMigrationCheck = conflictControls(graph, match.values).requireDatabaseMigrationCheck;
       // Legacy model pins belong only to their named resolver. A new copy
       // starts from the live catalog and its own selectors.
@@ -419,7 +426,10 @@ export class WorkflowService {
       const admit = event.canAdmit;
       input = { ...input, canAdmit: async () => {
         await this.authorize(actor);
-        return await admit() && !this.stopped && sameSelection(this.selected(event), match);
+        // A clean rebase can reach publication without ever rendering a prompt.
+        // Recheck the bound Agent's link even after the detached checkout exists.
+        const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
+        return roots.includes(event.context.project) && await admit() && !this.stopped && sameSelection(this.selected(event), match);
       } };
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");

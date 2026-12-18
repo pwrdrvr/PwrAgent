@@ -145,9 +145,10 @@ export function configureWorkflow(
     // carries only still-declared keys and revalidates after applying the patch,
     // so an incompatible key can be replaced or cleared in the same request.
     if (saved.priorForgeValues && saved.activeVersion !== undefined && saved.activeVersion < version && version === latestVersion) {
-      if (saved.priorForge?.event === "merge-conflict" && saved.priorForgeValues.requireDatabaseMigrationCheck === true) {
-        workflowCheck(schema.requireDatabaseMigrationCheck?.type === "boolean",
-          "restore the required database-migration control before upgrading this resolver");
+      if (saved.priorForge?.event === "merge-conflict" && saved.priorForgeValues.requireDatabaseMigrationCheck === true
+        && schema.requireDatabaseMigrationCheck?.type !== "boolean") {
+        throw new Error("v" + version + " lacks the database migration check required by v" + saved.activeVersion
+          + ". Restore the check before moving the trigger.");
       }
       for (const [key, value] of Object.entries(saved.priorForgeValues)) {
         if (Object.hasOwn(schema, key)) next.values[key] = value;

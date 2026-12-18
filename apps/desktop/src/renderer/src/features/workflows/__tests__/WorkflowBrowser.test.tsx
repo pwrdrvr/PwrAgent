@@ -16,6 +16,7 @@ const stock: WorkflowGraph = {
   slug: "pr-merge-conflict-resolution", id: "stock", version: 1,
   setup: {
     attempts: { type: "integer", default: 3, label: "Maximum repair attempts", min: 0 },
+    requireDatabaseMigrationCheck: { type: "boolean", default: false, label: "Require database migration check" },
     highRiskPathPatterns: { type: "string", default: defaultPaths, label: "High-risk paths", description: "Enter one glob per line." },
     resolveTemplate: { type: "string", default: "resolve", label: "Resolver template" },
     verifySelector: { type: "string", default: "merge-verify", label: "Verification model selector" },
@@ -30,6 +31,7 @@ const button = (name: string) => screen.getByRole("button", { name });
 
 function fixture(options: {
   prior?: boolean | "paused" | "schedule";
+  importedAttempts?: number;
   custom?: { version: number; revision: number; event: "pr-review" | "ci-failure" };
   onOpenAgent?: () => void;
   runs?: boolean;
@@ -42,9 +44,10 @@ function fixture(options: {
   const graphs = [stock, custom];
   let retried = false;
   const schema = stock.setup!;
+  const imported = options.importedAttempts === undefined ? {} : { attempts: options.importedAttempts };
   const bySlug = new Map<string, WorkflowPreview>();
   const initial: WorkflowPreview = {
-    version: 1, revision: 0, schema, values: {}, ...effectiveSetup(schema, {}), valid: true,
+    version: 1, revision: 0, schema, values: imported, ...effectiveSetup(schema, imported), valid: true,
     ...(options.prior === "schedule" ? { priorBinding: true, activeVersion: 1 } : options.prior ? {
       priorBinding: options.prior !== "paused", activeVersion: 1,
       priorForgeValues: { attempts: 0, resolveTemplate: "mine" },
@@ -109,10 +112,11 @@ function fixture(options: {
           binding: { kind: "forge", event: options.custom.event, enabled: true, scope: "all", projects: [], input: { notify: false } },
         };
         if (args.action === "read") return { ...setup, version: args.version };
-        const values = { ...setup.priorForgeValues, ...setup.values, ...args.values as object };
+        const values = { ...setup.values, ...setup.priorForgeValues, ...args.values as object };
         for (const [key, value] of Object.entries(values)) if (value === null) delete values[key];
         const next = { ...setup, revision: Number(args.revision), version: Number(args.version), values, ...effectiveSetup(schema, values), binding: args.binding as WorkflowPreview["binding"] };
-        if (args.action === "preview") return next;
+        if (args.action === "preview") return next.effective.requireDatabaseMigrationCheck
+          ? { ...next, availability: { ...next.availability, databaseMigrationCheck: false } } : next;
         const saved = { ...next, revision: setup.revision + 1 };
         bySlug.set(slug, saved);
         return saved;
@@ -156,6 +160,28 @@ it("previews and enables exactly the typed setup and linked paths the operator r
   fireEvent.click(button("Pause workflow"));
   await screen.findByText("Agent setup · revision 2");
   expect(request.mock.lastCall?.[0].args.binding).toEqual({ ...binding, enabled: false });
+});
+
+it("warns before enabling a required but missing checker and invalidates the warning on edit", async () => {
+  const request = fixture({ project: "/src/Example" });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const check = await screen.findByLabelText("Require database migration check");
+  expect(screen.getByText(/Keep Merge conflicts on in Forge Automation/)).toBeTruthy();
+  expect(check.textContent).toBe("Off");
+  chooseSelectOption(check, "On");
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  const preview = await screen.findByRole("status");
+  expect(preview.textContent).toContain("/src/Example");
+  expect(preview.textContent).toContain("Push blocked");
+  expect(preview.textContent).toContain("checks/database-migration");
+  expect(within(preview).getByText("Require database migration check · On").closest("details")).toBeNull();
+  expect(within(preview).getByText("Maximum repair attempts · 3").closest("details")?.open).toBe(false);
+  expect(button("Enable workflow").matches(":disabled")).toBe(false);
+  expect(request.mock.lastCall?.[0].args.values).toEqual({ requireDatabaseMigrationCheck: true });
+  chooseSelectOption(check, "Off");
+  expect(screen.queryByText(/Push blocked/)).toBeNull();
+  expect(button("Enable workflow").matches(":disabled")).toBe(true);
 });
 
 it("preselects the project from the Forge shortcut but allows a deliberate change to all projects", async () => {
@@ -268,10 +294,21 @@ it("edits a single inspected node only on the new copy", async () => {
     args: { slug: stock.slug + "-copy", version: 1, node: { ...stock.nodes[0], message: "Deploy?\nCheck CI first." } } });
 });
 
+it("labels only effective imported values as coming from Git Settings", async () => {
+  fixture({ importedAttempts: 5 });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const attempts = await screen.findByLabelText("Maximum repair attempts") as HTMLInputElement;
+  expect(attempts.value).toBe("5");
+  expect(screen.getByText("From Git Settings")).toBeTruthy();
+  fireEvent.change(attempts, { target: { value: "4" } });
+  expect(screen.queryByText("From Git Settings")).toBeNull();
+});
+
 it("shows the active version's choices before an explicit upgrade and preserves a zero override", async () => {
-  const request = fixture({ prior: true });
+  const request = fixture({ prior: true, importedAttempts: 5 });
   fireEvent.click(await screen.findByRole("button", { name: "Move trigger to v2" }));
   expect((await screen.findByLabelText("Maximum repair attempts") as HTMLInputElement).value).toBe("0");
+  expect(screen.queryByText("From Git Settings")).toBeNull();
   expect((screen.getByLabelText("Resolver template") as HTMLInputElement).value).toBe("mine");
   expect(button("Example /src/Example Selected").getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(button("Reset Resolver template to default"));
@@ -357,7 +394,7 @@ it("shows the event retained in a stale scope draft and sends that event after k
   fireEvent.click(button("Refresh"));
   fireEvent.click(await screen.findByRole("button", { name: "Keep edits on revision 2" }));
   expect(screen.getByLabelText("Forge event").textContent).toContain("Pull request review");
-  expect(screen.queryByText(/Enable Auto-fix PR/)).toBeNull();
+  expect(screen.queryByText(/Allow Auto-fix PR/)).toBeNull();
   fireEvent.click(button("Preview applicability"));
   await screen.findByText("Applicability preview");
   expect(request.mock.lastCall?.[0].args.binding).toMatchObject({ event: "pr-review", scope: "except", projects: ["/src/Example"] });

@@ -14,6 +14,7 @@ import type { MergeConflictWorkflowSettings as Settings, MergeConflictWorkflowMo
 import { workflowCheck, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
 import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
 import type { ConflictWorktree, ConflictTelemetry } from "./merge-conflict-git";
+import { DatabaseMigrationError } from "./database-migration-check";
 
 export type ConflictMatch = {
   version: number;
@@ -282,8 +283,7 @@ export async function resolveConflict(
           + " · " + (highestRisk ? highestRisk + " risk" : "clean rebase") + " · judge " + (highestRisk || attempts || Object.keys(scripts).length ? verdict : "not needed")
           + " · checks " + (checked ? "passed" : "skipped") + (migrationChecked ? " · database-migration passed" : "")
           + " · localWorktreeSynced: " + localWorktreeSynced
-          + (match ? " · " + graph.slug + " · " + origin.runId : "")
-          + " · estimated savings $" + Math.max(0, 0.5 - spent / 1e6).toFixed(2) + " (regular baseline)";
+          + (match ? " · " + graph.slug + " · " + origin.runId : "");
         run.completion = receipt;
         try {
           ports.notice(origin.runId, receipt);
@@ -315,7 +315,8 @@ export async function resolveConflict(
         return await action(...args);
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
-        failure = args[4].node + (message.startsWith("Invalid workflow ") ? " " + message : " failed");
+        failure = error instanceof DatabaseMigrationError ? error.message
+          : args[4].node + (message.startsWith("Invalid workflow ") ? " " + message : " failed");
         throw error;
       }
     },

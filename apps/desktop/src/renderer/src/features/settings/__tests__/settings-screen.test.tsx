@@ -46,6 +46,7 @@ import type {
 import type { DecisionModelListing } from "@pwragent/shared/decision-models";
 import { buildProviderPickerEntries } from "@pwragent/shared/provider-picker";
 import {
+  DEFAULT_MERGE_CONFLICT_WORKFLOW,
   DESKTOP_APPEARANCE_FONTS_DEFAULT,
   GIT_LFS_UNAVAILABLE_REASON,
 } from "@pwragent/shared/contracts/settings";
@@ -12236,6 +12237,25 @@ describe("SettingsScreen", () => {
       expect(settings.refresh).toHaveBeenCalledOnce();
       expect(control).not.toBeChecked();
     });
+  });
+
+  it("keeps the workflow entry available while Auto-fix is off and explains legacy limits separately", () => {
+    const onOpenWorkflows = vi.fn();
+    const settings = createSettingsState(createSnapshot({
+      git: {
+        ...createSnapshot().git,
+        prAutoDispatchAllowed: { value: false, source: "config" },
+        mergeConflictWorkflow: { ...DEFAULT_MERGE_CONFLICT_WORKFLOW, enabled: true },
+      },
+    }));
+    render(<SettingsScreen initialSection="git" settings={settings} onClose={() => undefined}
+      onOpenWorkflows={onOpenWorkflows} />);
+    expect(screen.getByText(/No workflow or repair turn starts/)).toBeInTheDocument();
+    expect(screen.getByText(/Choose templates for merge conflicts/)).toBeInTheDocument();
+    expect(screen.getByText(/legacy Git setting no longer starts rebases/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open workflows" }));
+    expect(onOpenWorkflows).toHaveBeenCalledOnce();
+    expect(settings.writeConfig).not.toHaveBeenCalled();
   });
 
   it("configures GitHub Auto-fix PR and gates it on background PR status", async () => {

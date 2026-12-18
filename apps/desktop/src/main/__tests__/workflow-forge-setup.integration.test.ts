@@ -275,7 +275,7 @@ it("refuses a copied resolver upgrade that drops the bound migration requirement
     delete setup.requireDatabaseMigrationCheck;
     store.publish({ ...graph, setup, version: 2 });
     for (const action of ["preview", "validate", "bind"]) {
-      expect(() => configure({ action, version: 2, revision: 1 })).toThrow(/migration/i);
+      expect(() => configure({ action, version: 2, revision: 1 })).toThrow(/^v2 .*migration.*v1/);
     }
     expect(store.setup.matchForge("merge-conflict", "/repo")).toMatchObject({
       version: 1, revision: 1, values: { requireDatabaseMigrationCheck: true },

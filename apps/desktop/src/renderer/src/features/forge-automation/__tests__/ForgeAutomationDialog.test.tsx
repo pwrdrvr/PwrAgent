@@ -78,13 +78,13 @@ describe("ForgeAutomationDialog", () => {
       expect(screen.getByRole("checkbox", { name })).toBeChecked();
     }
     expect(screen.getByRole("checkbox", { name: "Failing CI" })).toHaveAccessibleDescription(
-      /Auto-fix sends the failure to the matching workflow/,
+      /enabled workflow.*Without a match, the thread handles the repair/,
     );
     expect(screen.getByRole("checkbox", { name: "Merge conflicts" })).toHaveAccessibleDescription(
-      "Auto-fix runs the matching workflow first. It wakes the thread if resolution fails or no workflow applies.",
+      /enabled workflow.*successful rebase.*thread.*fails or no workflow applies/,
     );
     expect(screen.getByText(
-      "These only turn things off for this project. A thread whose own Auto-fix is off stays off.",
+      /Auto-fix PR must also be on in Git Settings and on the thread/,
     )).toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "Refuse messages from other threads" })).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();

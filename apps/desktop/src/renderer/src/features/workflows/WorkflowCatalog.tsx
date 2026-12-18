@@ -15,8 +15,8 @@ export const forgeLabels: Record<WorkflowForgeEvent, string> = {
   "pr-merged": "Pull request merged",
 };
 const descriptions: Record<WorkflowForgeEvent, [string, string]> = {
-  "merge-conflict": ["Resolve merge conflicts", "Review a conflicting pull request and decide how to repair it."],
-  "ci-failure": ["Investigate failing CI", "Check failed builds and decide which failures need a fix."],
+  "merge-conflict": ["Resolve merge conflicts", "Auto-fix tries a rebase first. A verified push leaves a receipt. If resolution fails, the thread takes over."],
+  "ci-failure": ["Investigate failing CI", "Auto-fix routes failed checks here instead of starting a repair turn on the thread."],
   "pr-review": ["Screen pull request reviews", "Sort incoming feedback and identify comments that need action."],
   "pr-merged": ["Continue after merge", "Resume follow-up work when a pull request merges."],
 };

@@ -79,7 +79,14 @@ export type WorkflowPreview = WorkflowSetup & {
   priorBinding?: boolean;
   priorForge?: WorkflowForgeBinding;
   priorForgeValues?: WorkflowValues;
-  availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean; forge?: boolean };
+  availability: {
+    schedule: boolean;
+    turn_completed: boolean;
+    scriptPins: boolean;
+    forge?: boolean;
+    /** Presence only, when previewing a resolver that requires the owner check. */
+    databaseMigrationCheck?: boolean;
+  };
   history: { revision: number; version: number; at: number; action: string }[];
 };
 export type WorkflowDesktopRequest = {
