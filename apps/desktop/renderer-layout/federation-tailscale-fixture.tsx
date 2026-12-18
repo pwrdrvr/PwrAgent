@@ -736,6 +736,12 @@ window.tailscaleAuditFixture = {
     let failPolicyRead = config.failFirstPolicyRead;
     const desktopApi = {
       readFederationHealth: async () => ({ health }),
+      importFederationInvite: async () => {
+        const gatewayUrl = "wss://studio.example.test";
+        health.clientEnrollment = { gatewayInstanceId: peerId, gatewayUrl, pendingInvite: true };
+        health.gatewayEndpoints = [{ url: gatewayUrl, state: "failed", lastError: "Unexpected server response: 401" }];
+        return { accepted: true, gatewayInstanceId: peerId, gatewayUrl, gatewayEndpoints: [gatewayUrl] };
+      },
       setFederationPeerRole: async () => {
         if (config.failPeerActions) throw new Error("The peer did not accept the access change. Try again once it reconnects.");
         return {};

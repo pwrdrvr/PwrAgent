@@ -10554,10 +10554,10 @@ describe("SettingsScreen", () => {
         (label) => label.textContent,
       ),
     ).toEqual([
-      "PwrAgent Connect",
       "Pairing",
-      "Configuration",
+      "PwrAgent Connect",
       "Tailscale",
+      "Configuration",
       "Capabilities",
       "Resource checkouts",
       "Encryption",
@@ -10565,25 +10565,14 @@ describe("SettingsScreen", () => {
       "Instances",
       "Outpost Proxies",
       "Activity",
-      "Cloudflare Access",
     ]);
 
     fireEvent.click(within(nav).getByRole("button", { name: "PwrAgent Connect" }));
     expect(document.activeElement).toBe(
       document.querySelector('[aria-controls="settings-section-federation-connect-body"]'),
     );
-    fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
-    );
-    // Every child's `sub` must name a section the pane actually renders; a
-    // mismatch would route without moving, which reads as a dead link.
-    expect(document.activeElement).toBe(
-      document.querySelector(
-        '[aria-controls="settings-section-federation-cloudflare-body"]',
-      ),
-    );
     expect(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     ).toHaveAttribute("aria-current", "page");
     for (const sub of ["pairing", "configuration", "encryption", "connection", "instances", "activity", "tailscale"]) {
       expect(
@@ -10619,7 +10608,7 @@ describe("SettingsScreen", () => {
     });
 
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     );
     expect(writes).toEqual([]);
 
@@ -10699,21 +10688,21 @@ describe("SettingsScreen", () => {
     fireEvent.click(
       within(nav).getByRole("button", { name: "Expand Federation" }),
     );
-    const cloudflareHeader = () =>
+    const connectHeader = () =>
       document.querySelector(
-        '[aria-controls="settings-section-federation-cloudflare-body"]',
+        '[aria-controls="settings-section-federation-connect-body"]',
       );
 
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     );
-    expect(document.activeElement).toBe(cloudflareHeader());
+    expect(document.activeElement).toBe(connectHeader());
     fireEvent.click(within(nav).getByRole("button", { name: "Federation" }));
     (document.activeElement as HTMLElement | null)?.blur();
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     );
-    expect(document.activeElement).toBe(cloudflareHeader());
+    expect(document.activeElement).toBe(connectHeader());
   });
 
   it("lands on the Routes section again after visiting a platform", () => {

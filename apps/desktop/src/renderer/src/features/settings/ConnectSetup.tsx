@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { SettingsPendingIndicator, SettingsSection, useFocusSettingsSection } from "./SettingsLayout";
+import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
@@ -13,9 +13,13 @@ const states: Record<Status["state"], string> = {
   reconnecting: "Reconnecting", failed: "Unavailable",
 };
 
-export function ConnectSetup({ api }: { api?: DesktopApi }) {
+export function ConnectSetup({ api, enabled = true, checking = false, pairRef }: {
+  api?: DesktopApi;
+  enabled?: boolean;
+  checking?: boolean;
+  pairRef?: Ref<() => void>;
+}) {
   const configure = api?.configureFederationCloudflare;
-  const focusSection = useFocusSettingsSection();
   const [status, setStatus] = useState<Status>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<Action>();
@@ -43,7 +47,7 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
     return () => { active = false; clearTimeout(timer); };
   }, [configure, busy, polling, interval]);
 
-  async function run(request: Request) {
+  const run = useCallback(async (request: Request, pairAfterCheck = false) => {
     if (!configure) return;
     if (busy) return;
     generation.current++;
@@ -51,51 +55,64 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
     setError(undefined);
     try {
       const result = await configure(request);
-      setStatus(result.connect);
+      if (pairAfterCheck && result.connect?.state === "online") {
+        const pairing = await configure({ action: "connect-pair" });
+        setStatus(pairing.connect);
+      } else setStatus(result.connect);
       setConfirmUnlink(false);
     } catch {
       setError("Connect could not complete that change. Check the connection and try again.");
     } finally {
       setBusy(undefined);
     }
-  }
+  }, [busy, configure]);
+
+  useImperativeHandle(pairRef, () => () => {
+    if (enabled) void run({ action: "connect-gateway" }, true);
+  }, [enabled, run]);
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
       disabled={!configure || !status || !!busy}
       aria-busy={busy === request.action || undefined} onClick={() => void run(request)}>{label}</button>
   );
-  const invite = status?.invite;
+  const invite = enabled ? status?.invite : undefined;
   const candidate = invite?.candidate;
   const readiness = status?.readiness?.kind;
-  // Only a computer with no gateway starts from scratch; every other state
-  // repairs the saved one.
-  const cloudflareLabel = !readiness || readiness === "no-gateway" ? "Set up Cloudflare Access" : "Open Cloudflare Access";
-  // These are repaired by unlinking here, not under Cloudflare Access.
-  const repairsInCloudflare = !!readiness && readiness !== "access-changed" && readiness !== "legacy-link";
-  return <SettingsSection sectionId="connect" eyebrow="Remote access" title="PwrAgent Connect"
-    chip={status && states[status.state]}
-    chipKind={status?.state === "online" ? "ok" : status?.state === "failed" ? "warn" : "muted"}>
-    <div className="cloudflare-setup">
+  const qr = useRef<HTMLDivElement>(null);
+  // Rechecking an existing invite must not take focus back from Cancel.
+  const qrNonce = status?.invite?.candidate ? undefined : status?.invite?.nonce;
+  const checkingQr = checking && status?.invite && !status.invite.candidate;
+  useEffect(() => {
+    if (qrNonce) qr.current?.focus();
+  }, [qrNonce]);
+  if (!enabled && !status?.linked) {
+    // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
+    return status?.detail ? <p role="status">{status.detail}</p> : null;
+  }
+  return <div className="cloudflare-setup">
+      <strong>iPhones{status && " · " + states[status.state]}</strong>
       {!status?.linked ? <>
-        <p>Read and reply to this computer’s threads on iPhone. Use the gateway configured under Cloudflare Access with Sign-in enabled.</p>
-        <p>Cloudflare checks your sign-in before traffic enters the tunnel. You approve each phone here; computers join with setup files under Cloudflare Access instead.</p>
+        <p>Cloudflare checks sign-in before traffic reaches this computer. You approve each phone here.</p>
         <div className="settings-button-row">
           {button("Use protected gateway", { action: "connect-gateway" }, true)}
-          {focusSection && <button type="button" className="button button--secondary"
-            onClick={() => focusSection("cloudflare")}>{cloudflareLabel}</button>}
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.hostname}</p>
-        {status.devices?.map(({ key, send }) => <div key={key} className="settings-button-row">
-          <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-          {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
-        </div>)}
-        {invite && !candidate && <>
+        {status.devices?.length ? <div className="connect-devices">
+          {status.devices.map(({ key, send }) => <div key={key} className="cloudflare-setup__client">
+            <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
+            {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
+          </div>)}
+        </div> : null}
+        {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
+        {(checkingQr || (invite && !candidate)) && <>
           <p>Scan with the iPhone Camera, then sign in through Cloudflare Access. This code expires in five minutes.</p>
-          <QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} />
+          {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
+            : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
           <div className="settings-button-row">
-            <button type="button" className="button button--secondary" onClick={() => {
+            <button type="button" className="button button--secondary" disabled={!invite} onClick={() => {
+              if (!invite) return;
               void navigator.clipboard.writeText(invite.url).catch(() => setError("Could not copy the link. Scan the code instead."));
             }}>Copy pairing link</button>
           </div>
@@ -109,10 +126,8 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
         </>}
         <div className="settings-button-row">
           {status.state === "failed" && button("Retry Connect", { action: "connect-retry" }, true)}
-          {repairsInCloudflare && focusSection && <button type="button" className="button button--secondary"
-            onClick={() => focusSection("cloudflare")}>Open Cloudflare Access</button>}
-          {status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
-          {invite && button("Cancel pairing", { action: "connect-dismiss" })}
+          {enabled && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
+          {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"
             onClick={() => setConfirmUnlink(true)}>Unlink this computer</button>}
         </div>
@@ -127,12 +142,11 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
       <SettingsPendingIndicator pending={!!busy} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
       {status?.detail && <p role="status">{status.detail}</p>}
       {readiness === "verification-metadata" && <ol className="cloudflare-setup__steps" aria-label="Refresh iPhone sign-in values">
-        <li>Under Cloudflare Access, connect the account API token in step 2. It stays in memory only.</li>
+        <li>Connect the Cloudflare account in step 2.</li>
         <li>Run Audit Cloudflare settings in step 5 and check that it saved the values.</li>
         <li>Choose {status?.linked ? "Retry Connect" : "Use protected gateway"} here. Pair iPhone appears once Connect is online.</li>
       </ol>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
-      {error && <p role="alert">{error}</p>}
-    </div>
-  </SettingsSection>;
+      {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}
+    </div>;
 }

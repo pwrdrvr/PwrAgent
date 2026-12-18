@@ -5,11 +5,6 @@ import { ConnectSetup } from "../ConnectSetup";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 
-const focus = vi.hoisted(() => vi.fn());
-vi.mock("../SettingsLayout", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../SettingsLayout")>(), useFocusSettingsSection: () => focus,
-}));
-
 const off: CloudflareSetupStatus = {
   connected: false, connectorRunning: false, connectorInstalled: false, clients: [],
   connect: { linked: false, state: "off" },
@@ -50,7 +45,7 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
 });
 
-it("sends an older sign-in gateway to the audit instead of new setup, then pairs once it is refreshed", async () => {
+it("sends an older sign-in gateway to the audit, then pairs once it is refreshed", async () => {
   const detail = "The saved gateway is missing the Access application audience and Access team domain.";
   let refreshed = false;
   // Like the main process, a status read repeats the last outcome.
@@ -62,8 +57,6 @@ it("sends an older sign-in gateway to the audit instead of new setup, then pairs
     return current;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  expect(screen.getByRole("button", { name: "Set up Cloudflare Access" })).toBeInTheDocument();
-  expect(screen.getByText(/computers join with setup files under Cloudflare Access/)).toBeInTheDocument();
   const use = screen.getByRole("button", { name: "Use protected gateway" });
   await waitFor(() => expect(use).toBeEnabled());
   fireEvent.click(use);
@@ -71,9 +64,6 @@ it("sends an older sign-in gateway to the audit instead of new setup, then pairs
   const steps = screen.getByRole("list", { name: "Refresh iPhone sign-in values" });
   expect(steps.querySelectorAll("li")).toHaveLength(3);
   expect(steps).toHaveTextContent(/step 2.*Audit Cloudflare settings in step 5.*Pair iPhone/);
-  expect(screen.queryByRole("button", { name: "Set up Cloudflare Access" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Open Cloudflare Access" }));
-  expect(focus).toHaveBeenCalledWith("cloudflare");
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
   expect(screen.queryByRole("note")).not.toBeInTheDocument();
   refreshed = true;
@@ -91,21 +81,56 @@ it("shows build-mismatch evidence beside a working link without blocking pairing
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   expect(await screen.findByRole("note")).toHaveTextContent(detail);
   expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Open Cloudflare Access" })).not.toBeInTheDocument();
 });
 
-it("sends a link repaired by unlinking nowhere else, and names Retry Connect for a linked refresh", async () => {
+it("offers no refresh steps for a link repaired by unlinking, and names Retry Connect for a linked refresh", async () => {
   let connect: CloudflareSetupStatus["connect"] = {
     linked: true, state: "failed", hostname: "gateway.example.com", devices: [], readiness: { kind: "legacy-link" },
   };
   const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...off, connect }));
   const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   await screen.findByRole("button", { name: "Retry Connect" });
-  expect(screen.queryByRole("button", { name: "Open Cloudflare Access" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("list", { name: "Refresh iPhone sign-in values" })).not.toBeInTheDocument();
   unmount();
   connect = { ...connect, readiness: { kind: "verification-metadata", missing: ["team-domain"] } };
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   const steps = await screen.findByRole("list", { name: "Refresh iPhone sign-in values" });
   expect(steps).toHaveTextContent("Choose Retry Connect here.");
-  expect(screen.getByRole("button", { name: "Open Cloudflare Access" })).toBeInTheDocument();
+});
+
+it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
+  const status: CloudflareSetupStatus = { ...off, connect: {
+    linked: true, state: "online", devices: [{ key: "paired-phone", send: false }],
+    invite: {
+      nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example",
+      candidate: candidate ? { key: "pending", code: "ABCD1234" } : undefined,
+    },
+  } };
+  const configure = vi.fn(async (request: CloudflareSetupRequest) => request.action === "connect-dismiss" ? off : status);
+  const api = { configureFederationCloudflare: configure } as DesktopApi;
+  const view = render(<ConnectSetup api={api} />);
+  await screen.findByRole("button", { name: "Cancel pairing" });
+  const prompt = candidate ? "Allow reading" : "Copy pairing link";
+  expect(screen.getByRole("button", { name: prompt })).toBeEnabled();
+  view.rerender(<ConnectSetup api={api} enabled={false} />);
+  expect(screen.queryByRole("button", { name: prompt })).toBeNull();
+  expect(screen.queryByText("ABCD1234")).toBeNull();
+  expect(screen.queryByTitle("Pair this computer with PwrAgent on iPhone")).toBeNull();
+  expect(screen.getByRole("button", { name: /Revoke/ })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel pairing" }));
+  await waitFor(() => expect(configure).toHaveBeenCalledWith({ action: "connect-dismiss" }));
+});
+
+it("retains the cleanup instructions after unlinking a legacy tunnel without offering new pairing", async () => {
+  let state: CloudflareSetupStatus = { ...off, connect: { linked: true, state: "failed" } };
+  const detail = "Remove the unused DNS record for old.example.com and tunnel pwragent-old in Cloudflare.";
+  const configure = async ({ action }: CloudflareSetupRequest) => {
+    if (action === "connect-unlink") state = { ...off, connect: { linked: false, state: "off", detail } };
+    return state;
+  };
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled={false} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Unlink this computer" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop and unlink" }));
+  await screen.findByText(detail);
+  expect(screen.queryByRole("button", { name: "Use protected gateway" })).toBeNull();
 });

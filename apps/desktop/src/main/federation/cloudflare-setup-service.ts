@@ -1,4 +1,4 @@
-import { randomBytes, X509Certificate } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import type {
   CloudflareSecurityCheck,
   CloudflareSetupStatus,
@@ -24,6 +24,7 @@ import {
   type AccessApplication,
   type CloudflareGate,
 } from "./cloudflare-api";
+import { DNS_PUBLICATION_DELAY_MS, isUnresolvedHost, pendingDnsCheck, unresolvedHostMessage } from "./cloudflare-dns";
 import { createCloudflareCa, issueCloudflareClient, type CloudflareCertificate } from "./cloudflare-certificates";
 import { normalizeCloudflareTeamDomain } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
@@ -81,6 +82,8 @@ export type CloudflareSetupState = {
   tunnelId?: string;
   tunnelToken?: string;
   dnsId?: string;
+  /** Earliest allowed hostname lookup in Unix milliseconds. Absent on older gateways. */
+  dnsCheckAfter?: number;
 };
 
 /** Cloudflare's service-token record. `client_secret` is returned only once. */
@@ -167,21 +170,78 @@ function sessionLengthCheck(sessionDuration: string | undefined): CloudflareSecu
   };
 }
 
+type ActiveZone = {
+  id: string;
+  name: string;
+  status: string;
+  account: { id: string; name?: string };
+};
+
+// Compare what the operator reviewed without sending resource IDs or
+// credential material to the wizard. A partial setup can advance in another
+// window even if its hostname and Access team stay the same.
+function gatewayReviewKey(
+  scope: { accountId: string; zoneId: string },
+  hostname: string,
+  emails: string[],
+  state?: CloudflareSetupState,
+) {
+  return createHash("sha256").update(JSON.stringify([
+    scope.accountId, scope.zoneId, hostname, emails.toSorted(),
+    state && [
+      state.name, state.verifier.id, state.applicationId, state.identityPolicyId, state.policyId,
+      state.tunnelId, state.dnsId, cloudflareEmails(state.emails).sort(),
+    ],
+  ])).digest("hex");
+}
+
 export class CloudflareSetupService {
+  private pending?: { api: CloudflareApi; gate: CloudflareGate; zones: Map<string, ActiveZone> };
   private api?: CloudflareApi;
   private scope?: { accountId: string; zoneId: string; zoneName: string };
+  private accountName?: string;
   private suggestedHostname?: string;
   private checks?: CloudflareSecurityCheck[];
   private checkedAt?: string;
+  private verifiedChecks?: CloudflareSecurityCheck[];
+  private liveRecheckRequired = false;
+  // The wait protects DNS across processes. The obligation to run the
+  // first live checks belongs to this setup session, across Settings mounts.
+  private pendingAdmission?: { dnsId: string; deadline: number };
   constructor(private readonly deps: CloudflareSetupDependencies) {}
 
+  // Changing the administration grant or editing a policy invalidates a pass.
+  // Neither proves that a previously observed failure has been repaired.
+  private invalidateChecks() {
+    this.verifiedChecks = undefined;
+    if (this.checks?.some(check => !check.passed)) return;
+    this.checks = undefined;
+    this.checkedAt = undefined;
+  }
+
+  private currentChecks() {
+    if (!this.liveRecheckRequired || this.checks?.some(check => !check.passed)) return this.checks;
+    return [...(this.checks ?? []), {
+      label: "Live endpoint validation", passed: false,
+      detail: "Check the gateway again to confirm HTTPS and WebSocket access before pairing.",
+    }];
+  }
+
   async status(): Promise<CloudflareSetupStatus> {
+    if (this.api?.authorizationRejected) this.disconnect();
     const state = await this.deps.load();
+    const dnsCheckAfter = pendingDnsCheck(state);
+    if (dnsCheckAfter && state?.dnsId) this.pendingAdmission = { dnsId: state.dnsId, deadline: dnsCheckAfter };
+    const pending = this.pendingAdmission;
     return {
       connected: Boolean(this.api),
+      zones: this.pending && Array.from(this.pending.zones, ([key, zone]) => ({
+        key, name: zone.name, account: zone.account.name || "Unnamed account",
+      })),
       gate: state ? cloudflareSetupGate(state) : undefined,
       accessVerification: state && cloudflareSetupGate(state) === "oauth"
         ? { missing: missingAccessVerification(state) } : undefined,
+      accountName: this.accountName,
       accountId: state?.accountId ?? this.scope?.accountId,
       zoneId: state?.zoneId ?? this.scope?.zoneId,
       zoneName: state?.zoneName ?? this.scope?.zoneName,
@@ -192,41 +252,100 @@ export class CloudflareSetupService {
       applicationId: state?.applicationId,
       certificateId: state?.certificateId,
       phase: state ? state.dnsId ? "Published" : "Setup incomplete — resume creation" : undefined,
+      dnsCheckAfter,
+      dnsValidationDue: !dnsCheckAfter && pending && this.api && this.deps.gatewayEnabled?.() !== false
+        && pending.dnsId === state?.dnsId && pending.deadline === state.dnsCheckAfter ? pending.deadline : undefined,
       connectorRunning: this.deps.connectorRunning(),
       connectorInstalled: await this.deps.connectorInstalled(),
       clients: state?.clients.map(({ id, label, expiresAt, revoked }) => ({ id, label, expiresAt, revoked })) ?? [],
       emails: state?.emails,
       resources: state ? cloudflareSetupResources(state) : undefined,
-      checks: this.checks,
+      checks: this.currentChecks(),
+      admissionVerified: !!this.checks && this.verifiedChecks === this.checks,
       checkedAt: this.checkedAt,
     };
   }
 
-  async connect(token: string, accountId: string, zoneId: string, gate: CloudflareGate = "service-token"): Promise<void> {
+  async connect(
+    token: string, accountId: string, zoneId: string, gate: CloudflareGate = "service-token", signal?: AbortSignal,
+  ): Promise<void> {
     this.disconnect();
-    cloudflareScopeId(accountId); cloudflareScopeId(zoneId);
+    try {
+      await this.discover(token, accountId, zoneId, gate, signal);
+      signal?.throwIfAborted();
+    } catch (error) {
+      this.disconnect();
+      if (signal?.aborted) throw new Error("Cloudflare sign-in was cancelled.");
+      throw error;
+    }
+  }
+
+  private async discover(token: string, accountId: string, zoneId: string, gate: CloudflareGate, signal?: AbortSignal) {
     if (typeof token !== "string" || token.length < 20 || token.length > 4096 || /\s/.test(token)) throw new Error("Enter a Cloudflare API token.");
-    const api = this.deps.api?.(token) ?? new CloudflareApi(token);
-    const zone = await api.request<{ name: string; status: string; account: { id: string } }>(`/zones/${zoneId}`);
-    if (zone.account.id !== accountId || zone.status !== "active") throw new Error("The zone must be active and belong to the selected account.");
+    const api = this.deps.api?.(token) ?? new CloudflareApi(token, fetch, signal);
+    const state = await this.deps.load();
+    if (accountId || zoneId || state) {
+      // Never rediscover a different target when resuming a setup.
+      return this.attach(api, accountId || state?.accountId, zoneId || state?.zoneId, gate);
+    }
+    const zones = await api.list<ActiveZone>("/zones?status=active");
+    const choices = new Map<string, ActiveZone>();
+    for (const zone of zones) {
+      if (zone.status !== "active") continue;
+      cloudflareScopeId(zone.id);
+      cloudflareScopeId(zone.account?.id);
+      choices.set(randomBytes(16).toString("hex"), zone);
+    }
+    if (!choices.size) throw new Error("No active domains found. Give PwrAgent Zone Read access to an active Cloudflare domain.");
+    this.pending = { api, gate, zones: choices };
+    if (choices.size === 1) await this.selectZone(choices.keys().next().value!);
+  }
+
+  async selectZone(key: string): Promise<void> {
+    const pending = this.pending;
+    const zone = pending?.zones.get(key);
+    if (!pending || !zone) throw new Error("Choose a domain from the current Cloudflare authorization.");
+    this.pending = undefined;
+    await this.attach(pending.api, zone.account.id, zone.id, pending.gate, zone.name);
+  }
+
+  private async activeZone(api: CloudflareApi, accountId: string, zoneId: string, expectedName?: string) {
+    const zone = await api.request<ActiveZone>(`/zones/${zoneId}`);
+    if (zone.id !== zoneId || zone.account.id !== accountId || zone.status !== "active" || (expectedName && expectedName !== zone.name)) {
+      throw new Error("The domain must be active and belong to the selected account.");
+    }
+    return zone;
+  }
+
+  private async attach(api: CloudflareApi, account: unknown, id: unknown, gate: CloudflareGate, expectedName?: string): Promise<void> {
+    const accountId = cloudflareScopeId(account);
+    const zoneId = cloudflareScopeId(id);
+    const zone = await this.activeZone(api, accountId, zoneId, expectedName);
     const state = await this.deps.load();
     if (state && (state.accountId !== accountId || state.zoneId !== zoneId)) throw new Error("This profile already manages a tunnel in a different account or zone.");
     // Probe the permission this gate will actually use. Listing certificates
     // for every gate made a token scoped for service tokens — the default —
     // fail here with a plan hint about mTLS it never needed.
     const credentialPath = (state ? cloudflareSetupGate(state) : gate) === "mtls" ? "certificates" : "service_tokens";
-    await api.list(`/accounts/${accountId}/access/apps`);
+    const apps = await this.allApplications({ accountId, zoneId }, api);
     await api.list(`/accounts/${accountId}/access/${credentialPath}`);
     await api.list(`/accounts/${accountId}/cfd_tunnel?is_deleted=false`);
     this.api = api;
+    this.accountName = zone.account.name;
     this.scope = { accountId, zoneId, zoneName: zone.name };
     // Only a setup still to be created needs a name; a failed lookup just
     // leaves the field to the operator.
-    this.suggestedHostname = state ? undefined : await this.freeHostname().catch(() => undefined);
+    this.suggestedHostname = state ? undefined : await this.freeHostname(apps).catch(error => {
+      if (api.authorizationRejected) throw error;
+      return undefined;
+    });
   }
 
   disconnect(): void {
-    this.api = undefined; this.scope = undefined; this.checks = undefined; this.checkedAt = undefined; this.suggestedHostname = undefined;
+    this.pending = undefined;
+    this.accountName = undefined;
+    this.api = undefined; this.scope = undefined; this.suggestedHostname = undefined;
+    this.invalidateChecks();
   }
   private apiClient(): CloudflareApi {
     if (!this.api) throw new Error("Connect a Cloudflare API token to audit or manage this tunnel.");
@@ -282,8 +401,7 @@ export class CloudflareSetupService {
     return (await this.allApplications(target)).filter((app) => applicationCoversHostname(app, target.hostname));
   }
 
-  private async allApplications(scope: { accountId: string; zoneId: string }): Promise<AccessApplication[]> {
-    const api = this.apiClient();
+  private async allApplications(scope: { accountId: string; zoneId: string }, api = this.apiClient()): Promise<AccessApplication[]> {
     const [account, zone] = await Promise.all([
       api.list<AccessApplication>(`/accounts/${scope.accountId}/access/apps`),
       api.list<AccessApplication>(`/zones/${scope.zoneId}/access/apps`),
@@ -315,10 +433,10 @@ export class CloudflareSetupService {
    * `federation-2.<zone>` and so on. Another profile's endpoint in the same
    * account commonly holds the first one.
    */
-  private async freeHostname(): Promise<string | undefined> {
+  private async freeHostname(knownApps?: AccessApplication[]): Promise<string | undefined> {
     const scope = this.scope;
     if (!scope) return undefined;
-    const apps = await this.allApplications(scope);
+    const apps = knownApps ?? await this.allApplications(scope);
     for (let index = 1; index <= 5; index++) {
       const hostname = `${index === 1 ? "federation" : `federation-${index}`}.${scope.zoneName}`;
       if (apps.some((app) => applicationCoversHostname(app, hostname))) continue;
@@ -328,22 +446,118 @@ export class CloudflareSetupService {
     return undefined;
   }
 
+  private requireGatewayEnabled() {
+    if (this.deps.gatewayEnabled?.() === false) throw new Error("Cloudflare Access is disabled. Enable the gateway to continue.");
+  }
+
+  requirePhonePairingAllowed() {
+    this.requireGatewayEnabled();
+    if (this.currentChecks()?.some(check => !check.passed)) throw new Error("Gateway checks failed. Check the gateway before pairing.");
+  }
+
+  private async teamDomain(accountId: string) {
+    const org = await this.apiClient().request<{ auth_domain?: string }>(`/accounts/${accountId}/access/organizations`);
+    return normalizeCloudflareTeamDomain(org.auth_domain);
+  }
+
+  private async confirmTeamDomain(accountId: string, saved?: string, reviewed?: string) {
+    const live = await this.teamDomain(accountId);
+    if (!live) throw new Error("Set up your Cloudflare Zero Trust organization before creating a gateway.");
+    if (saved && saved !== live) {
+      throw new Error("The Access team domain changed. Restore the saved team domain or remove the unfinished gateway and start over.");
+    }
+    if (reviewed !== undefined && reviewed !== live) {
+      throw new Error("The Access team domain changed. Review the gateway again before creating it.");
+    }
+    return live;
+  }
+
+  /** A preview only. Provision repeats the conflict checks against current data. */
+  async planGateway(hostname: string, emails: string[]): Promise<NonNullable<CloudflareSetupStatus["gatewayPlan"]>> {
+    const api = this.apiClient();
+    const scope = this.scope;
+    const state = await this.deps.load();
+    if (!scope || state && (state.dnsId || state.gate !== "oauth" || state.accountId !== scope.accountId
+      || state.zoneId !== scope.zoneId || state.hostname !== hostname)) {
+      throw new Error("The saved gateway changed. Reopen setup to review it.");
+    }
+    hostname = cloudflareHostname(hostname, scope.zoneName);
+    const allowed = cloudflareEmails(state ? state.emails : emails);
+    await this.activeZone(api, scope.accountId, scope.zoneId, scope.zoneName);
+    const conflict = await this.hostnameConflict({ ...scope, hostname }, state);
+    if (conflict) throw new Error(conflict);
+    const teamDomain = await this.confirmTeamDomain(scope.accountId, state?.teamDomain);
+    if (!await this.deps.connectorInstalled()) throw new Error("Install cloudflared and check again.");
+    return {
+      hostname, emails: allowed, teamDomain,
+      reviewKey: gatewayReviewKey(scope, hostname, allowed, state),
+      resources: [
+        (state ? "Reuse" : "Create") + " the service token for gateway checks",
+        (state?.applicationId ? "Reuse" : "Create") + " the Access application for the entire hostname",
+        (state?.identityPolicyId ? "Reuse" : "Create") + " the sign-in policy for the allowed emails",
+        (state?.policyId ? "Reuse" : "Create") + " the policy for the validation token",
+        (state?.tunnelId ? "Reuse" : "Create") + " the tunnel to this computer",
+        "Publish the proxied DNS record (CNAME) only after the policy audit passes",
+      ],
+    };
+  }
+
+  // Check before the renderer changes the listener, and again in provision
+  // under the IPC operation lock. The zone can change after review.
+  async checkGatewayReview(hostname: string, emails: string[], reviewKey: string) {
+    const state = await this.deps.load();
+    if (!this.scope || state?.dnsId || (state && (state.gate !== "oauth" || state.hostname !== hostname
+      || state.accountId !== this.scope.accountId || state.zoneId !== this.scope.zoneId))
+      || reviewKey !== gatewayReviewKey(this.scope, hostname, cloudflareEmails(emails), state)) {
+      throw new Error("The gateway or sign-in list changed. Review the changes again before creating it.");
+    }
+    await this.activeZone(this.apiClient(), this.scope.accountId, this.scope.zoneId, this.scope.zoneName);
+    return state;
+  }
+
   async provision(
     hostname: string,
     listenPort: number,
     gate: CloudflareGate = "service-token",
     emails?: string[],
+    progress?: (step: string) => void,
+    reviewedTeamDomain?: string,
+    reviewKey?: string,
   ): Promise<void> {
     const api = this.apiClient();
     if (!this.scope) throw new Error("Connect Cloudflare first.");
     hostname = cloudflareHostname(hostname, this.scope.zoneName);
     this.deps.verifyListener(listenPort);
     if (!await this.deps.connectorInstalled()) throw new Error("Install cloudflared before creating the endpoint.");
-    this.checks = undefined;
-    let state = await this.deps.load();
+    let state: CloudflareSetupState | undefined;
+    if (reviewedTeamDomain !== undefined || reviewKey !== undefined) {
+      if (gate !== "oauth" || !reviewedTeamDomain || !reviewKey || !emails) {
+        throw new Error("Review the gateway again before creating it.");
+      }
+      state = await this.checkGatewayReview(hostname, emails, reviewKey);
+    } else {
+      state = await this.deps.load();
+    }
+    if (state && (state.accountId !== this.scope.accountId || state.zoneId !== this.scope.zoneId)) {
+      throw new Error("The gateway account changed. Reconnect Cloudflare.");
+    }
     if (state && state.hostname !== hostname) {
       throw new Error(`This profile's endpoint is ${state.hostname}. Resume it, or start over to use ${hostname}.`);
     }
+    // The gate decides the policy selector and the credential type, so a resumed
+    // setup keeps the one it was created with rather than half-migrating.
+    if (state && cloudflareSetupGate(state) !== gate) {
+      throw new Error("This profile's endpoint already uses a different admission gate. Disconnect and recreate it to change gates.");
+    }
+    // A saved issuer is a trust decision. Never switch teams on resume.
+    let issuer: string | undefined;
+    if (gate === "oauth" && !state?.dnsId) {
+      this.requireGatewayEnabled();
+      // Guided creation already checked the active zone in checkGatewayReview.
+      if (!reviewKey) await this.activeZone(api, this.scope.accountId, this.scope.zoneId, this.scope.zoneName);
+      issuer = await this.confirmTeamDomain(this.scope.accountId, state?.teamDomain, reviewedTeamDomain);
+    }
+    this.invalidateChecks();
     if (state && state.listenPort !== listenPort) {
       // The listener moved since the tunnel was pointed at it — usually because
       // the first port belonged to another process. Follow it: the ingress below
@@ -351,23 +565,21 @@ export class CloudflareSetupService {
       state.listenPort = listenPort;
       await this.deps.save(state);
     }
-    // The gate decides the policy selector and the credential type, so a resumed
-    // setup keeps the one it was created with rather than half-migrating.
-    if (state && cloudflareSetupGate(state) !== gate) {
-      throw new Error("This profile's endpoint already uses a different admission gate. Disconnect and recreate it to change gates.");
-    }
     // Before anything is minted: a name that is already taken must fail with
     // nothing to clean up, not after a validator token exists.
+    progress?.("Checking hostname availability");
     const conflict = await this.hostnameConflict({ ...this.scope, hostname }, state);
     if (conflict) throw new Error(conflict);
     // Checked before the first external call: an empty or malformed allowlist
     // must not leave a minted validator token behind.
     const allowed = gate === "oauth" && !state ? cloudflareEmails(emails) : undefined;
     if (!state) {
+      progress?.("Creating the gateway credential");
       const base = {
         version: 1 as const, gate, ...this.scope, hostname, listenPort,
         name: `PwrAgent ${hostname} ${randomBytes(6).toString("hex")}`,
         ...(allowed ? { emails: allowed } : {}),
+        ...(issuer ? { teamDomain: issuer } : {}),
       };
       if (gate === "mtls") {
         const ca = await createCloudflareCa();
@@ -395,6 +607,7 @@ export class CloudflareSetupService {
       state.certificateId = result.id;
       await this.deps.save(state);
     }
+    progress?.("Protecting the whole hostname with Access");
     if (!state.applicationId) {
       // Empty policy list denies all access while the certificate rule is added.
       const result = await api.request<{ id: string; aud?: string }>(`${base}/access/apps`, "POST", {
@@ -413,15 +626,9 @@ export class CloudflareSetupService {
       }
       await this.deps.save(state);
     }
-    if (!state.teamDomain) {
-      const org = await api
-        .request<{ auth_domain?: string }>(`${base}/access/organizations`)
-        .catch(() => undefined);
-      const teamDomain = normalizeCloudflareTeamDomain(org?.auth_domain);
-      if (teamDomain) {
-        state.teamDomain = teamDomain;
-        await this.deps.save(state);
-      }
+    if (!state.teamDomain && issuer) {
+      state.teamDomain = issuer;
+      await this.deps.save(state);
     }
     if (cloudflareSetupGate(state) === "oauth" && !state.identityPolicyId) {
       if (!state.emails?.length) throw new Error("This setup has no sign-in allowlist. Recreate the protected endpoint.");
@@ -436,6 +643,7 @@ export class CloudflareSetupService {
       state.policyId = result.id;
       await this.deps.save(state);
     }
+    progress?.("Configuring the tunnel");
     if (!state.tunnelId) {
       const result = await api.request<{ id: string; token: string }>(`${base}/cfd_tunnel`, "POST", { name: state.name, config_src: "cloudflare" });
       state.tunnelId = result.id;
@@ -448,15 +656,23 @@ export class CloudflareSetupService {
     }
     this.deps.verifyListener(listenPort);
     await api.request(`${base}/cfd_tunnel/${state.tunnelId}/configurations`, "PUT", { config: { ingress: this.ingress(state) } });
-    const checks = await this.audit(false);
+    progress?.("Checking Access policies and tunnel configuration");
+    // The audit can backfill the audience and issuer. Publish from that same
+    // record so saving the DNS id cannot overwrite the verified metadata.
+    const checks = await this.auditState(state, false);
     if (checks.some((check) => !check.passed)) throw new Error("Cloudflare policy audit failed. DNS was not published; inspect the checks below.");
     if (!state.dnsId) {
+      if (gate === "oauth") this.requireGatewayEnabled();
+      progress?.("Publishing DNS");
       const result = await api.request<{ id: string }>(`/zones/${state.zoneId}/dns_records`, "POST", {
         type: "CNAME", name: hostname, content: `${state.tunnelId}.cfargotunnel.com`, proxied: true, ttl: 1,
       });
       state.dnsId = result.id;
+      state.dnsCheckAfter = Date.now() + DNS_PUBLICATION_DELAY_MS;
       await this.deps.save(state);
+      this.pendingAdmission = { dnsId: state.dnsId, deadline: state.dnsCheckAfter };
     }
+    progress?.("Starting the gateway");
     await this.deps.publishUrl(`wss://${hostname}`);
     if (this.deps.gatewayEnabled?.() !== false) await this.start();
   }
@@ -487,9 +703,12 @@ export class CloudflareSetupService {
   }
 
   async audit(requireDns = true): Promise<CloudflareSecurityCheck[]> {
-    const state = await this.state();
+    return this.auditState(await this.state(), requireDns);
+  }
+
+  private async auditState(state: CloudflareSetupState, requireDns: boolean): Promise<CloudflareSecurityCheck[]> {
     const api = this.apiClient();
-    this.checks = undefined;
+    this.invalidateChecks();
     const base = `/accounts/${state.accountId}`;
     // A service-token endpoint has no certificate authority, so requiring a
     // certificateId here would report every one of them as half-created.
@@ -500,7 +719,7 @@ export class CloudflareSetupService {
     }
     const gate = cloudflareSetupGate(state);
     // None of these reads depends on another, so they run together.
-    const [apps, app, policies, tunnel, credentials, dns] = await Promise.all([
+    const [apps, app, policies, tunnel, credentials, dns, teamDomain] = await Promise.all([
       this.applications(state),
       api.request<AccessApplication>(`${base}/access/apps/${state.applicationId}`),
       api.list<{ id: string }>(`${base}/access/apps/${state.applicationId}/policies`),
@@ -511,21 +730,18 @@ export class CloudflareSetupService {
       requireDns
         ? api.list<{ id: string; type: string; content: string; proxied: boolean }>(`/zones/${state.zoneId}/dns_records?name=${state.hostname}`)
         : Promise.resolve(undefined),
+      gate === "oauth" || !state.teamDomain
+        ? this.teamDomain(state.accountId).catch(() => undefined)
+        : state.teamDomain,
     ]);
     let metadataUpdated = false;
     if (typeof app.aud === "string" && app.aud.trim() && state.applicationAud !== app.aud.trim()) {
       state.applicationAud = app.aud.trim();
       metadataUpdated = true;
     }
-    if (!state.teamDomain) {
-      const org = await api
-        .request<{ auth_domain?: string }>(`${base}/access/organizations`)
-        .catch(() => undefined);
-      const teamDomain = normalizeCloudflareTeamDomain(org?.auth_domain);
-      if (teamDomain) {
-        state.teamDomain = teamDomain;
-        metadataUpdated = true;
-      }
+    if (!state.teamDomain && teamDomain) {
+      state.teamDomain = teamDomain;
+      metadataUpdated = true;
     }
     if (metadataUpdated) {
       await this.deps.save(state);
@@ -536,6 +752,13 @@ export class CloudflareSetupService {
     const checks: CloudflareSecurityCheck[] = [
       { label: "Dedicated Access application", passed: apps.length === 1 && apps[0].id === state.applicationId && isDedicatedApplication(app, state.hostname), detail: "Exact hostname, with no competing account or zone application." },
       ...(gate === "oauth" ? [
+        {
+          label: "Access assertion verification",
+          passed: Boolean(teamDomain && teamDomain === state.teamDomain && app.aud?.trim()),
+          detail: teamDomain && teamDomain !== state.teamDomain
+            ? "The Access team domain changed. Restore the saved team domain before using this gateway."
+            : "The gateway needs the Access organization domain and application audience. Check Access Organizations Read permission.",
+        },
         { label: "Managed OAuth sign-in", passed: isExpectedOAuthConfiguration(app.oauth_configuration), detail: "Clients are offered sign-in, and sign-in redirects are limited to 127.0.0.1 on the signing-in machine." },
         // Exactly two policies: anything else — a bypass, an Everyone rule, a
         // second allow list — is an alternative way in that this setup did not make.
@@ -567,6 +790,10 @@ export class CloudflareSetupService {
   }
 
   async validate(): Promise<void> {
+    if (pendingDnsCheck(await this.state())) throw new Error("Wait for DNS propagation before checking the gateway.");
+    // A failed attempt should show its evidence and wait for Check again.
+    this.pendingAdmission = undefined;
+    this.liveRecheckRequired = true;
     const checks = await this.audit();
     if (checks.some((check) => !check.passed)) return;
     const state = await this.state();
@@ -580,9 +807,21 @@ export class CloudflareSetupService {
     if (!credentials) throw new Error("This setup has no validator credential. Recreate the protected endpoint.");
     const probes = this.deps.verifyListener(state.listenPort);
     const gate = cloudflareSetupGate(state);
+    let verified = false;
     try {
-      checks.push(...await validateCloudflareBoundary({ endpoint: `https://${state.hostname}/`, credentials, probes, gate }));
+      const evidence = await validateCloudflareBoundary({ endpoint: `https://${state.hostname}/`, credentials, probes, gate });
+      // Receiving the edge responses also proves this computer resolved
+      // the address. A separate lookup could use a different resolver.
+      checks.push({ id: "dns", label: "DNS resolution", passed: true, detail: "The hostname resolved on this computer." }, ...evidence);
+      verified = evidence.every(check => check.passed)
+        && ["https-auth", "wss-auth", "https-anon", "wss-anon"].every(id => evidence.some(check => check.id === id));
     } catch (error) {
+      if (isUnresolvedHost(error)) {
+        checks.push({ id: "dns", label: "DNS resolution", passed: false, transient: true,
+          detail: unresolvedHostMessage(state.hostname) });
+        this.checkedAt = new Date().toISOString();
+        return;
+      }
       checks.push({ label: "Live endpoint validation", passed: false, detail: error instanceof Error ? error.message : "Endpoint validation failed." });
     }
     if (gate === "oauth" && this.deps.probeSignIn) {
@@ -590,10 +829,14 @@ export class CloudflareSetupService {
       // will actually be offered a way to sign in, which is the other half.
       try {
         const server = await this.deps.probeSignIn(`wss://${state.hostname}`);
-        checks.push({ label: "Sign-in discovery", passed: true, detail: `Clients are directed to sign in at ${server}.` });
+        checks.push({ id: "signin", label: "Sign-in discovery", passed: true, detail: `Clients are directed to sign in at ${server}.` });
       } catch (error) {
-        checks.push({ label: "Sign-in discovery", passed: false, detail: error instanceof Error ? error.message : "Sign-in metadata could not be read." });
+        checks.push({ id: "signin", label: "Sign-in discovery", passed: false, detail: error instanceof Error ? error.message : "Sign-in metadata could not be read." });
       }
+    }
+    if (verified && checks.every(check => check.passed)) {
+      this.verifiedChecks = checks;
+      this.liveRecheckRequired = false;
     }
     this.checkedAt = new Date().toISOString();
   }
@@ -624,11 +867,13 @@ export class CloudflareSetupService {
       try { await api.request(path, method, body); }
       catch (error) { if (!(error instanceof CloudflareApiError && error.status === 404)) throw error; }
     };
-    this.checks = undefined;
+    this.invalidateChecks();
     await this.deps.stopConnector();
     if (state.dnsId) {
       await gone(`/zones/${state.zoneId}/dns_records/${state.dnsId}`);
       state.dnsId = undefined;
+      state.dnsCheckAfter = undefined;
+      this.pendingAdmission = undefined;
       await this.deps.save(state);
     }
     if (state.tunnelId) {
@@ -666,6 +911,9 @@ export class CloudflareSetupService {
     }
     await this.deps.unpublishUrl?.(`wss://${state.hostname}`);
     await this.deps.clear();
+    this.liveRecheckRequired = false;
+    this.checks = undefined;
+    this.checkedAt = undefined;
     this.suggestedHostname = await this.freeHostname().catch(() => undefined);
     return state.hostname;
   }
@@ -723,7 +971,7 @@ export class CloudflareSetupService {
     // service-token secret exists nowhere else once Cloudflare has returned it.
     await this.deps.save(state);
     await this.updatePolicy(state);
-    this.checks = undefined;
+    this.invalidateChecks();
     return client;
   }
 
@@ -749,7 +997,7 @@ export class CloudflareSetupService {
       client.clientSecret = undefined;
     }
     await this.deps.save(state);
-    this.checks = undefined;
+    this.invalidateChecks();
     // Access checks a credential only when a connection opens, so a session
     // that is already open outlives everything above. Revoking the peer the
     // file enrolled is what closes it.
@@ -783,7 +1031,7 @@ export class CloudflareSetupService {
       cloudflareIdentityPolicy(allowed));
     state.emails = allowed;
     await this.deps.save(state);
-    this.checks = undefined;
+    this.invalidateChecks();
   }
 
   private async updatePolicy(state: CloudflareSetupState): Promise<void> {

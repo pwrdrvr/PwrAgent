@@ -621,15 +621,18 @@ function page(title: string, detail: string): string {
 const SIGN_IN_TIMED_OUT = "Cloudflare sign-in timed out waiting for the browser. Try again, and sign in with an email "
   + "the gateway allows; one-time PIN works with any address.";
 
-async function listenForCallback(previousRedirect: string | undefined) {
+export async function listenForCallback(previousRedirect: string | undefined, registration?: { port: number; state: string }) {
   let settle: ((value: { code: string; returnedState: string }) => void) | undefined;
   let fail: ((error: Error) => void) | undefined;
   // A cancel can arrive while registration is still in flight, before the
   // wait exists; remember it so the wait rejects as soon as it starts.
   let cancelled = false;
   const server = http.createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (request.method !== "GET" || url.pathname !== CALLBACK_PATH) {
+    const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
+    if (request.method !== "GET" || url?.pathname !== CALLBACK_PATH
+      || (registration && (request.headers.host !== `127.0.0.1:${port}`
+        || !request.url?.startsWith(CALLBACK_PATH + "?")
+        || url.searchParams.getAll("state").length !== 1 || url.searchParams.get("state") !== registration.state))) {
       response.writeHead(404).end();
       return;
     }
@@ -637,7 +640,20 @@ async function listenForCallback(previousRedirect: string | undefined) {
     const returnedState = url.searchParams.get("state") ?? "";
     const error = url.searchParams.get("error");
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-    if (code) {
+    if (registration) {
+      if (code && !error && url.searchParams.getAll("code").length === 1) {
+        response.end(page("Authorization received", "Return to PwrAgent to choose your domain."));
+        settle?.({ code, returnedState });
+      } else if (error === "invalid_scope") {
+        // A mismatched client registration can fail before consent. Never reflect the provider's description.
+        const detail = "Cloudflare rejected the permissions registered for this app. Use an API token instead.";
+        response.end(page("Cloudflare sign-in unavailable", detail));
+        fail?.(new Error(detail));
+      } else {
+        response.end(page("Authorization declined", "Return to PwrAgent to try again."));
+        fail?.(new Error("Cloudflare authorization was not granted."));
+      }
+    } else if (code) {
       response.end(page("Sign-in response received", "Return to PwrAgent to check the result. PwrAgent still needs to finish signing in and connect to your gateway."));
       settle?.({ code, returnedState });
     } else {
@@ -652,8 +668,9 @@ async function listenForCallback(previousRedirect: string | undefined) {
     server.listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });
   });
   try {
-    await bind(previousPort);
+    await bind(registration?.port ?? previousPort);
   } catch (error) {
+    if (registration) throw new Error("Cloudflare authorization needs an available loopback port. Close other sign-in windows and try again.", { cause: error });
     if (!previousPort) throw error;
     await bind(0);
   }
@@ -667,7 +684,7 @@ async function listenForCallback(previousRedirect: string | undefined) {
         reject(new CloudflareSignInCancelledError());
         return;
       }
-      expire = () => reject(new Error(SIGN_IN_TIMED_OUT));
+      expire = () => reject(new Error(registration ? "Cloudflare account authorization timed out." : SIGN_IN_TIMED_OUT));
       timer = setTimeout(expire, timeoutMs);
       settle = (value) => { clearTimeout(timer); resolve(value); };
       fail = (error) => { clearTimeout(timer); reject(error); };
