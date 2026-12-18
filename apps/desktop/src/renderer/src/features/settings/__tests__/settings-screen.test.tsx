@@ -4706,6 +4706,7 @@ describe("SettingsScreen", () => {
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={rollback} onClose={() => undefined} />);
     expect(screen.queryByText("Native IPC needs an owner on macOS or Linux.")).toBeNull();
+    expect(screen.getByTestId("codex-agent-tools-native-ipc-unsupported")).toHaveTextContent("Not supported on this owner");
     fireEvent.click(screen.getByRole("switch", { name: "Use native IPC for PwrAgent tools" }));
     await waitFor(() => expect(rollback.writeConfig).toHaveBeenCalledWith({
       experimental: { codexAgentToolsNativeIpc: false },

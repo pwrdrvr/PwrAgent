@@ -113,7 +113,12 @@ export function ExperimentalSettings(props: {
             lockedReason={!codexAgentToolsNativeIpc.supported && !codexAgentToolsNativeIpc.value
               ? "Native IPC needs an owner on macOS or Linux."
               : undefined}
-            actions={nativeIpcRestartPending ? (
+            actions={!codexAgentToolsNativeIpc.supported && codexAgentToolsNativeIpc.value ? (
+              // A hand-edited opt-in fails every new MCP thread on this owner.
+              <span className={settingsChipClassName("err")} data-testid="codex-agent-tools-native-ipc-unsupported">
+                Not supported on this owner
+              </span>
+            ) : nativeIpcRestartPending ? (
               <span className={settingsChipClassName("warn")} data-testid="codex-agent-tools-native-ipc-restart">
                 {codexAgentToolsNativeIpc.value ? "On after owner restart" : "Off after owner restart"}
               </span>
