@@ -111,7 +111,7 @@ export function journeyOwner(
       discover: () => collectFactoryLocalItems({
         listThreads: () => branches.map(({ threadId, worktreePath }) => ({
           source: "codex", id: threadId, title: threadId, titleSource: "explicit", threadStatus: "idle", updatedAt: 1,
-          projectKey: worktreePath,
+          projectKey: worktreePath, inbox: { inInbox: false },
           linkedDirectories: [{ id: threadId, path: projectKey.slice("directory:".length), label: threadId,
             worktreePath, gitBranch: threadId, kind: "worktree" }],
           gitWorkingState: { baseBranch: "main", baseTipCommit: base, baseAheadCommitCount: 1, dirtyFiles: 0,

@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
+import { deriveFactoryEvidence } from "@pwragent/owner-core/factory-evidence";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
@@ -88,12 +89,23 @@ it("checks both revisions, current decision authority and the separate opt-in be
       readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
       readLiveObservation: async gate => {
         const covers = gate.reviewedHeadOid === live.headOid && gate.publishedBaseOid === live.baseOid;
+        const requirements = mergeEvidence(headOid, live.baseOid!);
+        const evidence = deriveFactoryEvidence({
+          repositoryId: repository, pullRequest: {
+            number: publication.prNumber, url: publication.prUrl, title: live.title!, firstParty: true, lifecycle: "open", draft: false,
+          },
+          revision: { headOid, baseOid: live.baseOid! }, requiredChecks: requirements.requiredChecks,
+          checks: requirements.successfulChecks.map(name => ({
+            kind: "test", name, headOid, baseOid: live.baseOid, status: "current", source: "github",
+          })),
+          checkContextsComplete: true, checksTruncated: false, checkRollup: "SUCCESS", reviews: [], reviewCoverage: "complete",
+        });
         const risk = await assess({
           ...publication, caller: { backend: "codex", threadId }, policy, live: { ...live }, ready: true,
-          reviewedHeadOid: covers ? headOid : undefined, settledReviews: [],
+          reviewedHeadOid: covers ? headOid : undefined, settledReviews: [], evidence,
         });
         return {
-          ...mergeEvidence(headOid, live.baseOid!), lifecycle: "open", draft: false, headOid, checksHeadOid: headOid,
+          ...requirements, lifecycle: "open", draft: false, headOid, checksHeadOid: headOid,
           checksState: "passed", mergeableState: "clean", independentReviewCoversHead: covers, openReviewBlockers: 0,
           changedFiles: risk.changedFiles, assessment: risk.assessment,
           riskBand: risk.assessment.band, assessmentImpact: risk.decision?.answers.impact,
