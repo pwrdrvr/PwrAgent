@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { searchFederatedContent, type ContentSearchPeer } from "../federation/federated-content-search-service";
+import { localModel } from "./helpers/semantic-search-model";
 import { OwnerContentSearch } from "../thread-search/owner-content-search";
 import { ProviderTranscriptThreadSearchAdapter } from "../thread-search/thread-search-provider-adapters";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
@@ -101,7 +102,7 @@ describe("federated content search", () => {
   });
 
   it("forwards the complete search request and preserves remote truncation and content errors", async () => {
-    const request: ThreadSearchRequest = { query: "DKIM @example", contentMode: "required", limit: 1,
+    const request: ThreadSearchRequest = { query: "DKIM @example", contentMode: "required", semanticMode: "available", limit: 1,
       filters: { backend: "acp:grok", includeArchived: true, models: ["grok"], projectKeys: ["example"],
         directoryPaths: ["/example"], dateRange: { from: 1, to: 100 } } };
     const search = vi.fn(async () => ({ ...response(), truncated: true,
@@ -144,10 +145,11 @@ describe("federated content search", () => {
     const { dbPath, tempDir } = createTempStateDb("owner-content-search-");
     const db = StateDb.open(dbPath);
     try {
+      const model = localModel();
       const service = new ThreadSearchService(new ThreadSearchStore(db), async () => [
         { id: "audit", source: "acp:grok", title: "Audit example.com", titleSource: "explicit", linkedDirectories: [] },
       ], new ProviderTranscriptThreadSearchAdapter(async () => ({ backend: "acp:grok", threadId: "audit", fetchedAt: 1,
-        replay: { messages: [], entries: [], pagination: { supportsPagination: false, hasPreviousPage: false } } })));
+        replay: { messages: [], entries: [], pagination: { supportsPagination: false, hasPreviousPage: false } } })), () => model.service);
       const owner = new OwnerContentSearch(async (request, signal) => await service.search(request, signal));
       const { writes } = await measureSqliteWrites(async () => await owner.run(
         { searchId: "budget", request: { query: "DKIM" } }, { requesterInstanceId: "viewer" }));
@@ -157,9 +159,10 @@ describe("federated content search", () => {
         note: "First owner query with one known thread: one batched metadata commit including the FTS rowid key (~45 KB); 20 equivalent cold batches/day project ~0.907 MB/day per owner, unchanged repeats and idle add 0 MB/day. No transcript index." });
       const repeated = await measureSqliteWrites(async () => {
         for (let index = 0; index < 20; index += 1) {
-          await owner.run({ searchId: `repeat-${index}`, request: { query: "DKIM" } }, { requesterInstanceId: "viewer" });
+          await owner.run({ searchId: `repeat-${index}`, request: { query: "DKIM", semanticMode: "available" } }, { requesterInstanceId: "viewer" });
         }
       });
+      expect(model.embed).toHaveBeenCalledTimes(40);
       expectSqliteWriteBudget({ scenario: "owner-content-search-unchanged", writes: repeated.writes,
         note: "20 repeated owner searches with unchanged metadata: zero commits and 0 MB/day at 20 searches/day; transcript reads add no search persistence." });
     } finally {

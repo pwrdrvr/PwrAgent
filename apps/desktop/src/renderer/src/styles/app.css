@@ -16049,6 +16049,50 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
+.thread-search__semantic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: -8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.thread-search__semantic button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.thread-search__semantic button:disabled {
+  cursor: default;
+  color: var(--text-secondary);
+}
+
+.thread-search__semantic button > span {
+  display: grid;
+  width: 15px;
+  height: 15px;
+  place-items: center;
+  border: 1px solid var(--text-secondary);
+  border-radius: 4px;
+}
+
+.thread-search__semantic button:is(:hover, [aria-pressed="true"]) > span {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
 .thread-search__help {
   flex-shrink: 0;
   padding: 12px;

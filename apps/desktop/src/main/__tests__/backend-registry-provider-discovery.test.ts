@@ -13,6 +13,10 @@ import {
   discoverCodexBackendForTest,
 } from "./helpers/backend-registry-fixture";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { localModel } from "./helpers/semantic-search-model";
+import * as storage from "../storage/desktop-runtime-storage";
+import { ThreadSearchStore } from "../storage/thread-search-store";
+import { searchFederatedContent } from "../federation/federated-content-search-service";
 import * as backendRegistry from "../app-server/backend-registry";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import { CLAUDE_SETUP_INSTRUCTIONS, CLAUDE_SIGN_IN_REQUIRED, inspectClaudeInstallation } from "../claude/claude-executable";
@@ -2635,6 +2639,48 @@ describe("DesktopBackendRegistry", () => {
       expect.objectContaining({ id: "recovered-codex" }),
       expect.objectContaining({ id: "healthy-acp" }),
     ]));
+  });
+
+  it("ranks on the owning instance and excludes private workers across all search inventories", async () => {
+    const db = openInMemoryStateDb();
+    const store = vi.spyOn(storage, "createThreadSearchStorage").mockReturnValue(new ThreadSearchStore(db));
+    const codexClient = new MockBackendClient({
+      threads: ["sedan", "private sedan"].map((title) => ({
+        id: title, title, source: "codex", titleSource: "explicit", linkedDirectories: [],
+      })),
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(async () => {
+      store.mockRestore();
+      await registry.close();
+      db.close();
+    });
+    vi.spyOn(registry, "isPrivateDirectorWorker").mockImplementation((_, id) => id === "private sedan");
+    const owner = localModel();
+    const agent = localModel();
+    registry.setThreadSearchEmbeddings(owner.service, agent.service);
+    for (const callerReason of ["thread-search", "agent-thread-inspection-search"] as const) {
+      const inventory = await registry.listThreads({ backend: "codex", callerReason });
+      expect(inventory.map((thread) => thread.id)).toEqual(["sedan"]);
+    }
+    const result = await searchFederatedContent({
+      request: { filters: { backend: "codex" }, query: "automobile", semanticMode: "available", contentMode: "metadata" },
+      local: async () => { throw new Error("Viewer offline"); },
+      peers: [{
+        instanceId: "owner", label: "Owner",
+        backend: {
+          searchThreadContent: async (request) => await registry.ownerContentSearch.run(request, { requesterInstanceId: "viewer" }),
+          cancelThreadContentSearch: async () => {},
+        },
+      }],
+    });
+    expect(result.results).toMatchObject([{
+      threadId: "sedan", matchReasons: [{ kind: "semantic_match" }],
+      federation: { ref: { target: { scope: "remote", instanceId: "owner" } } },
+    }]);
+    expect(JSON.stringify(owner.embed.mock.calls)).not.toContain("private sedan");
+    expect(agent.embed).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).not.toContain("vectors");
   });
 
   it("serves durable startup threads before provider refresh completes", async () => {

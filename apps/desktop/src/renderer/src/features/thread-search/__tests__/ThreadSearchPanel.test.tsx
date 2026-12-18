@@ -62,6 +62,22 @@ function resultTitles(): string[] {
     .map((title) => title.textContent ?? "");
 }
 
+it("opts in to semantic search only for explicit searches in this panel", async () => {
+  const searchThreads = vi.fn(async () => searchResponse([searchResult({ threadId: "one" })]));
+  const state = createThreadSearchPanelState();
+  render(<ThreadSearchPanel state={state} desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+  const toggle = screen.getByRole("button", { name: "Semantic search" });
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(toggle);
+  await runSearch();
+  expect(searchThreads).toHaveBeenLastCalledWith(expect.objectContaining({
+    semanticMode: "available", filters: { includeArchived: false },
+  }), expect.any(Function));
+  act(() => state.requestSearch("outside"));
+  await waitFor(() => expect(searchThreads).toHaveBeenCalledTimes(2));
+  expect(searchThreads).toHaveBeenLastCalledWith(expect.not.objectContaining({ semanticMode: "available" }), expect.any(Function));
+});
+
 describe("ThreadSearchPanel result times", () => {
   afterEach(() => {
     vi.useRealTimers();

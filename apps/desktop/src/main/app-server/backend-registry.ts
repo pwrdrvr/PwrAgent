@@ -624,6 +624,7 @@ import type { CodexAppServerGenerationPromotion } from "../codex-app-server/app-
 import { codexVersionFromUserAgent } from "../codex-app-server/protocol-compatibility";
 import { ProviderTranscriptThreadSearchAdapter } from "../thread-search/thread-search-provider-adapters";
 import { OwnerContentSearch } from "../thread-search/owner-content-search";
+import type { EmbeddingService } from "@pwragent/owner-core/embeddings";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
 import {
   handleAutomationInspectionDynamicToolCall,
@@ -3798,6 +3799,17 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private searchEmbeddings?: EmbeddingService;
+
+  setThreadSearchEmbeddings(owner: EmbeddingService, agent: EmbeddingService): void {
+    this.searchEmbeddings = owner;
+    this.threadInspectionTools.searchEmbeddings = agent;
+  }
+
+  getThreadSearchEmbeddings(): EmbeddingService | undefined {
+    return this.searchEmbeddings;
+  }
+
   setEmbeddingAgentTool(
     read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
   ): void {
@@ -5285,7 +5297,15 @@ export class DesktopBackendRegistry {
   }
 
   listThreads(params: RegistryThreadListParams = {}): Promise<AppServerThreadSummary[]> {
-    return this.readThreadInventory(params);
+    const inventory = this.readThreadInventory(params);
+    if (params.callerReason === "thread-search" || params.callerReason === "agent-thread-inspection-search") {
+      return inventory.then((threads) => this.visibleSearchThreads(threads));
+    }
+    return inventory;
+  }
+
+  private visibleSearchThreads(threads: AppServerThreadSummary[]): AppServerThreadSummary[] {
+    return threads.filter((thread) => !this.isPrivateDirectorWorker(thread.source, thread.id));
   }
 
   private listThreadsForResolution(params: RegistryThreadListParams, lookupThreadId?: string): Promise<AppServerThreadSummary[]> {
@@ -28698,8 +28718,9 @@ export class DesktopBackendRegistry {
     if (!this.ownerThreadSearchService) {
       this.ownerThreadSearchService = new ThreadSearchService(
         createThreadSearchStorage(),
-        async (params) => await this.listThreadSearchCandidates(params),
+        async (params) => this.visibleSearchThreads(await this.listThreadSearchCandidates(params)),
         new ProviderTranscriptThreadSearchAdapter(async (params) => await this.readThreadForContentSearch(params)),
+        () => this.searchEmbeddings,
       );
     }
     return await this.ownerThreadSearchService.search(request, signal);

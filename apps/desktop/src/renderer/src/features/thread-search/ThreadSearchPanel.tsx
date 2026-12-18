@@ -42,7 +42,7 @@ import { useThreadProviderLabel } from "../../lib/thread-provider-label";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { ProjectSearchInput } from "./ProjectSearchInput";
 import { mergeAgentMatches, mergePrNumberMatches } from "./thread-match";
-import { BranchIcon, FolderIcon, PopoutIcon, SearchIcon, WorktreeIcon } from "../../icons";
+import { BranchIcon, CheckIcon, FolderIcon, PopoutIcon, SearchIcon, WorktreeIcon } from "../../icons";
 
 /** Result order: the search's own ranking, or the latest activity first. */
 export type ThreadSearchSort = "relevance" | "latest";
@@ -578,6 +578,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   // typed query, so a keystroke renders the form and nothing else here.
   const response = useSyncExternalStore(store.subscribe, () => store.getSnapshot().response);
   const sort = useSyncExternalStore(store.subscribe, () => store.getSnapshot().sort);
+  const [semantic, setSemantic] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const helpId = useId();
   // A search asked for before the panel mounted starts in its first effect;
@@ -674,7 +675,8 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     next.focus();
   };
 
-  const runSearch = async (): Promise<void> => {
+  const runSearch = async (useSemantic = false): Promise<void> => {
+    setSemantic(useSemantic);
     const trimmed = store.getSnapshot().query.trim();
     if (!trimmed || !props.desktopApi?.searchThreads) {
       store.settleSearchRequest();
@@ -696,6 +698,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     try {
       accept(await props.desktopApi.searchThreads({
         contentMode: "available",
+        ...(useSemantic ? { semanticMode: "available" as const } : {}),
         filters: { includeArchived: false },
         limit: 25,
         query: trimmed,
@@ -791,15 +794,29 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
           helpId={helpId}
           onSubmit={(event) => {
             event.preventDefault();
-            void runSearch();
+            void runSearch(semantic);
           }}
           onCancel={cancel}
           onToggleHelp={() => setHelpOpen((open) => !open)}
         />
 
+        <div className="thread-search__semantic">
+          <button
+            type="button"
+            aria-pressed={semantic}
+            disabled={loading || searchUnavailable}
+            onClick={() => setSemantic(!semantic)}
+          >
+            <span aria-hidden>{semantic ? <CheckIcon size={13} /> : null}</span>
+            Semantic search
+          </button>
+          <span>Compare recent threads using each instance’s local model.</span>
+        </div>
+
         {helpOpen ? (
           <div id={helpId} className="thread-search__help" role="region" aria-label="Search syntax">
             <strong>Search tips</strong>
+            <p>Semantic search adds related results from up to 50 threads per instance. Each local model compares titles, summaries and the last two messages for this search only. Keywords still work without a model.</p>
             <p>Type <code>@</code> or <code>in:@</code> to choose a project. Use ↑ / ↓ to browse and Enter or Tab to select. Add another mention to search multiple projects.</p>
             <p>Search titles, message content, branches, PR numbers (like #779), or Agent names. Use <code>"ad hoc"</code> to search a phrase.</p>
             <p><code>build @disk</code> or <code>build in:@disk</code> searches projects whose names start with “disk”. Names are case-insensitive.</p>

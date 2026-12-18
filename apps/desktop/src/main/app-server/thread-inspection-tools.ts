@@ -89,6 +89,7 @@ import { getDesktopMessagingStore } from "../messaging/desktop-messaging-store";
 import { toMessagingThreadBindingSummary } from "../messaging/messaging-bindings-snapshot";
 import { createThreadSearchStorage, type MessagingStoreLike } from "../storage/desktop-runtime-storage";
 import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
+import type { EmbeddingService } from "@pwragent/owner-core/embeddings";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import { readRecord } from "./backend-registry-notification-values";
@@ -3443,6 +3444,8 @@ export class ThreadInspectionTools {
     }
   }
 
+  searchEmbeddings?: EmbeddingService;
+
   private getThreadInspectionSearchService(): ThreadSearchService | null {
     if (this.threadInspectionSearchService !== undefined) {
       return this.threadInspectionSearchService;
@@ -3459,6 +3462,7 @@ export class ThreadInspectionTools {
       new ProviderTranscriptThreadSearchAdapter(
         registryTranscriptReader(async (request) => await this.host().readThread(request)),
       ),
+      () => this.searchEmbeddings,
     );
     return this.threadInspectionSearchService;
   }
