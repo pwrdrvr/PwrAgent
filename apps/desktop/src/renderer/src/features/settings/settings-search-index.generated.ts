@@ -270,6 +270,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"API token","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect","description":"Not saved to disk."},
   {"kind":"field","label":"Account ID","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect"},
   {"kind":"field","label":"Client name","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect","description":"Shown in this list and in Federation."},
+  {"kind":"field","label":"Cloudflare Access for this gateway","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect"},
   {"kind":"field","label":"Invite expires after","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect","description":"The client must open the file within this window."},
   {"kind":"field","label":"Public hostname","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect"},
   {"kind":"field","label":"Transfer password","section":"federation","sectionSlug":"connect","sectionTitle":"PwrAgent Connect","description":"At least 12 characters. Send it separately from the file."},

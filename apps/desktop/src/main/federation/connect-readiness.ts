@@ -57,22 +57,21 @@ const gateNames: Record<CloudflareFederationGate, string> = {
 export function connectReadinessDetail(readiness: ConnectGatewayReadiness): string {
   switch (readiness.kind) {
     case "no-gateway":
-      return "This computer has no Cloudflare Access gateway. Set one up under Cloudflare Access with Sign in with an identity, then choose Use protected gateway.";
+      return "This computer has no Cloudflare Access gateway. Choose Set up PwrAgent Connect, then Pair iPhone.";
     case "not-sign-in":
       return `This gateway admits clients with ${gateNames[readiness.gate]}. iPhone pairing needs a gateway that uses Sign in with an identity. Computers already connected through this gateway are not affected.`;
     case "unpublished":
-      return "The sign-in gateway was not finished. Resume endpoint creation in step 4 under Cloudflare Access, then choose Use protected gateway.";
+      return "The sign-in gateway was not finished. Choose Resume setup, then Pair iPhone.";
     case "validator":
       return (readiness.revoked
         ? "This gateway’s validator service token was revoked"
         : "This gateway’s validator service token is missing from saved settings")
         + ", so PwrAgent cannot confirm that Cloudflare protects the iPhone route. Its secret cannot be recovered."
-        + " Replacing it means removing and recreating the endpoint under Cloudflare Access; computers that use this gateway then need new setup files.";
+        + " Replacing it means removing and recreating the endpoint under Cloudflare Access; computers that use this gateway then need to pair again.";
     case "verification-metadata":
       return `The saved gateway is missing the ${readiness.missing.map(field => fieldNames[field]).join(" and ")}. `
-        + "The tunnel and computer federation keep working without them; iPhone pairing needs them to check each phone’s Cloudflare sign-in. "
-        + "Choose Repair and pair iPhone: it signs in to Cloudflare only if this computer is not, reads the values back and checks Connect. "
-        + "Nothing in Cloudflare changes and nothing is re-paired.";
+        + "The tunnel and computer federation keep working. "
+        + "Choose Repair and pair iPhone to sign in through your browser if needed and read these values. Nothing in Cloudflare changes and nothing is re-paired.";
     case "access-changed":
       return "The Access application changed. Unlink your phones and pair again.";
     case "legacy-link":
@@ -95,7 +94,7 @@ export const connectCompatibilityDetail = "A paired iPhone signed in through Clo
 
 /** The repair for a team-domain read the last audit could not complete; it names no value. */
 export const teamDomainReadRepair: Record<AccessTeamDomainReadFailure, string> = {
-  refused: "Cloudflare refused to read the Access organization. Sign in with Cloudflare in step 2, which grants that read,"
+  refused: "Cloudflare refused to read the Access organization. Sign in with Cloudflare to grant that read,"
     + " or add Access: Organizations, Identity Providers, and Groups Read to the account token, then audit again.",
   "no-organization": "This Cloudflare account has no Zero Trust organization, so it has no Access team domain. Create one in Cloudflare Zero Trust, then audit again.",
   unavailable: "Cloudflare did not return the Access organization. This is usually temporary; audit again.",
@@ -117,6 +116,6 @@ export function phoneVerificationMessage(
         : "Run the audit again; if this repeats, check that the token can read Access applications.");
   }
   return before.length
-    ? `Saved the ${names(before)} from Cloudflare. Choose Repair and pair iPhone under iPhones; nothing needs to be re-paired.`
+    ? `Saved the ${names(before)} from Cloudflare.`
     : undefined;
 }

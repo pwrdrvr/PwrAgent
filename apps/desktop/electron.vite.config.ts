@@ -144,7 +144,11 @@ export default defineConfig(({ command }) => {
     main: {
       define: {
         ...productionDefine,
-        __CLOUDFLARE_SETUP_CLIENT_ID__: JSON.stringify(process.env.PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID?.trim() ?? ""),
+        // Registered desktop PKCE client. This identifier is public. Releases
+        // must support sign-in without a developer's environment or a secret.
+        __CLOUDFLARE_SETUP_CLIENT_ID__: JSON.stringify(
+          process.env.PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID?.trim() || "a792cc8a90fe92e09b9a0e21670d3758",
+        ),
       },
       build: {
         externalizeDeps: {

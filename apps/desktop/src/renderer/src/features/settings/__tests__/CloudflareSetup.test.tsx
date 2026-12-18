@@ -308,36 +308,20 @@ describe("Cloudflare setup flow", () => {
     expect(screen.getByText(/Changing how clients get in means recreating it/)).toBeInTheDocument();
   });
 
-  it.each([true, false])("explains what an older sign-in gateway needs for iPhone pairing (token loaded: %s)", async (token) => {
-    const older: CloudflareSetupStatus = { ...connected, connected: token, gate: "oauth", tunnelId: "tunnel",
+  it("sends an older sign-in gateway straight to phone repair without a numbered setup detour", async () => {
+    const older: CloudflareSetupStatus = { ...connected, connected: false, gate: "oauth", tunnelId: "tunnel",
       hostname: "federation.example.com", phase: "Published", gatewayEnabled: true, gatewayListening: true,
-      gatewayConnection: { state: "connected", connector: "pwragent" },
+      gatewayConnection: { state: "connected", connector: "pwragent" }, browserAuthorization: true,
       accessVerification: { missing: ["audience", "team-domain"] } };
     const call = vi.fn(async () => older);
     render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
-      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
-    await screen.findByText("Gateway connected");
-    const phone = screen.getByLabelText("iPhone pairing");
-    expect(phone).toHaveTextContent("lacks the Access application audience and Access team domain");
-    expect(phone).toHaveTextContent("The tunnel and computer federation keep working without them.");
-    expect(phone).toHaveTextContent("Choose Repair and pair iPhone under iPhones below.");
-    expect(phone).toHaveTextContent("It signs in to Cloudflare only if this computer is not");
-    expect(phone).toHaveTextContent("Nothing in Cloudflare changes.");
-    if (!token) expect(screen.getByText("Needed · iPhone pairing")).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: /Sign in with an identity/ })).toBeDisabled();
-  });
-
-  it("names the reconnect when Cloudflare refused the team-domain read", async () => {
-    const refused: CloudflareSetupStatus = { ...connected, gate: "oauth", tunnelId: "tunnel",
-      hostname: "federation.example.com", phase: "Published", gatewayEnabled: true, gatewayListening: true,
-      gatewayConnection: { state: "connected", connector: "pwragent" },
-      accessVerification: { missing: ["team-domain"], teamDomainRead: "refused" } };
-    render(<CloudflareSetup api={{ configureFederationCloudflare: vi.fn(async () => refused) } as DesktopApi}
+      phones={({ enabled, repair }) => enabled && repair && <button>Repair and pair iPhone</button>}
       listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
     const phone = await screen.findByLabelText("iPhone pairing");
-    expect(phone).toHaveTextContent("Cloudflare refused this connection’s read of the Access organization.");
-    expect(phone).toHaveTextContent("Access: Organizations, Identity Providers, and Groups Read");
-    expect(phone).toHaveTextContent("The repair then offers Sign in with Cloudflare");
+    expect(within(phone).getByRole("button", { name: "Repair and pair iPhone" })).toBeEnabled();
+    expect(phone.closest("details")).toBeNull();
+    expect(screen.queryByText("Needed · iPhone pairing")).toBeNull();
+    expect(screen.getByRole("radio", { name: /Sign in with an identity/ })).toBeDisabled();
   });
 
   it("shows no iPhone refresh once the gateway has its Access values", async () => {
@@ -461,7 +445,7 @@ describe("Cloudflare setup flow", () => {
       fireEvent.change(screen.getByLabelText("Cloudflare client name"), { target: { value: "Travel laptop" } });
       fireEvent.change(screen.getByLabelText("Cloudflare client transfer password"), { target: { value: "long-enough-password" } });
       expect(screen.getByRole("button", { name: "Issue & save client setup" })).toBeDisabled();
-      expect(screen.getByText(/Still needed: a connected Cloudflare account \(step 2\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Still needed: a connected Cloudflare account/)).toBeInTheDocument();
     },
   );
 
@@ -1356,4 +1340,34 @@ it("requires explicit gateway enablement before reviewing a new gateway on a dis
   await waitFor(() => expect(review).toBeEnabled());
   expect(configure).toHaveBeenCalledWith({ action: "set-gateway-enabled", enabled: true });
   expect(write).not.toHaveBeenCalled();
+});
+
+it("keeps browser authorization primary on a saved gateway with Advanced open", async () => {
+  const call = vi.fn(async () => ({
+    ...connected, connected: false, browserAuthorization: true, gate: "oauth" as const,
+    hostname: "studio.example.test", phase: "Published", gatewayEnabled: true,
+  }));
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  await statusApplied(call);
+  const advanced = screen.getByText(/Advanced · authorization/).closest("details")!;
+  advanced.open = true;
+  expect(within(advanced).getByRole("button", { name: "Sign in with Cloudflare" })).toBeEnabled();
+  expect(screen.getByLabelText("Cloudflare setup API token").closest("details")).not.toHaveAttribute("open");
+  expect(screen.queryAllByText(/in step 2/i)).toHaveLength(0);
+});
+
+it("uses the Settings switch and standard copy icons for gateway details", async () => {
+  const call = vi.fn(async () => ({ ...connected, hostname: "studio.example.test", phase: "Published" }));
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  await statusApplied(call);
+  expect(screen.getByRole("switch", { name: "Cloudflare Access for this gateway" })).toHaveClass("settings-switch");
+  for (const name of ["Copy hostname", "Copy address"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button.querySelector("svg")).toBeInTheDocument();
+    expect(button).toHaveClass("tooltip-target");
+    expect(button).toHaveAttribute("data-tooltip", name);
+    expect(button).not.toHaveAttribute("title");
+  }
 });

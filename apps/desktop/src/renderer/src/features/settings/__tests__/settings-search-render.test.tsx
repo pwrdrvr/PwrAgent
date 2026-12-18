@@ -81,12 +81,30 @@ it("finds every indexed setting on the page the index sends it to, or in the bas
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     const names = renderedNames(container.querySelector(".settings-content")!);
+    const collectWith = async (overrides: Partial<DesktopApi>) => {
+      rerender(screen({ ...desktopApi, ...overrides }));
+      await act(async () => {});
+      for (const label of renderedNames(container.querySelector(".settings-content")!)) names.add(label);
+    };
     if (route.section === "saved-prompts") {
       // Both the legacy Stock prompts and the local Workflow prompts route
       // share a section anchor. Collect labels from each actual branch.
-      rerender(screen({ ...desktopApi, factoryPrompt: async () => ({ prompts: [], unreadable: 0 }) }));
-      await act(async () => {});
-      for (const label of renderedNames(container.querySelector(".settings-content")!)) names.add(label);
+      await collectWith({ factoryPrompt: async () => ({ prompts: [], unreadable: 0 }) });
+    }
+    if (route.section === "federation") {
+      // The Access switch and sign-in list appear after the gateway status
+      // read. Keep the initial setup fields and exercise the published card too.
+      await collectWith({
+        configureFederationCloudflare: async () => ({
+          phase: "Published",
+          gate: "oauth",
+          hostname: "connect.example.com",
+          connected: false,
+          connectorInstalled: true,
+          connectorRunning: true,
+          clients: [],
+        }),
+      });
     }
     const absent = SETTINGS_SEARCH_INDEX
       .filter((entry) => `${entry.section}${entry.page ? `/${entry.page}` : ""}` === key && !names.has(entry.label))

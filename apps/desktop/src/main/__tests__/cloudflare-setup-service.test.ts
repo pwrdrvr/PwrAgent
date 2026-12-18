@@ -437,7 +437,7 @@ it("reports missing verification metadata until an authenticated audit backfills
 // outage each need a different repair, and only an outage is worth retrying.
 it.each([
   { cause: "a refused read", setup: (h: ReturnType<typeof harness>) => h.fail("GET", /\/access\/organizations$/, 403),
-    read: "refused", transient: undefined, detail: /refused.*Sign in with Cloudflare in step 2.*Access: Organizations, Identity Providers, and Groups Read/ },
+    read: "refused", transient: undefined, detail: /refused.*Sign in with Cloudflare to grant that read.*Access: Organizations, Identity Providers, and Groups Read/ },
   { cause: "an outage", setup: (h: ReturnType<typeof harness>) => h.fail("GET", /\/access\/organizations$/, 503),
     read: "unavailable", transient: true, detail: /usually temporary; audit again/ },
   { cause: "an account without Zero Trust",

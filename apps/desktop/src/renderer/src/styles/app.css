@@ -20070,9 +20070,8 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   color: var(--text-primary);
 }
 
-/* A published sign-in gateway that phones cannot use yet: what is missing,
-   and where the one-click repair is. */
-.cloudflare-setup__phone {
+/* Keep phone pairing next to computer pairing, above account management. */
+.cloudflare-setup__phone:not(:empty) {
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
@@ -23374,6 +23373,14 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.button.settings-copyvalue__icon {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
 }
 
 .settings-copyvalue__value {

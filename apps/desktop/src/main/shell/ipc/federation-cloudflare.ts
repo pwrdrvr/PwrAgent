@@ -296,7 +296,12 @@ export function registerCloudflareSetupIpc(): void {
               verification: async () => (await setup.status()).accessVerification,
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
               linked: () => getManagedConnect().status.linked,
-              connect: (action) => getManagedConnect().run({ action }),
+              connect: (action) => {
+                // The audit may have restored the phone metadata while still
+                // reporting a policy or admission failure. Do not relink yet.
+                setup.requirePhonePairingAllowed();
+                return getManagedConnect().run({ action });
+              },
               step: (step) => {
                 repairStep = step;
                 repairReached.push(step);
