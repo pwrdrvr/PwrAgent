@@ -98,6 +98,25 @@ provider-wide threshold also covers model switches within one process. A
 context setting is installed on the primary process or another provider, and
 the local stream idle timeout remains 15 minutes.
 
+### PwrAgent auto-compaction
+
+By default, a `[[models.auto_compaction]]` rule uses only its context budget
+and percentage. Registering a dependency wait, completing a turn, or nearing
+prompt-cache expiry cannot lower that threshold. A provider may also manage
+its own context independently.
+
+Two optional rule fields enable earlier compaction independently.
+
+- `pre_sleep_min_tokens` sets a token minimum for compaction when a thread
+  enters a dependency wait. It has no default.
+- `idle_before_cache_expiry = true` enables a warm-cache timer. Only this
+  timer uses `idle_min_tokens`. Setting the timer does not opt into waits.
+
+Older versions copied the Gemini default's five-minute TTL, two-minute lead,
+and 150,000-token minimum into Antigravity `gemini-*` overrides on save.
+PwrAgent treats this exact combination as inherited. To explicitly enable
+that timer, omit the TTL and let PwrAgent infer it from Gemini.
+
 ### Network proxy
 
 `[network.proxy]` in `config.toml` (Settings → Network & Proxy) sets the

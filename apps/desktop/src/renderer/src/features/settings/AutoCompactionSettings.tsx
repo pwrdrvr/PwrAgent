@@ -62,7 +62,7 @@ export function AutoCompactionSettings(props: {
   const labelOf = (pattern: string): string =>
     models.find((model) => model.id === pattern)?.label ?? describeAutoCompactionModelPattern(pattern);
   const canSteer = STEERING_PROVIDERS.has(props.backendId);
-  const turnNote = canSteer
+  const turnNote = canSteer || (rules.length === 0 && !editing)
     ? undefined
     : `PwrAgent compacts ${props.providerLabel} threads between turns. A threshold passed mid-turn waits for the turn to end.`;
 
@@ -84,7 +84,9 @@ export function AutoCompactionSettings(props: {
       eyebrow="Defaults"
       title="Auto-compaction"
       sectionId="auto-compaction"
-      description={`PwrAgent compacts ${props.providerLabel} threads when their context passes a share of the model's budget.`}
+      description={rules.length === 0
+        ? `PwrAgent has no auto-compaction rules for ${props.providerLabel}.`
+        : `PwrAgent compacts ${props.providerLabel} threads when their context passes a share of the model's budget.`}
     >
       <div className="settings-fields">
         {rules.map((rule) => {
@@ -261,6 +263,7 @@ function AutoCompactionRuleEditor(props: {
       ...(props.rule.idleCacheTtlMinutes !== undefined ? { idleCacheTtlMinutes: props.rule.idleCacheTtlMinutes } : {}),
       ...(props.rule.idleLeadMinutes !== undefined ? { idleLeadMinutes: props.rule.idleLeadMinutes } : {}),
       ...(props.rule.idleMinTokens !== undefined ? { idleMinTokens: props.rule.idleMinTokens } : {}),
+      ...(props.rule.preSleepMinTokens !== undefined ? { preSleepMinTokens: props.rule.preSleepMinTokens } : {}),
     });
     if (ok) draft.discard();
     return ok;

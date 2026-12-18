@@ -5,6 +5,16 @@ import { ThreadAutoCompactionMonitor } from "../app-server/thread-auto-compactio
 import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
 import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-store";
 
+const proactiveGemini = {
+  provider: "acp:antigravity",
+  model: "gemini-*",
+  enabled: true,
+  contextWindowTokens: 512_000,
+  preSleepMinTokens: 150_000,
+  idleBeforeCacheExpiry: true,
+  idleMinTokens: 150_000,
+};
+
 describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", () => {
   it("keeps flushReadyConsumers store.get reads O(1) with respect to unrelated profile-wide waiting threads (n, 2n, 4n)", async () => {
     async function measureFlushReads(unrelatedThreads: number): Promise<{ getCalls: number; activeCalls: number }> {
@@ -137,7 +147,7 @@ describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", (
       let listener: ((event: AgentEvent) => void | Promise<void>) | undefined;
       let supportCalls = 0;
       let modelCalls = 0;
-      const savedRules = [] as const;
+      const savedRules = [{ provider: "codex", model: "gpt-6*", enabled: true, preSleepMinTokens: 150_000 }] as const;
       const monitor = new ThreadAutoCompactionMonitor({
         onEvent: (cb) => {
           listener = cb;
@@ -219,7 +229,7 @@ describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", (
           return () => { listener = undefined; };
         },
         // Return a fresh array clone on every call to ensure resolveRules avoids O(N) churn.
-        resolveSavedRules: () => [],
+        resolveSavedRules: () => [proactiveGemini],
         resolveThreadModel: async () => {
           modelCalls += 1;
           return "gemini-4-neon-high";
@@ -320,7 +330,7 @@ describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", (
           listener = cb;
           return () => { listener = undefined; };
         },
-        resolveSavedRules: () => [],
+        resolveSavedRules: () => [proactiveGemini],
         resolveThreadModel: async () => {
           modelCalls += 1;
           return "gemini-4-neon-high";
@@ -434,7 +444,7 @@ describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", (
           listener = cb;
           return () => { listener = undefined; };
         },
-        resolveSavedRules: () => [],
+        resolveSavedRules: () => [proactiveGemini],
         resolveThreadModel: async () => "gemini-4-neon-high",
         resolvePromptCacheTier: async () => {
           tierCalls += 1;

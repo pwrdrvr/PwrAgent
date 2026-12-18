@@ -2612,6 +2612,7 @@ export function desktopSettingsPatchToEdits(
       ...(rule.idleCacheTtlMinutes !== undefined ? { idle_cache_ttl_minutes: rule.idleCacheTtlMinutes } : {}),
       ...(rule.idleLeadMinutes !== undefined ? { idle_lead_minutes: rule.idleLeadMinutes } : {}),
       ...(rule.idleMinTokens !== undefined ? { idle_min_tokens: rule.idleMinTokens } : {}),
+      ...(rule.preSleepMinTokens !== undefined ? { pre_sleep_min_tokens: rule.preSleepMinTokens } : {}),
     }));
     edits.push(entries.length
       ? { op: "setTableArray", path: ["models", "auto_compaction"], value: entries }
@@ -6095,6 +6096,7 @@ function readAutoCompactionRules(
       idleCacheTtlMinutes: item.idle_cache_ttl_minutes,
       idleLeadMinutes: item.idle_lead_minutes,
       idleMinTokens: item.idle_min_tokens,
+      preSleepMinTokens: item.pre_sleep_min_tokens,
     }];
   }));
   return rules.length > 0 ? rules : undefined;

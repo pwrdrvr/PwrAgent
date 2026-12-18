@@ -167,6 +167,7 @@ export class ThreadAutoCompactionMonitor {
   private cachedSavedRules?: readonly DesktopAutoCompactionRule[];
   private cachedEffectiveRules: EffectiveAutoCompactionRule[] = [];
   private cachedIdleBackends = new Set<string>();
+  private cachedPreSleepBackends = new Set<string>();
   private requestSequence = 0;
 
   constructor(private readonly host: ThreadAutoCompactionHost) {}
@@ -210,6 +211,9 @@ export class ThreadAutoCompactionMonitor {
    * full-context replay when the dependency fires later.
    */
   notePendingWait(target: { backend: AppServerBackendKind; threadId: string }): void {
+    // Default rules never compact on waits, even before the first fill.
+    this.resolveRules();
+    if (!this.cachedPreSleepBackends.has(AUTO_COMPACTION_ALL) && !this.cachedPreSleepBackends.has(target.backend)) return;
     const capturedTurnId = this.host.activeTurnId(target);
     const capturedEndedSeq = this.threads.get(this.key(target.backend, target.threadId))?.turnEndedSeq ?? 0;
     const work = async (entry: ThreadEntry) => {
@@ -457,6 +461,11 @@ export class ThreadAutoCompactionMonitor {
     this.rulesInitialized = true;
     this.cachedSavedRules = saved;
     this.cachedEffectiveRules = effectiveAutoCompactionRules(saved);
+    this.cachedPreSleepBackends = new Set(
+      this.cachedEffectiveRules
+        .filter((rule) => rule.enabled && rule.preSleepMinTokens !== undefined)
+        .map((rule) => rule.provider),
+    );
     this.cachedIdleBackends = new Set(
       this.cachedEffectiveRules
         .filter((rule) => rule.enabled && rule.idleBeforeCacheExpiry === true)

@@ -26,6 +26,16 @@ import {
 
 const NEON_WINDOW = 1_048_576;
 
+const proactiveGemini: DesktopAutoCompactionRule = {
+  provider: "acp:antigravity",
+  model: "gemini-*",
+  enabled: true,
+  contextWindowTokens: 512_000,
+  preSleepMinTokens: 150_000,
+  idleBeforeCacheExpiry: true,
+  idleMinTokens: 150_000,
+};
+
 function fakeRegistry(options: {
   backend?: string;
   model?: string;
@@ -103,6 +113,41 @@ function start(world: ReturnType<typeof fakeRegistry>, saved: DesktopAutoCompact
 }
 
 describe("ThreadAutoCompactionMonitor", () => {
+  it.each([
+    ["acp:antigravity", "gemini-4-neon-high", 179_474, []],
+    ["codex", "gpt-6.2-sol", 450_000, []],
+    ["claude", "claude-sonnet", 159_999, [{ provider: "claude", model: "*", enabled: true, contextWindowTokens: 200_000 }]],
+    ["acp:kimi", "kimi", 159_999, [{ provider: "*", model: "*", enabled: true, contextWindowTokens: 200_000 }]],
+    ["acp:antigravity", "gemini-4-neon-high", 179_474, [{
+      provider: "acp:antigravity", model: "gemini-*", enabled: true, contextWindowTokens: 300_000,
+      compactAtPercent: 70, idleBeforeCacheExpiry: true, idleCacheTtlMinutes: 5, idleLeadMinutes: 2, idleMinTokens: 150_000,
+    }]],
+  ] as const)("keeps %s %s at %i tokens through waits and idle time without an opt-in (case %#)", async (backend, model, tokens, saved) => {
+    const world = fakeRegistry({ backend, model });
+    const setTimer = vi.fn(() => 1);
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => saved,
+      log: { info: vi.fn(), warn: vi.fn() },
+      setTimer,
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+    const target = { backend: world.backend, threadId: "thread-1" };
+    world.turnStarted("work");
+    monitor.notePendingWait(target);
+    world.fill(tokens);
+    await monitor.idle();
+    monitor.notePendingWait(target);
+    world.turnCompleted("work");
+    await monitor.idle();
+    monitor.notePendingWait(target);
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+    expect(world.registry.steerTurn).not.toHaveBeenCalled();
+    expect(setTimer).not.toHaveBeenCalled();
+  });
+
   it("steers /compact into a running Gemini 4 Neon turn past 409,600 tokens, once, then continues the work", async () => {
     const world = fakeRegistry();
     const monitor = start(world);
@@ -1281,13 +1326,15 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     }
   });
 
-  it("compacts Codex gpt-6.2-sol proactively at 217,600 tokens before crossing the 272k long-context pricing cliff", async () => {
+  it("compacts Codex between turns only when a saved rule requests it", async () => {
     const world = fakeRegistry({
       backend: "codex",
       model: "gpt-6.2-sol",
       canSteer: false,
     });
-    const monitor = start(world);
+    const monitor = start(world, [
+      { provider: "codex", model: "gpt-*", enabled: true, contextWindowTokens: 500_000 },
+    ]);
     onTestFinished(() => monitor.dispose());
 
     world.turnStarted("turn-1");
@@ -1297,7 +1344,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
         threadId: "thread-1",
         model: "gpt-6.2-sol",
         tokenUsage: {
-          last: { totalTokens: 220_000 },
+          last: { totalTokens: 450_000 },
           modelContextWindow: 1_000_000,
         },
       },
@@ -1313,11 +1360,11 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     expect(monitor.stateFor("codex", "thread-1")).toMatchObject({
       phase: "compacting",
       reason: "threshold",
-      dispatchedAtTokens: 220_000,
+      dispatchedAtTokens: 450_000,
     });
   });
 
-  it("schedules Antigravity Gemini idle compaction at 3m before the 5m prompt-cache cliff when >= 150k tokens", async () => {
+  it("schedules opted-in Antigravity Gemini idle compaction at 3m before the 5m prompt-cache cliff when >= 150k tokens", async () => {
     const MINUTE = 60_000;
     let now = 5_000;
     const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
@@ -1330,7 +1377,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     });
     const monitor = createRegistryAutoCompactionMonitor({
       registry: world.registry,
-      resolveSavedRules: () => [],
+      resolveSavedRules: () => [proactiveGemini],
       log: { info: vi.fn(), warn: vi.fn() },
       now: () => now,
       setTimer: (callback, ms) => {
@@ -1381,7 +1428,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
       canSteer: true,
       reportsFillOnNextTurn: true,
     });
-    const monitor = start(world);
+    const monitor = start(world, [proactiveGemini]);
     onTestFinished(() => monitor.dispose());
 
     // Register a wait while fill is 180k (above 150k pre-sleep trigger, below 409.6k threshold).
@@ -1433,7 +1480,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     });
     const monitor = createRegistryAutoCompactionMonitor({
       registry: world.registry,
-      resolveSavedRules: () => [],
+      resolveSavedRules: () => [proactiveGemini],
       log: { info: vi.fn(), warn: vi.fn() },
       now: () => now,
       setTimer: (callback, ms) => {
@@ -1488,7 +1535,9 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     });
     const monitor = createRegistryAutoCompactionMonitor({
       registry: world.registry,
-      resolveSavedRules: () => [],
+      resolveSavedRules: () => [{
+        provider: "codex", model: "gpt-6*", enabled: true, contextWindowTokens: 250_000, preSleepMinTokens: 150_000,
+      }],
       log: { info: vi.fn(), warn: vi.fn() },
       now: () => now,
     });
@@ -1551,7 +1600,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     });
     const monitor = createRegistryAutoCompactionMonitor({
       registry: world.registry,
-      resolveSavedRules: () => [],
+      resolveSavedRules: () => [proactiveGemini],
       log: { info: vi.fn(), warn: vi.fn() },
       now: () => now,
       setTimer: (callback, ms) => {
@@ -1611,7 +1660,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
       reportsFillOnNextTurn: true,
     });
     world.registry.resolveAutoCompactionModel.mockImplementationOnce(() => modelGate.promise);
-    const monitor = start(world);
+    const monitor = start(world, [proactiveGemini]);
     onTestFinished(() => monitor.dispose());
 
     // Start turn and enqueue fill (blocked on model lookup), then register wait while turn is running.
@@ -1642,7 +1691,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     world.registry.resolveAutoCompactionModel
       .mockResolvedValueOnce(undefined)
       .mockImplementationOnce(() => waitModelGate.promise);
-    const monitor = start(world);
+    const monitor = start(world, [proactiveGemini]);
     onTestFinished(() => monitor.dispose());
 
     world.turnStarted("turn-await");
@@ -1681,6 +1730,7 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
         idleBeforeCacheExpiry: true,
         idleCacheTtlMinutes: 5,
         idleMinTokens: 150_000,
+        preSleepMinTokens: 150_000,
       }],
       log: { info: vi.fn(), warn: vi.fn() },
       now: () => now,
