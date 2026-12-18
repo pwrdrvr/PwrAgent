@@ -122,6 +122,44 @@ describe("ThreadSearchPanel semantic search", () => {
     expect(searchThreads).toHaveBeenCalledTimes(2);
   });
 
+  it("clears related results when opting out after editing without submitting", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({ searchedScopes: ["semantic"] }));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Semantic search" });
+    fireEvent.click(toggle);
+    await runSearch();
+    fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "other" } });
+    fireEvent.click(toggle);
+    expect(screen.queryByText("Keyword + related")).toBeNull();
+    expect(screen.queryByRole("list")).toBeNull();
+    expect(searchThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report a model outage for a project listing with no search text", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({ query: "@fleet" }));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    fireEvent.click(screen.getByRole("switch", { name: "Semantic search" }));
+    await runSearch("@fleet");
+    expect(screen.queryByText(/keyword results only/i)).toBeNull();
+  });
+
+  it("scans navigation metadata once across owner progress updates", async () => {
+    let visits = 0;
+    const threads: NavigationThreadSummary[] = Array.from({ length: 40 }, (_, index) => ({
+      id: String(index), source: "codex", title: "Row", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true },
+      get agent() { visits++; return undefined; },
+    }));
+    const result = semanticResponse({ searchedScopes: ["semantic"] });
+    const searchThreads = vi.fn(async (_request, progress) => {
+      for (let i = 0; i < 8; i++) progress({ ...result });
+      return result;
+    });
+    render(<ThreadSearchPanel threads={threads} desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    fireEvent.click(screen.getByRole("switch", { name: "Semantic search" }));
+    await runSearch();
+    expect(visits).toBeLessThanOrEqual(threads.length * 2);
+  });
+
   it("says every result is a keyword match and offers this computer's model setup", async () => {
     const onOpenEmbeddingsSettings = vi.fn();
     const searchThreads = vi.fn(async () => semanticResponse({ unavailableScopes: [noLocalModel] }));
@@ -578,13 +616,17 @@ describe("ThreadSearchPanel", () => {
       prs: [{ provider: "github.com", number: 779, org: "example", repo: projectKey,
         state: "pending", url: `https://github.com/example/${projectKey}/pull/779` }],
     }));
-    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi}
+    const desktopApi = { searchThreads } as DesktopApi;
+    const view = render(<ThreadSearchPanel desktopApi={desktopApi}
       threads={threads} onOpenResult={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "#779 @disk" } });
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     expect(await screen.findByText("DiskHound thread")).toBeInTheDocument();
     expect(screen.queryByText("Other thread")).not.toBeInTheDocument();
     expect(searchThreads).toHaveBeenCalledWith(expect.objectContaining({ query: "#779 @disk" }), expect.any(Function));
+    // A navigation-only match must disappear when the thread leaves the viewer's scope.
+    view.rerender(<ThreadSearchPanel desktopApi={desktopApi} threads={[]} onOpenResult={vi.fn()} />);
+    expect(screen.queryByText("DiskHound thread")).not.toBeInTheDocument();
   });
 
   it("defaults global search to active threads and opens a result", async () => {

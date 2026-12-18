@@ -12,7 +12,8 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { threadJumpIdentityKey } from "@pwragent/shared/thread-jump-match";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   parseThreadSearchQuery,
@@ -42,7 +43,7 @@ import { useProviderChipNeeded } from "../navigation/provider-chip-visibility";
 import { useThreadProviderLabel } from "../../lib/thread-provider-label";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { ProjectSearchInput } from "./ProjectSearchInput";
-import { mergeAgentMatches, mergePrNumberMatches } from "./thread-match";
+import { prepareThreadMatches } from "./thread-match";
 import { BranchIcon, CheckIcon, FolderIcon, PopoutIcon, SearchIcon, WorktreeIcon } from "../../icons";
 
 /** Result order: the search's own ranking, or the latest activity first. */
@@ -535,9 +536,9 @@ function semanticGap(scope: ThreadSearchUnavailableScope): SemanticSearchGap {
 }
 
 export function describeSemanticSearch(
-  response: Pick<ThreadSearchResponse, "semanticMode" | "searchedScopes" | "unavailableScopes">,
+  response: Pick<ThreadSearchResponse, "query" | "semanticMode" | "searchedScopes" | "unavailableScopes">,
 ): SemanticSearchStatus {
-  if (response.semanticMode === "disabled") return { kind: "off" };
+  if (response.semanticMode === "disabled" || !parseThreadSearchQuery(response.query).query) return { kind: "off" };
   const gaps = response.unavailableScopes
     .filter((scope) => scope.scope === "semantic")
     .map(semanticGap);
@@ -700,7 +701,23 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   const { setResponse, setSort, setSemantic } = store;
   // The panel reads the results and their order; only the form reads the
   // typed query, so a keystroke renders the form and nothing else here.
-  const response = useSyncExternalStore(store.subscribe, () => store.getSnapshot().response);
+  const ownerResponse = useSyncExternalStore(store.subscribe, () => store.getSnapshot().response);
+  // Keep navigation-only hits out of the saved response. Reuse the same
+  // matches across progress updates, but drop them as soon as scope changes.
+  const searchedQuery = ownerResponse?.query;
+  const parsed = useMemo(
+    () => searchedQuery === undefined ? undefined : parseThreadSearchQuery(searchedQuery),
+    [searchedQuery],
+  );
+  const mergeMatches = useMemo(() => {
+    if (!parsed) return undefined;
+    const scoped = props.threads?.filter((thread) => matchesThreadSearchProjects(thread, parsed.projects));
+    return prepareThreadMatches(parsed.query, scoped);
+  }, [parsed, props.threads]);
+  const response = useMemo(
+    () => ownerResponse && mergeMatches ? mergeMatches(ownerResponse) : ownerResponse,
+    [ownerResponse, mergeMatches],
+  );
   const sort = useSyncExternalStore(store.subscribe, () => store.getSnapshot().sort);
   const semantic = useSyncExternalStore(store.subscribe, () => store.getSnapshot().semantic);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -713,8 +730,8 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   const [cancelled, setCancelled] = useState(false);
   const searchGeneration = useRef(0);
   const searching = useRef(false);
-  const lastResponse = useRef(response);
-  lastResponse.current = response;
+  const lastResponse = useRef(ownerResponse);
+  lastResponse.current = ownerResponse;
   const api = props.desktopApi;
   useEffect(() => () => {
     searchGeneration.current += 1;
@@ -747,29 +764,21 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   // an Agent, and its current last-activity time, which can be later than
   // the one the search returned.
   const results = response?.results;
+  const hasResults = Boolean(results?.length);
   const liveThreads = useMemo(() => {
-    const live = new Map<string, { isAgent: boolean; updatedAt: number | undefined }>();
-    if (!results?.length || !props.threads) return live;
-    const wanted = new Set(results.map((result) => result.identityKey));
-    for (const thread of props.threads) {
-      const key = buildThreadIdentityKey(thread.source, thread.id);
-      if (wanted.has(key)) {
-        live.set(key, { isAgent: Boolean(thread.agent), updatedAt: thread.updatedAt });
-      }
+    const live = new Map<string, NavigationThreadSummary>();
+    if (hasResults && props.threads) {
+      for (const thread of props.threads) live.set(threadJumpIdentityKey(thread), thread);
     }
     return live;
-  }, [props.threads, results]);
+  }, [props.threads, hasResults]);
   // "Latest" orders by the times the search returned, not the live ones, so
   // a thread that gets a message does not move under the pointer.
   const orderedResults = useMemo(
     () => orderThreadSearchResults(results ?? [], sort),
     [results, sort],
   );
-  const searchedQuery = response?.query;
-  const highlightQuery = useMemo(
-    () => (searchedQuery === undefined ? "" : parseThreadSearchQuery(searchedQuery).query),
-    [searchedQuery],
-  );
+  const highlightQuery = parsed?.query ?? "";
   const searchedInstances = response?.remoteInstances;
   const remoteInstances = useMemo(
     () => (searchedInstances?.length ? describeRemoteInstances(searchedInstances) : undefined),
@@ -813,12 +822,10 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     setCancelled(false);
     setResponse(undefined);
     setError(undefined);
-    const parsed = parseThreadSearchQuery(trimmed);
-    const scopedThreads = props.threads?.filter((thread) => matchesThreadSearchProjects(thread, parsed.projects));
     const accept = (result: ThreadSearchResponse): void => {
       if (searchGeneration.current !== generation) return;
       store.settleSearchRequest();
-      setResponse(mergeAgentMatches(mergePrNumberMatches(result, parsed.query, scopedThreads), parsed.query, scopedThreads));
+      setResponse(result);
     };
     try {
       accept(await props.desktopApi.searchThreads({
@@ -861,7 +868,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     searching.current = false;
     setLoading(false);
     setCancelled(true);
-    if (response) setResponse(stoppedResponse(response));
+    if (ownerResponse) setResponse(stoppedResponse(ownerResponse));
     void api?.cancelThreadSearch?.().catch(() => undefined);
   };
 
@@ -882,6 +889,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     setSemantic(next);
     const { query } = store.getSnapshot();
     if (response && query.trim() === response.query) void runSearch();
+    else if (response) setResponse(undefined);
   };
 
   return (
@@ -962,7 +970,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
         {helpOpen ? (
           <div id={helpId} className="thread-search__help" role="region" aria-label="Search syntax">
             <strong>Search tips</strong>
-            <p>Semantic search adds related threads from up to 50 recent threads per instance, marked Related. Each instance compares titles, summaries and the last two messages with its own local model, for this search only; nothing leaves the instance but the results, and nothing is kept. Instances without a model still return keyword results.</p>
+            <p>Semantic search adds related threads from up to 50 recent threads per instance, marked Related. Each instance compares titles, summaries and the last two messages with its own local model. Only results and snippets return to this window. PwrAgent discards the vectors after each search. Instances without a model still return keyword results.</p>
             <p>Type <code>@</code> or <code>in:@</code> to choose a project. Use ↑ / ↓ to browse and Enter or Tab to select. Add another mention to search multiple projects.</p>
             <p>Search titles, message content, branches, PR numbers (like #779), or Agent names. Use <code>"ad hoc"</code> to search a phrase.</p>
             <p><code>build @disk</code> or <code>build in:@disk</code> searches projects whose names start with “disk”. Names are case-insensitive.</p>
@@ -1053,7 +1061,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
                 <ThreadSearchResultItem
                   key={result.identityKey}
                   result={result}
-                  isAgent={liveThreads.get(result.identityKey)?.isAgent === true}
+                  isAgent={Boolean(liveThreads.get(result.identityKey)?.agent)}
                   timestamp={
                     liveThreads.get(result.identityKey)?.updatedAt ?? resultTimestamp(result)
                   }

@@ -3,9 +3,9 @@ import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/s
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSearchResponse, ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
 import {
-  mergeAgentMatches,
-  mergePrNumberMatches,
+  prepareThreadMatches,
   parsePrNumberQuery,
+  prMatchToSearchResult,
   threadsByPrNumber,
 } from "../thread-match";
 
@@ -72,10 +72,14 @@ describe("threadsByPrNumber", () => {
   });
 });
 
-describe("mergePrNumberMatches", () => {
+function mergeMatches(base: ThreadSearchResponse, query: string, threads: NavigationThreadSummary[]) {
+  return prepareThreadMatches(query, threads)(base);
+}
+
+describe("PR number matches", () => {
   it("prepends a PR match for a bare PR-number query", () => {
     const t = thread({ id: "a", prs: [pr(779, "Fix the thing")] });
-    const merged = mergePrNumberMatches(response(), "#779", [t]);
+    const merged = mergeMatches(response(), "#779", [t]);
     expect(merged.results).toHaveLength(1);
     expect(merged.results[0].threadId).toBe("a");
     expect(merged.results[0].matchReasons[0]?.kind).toBe("pr_number_match");
@@ -85,7 +89,7 @@ describe("mergePrNumberMatches", () => {
   it("returns the response untouched for non-PR queries", () => {
     const t = thread({ id: "a", prs: [pr(779)] });
     const base = response();
-    expect(mergePrNumberMatches(base, "hello", [t])).toBe(base);
+    expect(mergeMatches(base, "hello", [t])).toBe(base);
   });
 
   it("deduplicates and promotes a PR-matched thread already present in backend results", () => {
@@ -114,7 +118,7 @@ describe("mergePrNumberMatches", () => {
       matchReasons: [{ kind: "summary_match" }],
       snippets: [],
     };
-    const merged = mergePrNumberMatches(response([filler, existing]), "779", [t]);
+    const merged = mergeMatches(response([filler, existing]), "779", [t]);
     expect(merged.results.map((result) => result.threadId)).toEqual(["a", "filler"]);
     expect(merged.results[0]?.confidence).toBe("high");
     expect(merged.results[0]?.matchReasons.map((reason) => reason.kind)).toEqual([
@@ -142,7 +146,7 @@ describe("mergePrNumberMatches", () => {
         capabilities: [],
       },
     });
-    const merged = mergePrNumberMatches(response(), "#779", [local, remote]);
+    const merged = mergeMatches(response(), "#779", [local, remote]);
     expect(merged.results).toHaveLength(2);
     expect(merged.results[0]?.identityKey).toBe("codex:shared-id");
     expect(merged.results[0]?.federation).toBeUndefined();
@@ -155,7 +159,7 @@ describe("mergePrNumberMatches", () => {
   });
 });
 
-describe("mergeAgentMatches", () => {
+describe("Agent matches", () => {
   const agentThread = thread({
     id: "agent-1",
     title: "You are Jeeves",
@@ -169,7 +173,7 @@ describe("mergeAgentMatches", () => {
   });
 
   it("prepends Agent threads when the backend search has no metadata hit", () => {
-    const merged = mergeAgentMatches(response(), "Agent", [agentThread]);
+    const merged = mergeMatches(response(), "Agent", [agentThread]);
 
     expect(merged.results).toHaveLength(1);
     expect(merged.results[0]).toMatchObject({
@@ -177,6 +181,22 @@ describe("mergeAgentMatches", () => {
       confidence: "high",
       matchReasons: [{ kind: "agent_match", value: "Jeeves" }],
     });
+  });
+
+  it("never restores archived Agent or PR matches to an active search", () => {
+    const archived = thread({ ...agentThread, archivedAt: 100, prs: [pr(779)] });
+    expect(mergeMatches(response(), "Jeeves", [archived]).results).toEqual([]);
+    expect(mergeMatches(response(), "#779", [archived]).results).toEqual([]);
+  });
+
+  it("keeps the owner when a remote Agent and a local semantic hit share an id", () => {
+    const ref = buildFederatedThreadRef({ backend: "codex", instanceId: "studio", threadId: agentThread.id });
+    const remote = thread({ ...agentThread, federation: { ref, instanceLabel: "Studio", peerStatus: "connected", capabilities: [] } });
+    const local = { ...prMatchToSearchResult(agentThread, 1), matchReasons: [{ kind: "semantic_match" as const }] };
+    const merged = mergeMatches(response([local]), "Jeeves", [remote]);
+    expect(merged.results.map((row) => row.identityKey)).toEqual([federatedThreadIdentityKey(ref), local.identityKey]);
+    expect(merged.results[0]?.federation?.ref).toEqual(ref);
+    expect(merged.results[1]).toEqual(local);
   });
 
   it("deduplicates backend hits and promotes the Agent reason", () => {
@@ -192,7 +212,7 @@ describe("mergeAgentMatches", () => {
       matchReasons: [{ kind: "title_token_overlap" }],
       snippets: [],
     };
-    const merged = mergeAgentMatches(response([existing]), "Jeeves", [agentThread]);
+    const merged = mergeMatches(response([existing]), "Jeeves", [agentThread]);
 
     expect(merged.results).toHaveLength(1);
     expect(merged.results[0]?.confidence).toBe("high");

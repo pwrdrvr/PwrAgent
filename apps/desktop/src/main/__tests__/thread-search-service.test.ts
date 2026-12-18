@@ -70,6 +70,18 @@ describe("ThreadSearchService", () => {
     });
     const response = await service.search({ query: "automobile @pwr", semanticMode: "available", contentMode: "metadata" });
     expect(response.results).toEqual([]);
+    // Scope changed while the query was being encoded, before any document left the owner.
+    expect(model.embed.mock.calls.slice(1)).toEqual([]);
+  });
+
+  it("scores a shared excerpt once per search without collapsing distinct thread hits", async () => {
+    const model = localModel();
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () =>
+      ["first", "second"].map((id) => threadSummary({ id, title: "Sedan", summary: "" })),
+    undefined, () => model.service);
+    const response = await service.search({ query: "automobile", contentMode: "metadata", semanticMode: "available" });
+    expect(response.results.map((row) => row.threadId)).toEqual(["first", "second"]);
+    expect(model.embed.mock.calls.slice(1).flatMap(([inputs]) => inputs)).toEqual(["Sedan"]);
   });
 
   it("never dispatches private data to an external embedding provider, even when required", async () => {
@@ -91,7 +103,7 @@ describe("ThreadSearchService", () => {
     const model = localModel();
     const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () =>
       Array.from({ length: 51 }, (_, i) => threadSummary({
-        id: String(i), updatedAt: i, title: "Sedan " + "🌳".repeat(500),
+        id: String(i), updatedAt: i, title: `Sedan ${i} ` + "🌳".repeat(500),
       })), undefined, () => model.service);
     const request = { query: "automobile", semanticMode: "available" as const, contentMode: "metadata" as const };
     const response = await service.search(request);

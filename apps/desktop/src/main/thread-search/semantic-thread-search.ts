@@ -63,7 +63,11 @@ class SemanticThreadSearch {
     });
   }
 
-  async rank(query: string, signal?: AbortSignal): Promise<ThreadSearchResult[]> {
+  async rank(
+    query: string,
+    visibleKeys: (keys: string[]) => Set<string>,
+    signal?: AbortSignal,
+  ): Promise<ThreadSearchResult[]> {
     if (!this.passages.length) return [];
     const timeout = AbortSignal.timeout(15_000);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -76,21 +80,35 @@ class SemanticThreadSearch {
     };
     const [target] = await embed("query", [query]);
     const best = new Map<string, ThreadSearchResult>();
-    const texts = this.passages.map(({ snippet }) => snippet.text);
-    let offset = 0;
-    for (const batch of embeddingBatches(texts, this.space.documentPrefix)) {
-      const vectors = await embed("document", batch);
-      for (const vector of vectors) {
-        const { candidate, snippet } = this.passages[offset++]!;
+    // A title, summary and message may repeat the same passage. Share only
+    // the score, never the owning thread, message anchor or visibility.
+    const groups = new Map<string, Passage[]>();
+    for (const passage of this.passages) {
+      const text = passage.snippet.text;
+      const group = groups.get(text);
+      if (group) group.push(passage);
+      else groups.set(text, [passage]);
+    }
+    for (const batch of embeddingBatches([...groups.keys()], this.space.documentPrefix)) {
+      const keys = new Set(batch.flatMap((text) =>
+        groups.get(text)!.map(({ candidate }) => candidate.identityKey)));
+      const visible = visibleKeys([...keys]);
+      const inputs = batch.filter((text) =>
+        groups.get(text)!.some(({ candidate }) => visible.has(candidate.identityKey)));
+      if (!inputs.length) continue;
+      const vectors = await embed("document", inputs);
+      for (const [index, vector] of vectors.entries()) {
         // Positive lexical tiers outrank similarity, which outranks relaxed projections.
         const score = cosine(target!, vector);
-        if (!Number.isFinite(score) || score < MIN_SIMILARITY
-          || score <= (best.get(candidate.identityKey)?.score ?? 0)) continue;
-        best.set(candidate.identityKey, {
-          ...candidate, score, confidence: "medium",
-          matchReasons: [{ kind: "semantic_match", field: snippet.field, weight: score }],
-          snippets: [snippet],
-        });
+        if (!Number.isFinite(score) || score < MIN_SIMILARITY) continue;
+        for (const { candidate, snippet } of groups.get(inputs[index]!)!) {
+          if (!visible.has(candidate.identityKey) || score <= (best.get(candidate.identityKey)?.score ?? 0)) continue;
+          best.set(candidate.identityKey, {
+            ...candidate, score, confidence: "medium",
+            matchReasons: [{ kind: "semantic_match", field: snippet.field, weight: score }],
+            snippets: [snippet],
+          });
+        }
       }
     }
     return [...best.values()];

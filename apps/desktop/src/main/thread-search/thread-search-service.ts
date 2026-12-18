@@ -121,11 +121,22 @@ export class ThreadSearchService {
             signal,
             searchOrigin,
           });
+    // A scope change can land during any model call. Recheck just the keys
+    // about to leave the owner for inference or return to the viewer.
+    const visibleKeys = (keys: string[]): Set<string> => {
+      const current = this.store.search({
+        backend: listBackend, filters, includeArchived: filters.includeArchived,
+        identityKeys: keys, limit: keys.length,
+      });
+      return new Set(current
+        .filter((result) => matchesFilters(result, filters) && matchesThreadSearchProjects(result, projects))
+        .map((result) => result.identityKey));
+    };
     let semanticUnavailable = unavailable;
     let related: ThreadSearchResult[] = [];
     if (session) {
       try {
-        related = await session.rank(query, signal);
+        related = await session.rank(query, visibleKeys, signal);
       } catch {
         signal?.throwIfAborted();
         semanticUnavailable = semanticFailure();
@@ -134,16 +145,7 @@ export class ThreadSearchService {
     signal?.throwIfAborted();
     let ranked = mergeSearchResults(metadataResults, [...contentResults.results, ...related]);
     if (session && ranked.length) {
-      // Model inference can outlive a deletion, archive or project move. Check
-      // just the bounded hits again, including lexical duplicates, before paging.
-      const current = this.store.search({
-        backend: listBackend, filters, includeArchived: filters.includeArchived,
-        identityKeys: ranked.map((result) => result.identityKey),
-        limit: ranked.length,
-      });
-      const visible = new Set(current
-        .filter((result) => matchesFilters(result, filters) && matchesThreadSearchProjects(result, projects))
-        .map((result) => result.identityKey));
+      const visible = visibleKeys(ranked.map((result) => result.identityKey));
       ranked = ranked.filter((result) => visible.has(result.identityKey));
     }
     const results = ranked.slice(0, limit);
