@@ -623,13 +623,15 @@ export class WorkflowService {
       if (settings.workflowSlug !== match.slug) settings = DEFAULT_MERGE_CONFLICT_WORKFLOW;
       settings = { ...settings, enabled: true, workflowSlug: match.slug };
       const admit = event.canAdmit;
+      const recoveryAdmission = input.recovery && input.canAdmit;
       input = { ...input, canAdmit: async () => {
         await this.authorize(actor);
         if (!await admit() || this.stopped) return false;
         // PR admission checks the owner, not the bound Agent. That Agent can
         // lose its project while the owner awaits a lease or workspace check.
         const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
-        return roots.includes(event.context.project) && !this.stopped && sameSelection(this.selected(event), match);
+        if (!roots.includes(event.context.project) || (recoveryAdmission && !await recoveryAdmission())) return false;
+        return !this.stopped && sameSelection(this.selected(event), match);
       } };
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
@@ -671,10 +673,11 @@ export class WorkflowService {
         const skipped = unavailable.get(model.backend + "/" + model.model);
         const automationRunId = randomUUID();
         return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async bindProviderSlot => {
-          if (input.recovery) {
-            workflowCheck(target.model && (role !== "high-risk-resolver" || !isLightweightHelperModel(target.model)),
-              "attested resolver model");
-            await input.recovery.admitTurn(target.model, target.backend);
+          const recovery = input.recovery;
+          const highRisk = role === "high-risk-resolver";
+          if (recovery) {
+            workflowCheck(target.backend === model.backend && target.model === model.model
+              && (!highRisk || !isLightweightHelperModel(model.model)), "attested resolver model");
           }
           workflowCheck(await input.canAdmit(), "worker admission");
           signal.throwIfAborted();
@@ -682,6 +685,12 @@ export class WorkflowService {
             const turn = await this.host.startAutomationHeadlessTurn({
               ...target, agentBackend: backend, agentThreadId: threadId, cwd: tree.cwd, input: [{ type: "text", text: prompt }],
               automationRunId, bindProviderSlot, automationName: "Merge conflict " + role, suppressBindingBroadcast: true,
+              admitRecovery: recovery && (async () => {
+                signal.throwIfAborted();
+                workflowCheck(await input.canAdmit(), "worker admission");
+                await recovery.admitTurn(model.model, model.backend, highRisk);
+                signal.throwIfAborted();
+              }),
               routing,
             });
             const child = { backend: turn.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };

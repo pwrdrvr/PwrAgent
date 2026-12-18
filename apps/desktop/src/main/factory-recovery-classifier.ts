@@ -22,14 +22,17 @@ export function createRecoveryClassifier(
       ? settings.resolveOpenAIDecisionsSettings().apiKeyId : settings.resolveDecisionModelSettings().jev?.apiKeyId;
     if (!expectedApiKeyId) throw new Error("Confirm the decision account in Settings.");
     if (Buffer.byteLength(JSON.stringify({ definition, input })) > 256 * 1024) throw new Error("Decision evidence too large.");
+    let preparing = false;
     let dispatched = false;
     const result = await decisions.invoke({ backend, threadId }, {
       definition: { ...definition, provider }, input, detail: "compact",
     }, signal ?? AbortSignal.timeout(60_000), undefined, {
-      provider, model, ...{ expectedApiKeyId },
+      provider, model, expectedApiKeyId,
       prepareDispatch: async () => {
+        if (preparing) throw new Error("Duplicate recovery classification.");
+        preparing = true;
         await authorize();
-        await reserveSpend({ projectKey, threadRef, claimId, maxUsd, planDigest: automation.planDigest });
+        await reserveSpend({ kind: "decision", projectKey, threadRef, claimId, maxUsd, planDigest: automation.planDigest });
         reserved(model, maxUsd);
         await authorize();
         return () => {

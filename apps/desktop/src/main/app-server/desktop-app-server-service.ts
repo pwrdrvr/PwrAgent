@@ -12881,7 +12881,9 @@ class DesktopAppServerService {
         : [];
       const recovery = this.launchRecovery;
       const receipt = recovery && pr.headSha && !isTerminalPullRequest(pr) ? recovery.receipt(pr) : undefined;
-      const covered = Boolean(receipt || (!watchOnly && this.hasRecoveryAttachment(prKey)));
+      const recoveryProject = winner && this.recoveryProject(winner);
+      const recoveryWinner = recoveryProject && recovery && this.isPrAutoDispatchAvailable()
+        && !isTerminalPullRequest(pr) && this.ownsLaunchRecovery(recoveryProject);
       if (receipt && recovery && this.backgroundPrPollingEnabled) {
         const owner = parseThreadUrl(receipt.threadRef);
         if (owner?.backend && owner.threadId && this.recoveryProject({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
@@ -12935,8 +12937,8 @@ class DesktopAppServerService {
           !projectAllowsPrWatches(this.threadKeyForgeAutomation(threadKey))
         );
       if (this.backgroundPrPollingEnabled && (hasWatch || !watchesHeld)) {
-        const failureCoveredThreadKeys = new Set(
-          outcomes.flatMap((outcome) =>
+        const failureCoveredThreadKeys = new Set<string>(
+          recoveryProject && !recoveryWinner ? [] : outcomes.flatMap((outcome) =>
             outcome.status === "scheduled"
             || outcome.status === "pending"
             || (outcome.status === "duplicate" && pr.mergeState === "conflicting"
@@ -12947,7 +12949,8 @@ class DesktopAppServerService {
         );
         // A repeated failure can arrive after the Auto-fix lease was consumed,
         // or during startup before its pending row has been restored.
-        if (covered) {
+        if (receipt || (recoveryWinner && outcomes.some(outcome =>
+          outcome.status === "scheduled" || outcome.status === "pending"))) {
           for (const key of watchThreadKeys ?? []) failureCoveredThreadKeys.add(key);
           if (receipt) {
             const owner = parseThreadUrl(receipt.threadRef);
@@ -15912,6 +15915,11 @@ class DesktopAppServerService {
 
   private launchRecovery?: ReturnType<typeof createFactoryLaunchRecovery>;
 
+  private ownsLaunchRecovery(projectKey: string) {
+    return getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+      && hasFactoryAutomaticWorkflowGrant(projectKey, getExistingDesktopConfigStore()?.read("factory"));
+  }
+
   installFactoryLaunchRecovery(ports: FactoryRecoveryOwnerPorts) {
     const registry = getDesktopBackendRegistry();
     const engine = createFactoryLaunchRecovery({
@@ -15921,8 +15929,7 @@ class DesktopAppServerService {
       now: Date.now,
       readAutomation: async (projectKey, threadRef) => {
         const current = await ports.readAutomation(projectKey, threadRef);
-        if (this.launchRecovery !== engine || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
-          || !hasFactoryAutomaticWorkflowGrant(projectKey, getExistingDesktopConfigStore()?.read("factory"))) return;
+        if (this.launchRecovery !== engine || !this.ownsLaunchRecovery(projectKey)) return;
         return current;
       },
       conflict: input => this.runMergeConflictWorkflow(input),
@@ -15956,28 +15963,20 @@ class DesktopAppServerService {
     const projectKey = this.recoveryProject(owner);
     const receipt = recovery?.receipt(pr);
     const prKey = getPrStatusKey(pr);
-    if (!projectKey && !receipt && !this.hasRecoveryAttachment(prKey)) return;
-    return async (canAdmit: () => Promise<boolean>) => {
+    if (!projectKey && !receipt) return;
+    return async (canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => {
       if (receipt) return "PR Late already claimed this head.";
-      if (!recovery || !projectKey) return "PR Late held. Confirm Factory owner and Auto-fix attachment.";
+      if (!recovery || !projectKey) return;
       const event = {
-        backend: owner.backend, threadId: owner.threadId, projectKey, threadRef: buildThreadUrl(owner), pr,
+        backend: owner.backend, threadId: owner.threadId, projectKey, threadRef: buildThreadUrl(owner), pr, claimWorkspace,
         canAdmit: async () => await canAdmit() && this.recoveryProject(owner) === projectKey
           && !getDesktopBackendRegistry().resolvePausedThreadProject(owner)
           && this.prStatusRegistry.get(prKey)?.pr.baseSha === pr.baseSha
           && this.prStatusRegistry.get(prKey)?.pr.baseRefName === pr.baseRefName,
       };
       const result = await recovery.handle(event);
-      return "PR Late recovery · " + result.phase;
+      return result && "PR Late recovery · " + result.phase;
     };
-  }
-
-  private hasRecoveryAttachment(prKey: string) {
-    for (const key of this.primaryPrThreadsByKey.get(prKey) ?? []) {
-      const owner = parseThreadIdentityKey(key);
-      if (owner && this.recoveryProject(owner)) return true;
-    }
-    return false;
   }
 
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {

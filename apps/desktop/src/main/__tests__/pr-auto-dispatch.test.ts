@@ -2144,3 +2144,52 @@ describe("PR Late exclusive recovery admission", () => {
     }
   });
 });
+
+it("PR Late joins the same branch exclusion as a running Forge conflict", async () => {
+  const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  const resolve = vi.fn(async () => "recovered");
+  const claim = vi.spyOn(store, "claimMergeConflictWorkflow").mockResolvedValue(false);
+  const h = createHarness({ currentPr, workflow: async () => "legacy",
+    recovery: () => async (_canAdmit, claim) => await claim() ? resolve() : undefined });
+  try {
+    await observe(h.coordinator, currentPr);
+    await runCountdown();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(claim).toHaveBeenCalledWith(expect.objectContaining({
+      workspace: JSON.stringify(["github.com/pwrdrvr/pwragent", "topic"]),
+    }));
+    expect(h.submitTurnIfIdle).not.toHaveBeenCalled();
+  } finally {
+    claim.mockRestore();
+    h.coordinator.close();
+  }
+});
+
+it("keeps an interrupted Forge publication out of the recovery resolver after restart", async () => {
+  const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  const workflow = vi.fn(async () => {
+    clock += PR_AUTO_DISPATCH_LEASE_MS + 1;
+    await store.recoverOrphanedThreadPrAutoDispatches({
+      budgetConfig: first.budgetConfig, now: clock, scheduledAt: clock + PR_AUTO_DISPATCH_DELAY_MS,
+    });
+    return "interrupted";
+  });
+  const first = createHarness({ currentPr, workflow });
+  await observe(first.coordinator, currentPr);
+  await runCountdown();
+  first.coordinator.close();
+  const repair = vi.fn(async () => "recovered");
+  const peer = createHarness({ currentPr, workflow, recovery: () => repair });
+  try {
+    await peer.coordinator.resume();
+    await runCountdown();
+    expect(workflow).toHaveBeenCalledOnce();
+    expect(repair).not.toHaveBeenCalled();
+    expect(peer.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(peer.onActivity).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining("Interrupted conflict publication"),
+    }));
+  } finally {
+    peer.coordinator.close();
+  }
+});

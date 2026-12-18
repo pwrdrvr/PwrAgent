@@ -23,12 +23,14 @@ export type FactoryRecoveryOwnerPorts = {
   readAutomation(projectKey: string, threadRef: string): Promise<FactoryRecoveryAutomation | undefined>;
   reserveSpend(request: {
     projectKey: string; threadRef: string; claimId: string; planDigest: string; maxUsd: number;
+    kind: "decision" | "repair" | "fallback";
   }): Promise<(actualUsd: number) => Promise<void>>;
   classify: RecoveryClassifier;
   verify(input: {
     claimId: string; projectKey: string; worktreePath: string; branch?: string;
     headOid: string; baseOid: string; baseBranch: string; policyKey: string; reviewedHeadOid: string;
     authorize(): Promise<void>;
+    signal?: AbortSignal;
   }): Promise<unknown>;
   push(input: {
     worktreePath: string; branch: string; headOid: string; remote: string; expectedRemoteOid: string;
@@ -43,6 +45,7 @@ export type FactoryRecoveryEvent = {
   threadRef: string;
   pr: PrSummary;
   canAdmit(): Promise<boolean>;
+  claimWorkspace?(): Promise<boolean>;
 };
 
 export type FactoryRecoveryCounters = {
@@ -58,8 +61,8 @@ export type RecoveryClassifier = (request: {
   event: FactoryRecoveryEvent;
   automation: FactoryRecoveryAutomation;
   claimId: string;
-  authorize(): Promise<void>;
-  reserved(model: string, usd: number): void;
+  authorize: () => Promise<void>;
+  reserved: (model: string, usd: number) => void;
   definition: Record<string, unknown>;
   input: unknown;
   signal?: AbortSignal;
@@ -99,7 +102,7 @@ export type RecoveryDeps = FactoryRecoveryOwnerPorts & {
    * With a candidate, also check ancestry and every new commit signature. */
   check(event: FactoryRecoveryEvent, cwd: string, candidate?: string): Promise<void>;
   repair(event: FactoryRecoveryEvent, cwd: string, evidence: RecoveryCiEvidence,
-    model: string, authorize: () => Promise<void>): Promise<string>;
+    model: string, authorize: () => Promise<void>, admitRecovery: () => Promise<void>): Promise<string>;
   conflict(input: MergeConflictDispatch): Promise<string | null>;
 };
 
@@ -142,8 +145,9 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
     if (record.phase === "claimed" || record.phase === "repair" || record.phase === "publishing") {
       return expired ? hold(event, record, interrupted) : record;
     }
-    if (record.phase === "published") {
-      return pr.headSha === record.candidate && (pr.mergeState === "conflicting"
+    if (record.phase === "published" || record.phase === "passed") {
+      const watchedHead = record.phase === "published" ? record.candidate : record.head;
+      return pr.headSha === watchedHead && (pr.mergeState === "conflicting"
         || (pr.checkState === "failing" && !pr.checksStillRunning)) ? hold(event, record, repeat) : record;
     }
     if (record.phase !== "retry" || !record.runId) return record;
@@ -161,11 +165,17 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
     }
   }
 
-  async function handle(event: FactoryRecoveryEvent): Promise<RecoveryRecord> {
+  async function handle(event: FactoryRecoveryEvent): Promise<RecoveryRecord | undefined> {
     const { pr, threadRef, projectKey } = event;
     const claimId = keyOf(pr);
     const prior = read(claimId);
     if (prior) return prior;
+    // Auto-fix and Factory have independent process leases. A non-owner
+    // returns the dispatch to the queue without tombstoning a shared head.
+    const readPolicy = () => deps.readAutomation(projectKey, threadRef);
+    if (pr.mergeState === "conflicting" && (!await readPolicy() || !await event.claimWorkspace?.())) return;
+    const automation = await readPolicy();
+    if (!automation) return;
     const head = pr.headSha ?? "";
     const base = pr.baseSha ?? "";
     const branch = normalizeBranch(pr.headRefName);
@@ -192,17 +202,17 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
       if (!cwd || conflictPrerequisite(pr, buildPullRequestStatusKey(pr), cwd, branch, baseBranch, base)) {
         throw new Hold("Check the attached owner worktree and the PR source and base refs. Fork recovery is disabled.");
       }
-      const readPolicy = () => deps.readAutomation(projectKey, threadRef);
-      const automation = await readPolicy();
-      if (!automation || automation.mode !== "live" || automation.paused || automation.excludedThreadRefs.includes(threadRef)
+      if (automation.mode !== "live" || automation.paused || automation.excludedThreadRefs.includes(threadRef)
         || automation.repairAuthority !== "auto_push" || !automation.planDigest) {
         throw new Hold("Check Factory ownership, exclusions, live mode and the separate repair push grant.");
       }
       const policyKey = digest([automation, claimId, base, branch, baseBranch]);
       async function authorize() {
+        if (await deps.directory(event) !== cwd || !await event.canAdmit()) throw new Hold(stale);
+        // Election, stack, placement and attachment probes can all yield. The
+        // owner's fresh policy + synchronous receipt fence come last.
         const current = await readPolicy();
         if (!current || policyKey !== digest([current, claimId, base, branch, baseBranch])
-          || await deps.directory(event) !== cwd || !await event.canAdmit()
           || deps.store.read(claimId) !== JSON.stringify(record)) throw new Hold(stale);
       }
       async function ready(candidate?: string) {
@@ -222,26 +232,32 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
         const result = await deps.classify({ event, automation, claimId: charge(), authorize: ready, reserved, definition, input, signal });
         if (result.estimatedUsd !== undefined) update({ counters: { ...record.counters,
           estimatedUsd: (record.counters.estimatedUsd ?? 0) + result.estimatedUsd } });
-        return result;
+        return { ...result, usage: result.estimatedUsd === undefined ? undefined
+          : { estimatedCostUsd: result.estimatedUsd, priceStatus: "estimated" } };
       };
-      const admitTurn = async (model: string, backend: AppServerBackendKind) => {
+      const admitTurn = async (model: string, backend: AppServerBackendKind, fallback = false) => {
         const maxUsd = automation.turnMaxUsd;
         if (!model || !(automation.spendUsd > 0) || maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0
           || !Object.values(automation.models).includes(model)) throw new Hold("Confirm the exact repair model and turn cost in Factory setup.");
         await authorize();
         await deps.validateModel(model, backend);
-        await deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd });
+        await deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd,
+          kind: fallback ? "fallback" : "repair" });
         // No provider invoice is available for an owner turn. Retain the entire reservation.
         reserved(model, maxUsd);
         update({ counters: { ...record.counters, repairTurns: record.counters.repairTurns + 1 } });
         await authorize();
       };
-      const verify = async (worktreePath: string, candidate: string, detached = false) => {
+      const verify = async (worktreePath: string, candidate: string, detached = false, signal?: AbortSignal) => {
         if (!isGitObjectId(candidate) || candidate === head || candidate === base) throw new Hold(stale);
-        const recheck = () => ready(detached ? undefined : candidate);
+        const recheck = async () => {
+          signal?.throwIfAborted();
+          await ready(detached ? undefined : candidate);
+          signal?.throwIfAborted();
+        };
         await recheck();
         await deps.verify({ claimId, projectKey, worktreePath, headOid: candidate, baseOid: base, baseBranch,
-          ...(!detached ? { branch } : {}), reviewedHeadOid: candidate, policyKey, authorize: recheck });
+          ...(!detached ? { branch } : {}), reviewedHeadOid: candidate, policyKey, authorize: recheck, signal });
         await recheck();
         // Claim the result head before issuing a push. A lost acknowledgement
         // cannot start another repair round on the just-published commit.
@@ -255,7 +271,15 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
           cwd, branch, headSha: head, baseRefName: baseBranch, baseSha: base,
           canAdmit: async () => { await authorize(); return deps.idle(event); },
           isIdle: () => deps.idle(event),
-          recovery: { decide, admitTurn, verify: (path, candidate) => verify(path, candidate, true) },
+          recovery: {
+            decide,
+            admitTurn: async (model, backend, fallback) => {
+              await ready();
+              await admitTurn(model, backend, fallback);
+              if (!deps.idle(event)) throw new Hold(stale);
+            },
+            verify: (path, candidate, signal) => verify(path, candidate, true, signal),
+          },
         });
         if (!result || !record.candidate) throw new Hold(reason);
         update({ phase: "published", detail: result, counters: { ...record.counters, pushes: 1 } });
@@ -277,17 +301,37 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
           || choice.answers[0]?.choice !== evidence.outcome) throw new Hold(ambiguous);
         await ready();
         if (evidence.outcome === "transient") {
-          update({ phase: "retry", detail: "Observing one retry of failed jobs and dependents on the same head.",
-            counters: { ...record.counters, failedJobRetries: 1 } });
-          // Ambiguous POST delivery must only be reconciled by reading the attempt.
-          await deps.ci.retry(event, evidence.runId, ready).catch(() => undefined);
+          reason = "Retry was not sent. Refresh the run and confirm the current repair grant.";
+          let sent = false;
+          try {
+            await deps.ci.retry(event, evidence.runId, ready, () => {
+              if (sent) throw new Hold(repeat);
+              update({ phase: "retry", detail: "Observing one retry of failed jobs and dependents on the same head.",
+                counters: { ...record.counters, failedJobRetries: 1 } });
+              sent = true;
+            });
+          } catch (error) {
+            // A definite refusal and a failure before the transport started
+            // need no reconciliation. Never replay an ambiguous POST.
+            if (!sent) throw error;
+            if (error instanceof Error && (
+              ("httpStatus" in error && typeof error.httpStatus === "number" && error.httpStatus >= 400 && error.httpStatus < 500)
+              || ("code" in error && error.code === "rate_limited")
+            )) throw new Hold("GitHub declined the retry. Check Actions permissions and run status.");
+          }
+          if (!sent) throw new Hold(reason);
         } else {
           reason = "Repair stopped. Inspect owner edits, signed commits, exact checks and remote lease before pushing.";
           const model = automation.models.repair;
           if (!model) throw new Hold("Select an attested repair model on the owning thread’s backend.");
-          await admitTurn(model, event.backend);
-          update({ phase: "repair" });
-          const candidate = await deps.repair(event, cwd, evidence, model, ready);
+          let admitted = false;
+          const candidate = await deps.repair(event, cwd, evidence, model, ready, async () => {
+            if (admitted) throw new Hold(repeat);
+            admitted = true;
+            update({ phase: "repair" });
+            await admitTurn(model, event.backend);
+          });
+          if (!admitted) throw new Hold(reason);
           await verify(cwd, candidate);
           await deps.push({ worktreePath: cwd, branch, headOid: candidate, remote: "origin", expectedRemoteOid: head,
             authorize: () => ready(candidate) });

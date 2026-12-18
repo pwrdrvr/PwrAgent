@@ -120,3 +120,31 @@ it("keeps journaled inline turns available to the next owner without changing or
   await run.owner.startAutomationHeadlessTurn(request);
   expect(run.startThread.mock.calls[0]![0]?.ephemeral).toBeFalsy();
 });
+
+it.each([{ model: "substitute" }, { model: "chosen", routedApiKeyId: "other" }])(
+  "refuses a substituted conflict worker target before charging or starting %j", async routed => {
+    const run = fixture();
+    run.routing.route.mockResolvedValue(routed);
+    const admitRecovery = vi.fn(async () => {});
+    await expect(run.owner.startAutomationHeadlessTurn({
+      backend: "codex", agentThreadId: "agent", automationRunId: "run", model: "chosen",
+      input: [{ type: "text", text: "Resolve conflict" }], admitRecovery,
+    })).rejects.toThrow(/recovery/i);
+    expect(admitRecovery).not.toHaveBeenCalled();
+    expect(run.startTurn).not.toHaveBeenCalled();
+  },
+);
+
+it("admits one exact conflict target only after routing", async () => {
+  const run = fixture();
+  const admitRecovery = vi.fn(async () => {
+    expect(run.routing.route).toHaveBeenCalledOnce();
+    expect(run.startTurn).not.toHaveBeenCalled();
+  });
+  await run.owner.startAutomationHeadlessTurn({
+    backend: "codex", agentThreadId: "agent", automationRunId: "run", model: "chosen",
+    input: [{ type: "text", text: "Resolve conflict" }], admitRecovery,
+  });
+  expect(admitRecovery).toHaveBeenCalledOnce();
+  expect(run.startTurn).toHaveBeenCalledWith(expect.objectContaining({ model: "chosen" }));
+});

@@ -22,7 +22,7 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
       cwd, branch: normalizeBranch(pr.headRefName), baseRefName: normalizeBranch(pr.baseRefName),
       baseSha: pr.baseSha!, headSha: pr.headSha!, prKey: buildPullRequestStatusKey(pr), isIdle: () => true,
     }, candidate),
-    repair: async ({ pr, backend, threadId }, cwd, evidence, model, authorize) => {
+    repair: async ({ pr, backend, threadId }, cwd, evidence, model, authorize, admitRecovery) => {
       if (isLightweightHelperModel(model)) throw new Error("A capable coding model is required.");
       const prKey = buildPullRequestStatusKey(pr);
       const done = Promise.withResolvers<boolean>();
@@ -40,7 +40,7 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
       const timeout = setTimeout(() => done.resolve(false), 30 * 60_000);
       try {
         const result = await registry.submitTurnIfIdle({
-          backend, threadId, model, origin: "automation",
+          backend, threadId, model, origin: "automation", admitRecovery,
           canAdmit: async () => { await authorize(); return true; },
           messageOrigin: { kind: "pwragent", prAutomation: {
             kind: "auto-fix", prKey, prNumber: pr.number, headSha: pr.headSha!, eventKinds: ["ci-failure"],

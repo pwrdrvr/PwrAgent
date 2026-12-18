@@ -9,7 +9,7 @@ it.each(["shared", "unknown", "repeat"] as const)("stops %s once without waking 
   f.set(cause);
   const original = await createFactoryLaunchRecovery(f.deps).handle(f.event);
   await createFactoryLaunchRecovery(f.deps).handle(f.event);
-  expect(original.counters.interventions).toBe(1);
+  expect(original?.counters.interventions).toBe(1);
   expect(f.effects).toEqual(["inspect", "report/held"]);
 });
 
@@ -22,7 +22,7 @@ it("never infers push authority from permission to open a PR", async () => {
 
 it("a lost retry acknowledgement and stale attempt survive restart without replaying the POST", async () => {
   const f = fixture();
-  f.deps.ci.retry = async () => { f.effects.push("sent"); throw new Error("lost ack"); };
+  f.deps.ci.retry = async (_event, _run, _guard, dispatch) => { dispatch(); f.effects.push("sent"); throw new Error("lost ack"); };
   await createFactoryLaunchRecovery(f.deps).handle(f.event);
   const next = createFactoryLaunchRecovery(f.deps);
   f.deps.ci.observe = async () => "waiting";
@@ -37,7 +37,7 @@ it("routes a regression to its owner and pushes one checked signed head under th
   const f = fixture();
   f.set("regression");
   const result = await createFactoryLaunchRecovery(f.deps).handle(f.event);
-  expect(result.counters.pushes).toBe(1);
+  expect(result?.counters.pushes).toBe(1);
   expect(f.effects).toEqual(["inspect", "repair/owner/strong", "verify/" + f.candidate,
     "push/" + f.event.pr.headSha + "/" + f.candidate, "report/published"]);
 });
@@ -54,7 +54,7 @@ it.each(["base", "grant", "plan", "edits", "model", "check"])("holds a regressio
     if (kind === "check") throw new Error("lint");
   };
   const result = await createFactoryLaunchRecovery(f.deps).handle(f.event);
-  expect(result.phase).toBe("held");
+  expect(result?.phase).toBe("held");
   expect(f.effects.filter(e => e.startsWith("push"))).toEqual([]);
   if (kind === "model") expect(f.effects).toEqual(["inspect", "report/held"]);
 });
@@ -98,4 +98,24 @@ it("bounds externally visible work to one delivery across process races, revocat
   } finally {
     clock.restore();
   }
+});
+
+it("does not let an instance without the Factory lease consume the elected owner's head", async () => {
+  const f = fixture();
+  const peer = createFactoryLaunchRecovery({ ...f.deps, readAutomation: async () => undefined });
+  await peer.handle(f.event);
+  expect(peer.receipt(f.event.pr)).toBeUndefined();
+  await createFactoryLaunchRecovery(f.deps).handle(f.event);
+  expect(f.effects).toContain("retry");
+});
+
+it("rechecks the current grant after asynchronous stack and attachment reads", async () => {
+  const f = fixture();
+  f.deps.ci.retry = async (_event, _run, authorize) => {
+    f.event.canAdmit = async () => { f.automation.paused = true; return true; };
+    await authorize();
+    f.effects.push("sent");
+  };
+  await createFactoryLaunchRecovery(f.deps).handle(f.event);
+  expect(f.effects).not.toContain("sent");
 });

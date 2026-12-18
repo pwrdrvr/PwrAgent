@@ -36,7 +36,7 @@ export interface ConflictWorktree {
   push: (guard: {
     canAdmit: () => Promise<boolean>;
     signal: AbortSignal;
-    verify?: (path: string, candidate: string) => Promise<void>;
+    verify?: (path: string, candidate: string, signal: AbortSignal) => Promise<void>;
     onMigrationApproved?: (candidate: string) => void;
     onPublishing?: () => void;
   }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean; migrationChecked?: boolean }>;
@@ -269,8 +269,14 @@ export async function withConflictWorktree<T>(
           }
           if (verify) {
             signal.throwIfAborted();
-            await verify(worktreePath, newHeadSha);
-            if (await verifyHead(worktreePath, baseSha) !== newHeadSha) throw new Error("Verified head changed.");
+            checking = (async () => {
+              await verify(worktreePath, newHeadSha, signal);
+              signal.throwIfAborted();
+              await requireSignatures(worktreePath, baseSha, newHeadSha);
+              if (await verifyHead(worktreePath, baseSha) !== newHeadSha) throw new Error("Verified head changed.");
+            })();
+            await checking;
+            signal.throwIfAborted();
           }
           await requireRemote(worktreePath, input, headSha);
           const ref = "refs/heads/" + branch;
@@ -311,6 +317,11 @@ export async function withConflictWorktree<T>(
   }
 }
 
+async function requireSignatures(cwd: string, headSha: string, candidate: string) {
+  const signatures = await git(cwd, "log", "--format=%G?", headSha + ".." + candidate);
+  if (!/^G(?:\r?\nG)*$/.test(signatures)) throw new Error("Repair commits must have valid trusted signatures.");
+}
+
 /** Reuse the conflict workflow's exact remote and edit-preservation checks. */
 export async function checkRecoveryCheckout(input: ConflictWorktreeInput, candidate?: string) {
   const { cwd, branch, baseRefName, headSha } = input;
@@ -323,8 +334,7 @@ export async function checkRecoveryCheckout(input: ConflictWorktreeInput, candid
     if (!isGitObjectId(candidate) || await git(cwd, "merge-base", headSha, candidate) !== headSha) {
       throw new Error("Repair does not extend the published head.");
     }
-    const signatures = await git(cwd, "log", "--format=%G?", headSha + ".." + candidate);
-    if (!/^G(?:\r?\nG)*$/.test(signatures)) throw new Error("Repair commits must have valid trusted signatures.");
+    await requireSignatures(cwd, headSha, candidate);
   }
   await requireRemote(cwd, input, headSha);
 }

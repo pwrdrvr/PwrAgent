@@ -27,6 +27,7 @@ import {
   readTurnStatus,
   turnIdFromTerminalNotification,
 } from "./backend-registry-notifications";
+import { assertRecoveryTarget } from "./recovery-turn-admissions";
 import type { BackendClient } from "./backend-registry-types";
 import { executionModeSettings } from "./execution-mode-settings";
 import type { RegistryContext, RegistryHost } from "./registry-context";
@@ -113,6 +114,7 @@ export class HeadlessAutomationTurns {
     suppressBindingBroadcast?: boolean;
     /** The workflow journal must be able to read this exact turn after a restart. */
     persistWorkflowTurn?: true;
+    admitRecovery?: () => Promise<void>;
     bindProviderSlot?: (threadId: string) => void;
     workflowAdmission?: { signal: AbortSignal; authorize: () => Promise<void>; submitting?: (pending: boolean) => void };
   }): Promise<{
@@ -184,6 +186,7 @@ export class HeadlessAutomationTurns {
     let modelSettings = selected ? {
       ...routed, ...await this.host().admitNewThreadModelSettings(params.backend, routed),
     } : routed;
+    if (params.admitRecovery) assertRecoveryTarget(params.model, modelSettings);
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,
@@ -287,6 +290,11 @@ export class HeadlessAutomationTurns {
         return this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => {
           admission?.signal.throwIfAborted();
           if (retry && record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
+          if (params.admitRecovery) {
+            if (retry) throw new Error("Recovery workers cannot retry with a new selection.");
+            assertRecoveryTarget(params.model, modelSettings);
+            await params.admitRecovery();
+          }
           params.bindProviderSlot?.(headlessThread.threadId);
           admission?.submitting?.(true);
           return !client

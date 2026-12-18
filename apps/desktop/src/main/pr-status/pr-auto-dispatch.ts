@@ -112,8 +112,8 @@ export type MergeConflictDispatch = Identity & {
   isIdle: () => boolean;
   recovery?: {
     decide(definition: Record<string, unknown>, input: unknown, signal: AbortSignal): Promise<{ answers: unknown }>;
-    admitTurn(model: string, backend: AppServerBackendKind): Promise<void>;
-    verify(path: string, candidate: string): Promise<void>;
+    admitTurn(model: string, backend: AppServerBackendKind, fallback?: boolean): Promise<void>;
+    verify: (path: string, candidate: string, signal?: AbortSignal) => Promise<void>;
   };
 };
 
@@ -156,7 +156,7 @@ export class PrAutoDispatchCoordinator {
       // The operator-selected recovery path consumes the same election, budget
       // and lease as Auto-fix. A stop must never fall through to another wake.
       recovery?: (owner: Identity, pr: PrSummary) =>
-        ((canAdmit: () => Promise<boolean>) => Promise<string>) | undefined;
+        ((canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => Promise<string | undefined>) | undefined;
       // Resolve only on the winning thread. A bound CI workflow replaces the
       // wake for this incident. Its own isolated workers acquire provider slots.
       ciWorkflow?: (owner: Identity, pr: PrSummary) =>
@@ -826,7 +826,7 @@ export class PrAutoDispatchCoordinator {
     };
     const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint, () => { leaseLost = true; });
     let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>
-      | { status: "silent"; receipt: string };
+      | { status: "silent"; receipt: string; warning?: boolean };
     let conflictFailure = begin.record.conflictFailure;
     try {
       const wakeOwner = () => this.options.registry.submitTurnIfIdle({
@@ -864,8 +864,21 @@ export class PrAutoDispatchCoordinator {
         },
       });
       const workflow = this.options.mergeConflictWorkflow;
+      const claimWorkspace = async () => {
+        if (!currentPr || !await canAdmit()) return false;
+        const workspace = JSON.stringify([currentEvent.prKey.split("#")[0], normalizeBranch(currentPr.headRefName)]);
+        return this.options.store.claimMergeConflictWorkflow({
+          ...identity, fingerprint, ownerId: this.ownerId, workspace,
+        });
+      };
       if (recovery) {
-        submission = { status: "silent", receipt: await recovery(canAdmit) };
+        if (begin.record.conflictWorkspace || conflictFailure) {
+          submission = { status: "silent", warning: true, receipt: conflictFailure
+            ?? "Interrupted conflict publication. Inspect workflow runs and remote head before taking action." };
+        } else {
+          const receipt = await recovery(canAdmit, claimWorkspace);
+          submission = receipt ? { status: "silent", receipt } : { status: "busy" };
+        }
       } else if (ciWorkflow) {
         const receipt = await ciWorkflow(canAdmit);
         submission = receipt ? { status: "silent", receipt } : { status: "busy" };
@@ -876,14 +889,11 @@ export class PrAutoDispatchCoordinator {
         // expired heartbeat cannot prove a push failed, so never run it again.
         conflictFailure = "The previous workflow was interrupted and its push outcome is unknown. Inspect workflow runs and the remote head before taking action.";
         submission = await wakeOwner();
-      } else if (!currentPr || !await canAdmit()) {
+      } else if (!currentPr) {
         submission = { status: "busy" };
       } else {
         const branch = normalizeBranch(currentPr.headRefName);
-        const workspace = JSON.stringify([currentEvent.prKey.split("#")[0], branch]);
-        const claimed = await this.options.store.claimMergeConflictWorkflow({
-          ...identity, fingerprint, ownerId: this.ownerId, workspace,
-        });
+        const claimed = await claimWorkspace();
         if (!claimed) {
           submission = { status: "busy" };
         } else {
@@ -958,7 +968,7 @@ export class PrAutoDispatchCoordinator {
       status: "dispatched",
       now: this.now(),
     });
-    if (submission.status === "silent") activity(submission.receipt, "ok");
+    if (submission.status === "silent") activity(submission.receipt, submission.warning ? "warning" : "ok");
     else activity(`Repair started (attempt ${begin.attemptCount}/${MAX_PR_AUTO_DISPATCH_ATTEMPTS_PER_INCIDENT})`, "active");
     if (completion?.budget.paused) {
       await this.notifyBudgetStatus(completion.budget);

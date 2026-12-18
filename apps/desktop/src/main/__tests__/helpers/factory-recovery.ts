@@ -6,7 +6,7 @@ import type {
 export function fixture(scheduler?: fc.Scheduler) {
   const event: FactoryRecoveryEvent = {
     backend: "codex", threadId: "owner", threadRef: "owner-ref", projectKey: "directory:/test",
-    canAdmit: async () => true,
+    canAdmit: async () => true, claimWorkspace: async () => true,
     pr: {
       org: "example", repo: "test", number: 1, title: "Fixture", provider: "github.com",
       url: "https://github.com/example/test/pull/1", state: "failing", lifecycleState: "open",
@@ -45,7 +45,7 @@ export function fixture(scheduler?: fc.Scheduler) {
         await schedule("read");
         return { runId: 1, baseRunId: 2, attempt: 1, jobs: [], outcome: cause };
       },
-      retry: async (_event, _run, authorize) => { await authorize(); effects.push("retry"); },
+      retry: async (_event, _run, authorize, dispatch) => { await authorize(); dispatch(); effects.push("retry"); },
       observe: async () => { await schedule("result"); return "failed"; },
     },
     classify: async ({ reserved, authorize }) => {
@@ -54,7 +54,8 @@ export function fixture(scheduler?: fc.Scheduler) {
       return { answers: [{ choice: cause }] };
     },
     reserveSpend: async () => async () => {},
-    repair: async (owner, _cwd, _evidence, model, authorize) => {
+    repair: async (owner, _cwd, _evidence, model, authorize, admitRecovery) => {
+      await admitRecovery();
       await authorize();
       effects.push("repair/" + owner.threadId + "/" + model);
       await schedule("terminal");

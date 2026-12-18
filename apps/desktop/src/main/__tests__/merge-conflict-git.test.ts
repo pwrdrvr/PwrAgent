@@ -753,3 +753,45 @@ it("PR Late never publishes when the exact detached candidate fails mandatory lo
     expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
   });
 });
+
+it("rejects unsigned commits in the inspected detached range even when checks succeed", async () => {
+  const { input, remote } = await fixture(false);
+  await withConflictWorktree(input, async tree => {
+    await tree.inspect();
+    await expect(tree.push({ ...allowed, verify: async () => {} })).rejects.toThrow(/signature/);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+  });
+});
+
+it("drains an aborted recovery check before removing the checkout", async () => {
+  const { input } = await fixture(false);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  let pending: Promise<unknown> | undefined;
+  let drained = false;
+  const remove = vi.spyOn(managed, "removeManagedWorktree");
+  try {
+    const run = withConflictWorktree(input, async tree => {
+      await tree.inspect();
+      pending = tree.push({ ...allowed, signal: controller.signal, verify: async () => {
+        entered.resolve();
+        await release.promise;
+        drained = existsSync(tree.cwd);
+      } }).catch(error => error);
+      await entered.promise;
+      controller.abort("timeout");
+    });
+    await entered.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const premature = remove.mock.calls.length;
+    release.resolve();
+    await run;
+    expect(await pending).toBe("timeout");
+    expect(premature).toBe(0);
+    expect(drained).toBe(true);
+  } finally {
+    release.resolve();
+    remove.mockRestore();
+  }
+});

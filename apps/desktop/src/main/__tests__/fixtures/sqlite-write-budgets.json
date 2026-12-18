@@ -5,6 +5,8 @@
   "factory-merge-publication-admit": {"commits": 2, "note": "Claim and settle a single authorized merge under duplicate delivery", "observedWalBytes": 24752, "rowsChanged": 2, "statements": 2},
   "factory-merge-publication-observe": {"commits": 3, "note": "Attach published PR, record the gate and its observation-only recommendation", "observedWalBytes": 45352, "rowsChanged": 3, "statements": 3},
   "factory-launch-ready-pr": {"commits": 1, "note": "Attach one confirmed ready PR after restart. Publisher receipts live outside SQLite.", "observedWalBytes": 16512, "rowsChanged": 1, "statements": 1},
+  "factory-recovery-conflict": {"commits": 10, "note": "One PR Late conflict with a repeated failure after restart. Duplicate deliveries do not write.", "observedWalBytes": 82432, "rowsChanged": 11, "statements": 11},
+  "factory-recovery-priced": {"commits": 10, "note": "One PR Late priced with a repeated failure after restart. Duplicate deliveries do not write.", "observedWalBytes": 82432, "rowsChanged": 11, "statements": 11},
   "factory-recovery-regression": {"commits": 9, "note": "One PR Late regression with a repeated failure after restart. Duplicate deliveries do not write.", "observedWalBytes": 74192, "rowsChanged": 10, "statements": 10},
   "factory-recovery-transient": {"commits": 5, "note": "One PR Late transient with a repeated failure after restart. Duplicate deliveries do not write.", "observedWalBytes": 41232, "rowsChanged": 5, "statements": 5},
   "workflow-script-fallback": {"commits": 17, "note": "Pinned nested failure and one accepted group helper after refusal", "observedWalBytes": 284280, "rowsChanged": 18, "statements": 22},

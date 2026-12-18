@@ -597,3 +597,21 @@ classifier = "none"
     removeTempStateDbDir(tempDir);
   }
 });
+
+it("a skipped PR Late attachment cannot veto an ordinary elected winner", async () => {
+  const { service, pr, identity } = await autoFixFixture();
+  service["primaryPrThreadsByKey"].set(buildThreadIdentityKey("codex", "skipped"), [buildPullRequestStatusKey(pr)]);
+  service["recoveryProject"] = owner => owner.threadId === "skipped" ? "directory:/skipped" : undefined;
+  expect(service["recoveryRoute"](identity, pr)).toBeUndefined();
+});
+
+it.each(["closed", "disabled", "no winner", "missing owner"])("keeps failure watches when recovery cannot cover them (%s)", async kind => {
+  const { service, pr } = await autoFixFixture();
+  service["recoveryProject"] = () => "directory:/project";
+  if (kind === "closed") pr.lifecycleState = "closed";
+  if (kind === "disabled") service["prAutoDispatchAllowed"] = false;
+  if (kind === "no winner") service["getPrAutoDispatchWinner"] = async () => undefined;
+  const watch = vi.spyOn(service["getPrStatusWatchCoordinator"](), "handleStatusSnapshot").mockResolvedValue(0);
+  await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+  expect(watch.mock.calls[0]?.[2]?.size).toBe(0);
+});

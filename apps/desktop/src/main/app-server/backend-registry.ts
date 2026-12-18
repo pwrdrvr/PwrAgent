@@ -39,6 +39,7 @@ import {
 } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import type { ThreadModelSettings } from "./thread-model-settings";
 import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
+import { RecoveryTurnAdmissions } from "./recovery-turn-admissions";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
 import type { TurnEventDelivery, TurnEventObservers } from "./turn-event-observer";
 import { codexModelProviderPickerValue, providerPickerValue } from "@pwragent/shared/provider-picker";
@@ -1244,6 +1245,7 @@ class CompactionRecoveryRevoked extends Error {
 }
 
 type IdleSubmission = {
+  admitRecovery?: () => Promise<void>;
   model?: string;
   routing?: ThreadTurnQueueEntry["routing"];
   backend: AppServerBackendKind;
@@ -1703,6 +1705,7 @@ export class DesktopBackendRegistry {
   >();
   private lastThreadNameEventSequence = 0;
   private hasLoggedNotificationsEnabledError = false;
+  private readonly recoveryTurns = new RecoveryTurnAdmissions();
   private readonly threadTurnQueue: ThreadTurnQueue;
   private readonly providerConcurrencyScheduler: ProviderConcurrencyScheduler;
   private readonly providerConcurrencyAdmissionListeners: Set<
@@ -14307,7 +14310,7 @@ export class DesktopBackendRegistry {
         callerOrigin: "automation",
       });
     }
-    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, stillCurrent, ...entry } = params;
+    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, stillCurrent, admitRecovery, ...entry } = params;
     const join = joinRunningTurn && isSteerableAgentTraffic(entry.messageOrigin);
     const handoff = reviewAutoFixHandoff && Boolean(entry.messageOrigin?.reviewAutoFix);
     const overlay = await this.overlayStore.getThreadOverlayState({ backend: params.backend, threadId: params.threadId });
@@ -14335,6 +14338,7 @@ export class DesktopBackendRegistry {
     try {
       return await this.admitThreadAttachments(entry, async (input, onAdmission): Promise<JoinedSubmissionResult> => {
         // Attachment preparation can yield to a new stack or archive observation.
+        if (join && admitRecovery) throw new Error("Recovery requires an idle owner thread.");
         if (join && (canAdmit || stillCurrent)) {
           return this.threadTurnQueue.submitSteer({ ...entry, input, origin }, {
             onAdmission,
@@ -14342,6 +14346,10 @@ export class DesktopBackendRegistry {
           });
         }
         if (!guard && !await passesAdmission()) return { status: "busy" };
+        if (admitRecovery) {
+          return this.recoveryTurns.submit(entry, admitRecovery, id =>
+            this.threadTurnQueue.submitIfIdle({ ...entry, id, input, origin }, { onAdmission }));
+        }
         return join
           ? this.threadTurnQueue.submitSteer({ ...entry, input, origin }, { onAdmission })
           : this.threadTurnQueue.submitIfIdle({
@@ -15796,6 +15804,8 @@ export class DesktopBackendRegistry {
             onSessionClosed();
           };
           try {
+            const recovery = this.recoveryTurns.take(params, prepared);
+            if (recovery) await recovery;
             const started = await this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed });
             startedTurnId = started.turnId;
             if (endedTurnIds) {
@@ -15942,12 +15952,16 @@ export class DesktopBackendRegistry {
           ...identity, origin: resolveThreadMessageOrigin(params), turnInputSource: resolveTurnInputSource(params),
           reviewFix: params.reviewFix, input: params.input,
         }),
-        submit: () => this.startAcpTurn({
-          ...identity, input,
-          model: modelSettings.model,
-          reasoningEffort: modelSettings.reasoningEffort,
-          ...(acpCompactTurn ? { isCompactCommand: true } : {}),
-        }, { executionMode: params.executionMode }),
+        submit: async () => {
+          const recovery = this.recoveryTurns.take(params, modelSettings);
+          if (recovery) await recovery;
+          return this.startAcpTurn({
+            ...identity, input,
+            model: modelSettings.model,
+            reasoningEffort: modelSettings.reasoningEffort,
+            ...(acpCompactTurn ? { isCompactCommand: true } : {}),
+          }, { executionMode: params.executionMode });
+        },
         bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
         consumeReviewContexts: () => this.overlayStore.consumeManagedReviewContexts({
           ...identity, entryIds: legacyReviewContextEntryIds,
@@ -16338,6 +16352,10 @@ export class DesktopBackendRegistry {
           }));
           const started = await this.threadGoals.startAdmitted(params.threadId, params.id, async () => {
             await this.assertThreadNotLocked(params.backend, params.threadId);
+            const recovery = this.recoveryTurns.take(params, {
+              ...turnParams, model: dispatchCollaborationMode?.settings?.model ?? turnParams.model,
+            });
+            if (recovery) await recovery;
             return await start();
           });
           activeTurnMode = effectiveMode;
