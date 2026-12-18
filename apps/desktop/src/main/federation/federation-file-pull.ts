@@ -295,3 +295,16 @@ function isWithin(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
+
+export async function pullDesktopMarkdown(
+  client: ReturnType<typeof import("./pwf3-desktop-resource-adapter").desktopTransfers>,
+  request: import("@pwragent/shared/contracts/settings").ReadMarkdownFileRequest,
+): Promise<ReadMarkdownFileResponse> {
+  if (!request.thread || !isFilePreviewPath(request.path)) throw new Error("File preview requires a thread and a supported file.");
+  const { backend, threadId } = request.thread;
+  const { bytes } = await client.download({
+    purpose: "filePull", target: { kind: "thread", thread: { backend, threadId } }, selector: { path: request.path },
+  });
+  if (bytes.length > FILE_PULL_MAX_BYTES) throw new Error("File is too large to preview (maximum 2 MiB).");
+  return { path: request.path, content: Buffer.from(bytes).toString("utf8") };
+}

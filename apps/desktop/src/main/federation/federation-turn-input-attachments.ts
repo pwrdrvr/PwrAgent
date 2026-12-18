@@ -742,3 +742,43 @@ function transferKey(
 ): string {
   return `${sourceInstanceId}\u0000${transferId}`;
 }
+
+// Stage under exactly the same local-file policy as the standalone bridge.
+// The native command carries only text and owner-committed references.
+export async function prepareDesktopTurnInput(
+  transfers: ReturnType<typeof import("./pwf3-desktop-resource-adapter").desktopTransfers>,
+  thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey,
+  input: readonly AppServerTurnInputItem[],
+  privateStorageRoots: readonly string[],
+  signal: AbortSignal,
+) {
+  const text: string[] = [];
+  const resources = [];
+  let remaining = MAX_TURN_INPUT_ATTACHMENT_BYTES;
+  for (const item of input) {
+    signal.throwIfAborted();
+    if (item.type === "text") {
+      text.push(item.text);
+      continue;
+    }
+    if (resources.length >= 8) throw new Error("Attach at most eight files.");
+    const staged = await stageTransferableInput(item, { privateStorageRoots });
+    if (!staged) throw new Error("This turn input cannot be represented by PWF3.");
+    const file = await normalizeFederationImageFile(staged, true);
+    const name = sanitizeTurnAttachmentName(file.name, path.basename(file.path));
+    const bytes = await readFile(file.path, { signal });
+    if ((remaining -= bytes.length) < 0) throw new Error("Turn attachments exceed 128 MiB.");
+    if (file.type === "localFile" && file.mimeType === THREAD_FILE_MIME) {
+      resources.push(await transfers.threadFile(thread, name, bytes, signal));
+    } else {
+      const mediaType = file.type === "localFile" ? file.mimeType ?? "application/octet-stream"
+        : bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) ? "image/png"
+        : bytes[0] === 0xff && bytes[1] === 0xd8 ? "image/jpeg"
+        : bytes.toString("ascii", 0, 3) === "GIF" ? "image/gif"
+        : bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
+      if (!mediaType) throw new Error("Unsupported turn image.");
+      resources.push(await transfers.turnInput(thread, name, mediaType, bytes, signal));
+    }
+  }
+  return { input: text.join("\n"), ...(resources.length && { resources }) };
+}
