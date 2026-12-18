@@ -585,10 +585,7 @@ function ThreadSearchSemanticNotice(props: {
   const { lead, detail } = describeSemanticGaps(props.status);
   const local = props.status.gaps.find((gap) => gap.instanceLabel === undefined);
   return (
-    <div
-      className={`thread-search-semantic-notice thread-search-semantic-notice--${props.status.kind}`}
-      role="status"
-    >
+    <div className="thread-search-semantic-notice" role="status">
       <p className="thread-search-semantic-notice__text">
         <strong>{lead}</strong> {detail}
       </p>
