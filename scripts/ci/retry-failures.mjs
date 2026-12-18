@@ -67,20 +67,29 @@ export function planUnitRetry(report, budget) {
     if (suite.errors || !suite.project || !suite.file || !Array.isArray(suite.tests)) {
       throw new Error("A suite failed outside an individual test");
     }
+    const failedNames = new Set();
     for (const test of suite.tests) {
       if (!["passed", "failed", "skipped"].includes(test.state)) {
         throw new Error("The first run left an unfinished test");
       }
       if (test.state !== "failed") continue;
       if (!test.id || !test.name || ids.has(test.id)) throw new Error("Ambiguous test identity");
-      if (suite.tests.filter((candidate) => candidate.name === test.name).length !== 1) {
-        throw new Error(`Cannot select duplicate test name: ${test.name}`);
-      }
+      if (tests.length >= budget) throw new Error(`Cannot retry more than ${budget} failed tests (budget exceeded)`);
+      if (failedNames.has(test.name)) throw new Error(`Cannot select duplicate test name: ${test.name}`);
+      failedNames.add(test.name);
       ids.add(test.id);
       tests.push({ ...test, project: suite.project, file: suite.file });
     }
+    // The name filter must not also select a passing or skipped sibling.
+    if (failedNames.size) {
+      for (const test of suite.tests) {
+        if (test.state !== "failed" && failedNames.has(test.name)) {
+          throw new Error(`Cannot select duplicate test name: ${test.name}`);
+        }
+      }
+    }
   }
-  if (!tests.length || tests.length > budget) {
+  if (!tests.length) {
     throw new Error(`Cannot retry ${tests.length} failed tests (budget: ${budget})`);
   }
   return { tests };
@@ -181,6 +190,7 @@ export function unresolvedUnitTests(plan, report, status) {
   if (report?.complete !== true || report.shutdownComplete !== true || report.unhandledErrors !== 0
     || !Array.isArray(report.suites)) throw new Error("Unit retry did not finish cleanly");
   const remaining = new Map(plan.tests.map((test) => [test.id, test]));
+  if (remaining.size !== plan.tests.length) throw new Error("Duplicate unit replay identity");
   const failed = [];
   for (const suite of report.suites) {
     if (suite.errors !== 0 || !Array.isArray(suite.tests)) throw new Error("Unit retry suite failed");

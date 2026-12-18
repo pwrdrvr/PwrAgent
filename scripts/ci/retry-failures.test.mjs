@@ -34,6 +34,26 @@ const report = (tests, overrides = {}) => ({
 });
 
 describe("unit retry selection", () => {
+  it("rejects duplicate replay identities even when one matching result passed", () => {
+    const plan = planUnitRetry(report([test("a", "one")]), 20);
+    const retry = report([test("a", "one", "passed")], { reason: "passed" });
+    expect(() => unresolvedUnitTests({ tests: [...plan.tests, ...plan.tests] }, retry, 0)).toThrow();
+  });
+
+  it.each([20, 40])("bounds name lookups for %i failures with a budget of 20", (failures) => {
+    let reads = 0;
+    const cases = Array.from({ length: 40 }, (_, index) => ({
+      id: String(index), state: index < failures ? "failed" : "passed",
+      get name() {
+        reads++;
+        return String(index);
+      },
+    }));
+    if (failures > 20) expect(() => planUnitRetry(report(cases), 20)).toThrow(/budget/);
+    else expect(planUnitRetry(report(cases), 20).tests).toHaveLength(failures);
+    expect(reads).toBeLessThanOrEqual(4 * cases.length);
+  });
+
   it("hands off exactly the tests still failing after a fully accounted retry", () => {
     const tests = [test("a", "one"), test("b", "two")];
     const plan = planUnitRetry(report(tests), 20);
