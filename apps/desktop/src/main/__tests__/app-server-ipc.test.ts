@@ -15386,7 +15386,54 @@ describe("app server ipc", () => {
     ] });
   });
 
-  async function checkAutomaticMergeBuildWatch(input: {
+  it("collects secondary merge waits in linear work as attachments change", async () => {
+    const { appServerService, service, restore } = await renamedRepositoryService();
+    const thread = { backend: "codex" as const, threadId: "poll-secondary" };
+    const key = "codex:poll-secondary";
+    const prs = Array.from({ length: 32 }, (_, i) => githubPr({
+      org: "fixture", repo: "secondary", number: i + 1, state: "pending", explicitlyAttached: true,
+      url: `https://github.com/fixture/secondary/pull/${i + 1}`,
+    }));
+    let visits = 0;
+    const poll = async (attached: PrSummary[], wanted: PrSummary[]) => {
+      service.threadDependencyCoordinator = { active: () => wanted.map((pr) => ({
+        ...thread, status: "waiting", evidence: [{
+          condition: { ...thread, when: "merge_build", prUrl: pr.url }, state: "waiting", prUrl: pr.url,
+        }],
+      })) };
+      service.setThreadPrAttachment(key, {
+        backend: thread.backend, primaryRepoKey: "github.com/fixture/primary",
+        prs: new Proxy(attached, {
+          get(rows, prop, receiver) {
+            if (typeof prop === "string" && /^\d+$/.test(prop)) visits++;
+            return Reflect.get(rows, prop, receiver);
+          },
+        }),
+      });
+      visits = 0;
+      const targets = await appServerService["collectPrPollTargetsWithWatches"]();
+      const actual = targets.filter((target) => target.threadKeys.includes(key)).map((target) => target.pr.url);
+      const wantedUrls = new Set(wanted.map((pr) => pr.url));
+      const expected = attached.filter((pr) => pr.explicitlyAttached && wantedUrls.has(pr.url)).map((pr) => pr.url);
+      expect(actual.sort()).toEqual(expected.sort());
+      const owned = prs.filter((pr) => appServerService.isPullRequestLocallyMonitored(buildPullRequestStatusKey(pr)));
+      expect(owned.map((pr) => pr.url).sort()).toEqual(expected);
+      expect(visits).toBeLessThanOrEqual(3 * attached.length);
+    };
+    try {
+      await poll(prs, prs);
+      await poll(prs.slice(1), prs);
+      await poll([{ ...prs[0]!, explicitlyAttached: undefined }], prs);
+      await poll(prs, [prs[0]!, prs[0]!]);
+      await poll(prs, []);
+    } finally {
+      service.setThreadPrAttachment(key, undefined);
+      restore();
+    }
+  });
+
+  async function checkMergeBuildWatch(input: {
+    explicit?: boolean;
     workspace: "missing" | "moved";
     conclusion: "success" | "failure";
     otherPrFirst: boolean;
@@ -15424,7 +15471,28 @@ describe("app server ipc", () => {
         const summary: AppServerThreadSummary = { id: thread.threadId, source: thread.backend,
           title: "Fixture thread", titleSource: "explicit", gitOriginUrl: "https://github.com/fixture/project.git", linkedDirectories: [] };
         const coordinator = internal.getThreadDependencyCoordinator();
-        if (input.restoreWait) {
+        if (input.explicit) {
+          getCachedThreadSummary.mockReturnValue({ ...summary, gitOriginUrl: "https://github.com/fixture/other.git" });
+          internal.prStatusRegistry.set(key, { pr: open, fetchedAt: now });
+          const create = (prUrl: string) => appServerService.manageThreadDependencies({
+            ...thread, action: "create", conditions: [{ ...condition, prUrl }], deliver: "agent",
+            continuation: "Report the secondary build result.", coalesceWindowMs: 0,
+          });
+          expect(await coordinator.armMergeBuild(thread, open)).toBe("ineligible");
+          // Navigation still has the primary PR from before the explicit attach.
+          service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+            backend: thread.backend, primaryRepoKey: "github.com/fixture/other", prs: [other],
+          });
+          await create(merged.url);
+          expect(latest()?.evidence[0]).toMatchObject({ prUrl: merged.url, reason: "Waiting for PR merge" });
+          expect(await appServerService["collectPrPollTargetsWithWatches"]()).toContainEqual(expect.objectContaining({ prKey: key }));
+          await expect(create("https://github.com/fixture/missing/pull/42")).rejects.toThrow(/attach_thread_pull_request/);
+          expect(dependencies.list(thread.backend, thread.threadId)).toHaveLength(1);
+          internal.prStatusRegistry.set(key, { pr: merged, fetchedAt: now });
+          await coordinator.handlePrEvent(merged.url);
+          expect(appServerService.isPullRequestLocallyMonitored(key)).toBe(true);
+          expect(appServerService["primaryPrThreadsByKey"].has(key)).toBe(false);
+        } else if (input.restoreWait) {
           dependencies.register({
             ...thread, id: "stuck-merge-build", conditions: [condition], mode: "all", onFailure: "notify",
             deliver: "agent", wakeOn: "failure", automatic: true, status: "waiting",
@@ -15459,11 +15527,38 @@ describe("app server ipc", () => {
           mergedAt: now - 120_000, checkedAt: now,
           checks: { total: 1, passed: failed ? 0 : 1, failed: failed ? 1 : 0, cancelled: 0, running: 0, queued: 0, skipped: 0 },
         };
-        await coordinator.handleMergeBuildObservation(merged.url, observation);
+        if (input.explicit) {
+          const terminal = vi.spyOn(appServerService["getPrStatusWatchCoordinator"](), "resolveTerminalDetails")
+            .mockResolvedValue({
+              outcome: "merged", prKey: key, prUrl: merged.url, prNumber: merged.number,
+              baseBranch: "main", mergeMethod: "squash", mergeCommitSha: observation.mergeCommitSha,
+              mergedAt: new Date(observation.mergedAt).toISOString(),
+            });
+          const github = vi.spyOn(appServerService["getForgeCiClient"](), "requestGithub")
+            .mockImplementation(async (_, { path }) => path.includes("check-runs")
+              ? { check_runs: [{ id: 1, name: "main", status: "completed", conclusion: "success" }] }
+              : { statuses: [] });
+          try {
+            const build = await appServerService["readDependencyMergeBuild"](merged.url);
+            expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ url: merged.url }));
+            expect(github.mock.calls.map(([, { path }]) => path)).toEqual([
+              `repos/fixture/project/commits/${observation.mergeCommitSha}/check-runs?filter=latest&per_page=100&page=1`,
+              `repos/fixture/project/commits/${observation.mergeCommitSha}/status?per_page=100`,
+            ]);
+            expect(build).toMatchObject({ mergeCommitSha: observation.mergeCommitSha, conclusion: "success" });
+            await coordinator.handleMergeBuildObservation(merged.url, build);
+          } finally {
+            terminal.mockRestore();
+            github.mockRestore();
+          }
+        } else {
+          await coordinator.handleMergeBuildObservation(merged.url, observation);
+        }
         await coordinator.handleMergeBuildObservation(merged.url, observation);
         expect(latest()).toMatchObject({ status: "delivered", outcome: input.conclusion });
         expect(coordinator.mergeBuildUrls()).toEqual([]);
-        expect(submitTurnIfIdle).toHaveBeenCalledTimes(failed ? 1 : 0);
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(failed || input.explicit ? 1 : 0);
+        if (input.explicit) expect(appServerService.isPullRequestLocallyMonitored(key)).toBe(false);
       } finally {
         service.setThreadPrAttachment(`codex:${thread.threadId}`, undefined);
         getCachedThreadSummary.mockReset();
@@ -15477,14 +15572,18 @@ describe("app server ipc", () => {
     });
   }
 
+  it("wakes once for an explicit secondary merge build despite a same-number primary PR", async () => {
+    await checkMergeBuildWatch({ explicit: true, workspace: "moved", conclusion: "success", otherPrFirst: true, restoreWait: false });
+  });
+
   it("clears a stranded automatic merge build watch when its merge build passed", async () => {
-    await checkAutomaticMergeBuildWatch({ workspace: "missing", conclusion: "success", otherPrFirst: false, restoreWait: true });
+    await checkMergeBuildWatch({ workspace: "missing", conclusion: "success", otherPrFirst: false, restoreWait: true });
   });
 
   it.each((["missing", "moved"] as const).flatMap(workspace => (["success", "failure"] as const).flatMap(conclusion =>
     [false, true].flatMap(otherPrFirst => [false, true].map(restoreWait => ({ workspace, conclusion, otherPrFirst, restoreWait }))))))(
     "settles a $conclusion build for the named PR ($workspace checkout, other PR first=$otherPrFirst, restored=$restoreWait)",
-    checkAutomaticMergeBuildWatch,
+    checkMergeBuildWatch,
   );
 
   it("validates the Git default branch before arming or recovering an unverified automatic merge build watch", async () => {
@@ -15538,6 +15637,19 @@ describe("app server ipc", () => {
             expect(await coordinator.armMergeBuild(thread, pr)).toBe(belongsToCheckout ? "armed" : "ineligible");
             if (!belongsToCheckout) {
               expect(dependencies.list(thread.backend, thread.threadId)).toEqual([]);
+              // A secondary attachment arrives after inventory. Refreshing it must not
+              // restore the stored default-branch discovery rejected by the Git oracle.
+              const secondary = githubPr({ org: "fixture", repo: "secondary", number: 9, explicitlyAttached: true,
+                state: "pending", url: "https://github.com/fixture/secondary/pull/9" });
+              await store.setThreadPullRequests({ ...thread, prs: [pr, secondary], fetchedAt: now, refreshKey: "secondary" });
+              service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+                backend: thread.backend, primaryRepoKey: "github.com/fixture/merge-build-validation", prs: [],
+              });
+              const snapshot = await appServerService["readDependencyThread"]({
+                ...thread, when: "merge_build", prUrl: secondary.url,
+              }, "explicit");
+              expect(snapshot.prs.map((entry) => entry.pr.url)).toEqual([secondary.url]);
+              expect(appServerService.isPullRequestLocallyMonitored(buildPullRequestStatusKey(pr))).toBe(false);
               dependencies.register({ ...thread, id: "legacy-watch", conditions: [{ ...thread, when: "merge_build", prUrl: pr.url }],
                 mode: "all", onFailure: "notify", deliver: "agent", wakeOn: "failure", automatic: true,
                 status: "waiting", evidence: [], createdAt: now, updatedAt: now });

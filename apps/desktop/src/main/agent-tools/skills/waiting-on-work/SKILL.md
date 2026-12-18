@@ -157,6 +157,16 @@ on it with `marked_done`, still say in the handoff prompt that it must call
 `mark_done` on your wait, with a note, when its work is finished. If you
 receive such a notice, mark the wait done only when that work is finished.
 
+### Waiting for a secondary GitHub PR’s merge build
+
+If `merge_pull_request` reports `watchArmed: false`, the approval card alone
+does not promise a wake. For a secondary github.com repository, attach the PR
+to the prerequisite thread with `attach_thread_pull_request`. Create a
+`merge_build` condition with that thread and the exact `prUrl`. This can be
+your own thread. It waits for checks on the merge commit and reports failure
+if the PR closes unmerged. For a merge-only notification, use a primary
+workspace watch in the repository’s own thread.
+
 ### Holding a wait open
 
 A prerequisite thread that stops before its work is finished must say why,
