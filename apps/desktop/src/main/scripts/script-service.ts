@@ -25,7 +25,7 @@ import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
 import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
-import { CiReadCache } from "./ci-read-cache";
+import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
 import { runScript, runScriptFixture } from "./script-runner";
@@ -171,7 +171,7 @@ export class ScriptService {
     }
     const execute = () => this.execute(script, project, actor, input, signal, { workflow: true, pinned: !!pin?.revision, forge, reportSpend });
     const result = script.scope === "builtin" && slug === "pr-ci-classify"
-      ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute)
+      ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute, input)
       : await execute();
     if (!result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
@@ -254,6 +254,7 @@ export class ScriptService {
         scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
       });
     };
+    const merge = script.scope === "builtin" && script.manifest.slug === "pr-ci-classify" ? mergeCiVerdict : undefined;
     return runScript(script, input, {
       workflow, reportSpend,
       project: cursorProject(this.registry, project, actor, script),
@@ -282,7 +283,7 @@ export class ScriptService {
         if (timeoutMs <= 0) throw Error("Script deadline exceeded");
         return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs);
       },
-    }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal, runTimeoutMs)
+    }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge), signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 

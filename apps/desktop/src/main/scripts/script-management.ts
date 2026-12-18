@@ -1,7 +1,7 @@
 import { scriptScope } from "@pwragent/owner-core/script-runtime";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { AutomationAgentAssignment } from "@pwragent/shared/contracts/automations";
-import { scriptRevision, type ScriptRegistry, type ScriptStorePort, type SelectedScript } from "@pwragent/owner-core/script-registry";
+import { scriptRevision, type ScriptRegistry, type ScriptStorePort, type ScriptCursorMerge, type SelectedScript } from "@pwragent/owner-core/script-registry";
 import type { ScriptAccess } from "@pwragent/owner-core/script-selection";
 import type { ScriptData, ScriptManifest } from "@pwragent/shared/scripts";
 import type { ScriptOperation } from "../agent-tools/pwragent-script-agent-tools";
@@ -64,12 +64,13 @@ export function cursorProject(
 
 // Bind the receipt to the verified publication, before a scheduler applies
 // its shorter deadline. Keep the runner and its single finish transaction.
-export function scriptRunStore(store: ScriptStorePort, manifest: ScriptManifest, revision: string):
-  Pick<ScriptStorePort, "read" | "finish"> {
+export function scriptRunStore(
+  store: ScriptStorePort, manifest: ScriptManifest, revision: string, merge?: ScriptCursorMerge,
+): Pick<ScriptStorePort, "read" | "finish"> {
   return {
     read: (scope, key) => store.read(scope, key),
     finish(scope, record, changes) {
-      store.finish(scope, { ...record, revision, sourceHash: manifest.sourceHash }, changes);
+      store.finish(scope, { ...record, revision, sourceHash: manifest.sourceHash }, changes, merge);
     },
   };
 }

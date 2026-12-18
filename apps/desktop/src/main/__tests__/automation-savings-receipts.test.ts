@@ -10,7 +10,7 @@ import { AutomationSavingsStore, savingsSignalsSql } from "@pwragent/sqlite-stor
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
-import { buildLiveThreadUsageLine, buildTaskMonitorUsageLine } from "../app-server/thread-usage-math";
+import { buildLiveThreadUsageLine, buildTaskMonitorUsageLine, buildTaskMonitorUsageSnapshot } from "../app-server/thread-usage-math";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -63,6 +63,32 @@ it("uses the completed live ledger even with pending status", () => fixture(asyn
   expect(cost).toBeGreaterThan(0);
   expect(ledger.read(0, now, 1)[0]).toMatchObject({ units: 1, measuredMicros: cost });
 }));
+
+it.each(["live", "monitor", "snapshot"])("distinguishes absent and zero cache reads on a priced %s line", kind =>
+  fixture(async db => {
+    const ledger = new AutomationSavingsStore(db);
+    const usage = new SqliteOverlayStore(db);
+    for (const cachedInputTokens of [undefined, 0, 100]) {
+      const id = kind + String(cachedInputTokens);
+      const turn = { ...target, turnId: id };
+      ledger.record("workflow:" + id + ":1:0", { at: now, kind: "workflow", slug: "ci", runId: id,
+        measuredMicros: 0, estimatedMicros: 10000, units: 1 }, turn);
+      const tokenUsage = { inputTokens: 5000, cachedInputTokens, outputTokens: 100 };
+      const model = "gpt-5.4";
+      const line = kind === "live"
+        ? buildLiveThreadUsageLine({ ...turn, createdAt: now - 1000, model, tokenUsage })!
+        : buildTaskMonitorUsageLine({ backend: actor.backend, monitorId: id, source: "monitor",
+          monitorThreadId: turn.threadId, monitorTurnId: id, parentThreadId: actor.threadId, model,
+          usage: kind === "snapshot" ? buildTaskMonitorUsageSnapshot({ model, tokenUsage })! : { tokenUsage } });
+      await usage.upsertThreadUsageLine({ line });
+      if (kind === "live") await usage.completeThreadUsageTurn({ ...turn, completedAt: now });
+      const receipt = ledger.workflowReceipts(id)[0]!;
+      expect(receipt.measuredMicros).toBeGreaterThan(0);
+      expect(receipt.estimatedMicros).toBe(0);
+      expect(receipt.promptCacheSavedMicros).toBe(cachedInputTokens === undefined ? undefined : cachedInputTokens ? 225 : 0);
+      expect(ledger.read(0, now, 8).find(row => row.runId === id)?.promptCacheSavedMicros).toBe(receipt.promptCacheSavedMicros);
+    }
+  }));
 
 it("replaces the admission estimate with the completed turn and its recorded cache rate", () => fixture(async (db) => {
   const ledger = new AutomationSavingsStore(db);

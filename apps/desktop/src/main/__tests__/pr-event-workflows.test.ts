@@ -264,6 +264,23 @@ it("runs the copied CI graph with only its evidence node replaced by a private p
   expect(f.decision).toHaveBeenCalledOnce();
 });
 
+it("retains distinct concurrent verdicts in the same private cursor", async () => {
+  const f = fixture();
+  const node = f.store.get("pr-ci-failure", 1).nodes.find(node => node.id === "classify")!;
+  if (node.type !== "script") throw Error("Missing classifier");
+  const run = (job: string) => f.scripts.workflow(actor, node.slug, {
+    selector: "ci-classifier", template: "ci-compare",
+    evidence: { repository: { repo: "demo" }, branch: "main", current: { signatures: [{ job }] },
+      baseline: { sampled: 1, signatures: [{ job: "base" }] } },
+  }, new AbortController().signal, node.pin, () => {});
+  const jobs = Array.from({ length: 6 }, (_, i) => "job-" + i);
+  await Promise.all(jobs.map(run));
+  expect(f.decision).toHaveBeenCalledTimes(6);
+  const warm = await Promise.all(jobs.map(run));
+  expect(f.decision).toHaveBeenCalledTimes(6);
+  for (const result of warm) expect(result).toMatchObject({ cached: true });
+});
+
 it("invalidates aged verdicts and isolates the classifier by executing Agent", async () => {
   const f = fixture();
   const input = { number: 1, headSha };

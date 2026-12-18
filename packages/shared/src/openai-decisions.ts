@@ -851,6 +851,8 @@ export const OPENAI_DECISIONS_RATES_MICROS_PER_MILLION = {
 } as const;
 
 export type OpenAIDecisionsUsage = {
+  /** Preserve an absent read split even when pricing defaults that input to zero. */
+  cacheReadsMissing?: true;
   inputTokens: number;
   cachedTokens: number;
   cacheWriteTokens: number;
@@ -881,6 +883,7 @@ export function readOpenAIDecisionsUsage(usage: unknown): OpenAIDecisionsUsage |
   if (!isTokenCount(reasoningRaw)) return undefined;
   return {
     inputTokens,
+    ...(cachedRaw == null ? { cacheReadsMissing: true } : {}),
     cachedTokens,
     cacheWriteTokens,
     outputTokens,

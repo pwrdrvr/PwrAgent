@@ -93,7 +93,7 @@ function fixture(options: {
         if (!options.runs) return { runs: [] };
         return {
           runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
-            node: "approve", count: 1, micros: 0, completion: "Merge acknowledged" }],
+            node: "approve", count: 1, micros: 132000, completion: "Merge acknowledged" }],
           proposal: "Prepare release notes",
           spend: { baseline: args.baseline, saved: 450000, measured: 12300, estimated: 21000, promptCacheSavedMicros: 9 },
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
@@ -397,6 +397,8 @@ it("separates the measured run cost and cache discount from reservations and mod
   fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   fireEvent.click(await screen.findByRole("button", { name: "Savings" }));
   await screen.findByText("Prepare release notes");
+  expect(screen.getByText(/Cost cap usage.*\$0.1320/)).toBeTruthy();
+  expect(screen.queryByText(/Admission estimate.*\$0.1320/)).toBeNull();
   expect(screen.getByText(/Measured spend.*\$0.0123/)).toBeTruthy();
   expect(screen.getByText(/Prompt cache.*\$0.000009/)).toBeTruthy();
   expect(screen.getByText(/Estimated.*\$0.0210/)).toBeTruthy();

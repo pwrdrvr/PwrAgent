@@ -367,7 +367,8 @@ function WorkflowView({
         {" · Estimated spend · "}{money(spend.estimated)}
       </p>}
       {run && !spend && <p>No spend receipts available.</p>}
-      {run && <p>Admission estimate · {money(run.micros)}. The cost cap uses this estimate. The final invoice can differ.</p>}
+      {run && <p>Cost cap usage · {money(run.micros)}. Admission uses estimates. Managed conflict runs update this amount
+        as priced decisions return. The final invoice can differ.</p>}
       {section === "Savings" && run && spend && <>
         <h3>{money(spend.saved)} modeled savings</h3>
         <p>Only modeled savings change with the baseline. Spend already reflects reported cache discounts.

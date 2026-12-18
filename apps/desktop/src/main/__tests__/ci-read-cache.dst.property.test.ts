@@ -53,7 +53,7 @@ it("serializes cursor commits, releases failed classifiers and skips cancelled f
       if (fail) throw Error("offline");
       verdicts.add(scope);
       return "fresh";
-    });
+    }, {});
     const wave = Promise.allSettled([
       classify("a", signal, failFirst), classify("a", cancelled.signal), classify("b"), classify("a"), classify("a"),
     ]);
@@ -65,4 +65,29 @@ it("serializes cursor commits, releases failed classifiers and skips cancelled f
       .toEqual([failFirst ? "failed" : "fresh", "failed", "fresh", failFirst ? "fresh" : "hit", "hit"]);
     expect(charged.sort()).toEqual(failFirst ? ["a", "a", "b"] : ["a", "b"]);
   }), { numRuns: dstRunCount(12) });
+});
+
+it("fits six distinct signatures under the 120s step deadline even with 22s classifiers", async () => {
+  const cache = new CiReadCache();
+  const signal = new AbortController().signal;
+  const gates = Array.from({ length: 6 }, () => Promise.withResolvers<void>());
+  const started: number[] = [];
+  let elapsed = 0;
+  const runs = gates.map((gate, index) => cache.classify("same agent and project", signal, async () => {
+    started.push(index);
+    await gate.promise;
+    return elapsed;
+  }, { evidence: { current: { signatures: [{ job: String(index) }] } } }));
+  // Complete one wave per 22 simulated seconds. A project-wide queue
+  // admits just one item per wave and misses the sixth deadline.
+  for (let i = 0; i < gates.length; i++) {
+    await Promise.resolve();
+    elapsed += 22_000;
+    const admitted = started.splice(0);
+    for (const index of admitted) gates[index]!.resolve();
+    await Promise.all(admitted.map(index => runs[index]));
+  }
+  const end = await Promise.all(runs);
+  expect(Math.max(...end)).toBeLessThan(120_000);
+  expect(new Set(end).size).toBe(1);
 });

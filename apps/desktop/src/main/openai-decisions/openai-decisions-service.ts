@@ -2384,6 +2384,7 @@ export function buildOpenAIDecisionsUsageLine(params: {
     ...(params.attempt.model ? { model: params.attempt.model } : {}),
     inputTokens,
     cachedInputTokens: cachedTokens,
+    ...(usage && !usage.cacheReadsMissing ? { cacheReadsReported: true } : {}),
     cacheWriteInputTokens: usage?.cacheWriteTokens ?? 0,
     uncachedInputTokens: Math.max(0, inputTokens - cachedTokens),
     outputTokens: usage?.outputTokens ?? 0,
@@ -2409,7 +2410,7 @@ function usageSummary(usage: OpenAIDecisionsUsage | undefined, price: OpenAIDeci
     ...(usage ?? {}),
     ...(usage && price.status === "priced" ? {
       regularUncachedTokens: price.regularUncachedTokens,
-      promptCacheSavedMicros: decisionCacheSavingsMicros(usage, price),
+      ...(!usage.cacheReadsMissing ? { promptCacheSavedMicros: decisionCacheSavingsMicros(usage, price) } : {}),
     } : {}),
     priceStatus: price.status === "priced" ? "estimated" : "unavailable",
     ...(price.status === "priced"

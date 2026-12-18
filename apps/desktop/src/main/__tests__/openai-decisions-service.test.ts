@@ -249,6 +249,30 @@ describe("invoke", () => {
     });
   });
 
+  it("counts only reported cache reads for single requests and mixed batches", async () => {
+    const service = makeService();
+    await service.register(CODEX, ROUTE_DEFINITION);
+    const input = { ticket: "fixture" };
+    const name = "route_support_ticket";
+    const response = (details: { cached_tokens?: number; cache_write_tokens?: number }) => successResponse({
+      input_tokens: 1000, output_tokens: 0, input_tokens_details: details,
+    });
+    for (const details of [{}, { cache_write_tokens: 100 }, { cached_tokens: 0 }]) {
+      server.responses.push(response(details));
+      const result = await service.invoke(CODEX, { name, input });
+      expect(result.usage).toMatchObject({ priceStatus: "estimated" });
+      if (details.cached_tokens === 0) expect(result.usage).toHaveProperty("promptCacheSavedMicros", 0);
+      else expect(result.usage).not.toHaveProperty("promptCacheSavedMicros");
+    }
+    server.responses.push(response({}), response({ cache_write_tokens: 100 }));
+    const missing = await service.invoke(CODEX, { name, inputs: [input, input] });
+    expect(missing.usage).not.toHaveProperty("promptCacheSavedMicros");
+    server.responses.push(response({}), response({ cached_tokens: 400 }));
+    const mixed = await service.invoke(CODEX, { name, inputs: [input, input] });
+    expect(mixed.usage).toMatchObject({ pricedItems: 2, promptCacheSavedMicros: 36 });
+    await service.close();
+  });
+
   it("sends the exact documented request with the key only in the Authorization header", async () => {
     const service = makeService();
     await service.register(CODEX, ROUTE_DEFINITION);

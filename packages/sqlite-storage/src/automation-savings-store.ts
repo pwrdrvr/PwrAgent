@@ -62,7 +62,8 @@ const savingsFields = `
     s.measured + COALESCE(l.total_cost_micros, 0) AS measuredMicros,
     CASE WHEN l.usage_line_id IS NULL THEN s.estimated ELSE 0 END AS estimatedMicros,
     s.tokens + COALESCE(l.total_tokens, 0) AS tokens,
-    s.cache_saved AS recordedCache, l.cached_input_tokens AS cacheReads,
+    s.cache_saved AS recordedCache,
+    CASE WHEN l.cache_reads_reported = 1 OR l.cached_input_tokens > 0 THEN l.cached_input_tokens END AS cacheReads,
     l.cached_input_cost_micros AS cacheCost, l.pricing_rate_id AS rateId,
     l.pricing_catalog_id AS catalogId, l.pricing_catalog_version AS catalogVersion
 `;

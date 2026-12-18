@@ -1,6 +1,18 @@
+import { createHash } from "node:crypto";
 import type { ScriptData } from "@pwragent/shared/scripts";
 
 type Entry = { started: number; result: Promise<unknown> };
+
+// Only the stock classifier supplies this merge inside the existing finish
+// transaction. Its guest prepends one fresh row to a possibly stale snapshot.
+// Independent misses must not drop each other's verdicts or grow the list.
+export function mergeCiVerdict(key: string, value: string, prior: string | undefined): string {
+  if (key !== "recent" || !prior) return value;
+  const [fresh] = JSON.parse(value) as { key: string }[];
+  const rows = JSON.parse(prior) as { key: string }[];
+  if (!fresh || !Array.isArray(rows)) throw Error("Invalid CI verdict cursor");
+  return JSON.stringify([fresh, ...rows.filter(row => row.key !== fresh.key)].slice(0, 24));
+}
 
 // One owner, scoped to the executing Agent and project. The pinned adapter obtains the repository
 // from a fresh PR read and checks the current head before requesting history.
@@ -12,10 +24,15 @@ export class CiReadCache {
 
   constructor(private readonly now = Date.now) {}
 
-  // The classifier updates one bounded list in its private script cursor.
-  // Serialize that read-modify-commit, outside the worker pool. Each follower
-  // still runs its own pin with live grants, fresh prompt and spend receipt.
-  async classify<T>(scope: string, signal: AbortSignal, execute: () => Promise<T>): Promise<T> {
+  // Queue matching inputs outside the worker pool. This digest only gates
+  // concurrency. The pinned guest still checks its own complete cache key,
+  // including the rendered prompt and live Decisions availability.
+  async classify<T>(project: string, signal: AbortSignal, execute: () => Promise<T>, input: ScriptData): Promise<T> {
+    const evidence = input.evidence as ScriptData | undefined;
+    const current = evidence?.current as ScriptData | undefined;
+    const scope = createHash("sha256").update(JSON.stringify([
+      project, evidence?.repository, evidence?.branch, current?.signatures, evidence?.baseline, input.template, input.selector,
+    ])).digest("hex");
     const prior = this.classifiers.get(scope);
     const next = Promise.withResolvers<void>();
     this.classifiers.set(scope, next.promise);

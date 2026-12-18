@@ -37,6 +37,7 @@ afterEach(() => {
 it("preserves unknown cache discounts on a legacy ledger and distinguishes a priced zero after reopening", () => {
   ledger.record("old", { ...event, at: now });
   db.raw.exec("ALTER TABLE automation_savings DROP COLUMN cache_saved");
+  db.raw.exec("ALTER TABLE thread_usage_lines DROP COLUMN cache_reads_reported");
   db.close();
   db = StateDb.open(dbPath);
   ledger = new AutomationSavingsStore(db);

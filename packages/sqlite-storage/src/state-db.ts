@@ -1281,6 +1281,7 @@ CREATE TABLE IF NOT EXISTS thread_usage_lines (
   input_tokens               INTEGER NOT NULL,
   cache_write_input_tokens   INTEGER NOT NULL DEFAULT 0,
   cached_input_tokens        INTEGER NOT NULL,
+  cache_reads_reported       INTEGER,
   uncached_input_tokens      INTEGER NOT NULL,
   output_tokens              INTEGER NOT NULL,
   reasoning_output_tokens    INTEGER NOT NULL,
@@ -3794,6 +3795,10 @@ function ensureThreadUsageRequestPricingColumns(db: BetterSqlite3.Database): voi
   }
 
   const columns: Array<{ name: string; sql: string }> = [
+    {
+      name: "cache_reads_reported",
+      sql: "ALTER TABLE thread_usage_lines ADD COLUMN cache_reads_reported INTEGER",
+    },
     {
       name: "cache_write_input_tokens",
       sql: "ALTER TABLE thread_usage_lines ADD COLUMN cache_write_input_tokens INTEGER NOT NULL DEFAULT 0",

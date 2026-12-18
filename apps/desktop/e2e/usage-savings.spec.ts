@@ -140,7 +140,7 @@ for (const theme of ["dark", "light"] as const) {
       await expect(slider).toHaveAttribute("aria-valuenow", "1");
       await slider.press("ArrowRight");
       await expect(slider).toHaveAttribute("aria-valuenow", "2");
-      await expect(slider).toHaveAttribute("aria-valuetext", /Modeled savings .*Avoided turns worth .*LLM spend .*Measured spend/);
+      await expect(slider).toHaveAttribute("aria-valuetext", /Modeled savings .*Avoided turns worth .*Measured spend .*Estimated spend/);
       await page.getByRole("button", { name: "90d", exact: true }).click();
       await expect(slider).toHaveAttribute("aria-valuemax", "90");
       await page.getByRole("button", { name: "Smart", exact: true }).click();

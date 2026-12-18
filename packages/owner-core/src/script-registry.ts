@@ -5,6 +5,9 @@ import {
   checkHead, privatePrefix, scriptPin, scriptScopeValue, storageKey, versionNumber, writeTarget, type ScriptAccess,
 } from "./script-selection";
 
+/** Owner-only merge of a staged cursor write with its latest committed value. */
+export type ScriptCursorMerge = (key: string, value: string, prior: string | undefined) => string;
+
 export type ScriptStorePort = {
   current(slug: string): ScriptManifest | undefined;
   latest(slug: string): ScriptManifest | undefined;
@@ -16,7 +19,7 @@ export type ScriptStorePort = {
   publish(slug: string, build: (version: number, head?: ScriptManifest) => ScriptManifest): ScriptManifest;
   remove(slug: string, beforeRemove: (head: ScriptManifest) => void): void;
   read(scope: string, key: string): string | undefined;
-  finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>): void;
+  finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void;
   runs(scope: string): ScriptRunRecord[];
 };
 
