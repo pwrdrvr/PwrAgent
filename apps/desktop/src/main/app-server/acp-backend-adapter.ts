@@ -4214,6 +4214,8 @@ export class AcpBackendAdapter {
           return lease;
         } catch (error) {
           lease[Symbol.dispose]();
+          // The source may have refused to close after we started the target.
+          await this.releaseEnvironmentFront(entry).catch((failure: unknown) => this.logEnvironmentReleaseFailure(backend, failure));
           throw error;
         }
       }

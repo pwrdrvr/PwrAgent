@@ -30,7 +30,14 @@ type Access = "default" | "full-access";
 type Environment = "none" | "node" | "python" | `toolchain-${number}`;
 type Workspace = "orchard" | "garden";
 type Group = `${Access}/${Environment}` | `${Access}/${Environment}/${Workspace}`;
-type ThreadModel = { access: Access; cwd: string; additional?: boolean; selected: Environment; applied: Environment };
+type ThreadModel = {
+  access: Access;
+  cwd: string;
+  additional?: boolean;
+  selectedAdditional?: boolean;
+  selected: Environment;
+  applied: Environment;
+};
 type Model = { threads: ThreadModel[] };
 type Front = { group: Group; closed: boolean; disconnected?: boolean; loaded: Set<string> };
 type Action =
@@ -41,6 +48,7 @@ type Action =
   | { type: "access"; thread: number; access: Access }
   | { type: "settle"; thread: number }
   | { type: "delete"; thread: number }
+  | { type: "move-refused"; thread: number }
   | { type: "clear-refused"; thread: number }
   | { type: "join-during-reap"; thread: number; environment: Environment; failFirst: boolean }
   | { type: "sweep-budget"; settledThread?: number }
@@ -280,6 +288,7 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           await completed;
           completions.delete(threadId);
           thread.applied = thread.selected;
+          thread.additional = thread.selectedAdditional;
           // The turn ran on the one process for its access and variables.
           const owners = liveFronts().filter((front) => front.loaded.has(threadId));
           expect(owners.map((front) => front.group)).toEqual([groupOf(thread)]);
@@ -289,8 +298,10 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           const thread = model.threads[action.thread];
           if (!thread) continue;
           await acpBackend.syncSessionAdditionalDirectories(backend, threadIds[action.thread]!,
-            action.attached ? [workspaces.garden] : []);
-          thread.additional = action.attached;
+            action.attached ? [thread.cwd === workspaces.orchard ? workspaces.garden : workspaces.orchard] : []);
+          // A directory change selects the next route. The current process
+          // keeps ownership until a turn or access change transfers it.
+          thread.selectedAdditional = action.attached;
           break;
         }
         case "access": {
@@ -298,6 +309,7 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           if (!thread || thread.access === action.access) continue;
           await registry.setThreadExecutionMode({ backend, threadId: threadIds[action.thread]!, executionMode: action.access });
           thread.access = action.access;
+          thread.additional = thread.selectedAdditional;
           break;
         }
         case "settle": {
@@ -325,6 +337,17 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           await acpBackend.deleteSession(backend, threadId);
           threadIds.splice(action.thread, 1);
           model.threads.splice(action.thread, 1);
+          break;
+        }
+        case "move-refused": {
+          const threadId = threadIds[action.thread]!;
+          const before = liveFronts();
+          const owner = before.find((front) => front.loaded.has(threadId));
+          refuseSessionClose = true;
+          await expect(acpBackend.moveAntigravitySession(threadId, "full-access"))
+            .rejects.toThrow("Fixture refused session close");
+          expect(liveFronts()).toEqual(before);
+          expect(owner?.loaded.has(threadId)).toBe(true);
           break;
         }
         case "clear-refused": {
@@ -664,6 +687,13 @@ describe("Antigravity process pool", () => {
     { type: "idle" },
   ]));
 
+  it.each([false, true])("releases only an unused workspace front on refused transfer (peer: %s)", (peer) => exercise([
+    { type: "start", access: "default" },
+    ...(peer ? [{ type: "start", access: "full-access" } as const] : []),
+    { type: "move-refused", thread: 0 },
+    { type: "turn", thread: 0 },
+  ], MAX_THREADS, true));
+
   it("stops the active worker after its session becomes eligible for a workspace front", () => exercise([
     { type: "start", access: "default" },
     { type: "stop-worker", thread: 0 },
@@ -701,6 +731,16 @@ describe("Antigravity process pool", () => {
       ], MAX_THREADS, true),
     ), { numRuns: Number(process.env.MBT_RUNS ?? 8) });
   });
+
+  it("keeps the original workspace while a peer settles before the extra root takes effect", () => exercise([
+    { type: "start", access: "default" },
+    { type: "start", access: "default" },
+    { type: "additional", thread: 0, attached: true },
+    { type: "settle", thread: 1 },
+    { type: "expect-front", group: "default/none/orchard", live: true },
+    { type: "turn", thread: 0 },
+    { type: "idle" },
+  ], MAX_THREADS, true));
 
   it("transfers a multi-root session to a worker and leaves its workspace peer in plain mode", async () => {
     await exercise([
