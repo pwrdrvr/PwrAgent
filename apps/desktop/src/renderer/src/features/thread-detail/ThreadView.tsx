@@ -1661,7 +1661,10 @@ export function ThreadView(props: ThreadViewProps) {
     }
 
     return props.desktopApi.onCodexEnvironmentSetupProgress((event) => {
-      if (event.directoryKey !== directoryKey) {
+      const owner = selectedThread?.federation?.ref.target
+        ?? props.activeFederationTarget ?? readRendererFederationTarget();
+      if (event.directoryKey !== directoryKey
+        || !federationTargetsEqual(event.federationTarget, owner)) {
         return;
       }
 
@@ -1671,8 +1674,10 @@ export function ThreadView(props: ThreadViewProps) {
     });
   }, [
     props.desktopApi,
+    props.activeFederationTarget,
     pendingForkEnvironmentSetup?.directoryKey,
     selectedLaunchpad?.directoryKey,
+    selectedThread?.federation?.ref.target,
     selectedThread?.source,
     selectedThread?.id,
   ]);
