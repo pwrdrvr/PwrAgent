@@ -395,7 +395,7 @@ export async function startBridge(upstream, apiKey, { idleTimeoutMs = DEFAULT_UP
       }
       diagnose({ kind: "response", status: response.statusCode });
       const decoder = new TextDecoder();
-      let pending = "";
+      let parts = [];
       const writeLine = async (line) => {
         if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]") {
           line = `data: ${JSON.stringify(translateResponse(JSON.parse(line.slice(5)), names))}`;
@@ -403,15 +403,19 @@ export async function startBridge(upstream, apiKey, { idleTimeoutMs = DEFAULT_UP
         if (!res.write(`${line}\n`)) await once(res, "drain", { signal: abort.signal });
       };
       for await (const chunk of response) {
-        pending += decoder.decode(chunk, { stream: true });
-        let boundary;
-        while ((boundary = pending.indexOf("\n")) >= 0) {
-          await writeLine(pending.slice(0, boundary));
-          pending = pending.slice(boundary + 1);
+        const text = decoder.decode(chunk, { stream: true });
+        let start = 0;
+        for (let end = text.indexOf("\n"); end !== -1; end = text.indexOf("\n", start)) {
+          parts.push(text.slice(start, end));
+          await writeLine(parts.join(""));
+          parts = [];
+          start = end + 1;
         }
+        if (start < text.length) parts.push(text.slice(start));
       }
-      pending += decoder.decode();
-      if (pending) await writeLine(pending);
+      parts.push(decoder.decode());
+      const trailing = parts.join("");
+      if (trailing) await writeLine(trailing);
       res.end();
     } catch (error) {
       diagnose({ kind: "failure", aborted: abort.signal.aborted });
