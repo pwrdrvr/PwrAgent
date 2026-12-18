@@ -900,10 +900,9 @@ function openStoppedTurnTails(
  *    expandable inside the group and in the Edits rail/panel.
  *
  * 2. Interim assistant replies: Codex tags mid-turn prose `commentary`, while
- *    Claude tags no reply and ACP agents tag thoughts `commentary` but every
- *    visible `agent_message_chunk` (both mid-turn updates and the final
- *    answer) `final`. A reply followed by work in the same turn — or followed
- *    by a failed tool call or thought and a later reply — was not the answer.
+ *    Claude tags no reply and ACP replay tags even mid-turn replies `final`.
+ *    Work after a reply usually makes it interim. On successful ACP turns,
+ *    keep the last reply visible even if a tool update lands after it.
  *    A user message or rewind marker resets the search so a steered reply
  *    stays in view. A non-ACP turn that tags commentary still protects its
  *    sole/last `final` answer from a late tool row, and an all-failed trailing
@@ -1064,8 +1063,15 @@ function classifyTurnEntries(
         && entry.phase === "final"
         && phaseTaggedTurnIds.has(turnId)
         && !sawFinalAfter;
+      const isLastCompletedAcpReply =
+        acpBackend
+        && entry.turn?.status === "completed"
+        && turnId !== activeTurnId
+        && !sawReplyAfter
+        && !sawSteerAfterInTurn;
       if (
         !isProtectedCodexFinal
+        && !isLastCompletedAcpReply
         && (sawNonFailedWorkAfter || (sawAnyWorkOrCommentaryAfter && sawReplyAfter))
       ) {
         interimReplies.add(entry);

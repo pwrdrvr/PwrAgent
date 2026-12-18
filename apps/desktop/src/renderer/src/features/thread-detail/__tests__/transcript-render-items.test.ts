@@ -412,6 +412,26 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
+  it.each([
+    { backend: "acp:opencode", phase: "final" },
+    { backend: "acp:opencode", phase: undefined },
+    { backend: "acp:antigravity", phase: "final" },
+  ] as const)(
+    "keeps the last $backend reply visible across trailing work (phase $phase)",
+    ({ backend, phase }) => {
+      const turn = completedTurn("turn-1", 233_448);
+      const progress = reply("progress", "Checking.", turn, "final");
+      const answer = reply("answer", "Checks passed.", turn, phase);
+      const entries = [progress, tool("read", turn), answer];
+      const visibleReplies = (rows: AppServerThreadEntry[]) =>
+        buildTranscriptRenderItems({ backend, entries: rows })
+          .flatMap(item => item.type === "entry" && item.entry.type === "message" ? [item.entry] : []);
+
+      expect(visibleReplies(entries)).toEqual([answer]);
+      expect(visibleReplies([...entries, tool("late", turn)])).toEqual([answer]);
+    },
+  );
+
   it("folds an ACP turn's mid-turn progress messages even when thoughts carry commentary phase", () => {
     // ACP normalizes thoughts as commentary and every agent_message_chunk as
     // final, so commentary thoughts must not exempt mid-turn progress updates.
