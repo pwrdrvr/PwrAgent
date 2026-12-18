@@ -166,8 +166,9 @@ it.each(["get_pull_request", "get_commit_checks", "get_pull_request_diff"])("bin
   const args = name === "get_commit_checks" ? { headSha: "a".repeat(40) } : { number: 8 };
   try {
     await engine["ports"].action({ type: "tool", name }, args, signal, vi.fn(),
-      { slug: graph.slug, node: "read" },
-      { runId: "run", slug: graph.slug, nodeId: "read" }, vi.fn());
+      { slug: graph.slug, node: "read", version: 1, seq: 1, status: "running", micros: 0, started: 0, deadline: 1000 },
+      { runId: "run", slug: graph.slug, nodeId: "read", iteration: 1, itemIndex: 0, version: 1 }, vi.fn(),
+      { units: 0, estimatedMicros: 0, measuredMicros: 0, tokens: 0 });
     expect(callScriptTool).toHaveBeenCalledWith(actor, name, { ...args, repository }, signal);
   } finally {
     owner.stop();

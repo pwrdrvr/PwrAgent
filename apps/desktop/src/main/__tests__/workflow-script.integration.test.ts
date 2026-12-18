@@ -36,6 +36,12 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   }));
 
   let generation = 0;
+  const handoff = vi.fn(async () => ({ ok: true as const, data: {
+    backend: "codex", threadId: "worker", turnId: "answer", threadUrl: "pwragent://thread/worker",
+  } }));
+  const interrupt = vi.fn(async () => {});
+  const observed = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
   function open() {
     const turn = { ...actor, turnId: "turn-" + ++generation };
     const db = StateDb.open(dbPath);
@@ -51,6 +57,12 @@ function fixture(grants?: Set<string>, selected?: string[]) {
       agentToolMcpServer: server,
       isFactoryBuilderCall: () => false,
       isLiveDynamicToolCall: (_backend: string, context: typeof actor) => context.turnId === turn.turnId,
+      interruptTurn: interrupt,
+      readThread: async () => ({ replay: { entries: [
+        { type: "message", role: "assistant", turn: { id: "answer", status: "completed" }, text: "reviewed" },
+        { type: "message", role: "assistant", turn: { id: "unrelated", status: "completed" }, text: "other" },
+      ] } }),
+      onEvent: () => () => {},
       readCausalMessagingContext: async () => ({}),
       overlayStore: { getThreadOverlayState: async () => ({ agent: { name: "Author" }, mcpConnectionIds: selected }) },
       scriptMcpServers: async () => selected?.map(connectionId => ({ name: connectionId, connectionId })),
@@ -63,10 +75,16 @@ function fixture(grants?: Set<string>, selected?: string[]) {
       new ScriptStore(db), new ScriptFileStore(tempDir, tempDir), [], compileScript,
     ));
     const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), builtinWorkflows);
-    const workflows = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, store, scripts);
+    const workflows = new WorkflowService(host, async (turn, node) => {
+      if (turn.threadId !== "worker" || node.when !== "turn_completed" || node.turnId !== "answer") return { state: "waiting" };
+      observed.resolve();
+      await complete.promise;
+      return { state: "satisfied" };
+    }, () => false, String, store, scripts);
     host.scriptHandler = scripts.handle;
     const catalogs: ResolvedAgentToolCatalog[] = resolveAgentToolCatalogs({
       mcpGatewayTools: probe?.gateway,
+      threadOrchestrationHandler: handoff as unknown as Parameters<typeof resolveAgentToolCatalogs>[0]["threadOrchestrationHandler"],
       scriptHandler: scripts.handle, scriptSdk: host["scriptSdk"], workflowHandler: workflows.handle, forgeReadHandler: forge,
     });
 
@@ -93,6 +111,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   });
   return {
     forge, projects, tempDir, probe: () => owner.probe!,
+    handoff, interrupt, observed, complete,
     call: (name: string, args: Record<string, unknown>) => owner.call(name, args),
     async reopen() {
       await owner.close();
@@ -424,4 +443,41 @@ it("executes a pinned script through the stdio gateway across restart and counts
     expect(await desktop.desktop({ actor, operation: "workflow_setup", args })).toEqual(preview);
   });
   expectSqliteWriteBudget({ scenario: "workflow-connector-read", note: "Inspect pinned grants from MCP and desktop", writes });
+});
+
+it("discovers durable tools and delegates once across two QuickJS callers in one turn", async () => {
+  const { call, publish, handoff, interrupt } = fixture();
+  const tools = ["workflow_task_start", "workflow_task_get", "workflow_task_cancel"];
+  const sdk = await call("script_sdk", { tools });
+  for (const tool of tools) expect(sdk.definitions).toContain(tool);
+  const source = `export default async function(ctx) {
+    const child = await ctx.tools.workflow_task_start({
+      stepId: "review", task: "Review PR 7", waitForCompletion: false, timeoutMs: 60000
+    });
+    return ctx.tools.workflow_task_get({ taskId: child.taskId });
+  }`;
+  const pin = await publish(source, { tools });
+  const run = () => call("script_run", { slug, ...pin });
+  const first = await run();
+  expect(first).toMatchObject({ status: "succeeded", result: { status: "running",
+    taskId: expect.any(String), turn: { threadId: "worker", turnId: "answer" } } });
+  expect(await run()).toMatchObject({ result: first.result });
+  expect(handoff).toHaveBeenCalledOnce();
+  const { taskId } = first.result as { taskId: string };
+  expect(await call("workflow_task_cancel", { taskId })).toMatchObject({ taskId, status: "cancelled" });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "worker", turnId: "answer" });
+});
+
+it("waits for the exact delegated turn by default and replays the recorded answer", async () => {
+  const { call, observed, complete, handoff } = fixture();
+  const args = { stepId: "review", task: "Check PR 7", timeoutMs: 60000 };
+  let done = false;
+  const pending = call("workflow_task_start", args).finally(() => { done = true; });
+  await observed.promise;
+  expect(done).toBe(false);
+  complete.resolve();
+  const receipt = await pending;
+  expect(receipt).toMatchObject({ status: "completed", taskId: expect.any(String), output: { text: "reviewed" } });
+  expect(await call("workflow_task_start", args)).toEqual(receipt);
+  expect(handoff).toHaveBeenCalledOnce();
 });

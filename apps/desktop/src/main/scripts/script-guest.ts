@@ -82,6 +82,7 @@ export const guestBootstrap = String.raw`
   };
   const ctx = freeze({
     input, tools, prompts,
+    scripts: { run: spec => call("scripts.run", spec) },
     kv: {
       digest: value => call("kv.digest", { value }),
       get: key => call("kv.get", { key }),

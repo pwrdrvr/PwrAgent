@@ -29,6 +29,7 @@ const definition = {
           },
         },
       },
+      scripts: { type: "boolean", description: "Run a pinned nested script within this script's capabilities." },
       kv: { type: "boolean" }, decisions: { type: "boolean" }, agentPrompt: { type: "boolean" },
     },
   },

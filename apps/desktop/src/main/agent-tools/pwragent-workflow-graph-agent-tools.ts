@@ -13,7 +13,7 @@ const runId = { type: "string", pattern: "^[a-f0-9-]{36}$" };
 const data = { type: "object", additionalProperties: true };
 const node = {
   ...data, required: ["id", "type", "timeoutMs"],
-  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. For assigned roles use target.agent with template, vars and costUsd instead of inline model settings. Use $setup.key, $input.key, $nodes.id.key and $item in args. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
+  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. agent_turn waits for completion unless waitForCompletion:false requests a taskId. For assigned roles use target.agent with template, vars and costUsd instead of inline model settings. Use $setup.key, $input.key, $nodes.id.key and $item in args. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
 };
 const graph = {
   type: "object", additionalProperties: false, required: ["id", "slug", "version", "inputs", "nodes", "edges", "limits"],
@@ -57,6 +57,14 @@ const operations = {
   workflow_validate: ["Check a graph without executing or publishing it. The first node is the entry. Wire each port to one node or named exit.", { graph }, ["graph"]],
   workflow_trigger: ["Start a bounded workflow as this Agent. Use slug dreaming with no input for reviewable optimization proposals, or schedule the dreaming script in Automations. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data,
     setupRevision: { type: "integer", minimum: 0, description: "Refuse if Agent setup changed after preview." } }, ["slug"]],
+  workflow_task_start: ["Delegate once per stepId in this Agent turn. Wait through Continue After by default or set waitForCompletion false for a handle. A redirected_to_todo result has no worker. Use a new stepId for new work.", {
+    stepId: slug, timeoutMs: { type: "integer", minimum: 1, maximum: 604800000 },
+    waitForCompletion: { type: "boolean", default: true }, task: { type: "string", minLength: 1, maxLength: 16384 },
+    title: { type: "string" }, backend: { type: "string" }, model: { type: "string" },
+    reasoningEffort: { type: "string" }, serviceTier: { type: "string" },
+  }, ["stepId", "timeoutMs", "task"]],
+  workflow_task_get: ["Read a delegated task's current status, deadline and child turn by taskId. Does not fetch assignments.", { taskId: runId }, ["taskId"]],
+  workflow_task_cancel: ["Cancel this Agent's task by taskId and request interruption of its exact turn. Terminal tasks are unchanged.", { taskId: runId }, ["taskId"]],
   workflow_runs: ["List this thread's recent runs. Include runId for the last 100 step checkpoints. Filter by slug.", { runId, slug,
     baseline: { type: "string", enum: ["smol", "regular", "smart", "ultra"] } }, []],
   workflow_cancel: ["Cancel this thread's active workflow and abort pending work.", { runId }, ["runId"]],
@@ -78,7 +86,7 @@ export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
 
 type Operation = keyof typeof operations;
 const readOnly = new Set<Operation>([
-  "automation_savings_summary", "workflow_list", "workflow_get", "workflow_versions", "workflow_validate", "workflow_runs",
+  "automation_savings_summary", "workflow_list", "workflow_get", "workflow_versions", "workflow_validate", "workflow_runs", "workflow_task_get",
 ]);
 
 export function workflowRequiresFullAccess(name: string) {

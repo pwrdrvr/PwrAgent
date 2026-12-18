@@ -1,3 +1,4 @@
+import { WorkflowTasks } from "./workflow-tasks";
 import { isTurnRouteSelector } from "@pwragent/shared/turn-routing";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
@@ -104,6 +105,8 @@ export class WorkflowService {
     revision: number; reason: "checkpoint_unavailable" | "persistence_failed";
   }>();
 
+  private readonly tasks: WorkflowTasks;
+
   constructor(
     private readonly host: DesktopBackendRegistry,
     private readonly observe: Observe,
@@ -111,7 +114,10 @@ export class WorkflowService {
     private readonly canonicalize: (url: string) => string,
     private readonly store = workflowGraphStorage(builtinWorkflows),
     private readonly scripts = new ScriptService(host),
-  ) {}
+  ) {
+    this.tasks = new WorkflowTasks(store, host, (actor, args) => this.authorize(actor, args),
+      (turn, signal) => this.wait(turn, { type: "wait", when: "turn_completed", turnId: turn.turnId }, signal));
+  }
 
   private unsubscribeEvents?: () => void;
   private scheduling?: WorkflowScheduling;
@@ -133,6 +139,7 @@ export class WorkflowService {
       }
     });
     this.host.workflowHandler = this.handle;
+    this.tasks.recover(isProcessAlive);
     const runs = this.store.recover(isProcessAlive, (id, revision, pending) => {
       log.warn("Workflow checkpoint unavailable", { id, revision, pending });
       if (pending) this.pending.set(id, { revision, reason: "checkpoint_unavailable" });
@@ -143,6 +150,7 @@ export class WorkflowService {
   stop() {
     this.stopped = true;
     this.feedback.stop();
+    this.tasks.stop();
     this.unsubscribeEvents?.();
     this.scheduling = undefined;
     if (this.host.workflowHandler === this.handle) this.host.workflowHandler = undefined;
@@ -259,7 +267,7 @@ export class WorkflowService {
   async desktop(request: WorkflowDesktopRequest) {
     const { actor, operation, args } = request;
     workflowCheck(["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
-      "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions",
+      "workflow_task_get", "workflow_task_cancel", "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions",
       "workflow_copy", "workflow_upsert", "workflow_patch_node"].includes(operation), "desktop operation");
     const publicRead = ["workflow_list", "workflow_get", "workflow_versions", "workflow_validate"].includes(operation);
     workflowCheck(publicRead || (actor && isAppServerBackendKind(actor.backend)
@@ -295,6 +303,12 @@ export class WorkflowService {
     caller.signal?.throwIfAborted();
     workflowCheck(!this.stopped, "owner stopped");
     switch (operation) {
+      case "workflow_task_get":
+      case "workflow_task_cancel":
+        return this.tasks.inspect(actor, args.taskId, operation === "workflow_task_cancel");
+      case "workflow_task_start":
+        workflowCheck(caller.turnId, "stable caller turn");
+        return this.tasks.start(actor, args, caller.signal);
       case "workflow_runs": {
         const history = this.store.runs(actor, id, args.slug === undefined ? undefined : workflowKey(args.slug),
           savingsRequest({ days: 7, baseline: args.baseline ?? "regular" }).baseline);
@@ -570,7 +584,8 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal, accepted, step, origin, reportSpend) => {
+      journaled: true,
+      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
@@ -634,7 +649,7 @@ export class WorkflowService {
             const cwd = forge?.project ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
-            const automationRunId = randomUUID();
+            const automationRunId = origin.taskId ?? randomUUID();
             const role = isTurnRouteSelector(node.role) ? node.role : undefined;
             const routing = { callerKind: "workflow", role, stepKind: role ?? "agent_turn", selector: node.selector,
               provenance: forge ? "forge" : this.host.currentTurnInputSource?.(actor) ?? "unknown", projectKey: "directory:" + cwd };
@@ -682,7 +697,7 @@ export class WorkflowService {
               if (child) assigned?.store.finish(child, "completed");
               return output;
             } catch (error) {
-              if (child) {
+              if (child && signal.reason !== "shutdown") {
                 const status = signal.reason === "timeout" ? "timeout" : signal.aborted ? "cancelled" : "failed";
                 assigned?.store.finish(child, status);
               }
@@ -690,7 +705,7 @@ export class WorkflowService {
             }
           }
         }
-      },
+      }),
     });
   }
 
@@ -845,6 +860,11 @@ export class WorkflowService {
     const unsubscribe = this.listenForTerminal(key, observe);
     const stop = () => {
       if (pending.target && !settled) {
+        if (signal.reason === "shutdown" && lifetime === "step") {
+          settled = true;
+          terminal.reject(signal.reason);
+          return;
+        }
         void this.host.interruptTurn(pending.target).catch(() => {
           log.warn("Workflow interrupt failed.");
         });

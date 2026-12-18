@@ -43,7 +43,14 @@ function typeOfSchema(value: unknown): string {
   return parts.join(" & ") || "unknown";
 }
 
+const taskOutput = '{ taskId: string; runId: string; stepId: string; iteration: number; itemIndex: number; version: number; deadline: number; '
+  + 'status: "dispatching" | "running" | "completed" | "failed" | "timeout" | "cancelled" | "redirected_to_todo" | "unknown"; '
+  + 'turn?: { backend: string; threadId: string; turnId: string }; redirectedToTodo?: true; todoId?: string; output?: unknown }';
+
 const outputs = new Map<string, [string, string]>([
+  ["workflow_task_start", ["Durable task handle or terminal receipt. Check status before using output.", taskOutput]],
+  ["workflow_task_get", ["Current state of a single task, without output.", taskOutput]],
+  ["workflow_task_cancel", ["Task state after requesting interruption.", taskOutput]],
   ["handoff_task", ["Child handle or a redirected to-do. For a child, save backend, threadId and turnId for status or Continue After. Starting a child does not wait for its answer.",
     "{ redirectedToTodo: true; disposition: \"redirected_to_todo\"; backend: string; todo: unknown } | { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string; handoffId?: string; threadUrl: string; [key: string]: unknown }"]],
   ["get_thread_status", ["Current thread metadata, outstanding approvals and PR automation status.",
@@ -137,6 +144,7 @@ export type ScriptContext = {
   tools: { [K in keyof Definitions]: (...args: Args<Definitions[K]["input"]>) => Promise<Definitions[K]["output"]> } & {
     call<K extends keyof Definitions>(name: K, ...args: Args<Definitions[K]["input"]>): Promise<Definitions[K]["output"]>;
   };
+  scripts: { run(spec: { slug: string; revision: string; version?: number; sourceHash?: string; scope?: "agent" | "profile" | "builtin" | "repository"; input?: Record<string, unknown> }): Promise<unknown> };
   ${decisions}
   agent: { ${agent.join("; ")} };
   ${prompts.length ? "prompts: { " + prompts.join("; ") + " };" : ""}
@@ -172,6 +180,8 @@ export function describeScriptSdk(tools: AgentMcpTool[], names?: string[]) {
     usage: "Pass tool for details or tools for TypeScript declarations. Declare exact capabilities with script_upsert. Use script_test with fixtures before script_run.",
     agentPrompt: { capability: "agentPrompt", usage: "ctx.agent.prompt(spec)", inputSchema: promptSchema,
       outputDescription: "One bounded text answer per run. Creates no child thread." },
+    scripts: { capability: "scripts", usage: "ctx.scripts.run({slug, revision, input})",
+      outputDescription: "Returns the pinned script result within the calling script's authority and deadline." },
     kv: { capability: "kv", methods: ["get", "set", "delete", "digest"] },
   };
   const details = tools.map(scriptDetail);

@@ -119,7 +119,7 @@ async function executeScript(
   const scope = scriptScope(caller.project, slug);
   const cursor = new ScriptCursor(scope, store);
   const record: ScriptRunRecord = {
-    runId: randomUUID(), slug, version, status: "failed", durationMs: 0,
+    runId: randomUUID(), ...(caller.parentRunId ? { parentRunId: caller.parentRunId } : {}), slug, version, status: "failed", durationMs: 0,
     logs: [], toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0,
   };
   const controller = new AbortController();
@@ -132,7 +132,7 @@ async function executeScript(
     if (cancel?.aborted) throw new Error("Script cancelled");
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error("Invalid script timeout");
     if (running >= MAX_WORKERS) {
-      if (!caller.workflow) throw new Error("Script concurrency limit");
+      if (!caller.workflow || caller.parentRunId) throw new Error("Script concurrency limit");
       // The workflow's step signal bounds queue time, including cancellation.
       await waitForWorker(cancel);
     } else {

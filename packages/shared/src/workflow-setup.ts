@@ -101,8 +101,27 @@ export type WorkflowPreview = WorkflowSetup & {
   };
   history: { revision: number; version: number; at: number; action: string }[];
 };
+export type WorkflowTaskStatus = "dispatching" | "running" | "completed" | "failed" | "timeout"
+  | "cancelled" | "redirected_to_todo" | "unknown";
+export type WorkflowTaskDetail = {
+  taskId: string;
+  status: WorkflowTaskStatus;
+  runId: string;
+  stepId: string;
+  /** One-based visit to this node within the pinned run. */
+  iteration: number;
+  /** Zero-based position in the original input, independent of admission order. */
+  itemIndex: number;
+  version: number;
+  deadline: number;
+  turn?: { backend: AppServerBackendKind; threadId: string; turnId: string };
+  redirectedToTodo?: true;
+  todoId?: string;
+};
+
 export type WorkflowDesktopRequest = {
   operation: "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
+    | "workflow_task_get" | "workflow_task_cancel"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
     | "workflow_copy" | "workflow_upsert" | "workflow_patch_node";
   actor?: { backend: AppServerBackendKind; threadId: string };

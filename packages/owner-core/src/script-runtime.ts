@@ -5,6 +5,8 @@ import { scriptObject, type ScriptStorePort } from "./script-registry";
 
 export type ScriptCaller = {
   project: string;
+  parentRunId?: string;
+  nested?(args: ScriptData, parentRunId: string, signal: AbortSignal): Promise<unknown>;
   workflow?: boolean;
   /** Absolute usage for this step. Reserve on admission and replace with measured spend. */
   reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }): void;

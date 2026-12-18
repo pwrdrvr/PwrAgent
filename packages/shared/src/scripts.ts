@@ -14,6 +14,7 @@ export type ScriptConnectorGrant = {
 export type ScriptCapabilities = {
   tools?: string[];
   connectorGrants?: ScriptConnectorGrant[];
+  scripts?: boolean;
   decisions?: boolean;
   agentPrompt?: boolean;
   kv?: boolean;
@@ -50,6 +51,7 @@ export type ScriptDefinition = { manifest: ScriptManifest; source: string };
 
 export type ScriptRunRecord = {
   runId: string;
+  parentRunId?: string;
   sourceHash?: string;
   revision?: string;
   slug: string;
@@ -95,6 +97,7 @@ export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefine
   input: Readonly<ScriptData>;
   tools: T extends ScriptToolDefinitions ? ScriptTools<T> : { call(name: string, args?: ScriptData): Promise<unknown> }
     & Record<string, (args?: ScriptData) => Promise<unknown>>;
+  scripts: { run(spec: ScriptPin & { slug: string; revision: string; input?: ScriptData }): Promise<unknown> };
   decisions: {
     available(): Promise<boolean>;
     invoke(decisionId: string, input: unknown): Promise<unknown>;

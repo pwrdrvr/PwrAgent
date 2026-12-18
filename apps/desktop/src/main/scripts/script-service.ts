@@ -9,7 +9,7 @@ import {
 import { scriptScope, type ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import type { AutomationRecord } from "@pwragent/owner-core/automation-storage";
 import type { AutomationAgentAssignment, AutomationScriptBinding } from "@pwragent/shared/contracts/automations";
-import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt } from "@pwragent/shared/scripts";
+import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt, ScriptRunRecord } from "@pwragent/shared/scripts";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
@@ -200,12 +200,14 @@ export class ScriptService {
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs, reportSpend, pinned }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend, pinned, parentRunId, nestedBudget = { remaining: 8 } }: {
       pinned?: boolean;
+      parentRunId?: string;
+      nestedBudget?: { remaining: number };
       reportSpend?: ScriptCaller["reportSpend"];
       profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
     } = {},
-  ) {
+  ): Promise<ScriptRunRecord> {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     // Derive identity and provenance on the owner. Script input can name a
     // selector, never impersonate the operator, a project or a transport.
@@ -256,7 +258,30 @@ export class ScriptService {
     };
     const merge = script.scope === "builtin" && script.manifest.slug === "pr-ci-classify" ? mergeCiVerdict : undefined;
     return runScript(script, input, {
-      workflow, reportSpend,
+      workflow, reportSpend, parentRunId,
+      nested: async (spec, parent, abort) => {
+        if (nestedBudget.remaining-- <= 0 || (profile?.toolAllowlist?.length && !profile.toolAllowlist.includes("script_run"))) {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        const location = await this.location(actor);
+        abort.throwIfAborted();
+        const root = forge ? location.roots.find(path => path === forge.project) : location.root;
+        if ((forge && !root) || (!forge && project !== location.project)) throw new ScriptToolError("CAPABILITY_DENIED");
+        const child = this.registry.get(spec.slug, root, spec, location.access, true);
+        const ceiling = script.manifest.capabilities;
+        const requested = child.manifest.capabilities;
+        // A nested call cannot open another model, delegate, write a cursor,
+        // or acquire a tool. Only the parent's declared Forge reads may pass.
+        if (requested.agentPrompt || requested.decisions || requested.kv
+          || requested.tools?.some(name =>
+            !ceiling.tools?.includes(name) || !forgeReads.has(name) || name === "download_ci_artifact")) {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        const record = await this.execute(child, project, actor, scriptObject(spec.input ?? {}), abort,
+          { parentRunId: parent, nestedBudget, profile, workflow, forge });
+        if (record.status !== "succeeded" && record.status !== "no_op") throw new Error("Nested script failed");
+        return record.result;
+      },
       project: cursorProject(this.registry, project, actor, script),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.

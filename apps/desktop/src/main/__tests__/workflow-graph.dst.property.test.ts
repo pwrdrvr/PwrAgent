@@ -240,7 +240,7 @@ it("attributes nested turns to the shared root run, including its first step", a
   const origins: unknown[] = [];
   const f = fixture([parent, child], { action: async (_node, _args, _signal, _accepted, _step, origin) => origins.push(origin) });
   expect(await f.run()).toMatchObject({ status: "succeeded" });
-  expect(origins).toEqual([{ runId: f.latest().id, slug: parent.slug, nodeId: "review" }]);
+  expect(origins).toEqual([{ runId: f.latest().id, slug: parent.slug, nodeId: "review", version: 1, iteration: 1, itemIndex: 0 }]);
 });
 
 it("charges nested steps to the parent and stops before any unaffordable fan-out", async () => {

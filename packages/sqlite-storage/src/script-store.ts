@@ -138,12 +138,12 @@ export class ScriptStore implements ScriptStorePort {
     const db = this.state.raw;
     // Never store script output, agent answers, error text or log bodies in the profile DB.
     const { runId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend } = record;
-    const metadata = { runId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend };
+    const metadata = { runId, parentRunId: record.parentRunId, slug, version, revision, sourceHash, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend };
     db.transaction(() => {
       const successful = status === "succeeded" || status === "no_op";
       const units = successful && !agentPromptCount ? 1 : 0;
       // Workflow steps earn credit in their parent. Paid decisions survive even a rolled-back script.
-      if (!record.workflow && (decisionSpend || units)) {
+      if (!record.workflow && !record.parentRunId && (decisionSpend || units)) {
         new AutomationSavingsStore(this.state).record("script:" + runId, {
           at: Date.now(), kind: "script", slug, runId, units: record.workflow ? 0 : units,
           measuredMicros: 0, estimatedMicros: 0, ...decisionSpend,

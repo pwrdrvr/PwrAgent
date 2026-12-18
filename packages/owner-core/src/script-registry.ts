@@ -67,7 +67,7 @@ function capabilities(value: unknown): ScriptCapabilities {
       if ([...declared].some(name => typeof name === "string" && name.startsWith("mcp__") && !seen.has(name))) {
         throw new Error("Missing schema revision for a declared connector tool");
       }
-    } else if ((key === "kv" || key === "decisions" || key === "agentPrompt") && typeof flag === "boolean") {
+    } else if ((key === "scripts" || key === "kv" || key === "decisions" || key === "agentPrompt") && typeof flag === "boolean") {
       result[key] = flag;
     } else {
       throw new Error("Invalid script capability: " + key);

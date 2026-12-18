@@ -82,6 +82,15 @@ export function scriptDispatch(
     signal.throwIfAborted();
     const args = validate(() => scriptObject(payload));
     switch (op) {
+      case "scripts.run": {
+        if (!capabilities.scripts || !caller.nested) denied();
+        if (typeof args.slug !== "string" || typeof args.revision !== "string" || !/^[a-f0-9]{64}$/.test(args.revision)
+          || Object.keys(args).some(key => !["slug", "revision", "version", "sourceHash", "scope", "input"].includes(key))) {
+          throw Object.assign(Error(), { code: "VALIDATION_ERROR" });
+        }
+        record.toolCallCount++;
+        return caller.nested(args, record.runId, signal);
+      }
       case "tools.call": {
         const { name } = args;
         if (typeof name !== "string" || !name) throw Object.assign(Error(), { code: "VALIDATION_ERROR" });

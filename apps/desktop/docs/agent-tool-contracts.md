@@ -148,11 +148,33 @@ and its capabilities without editing the checkout.
   `ctx.decisions.classify({definition, inputs})`. All three invoke through
   `decisions_invoke` with the separate `decisions: true` capability.
 - `routing_rule_test` previews a route. `agentPrompt: true` allows one bounded
-  `ctx.agent.prompt` text answer. Only `handoff_task` starts a child among
-  these operations. Check for `redirectedToTodo` before using its returned
-  `backend`, `threadId` and optional `turnId` for status or Continue After.
-  A fresh handoff call can start another child. This bridge supplies no
-  replay or idempotency guarantee across runs.
+  `ctx.agent.prompt` text answer. Neither creates a child. Raw
+  `ctx.agent.start` calls `handoff_task` and a new call can start another
+  child. Check for `redirectedToTodo` before using a thread handle.
+- Declare `scripts: true` to call `ctx.scripts.run({slug, revision, input})`.
+  Use the SHA-256 revision returned by `script_get`. The nested QuickJS run
+  records its parent run ID. It may use only Forge reads declared by both
+  scripts and authorized at execution. It cannot write cursors, delegate or
+  spend on inference. The tree shares eight nested calls and cancellation.
+- For a durable delegation declare `workflow_task_start`, `workflow_task_get`
+  and `workflow_task_cancel` in tools. Use
+  `ctx.tools.workflow_task_start({stepId:"review", task:"Review PR 7", timeoutMs:60000})`.
+  The owner checks the handoff grant and waits for the exact turn using
+  Continue After. Check `status` before reading `output`. A redirect returns
+  `redirectedToTodo` and a to-do ID without a child. Set
+  `waitForCompletion:false` to return a handle after admission. Pass
+  `{taskId}` to get or cancel. The caller's Agent thread owns the handle.
+  Within a single Agent turn the same step ID and request reuse one task.
+  A new turn starts a separate run.
+- In graphs use `agent_turn` with the same optional wait flag. Workflow
+  scripts cannot delegate. The engine identifies each action by run, step,
+  one-based iteration and zero-based item position. It writes a claim
+  before dispatch, joins a known turn on recovery and reuses journaled
+  success or failure. If dispatch may have reached a worker but no turn
+  was recorded, inspect the worker before starting new work. An unknown
+  outcome never authorizes automatic resubmission. Cancel a detached task
+  separately from its workflow. An interrupt request cannot undo effects
+  the worker already performed.
 - Discover a connected tool as the Agent with `search_mcp_tools`. Declare
   both `call_mcp_tool` and `mcp__<connectionId>__<toolName>` in the manifest.
   The second entry is a grant only. For each tool add one object to
