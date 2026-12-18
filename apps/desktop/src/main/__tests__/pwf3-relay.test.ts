@@ -24,7 +24,7 @@ function fixture() {
   const signal = new AbortController();
   const send = vi.fn<(frame: Pwf3Frame) => void>();
   const session = { peer: "C", features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 64n, signal: signal.signal,
-    streamSignal: () => signal.signal, send } as unknown as Session;
+    streamSignal: () => signal.signal, discardQueuedRealtime: vi.fn(), retireRelayStream: vi.fn(), send } as unknown as Session;
   let authorized = true;
   const clear = vi.fn();
   const relay = new StreamRelay({
@@ -72,7 +72,7 @@ it.each([25, 100])("charges %i ms of gateway work and settles setup on downstrea
   const request = vi.fn();
   const leg = (peer: string, signal: AbortSignal) => ({
     peer, signal, features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 64n, streamSignal: () => signal,
-    send, request, allocateRpcId: () => 1,
+    discardQueuedRealtime: vi.fn(), retireRelayStream: vi.fn(), send, request, allocateRpcId: () => 1,
   }) as unknown as Session;
   const from = leg("A", inbound.signal);
   const next = leg("D", downstream.signal);
