@@ -74,7 +74,12 @@ export function RunLinks({ run, headSha }: { run: WorkflowRunInfo; headSha?: str
   const nav = useContext(ReceiptNavigation);
   const links = originLinks(run);
   return <>
-    <Identity label="Run ID" value={run.id} />
+    <Identity label="Run ID" value={run.id}>
+      {run.attempt && <span>Attempt {run.attempt}</span>}
+    </Identity>
+    {nav && run.activeChild?.seq && <button type="button" onClick={() => nav.openStep(run.activeChild!.seq!)}>
+      Show child step #{run.activeChild.seq}
+    </button>}
     {nav && <Identity label="Run owner" value={nav.actor.backend + ":" + nav.actor.threadId} />}
     {run.prKey && <>
       <Identity label="Pull request" value={run.prKey}>
@@ -83,6 +88,7 @@ export function RunLinks({ run, headSha }: { run: WorkflowRunInfo; headSha?: str
           return () => openExternalUrl(links.pr);
         }} />}
       </Identity>
+      {!links && <small>Forge link unavailable for this PR identity.</small>}
       {run.prOwner && <Identity label="PR owner" value={run.prOwner.backend + ":" + run.prOwner.threadId} />}
       {run.headSha ? <Identity label="Recorded head" value={run.headSha}>
         {links?.head && nav && <ReceiptAction label="Open commit" resolve={async () => {

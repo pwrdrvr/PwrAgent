@@ -89,6 +89,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   // Pin the mounted definition across catalog refreshes while any tab has edits.
   const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
   const [actorKey, setActorKey] = useState("");
+  const [runActor, setRunActor] = useState<WorkflowDesktopRequest["actor"]>();
   const [setupRoute, setSetupRoute] = useState<WorkflowSetupTarget>();
   const applied = useRef<WorkflowSetupTarget | undefined>(undefined);
   useEffect(() => {
@@ -105,9 +106,11 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     ? [{ label: t.agent.name + " · " + t.source + " · " + t.id.slice(-8), value: buildThreadIdentityKey(t.source, t.id),
       actor: { backend: t.source, threadId: t.id } }] : []), [threads, page, desktopApi]);
   const agents = [...inventoryAgents];
-  const linked = [setupRoute, ...links ?? []].find(row => row && buildThreadIdentityKey(row.actor.backend, row.actor.threadId) === actorKey);
+  // A revoked or paged-away Agent must not unmount another tab's draft.
+  // Reads and actions still have to pass owner authorization.
+  const linked = [setupRoute?.actor, runActor].find(actor => actor && buildThreadIdentityKey(actor.backend, actor.threadId) === actorKey);
   if (linked && !agents.some(option => option.value === actorKey)) {
-    agents.push({ label: "Agent · " + linked.actor.backend + " · " + linked.actor.threadId.slice(-8), actor: linked.actor, value: actorKey });
+    agents.push({ label: "Agent · " + linked.backend + " · " + linked.threadId.slice(-8), actor: linked, value: actorKey });
   }
   useEffect(() => {
     if (!prKey) return;
@@ -119,6 +122,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
       setLinks(rows);
       const link = linkedRun(rows, headSha);
       if (generation === 0 && link) {
+        setRunActor(link.actor);
         setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
         open({ action: "inspect", slug: link.slug, runId: link.id });
       }
@@ -163,6 +167,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
         options={links.map(link => ({ value: link.id, label: link.slug + " · v" + link.version + " · " + link.status + " · " + (link.headSha ?? "No head") + " · " + link.id }))}
         onChange={id => {
           const link = links.find(row => row.id === id)!;
+          setRunActor(link.actor);
           setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
           navigate(value => value + 1);
           open({ action: "inspect", slug: link.slug, runId: id });
@@ -189,7 +194,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {draftEntry && <div className="wf-tools">
       {newer ? <>
         <span>Your edits are on v{draftEntry.version}. A newer version is available.</span>
-        <button type="button" onClick={() => setDraftEntry(undefined)}>Discard edits and open v{newer.version}</button>
+        <button type="button" onClick={() => { setSetupRoute(undefined); setDraftEntry(undefined); }}>Discard edits and open v{newer.version}</button>
       </> : <small>Save or discard edits before changing workflows or Agents.</small>}
     </div>}
     {inventory.state?.error && <p role="alert">{inventory.state.error}</p>}
@@ -199,7 +204,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {catalog && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog}
       actor={agent?.actor} request={request} project={project} open={open} />}
     {catalog && entry && target && <WorkflowView catalog={catalog} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
-      headSha={headSha} onOpenTurn={onOpenTurn}
+      prKey={prKey} headSha={headSha} onOpenTurn={onOpenTurn}
       changeRun={id => open(active => active === target ? { ...target, runId: id } : active)}
       entry={entry} setDraftEntry={setDraftEntry} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
@@ -209,9 +214,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
 }
 
 function WorkflowView({
-  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, headSha, changeRun,
+  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, changeRun,
 }: {
   onOpenTurn?: OpenTurn;
+  prKey?: string;
   headSha?: string;
   changeRun: (id: string) => void;
   setDraftEntry: (entry?: WorkflowEntry) => void;
@@ -506,7 +512,7 @@ function WorkflowView({
         prompt: projects.desktopApi.factoryPrompt,
         authorize,
       }}>
-      <RunLinks run={run} headSha={headSha} />
+      <RunLinks run={run} headSha={run.prKey === prKey ? headSha : undefined} />
       {receipt?.retries?.map(child => <RunIdentity key={child.id} label={"Retry · " + child.status} id={child.id} />)}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
         {" · "}{run.node} · {workflowCount(run.count, "step")}

@@ -491,7 +491,7 @@ it("forks a pinned failed step once, keeping child outputs, receipts and admissi
     const result = store.runs(actor, attempt.id);
     expect(store.runs(actor, source.id).retries).toEqual([{ id: middle.id, status: "failed" }]);
     expect(store.runs(actor, middle.id).retries).toEqual([{ id: attempt.id, status: "succeeded" }]);
-    expect(result.runs[0]?.retryOf).toBe(middle.id);
+    expect(result.runs[0]).toMatchObject({ retryOf: middle.id, attempt: 3 });
     expect(store.runs({ ...actor, threadId: "other" }, middle.id)).toEqual({ runs: [] });
     expect(result.steps?.map(s => [s.node, s.status])).toEqual([
       ["finish", "succeeded"], ["sign", "succeeded"], ["ci", "succeeded"], ["inner", "succeeded"],

@@ -95,6 +95,7 @@ export type WorkflowRun = WorkflowOriginReceipt & {
   forge?: WorkflowForgeContext;
   source?: "event" | "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
   setupRevision?: number;
+  attempt?: number;
   retryOf?: string;
   retryFrom?: "entry" | "failed_step";
   failedStepRetry?: boolean;
@@ -110,8 +111,8 @@ export type WorkflowRun = WorkflowOriginReceipt & {
   error?: string;
 };
 export type WorkflowSummary = WorkflowOriginReceipt & Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
-  & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
-  & { slug: string; version: number; node: string; rootNode?: string; activeChild?: { slug: string; version: number; node: string } };
+  & Pick<WorkflowRun, "attempt" | "retryFrom" | "failedStepRetry">
+  & { slug: string; version: number; node: string; rootNode?: string; activeChild?: { slug: string; version: number; node: string; seq?: number } };
 
 export class StaleWorkflowCheckpoint extends Error {}
 export class WorkflowTaskCancelled extends Error {}
@@ -362,11 +363,12 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { slug, version } = run.frames[0]!;
   const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
+    attempt: run.attempt, forgeProvider: run.forge?.repository.provider,
     headSha: run.headSha, prOwner: run.prOwner, feedbackRevision: run.forge?.feedbackRevision,
     prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
     failedStepRetry: run.source === "event" ? undefined : run.failedStepRetry, node: leaf.node,
     ...(run.frames.length > 1 && { rootNode: run.frames[0]!.node }),
-    activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
+    activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node, seq: leaf.step?.seq } : undefined };
 }
 
 export class WorkflowEngine {
@@ -388,7 +390,7 @@ export class WorkflowEngine {
   create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
     setup: WorkflowData = {}, receipt: WorkflowOriginReceipt & Pick<WorkflowRun, "forge" | "prKey" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
-      id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
+      id: randomUUID(), actor, ...receipt, attempt: receipt.retryOf ? undefined : 1, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",
     };
     this.store.save(run);
@@ -419,7 +421,8 @@ export class WorkflowEngine {
     workflowCheck(from === "entry" ? policy.entry : from === "failed_step" && source.failedStepRetry && policy.step,
       "unsafe retry. Check the prior run and its effects.");
     const run: WorkflowRun = {
-      ...source, id: randomUUID(), revision: 0, actor, source: "retry", retryOf: source.id, retryFrom: from,
+      ...source, attempt: source.attempt === undefined ? undefined : source.attempt + 1,
+      id: randomUUID(), revision: 0, actor, source: "retry", retryOf: source.id, retryFrom: from,
       status: "running", error: undefined, exit: undefined, completion: undefined, failedStepRetry: undefined,
     };
     if (source.iterations) run.iterations = from === "entry" ? {} : { ...source.iterations };

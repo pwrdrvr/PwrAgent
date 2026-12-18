@@ -107,7 +107,7 @@ export function WorkflowInspector({ graph, steps = [], editNode, current, jump, 
     canvas.current?.querySelector<HTMLButtonElement>('[data-node-index="' + i + '"]')?.focus();
   }, [jump, focusCurrent, current, positions]);
   const trace = steps.filter(s => s.slug === graph.slug && s.version === graph.version);
-  const visits = trace.filter(s => s.node === selected.node.id);
+  const visits = groupVisits(trace.filter(s => s.node === selected.node.id));
   const used = new Map<string, number>();
   for (const step of trace) {
     const key = step.node + ":" + step.port;
@@ -213,7 +213,7 @@ export function WorkflowInspector({ graph, steps = [], editNode, current, jump, 
             ? <button type="button" onClick={() => focus(positions.get(edge.to!)!)}>{edge.to}</button>
             : "Exit " + edge.exit}
         </div>)}
-        {groupVisits(visits).map(group => <div key={group[0]!.seq}>
+        {visits.map(group => <div key={group[0]!.seq}>
           {group[0]!.iteration && <h4>Iteration {group[0]!.iteration}</h4>}
           {group.map(step => <ReceiptDisclosure key={step.seq} step={step} summary={<>
             Step {step.seq} · {step.status} · {step.port ?? "No port"}

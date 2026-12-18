@@ -264,6 +264,7 @@ export type WorkflowOriginReceipt = {
   headSha?: string;
   prOwner?: NonNullable<WorkflowDesktopRequest["actor"]>;
   feedbackRevision?: string;
+  forgeProvider?: "github" | "gitlab";
 };
 
 export type WorkflowStepLinks = {
@@ -274,12 +275,13 @@ export type WorkflowStepLinks = {
 };
 
 export type WorkflowRunInfo = WorkflowOriginReceipt & {
+  attempt?: number;
   completion?: string;
   slug: string; id: string; version: number; node: string; count: number; micros: number;
   exit?: string; status: string; error?: string; source?: string; setupRevision?: number; retryOf?: string;
   retryFrom?: "entry" | "failed_step";
   rootNode?: string;
-  activeChild?: { slug: string; version: number; node: string };
+  activeChild?: { slug: string; version: number; node: string; seq?: number };
   failedStepRetry?: boolean;
 };
 export type WorkflowPrRun = Pick<WorkflowRunInfo, "id" | "slug" | "version" | "status" | "headSha">

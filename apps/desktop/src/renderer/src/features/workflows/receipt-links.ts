@@ -16,9 +16,11 @@ export function linkedRun(rows: WorkflowPrRun[], head?: string) {
 export function originLinks(run: WorkflowRunInfo) {
   // Only canonical owner status keys. Never use a URL from an input,
   // preview, step output or the viewer's currently selected repository.
-  const match = /^(github\.com|gitlab\.com)\/([\w.-]+(?:\/[\w.-]+)+)#([1-9]\d*)$/.exec(run.prKey ?? "");
+  const match = /^([a-z\d.-]+)\/([\w.-]+(?:\/[\w.-]+)+)#([1-9]\d*)$/.exec(run.prKey ?? "");
   if (!match || match[2]!.split("/").some(part => part === "." || part === "..")) return;
-  const gitlab = match[1] === "gitlab.com";
+  const provider = run.forgeProvider ?? (match[1] === "gitlab.com" ? "gitlab" : match[1] === "github.com" ? "github" : undefined);
+  if (!provider || !match[1]!.split(".").every(part => part && !part.startsWith("-") && !part.endsWith("-"))) return;
+  const gitlab = provider === "gitlab";
   const root = "https://" + match[1] + "/" + match[2] + (gitlab ? "/-/" : "/");
   return {
     pr: root + (gitlab ? "merge_requests/" : "pull/") + match[3],
