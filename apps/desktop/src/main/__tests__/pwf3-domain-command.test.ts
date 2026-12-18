@@ -1,3 +1,4 @@
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { reviewedTodoOwner, dispatchReviewedTodoStart } from "../federation/pwf3-todo-start";
 import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
 import { StateDb } from "../state/state-db";
@@ -127,7 +128,7 @@ function host() {
       }
     },
   };
-  return { server, turnActive, turnQueue, policy };
+  return { server, turnActive, turnQueue, policy, store };
 }
 
 it.each(["direct", "dual", "gateway"])("uses only native Lane 2 and preserves owner identity (%s)", async mode => {
@@ -302,7 +303,7 @@ it("carries the reviewed Daybreak choice over native dispatch and replays the sa
   const command = dispatch.mock.calls[0]![0];
   const revision = Buffer.alloc(16);
   revision[15] = 2;
-  const start = tuple("sol", "daybreakRed", "Go", "inherit", undefined, "destination", "high");
+  const start = tuple("sol", "daybreakRed", createHash("sha256").update("Go").digest(), "inherit", undefined, "destination", "high");
   const hashInput = tuple("todo.action", "owner", undefined, undefined, undefined,
     tuple("thread", tuple("t", "claude")), tuple("c", revision, "start_thread", start));
   expect(encodeCbor(dispatchHashInput(command))).toEqual(encodeCbor(hashInput));
@@ -314,4 +315,102 @@ it("carries the reviewed Daybreak choice over native dispatch and replays the sa
   expect(denied.methods).toEqual([]);
   expectSqliteWriteBudget({ scenario: "native-reviewed-daybreak-start", writes,
     note: "Durable acceptance, dispatch and terminal receipt for one reviewed to-do start." });
+});
+
+function reviewedStart(run: Parameters<typeof reviewedTodoOwner>[3], prompt = "Start") {
+  const card: ThreadTodo = { id: "card", threadId: "parent", backend: "codex", title: "Start",
+    kind: "handoff", status: "open", action: { type: "start_thread", prompt }, createdAt: 1, updatedAt: 2 };
+  const { store } = host();
+  const request: RunThreadTodoActionRequest = { id: card.id, reviewedCard: card, seenPrompt: prompt,
+    seenExecutionMode: "inherit", modelSettings: { backend: "codex", model: "sol" }, cyberAccessProgram: "daybreakBlue" };
+  const link = connect("viewer", { local: "owner", owner: reviewedTodoOwner("owner", () => store, () => card, run),
+    authenticate: () => ({ authenticatedOrigin: "viewer", grants: 8n, role: PeerRole.client }) }, 8n);
+  return { card, request, link };
+}
+
+it("sends a full-length multibyte prompt only after matching the owner's copy", async () => {
+  const prompt = "界".repeat(20000);
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>(async () => ({ todo: {
+    ...fixture.card, status: "done", startedThread: { backend: "codex", threadId: "child" },
+  } }));
+  const fixture = reviewedStart(run, prompt);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, { ...fixture.request, seenPrompt: "改" + prompt.slice(1) }))
+    .rejects.toThrow("proposal changed");
+  expect(run).not.toHaveBeenCalled();
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).resolves.toHaveProperty("startedThread.threadId", "child");
+  expect(run.mock.calls[0]?.[0].seenPrompt).toBe(prompt);
+});
+
+it("returns the owner failure and accepts a corrected pre-launch choice on the same revision", async () => {
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>()
+    .mockRejectedValueOnce(new ThreadTodoError("invalid_arguments", "Choose a top-level thread."))
+    .mockImplementationOnce(async () => ({ todo: { ...fixture.card, error: "Project miami is unavailable." } }));
+  const fixture = reviewedStart(run);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).rejects.toThrow("Choose a top-level thread.");
+  const corrected = { ...fixture.request, placement: "top_level" as const };
+  await expect(dispatchReviewedTodoStart("owner", rpc, corrected)).rejects.toThrow("Project miami is unavailable.");
+  await expect(dispatchReviewedTodoStart("owner", rpc, corrected)).rejects.toThrow("Project miami is unavailable.");
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+it("shows a failed runner's reason at the viewer", async () => {
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>(async () => ({
+    todo: { ...fixture.card, error: "Environment nightly is unavailable." },
+  }));
+  const fixture = reviewedStart(run);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).rejects.toThrow("Environment nightly is unavailable.");
+});
+
+it("refuses a changed selection when the original launch is uncertain", async () => {
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>().mockRejectedValue(new Error("Lost owner result"));
+  const fixture = reviewedStart(run);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).rejects.toThrow("unconfirmed");
+  await expect(dispatchReviewedTodoStart("owner", rpc, { ...fixture.request, placement: "top_level" }))
+    .rejects.toThrow("Another selection");
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("follows a still-dispatching receipt after a deadline and returns one started thread", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>(async () => {
+    entered.resolve();
+    await finish.promise;
+    return { todo: { ...fixture.card, status: "done", startedThread: { backend: "codex", threadId: "child" } } };
+  });
+  const fixture = reviewedStart(run);
+  const { rpc, methods } = await fixture.link;
+  const client: Pick<DomainCommandRpc, "dispatch" | "receipt"> = {
+    async dispatch(...args) {
+      void rpc.dispatch(...args);
+      await entered.promise;
+      return { ok: false, error: { code: E.ERR_DEADLINE_EXCEEDED, retryable: true } };
+    },
+    async receipt(...args) {
+      const result = await rpc.receipt(...args);
+      finish.resolve();
+      return result;
+    },
+  };
+  expect(await dispatchReviewedTodoStart("owner", client, fixture.request)).toHaveProperty("startedThread.threadId", "child");
+  expect(methods).toEqual(["command.dispatch", "command.receipt", "command.receipt"]);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("stops following a pending receipt when the viewer cancels", async () => {
+  const controller = new AbortController();
+  const fixture = reviewedStart(vi.fn());
+  await fixture.link;
+  const receipt = vi.fn(async () => {
+    controller.abort();
+    return { ok: false, error: { code: E.ERR_PEER_OFFLINE, retryable: true } } as const;
+  });
+  const dispatch = vi.fn(async () => ({ ok: false, error: { code: E.ERR_DEADLINE_EXCEEDED, retryable: true } } as const));
+  await expect(dispatchReviewedTodoStart("owner", { dispatch, receipt }, fixture.request, controller.signal)).rejects.toThrow();
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(receipt).toHaveBeenCalledOnce();
 });

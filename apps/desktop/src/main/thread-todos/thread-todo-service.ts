@@ -1435,7 +1435,7 @@ export class ThreadTodoService {
     this.assertNoUnconfirmedStart(todo);
     const runners = this.runners;
     if (!runners) {
-      throw new Error("Thread to-do actions are not available.");
+      throw new ThreadTodoError("invalid_arguments", "Thread to-do actions are not available.");
     }
     const directorDestination = action.type === "start_thread" ? action.directorDestination : undefined;
     const dispatchInstanceId = directorDestination
@@ -1448,7 +1448,7 @@ export class ThreadTodoService {
       ? runners.startThreadOnInstance
       : undefined;
     if (action.type === "start_thread" && dispatchInstanceId && !startOnInstance) {
-      throw new Error("Starting a thread on another PwrAgent is not available.");
+      throw new ThreadTodoError("invalid_arguments", "Starting a thread on another PwrAgent is not available.");
     }
     const project = threadTodoActionProject(todo);
     // A target project is a different repository: run there, not in the

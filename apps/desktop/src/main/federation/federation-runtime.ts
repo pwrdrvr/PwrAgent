@@ -2019,6 +2019,7 @@ export class DesktopFederationRuntime {
   }
 
   private carrierAbort?: AbortController;
+  private reviewedStarts = new AbortController();
   pwf3Session?: Pwf3Session;
 
   private async connectPwf3(
@@ -2795,6 +2796,8 @@ export class DesktopFederationRuntime {
   }
 
   private async stopTransport(): Promise<void> {
+    this.reviewedStarts.abort();
+    this.reviewedStarts = new AbortController();
     this.stopping = true;
     const cloneDrain = this.remoteProjectService?.drainClones();
     this.localEventStream.flush();
@@ -4090,7 +4093,7 @@ export class DesktopFederationRuntime {
   ): Promise<ThreadTodoOperationResponse<K>> {
     if (operation === "runAction" && request && "cyberAccessProgram" in request && request.cyberAccessProgram !== undefined) {
       const run = request as RunThreadTodoActionRequest;
-      const todo = await dispatchReviewedTodoStart(target.instanceId, this.application?.domain(target.instanceId), run);
+      const todo = await dispatchReviewedTodoStart(target.instanceId, () => this.application?.domain(target.instanceId), run, this.reviewedStarts.signal);
       return { todo } as ThreadTodoOperationResponse<K>;
     }
     if (operation === "runAction" && request && "startNewThread" in request && request.startNewThread === true

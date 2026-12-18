@@ -466,7 +466,7 @@ function buildCommands() {
   const work = row({ runId: id, itemId: id, revision });
   const todoAction = { itemId: id, revision };
   const reviewedStart = row({
-    model: id, program: one("daybreakBlue", "daybreakRed"), prompt: body,
+    model: id, program: one("daybreakBlue", "daybreakRed"), promptHash: digest,
     executionMode: one("inherit", "default", "auto", "full-access"), nativeAccessMode: opt(id),
     instanceId: opt(peer), reasoningEffort: opt(id), workMode: opt(one("local", "worktree")),
     environment: opt(id), speed: opt(one("standard", "fast", "ultrafast")),
@@ -600,7 +600,7 @@ function buildCommands() {
     "todo.action": todos(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
       "reviewed choices belong to a thread start", v => !v.start || v.actionId === "start_thread"),
       row({ revision, startedThread: opt(row({ backend: id, threadId: id, instanceId: opt(peer), instanceLabel: opt(label),
-        setupFailure: opt(label) })), result: opt(body) })),
+        setupFailure: opt(label) })), result: opt(body), prelaunchRefusal: opt(bool) })),
     "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
     "todo.disarm": todos(workScope, row(todoAction)),
     "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),
