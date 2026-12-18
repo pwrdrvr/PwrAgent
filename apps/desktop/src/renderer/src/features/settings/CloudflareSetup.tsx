@@ -352,18 +352,31 @@ export function CloudflareSetup(props: Props) {
     }
   };
 
-  // One deadline for the wizard and card. Reopening Settings or completing a
-  // different operation must not restart the wait or schedule overlapping checks.
+  // Status drops the deadline once it expires. Keep the validation owed to
+  // this gateway even if another operation spans that instant.
+  const pendingValidation = useRef<{ hostname: string; tunnelId?: string; deadline: number } | undefined>(undefined);
+  const publishedHost = published ? status.hostname : undefined;
+  const tunnelId = status?.tunnelId;
   const finishDnsWait = useEffectEvent((deadline: number) => {
-    if (dnsCheckAfter !== deadline || disabled) return;
+    const pending = pendingValidation.current;
+    if (!pending || pending.deadline !== deadline || pending.hostname !== publishedHost
+      || pending.tunnelId !== tunnelId || disabled) return;
+    pendingValidation.current = undefined;
     setStatus(current => current?.dnsCheckAfter === deadline ? { ...current, dnsCheckAfter: undefined } : current);
     if (gatewayEnabled && connected) void run({ action: "validate" }, "Checking HTTPS and WebSocket admission…");
   });
   useEffect(() => {
-    if (!dnsCheckAfter || disabled) return;
-    const timer = setTimeout(() => finishDnsWait(dnsCheckAfter), Math.max(0, dnsCheckAfter - Date.now()));
+    if (publishedHost && dnsCheckAfter) {
+      pendingValidation.current = { hostname: publishedHost, tunnelId, deadline: dnsCheckAfter };
+    } else if (!publishedHost || pendingValidation.current?.hostname !== publishedHost
+      || pendingValidation.current.tunnelId !== tunnelId) {
+      pendingValidation.current = undefined;
+    }
+    const deadline = pendingValidation.current?.deadline;
+    if (!deadline || disabled) return;
+    const timer = setTimeout(() => finishDnsWait(deadline), Math.max(0, deadline - Date.now()));
     return () => clearTimeout(timer);
-  }, [dnsCheckAfter, disabled]);
+  }, [dnsCheckAfter, disabled, publishedHost, tunnelId]);
 
   // What stands between this form and a published endpoint, in the order the
   // stages ask for it. Empty once the endpoint exists.

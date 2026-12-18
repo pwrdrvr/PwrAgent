@@ -86,6 +86,35 @@ describe("Cloudflare setup flow", () => {
     }
   });
 
+  it("validates once when an allowlist update outlasts the DNS countdown", async () => {
+    vi.useFakeTimers();
+    try {
+      const deadline = Date.now() + 1000;
+      const requests: string[] = [];
+      let finish!: () => void;
+      const update = new Promise<void>(resolve => { finish = resolve; });
+      const call = async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+        requests.push(request.action);
+        if (request.action === "set-emails") await update;
+        return { ...connected, hostname: "lab.example.com", phase: "Published", gate: "oauth", gatewayListening: true,
+          dnsCheckAfter: Date.now() < deadline ? deadline : undefined };
+      };
+      const view = render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+        listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+      await act(async () => {});
+      fireEvent.change(screen.getByLabelText("People who can sign in"), { target: { value: "client@example.com" } });
+      fireEvent.click(screen.getByText("Update allowlist"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(requests).toEqual(["status", "set-emails"]);
+      await act(async () => { finish(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(requests).toEqual(["status", "set-emails", "validate"]);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refreshes edge readiness and removes a green status if refreshing fails", async () => {
     const saved: CloudflareSetupStatus = {
       ...connected, hostname: "federation.example.com", phase: "Published", connectorRunning: true,
