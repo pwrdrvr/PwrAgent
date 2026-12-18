@@ -29,6 +29,7 @@ const graph: WorkflowGraph = {
 };
 
 it("runs a pinned nested script under the parent ceiling and records the parent run", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("nested-script-");
   const db = StateDb.open(dbPath);
   try {
@@ -53,7 +54,7 @@ it("runs a pinned nested script under the parent ceiling and records the parent 
     const run = (slug: string) => scripts.handle("script_run", { slug, input }, { ...actor, transport: "mcp" });
     expect(await run("denied")).toMatchObject({ status: "failed" });
     expect(tool).not.toHaveBeenCalled();
-    const result = await run("allowed") as { runId: string };
+    const { result, writes } = await measureSqliteWrites(async () => await run("allowed") as { runId: string });
     expect(result).toMatchObject({ status: "succeeded", result: { number: 7 } });
     expect(tool).toHaveBeenCalledOnce();
     const history = await scripts.handle("script_runs", { slug: "inner" }, { ...actor, transport: "mcp" });
@@ -71,7 +72,9 @@ it("runs a pinned nested script under the parent ceiling and records the parent 
     expect(inference).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ disableExecution: true, prompt: input.prUrl }));
     expect(report).toHaveBeenCalledExactlyOnceWith({ estimatedMicros: 100000, measuredMicros: 0, tokens: 0 });
     expect(db.raw.prepare("SELECT * FROM workflow_action_journal").all()).toEqual([]);
+    expectSqliteWriteBudget({ scenario: "workflow-nested-script", note: "Record a pinned nested script and its parent", writes });
   } finally {
+    vi.unstubAllEnvs();
     db.close();
     removeTempStateDbDir(tempDir);
   }
@@ -210,6 +213,7 @@ it("returns the handle before completion, then cancels just that turn from deskt
     expect(await owner.service.desktop({ ...request, operation: "workflow_task_cancel" })).toMatchObject({ status: "cancelled" });
     expect(f.host.interruptTurn).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "worker", turnId: taskId });
     f.emit(true);
+    expect(owner.store.savings().workflowReceipts(run.id)).toMatchObject([{ units: 0 }]);
     expect(await owner.service.desktop(request)).toMatchObject({ status: "cancelled" });
     expect(owner.store.runs(actor, run.id).steps![0]!.accounting![0]!.taskStatus).toBe("cancelled");
   } finally {
@@ -319,6 +323,7 @@ it.each(["completed", "failed"] as const)("recovers an admitted turn from Contin
     const initial = owner.store.task(actor, id);
     expect(initial).toMatchObject({ status: "running", turn: { turnId: id } });
     f.terminalState.value = outcome;
+    let payload: string | undefined;
     for (const crash of [true, false]) {
       owner.close();
       owner = f.open(crash);
@@ -327,7 +332,15 @@ it.each(["completed", "failed"] as const)("recovers an admitted turn from Contin
       expect(await owner.terminal).toMatchObject({ id: initial.runId, status: expected });
       const task = owner.store.task(actor, id);
       expect(task).toMatchObject({ status: outcome, taskId: id, version: 1, iteration: 1, itemIndex: 0 });
-      if (outcome === "completed") expect(owner.store.read(task.result!)).toMatchObject({ value: { text: "fixture answer" } });
+      if (outcome === "completed") {
+        if (crash) {
+          payload = task.result;
+          expect(owner.store.read(payload!)).toMatchObject({ value: { text: "fixture answer" } });
+        } else {
+          expect(task.result).toBeUndefined();
+          expect(() => owner.store.read(payload!)).toThrow();
+        }
+      }
       expect(JSON.stringify(owner.db.raw.prepare("SELECT * FROM workflow_action_journal").all())).not.toContain("fixture answer");
     }
     expect(f.dispatch).toHaveBeenCalledOnce();
@@ -404,7 +417,7 @@ it("interrupts a late admission without losing its exact cost ID or reopening th
     expect(f.host.interruptTurn).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "late", turnId: "accepted" });
     expect(owner.store.task(actor, taskId)).toMatchObject({ status: "cancelled", turn: { threadId: "late", turnId: "accepted" } });
     expect(owner.store.savings().workflowReceipts(run.id)).toMatchObject([{
-      id: "workflow:" + run.id + ":1:0", threadId: "late", turnId: "accepted", units: 0,
+      id: "workflow:" + run.id + ":1:0", threadId: "late", turnId: "accepted", units: 0, estimatedMicros: 500000,
     }]);
     expectSqliteWriteBudget({ scenario: "workflow-late-admission", note: "Attach a cancelled turn and its late pricing key", writes });
   } finally {
@@ -527,6 +540,163 @@ it("honors cancellation from a second owner between submission and admission", a
     expect(viewer.store.task(actor, taskId)).toMatchObject({ status: "cancelled", turn: { threadId: "late", turnId: "accepted" } });
   } finally {
     viewer.close();
+    owner.close();
+    f.cleanup();
+  }
+});
+
+it("replays a timed-out collect batch as timeout without taking the partial edge", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  let owner = f.open(true);
+  try {
+    const first = graph.nodes[0]!;
+    if (first.type !== "agent_turn") throw new Error("fixture");
+    const { id, timeoutMs, ...action } = first;
+    owner.store.publish({ ...graph, inputs: { jobs: "array" }, nodes: [
+      { id, timeoutMs, type: "foreach", items: "input.jobs", concurrency: 1, failure: "collect",
+        action: { ...action, vars: { pr: "$item" } } }],
+      edges: [...graph.edges, { from: id, port: "partial", exit: "partial" }],
+    });
+    await owner.call("workflow_trigger", { slug: graph.slug, input: { jobs: ["one"] } });
+    await owner.accepted;
+    await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+    expect(await owner.terminal).toMatchObject({ status: "failed", error: "timeout" });
+    owner.close();
+    owner = f.open();
+    owner.service.start();
+    expect(await owner.terminal).toMatchObject({ status: "failed", error: "timeout" });
+    expect(f.dispatch).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    owner.close();
+    f.cleanup();
+  }
+});
+
+it("cancels the admitted turn when admission wins the status read race", async () => {
+  const f = fixture();
+  const owner = f.open();
+  const viewer = f.open();
+  try {
+    const taskId = "cancel-race";
+    const turn = { ...actor, threadId: "worker" };
+    const claim = owner.store.claimTask({ actor, taskId, kind: "child", status: "dispatching", detached: false,
+      runId: "run", stepId: "worker", iteration: 1, itemIndex: 0, version: 1, seq: 1, deadline: Date.now() + 60000 });
+    const read = viewer.store.task.bind(viewer.store);
+    vi.spyOn(viewer.store, "task").mockImplementationOnce((who, id) => {
+      const stale = read(who, id);
+      owner.store.transitionTask(claim, "running", { turn });
+      return stale;
+    });
+    expect(await viewer.service.desktop({ actor, operation: "workflow_task_cancel", args: { taskId } }))
+      .toMatchObject({ status: "cancelled", turn });
+    expect(f.host.interruptTurn).toHaveBeenCalledExactlyOnceWith(turn);
+  } finally {
+    viewer.close();
+    owner.close();
+    f.cleanup();
+  }
+});
+
+it("has only one replacement observer after a dead owner and no idle writes", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const f = fixture();
+  const winner = f.open();
+  const peer = f.open();
+  try {
+    const entry = winner.store.claimTask({ actor, taskId: "watch", kind: "child", status: "dispatching", detached: true,
+      runId: "run", stepId: "worker", iteration: 1, itemIndex: 0, version: 1, seq: 1, deadline: Date.now() + 60000 });
+    winner.store.transitionTask(entry, "running", { turn: { ...actor, threadId: "worker" } });
+    winner.db.raw.prepare("UPDATE workflow_action_journal SET owner = 2147483647").run();
+    const observe = vi.spyOn(f.host, "onEvent");
+    const { writes } = await measureSqliteWrites(async () => {
+      winner.service.start();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    });
+    const initial = observe.mock.calls.length;
+    const idle = await measureSqliteWrites(async () => {
+      peer.service.start();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    });
+    expect(observe.mock.calls.length - initial).toBe(initial - 1);
+    expectSqliteWriteBudget({ scenario: "workflow-task-claim", note: "Take over a dead owner's detached worker", writes });
+    expectSqliteWriteBudget({ scenario: "workflow-task-idle", note: "A second owner has no tasks to claim", writes: idle.writes });
+  } finally {
+    winner.close();
+    peer.close();
+    f.cleanup();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("credits a detached turn only when it succeeds", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const f = fixture();
+  const owner = f.open();
+  try {
+    const first = graph.nodes[0]!;
+    if (first.type !== "agent_turn") throw new Error("fixture");
+    owner.store.publish({ ...graph, nodes: [{ ...first, waitForCompletion: false }] });
+    await owner.call("workflow_trigger", { slug: graph.slug, input });
+    const run = await owner.terminal;
+    expect(owner.store.savings().workflowReceipts(run.id)).toMatchObject([{ units: 0 }]);
+    const { writes } = await measureSqliteWrites(async () => {
+      f.emit(true);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    });
+    expect(owner.store.savings().workflowReceipts(run.id)).toMatchObject([{ units: 1 }]);
+    expect(f.dispatch.mock.calls[0]![0]).toHaveProperty("persistWorkflowTurn", true);
+    expectSqliteWriteBudget({ scenario: "workflow-detached-credit", note: "Credit one detached worker with its terminal transition", writes });
+  } finally {
+    vi.unstubAllEnvs();
+    owner.close();
+    f.cleanup();
+  }
+});
+
+it("never charges a denied decision reservation on replay", async () => {
+  const f = fixture();
+  let owner = f.open(true);
+  try {
+    owner.store.publish({ ...graph, nodes: [{ id: "worker", type: "decision", timeoutMs: 60000, path: "result",
+      args: { decisionId: "deny", input: { pr: "$input.prUrl" } }, ports: ["ok"] }] });
+    f.host.callScriptTool.mockRejectedValueOnce(new Error("denied"));
+    await owner.call("workflow_trigger", { slug: graph.slug, input });
+    const run = await owner.terminal;
+    expect(owner.store.savings().workflowReceipts(run.id)).toEqual([]);
+    owner.close();
+    owner = f.open();
+    owner.service.start();
+    expect((await owner.terminal).status).toBe("failed");
+    expect(owner.store.savings().workflowReceipts(run.id)).toEqual([]);
+    expect(f.host.callScriptTool).toHaveBeenCalledOnce();
+  } finally {
+    owner.close();
+    f.cleanup();
+  }
+});
+
+it("retains handle semantics before an incident-fenced tool without running that tool", async () => {
+  const f = fixture();
+  const owner = f.open();
+  try {
+    const first = graph.nodes[0]!;
+    if (first.type !== "agent_turn") throw new Error("fixture");
+    owner.store.publish({ ...graph, nodes: [
+      { id: "entry", type: "match", path: "input.prUrl", op: "eq", value: input.prUrl, timeoutMs: 5000 },
+      { ...first, waitForCompletion: false },
+      { id: "merge", type: "tool", name: "merge_pull_request", timeoutMs: 1000 }],
+      edges: [...graph.edges, { from: "entry", port: "true", to: "worker" },
+        { from: "entry", port: "false", to: "merge" }, { from: "merge", port: "ok", exit: "merged" }] });
+    await owner.call("workflow_trigger", { slug: graph.slug, input });
+    await owner.accepted;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const taskId = f.dispatch.mock.calls[0]![0].automationRunId;
+    expect(owner.store.task(actor, taskId)).toMatchObject({ detached: true, status: "running" });
+    expect(await owner.terminal).toMatchObject({ status: "succeeded", requiresIncident: true });
+    expect(f.host.callScriptTool).not.toHaveBeenCalled();
+  } finally {
     owner.close();
     f.cleanup();
   }

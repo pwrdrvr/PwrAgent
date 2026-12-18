@@ -469,15 +469,50 @@ it("discovers durable tools and delegates once across two QuickJS callers in one
 });
 
 it("waits for the exact delegated turn by default and replays the recorded answer", async () => {
-  const { call, observed, complete, handoff } = fixture();
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { call, observed, complete, handoff, reopen } = fixture();
   const args = { stepId: "review", task: "Check PR 7", timeoutMs: 60000 };
   let done = false;
-  const pending = call("workflow_task_start", args).finally(() => { done = true; });
-  await observed.promise;
-  expect(done).toBe(false);
-  complete.resolve();
-  const receipt = await pending;
+  const { result: receipt, writes } = await measureSqliteWrites(async () => {
+    const pending = call("workflow_task_start", args).finally(() => { done = true; });
+    await observed.promise;
+    expect(done).toBe(false);
+    complete.resolve();
+    return await pending;
+  });
   expect(receipt).toMatchObject({ status: "completed", taskId: expect.any(String), output: { text: "reviewed" } });
+  await reopen();
   expect(await call("workflow_task_start", args)).toEqual(receipt);
+  expect(handoff).toHaveBeenCalledOnce();
+  expectSqliteWriteBudget({ scenario: "workflow-handoff-completed", note: "Claim, admit and complete an awaited handoff", writes });
+});
+
+it("budgets standalone handoff, status, cancellation and replay through the owner", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { call, handoff, interrupt, reopen } = fixture();
+  const args = { stepId: "check", task: "Review", waitForCompletion: false, timeoutMs: 60000 };
+  const { result, writes } = await measureSqliteWrites(async () => {
+    const { taskId } = await call("workflow_task_start", args);
+    await call("workflow_task_cancel", { taskId });
+    return { taskId };
+  });
+  await reopen();
+  const replay = await measureSqliteWrites(async () => {
+    expect(await call("workflow_task_start", args)).toMatchObject({ ...result, status: "cancelled" });
+    expect(await call("workflow_task_get", result)).toMatchObject({ ...result, status: "cancelled" });
+    expect(await call("workflow_task_cancel", result)).toMatchObject({ ...result, status: "cancelled" });
+  });
+  expect(handoff).toHaveBeenCalledOnce();
+  expect(interrupt).toHaveBeenCalledOnce();
+  expectSqliteWriteBudget({ scenario: "workflow-handoff-cancel", note: "Claim, admit and cancel one standalone handoff", writes });
+  expectSqliteWriteBudget({ scenario: "workflow-handoff-replay", note: "Reattach, inspect and cancel a terminal task", writes: replay.writes });
+});
+
+it("reuses the exact handoff across argument reordering but rejects a different task", async () => {
+  const { call, handoff } = fixture();
+  const args = { stepId: "check", waitForCompletion: false, timeoutMs: 60000 };
+  const first = await call("workflow_task_start", { ...args, task: "Review", title: "PR" });
+  expect(await call("workflow_task_start", { ...args, title: "PR", task: "Review" })).toEqual(first);
+  await expect(call("workflow_task_start", { ...args, task: "Cancel", title: "PR" })).rejects.toThrow();
   expect(handoff).toHaveBeenCalledOnce();
 });

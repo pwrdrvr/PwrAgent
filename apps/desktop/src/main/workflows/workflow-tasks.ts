@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { WorkflowTaskCancelled, workflowStepId } from "@pwragent/owner-core/workflow-graph-engine";
+import { canonicalJson } from "@pwragent/shared/openai-decisions";
+import { WorkflowTaskCancelled, WorkflowTaskTimeout, workflowStepId } from "@pwragent/owner-core/workflow-graph-engine";
 import type {
   WorkflowAccounting, WorkflowActor, WorkflowForgeContext, WorkflowPorts, WorkflowRequest, WorkflowStep,
 } from "@pwragent/owner-core/workflow-graph-engine";
@@ -23,6 +24,12 @@ function detail(entry: WorkflowEntry): WorkflowTaskDetail {
 
 function ended(status: WorkflowTaskStatus) {
   return status !== "dispatching" && status !== "running";
+}
+
+export class WorkflowTurnFailed extends Error {}
+
+class UnconfirmedTurn extends Error {
+  constructor(readonly mayBeRunning: boolean) { super("Worker outcome unavailable"); }
 }
 
 export class WorkflowTasks {
@@ -76,10 +83,16 @@ export class WorkflowTasks {
       const status = expired ? "timeout" : "cancelled";
       if (active) active.stop.abort(status);
       else {
-        entry = this.store.transitionTask(entry, status, {}, () => {
-          if (entry.kind === "child" && entry.turn) this.host.assignedAgents?.store.finish(entry.turn, status);
-        });
-        if (entry.status === status && entry.turn) this.interrupt(entry.turn);
+        // Admission is the only possible intermediate transition. If its
+        // compare-and-set wins, retry against the newly admitted turn.
+        let interrupt: WorkflowActor | undefined;
+        for (let attempt = 0; attempt < 2 && !ended(entry.status); attempt++) {
+          entry = this.store.transitionTask(entry, status, {}, () => {
+            if (entry.kind === "child" && entry.turn) this.host.assignedAgents?.store.finish(entry.turn, status);
+            interrupt = entry.turn;
+          });
+        }
+        if (interrupt) this.interrupt(interrupt);
       }
       entry = this.store.task(actor, id);
     }
@@ -104,22 +117,40 @@ export class WorkflowTasks {
 
   private async resume(entry: WorkflowEntry, signal: AbortSignal) {
     const turn = entry.turn!;
-    await this.check(entry);
-    signal.throwIfAborted();
+    let completed = false;
     const waiting = new AbortController();
     try {
+      await this.check(entry);
+      signal.throwIfAborted();
       await this.wait(turn, AbortSignal.any([signal, waiting.signal]));
+      completed = true;
+      waiting.abort();
+      signal.throwIfAborted();
+      await this.check(entry);
+      const cursors = new Set<string>();
+      let before: string | undefined;
+      for (let page = 0; page < 32; page++) {
+        signal.throwIfAborted();
+        const { replay } = await this.host.readThread({
+          backend: turn.backend, threadId: turn.threadId, limit: 100, before,
+          viewOnly: true, preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
+        });
+        if (replay.entries.some(item => item.turn?.id === turn.turnId && item.turn.status === "failed")) {
+          throw new WorkflowTurnFailed();
+        }
+        const text = finalTurnOutputText(assistantOutputForTurn(replay, turn.turnId));
+        if (text !== undefined) return { ...turn, text };
+        before = replay.pagination?.previousCursor;
+        if (!replay.pagination?.hasPreviousPage || !before || cursors.has(before)) break;
+        cursors.add(before);
+      }
+      throw new UnconfirmedTurn(false);
+    } catch (error) {
+      if (error instanceof WorkflowTurnFailed) throw error;
+      throw new UnconfirmedTurn(!completed);
     } finally {
       waiting.abort();
     }
-    signal.throwIfAborted();
-    await this.check(entry);
-    signal.throwIfAborted();
-    const { replay } = await this.host.readThread({ backend: turn.backend, threadId: turn.threadId });
-    workflowCheck(!replay.entries.some(item => item.turn?.id === turn.turnId && item.turn.status === "failed"), "task failed");
-    const text = finalTurnOutputText(assistantOutputForTurn(replay, turn.turnId));
-    workflowCheck(text !== undefined, "task answer unavailable");
-    return { ...turn, text };
   }
 
   // Install the deadline and cancellation handler before crossing the owner
@@ -139,17 +170,20 @@ export class WorkflowTasks {
     const active = { stop, handle: handle.promise, result: result.promise };
     this.active.set(entry.taskId, active);
     const signal = stop.signal;
+    const reservation = receipt?.estimatedMicros;
     const abort = () => stop.abort(parent?.reason);
     const timer = setTimeout(() => stop.abort("timeout"), Math.max(0, entry.deadline - this.now()));
     timer.unref();
     const finish = (status: WorkflowTaskStatus, patch: Partial<WorkflowEntry> = {}) => {
-      if (!this.active.delete(entry.taskId)) return;
+      if (!this.active.delete(entry.taskId)) return false;
+      let transitioned = false;
       clearTimeout(timer);
       parent?.removeEventListener("abort", abort);
       try {
         if (signal.reason !== "shutdown") {
           if (receipt && entry.kind === "child" && !entry.turn) receipt.estimatedMicros = 0;
           entry = this.store.transitionTask(entry, status, { ...patch, receipt, evidence }, () => {
+            transitioned = true;
             if (!start && entry.kind === "child" && entry.turn) this.host.assignedAgents?.store.finish(entry.turn, status);
           });
         }
@@ -158,14 +192,17 @@ export class WorkflowTasks {
       } catch (error) {
         handle.reject(error);
         result.reject(error);
+      } finally {
+        if (patch.result && patch.result !== entry.result) this.store.discardTaskResult(patch.result);
       }
+      return transitioned;
     };
     // There are two independent consumers. A detached caller only reads handle.
     void result.promise.catch(() => undefined);
     void handle.promise.catch(() => undefined);
     signal.addEventListener("abort", () => {
-      finish(signal.reason === "timeout" ? "timeout" : "cancelled");
-      if ((!start || entry.kind === "handoff") && entry.turn && signal.reason !== "shutdown") this.interrupt(entry.turn);
+      const won = finish(signal.reason === "timeout" ? "timeout" : "cancelled");
+      if (won && (!start || entry.kind === "handoff") && entry.turn && signal.reason !== "shutdown") this.interrupt(entry.turn);
     }, { once: true });
     parent?.addEventListener("abort", abort, { once: true });
     if (parent?.aborted) abort();
@@ -185,7 +222,10 @@ export class WorkflowTasks {
       }
       if (signal.aborted) {
         if (signal.reason === "shutdown") signal.throwIfAborted();
-        this.store.lateAdmission(entry, turn, () => accepted?.(turn, effective));
+        this.store.lateAdmission(entry, turn, () => {
+          if (receipt && reservation !== undefined) receipt.estimatedMicros = reservation;
+          accepted?.(turn, effective);
+        });
         // The normal worker adapters interrupt after admission, including
         // when their signal was already aborted while starting the turn.
         if (entry.kind === "handoff") this.interrupt(turn);
@@ -211,8 +251,16 @@ export class WorkflowTasks {
         delete receipt.taskStatus;
         receipt.estimatedMicros = 0;
       }
-      finish("completed", { result: this.store.write({ value }), ...(skip ? { kind: "action" } : {}) });
-    }).catch(() => finish(this.now() >= entry.deadline ? "timeout" : "failed"));
+      const result = entry.detached && !skip ? undefined : this.store.write({ value });
+      finish("completed", { result, ...(skip ? { kind: "action" } : {}) });
+    }).catch(error => {
+      if (signal.aborted) return;
+      if (this.now() >= entry.deadline) return stop.abort("timeout");
+      if (error instanceof UnconfirmedTurn) {
+        const won = finish("unknown");
+        if (won && error.mayBeRunning && entry.turn) this.interrupt(entry.turn);
+      } else finish("failed");
+    });
     return active;
   }
 
@@ -233,7 +281,15 @@ export class WorkflowTasks {
       if (entry.kind === "child") Object.assign(receipt, { taskId: entry.taskId, taskStatus: entry.status });
     };
     capture();
-    if (!fresh) await this.check(entry);
+    // A newly installed recovery watcher owns reauthorization and will
+    // supervise the turn even when that check fails.
+    const external = !fresh && !this.active.has(entry.taskId) && (entry.detached || entry.kind === "handoff");
+    if (!fresh && (ended(entry.status) || !entry.turn || this.active.has(entry.taskId) || external)) await this.check(entry);
+    // The live owner (or the winner of pendingTasks) already observes
+    // detached workers. Reading the handle must never add another observer.
+    if (external && !ended(entry.status) && entry.turn) {
+      return entry.kind === "handoff" ? detail(entry) : { taskId: entry.taskId, status: "running" };
+    }
     if (!ended(entry.status)) {
       const active = this.active.get(entry.taskId)
         ?? (fresh || (entry.turn && entry.kind !== "action")
@@ -254,7 +310,8 @@ export class WorkflowTasks {
     if (entry.detached && entry.turn) return { taskId: entry.taskId, status: "running" };
     if (entry.status === "cancelled") throw new WorkflowTaskCancelled("cancelled");
     if (entry.status !== "completed" || !entry.result) {
-      throw new Error(entry.status === "timeout" ? "timeout" : entry.status === "unknown" ? "interrupted" : "step_failed");
+      if (entry.status === "timeout") throw new WorkflowTaskTimeout("timeout");
+      throw new Error(entry.status === "unknown" ? "interrupted" : "step_failed");
     }
     const value = workflowObject(this.store.read(entry.result)).value;
     if (entry.kind !== "child" || !entry.turn) return value;
@@ -304,7 +361,7 @@ export class WorkflowTasks {
       taskId: randomUUID(), actor, kind: "handoff", seq: 1, status: "dispatching",
       runId: "handoff:" + actor.turnId, stepId: workflowKey(stepId), version: 1, iteration: 1, itemIndex: 0,
       deadline: this.now() + duration, detached: waitForCompletion === false,
-      fingerprint: createHash("sha256").update(JSON.stringify([task, duration, waitForCompletion !== false])).digest("hex"),
+      fingerprint: createHash("sha256").update(canonicalJson([task, duration, waitForCompletion !== false])).digest("hex"),
     };
     return this.execute(entry, async (abort, admit, redirect) => {
       await this.check(entry);

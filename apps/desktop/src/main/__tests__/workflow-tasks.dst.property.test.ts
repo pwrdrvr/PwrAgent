@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
-import { WorkflowTasks } from "../workflows/workflow-tasks";
+import { WorkflowTasks, WorkflowTurnFailed } from "../workflows/workflow-tasks";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const actor: WorkflowActor = { backend: "codex", threadId: "author", turnId: "parent" };
@@ -25,12 +25,13 @@ function journal() {
       writes++;
       return entry;
     },
-    transitionTask(entry: WorkflowEntry, status: WorkflowEntry["status"], patch: Partial<WorkflowEntry>) {
+    transitionTask(entry: WorkflowEntry, status: WorkflowEntry["status"], patch: Partial<WorkflowEntry>, commit?: () => void) {
       const current = byId.get(entry.taskId)!;
       if (current.status !== entry.status) return current;
       const next = { ...entry, ...patch, status };
       writes++;
       byId.set(entry.taskId, next);
+      commit?.();
       return next;
     },
     task(_: unknown, id: string) { reads++; return byId.get(id)!; },
@@ -54,7 +55,7 @@ it("fences delayed completion and repeated starts against cancellation and expir
         async interruptTurn() {},
       };
       const tasks = new WorkflowTasks(db.store, host as unknown as DesktopBackendRegistry, async () => {},
-        () => scheduler.schedule(Promise.resolve()).then(() => { throw Error("controlled failure"); }), clock.now);
+        () => scheduler.schedule(Promise.resolve()).then(() => { throw new WorkflowTurnFailed("controlled failure"); }), clock.now);
       try {
         let done = false;
         const work = (async () => {
@@ -178,4 +179,70 @@ it("restores skipped and dispatched siblings with separate prompt and route rece
   }
   expect(rendered).toBe(2);
   expect(started).toBe(1);
+});
+
+it("interrupts an admitted but unobservable worker exactly once", async () => {
+  const db = journal();
+  let interrupted = 0;
+  const host = {
+    async callScriptTool() { return { ...actor, threadId: "child" }; },
+    async interruptTurn() { interrupted++; },
+  };
+  const tasks = new WorkflowTasks(db.store, host as unknown as DesktopBackendRegistry, async () => {},
+    async () => { throw new Error("observer unavailable"); });
+  const result = await tasks.start(actor, { ...task, waitForCompletion: true });
+  expect(interrupted).toBe(1);
+  expect(result.status).toBe("unknown");
+  expect(tasks.inspect(actor, result.taskId, true).status).toBe("unknown");
+  expect(interrupted).toBe(1);
+});
+
+it("loads only the necessary view-only answer pages for a reused worker", async () => {
+  const db = journal();
+  const calls: unknown[] = [];
+  const files: unknown[] = [];
+  db.store.write = value => `00000000-0000-0000-0000-${files.push(value) - 1}`;
+  db.store.read = key => files[Number(key.split("-").at(-1))];
+  const host = {
+    async callScriptTool() { return { ...actor, threadId: "child" }; },
+    async readThread(request: { before?: string }) {
+      calls.push(request);
+      return { replay: { entries: [{ type: "message", role: "assistant", text: "answer",
+        turn: { id: request.before ? actor.turnId : "other", status: "completed" } }],
+        pagination: { hasPreviousPage: true, previousCursor: "earlier" } } };
+    },
+  };
+  const tasks = new WorkflowTasks(db.store, host as unknown as DesktopBackendRegistry, async () => {}, async () => {});
+  const result = await tasks.start(actor, { ...task, waitForCompletion: true });
+  const view = { viewOnly: true, preserveAutomaticArchive: true, includeAccounting: false, countsAsActivity: false,
+    limit: 100, threadId: "child" };
+  expect(calls).toMatchObject([view, { ...view, before: "earlier" }]);
+  expect(result).toMatchObject({ status: "completed", output: { text: "answer" } });
+});
+
+it.each(["revoked", "failed", "unavailable"])("distinguishes %s from a running worker during observation", async state => {
+  const db = journal();
+  let allowed = true;
+  let interrupted = 0;
+  let reads = 0;
+  const host = {
+    async callScriptTool() {
+      if (state === "revoked") allowed = false;
+      return { ...actor, threadId: "child" };
+    },
+    async interruptTurn() { interrupted++; },
+    async readThread() {
+      reads++;
+      return { replay: { entries: [], pagination: { hasPreviousPage: true, previousCursor: "same" } } };
+    },
+  };
+  const tasks = new WorkflowTasks(db.store, host as unknown as DesktopBackendRegistry, async () => {
+    if (!allowed) throw new Error("revoked");
+  }, async () => {
+    if (state === "failed") throw new WorkflowTurnFailed();
+  });
+  const result = await tasks.start(actor, { ...task, waitForCompletion: true });
+  expect(result.status).toBe(state === "failed" ? "failed" : "unknown");
+  expect(interrupted).toBe(state === "revoked" ? 1 : 0);
+  expect(reads).toBe(state === "unavailable" ? 2 : 0);
 });

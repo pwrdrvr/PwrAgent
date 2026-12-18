@@ -101,6 +101,7 @@ export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision
 
 export class StaleWorkflowCheckpoint extends Error {}
 export class WorkflowTaskCancelled extends Error {}
+export class WorkflowTaskTimeout extends Error {}
 
 export function workflowStepId(step: WorkflowStep, root: string) {
   return step.slug === root ? step.node : step.slug + "@" + step.version + "/" + step.node;
@@ -216,7 +217,7 @@ async function dispatch(
   if (ports.journaled) {
     receipt.itemIndex = origin.itemIndex;
     // The reservation is a cap. The script bridge reports actual admission.
-    if (action.type === "script") receipt.estimatedMicros = 0;
+    if (action.type === "script" || action.type === "decision") receipt.estimatedMicros = 0;
   }
   if (action.type === "script" && action.pin?.revision) receipt.requested = { scriptRevision: action.pin?.revision };
   if (action.type === "agent_turn" && !action.target) {
@@ -260,7 +261,9 @@ async function dispatch(
     return { port: "ok", value };
   }
   if (action.type !== "decision") {
-    receipt.units = 1;
+    // Returning a handle is not a successful substitution. The journal
+    // credits this exact admission when the worker actually succeeds.
+    receipt.units = action.type === "agent_turn" && action.waitForCompletion === false ? 0 : 1;
     if (ports.accounting) Object.assign(receipt, ports.accounting(action));
     return { port: "ok", value };
   }
@@ -292,7 +295,8 @@ async function join(
       const index = cursor++;
       try {
         results[index] = await dispatch(ports, tasks[index]!, signal, step, admitted);
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkflowTaskTimeout || error instanceof WorkflowTaskCancelled) throw error;
         failed = true;
         results[index] = { failed: true };
       }
@@ -620,7 +624,10 @@ export class WorkflowEngine {
             inputShape: prepared.tasks.length === 1 ? shape(prepared.tasks[0]!.args)
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
-          if (this.ports.journaled && prepared.tasks.length && !run.requiresIncident) {
+          // Incident fencing above still forbids automatic replay. A delegated
+          // action needs a handle and supervision even inside such a graph.
+          if (this.ports.journaled && prepared.tasks.length
+            && (!run.requiresIncident || prepared.tasks[0]?.action.type === "agent_turn")) {
             const visits = run.iterations ??= {};
             const key = JSON.stringify([graph.slug, graph.version, f.node]);
             f.step.iteration = visits[key] = (visits[key] ?? 0) + 1;

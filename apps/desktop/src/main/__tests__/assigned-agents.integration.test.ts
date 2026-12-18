@@ -50,7 +50,8 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       buildAgentMessageOrigin: async () => ({ kind: "agent", sourceThread: {
         backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId, title: "Project",
       } }),
-      startAutomationHeadlessTurn: async ({ automationRunId }: { automationRunId: string }) => {
+      startAutomationHeadlessTurn: async ({ automationRunId, persistWorkflowTurn }: { automationRunId: string; persistWorkflowTurn?: true }) => {
+        expect(persistWorkflowTurn).toBe(true);
         for (const listener of listeners) listener({ backend: "codex", notification: {
           method: "thread/turnQueue/updated", params: {
             automationRunId, status: "terminal", terminalStatus: "turn/completed", turnId: "inline",
@@ -209,8 +210,8 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       expect(await finished.promise).toMatchObject({ status: "succeeded" });
       expect.soft(receipts(await finished.promise)).toEqual([{ thread_id: "temporary", turn_id: "inline", units: 1 }]);
       const inline = host.assignedAgents!.lineage(actor).root.children.find((node) => node.threadRef.threadId === "temporary");
-      expect.soft(inline).toMatchObject({ status: "completed", navigable: false,
-        workflow: { slug: "inline", nodeId: "step", status: "succeeded" } });
+      expect.soft(inline).toMatchObject({ status: "completed", navigable: true,
+        workflow: { slug: "inline", nodeId: "step", status: "succeeded", taskId: expect.any(String), iteration: 1, itemIndex: 0 } });
     });
     expectSqliteWriteBudget({
       scenario: "assigned-handoff", note: "Record an ordinary handoff and its parent lookup in one overlay commit", writes: handoff.writes,

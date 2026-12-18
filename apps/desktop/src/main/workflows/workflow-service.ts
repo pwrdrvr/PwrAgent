@@ -1,4 +1,4 @@
-import { WorkflowTasks } from "./workflow-tasks";
+import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
 import { isTurnRouteSelector } from "@pwragent/shared/turn-routing";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
@@ -662,6 +662,7 @@ export class WorkflowService {
                 backend: model.backend, agentBackend: actor.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
                 automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
+                ...(origin.taskId ? { persistWorkflowTurn: true } : {}),
                 routing,
               });
               const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
@@ -669,7 +670,7 @@ export class WorkflowService {
               if (assigned) {
                 assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
                   model: turn.effectiveModel?.model ?? model.model, agentMode: "isolated",
-                  navigable: model.backend !== "codex" && model.backend !== "claude",
+                  navigable: !!origin.taskId || (model.backend !== "codex" && model.backend !== "claude"),
                   status: "running", startedAt }, record);
               } else {
                 record();
@@ -731,7 +732,7 @@ export class WorkflowService {
               resolve({ prUrl: pr.url, headSha: pr.headSha, baseRefName: pr.baseRefName });
             } else resolve("ok");
           }
-          if (state === "failed") reject(new Error("Prerequisite failed"));
+          if (state === "failed") reject(new WorkflowTurnFailed("Prerequisite failed"));
         } while (dirty && !signal.aborted);
         reading = false;
       };
@@ -741,11 +742,11 @@ export class WorkflowService {
           if (backend !== actor.backend || (notification.method !== "turn/completed"
             && notification.method !== "turn/failed" && notification.method !== "turn/cancelled")
             || notification.params.threadId !== actor.threadId || notification.params.turnId !== node.turnId) return;
-          if (notification.method !== "turn/completed") return reject(new Error("Prerequisite failed"));
+          if (notification.method !== "turn/completed") return reject(new WorkflowTurnFailed("Prerequisite failed"));
           const status = readTurnStatus(notification.params.turn);
           if (status === "completed") return resolve("ok");
           if (status === "interrupted" || status === "cancelled" || status === "failed") {
-            return reject(new Error("Prerequisite failed"));
+            return reject(new WorkflowTurnFailed("Prerequisite failed"));
           }
         } else if (notification.method === "pullRequest/status/updated") {
           const pr = notification.params.pr;

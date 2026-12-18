@@ -170,11 +170,17 @@ and its capabilities without editing the checkout.
   scripts cannot delegate. The engine identifies each action by run, step,
   one-based iteration and zero-based item position. It writes a claim
   before dispatch, joins a known turn on recovery and reuses journaled
-  success or failure. If dispatch may have reached a worker but no turn
-  was recorded, inspect the worker before starting new work. An unknown
+  success or failure. Journaled inline turns opt into persistent worker
+  sessions. On recovery the owner reads up to 32 pages of 100 entries in
+  view-only mode to find the exact answer. If it cannot verify the outcome
+  or dispatch may have reached a worker without an admission receipt,
+  inspect the worker before starting new work. An unknown
   outcome never authorizes automatic resubmission. Cancel a detached task
-  separately from its workflow. An interrupt request cannot undo effects
-  the worker already performed.
+  separately from its workflow. Only successful completion credits a
+  detached worker. An interrupt request cannot undo effects the worker
+  already performed. Duplicate graph result files are removed after their
+  consuming checkpoint commits. Standalone answers remain available for
+  same-turn replay.
 - Discover a connected tool as the Agent with `search_mcp_tools`. Declare
   both `call_mcp_tool` and `mcp__<connectionId>__<toolName>` in the manifest.
   The second entry is a grant only. For each tool add one object to
