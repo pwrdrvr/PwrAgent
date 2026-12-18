@@ -1,4 +1,4 @@
-import { remainingBudget, StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
+import { remainingBudget, StreamRelay, validPath } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
@@ -24,17 +24,16 @@ import { ResourceRpc, resourceMethods, type ResourceHost } from "./pwf3-resource
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import { ThreadOrigins } from "./pwf3-thread-origins";
+import { nativeApplication, supportsApplicationMethod, type NativeHost } from "./pwf3-native-application";
 import type { ProductionPolicy } from "./pwf3-production-policy";
 
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
-interface Host {
-  routing?: Routing;
+interface Host extends NativeHost {
   resources?: ResourceHost["resources"];
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
-  capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   todos: AuthorizedInventory["todos"];
   dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => Promise<readonly ThreadDependency[]>;
   commit(peer: string, envelope: FederationBlobChunkEnvelope,
@@ -43,7 +42,6 @@ interface Host {
   disconnected(connection: FederationGatewayConnection): void;
   directory(peer: string): FederationPeerSummary[];
   callbacks(peer: string): Callbacks;
-  full(peer: string): boolean;
   permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
   services(): FederationServices;
   pty(): FederationPtyService | undefined;
@@ -190,16 +188,19 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     },
   });
   policy.assertApplicationLanesAvailable();
+  const native = nativeApplication(host, byPeer);
+  const stopRefresh = carrier.subscribePins?.(native.refresh);
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { link, navigation, legacy } = get(session);
+    if (await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
     if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (!legacy || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
   });
   const removeEvents = policy.registerPwf3LaneHandler(3, async (frame, signal, session) => {
-    await get(session).navigation.handle(frame, signal);
+    if (!await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);
   });
   const streams: ReturnType<ProductionPolicy["attachStreams"]> = policy.attachStreams(async (session, event, signal, peer) => {
     const { terminals, tunnels, outputs, upstream } = get(session);
@@ -429,6 +430,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
       receivers: new Map(), upstream: !!callbacks });
+    native.attach(session, !!callbacks);
     if (capabilities) {
       const old = byPeer.get(peer);
       byPeer.set(peer, session);
@@ -505,7 +507,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
-    || resourceMethods.includes(method) || !!supportsNative?.(method);
+    || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
     if (disposed) throw new Error("Application disposed");
@@ -517,6 +519,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   };
   return {
     origins,
+    history: native.history,
+    domain: native.domain,
+    subscriptions: native.subscriptions,
+    refreshNative: native.refresh,
     resources,
     connectTcp,
     async tryTcp(...args: Parameters<typeof connectTcp>) {
@@ -730,6 +736,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       };
     },
     update(peer: string, peers: FederationPeerSummary[]) {
+      native.refresh();
       const session = byPeer.get(peer);
       if (!session) return;
       const { directory } = get(session);
@@ -747,6 +754,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (disposed) return;
       disposed = true;
       for (const session of sessions.keys()) session.close();
+      stopRefresh?.();
       resources.dispose();
       streams.dispose();
       removeEvents();
