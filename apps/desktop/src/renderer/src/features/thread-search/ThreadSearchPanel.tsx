@@ -26,6 +26,7 @@ import {
   type ThreadSearchRemoteInstance,
   type ThreadSearchResponse,
   type ThreadSearchResult,
+  type ThreadSearchUnavailableScope,
 } from "@pwragent/shared/contracts/thread-search";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
@@ -52,6 +53,12 @@ type ThreadSearchPanelSnapshot = {
   response: ThreadSearchResponse | undefined;
   sort: ThreadSearchSort;
   /**
+   * Whether searches also ask each instance's local model for related
+   * threads. The operator turns it on; it stays on for this window's
+   * searches, ⌘K's "search all" included, until they turn it off.
+   */
+  semantic: boolean;
+  /**
    * A search asked for from outside the panel (⌘K's "search all") that has
    * not produced a response yet. A new object per request, so asking again
    * runs again.
@@ -75,6 +82,7 @@ export type ThreadSearchPanelState = {
   setQuery: (query: string) => void;
   setResponse: (response: ThreadSearchResponse | undefined) => void;
   setSort: (sort: ThreadSearchSort) => void;
+  setSemantic: (semantic: boolean) => void;
   /** Puts `query` in the field and has the panel run it, now or when it mounts. */
   requestSearch: (query: string) => void;
   settleSearchRequest: () => void;
@@ -85,6 +93,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
     query: "",
     response: undefined,
     sort: "relevance",
+    semantic: false,
     searchRequest: undefined,
   };
   const listeners = new Set<() => void>();
@@ -94,6 +103,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
       next.query === snapshot.query
       && next.response === snapshot.response
       && next.sort === snapshot.sort
+      && next.semantic === snapshot.semantic
       && next.searchRequest === snapshot.searchRequest
     ) {
       return;
@@ -112,6 +122,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
     setQuery: (query) => update({ query }),
     setResponse: (response) => update({ response }),
     setSort: (sort) => update({ sort }),
+    setSemantic: (semantic) => update({ semantic }),
     // The last search's results go at once, so the screen never opens on
     // them under the new query.
     requestSearch: (query) => update({ query, response: undefined, searchRequest: {} }),
@@ -144,6 +155,11 @@ type ThreadSearchPanelProps = {
   ) => Promise<void> | void;
   onOpenMessagingActivity?: (platform?: MessagingChannelKind) => void;
   onOpenMessagingSettings?: () => void;
+  /**
+   * Opens Settings › Models › Embeddings, where this instance's local model
+   * is set up. Offered when a semantic search fell back to keywords here.
+   */
+  onOpenEmbeddingsSettings?: () => void;
   /**
    * Close the search screen (Escape). App routes this to history back so it
    * pops the search entry off the stack and returns to wherever you came from,
@@ -198,7 +214,7 @@ const MATCH_REASON_LABELS: Record<ThreadSearchMatchReasonKind, string> = {
   time_filter: "Recent",
   archive_filter: "Archived",
   provider_content_match: "Message content",
-  semantic_match: "Semantic match",
+  semantic_match: "Related",
   recent_activity: "Recent activity",
 };
 
@@ -330,9 +346,18 @@ const ThreadSearchResultItem = memo(function ThreadSearchResultItem(props: {
   const workspaceLabel = rawWorkspace ? basename(rawWorkspace) : undefined;
   const WorkspaceIcon = directory?.kind === "worktree" ? WorktreeIcon : FolderIcon;
   const titleNormalized = result.title.trim().toLowerCase();
-  const snippet = result.snippets.find(
+  const snippetEntry = result.snippets.find(
     (entry) => entry.text.trim().toLowerCase() !== titleNormalized,
-  )?.text;
+  );
+  const snippet = snippetEntry?.text;
+  const reasonKind = result.matchReasons[0]?.kind;
+  // A related result was ranked by a local model, not by the typed words, so
+  // its snippet gets no highlight and its chip names the model's instance.
+  const related = reasonKind === "semantic_match";
+  const confidence = CONFIDENCE_LABELS[result.confidence];
+  const reasonDetail = related
+    ? `Related by the local model on ${result.federation?.instanceLabel ?? "this computer"} · ${confidence}`
+    : confidence;
 
   return (
     <div className="thread-search-results__item" role="listitem">
@@ -377,21 +402,25 @@ const ThreadSearchResultItem = memo(function ThreadSearchResultItem(props: {
             ) : null}
           </span>
           {snippet ? (
-            <span className="thread-search-result__snippet">{highlightSnippet(snippet, query)}</span>
+            <span className="thread-search-result__snippet">
+              {snippetEntry?.scope === "semantic" ? snippet : highlightSnippet(snippet, query)}
+            </span>
           ) : null}
         </span>
         <span className="thread-search-result__side">
           {timestamp !== undefined ? <ThreadSearchResultTime timestamp={timestamp} /> : null}
           <span
-            className={`thread-search-result__reason thread-search-result__reason--${result.confidence} tooltip-target`}
-            data-tooltip={CONFIDENCE_LABELS[result.confidence]}
+            className={`thread-search-result__reason thread-search-result__reason--${result.confidence}${related ? " thread-search-result__reason--related" : ""} tooltip-target`}
+            data-tooltip={reasonDetail}
           >
             <span className="thread-search-result__confidence-dot" aria-hidden />
-            {describeMatchReason(result.matchReasons[0]?.kind)}
+            {describeMatchReason(reasonKind)}
             {/* The tooltip opens for a pointer only; this puts the band in
                 the card's name for a keyboard or a screen reader. */}
             <span className="thread-search-result__sr">
-              {`, ${CONFIDENCE_LABELS[result.confidence].toLowerCase()}`}
+              {related
+                ? `, by the local model on ${result.federation?.instanceLabel ?? "this computer"}, ${confidence.toLowerCase()}`
+                : `, ${confidence.toLowerCase()}`}
             </span>
           </span>
           {remoteViewerFederation ? (
@@ -478,6 +507,101 @@ export function describeRemoteInstances(
       : `Remote: ${named}`,
     detail,
   };
+}
+
+/** Where a semantic search could not run, and why. */
+export type SemanticSearchGap = {
+  /** The connected instance; absent for the one that ran the search. */
+  instanceLabel?: string;
+  /** No model set up there, or one that did not answer. */
+  cause: "no_model" | "model_error";
+};
+
+/**
+ * How a response used local models: not asked (`off`), on every instance
+ * that searched (`on`), on some (`partial`), or on none (`fallback`), when
+ * every result is a keyword match.
+ */
+export type SemanticSearchStatus =
+  | { kind: "off" }
+  | { kind: "on" }
+  | { kind: "partial" | "fallback"; gaps: SemanticSearchGap[] };
+
+function semanticGap(scope: ThreadSearchUnavailableScope): SemanticSearchGap {
+  return {
+    ...(scope.instanceLabel ? { instanceLabel: scope.instanceLabel } : {}),
+    cause: scope.reason === "error" ? "model_error" : "no_model",
+  };
+}
+
+export function describeSemanticSearch(
+  response: Pick<ThreadSearchResponse, "semanticMode" | "searchedScopes" | "unavailableScopes">,
+): SemanticSearchStatus {
+  if (response.semanticMode === "disabled") return { kind: "off" };
+  const gaps = response.unavailableScopes
+    .filter((scope) => scope.scope === "semantic")
+    .map(semanticGap);
+  if (!response.searchedScopes.includes("semantic")) return { kind: "fallback", gaps };
+  return gaps.length ? { kind: "partial", gaps } : { kind: "on" };
+}
+
+function joinLabels(labels: readonly string[]): string {
+  if (labels.length <= 1) return labels[0] ?? "";
+  return `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+}
+
+/** The notice's sentences: what the results are, then where a model was missing. */
+export function describeSemanticGaps(
+  status: Extract<SemanticSearchStatus, { kind: "partial" | "fallback" }>,
+): { lead: string; detail: string } {
+  const name = (gap: SemanticSearchGap): string => gap.instanceLabel ?? "this computer";
+  const unique = (gaps: SemanticSearchGap[]): string[] => [...new Set(gaps.map(name))];
+  const missing = unique(status.gaps.filter((gap) => gap.cause === "no_model"));
+  const failed = unique(status.gaps.filter((gap) => gap.cause === "model_error"));
+  const sentences = [
+    ...(missing.length ? [`No local model on ${joinLabels(missing)}.`] : []),
+    ...(failed.length ? [`The local model on ${joinLabels(failed)} did not answer.`] : []),
+  ];
+  return status.kind === "fallback"
+    ? {
+        lead: "Keyword results only.",
+        detail: sentences.join(" ") || "No instance could compare threads with a local model.",
+      }
+    : {
+        lead: "Some instances returned keyword results only.",
+        detail: sentences.join(" "),
+      };
+}
+
+/**
+ * Says when a semantic search could not use a local model everywhere, and
+ * offers this instance's model settings when this instance was one of them.
+ */
+function ThreadSearchSemanticNotice(props: {
+  status: Extract<SemanticSearchStatus, { kind: "partial" | "fallback" }>;
+  onOpenEmbeddingsSettings?: () => void;
+}): ReactElement {
+  const { lead, detail } = describeSemanticGaps(props.status);
+  const local = props.status.gaps.find((gap) => gap.instanceLabel === undefined);
+  return (
+    <div
+      className={`thread-search-semantic-notice thread-search-semantic-notice--${props.status.kind}`}
+      role="status"
+    >
+      <p className="thread-search-semantic-notice__text">
+        <strong>{lead}</strong> {detail}
+      </p>
+      {local && props.onOpenEmbeddingsSettings ? (
+        <button
+          className="button button--secondary thread-search-semantic-notice__action"
+          type="button"
+          onClick={props.onOpenEmbeddingsSettings}
+        >
+          {local.cause === "no_model" ? "Set up local model" : "Check local model"}
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
 /** A result's last activity as the search returned it. */
@@ -573,14 +697,15 @@ function ThreadSearchForm(props: {
 export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   const localState = useThreadSearchPanelState();
   const store = props.state ?? localState;
-  const { setResponse, setSort } = store;
+  const { setResponse, setSort, setSemantic } = store;
   // The panel reads the results and their order; only the form reads the
   // typed query, so a keystroke renders the form and nothing else here.
   const response = useSyncExternalStore(store.subscribe, () => store.getSnapshot().response);
   const sort = useSyncExternalStore(store.subscribe, () => store.getSnapshot().sort);
-  const [semantic, setSemantic] = useState(false);
+  const semantic = useSyncExternalStore(store.subscribe, () => store.getSnapshot().semantic);
   const [helpOpen, setHelpOpen] = useState(false);
   const helpId = useId();
+  const semanticHintId = useId();
   // A search asked for before the panel mounted starts in its first effect;
   // the first paint already says so.
   const [loading, setLoading] = useState(() => Boolean(store.getSnapshot().searchRequest));
@@ -675,9 +800,9 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     next.focus();
   };
 
-  const runSearch = async (useSemantic = false): Promise<void> => {
-    setSemantic(useSemantic);
-    const trimmed = store.getSnapshot().query.trim();
+  const runSearch = async (): Promise<void> => {
+    const { query, semantic: useSemantic } = store.getSnapshot();
+    const trimmed = query.trim();
     if (!trimmed || !props.desktopApi?.searchThreads) {
       store.settleSearchRequest();
       return;
@@ -741,6 +866,23 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   };
 
   const resultCount = response?.results.length ?? 0;
+  const semanticStatus = useMemo(
+    () => (response ? describeSemanticSearch(response) : undefined),
+    [response],
+  );
+  // Semantic gaps have their own notice; the chips list the other scopes.
+  const otherUnavailableScopes = useMemo(
+    () => response?.unavailableScopes.filter((scope) => scope.scope !== "semantic") ?? [],
+    [response],
+  );
+  // Turning semantic search on or off reruns the search on screen, so the
+  // results always match the switch. An edited query waits for Search.
+  const toggleSemantic = (): void => {
+    const next = !semantic;
+    setSemantic(next);
+    const { query } = store.getSnapshot();
+    if (response && query.trim() === response.query) void runSearch();
+  };
 
   return (
     <section
@@ -794,7 +936,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
           helpId={helpId}
           onSubmit={(event) => {
             event.preventDefault();
-            void runSearch(semantic);
+            void runSearch();
           }}
           onCancel={cancel}
           onToggleHelp={() => setHelpOpen((open) => !open)}
@@ -803,20 +945,24 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
         <div className="thread-search__semantic">
           <button
             type="button"
-            aria-pressed={semantic}
+            role="switch"
+            aria-checked={semantic}
+            aria-describedby={semanticHintId}
             disabled={loading || searchUnavailable}
-            onClick={() => setSemantic(!semantic)}
+            onClick={toggleSemantic}
           >
             <span aria-hidden>{semantic ? <CheckIcon size={13} /> : null}</span>
             Semantic search
           </button>
-          <span>Compare recent threads using each instance’s local model.</span>
+          <span id={semanticHintId}>
+            Adds related threads, ranked on each instance by its own local model.
+          </span>
         </div>
 
         {helpOpen ? (
           <div id={helpId} className="thread-search__help" role="region" aria-label="Search syntax">
             <strong>Search tips</strong>
-            <p>Semantic search adds related results from up to 50 threads per instance. Each local model compares titles, summaries and the last two messages for this search only. Keywords still work without a model.</p>
+            <p>Semantic search adds related threads from up to 50 recent threads per instance, marked Related. Each instance compares titles, summaries and the last two messages with its own local model, for this search only; nothing leaves the instance but the results, and nothing is kept. Instances without a model still return keyword results.</p>
             <p>Type <code>@</code> or <code>in:@</code> to choose a project. Use ↑ / ↓ to browse and Enter or Tab to select. Add another mention to search multiple projects.</p>
             <p>Search titles, message content, branches, PR numbers (like #779), or Agent names. Use <code>"ad hoc"</code> to search a phrase.</p>
             <p><code>build @disk</code> or <code>build in:@disk</code> searches projects whose names start with “disk”. Names are case-insensitive.</p>
@@ -827,9 +973,16 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
 
         {error ? <p className="thread-search__error">{error}</p> : null}
 
-        {response?.unavailableScopes.length ? (
+        {semanticStatus?.kind === "partial" || semanticStatus?.kind === "fallback" ? (
+          <ThreadSearchSemanticNotice
+            status={semanticStatus}
+            onOpenEmbeddingsSettings={props.onOpenEmbeddingsSettings}
+          />
+        ) : null}
+
+        {otherUnavailableScopes.length ? (
           <div className="thread-search__scopes" aria-label="Unavailable scopes">
-            {response.unavailableScopes.map((scope, index) => (
+            {otherUnavailableScopes.map((scope, index) => (
               <span key={`${scope.scope}:${scope.backend ?? "all"}:${index}`}>
                 {scope.backend ? `${scope.backend} ` : ""}
                 {scope.scope.replace("_", " ")}: {scope.message}
@@ -844,6 +997,14 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
               <strong>{resultCount}</strong> {resultCount === 1 ? "thread" : "threads"}
               {response.truncated ? " · Showing the top matches" : ""}
             </span>
+            {semanticStatus?.kind === "on" || semanticStatus?.kind === "partial" ? (
+              <span
+                className="thread-search-results-meta__mode tooltip-target"
+                data-tooltip="Keyword matches, plus threads a local model found related"
+              >
+                Keyword + related
+              </span>
+            ) : null}
             {remoteInstances ? (
               <span
                 className="thread-search-results-meta__remote tooltip-target"

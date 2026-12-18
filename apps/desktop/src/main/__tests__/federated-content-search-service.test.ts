@@ -111,7 +111,19 @@ describe("federated content search", () => {
     expect(search).toHaveBeenCalledWith({ searchId: expect.any(String), request },
       expect.objectContaining({ deadlineAt: expect.any(Number) }));
     expect(result.truncated).toBe(true);
-    expect(result.unavailableScopes).toContainEqual(expect.objectContaining({ message: "remote: Missing replay" }));
+    expect(result.unavailableScopes).toContainEqual(expect.objectContaining({
+      instanceLabel: "remote", message: "remote: Missing replay" }));
+  });
+
+  it("names the peer a semantic scope was unavailable on and leaves local scopes unnamed", async () => {
+    const noModel = { scope: "semantic" as const, reason: "not_configured" as const, message: "No local model" };
+    const result = await searchFederatedContent({ request: { query: "DKIM", semanticMode: "available" },
+      local: async () => ({ ...response(), unavailableScopes: [noModel] }),
+      peers: [peer("studio", vi.fn(async () => ({ ...response(), unavailableScopes: [noModel] })))] });
+    expect(result.unavailableScopes).toEqual(expect.arrayContaining([
+      noModel,
+      { ...noModel, instanceLabel: "studio", message: "studio: No local model" },
+    ]));
   });
 
   it("reports an old peer and a local failure while retaining healthy peer results", async () => {
