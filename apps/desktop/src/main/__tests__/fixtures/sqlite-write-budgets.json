@@ -2,6 +2,8 @@
   "factory-launch-denied": {"commits": 0, "note": "Read, paused, stale plan and exhausted launch budget", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-launch-spend": {"commits": 2, "note": "Reserve and settle a decision once across duplicate callbacks", "observedWalBytes": 20600, "rowsChanged": 5, "statements": 5},
   "factory-project-setup-operator-save": {"commits": 1, "note": "Save project tracking, assignment and operator cost guarantees together", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
+  "factory-merge-publication-admit": {"commits": 2, "note": "Claim and settle a single authorized merge under duplicate delivery", "observedWalBytes": 24752, "rowsChanged": 2, "statements": 2},
+  "factory-merge-publication-observe": {"commits": 3, "note": "Attach published PR, record the gate and its observation-only recommendation", "observedWalBytes": 45352, "rowsChanged": 3, "statements": 3},
   "workflow-script-fallback": {"commits": 17, "note": "Pinned nested failure and one accepted group helper after refusal", "observedWalBytes": 284280, "rowsChanged": 18, "statements": 22},
   "workflow-script-retire": {"commits": 12, "note": "Checkpoint script result and retire its raw handoff payload", "observedWalBytes": 218360, "rowsChanged": 20, "statements": 21},
   "workflow-script-cancel": {"commits": 10, "note": "Cancel admitted task and retire abandoned script label", "observedWalBytes": 193640, "rowsChanged": 15, "statements": 15},

@@ -564,8 +564,11 @@ export class ForgeToolBridge {
     };
   }
 
-  async prepareFactoryStandingForgePolicy(threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge"): Promise<() => void> {
-    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+  async prepareFactoryStandingForgePolicy(
+    threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge",
+    backend: AppServerBackendKind = "codex",
+  ): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend, threadId });
     return () => {
       const { level } = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
       if (level !== "allow") {

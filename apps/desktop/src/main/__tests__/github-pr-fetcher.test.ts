@@ -1280,3 +1280,24 @@ it("forwards expectedHeadSha, commitTitle, and commitMessage to gh pr merge and 
     ["pr", "merge", url, "--rebase", "--match-head-commit", sha],
   ]);
 });
+
+it("does not dispatch the SHA-guarded write after conditional authority is revoked", async () => {
+  const url = "https://github.com/fixture/merge/pull/42";
+  const sha = "a".repeat(40);
+  const recorded: string[][] = [];
+  const client = new GithubPrFetcher({
+    discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
+    runGhCommand: async (_command, args) => {
+      recorded.push(args);
+      return { stdout: "" };
+    },
+  });
+  const params = { pullRequest: url, method: "squash" as const, expectedHeadSha: sha };
+  await expect(client.mergePullRequest({
+    ...params,
+    beforeConditionalMerge: async () => { throw new Error("revoked"); },
+  })).rejects.toThrow("revoked");
+  expect(recorded).toEqual([]);
+  await client.mergePullRequest({ ...params, beforeConditionalMerge: async (target) => { expect(target).toBe(url); } });
+  expect(recorded).toEqual([["pr", "merge", url, "--squash", "--match-head-commit", sha]]);
+});

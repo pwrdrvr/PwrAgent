@@ -301,7 +301,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     });
   });
 
-  it("wires federated events, run.review verdicts, off-page PR checks, cached decision assessment with gate backend, expectedHeadSha, and queued merge-queue handling", async () => {
+  it("wires federated events, run.review verdicts, off-page PR checks, decision assessment with gate backend, and holds on incomplete live rules", async () => {
     const { dbPath, tempDir } = createTempStateDb("pwragent-wiring-");
     const db = StateDb.open(dbPath);
     cleanups.push(async () => {
@@ -521,17 +521,11 @@ describe("wireOwnerFactoryTools production wiring", () => {
       expect.anything(),
     );
 
-    // GithubPrFetcher received expectedHeadSha === HEAD_B!
-    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
-      pullRequest: `https://github.com/${REPO}/pull/42`,
-      expectedHeadSha: HEAD_B,
-    }));
-
-    // Because GitHub returned `{ queued: true }`, terminal merged lifecycle MUST NOT be recorded,
-    // and gate status is "queued" (not "merged")!
+    // A model answer and a projected green rollup cannot authorize a merge.
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(recordTerminalPrLifecycle).not.toHaveBeenCalled();
     const finalRun = engine.readRun(PROJECT_KEY, armed.run.id);
-    expect(finalRun?.conditionalMergeGate?.status).toBe("queued");
+    expect(finalRun?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
     expect(finalRun?.prLifecycle).not.toBe("merged");
   });
 
@@ -743,7 +737,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
 
-    // 2. Rebase-only move: agent tool reports covered (rebase_only) and off-page conditional merge merges without a duplicate review.
+    // 2. Rebase-only move: agent tool reports covered (rebase_only) without a duplicate review. Missing requirements still hold.
     mode = "rebase_only";
     activeRuntime = makeRuntime();
     submitReview.mockClear();
@@ -767,11 +761,8 @@ describe("wireOwnerFactoryTools production wiring", () => {
     offPage = true;
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
     expect(submitReview).not.toHaveBeenCalled();
-    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
-      pullRequest: `https://github.com/${REPO}/pull/42`,
-      expectedHeadSha: HEAD_B,
-    }));
-    expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
   });
 
   it("propagates prRow agentRunning/live review holds and resolves projectDir when custom evaluateReviewCoverage overrides service evaluator", async () => {
@@ -1005,14 +996,11 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(submitReview).not.toHaveBeenCalled();
 
-    // 3. Once the live review finishes (and no other thread is running), coverage passes and merge executes!
+    // 3. Once the live review finishes (and no other thread is running), review coverage alone cannot authorize a merge.
     liveReviewRunning = false;
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
-    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
-      pullRequest: `https://github.com/${REPO}/pull/42`,
-      expectedHeadSha: HEAD_B,
-    }));
-    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
   });
 
   // Pinned MBT counterexamples (Bug M7) + Scaling regressions (S2, S3):
@@ -1207,10 +1195,10 @@ describe("wireOwnerFactoryTools production wiring", () => {
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
     expect(submitReview).toHaveBeenCalledTimes(1);
 
-    // Step 4: Review settles on t-isolated (omitted from prRow.localState.threads) -> merges!
+    // Step 4: Review settles on t-isolated (omitted from prRow.localState.threads) but missing requirements hold.
     gateThreadHasSettledReview = true;
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
-    expect(engine.readRun("directory:/unmatched", armed.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    expect(engine.readRun("directory:/unmatched", armed.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
     // Scaling S2: 4 evaluations for unmatched projectKey triggered listFactoryProjects only once.
     expect(listFactoryProjects).toHaveBeenCalledTimes(1);
   });

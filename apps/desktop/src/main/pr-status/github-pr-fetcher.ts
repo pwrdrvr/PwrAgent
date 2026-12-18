@@ -62,6 +62,8 @@ type GithubMergeOptions = {
   method: ThreadTodoMergeMethod;
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
+  /** Run after stack/queue preflight, immediately before an automated write. */
+  beforeConditionalMerge?: (url: string) => Promise<void>;
   checkStackOrder?: boolean;
   /** Optional exact commit SHA required at merge time (enforced via `--match-head-commit` / API `sha`). */
   expectedHeadSha?: string;
@@ -455,10 +457,11 @@ export class GithubPrFetcher {
     // A repository never seen with a queue merges exactly as before.
     const queueRepository = isMergeQueueRepository(reference.provider, reference.org, reference.repo);
     if (queueRepository) {
-      const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead);
+      const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
       if (queued) return queued;
     }
     await recheckDetachedMergeBase(checked, reference.number, this.githubGet(reference, run, signal));
+    if (params.beforeConditionalMerge) await params.beforeConditionalMerge(reference.url);
     let output: { stdout: string; stderr?: string };
     try {
       output = await run(["pr", "merge", mergeTarget, `--${params.method}`,
@@ -491,7 +494,7 @@ export class GithubPrFetcher {
       // Refused for want of the queue: learn the repository and queue it.
       if (!queueRepository && mentionsMergeQueue(detail)) {
         noteMergeQueueRepository(reference.provider, reference.org, reference.repo);
-        const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead);
+        const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
         if (queued) return queued;
       }
       return await this.reportFailedMerge(reference, params, error, "gh pr merge failed", `gh pr merge did not finish ${label} within 60 seconds`);
@@ -531,6 +534,7 @@ export class GithubPrFetcher {
       outcome = await runGithubAsyncMerge({
         number: reference.number, method: params.method, ...(sha ? { sha } : {}),
         request: async (method, route, body) => {
+          if (method !== "GET" && params.beforeConditionalMerge) await params.beforeConditionalMerge(reference.url);
           const fields = Object.entries(body ?? {}).flatMap(([name, value]) => ["-f", `${name}=${value}`]);
           const response = await run(["api", "--hostname", reference.provider, "-X", method, endpoint + route, ...fields], 30_000);
           return JSON.parse(response.stdout);
@@ -679,6 +683,7 @@ export class GithubPrFetcher {
     run: (args: string[], timeout?: number) => Promise<{ stdout: string }>,
     checkedBase?: string,
     checkedHead?: string,
+    beforeConditionalMerge?: GithubMergeOptions["beforeConditionalMerge"],
   ): Promise<{ summary: string; queued: true } | undefined> {
     const graphql = this.queueGraphql(reference, run);
     let gate;
@@ -687,6 +692,7 @@ export class GithubPrFetcher {
         "-f", `owner=${reference.org}`, "-f", `repo=${reference.repo}`, "-F", `number=${reference.number}`,
       ]));
     } catch (error) {
+      if (beforeConditionalMerge) throw error;
       // A queue read that fails (an Enterprise Server without the queue
       // schema, a GraphQL outage) never blocks the merge: `gh pr merge` runs
       // as it always has, and it adds the PR to a queue itself when needed.
@@ -701,9 +707,12 @@ export class GithubPrFetcher {
     if (checkedHead && gate.headSha && checkedHead !== gate.headSha) {
       throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");
     }
-    const result = await runGithubQueueMerge(gate, async (query, variables) => await graphql(query, [
-      "-f", `id=${variables.id}`, ...(variables.head ? ["-f", `head=${variables.head}`] : []),
-    ]), checkedHead);
+    const result = await runGithubQueueMerge(gate, async (query, variables) => {
+      if (beforeConditionalMerge) await beforeConditionalMerge(reference.url);
+      return graphql(query, [
+        "-f", `id=${variables.id}`, ...(variables.head ? ["-f", `head=${variables.head}`] : []),
+      ]);
+    }, checkedHead, beforeConditionalMerge ? { enqueueOnly: true } : undefined);
     if (result.action === "already_queued") {
       return { queued: true, summary: `${label} is already in the merge queue · ${describeMergeQueueState(result.status) ?? "queued"}` };
     }

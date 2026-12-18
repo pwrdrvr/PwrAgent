@@ -15,6 +15,7 @@ import { getMainLogger } from "../log";
 import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
 import type { OwnerHostServices } from "../owner-host";
+import { readFactoryMergeRequirements } from "./factory-merge-requirements";
 import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
@@ -59,6 +60,7 @@ export interface WireOwnerFactoryToolsOptions {
   decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
   factoryAutopilot?: FactoryAutopilotRuntime;
   readPublicationAuthority?: ConditionalMergeCoordinatorPorts["readPublicationAuthority"];
+  factoryLeaseHeld?: () => boolean;
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
@@ -384,8 +386,15 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const conditionalMerge = factoryAutopilot
     ? createFactoryConditionalMergeCoordinator(factoryAutopilot.engine, {
         readPublicationAuthority: options.readPublicationAuthority,
-        readPolicy: async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy,
-        readGuards: (run) => evaluateProjectAutopilotGuards({
+        readPolicy: async (projectKey) => {
+          const { policy, warnings } = await factoryAutopilot.readPolicy(projectKey);
+          if (warnings?.length) throw new Error("Resolve Factory policy warnings before automatic merge.");
+          return policy;
+        },
+        readGuards: (run, observation) => evaluateProjectAutopilotGuards({
+          baseBranch: observation.baseBranch,
+          labels: observation.labels,
+          threadBackend: run.conditionalMergeGate?.threadBackend,
           projectKey: run.projectKey,
           repository: run.repository,
           prUrl: run.prUrl,
@@ -399,7 +408,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 prNumber: gate.prNumber,
               }).catch(() => undefined)
             : undefined;
-          const headOid = (live?.headOid ?? gate.targetHeadOid ?? gate.initialHeadOid)?.toLowerCase();
+          const headOid = live?.headOid?.toLowerCase();
           const [owner = "", repo = ""] = gate.repository.split("/");
           let projection = owner && repo
             ? await service.readFactoryProject({
@@ -459,7 +468,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           const liveReviewRunning = prRow?.localState?.managedReview === "running"
             || hasLiveReviewForPr(gate.repository, gate.prNumber);
           const agentRunning = !turnDone || Boolean(prRow?.localState?.agentRunning);
-          const baseOid = (live?.baseOid ?? prRow?.revision?.baseOid ?? selectedEvidence?.revision?.baseOid)?.toLowerCase();
+          const baseOid = live?.baseOid?.toLowerCase();
           const projectDir = await resolveProjectDirForCoverage(gate.projectKey);
           const coverageResolution = await resolveFactoryPrReviewCoverage({
             repository: gate.repository,
@@ -470,10 +479,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             baseSha: baseOid,
             reviews,
             run,
-            githubApprovals: (live?.humanApprovals ?? []).map((approval) => ({
-              state: "APPROVED",
-              commitOid: approval.commitOid,
-            })),
+            // A GitHub approval fills a human seat. It cannot replace independent review.
+            githubApprovals: [],
             linkedThreads,
             agentRunning: agentRunning || liveReviewRunning,
             liveReviewRunning,
@@ -486,13 +493,20 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 }
               : undefined,
             waitForModel: true,
-            evaluateReviewCoverage,
+            evaluateReviewCoverage: gate.publication ? undefined : evaluateReviewCoverage,
           });
-          const coversHead = !liveReviewRunning && coverageResolution.coversCurrentHead;
+          const exactReview = coverageResolution.settledReviews.some((review) =>
+            review.status === "handled" && review.openFindings === 0 && review.headCommit === headOid,
+          ) || (run.review.settled && run.review.lastReviewedHeadOid === headOid);
+          const coversHead = Boolean(headOid) && !liveReviewRunning && !reviews.some((review) =>
+            review.couldNotRun && review.context?.headCommit?.toLowerCase() === headOid && review.status === "open",
+          ) && (gate.publication
+            ? gate.reviewedHeadOid === headOid || exactReview
+            : coverageResolution.coversCurrentHead);
           const openBlockers = coverageResolution.openBlockers;
 
-          const lifecycle = live?.lifecycle ?? prRow?.lifecycle ?? selectedEvidence?.pullRequest.lifecycle;
-          const draft = live?.draft ?? prRow?.draft ?? selectedEvidence?.pullRequest.draft;
+          const lifecycle = live?.lifecycle;
+          const draft = live?.draft;
           const checksReadyForAssessment = Boolean(headOid) && checksHeadOid === headOid && checksState === "passed";
           const readyForRiskAssessment =
             turnDone
@@ -571,25 +585,29 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             checksState === "passed",
             jevOverrides,
           );
-          const filledHumanSeats = headOid
-            ? new Set((live?.humanApprovals ?? []).filter((a) => a.commitOid.toLowerCase() === headOid).map((a) => a.actor.toLowerCase())).size
-            : 0;
+          const requirements = headOid && baseOid && readyForRiskAssessment
+            ? await readFactoryMergeRequirements({
+                repository: gate.repository, prNumber: gate.prNumber, headOid, baseOid,
+                requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+              }).catch(() => ({ requirementsError: "Unable to confirm repository rules, approvals and passing checks for this revision." }))
+            : undefined;
           return {
             lifecycle,
             draft,
             headOid,
             checksHeadOid,
             checksState,
-            mergeableState: live?.mergeableState ?? prRow?.localState?.mergeable,
+            mergeableState: live?.mergeableState,
             reviewDecision: live?.reviewDecision ?? prRow?.activity?.review,
             independentReviewCoversHead: coversHead,
             openReviewBlockers: openBlockers,
             liveReviewRunning,
-            agentRunning: !liveReviewRunning && agentRunning,
+            agentRunning,
             changedFiles,
             assessmentImpact,
             riskBand: risk.range.bands[1],
-            filledHumanSeats,
+            baseOid,
+            ...requirements,
           };
         },
         triggerIndependentReview: async (gate) => {
@@ -605,7 +623,35 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           });
           return true;
         },
-        mergePullRequest,
+        mergePullRequest: async ({ gate, headOid, method, revalidate, assertCurrent }) => {
+          const repo = parseGithubRepositorySlug(gate.repository);
+          if (!repo || !isAppServerBackendKind(gate.threadBackend)) throw new Error("Unknown merge target or thread backend.");
+          const assertTarget = (url: string) => {
+            assertCurrent();
+            if (url.toLowerCase() !== `https://github.com/${gate.repository}/pull/${gate.prNumber}`.toLowerCase()
+              || !settings.isForgeEnabled("github") || (gate.publication && !options.factoryLeaseHeld?.())) {
+              throw new Error("Merge target, GitHub access or Factory ownership changed.");
+            }
+          };
+          assertTarget(gate.prUrl);
+          const assertAllowed = await registry.prepareFactoryStandingForgePolicy(gate.threadId, repo, "approve_merge", gate.threadBackend);
+          assertAllowed();
+          const result = await mergeFactoryGithubHead(gate.prUrl, headOid, method, assertTarget, async (url) => {
+            const latest = await revalidate();
+            assertTarget(url);
+            assertAllowed();
+            const guards = evaluateProjectAutopilotGuards({
+              projectKey: gate.projectKey, repository: gate.repository, prUrl: url,
+              threadId: gate.threadId, threadBackend: gate.threadBackend,
+              labels: latest.labels, baseBranch: latest.baseBranch,
+            });
+            if (guards.handsOff || guards.mergeHeld || guards.forgeAutomationPaused) {
+              throw new Error("An operator hold or Forge Automation rule prevents merging.");
+            }
+          });
+          if (!result.queued) recordTerminalPrLifecycle(gate.prUrl, "merged");
+          return { merged: !result.queued, queued: result.queued, summary: result.summary };
+        },
         raiseDecisionTodo: async ({ gate, violationKind, reason, targetHeadOid }) => {
           const todoService = getThreadTodoService();
           const backend: AppServerBackendKind = isAppServerBackendKind(gate.threadBackend) ? gate.threadBackend : "codex";

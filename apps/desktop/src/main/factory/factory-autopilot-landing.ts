@@ -34,6 +34,7 @@ export interface FactoryAutopilotProjectGuardInput {
   labels?: string[];
   prUrl?: string;
   threadId?: string;
+  threadBackend?: string;
 }
 
 export type FactoryAutopilotProjectGuards = Pick<
@@ -89,7 +90,7 @@ export function evaluateProjectAutopilotGuardsBatch(
         } else if (holds.length > 0) {
           assertMergeNotHeld(
             holds,
-            { backend: "codex", threadId: input.threadId ?? "", pullRequest: input.prUrl },
+            { backend: input.threadBackend ?? "codex", threadId: input.threadId ?? "", pullRequest: input.prUrl },
             readOwnerPrUrls,
           );
         }

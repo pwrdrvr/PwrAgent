@@ -44,6 +44,7 @@ export interface ConditionalMergeCoordinatorPorts {
     gate: FactoryConditionalMergeGate;
     baseOid: string;
     assertCurrent: () => void;
+    revalidate: () => Promise<ConditionalMergeObservation>;
   }): Promise<{ merged: boolean; queued?: boolean; summary: string }>;
   raiseDecisionTodo(params: {
     gate: FactoryConditionalMergeGate;
@@ -562,20 +563,28 @@ export function createFactoryConditionalMergeCoordinator(
           }
 
           try {
-            const fresh = await inspect(claimed, { ...mergingGate, status: "waiting_review_and_ci" }, "completed");
-            if (fresh.evaluation.outcome !== "merge" || fresh.evaluation.headOid !== evaluation.headOid
-              || !fresh.observation.baseOid || fresh.observation.baseOid !== mergingGate.baseOid) {
-              throw new Error("reason" in fresh.evaluation ? fresh.evaluation.reason : "Head or base changed before merge.");
-            }
             const assertCurrent = () => {
               if (readCurrentGate(projectKey, runId, gate.id)?.status !== "merging") {
                 throw new Error("Conditional merge was cancelled or superseded.");
               }
             };
+            const revalidate = async () => {
+              const current = engine.readRun(projectKey, runId);
+              if (!current) throw new Error("Missing conditional merge run.");
+              const fresh = await inspect(current, { ...mergingGate, status: "waiting_review_and_ci" }, "completed");
+              if (fresh.evaluation.outcome !== "merge" || fresh.evaluation.headOid !== evaluation.headOid
+                || !fresh.observation.baseOid || fresh.observation.baseOid !== mergingGate.baseOid) {
+                throw new Error("reason" in fresh.evaluation ? fresh.evaluation.reason : "Head or base changed before merge.");
+              }
+              assertCurrent();
+              return fresh.observation;
+            };
+            await revalidate();
             assertCurrent();
             const result = await ports.mergePullRequest({
+              revalidate,
               gate: mergingGate,
-              baseOid: fresh.observation.baseOid,
+              baseOid: mergingGate.baseOid!,
               assertCurrent,
               projectKey,
               repository: currentGate.repository,
