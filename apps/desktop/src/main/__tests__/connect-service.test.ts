@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { IncomingMessage } from "node:http";
+import http, { type IncomingMessage } from "node:http";
+import https from "node:https";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { afterEach, expect, it, vi } from "vitest";
@@ -96,6 +97,26 @@ it("binds only to the existing verified gateway and unlinks without stopping it"
   expect(state.saved).toBeUndefined();
   expect(state.release).toHaveBeenCalledWith("federation", "connect");
   expect((await gateway.start()).url + "/v3/fed/ws").toBe(endpoint);
+});
+
+it.each([false, true])("only activates when the phone selector reaches the upgrade handler (strip=%s)", async strip => {
+  await prepare();
+  const { validateCloudflareBoundary, requestCloudflareProbe } = await vi.importActual<typeof import("../federation/cloudflare-security-validation")>(
+    "../federation/cloudflare-security-validation");
+  // Forward the validator's actual headers to the disposable gateway.
+  vi.spyOn(https, "request").mockImplementation((_url, options) => {
+    const headers = typeof options === "object" ? options.headers : undefined;
+    const request = http.request(endpoint.replace("ws:", "http:"), { headers, agent: false });
+    if (strip) request.removeHeader("X-PwrAgent-Device");
+    return request;
+  });
+  state.boundary.mockImplementationOnce(options => validateCloudflareBoundary({
+    ...options, request: async input => input.credentials ? requestCloudflareProbe(input) : { status: 401, ray: "edge" },
+  }));
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status.state).toBe(strip ? "failed" : "online");
+  expect(!!state.saved).toBe(!strip);
 });
 
 it("requires both authenticated and anonymous controls for HTTP and upgrade, including after restart", async () => {

@@ -49,7 +49,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
   const endpoint = "https://" + hostname;
   // Check the exact phone route. A policy on the root alone is insufficient.
   const checks = await validateCloudflareBoundary({
-    endpoint: endpoint + federationSocketPath, gate: "oauth", probes: gateway.securityProbes, signal,
+    endpoint: endpoint + federationSocketPath, device: true, gate: "oauth", probes: gateway.securityProbes, signal,
     credentials: { accessClientId: setup.verifier.clientId, accessClientSecret: setup.verifier.clientSecret },
   });
   signal.throwIfAborted();

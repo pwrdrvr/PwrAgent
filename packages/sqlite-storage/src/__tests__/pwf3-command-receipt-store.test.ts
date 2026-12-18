@@ -45,7 +45,7 @@ const body = "command text must never enter the receipt log";
 
 // Test codec for the subset of dispatch hashes used here.
 function encode(value: DetCbor) {
-  return new TextEncoder().encode(JSON.stringify(value, (_, item) => item instanceof Map ? [...item] : item));
+  return new TextEncoder().encode(JSON.stringify(value, (_, item) => typeof item === "bigint" ? String(item) : item instanceof Map ? [...item] : item));
 }
 
 async function command(requestId = "req", createdAt = 100, input = body) {
@@ -134,14 +134,14 @@ it("never repeats an effect when completion could not commit after dispatch", as
   expect(run).toHaveBeenCalledTimes(1);
 });
 
-function seedLegacy(db: StateDb) {
+function seedLegacy(db: StateDb, steerExpiry = expiry) {
   const legacy = new SqliteDurableTurnRequestStore(db);
   const row = {
     version: 1, ownerInstanceId: "owner", id: "req", ...target, payloadHash: "ab".repeat(32),
     state: "dispatching", acceptedAt: 100, updatedAt: 100, expiresAt: expiry, queueEntryId: "old",
   } as const;
   legacy.insert(scope, row);
-  legacy.insert(JSON.stringify(["steerTurn", scope]), { ...row, operation: "steerTurn", queueEntryId: "steer" });
+  legacy.insert(JSON.stringify(["steerTurn", scope]), { ...row, operation: "steerTurn", queueEntryId: "steer", expiresAt: steerExpiry });
   return legacy;
 }
 
@@ -164,6 +164,55 @@ it("updates both legacy inboxes atomically without creating a native claim", asy
   expect(legacy.read(JSON.stringify(["steerTurn", scope]), "req")?.state).toBe("uncertain");
   expect(store.read(JSON.stringify(["owner", scope, "req"]))).toBeUndefined();
   await expect(service.dispatch(caller, await command(), dispatched)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+});
+
+it("returns a live terminal snapshot without recording output in any command event", async () => {
+  const open = profile();
+  const db = open();
+  const service = engine(new SqliteCommandReceiptStore(db));
+  const viewer = { ...caller, grants: 64n };
+  const identity = { ...lookup, tag: "pty.reattach", target: { sessionId: "shell" } } as const;
+  const request = { ...identity, createdAtMs: 100n, payloadHash: new Uint8Array(32),
+    typedInput: { lease: "lease", streamId: 1, lastOutputSeq: 0n } } satisfies Dispatch;
+  const dispatch = { ...request, payloadHash: await commandHash(request, encode) };
+  const screen = Buffer.from("sensitive terminal bytes");
+  const result = { screen, reset: true, session: { ...identity.target, lease: "lease", columns: 80, rows: 24, outputSeq: 1n } };
+  const run = vi.fn(async (_work: CommandWork) => ({ state: "dispatched" as const, result }));
+  expect((await service.dispatch(viewer, dispatch, run)).result).toEqual(result);
+  service.update(run.mock.calls[0][0], { state: "completed", outcome: "completed" });
+  const events = db.raw.prepare("SELECT receipt_json FROM pwf3_command_events").pluck().all();
+  expect(JSON.stringify(events)).not.toContain(screen.toString("base64"));
+  const reopened = engine(new SqliteCommandReceiptStore(open()));
+  expect(reopened.lookup(viewer, identity)).toMatchObject({ state: "completed" });
+  expect((await reopened.dispatch(viewer, dispatch, run)).result).toBeUndefined();
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("never rewinds the same replay epoch when a later legacy event expires first", () => {
+  const db = profile()();
+  seedLegacy(db, expiry - 1);
+  const store = new SqliteCommandReceiptStore(db);
+  const service = engine(store, 300100);
+  const start = { ...lookup, tag: "turn.start" as const };
+  service.lookup(caller, start);
+  const head = service.lookup(caller, { ...lookup, tag: "turn.steer" }).snapshot;
+  expect(head.seq).toBe(2n);
+  store.transaction(() => store.pruneExpired(BigInt(expiry - 1)));
+  const remaining = engine(store, expiry - 1).lookup(caller, start);
+  expect(remaining.queueEntryId).toBe("old");
+  expect(remaining.snapshot.epoch !== head.epoch || remaining.snapshot.seq >= head.seq).toBe(true);
+});
+
+it("starts a new epoch even if a second owner inserted a shorter lifetime between sweeps", async () => {
+  const open = profile();
+  let now = expiry - 1;
+  const service = new CommandReceipts("owner", new SqliteCommandReceiptStore(open()), encode, () => now);
+  await service.dispatch(caller, await command("warm", now), dispatched);
+  const prior = await engine(new SqliteCommandReceiptStore(open()), now).dispatch(caller, await command(), dispatched);
+  now = expiry;
+  const next = await service.dispatch(caller, await command("req", now), dispatched);
+  expect(next.snapshot.epoch).not.toBe(prior.snapshot.epoch);
+  expect(next.snapshot.seq).toBe(3n);
 });
 
 it("prunes at expiry and starts a new log incarnation for a reused key", async () => {
@@ -235,5 +284,14 @@ it("budgets commits per dispatch, retry, completion, legacy reconciliation and s
   seedLegacy(db);
   await budget("legacy-stale", () => engine(store, 300100).lookup(caller, { ...lookup, tag: "turn.start" }));
   await budget("prune", () => store.transaction(() => store.pruneExpired(BigInt(expiry))));
+  let now = expiry;
+  const warm = new CommandReceipts("owner", store, encode, () => now);
+  await warm.dispatch(caller, await command("warm", now), dispatched);
+  // Use two independent sweep schedules on one instrumented handle so
+  // the shared WAL is sampled once per commit.
+  await engine(store, now).dispatch(caller, await command("reuse", 101), dispatched);
+  now++;
+  const reuse = await command("reuse", now);
+  await budget("reuse-before-sweep", () => warm.dispatch(caller, reuse, dispatched));
   if (process.env.UPDATE_SQLITE_WRITE_BUDGETS) writeFileSync(file, "{\n" + observed.join(",\n") + "\n}\n");
 });

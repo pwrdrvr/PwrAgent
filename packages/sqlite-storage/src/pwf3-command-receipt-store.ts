@@ -12,11 +12,18 @@ type Row = {
   receipt_json: string;
 };
 
-// The closed receipt schema rejects command inputs and projects only the
-// registered fields. Preserve unsigned 64-bit values and binary digests.
-function serialize(receipt: Receipt) {
+// A reattach result includes the terminal screen. Only the live caller
+// receives it. After reconnect, use the authorized pty.snapshot query.
+// Validate before projecting so unexpected command fields still fail closed.
+function metadata(receipt: Receipt) {
   const { value } = commandSchemas(receipt.tag).receipt.parse(receipt, "encode", []);
-  return JSON.stringify(value, function (key, item) {
+  if (value.tag === "pty.reattach") delete value.result;
+  return value;
+}
+
+// Preserve unsigned 64-bit values and binary digests.
+function serialize(receipt: Receipt) {
+  return JSON.stringify(metadata(receipt), function (key, item) {
     if (typeof item === "bigint") return { $integer: String(item) };
     // Buffer.toJSON runs before the replacer.
     if (this[key] instanceof Uint8Array) return { $bytes: Buffer.from(this[key]).toString("base64") };
@@ -30,8 +37,7 @@ function deserialize(json: string): Receipt {
     if (typeof item?.$bytes === "string") return Uint8Array.from(Buffer.from(item.$bytes, "base64"));
     return item;
   }) as Receipt;
-  commandSchemas(receipt.tag).receipt.parse(receipt, "encode", []);
-  return receipt;
+  return metadata(receipt) as Receipt;
 }
 
 function newEpoch() {
@@ -91,11 +97,20 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
     return row ? { epoch: BigInt(row.epoch), seq: row.seq } : { epoch: this.emptyEpoch, seq: 0n };
   }
 
-  advance(key: string): ReplayCursor {
-    if (!this.stateDb.raw.inTransaction || this.reservation) throw new Error("Invalid command reservation");
+  advance(key: string, admissionAt?: bigint): ReplayCursor {
+    const db = this.stateDb.raw;
+    if (!db.inTransaction || this.reservation) throw new Error("Invalid command reservation");
     const { epoch, seq } = this.snapshot(key);
+    if (admissionAt !== undefined && seq > 0n) {
+      // Another WAL writer may have inserted a shorter-lived command since
+      // our last sweep. Admission already excluded live native and legacy
+      // claims under BEGIN IMMEDIATE. Clear only this expired incarnation.
+      db.prepare("DELETE FROM pwf3_command_events WHERE command_key = ? AND expires_at <= ?").run(key, admissionAt);
+    }
     // A pruned and recreated log cannot inherit a previous replay position.
-    const cursor = { epoch: seq === 0n ? newEpoch() : epoch, seq: seq + 1n };
+    const cursor = seq === 0n || admissionAt !== undefined
+      ? { epoch: newEpoch(), seq: 1n }
+      : { epoch, seq: seq + 1n };
     this.reservation = { key, cursor };
     return { ...cursor };
   }
@@ -121,7 +136,15 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
 
   pruneExpired(nowMs: bigint): bigint | undefined {
     const db = this.stateDb.raw;
-    db.prepare("DELETE FROM pwf3_command_events WHERE expires_at <= ?").run(nowMs);
+    // Start and steer share a replay key but have independent lifetimes.
+    // Retire their replay log as a unit at the first gap. The authoritative
+    // unexpired legacy receipts remain readable from durable_turn_requests.
+    // Native claims must always survive until their own expiry.
+    db.prepare(`
+      DELETE FROM pwf3_command_events
+      WHERE command_key IN (SELECT command_key FROM pwf3_command_events WHERE expires_at <= ?)
+        AND (work_id IS NULL OR expires_at <= ?)
+    `).run(nowMs, nowMs);
     const row = db.prepare("SELECT min(expires_at) AS earliest FROM pwf3_command_events")
       .safeIntegers().get() as { earliest: bigint | null };
     return row.earliest ?? undefined;

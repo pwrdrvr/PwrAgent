@@ -712,16 +712,19 @@ export class FederationGatewayWebSocketServer {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
-      const proof = this.securityProbes.observe(request);
+      // Activation runs before the phone handler is attached. Record the
+      // same route decision a live device would get, even for a probe.
+      const device = request.headers["x-pwragent-device"];
+      const deviceUpgrade = device === "1" && request.url === federationSocketPath && request.method === "GET";
+      const proof = this.securityProbes.observe(request, deviceUpgrade);
       if (proof) {
         socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
         return;
       }
       // Access also authenticates desktop peers. This header selects a trust
       // store only. Never retry a device handshake against desktop pins.
-      const device = request.headers["x-pwragent-device"];
       if (device !== undefined) {
-        if (device === "1" && request.url === federationSocketPath && this.phone) {
+        if (deviceUpgrade && this.phone) {
           this.phone.upgrade(request, socket, head);
         } else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;

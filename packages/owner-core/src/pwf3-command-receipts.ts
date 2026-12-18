@@ -45,7 +45,8 @@ export interface CommandReceiptStore {
   readLegacy(scope: string, requestId: string): DurableRequestReceipt | undefined;
   writeLegacy(scope: string, receipt: DurableRequestReceipt, event: Receipt): void;
   snapshot(key: string): ReplayCursor;
-  advance(key: string): ReplayCursor;
+  // Only a fresh admission supplies its time, fencing expired log incarnations.
+  advance(key: string, admissionAt?: bigint): ReplayCursor;
   write(key: string, record: StoredCommand): void;
   // Return the earliest remaining expiry, or undefined for an empty inbox.
   pruneExpired(nowMs: bigint): bigint | undefined;
@@ -207,7 +208,7 @@ export class CommandReceipts {
         tag, target, owner, requestId, payloadHash: hash, state: "accepted",
         acceptedAtMs: now, updatedAtMs: now, expiresAtMs,
         ...(queued ? { queueEntryId: workId } : {}),
-        snapshot: this.store.advance(key),
+        snapshot: this.store.advance(key, now),
       } as Receipt);
       return { work, nextPruneAt: expiresAtMs < nextPruneAt ? expiresAtMs : nextPruneAt };
     });
@@ -275,8 +276,9 @@ export class CommandReceipts {
         || (prior.state === "dispatched" && progress.state !== "completed")) {
         // A terminal event can beat the provider ACK. Fill the missing
         // identity once without undoing the terminal state or outcome.
-        if ((prior.state === "completed" || prior.state === "dispatched") && prior.result === undefined
-          && progress.state === "dispatched" && progress.result !== undefined) {
+        // Terminal screens are transient, so an absent screen never needs backfilling.
+        if (prior.tag !== "pty.reattach" && (prior.state === "completed" || prior.state === "dispatched")
+          && prior.result === undefined && progress.state === "dispatched" && progress.result !== undefined) {
           return this.save(work, saved.requiredGrants, {
             ...prior, result: progress.result, updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
             snapshot: this.store.advance(work.key),
