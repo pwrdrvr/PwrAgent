@@ -479,11 +479,28 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
-  it("folds an interim reply separated from the final answer by only a thought or failed tool", () => {
+  it("groups stale OpenCode tools on both sides of the only completed row", () => {
+    const turn = completedTurn("turn-1", 70_000);
+    const stale = { id: "turn-1", status: "in_progress" as const };
+    const before = tool("before", stale);
+    const answer = reply("answer", "Checks passed.", turn, "final");
+    const after = tool("after", stale);
+
+    expect(buildTranscriptRenderItems({
+      backend: "acp:opencode",
+      entries: [before, answer, after],
+    })).toMatchObject([
+      { type: "workPhaseGroup", entries: [before], label: "Worked for 1m 10s" },
+      { type: "entry", entry: answer },
+      { type: "workPhaseGroup", entries: [after], label: "More work" },
+    ]);
+  });
+
+  it.each(["final", "partial"] as const)("folds progress before a thought or failed tool and a %s answer", (phase) => {
     const turn = completedTurn("turn-1", 70_000);
     const progressBeforeThought = reply("m1", "Checking the result.", turn, "final");
     const thought = commentary("t1", "Reasoning about the next reply.", turn);
-    const afterThought = reply("m2", "Final answer.", turn, "final");
+    const afterThought = reply("m2", "Final answer.", turn, phase);
     expect(buildTranscriptRenderItems({
       entries: [progressBeforeThought, thought, afterThought],
       backend: "acp:antigravity",
@@ -504,7 +521,7 @@ describe("buildTranscriptRenderItems", () => {
       status: "failed",
       details: [{ id: "call-fail", kind: "command", label: "pnpm test", status: "failed" }],
     };
-    const afterFailure = reply("m4", "Tests failed on line 12.", turn, "final");
+    const afterFailure = reply("m4", "Tests failed on line 12.", turn, phase);
     expect(buildTranscriptRenderItems({
       entries: [progressBeforeFailure, failedCommand, afterFailure],
       backend: "acp:antigravity",

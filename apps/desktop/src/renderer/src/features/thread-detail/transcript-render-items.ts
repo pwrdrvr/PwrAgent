@@ -734,7 +734,8 @@ function buildCompletedGroups(
       return;
     }
 
-    const turn = readCompletedTurn(currentEntries);
+    // The visible answer may be the only row that has received completion.
+    const turn = readCompletedTurn(currentEntries) ?? classified.completedAcpTurns.get(currentTurnId);
     const liveReview =
       !turn && activeReview?.turnIds.has(currentTurnId) ? activeReview : undefined;
     if (!turn && !liveReview) {
@@ -807,9 +808,9 @@ function buildCompletedGroups(
         || index < (lastReviewIndexByTurn.get(reviewCanonicalTurnId) ?? -1));
     const canJoinGroup =
       !staysInView(entry, alwaysVisibleEntryIds)
-      && Boolean(turnId)
+      && turnId
       && turnId !== excludeTurnId
-      && (!visibleAcpReplies.has(entry) || isReplyBetweenReviewCards)
+      && (visibleAcpReplies.get(turnId) !== entry || isReplyBetweenReviewCards)
       && (
         isWorkPhaseEntry(entry, trailingFileDiffs)
         || isReplyBetweenReviewCards
@@ -908,7 +909,8 @@ function openStoppedTurnTails(
  *    tool call never folds the answer before it.
  */
 type ClassifiedTurnEntries = {
-  visibleAcpReplies: Set<AppServerThreadEntry>;
+  completedAcpTurns: Map<string, AppServerThreadTurnMetadata>;
+  visibleAcpReplies: Map<string, AppServerThreadEntry>;
   interimReplies: Set<AppServerThreadEntry>;
   trailingFileDiffs: Set<AppServerThreadEntry>;
 };
@@ -919,8 +921,8 @@ function classifyTurnEntries(
   activeTurnId?: string,
 ): ClassifiedTurnEntries {
   const acpBackend = isAcpBackend(backend);
-  const unansweredAcpTurns = new Set<string>();
-  const visibleAcpReplies = new Set<AppServerThreadEntry>();
+  const completedAcpTurns = new Map<string, AppServerThreadTurnMetadata>();
+  const visibleAcpReplies = new Map<string, AppServerThreadEntry>();
   const phaseTaggedTurnIds = new Set<string>();
   const fileDiffImmediatelyAfterAnswer = new Set<AppServerThreadEntry>();
 
@@ -929,7 +931,7 @@ function classifyTurnEntries(
   for (const entry of entries) {
     // Live and replay rows can disagree until the completion reaches every row.
     if (acpBackend && entry.turn?.status === "completed" && entry.turn.id !== activeTurnId) {
-      unansweredAcpTurns.add(entry.turn.id);
+      completedAcpTurns.set(entry.turn.id, entry.turn);
     }
     if (isStandaloneOverlayActivity(entry)) {
       continue;
@@ -1063,13 +1065,15 @@ function classifyTurnEntries(
       // A pre-tool ACP reply can still be partial when the turn completes.
       // Keep its phase intact and never promote thoughts or empty stream tails.
       if (
-        unansweredAcpTurns.has(turnId)
+        completedAcpTurns.has(turnId)
+        && !visibleAcpReplies.has(turnId)
         && !sawSteerAfterInTurn
         && entry.phase !== "commentary"
         && /\S/.test(entry.text)
       ) {
-        visibleAcpReplies.add(entry);
-        unansweredAcpTurns.delete(turnId);
+        visibleAcpReplies.set(turnId, entry);
+        sawReplyAfter = true;
+        continue;
       }
       if (entry.phase === "commentary" || entry.phase === "partial") {
         sawAnyWorkOrCommentaryAfter = true;
@@ -1093,7 +1097,7 @@ function classifyTurnEntries(
     }
   }
 
-  return { interimReplies, trailingFileDiffs, visibleAcpReplies };
+  return { interimReplies, trailingFileDiffs, completedAcpTurns, visibleAcpReplies };
 }
 
 function isAcpBackend(backend: AppServerBackendKind | undefined): boolean {
@@ -1113,7 +1117,7 @@ function buildCommentaryOnlyGroup(
 
 function buildCommentaryOnlyGroups(
   entries: AppServerThreadEntry[],
-  visibleAcpReplies: ReadonlySet<AppServerThreadEntry>,
+  visibleAcpReplies: ReadonlyMap<string, AppServerThreadEntry>,
   alwaysVisibleEntryIds?: ReadonlySet<string>,
 ): RenderGroup[] {
   const groups: RenderGroup[] = [];
@@ -1140,7 +1144,7 @@ function buildCommentaryOnlyGroups(
     }
     if (
       !staysInView(entry, alwaysVisibleEntryIds)
-      && !visibleAcpReplies.has(entry)
+      && (!entry.turn || visibleAcpReplies.get(entry.turn.id) !== entry)
       && isAssistantInterimMessage(entry)
       && !isLiveInProgressTurn(entry.turn, completedTurnIds)
     ) {
