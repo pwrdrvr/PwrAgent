@@ -267,7 +267,7 @@ When changing test root patterns, update the corresponding exclusions in
 `apps/desktop/tsconfig.production.json`.
 
 On hosts reporting less than 32 GiB of RAM, finite workspace and desktop
-checks use at most two checkers per project and a `3584MiB` soft Go memory
+checks default to at most two checkers per project and a `3584MiB` soft Go memory
 limit. The test stage runs five processes in sequence for backends,
 integrations, threads, remaining tests, and tools (including E2E and layout).
 This trades extra work on a cold run for a smaller peak. Each process keeps
@@ -284,6 +284,14 @@ tools project, since unrelated main tests may be the only other importers.
 Hosts with at least 32 GiB use the combined test project, up to four checkers
 and Go's default memory behavior. Pass `--checkers` or set `GOMEMLIMIT` to
 override checker count or the soft limit.
+
+The parallel CI lint job runs `pnpm typecheck --combined-tests --checkers 2`.
+The workspace runner accepts `--combined-tests` as its first argument to
+check main tests, E2E, layout and scripts in one process. This avoids repeated
+dependency analysis on cold CI runs. Production and renderer checks still run separately.
+Below 32 GiB this mode defaults to a `4608MiB` soft limit for each process.
+It uses more memory than the split projects. The [paired CI benchmark](https://github.com/pwrdrvr/PwrAgent/actions/runs/50375613530)
+measured both execution orders on the Linux lint runners.
 
 Use `pnpm typecheck --clean` to clear the generated typecheck outputs and
 `pnpm typecheck --verbose` to see which projects are rebuilt.
