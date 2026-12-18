@@ -352,6 +352,73 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.getAllByText(/Base changed/)).toHaveLength(2);
   });
 
+  it("allows the synthetic clean Commit pause only on its idle owning machine", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.git.baseTipCommit = "b".repeat(40);
+    item.policyKey = "f".repeat(64);
+    item.disposition.pausedAfter = {
+      phase: "pre_pr", status: "done", step: { id: "commit", kind: "commit", label: "Commit", gate: "pause" },
+    };
+    item.disposition.nextStep = {
+      phase: "pre_pr", status: "current", step: { id: "investigate", kind: "prompt", label: "Investigate", gate: "auto" },
+    };
+    const advance = vi.fn();
+    const drawer = () => <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />;
+    const view = render(drawer());
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Investigate/ }));
+    expect(advance.mock.calls).toEqual([[{ stepId: "commit", override: "continue_gate",
+      approval: { headOid: HEAD, baseOid: item.git.baseTipCommit, policyKey: item.policyKey } }]]);
+    item.peer = { instanceId: "other", instanceLabel: "Other" };
+    view.rerender(drawer());
+    expect(screen.queryByText(/Continue to Investigate/)).toBeNull();
+    item.peer = undefined;
+    item.git.dirtyFiles = 1;
+    view.rerender(drawer());
+    expect(screen.queryByText(/Continue to Investigate/)).toBeNull();
+  });
+
+  it("drops Verify consent on a stale head, base, policy or missing failure pin", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.git.baseTipCommit = "b".repeat(40);
+    item.policyKey = "f".repeat(64);
+    const failure = { stepId: "verify", reason: "Failed", at: NOW, headOid: HEAD,
+      baseOid: item.git.baseTipCommit, policyKey: item.policyKey };
+    item.run = { backend: item.backend, threadId: item.threadId, workflowId: item.workflowId,
+      resumedGates: [], updatedAt: NOW, failed: failure, done: [] };
+    item.disposition.nextStep = {
+      phase: "pre_pr", status: "blocked", step: { id: "verify", kind: "verify", label: "Verify", gate: "auto" },
+    };
+    const drawer = () => <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={vi.fn()} />;
+    const view = render(drawer());
+    expect(screen.getByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+    for (const key of ["headOid", "baseOid", "policyKey"] as const) {
+      for (const value of [undefined, "stale"]) {
+        item.run.failed = { ...failure, [key]: value };
+        view.rerender(drawer());
+        expect(screen.queryByRole("button", { name: /Retry Verify/ })).toBeNull();
+      }
+    }
+  });
+
+  it("directs the operator to the owning peer when project keys overlap", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.peer = { instanceId: "peer", instanceLabel: "Studio" };
+    render(
+      <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+        drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+        onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={vi.fn()} />,
+    );
+    expect(screen.queryByRole("button", { name: "PR Late setup" })).toBeNull();
+    expect(screen.getByText("Configure PR Late on Studio")).toBeVisible();
+  });
+
   it("offers no skip or parallel publisher on the protected PR Late path", () => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";

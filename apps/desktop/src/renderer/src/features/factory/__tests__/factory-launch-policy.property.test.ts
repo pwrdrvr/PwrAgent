@@ -25,7 +25,7 @@ it("uses one indexed pass and lists each owner reference once even when peers re
     const items = refs.map((ref) => ({
       get projectKey() { visits++; return "p"; }, threadRef: ref,
     } as FactoryLocalItem));
-    const saved = { projectKey: "p", eligibleThreadRefs: eligible } as FactoryProjectSetupSnapshot;
+    const saved = { projectKey: "p", eligibleThreadRefs: eligible, automation: resolveFactoryProjectAutomation() } as FactoryProjectSetupSnapshot;
     const result = launchThreads(saved, items, excluded);
     const expected = [...eligible, ...excluded, ...refs].filter((ref, i, all) => all.indexOf(ref) === i);
     expect(result.map(({ ref }) => ref)).toEqual(expected);
@@ -60,4 +60,26 @@ it("fences a late transcript page after changing the active trace", async () => 
     expect(result).toBe(firstClose > target ? reference + "&messageId=msg-" + target : undefined);
     expect(reads).toBeLessThanOrEqual(Math.min(firstClose + 1, target + 1));
   }), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
+});
+
+it("reads self-qualified history locally and routes only an owning peer through federation", async () => {
+  const id = "pwr_00000000-0000-4000-a000-000000000042";
+  const qualified = reference + "&instanceId=" + id;
+  for (const peer of [undefined, id]) {
+    const link = await stageTurnLink(async (request) => {
+      expect(request.federationTarget).toEqual(peer ? { scope: "remote", instanceId: id } : undefined);
+      return {
+        threadId: "one", backend: "codex", fetchedAt: 1,
+        replay: {
+          messages: [], entries: [{ type: "message", role: "assistant", text: "", id: "msg", turn: { id: "turn" } }],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
+      };
+    }, qualified, "turn", () => true, peer);
+    expect(link).toBe((peer ? qualified : reference) + "&messageId=msg");
+  }
+  const otherPeer = "pwr_00000000-0000-4000-a000-000000000043";
+  expect(await stageTurnLink(async () => {
+    throw new Error("Mismatched owner should not receive a read");
+  }, qualified, "turn", () => true, otherPeer)).toBeUndefined();
 });

@@ -6,6 +6,7 @@ import { stageTurnLink } from "./factory-stage-link";
 
 type TraceProps = {
   reference: string;
+  peerInstanceId?: string;
   run: FactoryWorkflowRun;
   head?: string;
   base?: string;
@@ -16,7 +17,7 @@ function money(amount?: number) {
   return amount === undefined ? "Unavailable" : "$" + amount;
 }
 
-export function FactoryStageTrace({ reference, run, head, base, policyKey }: TraceProps) {
+export function FactoryStageTrace({ reference, peerInstanceId, run, head, base, policyKey }: TraceProps) {
   const api = useDesktopApi();
   const [error, setError] = useState<string>();
   const [reading, setReading] = useState(false);
@@ -27,7 +28,9 @@ export function FactoryStageTrace({ reference, run, head, base, policyKey }: Tra
     setReading(true);
     setError(undefined);
     try {
-      const url = api?.readThread && await stageTurnLink(api.readThread, reference, turnId, () => epoch.current === ticket);
+      const url = api?.readThread && await stageTurnLink(
+        api.readThread, reference, turnId, () => epoch.current === ticket, peerInstanceId,
+      );
       if (epoch.current !== ticket) return;
       if (!url || !api?.openFactoryThread) throw new Error("Turn unavailable in the last ten transcript pages. Open the owning thread to inspect its history.");
       await api.openFactoryThread(url);
@@ -113,6 +116,7 @@ export function PublishedStageTrace({ gate, head, base }: {
       <p>Recommendation · {gate.recommendation === "merge" ? "Would merge" : gate.recommendation === "human_review" ? "Human review" : "Hold"}</p>
       <p>Merge gate · {gate.status} · {gate.reason ?? "Reason unavailable"}</p>
       <p>Human approvals · {gate.filledHumanSeats ?? "—"} of {gate.requiredHumanSeats ?? "—"}</p>
+      <p>Reviewed commit · <code>{gate.reviewedHeadOid ?? "Unconfirmed"}</code></p>
       {risk ? (
         <>
           <p>{risk.reason}</p>

@@ -1,7 +1,6 @@
 import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
-  BUILTIN_PR_LATE_WORKFLOW_ID,
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
@@ -16,7 +15,7 @@ import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
-import { launchApproval } from "./factory-launch-policy";
+import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -47,6 +46,7 @@ function FactoryLocalDrawerSheet(props: {
   snippets: readonly FactoryPromptSnippet[];
   skills: readonly FactoryProjectSkill[];
   busy?: boolean;
+  canApprove?: boolean;
   error?: string;
   drawerRef: RefObject<HTMLElement | null>;
   titleRef: RefObject<HTMLHeadingElement | null>;
@@ -100,10 +100,11 @@ function FactoryLocalDrawerSheet(props: {
 
   const nextStep = item.disposition.nextStep;
   const pausedAfter = item.disposition.pausedAfter;
-  const protectedLate = item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const protectedLate = isPublicationWorkflow(item);
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
-  const approval = launchApproval(item);
+  const decision = props.canApprove === false ? undefined : launchApproval(item);
+  const approval = decision?.request.approval;
   const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
   const landingHead = item.headOid;
   const landingBase = item.git.baseTipCommit;
@@ -171,6 +172,11 @@ function FactoryLocalDrawerSheet(props: {
         : { tone: "info" as const, value: "Not run", sub: ownerCopy.reviewNotRunSub };
 
   const primaryAction = (() => {
+    if (protectedLate) {
+      return decision
+        ? { label: decision.label, onClick: () => onAdvanceStep(decision.request) }
+        : { label: "Open thread", onClick: () => onOpenThread(item.threadRef) };
+    }
     if (pausedAfter && nextStep) {
       return {
         label: `Continue to ${nextStep.step.label}`,
@@ -188,15 +194,6 @@ function FactoryLocalDrawerSheet(props: {
         label: "Open thread",
         onClick: () => onOpenThread(item.threadRef),
       };
-    }
-    if (protectedLate) {
-      if (approval && !isHeld) {
-        return {
-          label: "Approve ready PR at " + approval.headOid.slice(0, 10),
-          onClick: () => onAdvanceStep({ stepId: nextStep.step.id, approval }),
-        };
-      }
-      return { label: "Open thread", onClick: () => onOpenThread(item.threadRef) };
     }
     switch (nextStep.step.kind) {
       case "commit":
@@ -433,9 +430,13 @@ function FactoryLocalDrawerSheet(props: {
             <span className="factory-prepr-stepper__count">
               {activeStepIndex >= 0 ? `Step ${activeStepIndex + 1} of ${item.plan.length}` : `${item.plan.length} steps`}
             </span>
-            <button type="button" className="button button--ghost factory-btn--sm" onClick={onEditWorkflow}>
-              {protectedLate ? "PR Late setup" : "Edit workflow"}
-            </button>
+            {protectedLate && item.peer ? (
+              <span>Configure PR Late on {item.peer.instanceLabel}</span>
+            ) : (
+              <button type="button" className="button button--ghost factory-btn--sm" onClick={onEditWorkflow}>
+                {protectedLate ? "PR Late setup" : "Edit workflow"}
+              </button>
+            )}
           </div>
           <ol className="factory-prepr-stepper__list">
             {item.plan.map((entry, idx) => (
@@ -503,12 +504,15 @@ function FactoryLocalDrawerSheet(props: {
         </p>
 
         {protectedLate && item.run && (
-          <FactoryStageTrace key={item.threadRef} reference={item.threadRef} run={item.run}
+          <FactoryStageTrace key={item.threadRef} reference={item.threadRef} run={item.run} peerInstanceId={item.peer?.instanceId}
             head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
         )}
         <section className="factory-decision-card" data-testid="factory-decision-card">
           {approval && !isHeld && (
-            <p className="factory-stage-trace">Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>.</p>
+            <p className="factory-stage-trace">
+              Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>
+              {" "}with policy <code>{approval.policyKey}</code>.
+            </p>
           )}
           {protectedLate && !item.run?.failed && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
           <div className="factory-decision-card__eyebrow">{eyebrow}</div>
@@ -584,7 +588,7 @@ function FactoryLocalDrawerSheet(props: {
                 </button>
               ) : null}
 
-              {nextStep?.step.kind === "rebase" && (item.git.rebaseInProgress || item.git.conflictedFiles && item.git.conflictedFiles.length > 0) ? (
+              {!protectedLate && nextStep?.step.kind === "rebase" && (item.git.rebaseInProgress || item.git.conflictedFiles && item.git.conflictedFiles.length > 0) ? (
                 <button
                   type="button"
                   className="button button--secondary"
@@ -693,7 +697,7 @@ function FactoryLocalDrawerSheet(props: {
             {protectedLate ? (
               <>
                 <span>{isHeld ? "This thread is paused." : "Manage eligibility and permissions on the owning machine."}</span>
-                {isHeld && <button type="button" className="factory-link-btn" disabled={busy}
+                {isHeld && !item.peer && <button type="button" className="factory-link-btn" disabled={busy}
                   onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
                   Resume for this thread
                 </button>}

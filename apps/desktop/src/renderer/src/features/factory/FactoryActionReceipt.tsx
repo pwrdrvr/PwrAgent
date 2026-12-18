@@ -81,6 +81,7 @@ export function useFactoryActionReceipts() {
   const begin = useCallback((params: {
     id?: string;
     actionKey: string;
+    retryPolicy?: FactoryActionReceiptModel["retryPolicy"];
     verb: string;
     itemTitle: string;
     itemId?: string;
@@ -337,6 +338,21 @@ export function FactoryActionReceipt(props: FactoryActionReceiptProps) {
             </button>
           ) : null}
         </>
+      );
+    }
+    if (receipt.state === "failed" && receipt.retryPolicy === "review_evidence") {
+      return (
+        <button
+          type="button"
+          className={pane ? "button button--primary" : "button button--secondary factory-btn--sm"}
+          onClick={(event) => {
+            event.stopPropagation();
+            onRefresh?.();
+            if (receipt.itemId) onGoToResult?.(receipt.itemId, receipt);
+          }}
+        >
+          Review evidence
+        </button>
       );
     }
     if (receipt.state === "failed" && failureSpec) {

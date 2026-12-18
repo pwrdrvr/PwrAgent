@@ -111,7 +111,10 @@ it("reads retained stage evidence only for an exact local Factory thread", async
   }
   expect(historyRead).not.toHaveBeenCalled();
   await expect(invoke(channel, factory, reference)).resolves.toEqual(receipt);
-  expect(historyRead.mock.calls).toEqual([["codex", "fixture-review"]]);
+  const self = "pwr_00000000-0000-4000-a000-000000000042";
+  mocks.localInstanceId.mockReturnValue(self);
+  await expect(invoke(channel, factory, reference + "&instanceId=" + self)).resolves.toEqual(receipt);
+  expect(historyRead.mock.calls).toEqual([["codex", "fixture-review"], ["codex", "fixture-review"]]);
 });
 
 it("routes local and federated anchored thread links from the Factory top frame, without a fallback window", () => {

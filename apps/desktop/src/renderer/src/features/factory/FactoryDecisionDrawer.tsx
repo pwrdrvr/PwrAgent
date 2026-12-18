@@ -1174,7 +1174,7 @@ function EvidenceTabPanel(props: {
     <>
       {run?.conditionalMergeGate?.publication && (
         <PublishedStageTrace key={run.conditionalMergeGate.id} gate={run.conditionalMergeGate}
-          head={revision?.headOid ?? row.pr?.revision?.headOid} base={revision?.baseOid ?? row.pr?.revision?.baseOid} />
+          head={row.pr?.revision?.headOid} base={row.pr?.revision?.baseOid} />
       )}
       <section className="factory-sect" aria-labelledby="factory-ev-checks">
         <div className="factory-sect__h">

@@ -14,6 +14,9 @@ import { useModalDialog } from "../../lib/useModalDialog";
 export type UnsavedSettingsChanges = {
   /** Names the pane in the prompt, e.g. "Federation". */
   label: string;
+  /** Refuse dismissal during a write started by the pane itself. */
+  isSaving?: () => boolean;
+  saveUnavailableReason?: string;
   /** Saves every pending edit. Resolves false when any of them failed. */
   save: () => Promise<boolean>;
   discard: () => void;
@@ -26,6 +29,7 @@ type Register = (changes: UnsavedSettingsChanges) => () => void;
 
 type PendingLeave = {
   label: string;
+  saveUnavailableReason?: string;
   leave: () => void;
   returnFocus: Element | null;
 };
@@ -75,13 +79,18 @@ export function useUnsavedSettingsGuard(): {
 
   const register = useCallback<Register>((changes) => {
     changesRef.current = changes;
+    const current = pendingRef.current;
+    if (current && current.saveUnavailableReason !== changes.saveUnavailableReason) {
+      setPendingLeave({ ...current, saveUnavailableReason: changes.saveUnavailableReason });
+    }
     return () => {
       if (changesRef.current === changes) changesRef.current = undefined;
     };
-  }, []);
+  }, [setPendingLeave]);
 
   const confirmLeave = useCallback<ConfirmSettingsLeave>((leave) => {
     const changes = changesRef.current;
+    if (changes?.isSaving?.()) return;
     if (!changes) {
       leave();
       return;
@@ -90,6 +99,7 @@ export function useUnsavedSettingsGuard(): {
     const current = pendingRef.current;
     setPendingLeave({
       label: changes.label,
+      saveUnavailableReason: changes.saveUnavailableReason,
       leave,
       // A second request while the prompt is open replaces where it goes,
       // not where focus returns to.
@@ -117,6 +127,7 @@ export function useUnsavedSettingsGuard(): {
     leave?.();
   };
   const discard = () => {
+    if (changesRef.current?.isSaving?.()) return;
     changesRef.current?.discard();
     leaveNow();
   };
@@ -153,6 +164,7 @@ export function useUnsavedSettingsGuard(): {
       <UnsavedSettingsDialog
         failed={failed}
         label={pending.label}
+        saveUnavailableReason={pending.saveUnavailableReason}
         saving={saving}
         onDiscard={discard}
         onKeepEditing={keepEditing}
@@ -164,6 +176,7 @@ export function useUnsavedSettingsGuard(): {
 
 function UnsavedSettingsDialog(props: {
   failed: boolean;
+  saveUnavailableReason?: string;
   label: string;
   saving: boolean;
   onDiscard: () => void;
@@ -192,11 +205,13 @@ function UnsavedSettingsDialog(props: {
         role="alertdialog"
         tabIndex={-1}
       >
-        <h2 id={headingId}>Save changes to {props.label}?</h2>
+        <h2 id={headingId}>
+          {props.saveUnavailableReason ? `Unsaved changes to ${props.label}` : `Save changes to ${props.label}?`}
+        </h2>
         <p id={descriptionId}>
-          {props.failed
+          {props.saveUnavailableReason ?? (props.failed
             ? "The changes were not saved. Keep editing to see what needs fixing, or discard them."
-            : `Your ${props.label} settings have edits that are not saved. Leaving without saving discards them.`}
+            : `Your ${props.label} settings have edits that are not saved. Leaving without saving discards them.`)}
         </p>
         <div className="settings-confirm-dialog__actions">
           <button
@@ -215,14 +230,16 @@ function UnsavedSettingsDialog(props: {
           >
             Discard changes
           </button>
-          <button
-            className="button button--primary"
-            disabled={props.saving}
-            type="button"
-            onClick={props.onSave}
-          >
-            {props.saving ? "Saving..." : "Save changes"}
-          </button>
+          {!props.saveUnavailableReason && (
+            <button
+              className="button button--primary"
+              disabled={props.saving}
+              type="button"
+              onClick={props.onSave}
+            >
+              {props.saving ? "Saving..." : "Save changes"}
+            </button>
+          )}
         </div>
       </div>
     </div>

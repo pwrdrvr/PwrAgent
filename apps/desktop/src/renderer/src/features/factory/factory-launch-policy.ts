@@ -38,7 +38,7 @@ export function launchDraft(saved: FactoryProjectSetupSnapshot): LaunchDraft {
     steps: normalizeFactoryPrLateSteps(active ? saved.profileWorkflow.steps : preset.steps),
     ready: active && saved.openPrAuthority === "auto_ready",
     automation,
-    daily: String(automation.spendUsd),
+    daily: String((active ? saved.assignment.automation?.spendUsd : undefined) ?? automation.spendUsd),
     turn: automation.turnMaxUsd?.toString() ?? "",
     jev: automation.jevMaxUsd?.toString() ?? "",
     attest: false,
@@ -98,23 +98,58 @@ export function launchThreads(saved: FactoryProjectSetupSnapshot, items: readonl
   }
   const eligible = new Set(saved.eligibleThreadRefs);
   const exceptions = new Set(excluded);
-  return Array.from(new Set([...eligible, ...exceptions, ...local.keys()]), (ref) => ({
+  // The owner omits excluded threads from eligibility. Keep them discoverable
+  // when an exclusion is removed until the next owner preview confirms it.
+  const previouslyExcluded = saved.automation.excludedThreadRefs;
+  return Array.from(new Set([...eligible, ...exceptions, ...local.keys(), ...previouslyExcluded]), (ref) => ({
     ref, item: local.get(ref), eligible: eligible.has(ref), excluded: exceptions.has(ref),
   }));
+}
+
+// A repository without a remote keeps the assignment ID but resolves to local delivery.
+export function isPublicationWorkflow(item: FactoryLocalItem) {
+  return item.workflowId === preset.id && item.prMode !== "local";
 }
 
 export function launchApproval(item: FactoryLocalItem) {
   const headOid = item.headOid;
   const baseOid = item.git.baseTipCommit;
   const policyKey = item.policyKey;
-  const next = item.disposition.nextStep;
-  if (item.workflowId !== preset.id || !headOid || !baseOid || !policyKey || item.peer || item.agentRunning
-    || item.run?.running || item.detached || item.git.dirtyFiles || item.git.untrackedFiles || item.disposition.pausedAfter
-    || next?.step.kind !== "open_pr" || next.status !== "current" || next.stale) return;
-  const verified = item.run?.done.some((row) => row.stepId === "verify" && row.policyKey === policyKey
-    && row.headOid === headOid && row.baseOid === baseOid && row.verification?.commands.length
-    && row.verification.commands.every((command) => command.exitCode === 0));
-  const reviewed = item.run?.done.some((row) => row.stepId === "review" && row.policyKey === policyKey
-    && row.reviewedHeadOid === headOid && row.headOid === headOid && row.baseOid === baseOid);
-  return verified && reviewed ? { headOid, baseOid, policyKey } : undefined;
+  const { nextStep: next, pausedAfter } = item.disposition;
+  const run = item.run;
+  if (!isPublicationWorkflow(item) || !headOid || !baseOid || !policyKey || item.peer || item.agentRunning
+    || run?.running || item.detached || item.git.dirtyFiles || item.git.untrackedFiles
+    || (run?.heldUntil && run.heldUntil > Date.now()) || !next || next.stale
+    || (next.status !== "current" && next.status !== "blocked")) return;
+
+  const approval = { headOid, baseOid, policyKey };
+  const matches = (entry: { headOid?: string; baseOid?: string; policyKey?: string }) =>
+    entry.headOid === headOid && entry.baseOid === baseOid && entry.policyKey === policyKey;
+  const short = headOid.slice(0, 10);
+  if (pausedAfter) {
+    const { step, status, stale } = pausedAfter;
+    if (status !== "done" || stale || step.gate !== "pause") return;
+    // Commit can be synthesized from a clean branch. All other steps have an owner receipt.
+    if (step.kind !== "commit" && !run?.done.some((row) => row.stepId === step.id && matches(row))) return;
+    return {
+      label: "Continue to " + next.step.label + " at " + short,
+      request: { stepId: step.id, override: "continue_gate" as const, approval },
+    };
+  }
+
+  const stepId = next.step.id;
+  const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
+  if (retry && next.step.kind === "verify") {
+    return { label: "Retry Verify at " + short, request: { stepId, approval } };
+  }
+  if (next.step.kind !== "open_pr") return;
+  if (!retry && (next.status !== "current" || next.step.gate !== "ask" || run?.failed?.stepId === stepId)) return;
+  const verified = run?.done.some((row) => row.stepId === "verify" && matches(row)
+    && row.verification?.commands.length && row.verification.commands.every((command) => command.exitCode === 0));
+  const reviewed = run?.done.some((row) => row.stepId === "review" && row.reviewedHeadOid === headOid && matches(row));
+  if (!verified || !reviewed) return;
+  return {
+    label: (retry ? "Retry Open PR at " : "Approve ready PR at ") + short,
+    request: { stepId, approval },
+  };
 }

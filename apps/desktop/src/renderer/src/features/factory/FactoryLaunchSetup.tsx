@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
+  FACTORY_LAUNCH_REQUEST_CEILINGS,
   type FactoryLocalItem,
   type FactoryProjectSetupSnapshot,
   type FactoryPromptSnippet,
@@ -55,6 +56,9 @@ function LaunchProject(props: Props & {
   const [saved, setSaved] = useState<Snapshot>();
   const [draft, setDraft] = useState<LaunchDraft>();
   const [preview, setPreview] = useState<Snapshot>();
+  // Editing invalidates permission to save, but newly discovered worktrees
+  // must remain available for further exclusions before tracking is saved.
+  const [inventory, setInventory] = useState<Snapshot>();
   const [error, setError] = useState<string>();
   const [feedback, setFeedback] = useState("");
   const [pending, setPending] = useState(false);
@@ -86,6 +90,7 @@ function LaunchProject(props: Props & {
 
   function edit(next?: LaunchDraft) {
     setDraft(next);
+    if (!next) setInventory(undefined);
     setDirty(Boolean(next));
     setFeedback("");
     setError(undefined);
@@ -107,6 +112,7 @@ function LaunchProject(props: Props & {
       }
       if (!write) {
         setPreview(result);
+        setInventory(result);
       } else {
         edit();
         setSaved(result);
@@ -130,6 +136,10 @@ function LaunchProject(props: Props & {
   }
   useUnsavedSettingsChanges(draft ? {
     label: "PR Late", save: () => submit(true), discard: () => edit(),
+    isSaving: () => inFlight.current,
+    saveUnavailableReason: !preview || saveHeld
+      ? "Keep editing to preview changes and resolve any holds before saving, or discard your changes."
+      : undefined,
   } : undefined);
 
   if (!setup) return <p role="alert">Open Factory on a machine with project setup available.</p>;
@@ -161,7 +171,7 @@ function LaunchProject(props: Props & {
           {draft && (
             <fieldset disabled={pending}>
               <legend>PR Late · Unsaved changes</legend>
-              <LaunchControls saved={saved} draft={draft} edit={edit} disabled={pending}
+              <LaunchControls saved={inventory ?? saved} draft={draft} edit={edit} disabled={pending}
                 items={props.items} snippets={props.snippets} />
               {preview && <div role="status">
                 <h3>Owner preview</h3>
@@ -246,6 +256,7 @@ function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {
   disabled: boolean;
 }) {
   const { automation } = draft;
+  const limits = saved.requestCeilings ?? FACTORY_LAUNCH_REQUEST_CEILINGS;
   const change = (patch: Partial<typeof automation>) => edit({ ...draft, automation: { ...automation, ...patch } });
   const [filter, setFilter] = useState("");
   const exceptions = automation.excludedThreadRefs;
@@ -299,16 +310,18 @@ function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {
             <input inputMode="decimal" value={draft.daily} onChange={(event) => edit({ ...draft, daily: event.target.value })} />
           </label>
         </div>
-        <p>Each project can use up to 24 threads a day. Each thread allows 8 coding attempts and 8 decisions a day. Investigation, review, repair and fallback share the coding limit.</p>
+        <p>Each project can use up to {limits.threadsPerProjectDay} threads a day.
+          Each thread allows {limits.turnsPerThreadDay} coding attempts and {limits.decisionsPerThreadDay} decisions a day.
+          Investigation, review, repair and fallback share the coding limit.</p>
         <p>Zero daily limit prevents automatic calls. Project ceilings still apply.</p>
         <div className="factory-launch-grid">
           <label>Coding turn maximum (USD)
             <input inputMode="decimal" value={draft.turn}
-              onChange={(event) => edit({ ...draft, turn: event.target.value, attest: true })} />
+              onChange={(event) => edit({ ...draft, turn: event.target.value, attest: Boolean(event.target.value || draft.jev) })} />
           </label>
           <label>Jev call maximum (USD)
             <input inputMode="decimal" value={draft.jev}
-              onChange={(event) => edit({ ...draft, jev: event.target.value, attest: true })} />
+              onChange={(event) => edit({ ...draft, jev: event.target.value, attest: Boolean(event.target.value || draft.turn) })} />
           </label>
         </div>
         <p>These are your guarantees for the provider, account and plan, including retries and fallback. Enter zero only for no marginal cost. Leave unknown costs blank to hold calls.</p>
@@ -337,6 +350,7 @@ function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {
             ]} onChange={(mergeAuthority) => change({ mergeAuthority })} />
           </label>
         </div>
+        <p>To open a PR, allow the repository and thread in Git → Agent forge tools.</p>
         <p>For repairs, enable Auto-fix PR in Git, on the project and on the thread. Allow the event in Forge Automation.</p>
         <p>Low risk covers docs or tests only, up to 5 files and 80 changed lines. All checks, approvals and holds apply. Enable branch merges and approve_merge for this backend and repository in Git.</p>
       </section>
