@@ -880,6 +880,8 @@ A transport ACK confirms delivery only. States are `accepted`, `dispatching`, `d
 | Git | Status and diff are bounded reads. `git.squashMerge` requires repository, PR, expected head and base, explicit squash strategy and mask 32. Owner rechecks revisions, mergeability, checks, permissions and policy at execution. Conflict cannot select another strategy. |
 | Service, PTY and other commands | Use the registered control inputs (§8.8) and §8.9 variant. Retain receipts independently of session-local stream IDs. |
 
+**Reviewed Daybreak starts.** A start card uses the selected destination’s model catalog. A Daybreak choice applies to one new thread, including its first turn. An unselected card MUST NOT inherit Cyber access from a source thread, dispatch history or an unconsumed destination draft. The destination MUST validate the explicit OpenAI model and program against its current catalog before starting. If the viewer executes the reviewed start, the choice stays with the viewer until launchpad materialization. If a separate card owner executes it, use the native profile 3 `todo.action` command with the reviewed start choices. A caller MUST NOT pass an extra Cyber field to a legacy to-do action or retry a rejected choice as Standard.
+
 ### 8.7 Resources and raw bulk transfer
 
 ```text
