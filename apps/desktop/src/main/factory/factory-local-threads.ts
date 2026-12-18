@@ -1014,6 +1014,7 @@ export interface FactoryOpenLocalPrResult {
 }
 
 export interface FactoryOpenLocalPrPorts {
+  beforePublish?: () => void;
   authorize?: (headOid: string) => Promise<void>;
   git?: ThreadGitRunner;
   resolveWorktree: (backend: AppServerBackendKind, threadId: string) => Promise<{
@@ -1094,6 +1095,7 @@ export async function openFactoryLocalPullRequest(
 
   const headOid = (await git(cwd, ["rev-parse", "HEAD"])).trim();
   await ports.authorize?.(headOid);
+  ports.beforePublish?.();
   if (ports.authorize) {
     await git(cwd, ["push", "--", remote, `${headOid}:refs/heads/${branch}`], { timeoutMs: 120_000 });
   } else {
@@ -1107,6 +1109,7 @@ export async function openFactoryLocalPullRequest(
   const draft = request.draft === true;
 
   await ports.authorize?.(headOid);
+  ports.beforePublish?.();
   const created = await ports.requestGithub(
     { host: origin.host, owner: origin.owner, repo: origin.repo, provider: "github" },
     {

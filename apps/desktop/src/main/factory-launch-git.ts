@@ -73,8 +73,7 @@ export async function assertFactoryLaunchSignatures(input: FactoryLaunchTarget, 
   const signatures = await git(input.worktreePath, [
     "--no-replace-objects", "log", "--format=%G?", `${input.baseOid}..${input.headOid}`,
   ]);
-  // G and U both mean a cryptographically good signature. U denotes unknown owner trust.
-  if (!signatures.trim() || signatures.trim().split("\n").some((value) => !/^[GU]$/.test(value))) {
+  if (!signatures.trim() || signatures.trim().split("\n").some((value) => value !== "G")) {
     throw new Error("Verify commit signing for every local commit before publishing.");
   }
 }

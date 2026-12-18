@@ -59,6 +59,8 @@ import type {
   PublishReviewArtifactResponse,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
+import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr } from "../factory-launch-ingress";
+import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
@@ -5775,6 +5777,31 @@ class DesktopAppServerService {
     return items.find((candidate) => candidate.backend === backend && candidate.threadId === threadId);
   }
 
+  factoryLaunchPublicationPorts(): FactoryLaunchPublicationPorts {
+    return {
+      resolveOrigin: async (input) => {
+        const project = await this.resolveFactoryProject(input.ownerProjectKey);
+        const origin = project?.origin;
+        const checkout = await readFactoryDeliveryRemote(input.worktreePath);
+        if (!origin || !checkout || origin.host !== "github.com" || checkout.host !== origin.host
+          || checkout.owner.toLowerCase() !== origin.owner.toLowerCase()
+          || checkout.repo.toLowerCase() !== origin.repo.toLowerCase()
+          || (checkout.remoteName ?? "origin") !== (origin.remoteName ?? "origin")
+          || !getDesktopSettingsService().isForgeEnabled("github")) {
+          throw new Error("Confirm the project's GitHub delivery remote and enable GitHub before publication.");
+        }
+        return origin;
+      },
+      requestGithub: (...args) => this.getForgeCiClient().requestGithub(...args),
+      attach: async ({ backend, threadId }, url) => {
+        const result = await getDesktopBackendRegistry().attachThreadPullRequest({ backend, threadId, url });
+        if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true) {
+          throw new Error("The ready PR exists. Resume publication to attach it to this thread.");
+        }
+      },
+    };
+  }
+
   async openFactoryLocalPullRequestForOwner(
     request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     authorize?: (headOid: string) => Promise<void>,
@@ -5804,6 +5831,7 @@ class DesktopAppServerService {
     if (!item.worktreePath) {
       throw new Error("This local thread has no local checkout path.");
     }
+    guardFactoryLaunchLocalPr(getExistingDesktopConfigStore()?.read("factory"), item);
     const ownedProjectKey = item.ownerProjectKey ?? item.projectKey;
     const project = authorize ? await this.resolveFactoryProject(ownedProjectKey)
       : await this.resolveOwnedFactoryProjectContext(ownedProjectKey, item.worktreePath);
@@ -5816,6 +5844,7 @@ class DesktopAppServerService {
 
     return await openFactoryLocalPullRequest(
       {
+        beforePublish: () => guardFactoryLaunchLocalPr(getExistingDesktopConfigStore()?.read("factory"), item),
         authorize: authorize ? async (headOid) => {
           await authorize(headOid);
           await this.assertFactoryPublicationPolicy(ownedProjectKey, cwd, origin, item.baseBranch, request.draft === true);
@@ -9195,9 +9224,20 @@ class DesktopAppServerService {
       : undefined;
   }
 
+  private async guardFactoryPrCreation(args: ForgePrToolArgs, scope: ForgePrToolScope, context: AgentToolCallContext) {
+    const repository = this.forgePrToolService().resolveRepository(args, scope);
+    await guardFactoryLaunchCreatePullRequest(
+      getExistingDesktopConfigStore()?.read("factory"),
+      { repository, head: args.head, backend: context.backend, threadId: context.threadId },
+      (project) => this.resolveCanonicalRepositoryKeyForProject(project),
+      (projects) => this.readLocalOnlyFactoryItems(projects),
+    );
+  }
+
   /** The repository and settled arguments of a call, so an approval prompt names them and a bad call fails first. */
   async prepareForgePrToolForAgent(operation: ForgePrToolOperation, args: ForgePrToolArgs, context: AgentToolCallContext): Promise<ForgePrToolPreflightResult> {
     const scope = await this.forgePrToolScope(context);
+    if (operation === "create_pull_request") await this.guardFactoryPrCreation(args, scope, context);
     if (operation === "publish_stack_layer") {
       const prepared = await this.forgePrToolService().prepare(operation, args, scope, context.signal);
       const { repository } = prepared;
@@ -9306,6 +9346,7 @@ class DesktopAppServerService {
   /** Pull request and issue tools act only in the calling thread's own repositories. */
   async runForgePrToolForAgent(operation: ForgePrToolOperation, args: ForgePrToolArgs, context: AgentToolCallContext): Promise<unknown> {
     const scope = await this.forgePrToolScope(context);
+    if (operation === "create_pull_request") await this.guardFactoryPrCreation(args, scope, context);
     if (operation === "merge_pull_request") this.assertProjectMerges(context, args, scope);
     const stackDemand = { signal: context.signal, priority: () => PR_METADATA_PRIORITY.selected };
     if (operation === "publish_stack_layer") return await this.publishStackLayer(args, context, scope);
