@@ -18394,6 +18394,11 @@ export class DesktopBackendRegistry {
             threadId: params.threadId,
             expectedTurnId: params.expectedTurnId,
           });
+          // The monitor can claim this turn during prompt preparation or lock acquisition.
+          if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+            && this.isSteerTargetCompacting(params)) {
+            throw new CompactTurnSteerDeferred();
+          }
           const rejectIfCompacting = acpBackend === "acp:antigravity" || this.threadTurnQueue.isAdmittedEntry(params.requestId);
           return await this.acpBackend.steerSession({
             backend: acpBackend,

@@ -558,11 +558,11 @@ describe("queued-steer and compaction dispatch races", () => {
     ]);
   }
 
-  it.each(["queued", "composer", "steered compact", "refused compact"] as const)("waits for Antigravity compaction (%s)", async (source) => {
+  it.each(["queued", "composer", "steered compact", "refused compact", "late monitor"] as const)("waits for Antigravity compaction (%s)", async (source) => {
     const sessions = [sessionFixture(ANTIGRAVITY, { availableCommands: COMPACT_COMMANDS })];
     const startedPrompts: string[] = [];
     const steeredPrompts: string[] = [];
-    let compacting = source !== "steered compact" && source !== "refused compact";
+    let compacting = source === "queued" || source === "composer";
     const fixture = createKimiAcpRegistry({
       acpBackendId: ANTIGRAVITY,
       installedAgent: steerableAcpAgent(ANTIGRAVITY),
@@ -589,10 +589,23 @@ describe("queued-steer and compaction dispatch races", () => {
       ...target, input: [{ type: "text", text: compacting ? "/compact" : "Work" }],
     });
     if (!compacting) {
-      registry.setThreadAutoCompactionReader(() => ({
-        threadId: SESSION_ID, turnId: first.turnId, phase: "steering", via: "steer",
-      }));
-      if (source === "refused compact") {
+      // The monitor can claim the turn while ACP input preparation yields.
+      let steering = source !== "late monitor";
+      registry.setThreadAutoCompactionReader(() => {
+        if (!steering) {
+          queueMicrotask(() => { steering = true; });
+          return undefined;
+        }
+        return { threadId: SESSION_ID, turnId: first.turnId, phase: "steering", via: "steer" };
+      });
+      if (source === "late monitor") {
+        const result = await registry.steerTurn({
+          ...target, expectedTurnId: first.turnId, requestId: "late-monitor",
+          input: [{ type: "text", text: "Composer follow-up" }],
+        });
+        expect(steeredPrompts).toEqual([]);
+        expect(result.disposition).toBe("queued");
+      } else if (source === "refused compact") {
         // The compact handoff failed. The original prompt still owns this turn.
         await expectDeferredComposerSteer(registry, ANTIGRAVITY, first.turnId);
         registry.setThreadAutoCompactionReader(undefined);
@@ -620,9 +633,9 @@ describe("queued-steer and compaction dispatch races", () => {
       registry.setThreadAutoCompactionReader(undefined);
     }
     expect(registry.isActiveTurnCompacting(target)).toBe(true);
-    if (source !== "queued") {
+    if (source === "composer" || source === "steered compact") {
       await expectDeferredComposerSteer(registry, ANTIGRAVITY, first.turnId);
-    } else {
+    } else if (source === "queued") {
       const submitted = await registry.submitTurnIfIdle({
         backend: ANTIGRAVITY,
         threadId: SESSION_ID,
