@@ -44,12 +44,14 @@ export class ThreadSearchService {
     private readonly listThreads: ThreadSearchThreadLister,
     private readonly contentAdapter?: ProviderTranscriptThreadSearchAdapter,
     private readonly readEmbeddings?: () => EmbeddingService | undefined,
+    private readonly isVisibleOnOwner?: (backend: AppServerBackendKind, threadId: string, includeArchived: boolean) => boolean,
   ) {}
 
   async search(
     request: ThreadSearchRequest = {},
     signal?: AbortSignal,
     searchOrigin?: RegistryThreadSearchOrigin,
+    filterInventory?: (inventory: AppServerThreadSummary[]) => Promise<AppServerThreadSummary[]>,
   ): Promise<ThreadSearchResponse> {
     signal?.throwIfAborted();
     const startedAt = performance.now();
@@ -66,7 +68,7 @@ export class ThreadSearchService {
       backend: listBackend,
       archived: false,
     }), signal);
-    const threads = filters.includeArchived
+    const inventory = filters.includeArchived
       ? dedupeThreads([
           ...activeThreads,
           ...(await awaitThreadSearchRead(() => this.listThreads({
@@ -75,6 +77,10 @@ export class ThreadSearchService {
           }), signal)),
         ])
       : activeThreads;
+    // Apply caller-specific eligibility before either ranked window is capped.
+    const threads = filterInventory
+      ? await awaitThreadSearchRead(() => filterInventory(inventory), signal)
+      : inventory;
     signal?.throwIfAborted();
     // Listings can omit failed, unavailable or paged providers. They are a
     // visibility oracle for this request, never evidence of durable deletion.
@@ -129,6 +135,8 @@ export class ThreadSearchService {
         identityKeys: keys, limit: keys.length,
       });
       return new Set(current
+        // Lifecycle events reach the owner before its search projection catches up.
+        .filter((result) => this.isVisibleOnOwner?.(result.backend, result.threadId, filters.includeArchived === true) ?? true)
         .filter((result) => matchesFilters(result, filters) && matchesThreadSearchProjects(result, projects))
         .map((result) => result.identityKey));
     };

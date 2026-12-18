@@ -71,7 +71,7 @@ export class ProviderTranscriptThreadSearchAdapter {
     request: ThreadContentSearchRequest,
   ): Promise<ThreadContentSearchResponse> {
     const alternatives = parseTranscriptAlternatives(request.query);
-    if (alternatives.length === 0) {
+    if (alternatives.length === 0 && !request.collectMessage) {
       return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
     }
 
@@ -107,6 +107,7 @@ export class ProviderTranscriptThreadSearchAdapter {
             }
           }
         }
+        if (!alternatives.length) continue;
         const match = findBestTranscriptMatch(response, alternatives);
         if (!match) {
           continue;

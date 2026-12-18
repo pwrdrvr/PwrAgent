@@ -2848,6 +2848,7 @@ export class DesktopBackendRegistry {
       listAllInstalledAcpThreads: (...args: Parameters<typeof this.listAllInstalledAcpThreads>) => this.listAllInstalledAcpThreads(...args),
       listBackends: (...args: Parameters<typeof this.listBackends>) => this.listBackends(...args),
       listThreads: (...args: Parameters<typeof this.listThreads>) => this.listThreads(...args),
+      isThreadSearchVisible: (...args: Parameters<typeof this.isThreadSearchVisible>) => this.isThreadSearchVisible(...args),
       liveProfileRuntimeInstanceIds: (...args: Parameters<typeof this.liveProfileRuntimeInstanceIds>) => this.liveProfileRuntimeInstanceIds(...args),
       liveSubAgentMonitorIds: (...args: Parameters<typeof this.liveSubAgentMonitorIds>) => this.liveSubAgentMonitorIds(...args),
       get liveThreadReplayInputCursor() { return current().threadUsageLedger.liveThreadReplayInputCursorRecords; },
@@ -5306,6 +5307,11 @@ export class DesktopBackendRegistry {
 
   private visibleSearchThreads(threads: AppServerThreadSummary[]): AppServerThreadSummary[] {
     return threads.filter((thread) => !this.isPrivateDirectorWorker(thread.source, thread.id));
+  }
+
+  isThreadSearchVisible(backend: AppServerBackendKind, threadId: string, includeArchived: boolean): boolean {
+    return !this.isPrivateDirectorWorker(backend, threadId)
+      && (includeArchived || this.getThreadInfo({ backend, threadId })?.archived !== true);
   }
 
   private listThreadsForResolution(params: RegistryThreadListParams, lookupThreadId?: string): Promise<AppServerThreadSummary[]> {
@@ -28721,6 +28727,7 @@ export class DesktopBackendRegistry {
         async (params) => this.visibleSearchThreads(await this.listThreadSearchCandidates(params)),
         new ProviderTranscriptThreadSearchAdapter(async (params) => await this.readThreadForContentSearch(params)),
         () => this.searchEmbeddings,
+        (backend, threadId, includeArchived) => this.isThreadSearchVisible(backend, threadId, includeArchived),
       );
     }
     return await this.ownerThreadSearchService.search(request, signal);

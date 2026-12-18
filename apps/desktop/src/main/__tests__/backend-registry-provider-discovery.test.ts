@@ -2641,6 +2641,42 @@ describe("DesktopBackendRegistry", () => {
     ]));
   });
 
+  it.each([
+    { phase: "query", includeArchived: false },
+    { phase: "document", includeArchived: false },
+    { phase: "query", includeArchived: true },
+  ])("honors an archive during $phase embedding with includeArchived=$includeArchived", async ({ phase, includeArchived }) => {
+    const db = openInMemoryStateDb();
+    const store = vi.spyOn(storage, "createThreadSearchStorage").mockReturnValue(new ThreadSearchStore(db));
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [
+        { id: "car", title: "Sedan", source: "codex", titleSource: "explicit", linkedDirectories: [] },
+      ] }),
+      overlayStore: createOverlayStoreMock(),
+    });
+    onTestFinished(async () => {
+      store.mockRestore();
+      await registry.close();
+      db.close();
+    });
+    const owner = localModel();
+    registry.setThreadSearchEmbeddings(owner.service, localModel().service);
+    if (phase === "document") owner.embed.mockResolvedValueOnce({ vectors: [[1, 0]] });
+    owner.embed.mockImplementationOnce(async (inputs) => {
+      await registry.publishLocalEvent({
+        backend: "codex", notification: { method: "thread/archived", params: { threadId: "car" } },
+      });
+      return { vectors: inputs.map(() => [1, 0]) };
+    });
+    const result = await registry.ownerContentSearch.run({
+      searchId: phase,
+      request: { filters: { backend: "codex", includeArchived }, query: "automobile", semanticMode: "available", contentMode: "metadata" },
+    }, { requesterInstanceId: "viewer" });
+    expect(registry.getThreadInfo({ backend: "codex", threadId: "car" })?.archived).toBe(true);
+    expect(owner.embed).toHaveBeenCalledTimes(phase === "query" && !includeArchived ? 1 : 2);
+    expect(result.results.map((row) => row.threadId)).toEqual(includeArchived ? ["car"] : []);
+  });
+
   it("ranks on the owning instance and excludes private workers across all search inventories", async () => {
     const db = openInMemoryStateDb();
     const store = vi.spyOn(storage, "createThreadSearchStorage").mockReturnValue(new ThreadSearchStore(db));

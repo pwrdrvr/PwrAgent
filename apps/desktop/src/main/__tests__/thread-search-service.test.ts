@@ -141,6 +141,22 @@ describe("ThreadSearchService", () => {
     expect(model.embed).toHaveBeenCalledTimes(1);
   });
 
+  it("collects semantic message passages without lexical terms", async () => {
+    const model = localModel();
+    model.embed.mockResolvedValueOnce({ vectors: [[1, 0]] });
+    const read = vi.fn(async () => readThreadResponse("Green sedan"));
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "thread-1", title: "Repairs" }),
+    ], new ProviderTranscriptThreadSearchAdapter(read), () => model.service);
+    await service.search({ query: "车" });
+    expect(read).not.toHaveBeenCalled();
+    const result = await service.search({ query: "车", semanticMode: "available" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(result.results).toMatchObject([{
+      threadId: "thread-1", snippets: [{ scope: "semantic", text: "Green sedan" }],
+    }]);
+  });
+
   it("finds related messages in a single transcript pass, preserving exact matches and lexical fallback", async () => {
     const model = localModel();
     const read = vi.fn(async ({ threadId }: { threadId: string }) => ({

@@ -16206,7 +16206,7 @@ button.stack-display__thread,
 .thread-search-results-meta__mode {
   flex: none;
   border: 1px solid var(--border-subtle);
-  border-radius: 999px;
+  border-radius: 8px;
   padding: 1px 8px;
   color: var(--text-secondary);
   white-space: nowrap;
