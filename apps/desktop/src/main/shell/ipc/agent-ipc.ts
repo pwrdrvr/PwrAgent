@@ -688,7 +688,7 @@ export function registerAgentIpcHandlers(): void {
             .remoteBackend(request.federationTarget)
             .startTurn({
               ...stripFederationTarget(request),
-              ...(federationTargetForChannelSubscriber(event.sender)?.instanceId === request.federationTarget.instanceId
+              ...(federationTargetForChannelSubscriber(event.sender)
                 ? { mountCreatedThreads: false as const } : {}),
             });
         }
@@ -1257,7 +1257,7 @@ export function registerAgentIpcHandlers(): void {
             .remoteBackend(request.federationTarget)
             .steerTurn({
               ...stripFederationTarget(request),
-              ...(federationTargetForChannelSubscriber(event.sender)?.instanceId === request.federationTarget.instanceId
+              ...(federationTargetForChannelSubscriber(event.sender)
                 ? { mountCreatedThreads: false as const } : {}),
             });
         }

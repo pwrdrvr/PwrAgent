@@ -437,8 +437,8 @@ project on the same instance inherits the caller's environment. Otherwise a
 cross-project `handoff_task` child has none. Each result has an `environment` field that
 names the environment and its setup outcome, including a failed setup.
 
-A remote viewer's composer sends starts and steers to the instance whose
-inventory the window displays. These requests opt out of mounting launches
+A remote viewer's composer sends starts and steers to the thread's owner,
+including when a third instance owns a thread mounted in the displayed inventory. These requests opt out of mounting launches
 in the sending machine's main window. Both peers must support the opt-out.
 For other federated starts and steers the owner remembers the authenticated
 sender per turn, including input admitted from the queue. An ungrouped

@@ -786,6 +786,25 @@ describe("agent ipc", () => {
     }
   });
 
+  it.each(["startTurn", "steerTurn"] as const)("opts out of mounts for %s on a third machine's thread in a remote window", async (method) => {
+    const { AGENT_START_TURN_CHANNEL, AGENT_STEER_TURN_CHANNEL } = await import("../../shared/ipc");
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    registerAgentIpcHandlers();
+    try {
+      channelSubscriberTargets.set(22, { scope: "remote", instanceId: "window-owner" });
+      const target = { scope: "remote", instanceId: "thread-owner" };
+      const channel = method === "startTurn" ? AGENT_START_TURN_CHANNEL : AGENT_STEER_TURN_CHANNEL;
+      await handlers.get(channel)?.({ sender: { id: 22 } }, {
+        backend: "codex", threadId: "mounted-thread", federationTarget: target,
+        input: [{ type: "text", text: "Continue" }], ...(method === "steerTurn" ? { expectedTurnId: "turn" } : {}),
+      });
+      expect(federationMock.runtime.remoteBackend).toHaveBeenCalledWith(target);
+      expect(federationMock.remoteBackend[method]).toHaveBeenCalledWith(expect.objectContaining({ mountCreatedThreads: false }));
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
   it("routes remote thread controls through federation without leaking the target", async () => {
     const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
     const {
