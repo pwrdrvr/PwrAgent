@@ -13,10 +13,10 @@ import {
 import type { PrCardMerge } from "./PrCardActions";
 import type { PrBranchDrift } from "./pr-branch-drift";
 import { useThreadPullRequestMerge } from "./pull-request-merge-context";
-import { useThreadPrBranchDrift } from "./thread-pr-branch-drift";
+import { resolveThreadPrBranchDrifts } from "./thread-pr-branch-drift";
 
 const TranscriptPrContext = createContext<{
-  branchDrift?: PrBranchDrift;
+  branchDrifts: ReadonlyMap<string, PrBranchDrift>;
   watches?: ThreadPrWatches;
   autoFixRepository?: string;
   attachmentsByKey?: ReadonlyMap<string, PrSummary>;
@@ -30,7 +30,7 @@ export function TranscriptPrContextProvider(props: {
   children: ReactNode;
 }) {
   const prs = props.thread?.prs;
-  const branchDrift = useThreadPrBranchDrift(props.thread);
+  const branchDrifts = resolveThreadPrBranchDrifts(props.thread);
   const watches = useThreadPrWatches(props.thread);
   const autoFixRepository = useThreadAutoFixRepository(props.thread);
   const merge = useThreadPullRequestMerge(props.thread);
@@ -48,8 +48,8 @@ export function TranscriptPrContextProvider(props: {
     () => attachedKeys ? new Set(attachedKeys.split("\n")) : undefined,
     [attachedKeys],
   );
-  const value = useMemo(() => ({ branchDrift, watches, autoFixRepository, attachmentsByKey, mergeableKeys, merge }),
-    [branchDrift, watches, autoFixRepository, attachmentsByKey, mergeableKeys, merge]);
+  const value = useMemo(() => ({ branchDrifts, watches, autoFixRepository, attachmentsByKey, mergeableKeys, merge }),
+    [branchDrifts, watches, autoFixRepository, attachmentsByKey, mergeableKeys, merge]);
 
   return <TranscriptPrContext.Provider value={value}>{props.children}</TranscriptPrContext.Provider>;
 }
@@ -58,7 +58,7 @@ export function useTranscriptPrContext(pr: PrSummary, prKey: string) {
   const context = useContext(TranscriptPrContext);
   const attachment = context?.attachmentsByKey?.get(prKey);
   return {
-    branchDrift: context?.branchDrift?.prKey === prKey ? context.branchDrift : undefined,
+    branchDrift: context?.branchDrifts.get(prKey),
     watch: resolvePrChipWatch(context?.watches, pr,
       attachment ? context?.autoFixRepository : undefined, attachment),
     merge: context?.mergeableKeys?.has(prKey) ? context.merge : undefined,

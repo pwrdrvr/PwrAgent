@@ -413,6 +413,28 @@ describe("PrStatusCard counts", () => {
 });
 
 describe("PrStatusCard local branch", () => {
+  it("shows the attached PR's own comparison after the thread switches branches", () => {
+    const pr = basePr({
+      number: 5605, headRefName: "feat/managed-local-embeddings", baseRefName: "main",
+      baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    });
+    const thread: NavigationThreadSummary = {
+      id: "thread-1", source: "codex", title: "Embedding providers",
+      titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: false },
+      gitBranch: "feat/embedding-providers", prs: [pr],
+      gitWorkingState: {
+        dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+        baseBranch: "main", baseBehindCommitCount: 3, baseAheadCommitCount: 6,
+        prBaseDrifts: [{ baseSha: "a".repeat(40), headSha: "b".repeat(40), behind: 22, ahead: 8 }],
+      },
+    };
+    const { container } = render(<PrStatusCard pr={pr} stackThread={thread} />);
+    expect(sectionRows(container)).toEqual([
+      ["Behind main", "22 commits"],
+      ["Ahead of main", "8 commits"],
+    ]);
+  });
+
   function renderWithDrift(drift: PrBranchDrift | undefined) {
     const { container } = render(
       <div className="pr-status-card">

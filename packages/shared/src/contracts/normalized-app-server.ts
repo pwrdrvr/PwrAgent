@@ -807,6 +807,8 @@ export type ThreadGitWorkingState = {
   upstreamBranch?: string;
   /** Commits on `upstreamBranch` that HEAD does not have. */
   upstreamBehindCommitCount?: number;
+  /** Local Git comparison of provider-observed PR commits, independent of this worktree's HEAD. */
+  prBaseDrifts?: Array<{ baseSha: string; headSha: string; behind: number; ahead: number }>;
 };
 
 export type CodexInternalSubAgentProvenance = {

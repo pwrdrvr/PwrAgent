@@ -48,6 +48,9 @@ const UNPUBLISHED_COMMIT_SUMMARY_CONCURRENCY = 4;
 const UNTRACKED_DIRECTORY_EXPANSION_MAX_BYTES = 128_000;
 const UNTRACKED_DIRECTORY_EXPANSION_TIMEOUT_MS = 1_500;
 const MAX_BASE_BRANCH_CANDIDATES = 24;
+const MAX_PR_BASE_DRIFTS = 64;
+const PR_BASE_DRIFT_CONCURRENCY = 4;
+const PR_BASE_DRIFT_MISS_TTL_MS = 10_000;
 
 type GitCommandRunner = (
   cwd: string,
@@ -63,6 +66,7 @@ type AcceptedPushedCommitOptions = {
 
 type WorktreeWorkingStateProbeOptions = AcceptedPushedCommitOptions & {
   openPrBaseHints?: OpenPrBaseHint[];
+  prBaseDriftMemo?: PrBaseDriftMemo;
 };
 
 type BranchDiffStat = { files: number; additions: number; deletions: number };
@@ -97,6 +101,56 @@ export class BranchDiffMemo {
       const oldest = this.entries.keys().next().value;
       if (oldest !== undefined) this.entries.delete(oldest);
     }
+  }
+}
+
+type PrBaseDrift = { baseSha: string; headSha: string; behind: number; ahead: number };
+
+/** One comparison per immutable provider base/head pair across worktrees and overlapping refreshes. */
+export class PrBaseDriftMemo {
+  private readonly entries = new Map<string, Promise<PrBaseDrift | undefined>>();
+  private readonly missExpiresAt = new Map<string, number>();
+
+  constructor(private readonly maxEntries = 512) {}
+
+  read(baseSha: string, headSha: string, probe: () => Promise<PrBaseDrift | undefined>): Promise<PrBaseDrift | undefined> {
+    const key = `${baseSha}:${headSha}`;
+    const existing = this.entries.get(key);
+    const missExpiresAt = this.missExpiresAt.get(key);
+    if (existing && (missExpiresAt === undefined || missExpiresAt > Date.now())) {
+      this.entries.delete(key);
+      this.entries.set(key, existing);
+      return existing;
+    }
+    this.entries.delete(key);
+    this.missExpiresAt.delete(key);
+    const pending = probe().then((result) => {
+      // A missing object may arrive after a fetch. Bound repeat probes, but
+      // allow a later refresh (or explicit invalidation) to try again.
+      if (!result && this.entries.get(key) === pending) {
+        this.missExpiresAt.set(key, Date.now() + PR_BASE_DRIFT_MISS_TTL_MS);
+      }
+      return result;
+    }, () => {
+      if (this.entries.get(key) === pending) {
+        this.missExpiresAt.set(key, Date.now() + PR_BASE_DRIFT_MISS_TTL_MS);
+      }
+      return undefined;
+    });
+    this.entries.set(key, pending);
+    if (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) {
+        this.entries.delete(oldest);
+        this.missExpiresAt.delete(oldest);
+      }
+    }
+    return pending;
+  }
+
+  clearMisses(): void {
+    for (const key of this.missExpiresAt.keys()) this.entries.delete(key);
+    this.missExpiresAt.clear();
   }
 }
 
@@ -178,12 +232,20 @@ function normalizeOpenPrBaseHints(
     const headRefName = hint.headRefName.trim();
     const baseRefName = hint.baseRefName.trim();
     const repoKey = hint.repositoryKey.trim().toLowerCase();
+    const baseSha = hint.baseSha?.trim().toLowerCase();
+    const headSha = hint.headSha?.trim().toLowerCase();
     if (!headRefName || !baseRefName || !repoKey) {
       continue;
     }
-    const key = `${repoKey}\0${headRefName}\0${baseRefName}`;
+    const key = `${repoKey}\0${headRefName}\0${baseRefName}\0${baseSha ?? ""}\0${headSha ?? ""}`;
     if (!byKey.has(key)) {
-      byKey.set(key, { headRefName, baseRefName, repositoryKey: repoKey });
+      byKey.set(key, {
+        headRefName,
+        baseRefName,
+        repositoryKey: repoKey,
+        ...(baseSha ? { baseSha } : {}),
+        ...(headSha ? { headSha } : {}),
+      });
     }
   }
   return [...byKey.entries()]
@@ -200,7 +262,7 @@ function buildWorkingStateCacheKey(
     .sort()
     .join(",");
   const prHints = normalizeOpenPrBaseHints(openPrBaseHints)
-    .map((hint) => `${hint.repositoryKey}\x1f${hint.headRefName}\x1f${hint.baseRefName}`)
+    .map((hint) => `${hint.repositoryKey}\x1f${hint.headRefName}\x1f${hint.baseRefName}\x1f${hint.baseSha ?? ""}\x1f${hint.headSha ?? ""}`)
     .join("\x1e");
   if (!accepted && !prHints) {
     return worktreePath;
@@ -1533,6 +1595,44 @@ export async function probeWorktreeWorkingState(
   }
   const baseDiffStat = await baseDiff;
 
+  const prPairs: Array<{ baseSha: string; headSha: string }> = [];
+  const seenPrPairs = new Set<string>();
+  for (const hint of normalizeOpenPrBaseHints(options.openPrBaseHints)) {
+    if (seenPrPairs.size >= MAX_PR_BASE_DRIFTS) break;
+    const baseSha = hint.baseSha;
+    const headSha = hint.headSha;
+    if (!baseSha || !headSha || !/^[0-9a-f]{40}$/.test(baseSha) || !/^[0-9a-f]{40}$/.test(headSha)) continue;
+    const pair = `${baseSha}:${headSha}`;
+    if (seenPrPairs.has(pair)) continue;
+    seenPrPairs.add(pair);
+    prPairs.push({ baseSha, headSha });
+  }
+  const comparisons: Array<PrBaseDrift | undefined> = new Array(prPairs.length);
+  let nextPrPair = 0;
+  const compareNext = async (): Promise<void> => {
+    while (nextPrPair < prPairs.length) {
+      const index = nextPrPair++;
+      const { baseSha, headSha } = prPairs[index]!;
+      const probe = async (): Promise<PrBaseDrift | undefined> => {
+        const output = await runGitNoLocks(["rev-list", "--left-right", "--count", `${baseSha}...${headSha}`])
+          .catch(() => "");
+        const match = /^(\d+)\s+(\d+)\s*$/.exec(output);
+        if (!match) return undefined;
+        const behind = Number(match[1]);
+        const ahead = Number(match[2]);
+        return Number.isSafeInteger(behind) && Number.isSafeInteger(ahead)
+          ? { baseSha, headSha, behind, ahead }
+          : undefined;
+      };
+      comparisons[index] = await (options.prBaseDriftMemo
+        ? options.prBaseDriftMemo.read(baseSha, headSha, probe)
+        : probe());
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PR_BASE_DRIFT_CONCURRENCY, prPairs.length) },
+    () => compareNext()));
+  const prBaseDrifts = comparisons.filter((entry): entry is PrBaseDrift => Boolean(entry));
+
   return {
     dirtyFiles: numstat.files + untracked.files,
     dirtyAdditions: numstat.additions + untracked.additions,
@@ -1540,6 +1640,7 @@ export async function probeWorktreeWorkingState(
     untrackedFiles: untracked.files,
     unpushedCommits,
     ...(baseState ?? {}),
+    ...(prBaseDrifts.length ? { prBaseDrifts } : {}),
     ...(baseDiffStat
       ? {
           baseDiffFiles: baseDiffStat.files,
@@ -1588,6 +1689,7 @@ export class GitWorkingStateService {
   private readonly runGit: GitCommandRunner;
   private readonly resolveRepositoryParent?: GitHubRepositoryParentLookup;
   private readonly branchDiffMemo = new BranchDiffMemo();
+  private readonly prBaseDriftMemo = new PrBaseDriftMemo();
 
   constructor(options: GitWorkingStateServiceOptions = {}) {
     this.cache = new GitReadCache({ ttlMs: options.cacheTtlMs ?? 3_000 });
@@ -1640,6 +1742,7 @@ export class GitWorkingStateService {
       gitEnv: this.gitEnv,
       resolveRepositoryParent: this.resolveRepositoryParent,
       branchDiffMemo: this.branchDiffMemo,
+      prBaseDriftMemo: this.prBaseDriftMemo,
       acceptedPushedCommitShas: options.acceptedPushedCommitShas,
       openPrBaseHints: options.openPrBaseHints,
     }), options);
@@ -1647,7 +1750,10 @@ export class GitWorkingStateService {
 
   invalidate(worktreePath?: string): void {
     const key = worktreePath?.trim();
-    if (key) this.cache.invalidateWhere((cached) => cached === key || cached.startsWith(`${key}\0`));
+    if (key) {
+      this.cache.invalidateWhere((cached) => cached === key || cached.startsWith(`${key}\0`));
+      this.prBaseDriftMemo.clearMisses();
+    }
   }
 
   /**

@@ -36,7 +36,7 @@ import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useThreadLinkHoverTarget } from "../../lib/thread-links";
 import { isNativeDragInteractionActive } from "../../lib/native-drag-interaction";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
-import { useThreadPrBranchDrift } from "../pr-status/thread-pr-branch-drift";
+import { resolveThreadPrBranchDrifts } from "../pr-status/thread-pr-branch-drift";
 import { repositoryIdentityKey, threadPrimaryRepository } from "../pr-status/thread-pr-repository";
 import { resolvePrOverflow } from "../pr-status/pr-rollup";
 import { ThreadRowPrChip, ThreadRowPrRollupChip } from "./ThreadRowPrChips";
@@ -347,7 +347,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       .map((pr) => pr.url)
       .join("\n")
     : "";
-  const branchDrift = useThreadPrBranchDrift(props.thread);
+  const branchDrifts = resolveThreadPrBranchDrifts(props.thread, attachedPrs);
   const detachPr = useEventCallback((targetPr: PrSummary) =>
     props.onDetachPullRequests?.(props.thread, [targetPr]));
   const detachPrs = useEventCallback((targetPrs: readonly PrSummary[]) =>
@@ -791,7 +791,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                 repoPrefixedUrls={repoPrefixedPrUrls}
                 attachmentThread={attachmentThread}
                 needsRepoPrefix={attachmentThread ? needsPrRepoPrefix : undefined}
-                branchDrift={branchDrift}
+                branchDrifts={branchDrifts}
                 onHoverStart={armRollupHoverPrefetch}
                 onHoverEnd={cancelRollupHoverPrefetch}
                 onOpen={openPrStable}
@@ -902,7 +902,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                   thread={props.thread}
                   pr={leadPr}
                   showRepoPrefix={needsRepoPrefix(props.thread, leadPr, attachedPrs)}
-                  branchDrift={branchDrift?.prKey === buildPullRequestStatusKey(leadPr) ? branchDrift : undefined}
+                  branchDrift={branchDrifts.get(buildPullRequestStatusKey(leadPr))}
                   onOpen={openPrStable}
                   onOpenContextMenu={
                     props.onOpenPullRequestContextMenu
@@ -922,7 +922,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                     repoPrefixedUrls={repoPrefixedPrUrls}
                     attachmentThread={attachmentThread}
                     needsRepoPrefix={attachmentThread ? needsPrRepoPrefix : undefined}
-                    branchDrift={branchDrift}
+                    branchDrifts={branchDrifts}
                     onOpen={openPrStable}
                     onOpenContextMenu={
                       props.onOpenPullRequestContextMenu

@@ -1,12 +1,21 @@
-import { useMemo } from "react";
 import {
   buildPullRequestStatusKey,
   type NavigationThreadSummary,
+  type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { findBranchDriftPr, type PrBranchDrift } from "./pr-branch-drift";
 import { isThreadRepositoryPr, primaryRepositoryKey } from "./thread-pr-repository";
 
-export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefined): PrBranchDrift | undefined {
+const driftCache = new WeakMap<NavigationThreadSummary,
+  WeakMap<readonly PrSummary[], ReadonlyMap<string, PrBranchDrift>>>();
+
+export function resolveThreadPrBranchDrifts(
+  thread: NavigationThreadSummary | undefined,
+  prs: readonly PrSummary[] = thread?.prs ?? [],
+): ReadonlyMap<string, PrBranchDrift> {
+  const cached = thread && driftCache.get(thread)?.get(prs);
+  if (cached) return cached;
+  const result = new Map<string, PrBranchDrift>();
   const working = thread?.gitWorkingState;
   const baseBranch = working?.baseBranch;
   const baseRepository = working?.baseRepository?.trim().toLowerCase() || undefined;
@@ -16,7 +25,7 @@ export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefin
   const upstreamBehind = working?.upstreamBehindCommitCount;
   const repository = thread && primaryRepositoryKey(thread);
   const pr = thread && baseBranch && findBranchDriftPr({
-    prs: thread.prs ?? [],
+    prs,
     branch: thread.observedGitBranch?.trim() || thread.gitBranch,
     baseBranch,
     // When Git identified the measured base remote's canonical repository,
@@ -25,18 +34,38 @@ export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefin
     isThreadRepository: (candidate) => isThreadRepositoryPr(baseRepository ?? repository, candidate),
   });
   const prKey = pr ? buildPullRequestStatusKey(pr) : undefined;
-
-  // Keep the same object until a count or its owning PR changes.
-  return useMemo(
-    () => prKey && baseBranch
-      ? {
-          prKey,
-          baseBranch,
-          behind,
-          ahead,
-          ...(upstreamBranch ? { upstreamBranch, upstreamBehind } : {}),
-        }
-      : undefined,
-    [prKey, baseBranch, behind, ahead, upstreamBranch, upstreamBehind],
-  );
+  if (prKey && baseBranch) {
+    result.set(prKey, {
+      prKey, baseBranch, behind, ahead,
+      ...(upstreamBranch ? { upstreamBranch, upstreamBehind } : {}),
+    });
+  }
+  const measuredByPair = new Map((working?.prBaseDrifts ?? []).map((entry) =>
+    [`${entry.baseSha}:${entry.headSha}`, entry]));
+  for (const candidate of prs) {
+    const measured = measuredByPair.get(`${candidate.baseSha?.toLowerCase()}:${candidate.headSha?.toLowerCase()}`);
+    if (!measured || !candidate.baseRefName || !candidate.headSha) continue;
+    const matched = findBranchDriftPr({
+      prs: [candidate],
+      branch: thread?.observedGitBranch?.trim() || thread?.gitBranch,
+      baseBranch: candidate.baseRefName,
+      isThreadRepository: () => true,
+      measuredPrHeads: [candidate.headSha.toLowerCase()],
+    });
+    if (!matched) continue;
+    const key = buildPullRequestStatusKey(candidate);
+    result.set(key, {
+      prKey: key, baseBranch: candidate.baseRefName,
+      behind: measured.behind, ahead: measured.ahead,
+    });
+  }
+  if (thread) {
+    let byPrs = driftCache.get(thread);
+    if (!byPrs) {
+      byPrs = new WeakMap();
+      driftCache.set(thread, byPrs);
+    }
+    byPrs.set(prs, result);
+  }
+  return result;
 }
