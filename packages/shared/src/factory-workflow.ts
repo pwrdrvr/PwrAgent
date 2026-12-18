@@ -190,11 +190,23 @@ export function raisesFactoryOpenPrAuthority(
 
 export const FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE = "Raise Open PR authority from Factory's operator controls.";
 
+export interface FactoryVerificationEvidence {
+  claimId: string;
+  commands: Array<{ command: string; exitCode: number; outputDigest: string }>;
+  /** Owner-local receipt authenticating the exact checks, outputs and Git identities. */
+  signature: string;
+}
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
   baseOid?: string;
   patchIds?: string[];
+  /** Hash of the effective owner policy, never prompt text. */
+  policyKey?: string;
+  /** Independent review verified through this commit, including signed repairs. */
+  reviewedHeadOid?: string;
+  verification?: FactoryVerificationEvidence;
   badge?: string;
   at: number;
 }
@@ -338,6 +350,7 @@ export interface FactoryLocalItem {
   review: FactoryLocalReviewState;
   workflowId: string;
   workflowName: string;
+  policyKey?: string;
   prMode: FactoryPrMode;
   localLandingWarning?: string;
   plan: FactoryPlannedStep[];
@@ -469,6 +482,12 @@ export const BUILTIN_PR_EARLY_WORKFLOW_ID = "pr-early";
 export const BUILTIN_PR_LATE_WORKFLOW_ID = "pr-late";
 export const BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID = "local-delivery";
 
+export const FACTORY_PR_LATE_SKILLS = [
+  "model-based-bug-hunt", "ge-deterministic-simulation-testing", "ge-scaling-audit",
+] as const;
+
+export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use `model-based-bug-hunt`, `ge-deterministic-simulation-testing` and `ge-scaling-audit` on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
+
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
     id: BUILTIN_PR_EARLY_WORKFLOW_ID,
@@ -498,7 +517,7 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
     id: BUILTIN_PR_LATE_WORKFLOW_ID,
     name: "PR Late (Standard)",
     builtin: true,
-    revision: 1,
+    revision: 2,
     steps: [
       {
         id: "commit",
@@ -507,6 +526,16 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
         gate: "auto",
         enabled: true,
         autoCommitIdleMin: null,
+      },
+      {
+        id: "investigate",
+        kind: "prompt",
+        label: "Investigate",
+        badge: "Investigated",
+        gate: "auto",
+        enabled: true,
+        when: "always",
+        text: FACTORY_PR_LATE_INVESTIGATION_PROMPT,
       },
       {
         id: "review",
@@ -522,7 +551,15 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
         id: "rebase",
         kind: "rebase",
         label: "Rebase",
-        badge: "Rebased",
+        badge: "Base refreshed",
+        gate: "auto",
+        enabled: true,
+      },
+      {
+        id: "verify",
+        kind: "verify",
+        label: "Verify",
+        badge: "Verified",
         gate: "auto",
         enabled: true,
       },
@@ -537,6 +574,53 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
     ],
   },
 ];
+
+/**
+ * Canonical policy input for owner hashing. Includes prompt contents. Never persist
+ * this string or send it across the wire. The owner stores only its SHA-256 digest.
+ */
+export function factoryWorkflowPolicyKey(workflow: FactoryWorkflow | ResolvedProjectWorkflow): string {
+  const id = "id" in workflow ? workflow.id : workflow.workflowId;
+  const revision = "revision" in workflow ? workflow.revision : workflow.baseWorkflow?.revision;
+  return JSON.stringify([id, revision, workflow.steps.map((step) => [
+    step.id, step.kind, step.label, step.badge, step.gate, isStepEnabled(step),
+    step.when, step.text, step.snippetId, step.autoCommitIdleMin, step.resolveFindings, step.fixRounds, step.draft,
+  ])]);
+}
+
+/** Migrate saved overrides in memory. Mandatory gates retain their stable receipt ids. */
+export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[]): FactoryWorkflowStep[] {
+  const template = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
+  const reserved = new Set(template.steps.map((step) => step.id));
+  const saved = normalizeWorkflowSteps(steps.filter((step) => step.kind !== "land_local"));
+  const extra = saved.filter((step) => step.kind === "prompt" && !reserved.has(step.id));
+  const result: FactoryWorkflowStep[] = [];
+  for (const required of template.steps) {
+    const custom = saved.find((step) => step.kind === required.kind
+      && (step.kind !== "prompt" || step.id === required.id));
+    const step = { ...required };
+    if (custom) {
+      step.label = custom.label;
+      step.badge = custom.badge;
+      if (custom.gate === "pause") step.gate = "pause";
+      if (step.kind === "prompt") {
+        if (custom.snippetId) {
+          step.snippetId = custom.snippetId;
+          delete step.text;
+        } else if (custom.text?.trim()) {
+          step.text = custom.text;
+        }
+      }
+      if (step.kind === "review" && Number.isInteger(custom.fixRounds)) {
+        step.fixRounds = Math.min(3, Math.max(1, custom.fixRounds!));
+      }
+      if (step.kind === "open_pr" && factoryOpenPrAuthority(custom) === "auto_ready") step.gate = "auto";
+    }
+    result.push(step);
+    if (step.kind === "prompt") result.push(...extra);
+  }
+  return result;
+}
 
 const LOCAL_DELIVERY_STEPS: FactoryWorkflowStep[] = [
   { id: "commit", kind: "commit", label: "Commit", gate: "auto" },
@@ -707,7 +791,9 @@ export function resolveEffectiveProjectWorkflow(
   const fallback = localOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : BUILTIN_PR_EARLY_WORKFLOW_ID;
   const base = workflows.find((candidate) => candidate.id === (assignment?.workflowId ?? fallback))
     ?? workflows.find((candidate) => candidate.id === fallback)!;
-  const profileSteps = assignment?.override?.steps.length ? assignment.override.steps : base.steps;
+  const late = !localOnly && base.id === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const profileSteps = assignment?.override?.steps.length ? assignment.override.steps
+    : localOnly && base.id === BUILTIN_PR_LATE_WORKFLOW_ID ? LOCAL_DELIVERY_STEPS : base.steps;
   const ceiling = assignment?.openPrAuthority ?? factoryOpenPrAuthority(profileSteps.find((step) => step.kind === "open_pr"));
   const byDeliveryMode = (input: FactoryWorkflowStep[]) => {
     if (localOnly) {
@@ -718,9 +804,11 @@ export function resolveEffectiveProjectWorkflow(
       }));
       return normalizeWorkflowSteps([requiredSteps[0]!, ...prompts, ...requiredSteps.slice(1)]);
     }
-    return normalizeWorkflowSteps(input.filter((step) => step.kind !== "land_local" && step.kind !== "verify"));
+    return late ? normalizeFactoryPrLateSteps(input)
+      : normalizeWorkflowSteps(input.filter((step) => step.kind !== "land_local"));
   };
-  if (repoWorkflow && repoWorkflow.steps.length > 0) {
+  // A branch's repo file cannot replace the owner's PR Late gates or introduce executable prompts.
+  if (!late && repoWorkflow && repoWorkflow.steps.length > 0) {
     const steps = byDeliveryMode(repoWorkflow.steps).map((step) => {
       if (step.kind !== "open_pr") return step;
       const requested = factoryOpenPrAuthority(step);
@@ -737,7 +825,7 @@ export function resolveEffectiveProjectWorkflow(
     };
   }
   const steps = byDeliveryMode(profileSteps).map((step) => step.kind === "open_pr" && assignment?.openPrAuthority
-    ? withFactoryOpenPrAuthority(step, assignment.openPrAuthority)
+    ? withFactoryOpenPrAuthority(step, late && assignment.openPrAuthority === "auto_draft" ? "ask" : assignment.openPrAuthority)
     : step);
 
   if (assignment?.override && assignment.override.steps.length > 0) {
