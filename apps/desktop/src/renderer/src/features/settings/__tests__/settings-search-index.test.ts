@@ -28,6 +28,8 @@ describe("the Settings search index", () => {
   });
 
   it.each([
+    // A legacy profile notice must not displace the searchable workflow description.
+    { kind: "field", label: "Pull request workflows", section: "git", description: expect.stringMatching(/templates.*merge conflicts.*CI failures/i) },
     // A switch on a connection row, findable only once Linear is connected.
     {
       kind: "field",

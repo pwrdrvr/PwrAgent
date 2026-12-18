@@ -66,20 +66,28 @@ it("finds every indexed setting on the page the index sends it to, or in the bas
   const desktopApi: Partial<DesktopApi> = { factoryRouting: async () => ({ rules: [] }) };
   const missing: Record<string, string[]> = {};
   for (const [key, route] of [...routes].sort(([left], [right]) => (left < right ? -1 : 1))) {
-    const { container, unmount } = render(
+    const screen = (api: Partial<DesktopApi>) => (
       <SettingsScreen
         initialSection={route.section}
         initialSubsection={route.page}
         settings={settingsState()}
-        desktopApi={desktopApi as DesktopApi}
+        desktopApi={api as DesktopApi}
         onOpenWorkflows={() => undefined}
         onClose={() => undefined}
-      />,
+      />
     );
+    const { container, unmount, rerender } = render(screen(desktopApi));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     const names = renderedNames(container.querySelector(".settings-content")!);
+    if (route.section === "saved-prompts") {
+      // Both the legacy Stock prompts and the local Workflow prompts route
+      // share a section anchor. Collect labels from each actual branch.
+      rerender(screen({ ...desktopApi, factoryPrompt: async () => ({ prompts: [], unreadable: 0 }) }));
+      await act(async () => {});
+      for (const label of renderedNames(container.querySelector(".settings-content")!)) names.add(label);
+    }
     const absent = SETTINGS_SEARCH_INDEX
       .filter((entry) => `${entry.section}${entry.page ? `/${entry.page}` : ""}` === key && !names.has(entry.label))
       .map((entry) => entry.label);

@@ -1,12 +1,14 @@
+import type { PromptReceipt } from "@pwragent/shared/prompt-template";
 import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  checkWorkflowTool, workflowCheck, workflowKey, workflowObject,
+  checkWorkflowTool, workflowReference, workflowAnswer, workflowTypedValue, workflowCheck, workflowKey, workflowObject,
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
-import { effectiveSetup } from "@pwragent/shared/workflow-setup";
+import { effectiveSetup, type WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
+import { workflowStepPreview } from "./workflow-step-preview";
 import { decisionSpend } from "./automation-savings-ledger";
 
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
@@ -21,14 +23,33 @@ export type WorkflowRequest = {
   effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
 };
 export type WorkflowStep = {
+  routes?: import("@pwragent/shared/turn-routing").TurnRouteDecision[];
+  prompts?: PromptReceipt[];
   port?: string;
   replayedFrom?: string;
   // Set only when the owner failed to save a reservation before dispatch.
   undispatched?: true;
   recovered?: number;
   inputShape?: string;
+  inputPreview?: string;
+  outputPreview?: string;
+  answerStatus?: "valid" | "invalid";
   outputShape?: string;
-  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor; requested?: WorkflowRequest }[];
+  iteration?: number;
+  journaled?: true;
+  accounting?: {
+    itemIndex?: number;
+    taskId?: string;
+    taskStatus?: WorkflowTaskStatus;
+    replayed?: true;
+    units: number;
+    measuredMicros: number;
+    promptCacheSavedMicros?: number;
+    estimatedMicros: number;
+    tokens: number;
+    turn?: WorkflowActor;
+    requested?: WorkflowRequest;
+  }[];
   seq: number;
   slug: string;
   version: number;
@@ -65,7 +86,8 @@ export type WorkflowRun = {
   id: string;
   actor: WorkflowActor;
   forge?: WorkflowForgeContext;
-  source?: "forge" | "manual" | "schedule" | "turn_completed" | "retry";
+  prKey?: string;
+  source?: "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
   retryFrom?: "entry" | "failed_step";
@@ -73,6 +95,7 @@ export type WorkflowRun = {
   requiresIncident?: boolean;
   revision: number;
   frames: Frame[];
+  iterations?: Record<string, number>;
   status: WorkflowStep["status"];
   count: number;
   micros: number;
@@ -80,13 +103,20 @@ export type WorkflowRun = {
   exit?: string;
   error?: string;
 };
-export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
+export type WorkflowSummary = Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
   & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
-  & { slug: string; version: number; node: string; activeChild?: { slug: string; version: number; node: string } };
+  & { slug: string; version: number; node: string; rootNode?: string; activeChild?: { slug: string; version: number; node: string } };
 
 export class StaleWorkflowCheckpoint extends Error {}
+export class WorkflowTaskCancelled extends Error {}
+export class WorkflowTaskTimeout extends Error {}
+
+export function workflowStepId(step: WorkflowStep, root: string) {
+  return step.slug === root ? step.node : step.slug + "@" + step.version + "/" + step.node;
+}
 
 export interface WorkflowStore {
+  journalComplete?(run: WorkflowRun, step: WorkflowStep, count: number): boolean;
   get(slug: string, version?: number): WorkflowGraph;
   write(value: unknown): string;
   read(key: string): unknown;
@@ -98,17 +128,25 @@ export interface WorkflowStore {
 
 type Admission = (step: WorkflowStep, index: number) => void;
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
-type WorkflowOrigin = { runId: string; slug: string; nodeId: string };
+export type WorkflowOrigin = {
+  runId: string; slug: string; nodeId: string;
+  iteration: number; itemIndex: number; version: number; taskId?: string;
+};
+export type WorkflowAccounting = NonNullable<WorkflowStep["accounting"]>[number];
 export type WorkflowPorts = {
+  // Only an owner with a durable per-item journal may resume an action.
+  journaled?: true;
   completion?: (run: WorkflowRun) => string | undefined;
   // Only the publishing host can attest that a terminal write is in flight.
   publicationStarted?: (node: WorkflowNode) => boolean;
   // A host-managed sequence may substitute one owner turn across many internal steps.
-  accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; estimatedMicros: number; tokens: number };
+  accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; promptCacheSavedMicros?: number; estimatedMicros: number; tokens: number };
   action: (
     node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
-    accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
-    reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
+    accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: WorkflowStep, origin: WorkflowOrigin,
+    reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }) => void,
+    receipt: WorkflowAccounting,
+    reportRoute?: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision, item?: WorkflowStep) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
@@ -161,15 +199,17 @@ function matches(node: Extract<WorkflowNode, { type: "match" }>, actual: unknown
   }
 }
 
-type Result = { port: string; value: unknown };
-type Task = { action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
+// Only an owner can suppress the rest of a classification branch.
+export const suppressedScript = Symbol("suppressed script");
+type Result = { port: string; value: unknown; suppressed?: boolean };
+type Task = { suppressed?: boolean; action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
 function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin): Task {
   if (action.type === "tool") checkWorkflowTool(action.name);
   let micros = 0;
   if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
   if (action.type === "script" && action.inference === "bounded") micros = 100_000;
   if (action.type === "decision") {
-    workflowObject(args, ["decisionId", "name", "input", "inputs", "version"]);
+    workflowObject(args, ["decisionId", "name", "input", "inputs", "version", "definition"]);
     workflowCheck((args.input !== undefined) !== (args.inputs !== undefined), "decision input");
     if (args.inputs !== undefined) workflowCheck(Array.isArray(args.inputs) && args.inputs.length
       && args.inputs.length <= 256, "batch size");
@@ -179,11 +219,18 @@ function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin
 }
 
 async function dispatch(
-  ports: WorkflowPorts, { action, args, micros, origin }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
+  ports: WorkflowPorts, task: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
 ): Promise<Result> {
   signal.throwIfAborted();
+  const { action, args, micros, origin } = task;
   const accounting = step.accounting ??= [];
+  origin.iteration = step.iteration ?? 1;
   const receipt: typeof accounting[number] = { units: 0, measuredMicros: 0, estimatedMicros: micros, tokens: 0 };
+  if (ports.journaled) {
+    receipt.itemIndex = origin.itemIndex;
+    // The reservation is a cap. The script bridge reports actual admission.
+    if (action.type === "script" || action.type === "decision") receipt.estimatedMicros = 0;
+  }
   if (action.type === "script" && action.pin?.revision) receipt.requested = { scriptRevision: action.pin?.revision };
   if (action.type === "agent_turn" && !action.target) {
     const { template, selector, backend, model, reasoningEffort } = action;
@@ -192,7 +239,13 @@ async function dispatch(
   // A timeout can close the step before action() settles. Attach the single
   // receipt at admission and update it in place as actual costs arrive.
   let index: number | undefined;
-  const attach = () => index ??= accounting.push(receipt) - 1;
+  const attach = () => {
+    if (index === undefined) {
+      index = receipt.itemIndex ?? accounting.length;
+      accounting[index] = receipt;
+    }
+    return index;
+  };
   let value: unknown;
   try {
     value = await ports.action(action, args, signal, (turn, effective) => {
@@ -203,9 +256,15 @@ async function dispatch(
     }, step, origin, usage => {
       Object.assign(receipt, usage);
       attach();
+    }, receipt, (decision, item = step) => {
+      if (signal.aborted) return;
+      const route = structuredClone(decision);
+      if (route.trace) route.trace.itemIndex = origin.itemIndex;
+      (item.routes ??= []).push(route);
     });
   } catch (error) {
     // A host may reject an already priced response at its post-call budget gate.
+    if (receipt.taskId || (receipt.replayed && (receipt.measuredMicros || receipt.estimatedMicros || receipt.tokens))) attach();
     const usage = !receipt.turn && ports.accounting?.(action);
     if (usage && (usage.measuredMicros || usage.tokens)) {
       Object.assign(receipt, usage, { units: 0 });
@@ -214,8 +273,36 @@ async function dispatch(
     throw error;
   }
   attach();
+  if (action.type === "script" && value === suppressedScript) {
+    // A prior paid decision in the same script still counts.
+    task.suppressed = !receipt.estimatedMicros && !receipt.tokens && !receipt.measuredMicros;
+    return { port: "ok", value: { skipped: true }, suppressed: true };
+  }
+  if (action.type === "agent_turn" && !receipt.turn && (value as { skipped?: boolean })?.skipped === true) {
+    task.suppressed = true;
+    receipt.estimatedMicros = 0;
+    return { port: "ok", value };
+  }
   if (action.type !== "decision") {
-    receipt.units = 1;
+    // An accepted task may finish with only text and a backend turn ID.
+    // Keep the owner admission identity even across result replay.
+    if (action.type === "agent_turn" && receipt.taskId) {
+      value = { ...workflowObject(value), taskId: receipt.taskId };
+    }
+    if (action.type === "agent_turn" && action.answerSchema) {
+      const envelope = workflowObject(value);
+      if (envelope.skipped === true && Object.keys(envelope).length === 1) return { port: "ok", value };
+      try {
+        value = workflowAnswer(envelope, action.answerSchema);
+        step.answerStatus ??= "valid";
+      } catch (error) {
+        step.answerStatus = "invalid";
+        throw error;
+      }
+    }
+    // Returning a handle is not a successful substitution. The journal
+    // credits this exact admission when the worker actually succeeds.
+    receipt.units = action.type === "agent_turn" && action.waitForCompletion === false ? 0 : 1;
     if (ports.accounting) Object.assign(receipt, ports.accounting(action));
     return { port: "ok", value };
   }
@@ -233,7 +320,7 @@ async function dispatch(
 
 async function join(
   ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, step: WorkflowStep,
-  admitted: Admission,
+  admitted: Admission, replay: boolean,
 ) {
   let cursor = 0;
   let failed = false;
@@ -243,11 +330,12 @@ async function join(
       signal.throwIfAborted();
       // A worker may resume in a microtask before the deadline timer fires.
       // Expiry stops the entire join, including in collect mode.
-      if (ports.now() >= step.deadline) throw new Error("timeout");
+      if (!replay && ports.now() >= step.deadline) throw new Error("timeout");
       const index = cursor++;
       try {
         results[index] = await dispatch(ports, tasks[index]!, signal, step, admitted);
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkflowTaskTimeout || error instanceof WorkflowTaskCancelled) throw error;
         failed = true;
         results[index] = { failed: true };
       }
@@ -265,8 +353,9 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { slug, version } = run.frames[0]!;
   const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
-    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
+    prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
     failedStepRetry: run.failedStepRetry, node: leaf.node,
+    ...(run.frames.length > 1 && { rootNode: run.frames[0]!.node }),
     activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
 }
 
@@ -274,6 +363,7 @@ export class WorkflowEngine {
   private readonly graphs = new Map<string, {
     graph: WorkflowGraph;
     requiresIncident: boolean;
+    aliases: Map<string, string>;
     nodes: Map<string, WorkflowNode>;
     edges: Map<string, WorkflowGraph["edges"][number]>;
   }>();
@@ -285,7 +375,7 @@ export class WorkflowEngine {
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
   create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
-    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
+    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "prKey" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
       id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",
@@ -320,6 +410,7 @@ export class WorkflowEngine {
       ...source, id: randomUUID(), revision: 0, actor, source: "retry", retryOf: source.id, retryFrom: from,
       status: "running", error: undefined, exit: undefined, completion: undefined, failedStepRetry: undefined,
     };
+    if (source.iterations) run.iterations = from === "entry" ? {} : { ...source.iterations };
     if (from === "entry") {
       const root = source.frames[0]!;
       run.frames = [frame(this.index(root).graph, workflowObject(this.store.read(root.input)), this.store, root.setup)];
@@ -372,6 +463,7 @@ export class WorkflowEngine {
         return action.type === "tool" && (action.name.startsWith("merge_conflict_") || action.name === "merge_pull_request");
       });
       this.graphs.set(key, {
+        aliases: new Map(graph.nodes.flatMap(n => n.alias ? [[n.alias, n.id] as const] : [])),
         graph, requiresIncident, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
         edges: new Map(graph.edges.map((edge) => [edge.from + ":" + edge.port, edge])),
       });
@@ -404,22 +496,39 @@ export class WorkflowEngine {
       const [scope, ...rest] = path.split(".");
       if (scope === "setup") return lookup(f.setup, rest);
       if (scope === "item") return lookup(item, rest);
-      const key = scope === "input" ? f.input : scope === "nodes" ? f.outputs[workflowKey(rest.shift())] : undefined;
+      const source = scope === "aliases" ? this.index(f).aliases.get(workflowKey(rest.shift()))
+        : scope === "nodes" ? workflowKey(rest.shift()) : undefined;
+      const key = scope === "input" ? f.input : source && Object.hasOwn(f.outputs, source) ? f.outputs[source] : undefined;
       workflowCheck(typeof key === "string", "reference");
       if (!cache.has(key)) cache.set(key, this.store.read(key));
       return lookup(cache.get(key), rest);
     };
     function bind(value: unknown, item?: unknown): unknown {
-      if (typeof value === "string" && value.startsWith("$")) return resolve(value.slice(1), item);
+      if (typeof value === "string" && value.startsWith("$")) {
+        const ref = workflowReference(value);
+        const resolved = resolve(ref.path, item);
+        return ref.type ? workflowTypedValue(resolved, ref.type) : resolved;
+      }
       if (Array.isArray(value)) return value.map((v) => bind(v, item));
       if (value && typeof value === "object") {
         return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, bind(v, item)]));
       }
       return value;
     }
-    const origin = { runId: run.id, slug: run.frames[0]!.slug, nodeId: node.id };
-    const build = (action: WorkflowAction, item?: unknown) =>
-      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), origin);
+    const origin = { runId: run.id, slug: run.frames[0]!.slug, nodeId: node.id, version: f.version, iteration: 1 };
+    const build = (action: WorkflowAction, item?: unknown) => {
+      if (action.type === "agent_turn" && action.setupBindings) {
+        const { template, selector } = action.setupBindings;
+        const field = (key: string) => {
+          const value = resolve("setup." + key);
+          workflowCheck(typeof value === "string", "missing setup binding");
+          return value;
+        };
+        if (template && action.template !== undefined) action = { ...action, template: field(template) };
+        if (selector && !action.target && !action.selection) action = { ...action, selector: field(selector) };
+      }
+      return task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), { ...origin, itemIndex: tasks.length });
+    };
     const tasks: Task[] = [];
     switch (node.type) {
       case "foreach": {
@@ -435,19 +544,20 @@ export class WorkflowEngine {
   }
 
   private async execute(
-    f: Frame, node: WorkflowNode, prepared: ReturnType<WorkflowEngine["prepare"]>, signal: AbortSignal, admitted: Admission,
+    f: Frame, node: WorkflowNode, prepared: ReturnType<WorkflowEngine["prepare"]>, signal: AbortSignal, admitted: Admission, replay: boolean,
   ): Promise<Result> {
     const { tasks, resolve, bind } = prepared;
     switch (node.type) {
       case "match": {
         const actual = resolve(node.path);
+        f.step!.inputPreview = workflowStepPreview(actual);
         // Only expose public scalar setup in a predicate receipt. Event
         // payloads, model answers and free text stay out of SQLite.
         f.step!.inputShape = node.path.startsWith("setup.") && (typeof actual === "number" || typeof actual === "boolean")
           ? node.path + " = " + actual : shape(actual);
         return { port: String(matches(node, actual)), value: null };
       }
-      case "foreach": return join(this.ports, node, tasks, signal, f.step!, admitted);
+      case "foreach": return join(this.ports, node, tasks, signal, f.step!, admitted, replay);
       case "wait":
         if (node.when === "timer") {
           const remaining = f.step!.started + node.delayMs! - this.ports.now();
@@ -497,9 +607,11 @@ export class WorkflowEngine {
     for (;;) {
       const f = run.frames.at(-1)!;
       const step = f.step!;
-      const edge = this.index(f).edges.get(f.node + ":" + result.port);
+      const edge = result.suppressed ? { exit: "skipped", to: undefined }
+        : this.index(f).edges.get(f.node + ":" + result.port);
       workflowCheck(edge, "unwired result");
       step.port = result.port;
+      step.outputPreview = workflowStepPreview(result.value);
       step.outputShape = result.value === null ? "port " + result.port : shape(result.value);
       if (edge.to) {
         f.outputs = { ...f.outputs, [f.node]: this.store.write(result.value ?? null) };
@@ -549,7 +661,8 @@ export class WorkflowEngine {
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
         const undispatched = !f.step || f.step.undispatched;
-        if (!undispatched && node.type !== "approval" && node.type !== "wait" && node.type !== "match" && !beforeChild) {
+        if (!undispatched && node.type !== "approval" && node.type !== "wait" && node.type !== "match" && !beforeChild
+          && !(this.ports.journaled && f.step?.journaled && !run.requiresIncident)) {
           throw new Error("interrupted");
         }
         const prepared = this.prepare(f, node, run);
@@ -570,9 +683,21 @@ export class WorkflowEngine {
             seq: run.count, slug: graph.slug, version: graph.version, node: f.node, started,
             deadline: Math.min(started + node.timeoutMs, run.frames.at(-2)?.step?.deadline ?? Infinity),
             status: run.status, micros,
+            inputPreview: prepared.tasks.length
+              ? workflowStepPreview(prepared.tasks.length === 1 ? prepared.tasks[0]!.args : prepared.tasks.slice(0, 5).map(t => t.args))
+              : undefined,
             inputShape: prepared.tasks.length === 1 ? shape(prepared.tasks[0]!.args)
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
+          // Incident fencing above still forbids automatic replay. A delegated
+          // action needs a handle and supervision even inside such a graph.
+          if (this.ports.journaled && prepared.tasks.length
+            && (!run.requiresIncident || prepared.tasks[0]?.action.type === "agent_turn")) {
+            const visits = run.iterations ??= {};
+            const key = JSON.stringify([graph.slug, graph.version, f.node]);
+            f.step.iteration = visits[key] = (visits[key] ?? 0) + 1;
+            f.step.journaled = true;
+          }
         }
         // A retried action must durably clear this proof before it can run.
         // On a storage failure only a known new reservation may retain it.
@@ -584,7 +709,11 @@ export class WorkflowEngine {
           throw error;
         }
         const remaining = f.step.deadline - this.ports.now();
-        if (remaining <= 0) throw new Error("timeout");
+        // The deadline bounds execution, not recovery of an already recorded
+        // outcome. An incomplete batch never gets this exemption.
+        const replay = !undispatched && !!f.step.journaled && !!this.ports.journaled
+          && !!this.store.journalComplete?.(run, f.step, prepared.tasks.length);
+        if (!replay && remaining <= 0) throw new Error("timeout");
         if (node.type === "sub_workflow") {
           // Dreaming owns a profile-wide admission and budget at its root.
           if (node.slug === "dreaming") throw new Error("Dreaming requires a direct trigger");
@@ -595,8 +724,8 @@ export class WorkflowEngine {
         const local = new AbortController();
         const combined = AbortSignal.any([signal, local.signal]);
         try {
-          const execution = this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index));
-          const result = await Promise.race([
+          const execution = this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index), replay);
+          const result = replay ? await execution : await Promise.race([
             execution,
             this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
           ]).catch((error: unknown) => {
@@ -607,7 +736,14 @@ export class WorkflowEngine {
           });
           if (!this.ports.publicationStarted?.(node)) {
             signal.throwIfAborted();
-            if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+            if (!replay && this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          }
+          // A suppressed turn is not a spend. Return only its own reservation.
+          for (const task of prepared.tasks) {
+            if (!task.suppressed) continue;
+            for (const frame of run.frames) frame.micros -= task.micros;
+            run.micros -= task.micros;
+            f.step.micros -= task.micros;
           }
           run.status = "running";
           this.finish(run, result);
@@ -624,10 +760,10 @@ export class WorkflowEngine {
       if (error instanceof StaleWorkflowCheckpoint) throw error;
       if (signal.reason === "shutdown") return workflowSummary(run);
       const message = error instanceof Error ? error.message : "";
-      run.status = signal.aborted ? "cancelled" : "failed";
+      run.status = signal.aborted || error instanceof WorkflowTaskCancelled ? "cancelled" : "failed";
       delete run.exit;
-      run.error = ["maxIterations", "maxStepsPerRun", "maxCostUsd", "recursion", "timeout", "interrupted"].includes(message)
-        ? message : "step_failed";
+      const known = ["maxIterations", "maxStepsPerRun", "maxCostUsd", "recursion", "timeout", "interrupted"];
+      run.error = error instanceof WorkflowTaskCancelled ? "cancelled" : known.includes(message) ? message : "step_failed";
       if (run.status === "failed" && run.frames.at(-1)?.step && this.retryPolicy(run).step) run.failedStepRetry = true;
       this.store.save(run);
     }

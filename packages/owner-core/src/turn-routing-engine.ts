@@ -18,6 +18,7 @@ export interface TurnRoutingStorage {
   /** Compare the revision in the write transaction. Zero means create only. */
   upsert(rule: TurnRoutingRule, expectedVersion?: number): StoredTurnRoutingRule;
   delete(id: string, expectedVersion?: number): boolean;
+  recentSelections?(): import("@pwragent/shared/turn-routing").FactoryRouteReceipt[];
   record(decision: TurnRouteDecision, threadId: string): void;
   recordDownshift?(rule: string, turn: { backend: string; threadId: string; turnId: string }): void;
 }
@@ -34,6 +35,7 @@ export type RoutingCapabilities = BackendLaunchpadOptions & {
   eligibleKeyIds?: ReadonlySet<string>;
   allowBackendChange?: boolean;
   fastAllowed?: boolean;
+  requireOfferedModel?: boolean;
 };
 
 const effortOrder = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -162,7 +164,7 @@ export function resolveTurnRoute(
   if (prompt && (original.serviceTier || matched.some(r => r.set.serviceTier))) {
     return reject("Script prompts cannot select a service tier.");
   }
-  if (!matched.length && !(prompt && context.selector)) return result;
+  if (!caps.requireOfferedModel && !matched.length && !(prompt && context.selector)) return result;
   if (!matched.every(checkRouteScope)) return reject("Project rules can only lower effort.");
   const effortWinner = matched.find((rule) => rule.set.reasoningEffort);
   if (effortWinner?.match.projectKey) {

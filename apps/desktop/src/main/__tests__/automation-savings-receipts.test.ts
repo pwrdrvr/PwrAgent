@@ -1,6 +1,7 @@
 import path from "node:path";
 import { savingsWorker } from "./helpers/savings-worker";
 import { readAutomationSavings } from "../automation-savings/summary";
+import { savingsPresets } from "@pwragent/shared/automation-savings";
 import { expect, it, vi } from "vitest";
 import { WorkflowEngine, type WorkflowPorts } from "@pwragent/owner-core/workflow-graph-engine";
 import { isRoutingDownshift } from "@pwragent/owner-core/turn-routing-engine";
@@ -9,7 +10,7 @@ import { AutomationSavingsStore, savingsSignalsSql } from "@pwragent/sqlite-stor
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
-import { buildLiveThreadUsageLine, buildTaskMonitorUsageLine } from "../app-server/thread-usage-math";
+import { buildLiveThreadUsageLine, buildTaskMonitorUsageLine, buildTaskMonitorUsageSnapshot } from "../app-server/thread-usage-math";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -63,6 +64,50 @@ it("uses the completed live ledger even with pending status", () => fixture(asyn
   expect(ledger.read(0, now, 1)[0]).toMatchObject({ units: 1, measuredMicros: cost });
 }));
 
+it.each(["live", "monitor", "snapshot"])("distinguishes absent and zero cache reads on a priced %s line", kind =>
+  fixture(async db => {
+    const ledger = new AutomationSavingsStore(db);
+    const usage = new SqliteOverlayStore(db);
+    for (const cachedInputTokens of [undefined, 0, 100]) {
+      const id = kind + String(cachedInputTokens);
+      const turn = { ...target, turnId: id };
+      ledger.record("workflow:" + id + ":1:0", { at: now, kind: "workflow", slug: "ci", runId: id,
+        measuredMicros: 0, estimatedMicros: 10000, units: 1 }, turn);
+      const tokenUsage = { inputTokens: 5000, cachedInputTokens, outputTokens: 100 };
+      const model = "gpt-5.4";
+      const line = kind === "live"
+        ? buildLiveThreadUsageLine({ ...turn, createdAt: now - 1000, model, tokenUsage })!
+        : buildTaskMonitorUsageLine({ backend: actor.backend, monitorId: id, source: "monitor",
+          monitorThreadId: turn.threadId, monitorTurnId: id, parentThreadId: actor.threadId, model,
+          usage: kind === "snapshot" ? buildTaskMonitorUsageSnapshot({ model, tokenUsage })! : { tokenUsage } });
+      await usage.upsertThreadUsageLine({ line });
+      if (kind === "live") await usage.completeThreadUsageTurn({ ...turn, completedAt: now });
+      const receipt = ledger.workflowReceipts(id)[0]!;
+      expect(receipt.measuredMicros).toBeGreaterThan(0);
+      expect(receipt.estimatedMicros).toBe(0);
+      expect(receipt.promptCacheSavedMicros).toBe(cachedInputTokens === undefined ? undefined : cachedInputTokens ? 225 : 0);
+      expect(ledger.read(0, now, 8).find(row => row.runId === id)?.promptCacheSavedMicros).toBe(receipt.promptCacheSavedMicros);
+    }
+  }));
+
+it("replaces the admission estimate with the completed turn and its recorded cache rate", () => fixture(async (db) => {
+  const ledger = new AutomationSavingsStore(db);
+  ledger.record("workflow:cache:1:0", { at: now, kind: "workflow", slug: "ci", runId: "cache",
+    measuredMicros: 0, estimatedMicros: 200000, units: 1 }, target);
+  expect(ledger.workflowReceipts("cache")[0]?.promptCacheSavedMicros).toBeUndefined();
+  const usage = new SqliteOverlayStore(db);
+  const line = buildLiveThreadUsageLine({
+    ...target, createdAt: now - 1000, model: "gpt-5.4", tokenUsage: { inputTokens: 5000, cachedInputTokens: 2000, outputTokens: 100 },
+  })!;
+  await usage.upsertThreadUsageLine({ line });
+  expect(await usage.completeThreadUsageTurn({ ...target, completedAt: now })).toBe(true);
+  const discount = Math.round(line.uncachedInputCostMicros * 2 / 3) - line.cachedInputCostMicros;
+  expect(discount).toBeGreaterThan(0);
+  expect(ledger.workflowReceipts("cache")).toEqual([expect.objectContaining({
+    measuredMicros: line.totalCostMicros, estimatedMicros: 0, promptCacheSavedMicros: discount,
+  })]);
+}));
+
 it.each(["failed", "timed_out"] as const)("keeps paid decisions for a %s script", (status) => fixture(async (db) => {
   const ledger = new AutomationSavingsStore(db);
   const scripts = new ScriptStore(db);
@@ -93,6 +138,39 @@ it("charges the finalized helper line for a managed review exactly once", () => 
   ]);
 }));
 
+it("keeps cache reads, priced spend and unpriced reservations separate across every baseline and ledger view", () =>
+  fixture(async (db, store) => {
+    const worker = await savingsWorker(path.dirname(db.raw.name));
+    try {
+      const batch = { ...graph, nodes: [{ id: "review", type: "decision" as const, timeoutMs: 30000, path: "state",
+        ports: ["completed", "stopped"], args: { name: "check", inputs: [1, 2] } }],
+        edges: ["completed", "stopped"].map(port => ({ from: "review", port, exit: "done" })) };
+      store.publish(batch);
+      const owner = engine(store, async () => ({ state: "completed", succeeded: 2,
+        usage: { priceStatus: "partial", estimatedCostUsd: 0.000123, pricedItems: 1, unpricedItems: 1,
+          promptCacheSavedMicros: 90, inputTokens: 2130 } }));
+      const run = owner.create(batch, {}, actor);
+      await owner.drive(run);
+      expect(run.status).toBe("succeeded");
+      const ledger = store.savings();
+      const expected = { measuredMicros: 123, estimatedMicros: 1000, promptCacheSavedMicros: 90 };
+      expect(ledger.read(0, Date.now(), 2)).toEqual([expect.objectContaining(expected)]);
+      const estimates = [];
+      for (const baseline of savingsPresets) {
+        const { steps, spend } = store.runs(actor, run.id, undefined, baseline);
+        expect(steps?.[0]?.accounting).toEqual([expect.objectContaining(expected)]);
+        expect(spend).toMatchObject({ measured: 123, estimated: 1000, promptCacheSavedMicros: 90, baseline });
+        const summary = await readAutomationSavings({ baseline, days: 7 }, ledger);
+        expect(summary).toMatchObject({ measuredUsd: 0.000123, estimatedUsd: 0.001, promptCacheSavedUsd: 0.00009 });
+        expect(summary.savedUsd.p50).toEqual(spend!.saved / 1e6);
+        estimates.push(spend!.saved);
+      }
+      expect(estimates).toEqual([200000, 1000000, 2000000, 6000000].map(gross => gross - 1123));
+    } finally {
+      worker.mockRestore();
+    }
+  }));
+
 it("charges partial batches, credits only valid successful outcomes and keeps missing price reservations", () =>
   fixture(async (_db, store) => {
     const batch = { ...graph, nodes: [{ id: "review", type: "decision" as const, timeoutMs: 30000, path: "state",
@@ -105,6 +183,7 @@ it("charges partial batches, credits only valid successful outcomes and keeps mi
       const run = owner.create(batch, {}, actor);
       await owner.drive(run);
       expect(run.status).toBe(state === "unknown" ? "failed" : "succeeded");
+      expect(store.savings().workflowReceipts(run.id)[0]?.promptCacheSavedMicros).toBeUndefined();
       expect.soft(store.savings().read(0, Date.now(), 10).find((row) => row.runId === run.id)).toMatchObject({
         units: state === "unknown" ? 0 : 2, measuredMicros: 123, estimatedMicros: 1000,
       });
@@ -113,6 +192,7 @@ it("charges partial batches, credits only valid successful outcomes and keeps mi
       usage: { priceStatus: "unavailable", estimatedCostUsd: 0, unpricedItems: 2, pricedItems: 0 } }));
     const run = owner.create(batch, {}, actor);
     await owner.drive(run);
+    expect(store.savings().workflowReceipts(run.id)[0]?.promptCacheSavedMicros).toBeUndefined();
     expect(store.savings().read(0, Date.now(), 10).find((row) => row.runId === run.id)).toMatchObject({
       units: 2, measuredMicros: 0, estimatedMicros: 2000,
     });

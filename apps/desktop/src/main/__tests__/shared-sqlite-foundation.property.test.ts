@@ -71,7 +71,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // transcript accounting indexes, pending ACP compaction storage, Factory
   // workflow tables (review coverage verdicts too), the active merge-hold
   // lookup, active notice protection, Factory owner device name, turn routing,
-  // workflow setup and bindings, automation savings, Dreaming correction indexes,
+  // workflow setup, bindings, event rules and action journal, cache-read
+  // reporting, automation savings, Dreaming correction indexes,
   // the callback handle lookup index, and the PWF3 command log.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
@@ -118,6 +119,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "workflow_graph_versions"
     && row.tbl_name !== "workflow_graph_runs"
     && row.tbl_name !== "workflow_graph_steps"
+    && row.tbl_name !== "workflow_action_journal"
+    && row.tbl_name !== "workflow_event_rules"
+    && row.tbl_name !== "workflow_event_claims"
     && row.tbl_name !== "workflow_setup_history"
     && row.tbl_name !== "workflow_bindings"
     && row.tbl_name !== "workflow_forge_bindings"
@@ -188,7 +192,11 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
       case "remote_thread_pins":
         return { ...row, sql: row.sql?.replace(", mount_token BLOB NOT NULL DEFAULT X''", "") };
       case "thread_usage_lines":
-        return { ...row, sql: row.sql?.replace(/^ {2}request_pricing +TEXT,\n/m, "") };
+        return {
+          ...row,
+          sql: row.sql?.replace(/^ {2}request_pricing +TEXT,\n/m, "")
+            .replace(/^ {2}cache_reads_reported +INTEGER,\n/m, ""),
+        };
       case "thread_usage_turns":
         return { ...row, sql: row.sql?.replace(/^ {2}acp_compaction_before_tokens INTEGER,\n/m, "") };
       case "thread_pricing_summaries":

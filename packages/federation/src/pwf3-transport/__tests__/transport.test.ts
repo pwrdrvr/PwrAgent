@@ -20,7 +20,7 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, features = 3n,
-  thread?: { profile: boolean; handleThread?: Options["handle"] }) {
+  threadProfile = false) {
   const pin = { ...viewer, scopes, revoked: false };
   const close = vi.fn();
   const pause = vi.fn();
@@ -36,9 +36,9 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
     } };
   }
   const shared = { features: features | 256n, receiveScopes: 8191n, scopes: 8191n, profiles: new Map([[1, 2], [10, 1], [11, 1]]), now: () => time, handle };
-  if (thread?.profile) shared.profiles.set(2, 1);
+  if (threadProfile) shared.profiles.set(2, 1);
   const server: Session = new Session(port(() => client), {
-    ...shared, identity: host, pins: () => [pin], handleThread: thread?.handleThread,
+    ...shared, identity: host, pins: () => [pin],
   });
   const client: Session = new Session(port(() => server), {
     ...shared, features: 261n, profiles: new Map(shared.profiles).set(1, 1), identity: viewer, pins: () => [host],
@@ -185,34 +185,20 @@ it("denies unregistered methods before application dispatch", async () => {
   expect(handle).toHaveBeenCalledWith(expect.objectContaining({ frameType: 3 }), expect.anything(), p.client);
 });
 
-it.each(["thread.reply", "thread.receipt"])("requires an explicit local handler, profile and all grants for %s", async method => {
-  for (const { scopes, profile, installed } of [
-    { scopes: 8191n, profile: true, installed: false }, // Full-trust desktop.
-    { scopes: 7n, profile: false, installed: true },
-    ...[3n, 5n, 6n, 7n].map(scopes => ({ scopes, profile: true, installed: true })),
-  ]) {
-    const owner = vi.fn(async () => {});
-    const generic = vi.fn<Options["handle"]>(async () => {});
-    const p = pair(generic, scopes, 3n, { profile, handleThread: installed ? owner : undefined });
+it.each(["thread.readPage", "thread.reply", "thread.receipt"])("rejects removed device RPC %s even with full grants", async method => {
+  const generic = vi.fn<Options["handle"]>(async () => {});
+  const p = pair(generic, 8191n, 3n, true);
+  await p.drain();
+  for (const route of [undefined, { destination: "remote", path: ["viewer"], effectiveScopeMask: 7n }]) {
+    generic.mockClear();
+    p.client.request(route ? 2 : 1, method, 500, new Map(), new AbortController().signal, route);
     await p.drain();
-    // Bypass the caller's grant check to test the receiving session.
-    p.client.send({ lane: 2, frameType: 1, streamId: 1, flags: 0, payload: fields(method, 500, new Map()) });
-    await p.drain();
-    const permitted = installed && profile && scopes === 7n;
-    expect(owner).toHaveBeenCalledTimes(permitted ? 1 : 0);
-    expect(generic).not.toHaveBeenCalled();
-    expect(p.close).not.toHaveBeenCalled();
-
-    // Even a permitted local call cannot use this owner as a relay.
-    p.client.request(2, method, 500, new Map(), new AbortController().signal,
-      { destination: "remote", path: ["viewer"], effectiveScopeMask: 7n });
-    await p.drain();
-    expect(owner).toHaveBeenCalledTimes(permitted ? 1 : 0);
     expect(generic).toHaveBeenCalledOnce();
     expect(generic).toHaveBeenCalledWith(expect.objectContaining({ frameType: 3 }), expect.anything(), p.client);
-    p.client.close();
-    p.server.close();
+    expect(p.close).not.toHaveBeenCalled();
   }
+  p.client.close();
+  p.server.close();
 });
 
 async function renew(keep: bigint) {

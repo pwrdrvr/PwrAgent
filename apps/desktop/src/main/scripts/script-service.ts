@@ -1,5 +1,7 @@
-import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
-import { checkWorkflowTool } from "@pwragent/shared/workflow-graph";
+import { parseFactorySelection, parseTurnRouteContext, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
+import { checkWorkflowTool, type WorkflowNode } from "@pwragent/shared/workflow-graph";
+import type { WorkflowConnector } from "@pwragent/shared/workflow-setup";
+import { pinnedConnectors } from "./script-connectors";
 import { randomUUID } from "node:crypto";
 import {
   defineScript, ScriptRegistry, scriptObject, scriptSlug, type SelectedScript,
@@ -7,7 +9,7 @@ import {
 import { scriptScope, type ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import type { AutomationRecord } from "@pwragent/owner-core/automation-storage";
 import type { AutomationAgentAssignment, AutomationScriptBinding } from "@pwragent/shared/contracts/automations";
-import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt } from "@pwragent/shared/scripts";
+import type { ScriptData, ScriptDefinition, ScriptPin, ScriptPrompt, ScriptRunRecord } from "@pwragent/shared/scripts";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { hasAcpStructuredHelper } from "../app-server/acp-structured-generation";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
@@ -23,7 +25,7 @@ import { getScriptStorage } from "../storage/desktop-script-storage";
 import { ScriptFileStore } from "./script-file-store";
 import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
-import { CiReadCache } from "./ci-read-cache";
+import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
 import { memoryConsolidate } from "./memory-consolidation-scripts";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
@@ -42,6 +44,10 @@ type ForgeContext = {
 
 export const forgeReads: ReadonlySet<string> = new Set([...FORGE_PR_READ_OPERATIONS, ...FORGE_READ_OPERATIONS]);
 
+function selectsRevision(args: ScriptData) {
+  return args.revision !== undefined || args.version !== undefined;
+}
+
 function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller {
   function mock(stubs: unknown, name: string) {
     const values = scriptObject(stubs ?? {});
@@ -53,7 +59,9 @@ function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller
     decisionsAvailable: () => args.mockDecisions !== undefined,
     select: async () => mock(args.mockTools, "routing_rule_test"),
     tool: async (name, params) => {
-      if (!scriptDeclared(script.manifest.capabilities, name, params)) throw new ScriptToolError("CAPABILITY_DENIED");
+      if (!scriptDeclared(script.manifest.capabilities, name, params, selectsRevision(args))) {
+        throw new ScriptToolError("CAPABILITY_DENIED");
+      }
       return mock(args.mockTools, name);
     },
     decision: async (spec) => mock(args.mockDecisions, String(spec.decisionId ?? "classify")),
@@ -120,16 +128,28 @@ export class ScriptService {
       }
       case "script_run":
         return this.execute(this.registry.get(args.slug, root, args, access, true), project, context,
-          scriptObject(args.input ?? {}), context.signal);
+          scriptObject(args.input ?? {}), context.signal, { pinned: selectsRevision(args) });
       default:
         return manageScript(this.registry, operation, args, root, access);
     }
   };
 
+  async connectors(actor: Actor, nodes: WorkflowNode[], selection: () => Promise<string[]>): Promise<WorkflowConnector[]> {
+    if (!nodes.length) return [];
+    const location = await this.location(actor, "script_get").catch(() => undefined);
+    return pinnedConnectors(nodes, (slug, pin) => {
+      if (!location) return undefined;
+      return this.registry.get(slug, location.root, pin, location.access, true).manifest;
+    }, selection, () => this.host.assignedAgents?.store.tools(actor));
+  }
+
   async workflow(
     actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin,
-    reportSpend?: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
+    reportSpend?: ScriptCaller["reportSpend"],
     forge?: ForgeContext,
+    reportPrompt?: (receipt: import("@pwragent/shared/prompt-template").PromptReceipt) => void,
+    reportRoute?: (decision: TurnRouteDecision) => void,
+    capabilityFree = false,
   ) {
     const location = await this.location(actor);
     signal.throwIfAborted();
@@ -146,6 +166,8 @@ export class ScriptService {
     const root = forge ? location.roots.find(path => path === project) : location.root;
     const script = this.registry.get(slug, root, pin, location.access, true);
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
+    if (capabilityFree && (!pin?.revision || Object.values(script.manifest.capabilities).some(value =>
+      Array.isArray(value) ? value.length : !!value))) throw new Error("Message scripts must have no capabilities");
     tools?.forEach(checkWorkflowTool);
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
     // Carry the owner-observed digest through copies and retries independently
@@ -153,11 +175,16 @@ export class ScriptService {
     if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
       input = { ...input, feedbackRevision: forge.feedbackRevision };
     }
-    const result = await this.execute(script, project, actor, input, signal, { workflow: true, forge, reportSpend });
+    const execute = () => this.execute(script, project, actor, input, signal, { workflow: true, pinned: !!pin?.revision, forge, reportSpend, reportRoute });
+    const result = script.scope === "builtin" && slug === "pr-ci-classify"
+      ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute, input)
+      : await execute();
+    result.prompts?.forEach(receipt => reportPrompt?.(receipt));
     if (!result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
     }
     if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
+    if (!reportPrompt && result.prompts?.some(p => p.skipped)) throw new Error("Missing required script evidence");
     return result.result;
   }
 
@@ -175,22 +202,32 @@ export class ScriptService {
     if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     // Keep the published manifest intact for revision quarantine.
     return this.execute(script, project, record, scriptObject(record.scriptInput ?? {}),
-      signal, { profile: record.executionProfile, runTimeoutMs: record.runTimeoutMs });
+      signal, { profile: record.executionProfile, runTimeoutMs: record.runTimeoutMs, pinned: true });
   }
 
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs, reportSpend }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend, reportRoute, pinned, parentRunId, nestedBudget = { remaining: 8 } }: {
+      reportRoute?: (decision: TurnRouteDecision) => void;
+      pinned?: boolean;
+      parentRunId?: string;
+      nestedBudget?: { remaining: number };
       reportSpend?: ScriptCaller["reportSpend"];
       profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
     } = {},
-  ) {
+  ): Promise<ScriptRunRecord> {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     // Derive identity and provenance on the owner. Script input can name a
     // selector, never impersonate the operator, a project or a transport.
     const provenance = workflow ? "workflow" : actor.turnId
       ? this.host.currentTurnInputSource?.(context) ?? "unknown" : "automation";
+    const routes: TurnRouteDecision[] = [];
+    const report = (decision: TurnRouteDecision) => {
+      if (signal?.aborted) return;
+      routes.push(structuredClone(decision));
+      reportRoute?.(decision);
+    };
     const route = (spec: ScriptData, stepKind: "prompt" | "handoff") => {
       const fallback = stepKind === "handoff" || hasAcpStructuredHelper(actor.backend) ? actor.backend : "codex";
       return parseTurnRouteContext(Object.fromEntries(Object.entries({
@@ -203,7 +240,13 @@ export class ScriptService {
     };
     const select = async (spec: ScriptData, stepKind: "prompt" | "handoff") => {
       const request = route(spec, stepKind);
-      const decision = await this.host.turnRouting?.test(request, undefined, true);
+      const routing = this.host.turnRouting;
+      if (spec.selection !== undefined && !routing) throw Error("Script routing unavailable");
+      const selection = spec.selection === undefined
+        ? routing?.groupSelection?.(request) : parseFactorySelection(spec.selection, spec);
+      const decision = selection
+        ? await routing!.admitSelection({ context: request, selection, report }, actor.threadId)
+        : await routing?.test(request, undefined, true);
       if (decision?.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
       const { backend, model, reasoningEffort, serviceTier, apiKeyId, authProfileId } = decision?.effective ?? request;
       if (apiKeyId || authProfileId || (stepKind === "prompt" && serviceTier)) {
@@ -215,26 +258,73 @@ export class ScriptService {
       return { backend, model, reasoningEffort, serviceTier };
     };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
-      if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {
-        const { selector, role, ...task } = args;
-        const selected = await select({ ...task, selector, role }, "handoff");
-        args = { ...task, ...Object.fromEntries(Object.entries(selected).filter(([, value]) => value !== undefined)) };
+      if (name === "call_mcp_tool" && ((workflow && !pinned)
+        || !scriptDeclared(script.manifest.capabilities, name, args, pinned))) {
+        throw new ScriptToolError("CAPABILITY_DENIED");
+      }
+      let handoff;
+      if (name === "handoff_task" || name === "workflow_task_start") {
+        if (args.selection !== undefined) {
+          parseFactorySelection(args.selection, args);
+          handoff = route(args, "handoff");
+        } else if (args.selector !== undefined || args.role !== undefined) {
+          const { selector, role, ...task } = args;
+          const request = route(args, "handoff");
+          const profile = this.host.turnRouting?.groupSelection?.(request);
+          if (profile) {
+            // Keep the original predicates in owner context. Do not flatten
+            // a live group into an explicit override from an earlier preview.
+            handoff = request;
+            for (const key of ["backend", "model", "reasoningEffort", "serviceTier"]) delete task[key];
+            args = { ...task, selection: parseFactorySelection(profile, task) };
+          } else {
+            const selected = await select({ ...task, selector, role }, "handoff");
+            args = { ...task, ...Object.fromEntries(Object.entries(selected).filter(([, value]) => value !== undefined)) };
+          }
+        }
       }
       if (forge && forgeReads.has(name)) args = { ...args, repository: forge.repository };
       abort.throwIfAborted();
       // SelectedScript is a verified wrapper, not the original built-in object.
       const readThrough = script.scope === "builtin" && script.manifest.slug === "pr-ci-evidence"
-        ? this.ciHistory.reader(name, args) : undefined;
+        ? this.ciHistory.reader(name, args, JSON.stringify([project, actor.backend, actor.threadId])) : undefined;
       return this.host.callScriptTool(context, name, args, abort, {
         capabilities: script.manifest.capabilities, profile, readThrough,
+        ...(args.selection !== undefined ? { scriptRouting: {
+          context: handoff, provenance, projectKey: project.startsWith("[") ? undefined : "directory:" + project, report,
+        } } : {}),
         scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
       });
     };
+    const merge = script.scope === "builtin" && script.manifest.slug === "pr-ci-classify" ? mergeCiVerdict : undefined;
     // Return the verified revision even when the memory plan must stay out of script history.
     const store = script.source === memoryConsolidate.source && script.manifest.slug === memoryConsolidate.manifest.slug
-      ? undefined : scriptRunStore(this.registry.store, script.manifest, script.revision);
+      ? undefined : scriptRunStore(this.registry.store, script.manifest, script.revision, merge);
     return runScript(script, input, {
-      workflow, reportSpend,
+      workflow, reportSpend, parentRunId, routes, deferPromptAdmission: true,
+      nested: async (spec, parent, abort) => {
+        if (nestedBudget.remaining-- <= 0 || (profile?.toolAllowlist?.length && !profile.toolAllowlist.includes("script_run"))) {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        const location = await this.location(actor);
+        abort.throwIfAborted();
+        const root = forge ? location.roots.find(path => path === forge.project) : location.root;
+        if ((forge && !root) || (!forge && project !== location.project)) throw new ScriptToolError("CAPABILITY_DENIED");
+        const child = this.registry.get(spec.slug, root, spec, location.access, true);
+        const ceiling = script.manifest.capabilities;
+        const requested = child.manifest.capabilities;
+        // A nested call cannot open another model, delegate, write a cursor,
+        // or acquire a tool. Only the parent's declared Forge reads may pass.
+        if (requested.agentPrompt || requested.decisions || requested.kv
+          || requested.tools?.some(name =>
+            !ceiling.tools?.includes(name) || !forgeReads.has(name) || name === "download_ci_artifact")) {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        const record = await this.execute(child, project, actor, scriptObject(spec.input ?? {}), abort,
+          { parentRunId: parent, nestedBudget, profile, workflow, forge });
+        if (record.status !== "succeeded" && record.status !== "no_op") throw new Error("Nested script failed");
+        return record.result;
+      },
       project: cursorProject(this.registry, project, actor, script),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.
@@ -249,29 +339,33 @@ export class ScriptService {
       select: async (spec, abort) => {
         const step = spec.stepKind ?? "prompt";
         if (step !== "prompt" && step !== "handoff") throw new Error("Invalid script step");
-        const result = await tool("routing_rule_test", { context: route(spec, step) }, abort);
+        const selection = spec.selection === undefined ? undefined : parseFactorySelection(spec.selection, spec);
+        const result = await tool("routing_rule_test", {
+          context: route(spec, step), ...(selection ? { selection } : {}),
+        }, abort);
         const preview = scriptObject(result);
-        if (!Array.isArray(preview.diagnostics) || preview.diagnostics.length) throw new Error("Script routing unavailable");
+        if (!Array.isArray(preview.diagnostics) || (!selection && preview.diagnostics.length)) throw new Error("Script routing unavailable");
         return { ...preview, provenance };
       },
-      prompt: async (spec, abort, remainingMs) => {
+      prompt: async (spec, abort, remainingMs, admit) => {
         const deadline = performance.now() + remainingMs;
         const selected = await select(spec, "prompt");
         const timeoutMs = Math.floor(deadline - performance.now());
         if (timeoutMs <= 0) throw Error("Script deadline exceeded");
-        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs);
+        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs, admit);
       },
     }, store, signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 
-  private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number) {
+  private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number, admit?: () => void) {
     const backend = spec.backend ?? "codex";
     if ((backend !== "codex" && !hasAcpStructuredHelper(backend)) || (spec.cwd && spec.cwd !== project)) {
       throw new Error("Expected a supported data-only helper and the current project");
     }
     signal.throwIfAborted();
     assertDesktopProviderAutomationAllowed({ provider: backend, callerOrigin: "automation" });
+    admit?.();
     const limit = spec.maxTokens ?? 1024;
     const request = {
       signal,

@@ -73,15 +73,18 @@ describe("ForgeAutomationDialog", () => {
     const activity = within(dialog).getByRole("radiogroup", { name: "Forge activity" });
     expect(within(activity).getByRole("radio", { name: "Active" })).toHaveAttribute("aria-checked", "true");
     expect(within(activity).getByRole("radio", { name: "Paused" })).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByRole("group", { name: "Start turns automatically for" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Handle automatically" })).toBeInTheDocument();
     for (const name of ["Merge conflicts", "Failing CI", "PR watches"]) {
       expect(screen.getByRole("checkbox", { name })).toBeChecked();
     }
+    expect(screen.getByRole("checkbox", { name: "Failing CI" })).toHaveAccessibleDescription(
+      /enabled workflow.*Without a match, the thread handles the repair/,
+    );
     expect(screen.getByRole("checkbox", { name: "Merge conflicts" })).toHaveAccessibleDescription(
-      "Auto-fix rebases a PR that can no longer merge.",
+      /enabled workflow.*successful rebase.*thread.*fails or no workflow applies/,
     );
     expect(screen.getByText(
-      "These only turn things off for this project. A thread whose own Auto-fix is off stays off.",
+      /Auto-fix PR must also be on in Git Settings and on the thread/,
     )).toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "Refuse messages from other threads" })).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();

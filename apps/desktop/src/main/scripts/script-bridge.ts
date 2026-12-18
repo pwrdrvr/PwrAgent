@@ -1,7 +1,7 @@
 // Protocol v1. Sequence numbers cover *all* frames, including logs and the
 // terminal result. Only calls get replies. A port belongs to exactly one run.
 export const scriptOperations = [
-  "tools.call", "kv.digest", "kv.get", "kv.set", "kv.delete",
+  "tools.call", "scripts.run", "kv.digest", "kv.get", "kv.set", "kv.delete",
   "decisions.available", "agent.select", "decisions.invoke", "decisions.invokeBatch", "decisions.classify", "agent.prompt",
 ] as const;
 

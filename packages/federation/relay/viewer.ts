@@ -1,8 +1,8 @@
 import {
-  PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole,
+  PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
-import { sessionRole } from "@pwragent/shared/contracts/pwf3-registry";
+import { reset, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
@@ -68,6 +68,47 @@ function base64url(key: Uint8Array) {
   return btoa(String.fromCharCode(...key)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+export function inventory(cursor?: string | Uint8Array) {
+  return tuple(1, tuple("lens", "summary", tuple("inventory")), cursor, 50);
+}
+
+// Exact reads are one-shot. They never replace the live history or list subscription.
+export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, projection: "compact" | "summary") {
+  const scope = tuple("exact", projection, tuple(thread.id, thread.backend));
+  const page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  const rows = page.get(6);
+  check(Array.isArray(rows) && rows.length === 1);
+  const row = fields(rows[0]);
+  check(row.get(1) === thread.id && row.get(17) === thread.backend);
+  return row;
+}
+
+export function transcriptItems(turns: DetCbor | undefined) {
+  check(Array.isArray(turns));
+  const result: Fields[] = [];
+  for (const turn of turns) {
+    const items = fields(turn).get(2);
+    check(Array.isArray(items));
+    for (const value of items) {
+      const item = fields(value);
+      const text = item.get(3);
+      check(typeof text === "string");
+      const previous = result.at(-1);
+      if (previous && previous.get(1) === item.get(1) && item.get(5) === String(previous.get(3)).length) {
+        previous.set(3, String(previous.get(3)) + text);
+      } else result.push(new Map(item));
+    }
+  }
+  return result;
+}
+
+export async function turnDispatch(owner: string, target: Fields, id: string, created: number, text: string) {
+  const input = tuple(text, undefined, "queue");
+  const hash = await digest(encodeBytes(tuple("turn.start", owner, undefined, undefined, undefined, target, input)));
+  return tuple("turn.start", owner, id, created, hash, target, input);
+}
+
 async function raw(key: CryptoKey) {
   return new Uint8Array(await crypto.subtle.exportKey("raw", key));
 }
@@ -103,9 +144,9 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const profiles = Uint8Array.of(0, 2, 0, 1, 0, 1, 0, 2, 0, 1);
+  const profiles = Uint8Array.of(0, 2, 0, 1, 0, 2, 0, 2, 0, 1);
   return {
-    init: encodeBytes(tuple(3, pub, nonce, features, tuple(1, 1), scopes)),
+    init: encodeBytes(tuple(3, pub, nonce, features, tuple(2, 1), scopes)),
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
@@ -130,7 +171,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
-        && selected.size === 2 && selected.get(1) === 1 && selected.get(2) === 1);
+        && selected.size === 2 && selected.get(1) === 2 && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
         join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles, u64(scopes))));
@@ -183,6 +224,19 @@ export class ReadError extends Error {
   constructor(readonly code: number) { super("PWF3 read refused"); }
 }
 
+export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, before?: string | Uint8Array) {
+  const target = tuple(thread.id, thread.backend);
+  try {
+    return await viewer.read("thread.history", tuple(target, 10, before));
+  } catch (error) {
+    // A page can exceed the frame limit even when its newest message fits.
+    // Only an explicit size refusal permits one smaller read at this anchor.
+    if (!(error instanceof ReadError) || error.code !== WireErrorCode.ERR_ITEM_TOO_LARGE) throw error;
+    return viewer.read("thread.history", tuple(target, 1, before));
+  }
+}
+
 function browserSocket(hostname: string) {
   const socket = new WebSocket("wss://" + hostname + "/v3/fed/ws", "pwragent-fed.v3");
   socket.binaryType = "arraybuffer";
@@ -199,7 +253,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const handshake = await initiate(host, pair);
   signal.throwIfAborted();
   const ws: ViewerSocket = "sign" in pair ? pair.socket : browserSocket(host.hostname);
-  let roleReceived = false;
+  let subscription = 0;
+  let feed: Fields | undefined;
+  let acknowledged = false;
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
@@ -277,14 +333,15 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     const length = header.getUint32(12) + 16;
     check(length <= 262144 + 16 && frame.length <= length);
     const lane = frame[5], type = frame[7], id = header.getUint32(8);
-    if (!roleReceived) {
+    if (!established) {
       check(lane === 1 && type === Pwf3FrameType.Control.SESSION_ROLE && id === 0 && length === frame.length);
       const { role, receiveScopes } = decodeValue(sessionRole, unpack(frame.subarray(16)));
       check(role === Pwf3PeerRole.owner || role === Pwf3PeerRole.dual);
       check((receiveScopes & ~BigInt(keys.scopes)) === 0n && (receiveScopes & 1n) !== 0n);
       keys.scopes = Number(receiveScopes);
-      roleReceived = true;
-      send(3, 2, 0, tuple(1, 1, null));
+      established = true;
+      clearTimeout(timer);
+      ready.resolve();
       return;
     }
     if (required || (lane === 1 && type === 7)) {
@@ -317,15 +374,25 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return;
     }
     if (lane === 3) {
-      check(id === 0 && body.get(1) === 1);
-      if (!established) {
-        check(type === 3);
-        established = true;
-        clearTimeout(timer);
-        ready.resolve();
-      } else {
-        check(type === 1);
-        changed();
+      const subId = body.get(1);
+      check(id === 0 && typeof subId === "number" && subId > 0 && subId <= subscription);
+      // A closed feed's last update may cross the replacement SUB_OPEN.
+      if (feed && subId === subscription) {
+        const method = feed.get(2) === "thread" ? "thread.subscribe" : "events.subscribe";
+        if (type === 5) {
+          const { reasonCode } = decodeValue(reset, body);
+          check(reasonCode === WireErrorCode.ERR_CURSOR_EXPIRED);
+          feed = undefined;
+          changed();
+        } else if (type === 3) {
+          check(!acknowledged);
+          validatePwf3Response(method, feed, body);
+          acknowledged = true;
+        } else {
+          check(acknowledged && type === 1);
+          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE);
+          changed();
+        }
       }
     } else {
       const finish = pending.get(id);
@@ -364,15 +431,29 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     read(method: string, params: Fields) {
       return new Promise<Fields>((resolve, reject) => {
         check(!stopped && pending.size < 8);
+        validatePwf3Request(method, params);
         const id = ++stream;
         const timeout = setTimeout(close, 10000);
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           pending.delete(id);
-          if (reply) resolve(reply);
-          else reject(error ?? new Error("Disconnected"));
+          if (!reply) return reject(error ?? new Error("Disconnected"));
+          try {
+            validatePwf3Response(method, params, reply);
+            const history = method === "thread.history";
+            if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
+              // Subscribe to exactly the snapshot we received. A missed
+              // change between read and subscription forces an explicit reset.
+              if (feed) send(3, 4, 0, tuple(subscription));
+              feed = tuple(++subscription, history ? "thread" : "collection",
+                history ? params.get(1) : params, reply.get(history ? 4 : 3));
+              acknowledged = false;
+              send(3, 2, 0, feed);
+            }
+            resolve(reply);
+          } catch (cause) { reject(cause); close(); }
         });
-        try { send(2, 1, id, tuple(method, 10000, params)); } catch { close(); }
+        try { send(2, 1, id, tuple(method, 10000, params, method === "command.dispatch" ? params.get(3) : undefined)); } catch { close(); }
       });
     },
   };

@@ -17,6 +17,10 @@ const setup = {
   },
   maxFixIterations: { type: "integer", label: "Maximum repair attempts", default: thresholds.maxFixIterations, min: 0 },
   maxCostUsd: { type: "number", label: "Spending limit per run (USD)", default: thresholds.maxCostUsd, min: 0.000001 },
+  requireDatabaseMigrationCheck: {
+    type: "boolean", label: "Require database migration check", default: false,
+    description: "Before every push, the owner runs checks/database-migration from the active profile. It must pass for the exact rebased commit, even when Verification is set to never.",
+  },
   verificationPolicy: {
     type: "choice", label: "Verification", choices: ["auto", "always", "never"], default: defaults.verificationPolicy,
     description: "Auto follows the judge. A rejected resolution always requires repair and another inspection.",
@@ -44,9 +48,11 @@ export function conflictControls(graph: WorkflowGraph, values: WorkflowData) {
   workflowCheck(highRiskPathPatterns.length <= 64 && highRiskPathPatterns.every(p => p.length <= 256 && !/\p{Cc}/u.test(p)),
     "high-risk path patterns");
   return {
+    requireDatabaseMigrationCheck: checked.requireDatabaseMigrationCheck,
     modelPlan: { classifier, judge }, verificationPolicy,
     thresholds: { lowRiskMaxFiles, lowRiskMaxConflictLines, maxCostUsd, maxFixIterations, highRiskPathPatterns },
-  } satisfies Pick<MergeConflictWorkflowSettings, "modelPlan" | "verificationPolicy" | "thresholds">;
+  } satisfies Pick<MergeConflictWorkflowSettings, "modelPlan" | "verificationPolicy" | "thresholds">
+    & { requireDatabaseMigrationCheck: boolean };
 }
 
 // These tools are scoped to an admitted live incident. They deliberately have

@@ -9,6 +9,8 @@ export type SavingsEvent = {
   runId: string;
   units: number;
   measuredMicros: number;
+  /** Already reflected in measured spend. Absent when the cache split cannot be priced. */
+  promptCacheSavedMicros?: number;
   estimatedMicros: number;
   tokens?: number;
 };
@@ -42,14 +44,18 @@ export function workflowSpend(events: SavingsEvent[], baseline: SavingsRequest["
   let measured = 0;
   let estimated = 0;
   let saved = 0;
+  let promptCacheSavedMicros: number | undefined;
   for (const event of events) {
     measured += event.measuredMicros;
+    if (event.promptCacheSavedMicros !== undefined) {
+      promptCacheSavedMicros = (promptCacheSavedMicros ?? 0) + event.promptCacheSavedMicros;
+    }
     estimated += event.estimatedMicros;
     if (!dreamingOverhead(event.kind, event.slug)) {
       saved += Math.max(0, unit * event.units - event.measuredMicros - event.estimatedMicros);
     }
   }
-  return { measured, estimated, saved, baseline };
+  return { measured, estimated, saved, baseline, promptCacheSavedMicros };
 }
 
 type Group = { slug: string; micros: number; runs: Set<string> };
@@ -77,11 +83,12 @@ function leaders(groups: Map<string, Group>): SavingsLeader[] {
 
 export function decisionSpend(value: unknown, reserved: number) {
   const result = value as { succeeded?: number; usage?: {
-    estimatedCostUsd?: number; inputTokens?: number; outputTokens?: number;
+    estimatedCostUsd?: number; promptCacheSavedMicros?: number; inputTokens?: number; outputTokens?: number;
     priceStatus?: string; pricedItems?: number; unpricedItems?: number;
   } };
   const usage = result?.usage;
-  const cost = Math.round((usage?.estimatedCostUsd ?? NaN) * 1e6);
+  const cost = typeof usage?.estimatedCostUsd === "number" ? Math.round(usage.estimatedCostUsd * 1e6) : NaN;
+  const cache = usage?.promptCacheSavedMicros;
   const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
   const priced = usage?.priceStatus !== "unavailable" && Number.isSafeInteger(cost) && cost >= 0;
   // Batch totals can be a priced subtotal. Only release the per-item reserve
@@ -92,6 +99,8 @@ export function decisionSpend(value: unknown, reserved: number) {
     : usage?.priceStatus === "partial" ? usage.unpricedItems ?? successful : 0;
   return {
     measuredMicros: priced ? cost : 0,
+    ...(priced && cache !== undefined && Number.isSafeInteger(cache) && cache >= 0
+      ? { promptCacheSavedMicros: cache } : {}),
     estimatedMicros: Math.min(reserved, Math.max(0, missing) * 1000),
     tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0,
   };
@@ -108,7 +117,7 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
   const assumption = assumptions[baseline];
   const daily = Array.from({ length: days }, (_, index) => ({
     date: new Date(from + index * dayMs).toISOString().slice(0, 10),
-    saved: 0, measured: 0, llm: 0, substituted: 0,
+    saved: 0, measured: 0, llm: 0, substituted: 0, cache: undefined as number | undefined,
   }));
   const groups = { workflow: new Map<string, Group>(), script: new Map<string, Group>() };
   const saved = { low: 0, p50: 0, high: 0 };
@@ -116,6 +125,7 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
   let measured = 0;
   let estimated = 0;
   let measuredTokens = 0;
+  let cache: number | undefined;
   let substitutions = 0;
   let routing = 0;
   for (const e of events.slice(0, maxRows)) {
@@ -134,6 +144,10 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
     estimated += e.estimatedMicros;
     bucket.saved += net;
     bucket.measured += e.measuredMicros;
+    if (e.promptCacheSavedMicros !== undefined) {
+      cache = (cache ?? 0) + e.promptCacheSavedMicros;
+      bucket.cache = (bucket.cache ?? 0) + e.promptCacheSavedMicros;
+    }
     bucket.llm += spend;
     bucket.substituted += gross;
     if (overhead) dreaming += spend;
@@ -152,10 +166,12 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
     ...(dreaming ? { dreamingCostUsd: usd(dreaming) } : {}),
     agentHours: range(substitutions * assumption.minutes.p50 / 60),
     measuredUsd: usd(measured), estimatedUsd: usd(estimated), routingSavedUsd: usd(routing),
+    promptCacheSavedUsd: cache === undefined ? undefined : usd(cache),
     multiplier: measured + estimated ? saved.p50 / (measured + estimated) : null,
     daily: daily.map((d) => ({
       date: d.date, savedUsd: usd(d.saved), measuredUsd: usd(d.measured),
-      llmUsd: usd(d.llm), substitutedUsd: usd(d.substituted),
+      promptCacheSavedUsd: d.cache === undefined ? undefined : usd(d.cache),
+      estimatedUsd: usd(d.llm - d.measured), llmUsd: usd(d.llm), substitutedUsd: usd(d.substituted),
     })),
     topScripts: leaders(groups.script), topWorkflows: leaders(groups.workflow),
   };

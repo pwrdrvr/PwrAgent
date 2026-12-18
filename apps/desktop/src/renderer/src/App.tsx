@@ -245,6 +245,7 @@ import {
 import { ArchiveGroupConfirmation, useArchiveGroupConfirmation } from "./features/navigation/ArchiveGroupConfirmation";
 import { detachedRestoreNotice, detachedRestoreNotices } from "./features/workspace-recovery/detached-restore-notice";
 import { usePwrAgentProfiles } from "./lib/usePwrAgentProfiles";
+import { WorkflowNavigation } from "./features/workflows/workflow-navigation";
 import { PullRequestMergeProvider } from "./features/pr-status/pull-request-merge-context";
 import { usePullRequestRefresh } from "./features/pr-status/usePullRequestRefresh";
 import { useThreadGitWorkingStateRefresh } from "./features/navigation/useThreadGitWorkingStateRefresh";
@@ -4495,6 +4496,7 @@ function DesktopAppShell(props: {
       <ThreadForgeAutomationProvider directories={navigation.directories}>
       {/* A peer's thread merges on its owner, which holds the thread's
           attachments and merge holds; see threadPullRequestMergeTarget. */}
+      <WorkflowNavigation.Provider value={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}>
       <PullRequestMergeProvider
         desktopApi={desktopApi}
         showNotice={showAppNotice}
@@ -5339,6 +5341,7 @@ function DesktopAppShell(props: {
       </ThreadProviderCatalogsContext.Provider>
       </ThreadProvidersContext.Provider>
       </PullRequestMergeProvider>
+      </WorkflowNavigation.Provider>
       </ThreadForgeAutomationProvider>
       </ThreadPrWatchIndicatorsContext.Provider>
       </ThreadDependencyIndicatorsContext.Provider>
@@ -6038,7 +6041,7 @@ function useMainView() {
   const [savedView, setMainViewState] = useRecoverableState<MainView | "resources">("app.mainView", "thread");
   const mainView = savedView === "resources" ? "thread" : savedView;
   const mainViewRef = useRef<MainView>(mainView);
-  const [workflowTarget, setWorkflowTarget] = useState<{ project?: string }>();
+  const [workflowTarget, setWorkflowTarget] = useState<{ project?: string; prKey?: string }>();
   // The control that opened Settings or Automations. The layer covers the
   // sidebar and main, which go inert under it, so focus returns here on
   // close rather than dropping to <body>.
@@ -6122,8 +6125,8 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  const openWorkflows = useCallback((project?: string) => {
-    setMainView("automations", () => setWorkflowTarget({ project }));
+  const openWorkflows = useCallback((project?: string, prKey?: string) => {
+    setMainView("automations", () => setWorkflowTarget({ project, prKey }));
   }, [setMainView]);
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,

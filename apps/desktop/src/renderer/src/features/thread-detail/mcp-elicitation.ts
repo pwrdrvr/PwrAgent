@@ -130,6 +130,7 @@ export type PendingMcpComputerUseMetadata = {
 
 export type PendingMcpInteractionState = {
   method: "mcpServer/elicitation/request";
+  workflowApproval?: true;
   requestId: string;
   threadId: string;
   turnId?: string | null;
@@ -511,6 +512,7 @@ function baseState(
     requestId: request.params.requestId,
     threadId: request.params.threadId,
     turnId: request.params.turnId,
+    ...(request.params.workflowApproval === true ? { workflowApproval: true } : {}),
     serverName: request.params.serverName,
     message: request.params.message.trim(),
     mode,

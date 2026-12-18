@@ -42,6 +42,10 @@ export type TaskWorkflow = {
   runId: string;
   slug: string;
   nodeId: string;
+  version?: number;
+  iteration?: number;
+  itemIndex?: number;
+  taskId?: string;
   status?: string;
   exit?: string;
 };

@@ -1,12 +1,20 @@
 import type { ScriptToolDefinitions, ScriptTools } from "./script-tools";
 import type { PromptValues, previewPromptTemplate } from "./prompt-template";
 import type { SavedPromptSaveRequest } from "./saved-prompts";
-import type { TurnRouteTarget } from "./turn-routing";
+import { factorySelectionSchema, type FactorySelection, type TurnRouteDecision, type TurnRouteTarget } from "./turn-routing";
 
 export type ScriptData = Record<string, unknown>;
 
+export type ScriptConnectorGrant = {
+  connectionId: string;
+  toolName: string;
+  schemaRevision: string;
+};
+
 export type ScriptCapabilities = {
   tools?: string[];
+  connectorGrants?: ScriptConnectorGrant[];
+  scripts?: boolean;
   decisions?: boolean;
   agentPrompt?: boolean;
   kv?: boolean;
@@ -42,7 +50,10 @@ export type ScriptManifest = {
 export type ScriptDefinition = { manifest: ScriptManifest; source: string };
 
 export type ScriptRunRecord = {
+  routes?: TurnRouteDecision[];
+  prompts?: import("./prompt-template").PromptReceipt[];
   runId: string;
+  parentRunId?: string;
   sourceHash?: string;
   revision?: string;
   slug: string;
@@ -56,11 +67,12 @@ export type ScriptRunRecord = {
   result?: unknown;
   error?: string;
   frontierCostMicros?: number;
-  decisionSpend?: { measuredMicros: number; estimatedMicros: number; tokens: number };
+  decisionSpend?: { measuredMicros: number; promptCacheSavedMicros?: number; estimatedMicros: number; tokens: number };
   workflow?: boolean;
 };
 
 export type ScriptModelRequest = {
+  selection?: FactorySelection;
   selector?: string;
   role?: string;
   backend?: string;
@@ -82,14 +94,13 @@ export type ScriptTask = ScriptModelRequest & ({ task: string } | ScriptTemplate
   continueAfter?: ScriptData;
 };
 export type ScriptTaskHandle = { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string };
-export type ScriptMcpRequest = {
-  connectionId: string; toolName: string; schemaRevision: string; arguments: ScriptData;
-};
+export type ScriptMcpRequest = ScriptConnectorGrant & { arguments: ScriptData };
 
 export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefined> = Readonly<{
   input: Readonly<ScriptData>;
   tools: T extends ScriptToolDefinitions ? ScriptTools<T> : { call(name: string, args?: ScriptData): Promise<unknown> }
     & Record<string, (args?: ScriptData) => Promise<unknown>>;
+  scripts: { run(spec: ScriptPin & { slug: string; revision: string; input?: ScriptData }): Promise<unknown> };
   decisions: {
     available(): Promise<boolean>;
     invoke(decisionId: string, input: unknown): Promise<unknown>;
@@ -107,7 +118,7 @@ export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefine
   };
   agent: {
     select(spec: ScriptModelRequest & { stepKind?: "prompt" | "handoff" }): Promise<{
-      effective: TurnRouteTarget; matchedRuleIds: string[]; provenance: string;
+      effective: TurnRouteTarget; matchedRuleIds: string[]; provenance: string; trace?: TurnRouteDecision["trace"];
     }>;
     prompt(spec: ScriptPrompt | (Omit<ScriptPrompt, "prompt"> & ScriptTemplate)): Promise<string>;
     start(spec: ScriptTask): Promise<ScriptTaskHandle
@@ -134,6 +145,7 @@ export const promptSchema = {
     backend: { type: "string", maxLength: 1024, default: "codex" },
     model: { type: "string", maxLength: 1024 },
     reasoningEffort: { type: "string", maxLength: 1024 },
+    selection: factorySelectionSchema,
     selector: { type: "string", maxLength: 1024 },
     role: { type: "string", maxLength: 1024 },
     serviceTier: { type: "string", maxLength: 1024 },

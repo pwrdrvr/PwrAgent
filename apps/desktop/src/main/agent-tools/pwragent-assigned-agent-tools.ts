@@ -1,4 +1,5 @@
 import { ASSIGNED_AGENT_SLUG_PATTERN } from "@pwragent/shared/assigned-agents";
+import { factorySelectionSchema, parseFactorySelection } from "@pwragent/shared/turn-routing";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { workflowObject } from "@pwragent/shared/workflow-graph";
@@ -26,7 +27,7 @@ const operations = {
     },
   }, ["slug", "scope", "name", "description", "mode", "defaultBackend", "defaultModel", "defaultReasoningEffort"]],
   assigned_agent_dispatch: ["Run a task and wait for completion. Singletons queue in order. Pass flat template variables in vars.", {
-    ...key, task: { type: "string", minLength: 1 }, title: string,
+    ...key, selection: factorySelectionSchema, task: { type: "string", minLength: 1 }, title: string,
     vars: { type: "object", additionalProperties: { type: ["number", "boolean", "string"] } },
   }, ["slug", "task"]],
   task_lineage_get: ["Read this thread's tasks, optionally scoped to one turn. Limit controls displayed tasks. Totals always include all descendants.",
@@ -52,6 +53,10 @@ export function assignedAgentTools(handler?: AssignedAgentHandler): AgentToolDef
           workflowObject(args, Object.keys(properties));
           for (const field of required) if (!Object.hasOwn(args, field)) throw new Error("Missing " + field);
           for (const [field, value] of Object.entries(args)) {
+            if (field === "selection") {
+              parseFactorySelection(value);
+              continue;
+            }
             const valid = field === "limit" ? typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 1000
               : field === "vars" ? Object.values(workflowObject(value)).every((v) =>
               typeof v === "string" || typeof v === "boolean" || Number.isFinite(v))

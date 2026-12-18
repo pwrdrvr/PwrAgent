@@ -1,3 +1,4 @@
+import { PromptLibrary } from "./PromptLibrary";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -190,7 +191,15 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi; backends?
       {/* Stock prompts ship with PwrAgent, so they show while personal
           prompts load; Customize and Restore wait for the list that says
           which ones are overridden. */}
-      <SettingsSection
+      {desktopApi?.factoryPrompt ? (
+        <PromptLibrary command={desktopApi.factoryPrompt} listAgents={desktopApi.listAppUpdateNoticeAgents}
+          onChange={() => void load()} copy={(name, button) => {
+            const row = stockRows.find(item => item.stock.name === name);
+            if (!row) return;
+            returnFocus.current = button;
+            setCustomizing({ stock: row.stock, copy: true });
+          }} />
+      ) : <SettingsSection
         title="Stock prompts"
         sectionId="saved-prompts-stock"
         chip={`${stockRows.length}`}
@@ -226,7 +235,7 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi; backends?
             />
           ))}
         </ul>
-      </SettingsSection>
+      </SettingsSection>}
 
       <ModelSelectorsSettings backends={props.backends} factoryRouting={desktopApi?.factoryRouting} />
 
