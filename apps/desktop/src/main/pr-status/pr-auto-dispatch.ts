@@ -148,6 +148,10 @@ export class PrAutoDispatchCoordinator {
     private readonly options: {
       store: PrAutoDispatchStorage;
       mergeConflictWorkflow?: MergeConflictWorkflow;
+      // The operator-selected recovery path consumes the same election, budget
+      // and lease as Auto-fix. A stop must never fall through to another wake.
+      recovery?: (owner: Identity, pr: PrSummary) =>
+        ((canAdmit: () => Promise<boolean>) => Promise<string>) | undefined;
       // Resolve only on the winning thread. A bound CI workflow replaces the
       // wake for this incident. Its own isolated workers acquire provider slots.
       ciWorkflow?: (owner: Identity, pr: PrSummary) =>
@@ -659,9 +663,10 @@ export class PrAutoDispatchCoordinator {
     if (this.closed || !stillEligible()) return;
     // Workflow child turns acquire their own provider slots. Holding a slot
     // for the parent while waiting for those turns can deadlock a cap of one.
-    const ciWorkflow = currentPr && allowsCiWorkflow(currentPr, currentEvent.eventKinds)
+    const recovery = currentPr && this.options.recovery?.(identity, currentPr);
+    const ciWorkflow = !recovery && currentPr && allowsCiWorkflow(currentPr, currentEvent.eventKinds)
       ? this.options.ciWorkflow?.(identity, currentPr) : undefined;
-    const background = Boolean(currentEvent.conflict || ciWorkflow);
+    const background = Boolean(recovery || currentEvent.conflict || ciWorkflow);
     if (!background && this.options.providerConcurrency && !ownsSlot) {
       const slot = this.options.providerConcurrency.requestSlot({
         id: waitId,
@@ -854,7 +859,9 @@ export class PrAutoDispatchCoordinator {
         },
       });
       const workflow = this.options.mergeConflictWorkflow;
-      if (ciWorkflow) {
+      if (recovery) {
+        submission = { status: "silent", receipt: await recovery(canAdmit) };
+      } else if (ciWorkflow) {
         const receipt = await ciWorkflow(canAdmit);
         submission = receipt ? { status: "silent", receipt } : { status: "busy" };
       } else if (!currentEvent.conflict || !workflow || conflictFailure) {

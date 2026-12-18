@@ -113,6 +113,7 @@ function createHarness(options: {
   busy?: boolean;
   workflow?: (input: MergeConflictDispatch) => Promise<string | null>;
   workflowEnabled?: () => boolean;
+  recovery?: ConstructorParameters<typeof PrAutoDispatchCoordinator>[0]["recovery"];
   ciWorkflow?: ConstructorParameters<typeof PrAutoDispatchCoordinator>[0]["ciWorkflow"];
   gate?: boolean;
   isThreadEligible?: () => boolean;
@@ -149,6 +150,7 @@ function createHarness(options: {
   });
   const coordinator = new PrAutoDispatchCoordinator({
     store: options.targetStore ?? store,
+    recovery: options.recovery,
     ciWorkflow: options.ciWorkflow,
     ...(options.workflow ? {
       mergeConflictWorkflow: {
@@ -2106,6 +2108,39 @@ describe("Forge CI workflow admission", () => {
       expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
     } finally {
       harness.coordinator.close();
+    }
+  });
+});
+
+describe("PR Late exclusive recovery admission", () => {
+  it.each(["conflicting", "mergeable"] as const)("keeps %s failures out of both legacy wakes after restart", async mergeState => {
+    const dbPath = await useFileStateDb();
+    const currentPr = pr({ mergeState, headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+    const effects: string[] = [];
+    const options = {
+      currentPr,
+      workflow: async () => { effects.push("resolver"); return null; },
+      ciWorkflow: () => async () => { effects.push("forge"); return "forge"; },
+      recovery: () => async (canAdmit: () => Promise<boolean>) => {
+        if (await canAdmit()) effects.push("factory");
+        return "Recovery stopped";
+      },
+    };
+    const first = createHarness(options);
+    await observe(first.coordinator, currentPr);
+    first.coordinator.close();
+    const reopened = StateDb.open(dbPath);
+    extraDbs.push(reopened);
+    const second = createHarness({ ...options, targetStore: new SqliteOverlayStore(reopened) });
+    try {
+      await observe(second.coordinator, currentPr);
+      await runCountdown();
+      await observe(second.coordinator, currentPr);
+      await runCountdown();
+      expect(second.submitTurnIfIdle).not.toHaveBeenCalled();
+      expect(effects).toEqual(["factory"]);
+    } finally {
+      second.coordinator.close();
     }
   });
 });
