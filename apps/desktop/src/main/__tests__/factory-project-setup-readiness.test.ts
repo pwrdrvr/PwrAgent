@@ -1,3 +1,4 @@
+import { setupOwner } from "./helpers/factory-setup";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import fc from "fast-check";
@@ -16,6 +17,7 @@ it.each(["explicit", "replacement step"] as const)("requires the operator to rai
   const library = { workflows: [], snippets: [], assignments: {} };
   const saveAssignment = vi.fn(async () => library);
   const result = await handleFactoryProjectSetup({
+    ...setupOwner(),
     readRegisteredPolicy: async () => parseFactoryPolicy(undefined, { ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: false }),
     readLibrary: () => library, saveAssignment, listSkills: async () => [], readLoopConfig: () => undefined,
     enroll: async ({ projectKey }) => defaultFactoryDeliveryLoopConfig(projectKey), linearDiscovery: () => "missing",
@@ -256,6 +258,7 @@ it("keeps live enrollment during coordinator setup and adopts only the caller's 
       readLibrary: () => ({ workflows: [], snippets: [], assignments: {} }),
       saveAssignment: async () => ({ workflows: [], snippets: [], assignments: {} }),
       listSkills: async () => [],
+      ...setupOwner(),
       readLoopConfig: () => projectConfig,
       enroll: async () => projectConfig,
       adoptCurrentThread: async (input) => { calls.push(input); return projectConfig; },

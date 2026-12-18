@@ -229,6 +229,7 @@ import {
   readFactoryProjectSettings,
   readFactoryRefineryAssignments,
 } from "./factory-project-policy";
+import { factorySettingsRevision } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
@@ -793,7 +794,8 @@ export function acpAgentEnabledFor(
   return agents?.[registryId]?.enabled !== false;
 }
 
-export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined };
+export type FactorySetupWriteGuard = { expectedFactoryRevision: string; operatorTracking?: boolean };
+export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined } | FactorySetupWriteGuard;
 
 /**
  * Apply a settings patch to the on-disk config by editing only the keys named
@@ -816,11 +818,12 @@ export function applyDesktopSettingsPatch(
   const tables = parseTomlTables(source, configPath, { retainUnsupportedValuePaths: RETAIN_UNSUPPORTED_CONFIG_VALUES });
   // The watcher can lag another instance. Compare the same saved table
   // that supplies the edits, preserving unrelated changes during startup.
-  if (options?.guard && JSON.stringify(readEmbeddingsTable(tables["models.embeddings"]))
+  if (options?.guard && "expectedEmbeddings" in options.guard && JSON.stringify(readEmbeddingsTable(tables["models.embeddings"]))
     !== JSON.stringify(options.guard.expectedEmbeddings)) {
     throw new Error("The saved embedding selection changed during setup.");
   }
-  const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion);
+  const setup = options?.guard && "expectedFactoryRevision" in options.guard ? options.guard : undefined;
+  const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion, setup);
   if (edits.length === 0) {
     return { changed: false, text: source };
   }
@@ -1075,6 +1078,7 @@ export function desktopSettingsPatchToEdits(
   patch: DesktopSettingsConfigPatch,
   currentTables: TomlTables = {},
   appVersion = desktopPackage.version,
+  setup?: FactorySetupWriteGuard,
 ): TomlEdit[] {
   const edits: TomlEdit[] = [];
 
@@ -2814,7 +2818,12 @@ export function desktopSettingsPatchToEdits(
     throw new Error("Save a project workflow assignment separately from other Factory project edits.");
   }
   if (projectWorkflow) {
-    edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectWorkflow.projectKey, projectWorkflow.assignment));
+    const { projectKey, assignment } = projectWorkflow;
+    if (setup && setup.expectedFactoryRevision !== factorySettingsRevision({
+      ...readFactoryProjectSettings(currentTables.factory?.projects),
+      workflowLibrary: readFactoryWorkflowLibrary(currentTables.factory),
+    }, projectKey)) throw new Error("Project settings changed. Refresh Factory setup.");
+    edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectKey, assignment, setup?.operatorTracking));
   }
   if (projectPolicy || projectTracking) {
     const policyEdit = projectPolicy && factoryProjectSettingsEdit(updatedProjects, projectPolicy.projectKey, projectPolicy.patch);

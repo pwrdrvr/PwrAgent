@@ -56,11 +56,14 @@ import {
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
   allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
-  resolveEffectiveProjectWorkflow, resolvePromptSnippet,
+  resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
+import { projectSetupSnapshot, setupRevision, type FactorySetupEnvironment } from "./factory-project-setup";
+import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
+import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import {
@@ -114,10 +117,12 @@ export interface FactoryGithubTrackerStatus {
 }
 
 export interface FactoryProjectSetupPorts {
-  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
+  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy & { directory?: string; origin?: unknown }>;
+  environment?(projectKey: string, localOnly: boolean): Promise<FactorySetupEnvironment>;
+  authorizedAgent?(caller: PwrAgentFactoryRequest["context"]["caller"]): Promise<boolean>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
-  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment): Promise<FactoryWorkflowLibrarySnapshot>;
-  listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
+  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment, revision: string): Promise<FactoryWorkflowLibrarySnapshot>;
+  listSkills(projectKey: string, directory?: string): Promise<FactoryProjectSkill[]>;
   worktreePool?(command: Extract<FactoryDeliveryLoopCommand, {
     action: "snapshot" | "set_worktree_pool_size" | "purge_worktree_pool";
   }>): Promise<FactoryDeliveryLoopSnapshot>;
@@ -144,17 +149,31 @@ export async function handleFactoryProjectSetup(
   request: PwrAgentFactoryRequest<"read_factory_project_setup" | "configure_factory_project_workflow">,
 ): Promise<PwrAgentFactoryResponse> {
   const { projectKey } = request.args;
-  // The owner resolves a registered, tracked directory before any project path
-  // reaches skill discovery or the delivery loop.
-  const { policy, warnings } = await ports.readRegisteredPolicy(projectKey);
+  const project = await ports.readRegisteredPolicy(projectKey);
+  const { policy, warnings } = project;
+  const route = "Open Factory → Project setup on the owning machine or ask an authorized full-access Agent. A coding thread cannot change setup. Only the local operator can grant authority.";
+  const environment = await ports.environment?.(projectKey, !project.origin);
+  const authorized = await ports.authorizedAgent?.(request.context.caller) ?? false;
   if (request.operation === "read_factory_project_setup") {
     const library = ports.readLibrary();
-    const projectSkills = await ports.listSkills(projectKey);
+    const projectSkills = await ports.listSkills(projectKey, project.directory);
     const discovery = ports.linearDiscovery();
     const atlassianDiscovery = ports.atlassianDiscovery?.() ?? "missing";
     const atlassianConfigured = atlassianDiscovery !== "missing";
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
-    const worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
+    const env: FactorySetupEnvironment = environment ?? {
+      owner: { instanceId: "", label: "This machine" }, localOnly: false, config: { workflowLibrary: library },
+      ownership: { complete: false, warnings: ["Ownership inventory unavailable."] }, localThreadRefs: [],
+      modelPlan: () => ({ digest: "", summaries: [], holds: ["Model identities unavailable."] }),
+    };
+    let worktreePool: FactoryDeliveryLoopSnapshot | undefined;
+    if (env.ownership.complete && isFactoryProjectTracked(projectKey, env.config)) {
+      try {
+        worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
+      } catch {
+        env.ownership = { complete: false, warnings: [...env.ownership.warnings, "Delivery inventory unavailable. Check peer connectivity."] };
+      }
+    }
     const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
     const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
     const enabledTrackers = resolveEnabledTrackers({
@@ -209,8 +228,12 @@ export async function handleFactoryProjectSetup(
             : (enabledTrackers[0] ?? "none");
 
     const { ref, commitOid, path, found } = policy.source;
+    const snapshot = projectSetupSnapshot(projectKey, {
+      ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
+    }, project);
     return { ok: true, data: {
-      projectKey,
+      ...snapshot,
+      setupRoute: { authorizedAgent: authorized, canConfigure: authorized && snapshot.ownership.complete && snapshot.tracked, guidance: route },
       policy: {
         path, ref, commitOid, found, warnings,
         status: /^0+$/.test(commitOid) ? "unresolved" : found ? "present" : "missing",
@@ -226,8 +249,6 @@ export async function handleFactoryProjectSetup(
         instructions: policy.instructionsMarkdown?.slice(0, 1024),
         repoWorkflows: policy.repoWorkflows?.map((document) => ({ name: document.name, path: document.path })),
       },
-      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow, githubStatus?.hasGithubOrigin === false),
-      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library, undefined, githubStatus?.hasGithubOrigin === false),
       presets: allFactoryWorkflows(library.workflows),
       snippets: library.snippets.filter((snippet) => snippet.scope === "profile" || snippet.scope === projectKey),
       projectSkills,
@@ -297,6 +318,10 @@ export async function handleFactoryProjectSetup(
   const parsed = configureFactoryProjectWorkflowSchema.safeParse(request.args);
   if (!parsed.success) return { ok: false, error: { code: "invalid_arguments", message: parsed.error.message } };
   const args = parsed.data;
+  if (!authorized) return { ok: false, error: { code: "policy_blocked", message: route } };
+  if (!environment?.ownership.complete || !isFactoryProjectTracked(projectKey, environment.config)) {
+    return { ok: false, error: { code: "policy_blocked", message: "Track the local project and verify thread ownership before configuring Factory." } };
+  }
   if (args.action === "enroll_dry_run") {
     const deliveryLoop = await ports.enroll(args);
     if (deliveryLoop.mode === "live" && (
@@ -347,20 +372,31 @@ export async function handleFactoryProjectSetup(
   if (!preset) return { ok: false, error: { code: "not_found", message: "Unknown profile workflow preset." } };
   const missing = args.steps?.find((step) => step.snippetId && !resolvePromptSnippet(step.snippetId, projectKey, library.snippets));
   if (missing) return { ok: false, error: { code: "not_found", message: `Unknown prompt snippet for step ${missing.id}.` } };
-  const assignment = {
+  const previous = library.assignments[projectKey];
+  const revision = setupRevision(projectKey, environment, project);
+  if ((args.expectedRevision !== undefined && args.expectedRevision !== revision)
+    || (!args.preview && args.expectedRevision === undefined && (args.automation || previous?.automation))) {
+    return { ok: false, error: { code: "policy_blocked", message: "Read Factory setup and supply the current expectedRevision." } };
+  }
+  const automation = args.automation ? { ...previous?.automation, ...args.automation } : previous?.automation;
+  const assignment: FactoryProjectWorkflowAssignment = {
     workflowId: preset.id,
-    openPrAuthority: args.openPrAuthority ?? library.assignments[projectKey]?.openPrAuthority,
+    openPrAuthority: args.openPrAuthority ?? previous?.openPrAuthority,
+    ...(automation ? { automation } : {}),
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
+  const proposed = projectSetupSnapshot(projectKey, environment, project, { assignment, tracked: true });
+  if (args.preview) return { ok: true, data: { ...proposed } };
+  if (raisesProjectAutomation(previous, proposed.assignment)) {
+    return { ok: false, error: { code: "policy_blocked", message: route } };
+  }
   if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
     return { ok: false, error: { code: "policy_blocked", message: FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE } };
   }
-  const saved = await ports.saveAssignment(projectKey, assignment);
-  const localOnly = (await ports.githubStatus?.(projectKey))?.hasGithubOrigin === false;
-  return { ok: true, data: {
-    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved, undefined, localOnly),
-    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow, localOnly),
-  } };
+  const saved = await ports.saveAssignment(projectKey, proposed.assignment, factorySettingsRevision(environment.config, projectKey));
+  return { ok: true, data: { ...projectSetupSnapshot(projectKey, {
+    ...environment, config: { ...environment.config, workflowLibrary: saved },
+  }, project) } };
 }
 
 export interface FactoryAgentToolsDeps {

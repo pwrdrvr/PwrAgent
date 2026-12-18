@@ -1,3 +1,4 @@
+import { setupOwner } from "./helpers/factory-setup";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { rm, writeFile } from "node:fs/promises";
@@ -217,6 +218,7 @@ it("inspects project setup without writes and enrolls once in dry run", async ()
   cleanups.push(() => { settings.dispose(); other.dispose(); });
   const library = () => settings.read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
   const ports: FactoryProjectSetupPorts = {
+    ...setupOwner(library),
     readRegisteredPolicy: async () => policy,
     readLibrary: library,
     saveAssignment: async (projectKey, assignment) => {

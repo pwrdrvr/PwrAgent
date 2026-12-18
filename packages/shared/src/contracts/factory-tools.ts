@@ -132,7 +132,7 @@ export type ReviewFactoryPrToolArgs = {
 export type ConfigureFactoryProjectWorkflowArgs =
   | { projectKey: string; action: "assign_workflow"; workflowId: string; steps?: FactoryWorkflowStep[];
       openPrAuthority?: import("../factory-workflow").FactoryOpenPrAuthority;
-      expectedRevision?: string; preview?: boolean; automation?: import("../factory-workflow").FactoryProjectAutomation }
+      expectedRevision?: string; preview?: boolean; automation?: Omit<import("../factory-workflow").FactoryProjectAutomation, "jevMaxUsd" | "turnMaxUsd"> }
   | { projectKey: string; action: "enroll_dry_run"; linearTeamKey?: string; linearProjectId?: string }
   | { projectKey: string; action: "set_linear_scope"; linearTeamKey?: string | null; linearProjectId?: string | null }
   | {

@@ -3217,6 +3217,17 @@ export class DesktopSettingsService {
     }
   }
 
+  async saveFactoryProjectSetup(
+    projectWorkflow: NonNullable<NonNullable<DesktopSettingsConfigPatch["factory"]>["projectWorkflow"]>,
+    expectedFactoryRevision: string,
+    operatorTracking?: boolean,
+  ) {
+    const saved = await this.writeConfigPatchUnheld({ factory: { projectWorkflow } }, undefined, {
+      expectedFactoryRevision, operatorTracking,
+    });
+    return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+  }
+
   async activateManagedEmbeddings(expectedEmbeddings: ConfigDomainMap["models"]["embeddings"]): Promise<void> {
     await this.writeConfigPatchUnheld(
       { models: { embeddings: { provider: "local", managedLocal: true } } },

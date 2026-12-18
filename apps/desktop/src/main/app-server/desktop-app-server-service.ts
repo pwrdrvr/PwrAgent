@@ -71,6 +71,12 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { checkedPeerInventory } from "../factory/factory-setup-inventory";
+import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment } from "../factory/factory-project-setup";
+import { setupDigest } from "../settings/factory-project-automation";
+import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import { defaultInstanceLabel } from "../federation/federation-instance-label";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryTargetWarning, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
@@ -198,6 +204,8 @@ import {
   factoryOpenPrAuthority,
   resolveEffectiveProjectWorkflow,
   type FactoryAdvanceLocalStepResultPayload,
+  type FactoryProjectSetupRequest,
+  type FactoryProjectSetupSnapshot,
   type FactoryListProjectSkillsRequestPayload,
   type FactoryLocalItem,
   type FactoryOpenLocalPrRequestPayload,
@@ -4967,6 +4975,87 @@ class DesktopAppServerService {
     };
   }
 
+  async readFactorySetupProject(projectKey: string) {
+    const config = getDesktopConfigStore().read("factory");
+    const entry = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey: projectKey });
+    // Explicit untracking removes dispatch authority but not the ability to inspect a registered checkout.
+    const directory = trackedFactoryPath(projectKey, isFactoryProjectTracked(projectKey, config) || undefined, entry);
+    if (!directory || projectKey !== `directory:${directory}` || !await readFactoryGitCheckout(directory)) {
+      throw new Error("Select a registered local Git checkout in Factory.");
+    }
+    const origin = await readFactoryDeliveryRemote(directory);
+    const selection = origin ? { remote: origin.remoteName ?? "origin" }
+      : await readFactoryLocalBaseRef(localDeliveryGit, directory).catch(() => undefined);
+    const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(directory, selection);
+    const result = effectiveFactoryPolicy(parsed, config.projectPolicies?.[projectKey]);
+    const policy = config.requireExactHeadReview
+      ? { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" as const } }
+      : result.policy;
+    return { directory, origin, ...result, policy };
+  }
+
+  async readFactorySetupEnvironment(projectKey: string, localOnly: boolean): Promise<FactorySetupEnvironment> {
+    const store = getDesktopConfigStore();
+    const identity = getExistingDesktopFederationRuntime()?.factoryLocalIdentity();
+    const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
+    const warnings: string[] = [];
+    const [rows, summaries] = await Promise.all([
+      this.factoryOwnershipInventory(projectKey, label, warnings).catch(() => {
+        warnings.push("Local ownership inventory unavailable.");
+        return [];
+      }),
+      getDesktopBackendRegistry().listBackends().catch(() => undefined),
+    ]);
+    if (!identity?.instanceId || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
+      warnings.push("This instance does not hold the Factory owner lease.");
+    }
+    const models = store.read("models");
+    const keys = store.read("apiKeys").keys ?? [];
+    const decisions = resolveDecisionModelSettings(models.decisionModels);
+    return {
+      owner: { instanceId: identity?.instanceId ?? "", label },
+      ownership: { complete: !warnings.length, warnings },
+      localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
+        .map((row) => row.threadRef),
+      config: store.read("factory"), localOnly,
+      modelPlan: (choices) => {
+        const openai = choices.decision === OPENAI_DECISIONS_MODEL;
+        const setting = openai ? models.openaiDecisions : models.decisionModels?.jev;
+        const key = keys.find((k) => k.id === setting?.apiKeyId && k.provider === (openai ? "openai" : "typesafe")
+          && k.allowedFeatures.includes(openai ? "openai_decisions" : "decision_jev"));
+        const enabled = openai ? models.openaiDecisions?.enabled : decisions.enabled.jev;
+        return factoryModelPlan(choices, summaries?.backends ?? [], enabled && key ? {
+          model: openai ? OPENAI_DECISIONS_MODEL : decisions.jevModel,
+          accountRevision: setupDigest([key.id, key.updatedAt, key.organizationId, key.projectId, setting]),
+        } : undefined);
+      },
+    };
+  }
+
+  async saveFactorySetupAssignment(
+    projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
+  ) {
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
+    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking);
+  }
+
+  async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {
+    const projects = new Map<string, ReturnType<typeof this.readFactorySetupProject>>();
+    const read = (key: string) => {
+      const result = projects.get(key) ?? this.readFactorySetupProject(key);
+      projects.set(key, result);
+      return result;
+    };
+    return operatorProjectSetup({
+      readRegisteredPolicy: read,
+      environment: async (key) => this.readFactorySetupEnvironment(key, !(await read(key)).origin),
+      saveAssignment: (...args) => {
+        projects.clear();
+        return this.saveFactorySetupAssignment(...args);
+      },
+    }, request);
+  }
+
   async readFactoryWorkflowLibrary(): Promise<FactoryWorkflowLibrarySnapshot> {
     const stored = getExistingDesktopConfigStore()?.read("factory").workflowLibrary;
     return stored ?? { workflows: [], snippets: [], assignments: {} };
@@ -5070,6 +5159,10 @@ class DesktopAppServerService {
   }
 
   async readFactoryDeliveryRepoThreads(projectKey: string, localHostLabel: string) {
+    return this.factoryOwnershipInventory(projectKey, localHostLabel);
+  }
+
+  private async factoryOwnershipInventory(projectKey: string, localHostLabel: string, warnings?: string[]) {
     const registry = getDesktopBackendRegistry();
     const [localIndex, cachedIndex, repositoryKey] = await Promise.all([
       this.readFactoryOwnershipObservation(),
@@ -5086,13 +5179,7 @@ class DesktopAppServerService {
         const response = await backend.readFactoryPeerLocalItems?.(
           { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: Date.now() + 8_000 },
         );
-        if (!response?.deliveryOwnership) {
-          throw new Error(`Cannot verify Factory thread ownership on ${peer.label}.`);
-        }
-        const threads = response.deliveryOwnership[repositoryKey];
-        if (response.truncated || !Array.isArray(threads)) {
-          throw new Error(`Factory thread ownership inventory from ${peer.label} is incomplete.`);
-        }
+        const threads = checkedPeerInventory(response, repositoryKey, peer.label);
         return threads.map((thread) => {
           const ref = parseThreadUrl(thread.threadRef);
           if (!ref?.backend || ref.instanceId) throw new Error("Invalid owner thread reference in Factory inventory.");
@@ -5102,7 +5189,11 @@ class DesktopAppServerService {
             hostLabel: peer.shortLabel ?? peer.label,
           };
         });
-      })) : [];
+      }).map((pending, index) => pending.catch((error: unknown) => {
+        if (!warnings) throw error;
+        warnings.push(`Factory ownership inventory from ${peers[index]!.label} is missing, incomplete or oversized.`);
+        return [];
+      }))) : [];
     const visible = projectFactoryRepoThreads({
       projectKey, repositoryKey, localHostLabel,
       threads: [...localIndex(projectKey, repositoryKey), ...cachedIndex(projectKey, repositoryKey).filter((thread) => {
@@ -5111,6 +5202,9 @@ class DesktopAppServerService {
       })],
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
+    if (warnings && visible.some((item) => item.status === "offline")) {
+      warnings.push("A peer with project threads is offline.");
+    }
     return [...visible, ...peerRows.flat()];
   }
 

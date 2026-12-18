@@ -19,7 +19,6 @@ import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
 import { dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
-import { registeredFactoryProject } from "./factory-local-authority";
 import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
@@ -655,14 +654,18 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const { getDeliveryLoop, mcpGateway } = options;
   const factoryHandler = createFactoryAgentToolsHandler({
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
-      readRegisteredPolicy: (projectKey) => factoryAutopilot.readPolicy(projectKey),
-      readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
-      saveAssignment: async (projectKey, assignment) => {
-        const saved = await settings.writeConfigPatchTargeted({ factory: { projectWorkflow: { projectKey, assignment } } });
-        return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+      readRegisteredPolicy: (projectKey) => service.readFactorySetupProject(projectKey),
+      environment: (projectKey, localOnly) => service.readFactorySetupEnvironment(projectKey, localOnly),
+      authorizedAgent: async (caller) => {
+        if (!caller || !isAppServerBackendKind(caller.backend) || !caller.threadId) return false;
+        const grants = registry.assignedAgents?.store.tools(caller, { liveAssignment: true });
+        return (!grants || grants.includes("configure_factory_project_workflow"))
+          && await registry.resolveAgentCallerExecutionMode(caller) === "full-access"
+          && Boolean(await registry.getThreadAgentMetadata(caller));
       },
-      listSkills: async (projectKey) => {
-        const directory = await registeredFactoryProject(projectKey);
+      readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
+      saveAssignment: (projectKey, assignment, revision) => service.saveFactorySetupAssignment(projectKey, assignment, revision),
+      listSkills: async (_projectKey, directory) => {
         if (!directory) throw new Error("Select a tracked local Factory project.");
         return dedupeProjectSkills(await readFactoryRepoSkills(directory), []);
       },

@@ -40,7 +40,23 @@ const setupStep = z.strictObject({
   })
   .refine((step) => step.text === undefined || step.snippetId === undefined, "Choose inline text or a snippet");
 
+const automation = z.strictObject({
+  mode: z.enum(["observe", "live"]),
+  paused: z.boolean(),
+  excludedThreadRefs: z.array(z.string().min(1).max(1024)).max(4096),
+  repairAuthority: z.enum(["ask", "auto_push"]),
+  mergeAuthority: z.enum(["observe", "auto_low"]),
+  spendUsd: z.number().nonnegative(),
+  models: z.strictObject({
+    decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
+    repair: stepId.optional(), fallback: stepId.optional(),
+  }),
+});
+
 const assignWorkflow = setupRead.extend({
+  expectedRevision: stepId.optional(),
+  preview: z.boolean().optional(),
+  automation: automation.optional(),
   action: z.literal("assign_workflow"),
   workflowId: stepId,
   openPrAuthority: z.enum(FACTORY_OPEN_PR_AUTHORITIES).optional(),
@@ -53,6 +69,27 @@ const assignWorkflow = setupRead.extend({
     }), "Use at most one enabled commit and open_pr step and reserve their default ids when omitted")
     .optional(),
 });
+export const operatorSetup = z.union([setupRead, setupRead.extend({
+  action: z.enum(["preview", "save"]),
+  expectedRevision: stepId,
+  expectedPlanDigest: stepId.optional(),
+  reattestCosts: z.boolean().optional(),
+  tracked: z.boolean(),
+  assignment: z.strictObject({
+    workflowId: stepId,
+    openPrAuthority: z.enum(FACTORY_OPEN_PR_AUTHORITIES).optional(),
+    attestedPlanDigest: stepId.optional(),
+    automation: automation.extend({
+      jevMaxUsd: z.number().nonnegative().optional(),
+      turnMaxUsd: z.number().nonnegative().optional(),
+    }).optional(),
+    override: z.strictObject({
+      basedOnRevision: z.int().positive(),
+      steps: assignWorkflow.shape.steps.unwrap(),
+    }).optional(),
+  }),
+})]);
+
 const enrollDryRun = setupRead.extend({
   action: z.literal("enroll_dry_run"),
   linearTeamKey: stepId.max(64).optional(),
