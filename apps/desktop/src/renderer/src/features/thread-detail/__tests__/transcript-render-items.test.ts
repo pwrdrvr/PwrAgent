@@ -412,6 +412,48 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
+  it.each([
+    { backend: "acp:opencode", phase: "final" },
+    { backend: "acp:opencode", phase: undefined },
+    { backend: "acp:antigravity", phase: "final" },
+  ] as const)(
+    "keeps the last $backend reply visible across trailing work (phase $phase)",
+    ({ backend, phase }) => {
+      const turn = completedTurn("turn-1", 233_448);
+      const progress = reply("progress", "Checking.", turn, "final");
+      const answer = reply("answer", "Checks passed.", turn, phase);
+      const entries = [progress, tool("read", turn), answer];
+      const visibleReplies = (rows: AppServerThreadEntry[]) =>
+        buildTranscriptRenderItems({ backend, entries: rows })
+          .flatMap(item => item.type === "entry" && item.entry.type === "message" ? [item.entry] : []);
+
+      expect(visibleReplies(entries)).toEqual([answer]);
+      expect(visibleReplies([...entries, tool("late", turn)])).toEqual([answer]);
+    },
+  );
+
+  it.each(["stale turn", "partial", "blank tail"] as const)(
+    "keeps the last readable OpenCode reply when replay has a %s",
+    (shape) => {
+      const turn = completedTurn("turn-1", 233_448);
+      const answer = reply(
+        "answer",
+        "Checks passed.",
+        shape === "stale turn" ? { id: "turn-1", status: "in_progress" } : turn,
+        shape === "partial" ? "partial" : "final",
+      );
+      const entries = [
+        tool("read", turn),
+        answer,
+        tool("late", turn),
+        ...(shape === "blank tail" ? [reply("empty", "  ", turn, "final")] : []),
+      ];
+
+      expect(buildTranscriptRenderItems({ backend: "acp:opencode", entries }))
+        .toContainEqual({ type: "entry", entry: answer });
+    },
+  );
+
   it("folds an ACP turn's mid-turn progress messages even when thoughts carry commentary phase", () => {
     // ACP normalizes thoughts as commentary and every agent_message_chunk as
     // final, so commentary thoughts must not exempt mid-turn progress updates.
@@ -437,11 +479,28 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
-  it("folds an interim reply separated from the final answer by only a thought or failed tool", () => {
+  it("groups stale OpenCode tools on both sides of the only completed row", () => {
+    const turn = completedTurn("turn-1", 70_000);
+    const stale = { id: "turn-1", status: "in_progress" as const };
+    const before = tool("before", stale);
+    const answer = reply("answer", "Checks passed.", turn, "final");
+    const after = tool("after", stale);
+
+    expect(buildTranscriptRenderItems({
+      backend: "acp:opencode",
+      entries: [before, answer, after],
+    })).toMatchObject([
+      { type: "workPhaseGroup", entries: [before], label: "Worked for 1m 10s" },
+      { type: "entry", entry: answer },
+      { type: "workPhaseGroup", entries: [after], label: "More work" },
+    ]);
+  });
+
+  it.each(["final", "partial"] as const)("folds progress before a thought or failed tool and a %s answer", (phase) => {
     const turn = completedTurn("turn-1", 70_000);
     const progressBeforeThought = reply("m1", "Checking the result.", turn, "final");
     const thought = commentary("t1", "Reasoning about the next reply.", turn);
-    const afterThought = reply("m2", "Final answer.", turn, "final");
+    const afterThought = reply("m2", "Final answer.", turn, phase);
     expect(buildTranscriptRenderItems({
       entries: [progressBeforeThought, thought, afterThought],
       backend: "acp:antigravity",
@@ -462,7 +521,7 @@ describe("buildTranscriptRenderItems", () => {
       status: "failed",
       details: [{ id: "call-fail", kind: "command", label: "pnpm test", status: "failed" }],
     };
-    const afterFailure = reply("m4", "Tests failed on line 12.", turn, "final");
+    const afterFailure = reply("m4", "Tests failed on line 12.", turn, phase);
     expect(buildTranscriptRenderItems({
       entries: [progressBeforeFailure, failedCommand, afterFailure],
       backend: "acp:antigravity",
