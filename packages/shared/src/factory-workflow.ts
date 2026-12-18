@@ -94,7 +94,53 @@ export interface FactoryPromptSnippet {
   revision: number;
 }
 
+export type FactoryProjectModelRole = "decision" | "investigation" | "review" | "repair" | "fallback";
+
+export interface FactoryProjectAutomation {
+  mode: "observe" | "live";
+  paused: boolean;
+  excludedThreadRefs: string[];
+  repairAuthority: "ask" | "auto_push";
+  mergeAuthority: "observe" | "auto_low";
+  /** Operator-authorized daily ceiling in USD. Zero forbids spending. */
+  spendUsd: number;
+  models: Partial<Record<FactoryProjectModelRole, string>>;
+}
+
+export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {
+  return assignment?.automation ?? {
+    mode: "observe", paused: false, excludedThreadRefs: [], repairAuthority: "ask",
+    mergeAuthority: "observe", spendUsd: 0, models: {},
+  };
+}
+
+export type FactoryProjectSetupRequest =
+  | { projectKey: string }
+  | {
+    projectKey: string;
+    action: "preview" | "save";
+    expectedRevision: string;
+    assignment: FactoryProjectWorkflowAssignment;
+    tracked: boolean;
+  };
+
+export interface FactoryProjectSetupSnapshot {
+  projectKey: string;
+  revision: string;
+  tracked: boolean;
+  owner: { instanceId: string; label: string };
+  ownership: { complete: boolean; warnings: string[] };
+  eligibleThreadRefs: string[];
+  assignment: FactoryProjectWorkflowAssignment;
+  automation: FactoryProjectAutomation;
+  openPrAuthority: FactoryOpenPrAuthority;
+  workflow: ResolvedProjectWorkflow;
+  profileWorkflow: ResolvedProjectWorkflow;
+  preview: { stepId: string; automatic: boolean; reason: string }[];
+}
+
 export interface FactoryProjectWorkflowAssignment {
+  automation?: FactoryProjectAutomation;
   workflowId: string;
   openPrAuthority?: FactoryOpenPrAuthority;
   override?: {
