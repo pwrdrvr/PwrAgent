@@ -55,6 +55,16 @@ const execFileAsync = promisify(execFile);
 
 const acpTransportLog = getMainLogger("pwragent:acp-transport");
 
+type AntigravityLaunch = {
+  mode: "plain" | "worker";
+  probe: "not-requested" | "unresolved" | "timeout" | "error" | "mismatch" | "matched" | "replaced";
+  probeMs?: number;
+};
+
+function isAntigravityWorkerFlag(arg: string): boolean {
+  return arg === "--process-per-session" || arg.startsWith("--process-per-session=");
+}
+
 type AcpStdioChildProcess = OwnedChildProcess & {
   stdin: Writable | null;
   stdout: Readable | null;
@@ -297,6 +307,10 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     return this.current?.line.antigravityPlain ?? false;
   }
 
+  get antigravityLaunch(): Readonly<AntigravityLaunch> | undefined {
+    return this.current?.line.antigravityLaunch;
+  }
+
   get pwragentSkillsLoaded(): boolean {
     return this.current?.line.pwragentSkillsLoaded ?? false;
   }
@@ -511,6 +525,9 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
 
 class AcpLineStdioTransport implements JsonRpcTransport {
   antigravityPlain = false;
+  antigravityLaunch?: AntigravityLaunch;
+  private probe: AntigravityLaunch["probe"] = "not-requested";
+  private probeMs?: number;
   private childProcess: AcpStdioChildProcess | null = null;
   private launchDirectory?: Promise<string>;
   private sandboxGitConfigDirectory?: Promise<string | undefined>;
@@ -736,6 +753,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     descriptor: AcpLaunchDescriptor, env: NodeJS.ProcessEnv, cwd: string,
   ): Promise<boolean> {
     const { command, managedAntigravityFallback, antigravityPlainVersion } = descriptor;
+    this.probe = "unresolved";
     const lookup = { env, cwd: descriptor.cwd };
     const hold = await holdAntigravityExecutable(command, lookup, managedAntigravityFallback);
     try {
@@ -753,8 +771,23 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         (await execFileAsync(file, ["--version"], {
           cwd: directory, env: launchEnv, timeout: 2000, maxBuffer: 4096, windowsHide: true,
         })).stdout);
-      const version = await readVersion(executable, cwd, { ...env, ...MANAGED_ANTIGRAVITY_ENV }).catch(() => undefined);
-      if (version?.trim() !== antigravityPlainVersion) return false;
+      const start = performance.now();
+      try {
+        const version = await readVersion(executable, cwd, { ...env, ...MANAGED_ANTIGRAVITY_ENV });
+        if (version.trim() !== antigravityPlainVersion) {
+          this.probe = "mismatch";
+          return false;
+        }
+      } catch (error) {
+        // Cancellation ends the whole launch. Only verification failures can fall back to a worker.
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        // execFile kills a timed-out child. Never include its output or command in diagnostics.
+        const failure = error as { killed?: boolean; code?: string } | null;
+        this.probe = failure?.killed && !failure.code ? "timeout" : "error";
+        return false;
+      } finally {
+        this.probeMs = Math.round(performance.now() - start);
+      }
       await spawnWithAntigravityRuntimeHold(
         executable, lookup, (resolved, managed) => {
           // Check the file again at spawn so a concurrent replacement keeps
@@ -763,10 +796,10 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           this.antigravityPlain = current !== undefined
             && current.dev === original.dev && current.ino === original.ino
             && current.size === original.size && current.ctimeMs === original.ctimeMs;
+          this.probe = this.antigravityPlain ? "matched" : "replaced";
           const launch = this.antigravityPlain ? {
             ...descriptor,
-            args: descriptor.args.filter((arg) => arg !== "--process-per-session"
-              && !arg.startsWith("--process-per-session=")),
+            args: descriptor.args.filter((arg) => !isAntigravityWorkerFlag(arg)),
           } : descriptor;
           return this.spawnChild(launch, resolved, managed || this.antigravityPlain
             ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env, cwd);
@@ -807,6 +840,13 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     });
 
     this.childProcess = child;
+    if (descriptor.backendId === "acp:antigravity") {
+      this.antigravityLaunch = {
+        mode: descriptor.args.some(isAntigravityWorkerFlag) ? "worker" : "plain",
+        probe: this.probe,
+        probeMs: this.probeMs,
+      };
+    }
     const { stdin, stdout, stderr } = child;
     const failPipe = (error: Error): void => this.disconnect(error, true);
     // Keep error listeners through teardown. Streams can emit independently

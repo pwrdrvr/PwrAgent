@@ -81,15 +81,19 @@ function createBundledToolsDirectory(): string {
 
 describe("AcpStdioJsonRpcTransport", () => {
   it.each([
-    { version: "1.5.20", replaced: false, plain: true },
-    { version: "1.5.21", replaced: false, plain: false },
-    { version: "1.5.20", replaced: true, plain: false },
-  ])("checks the resolved Antigravity $version before launch (replaced: $replaced)", async ({ version, replaced, plain }) => {
+    { version: "1.5.20", probe: "matched", plain: true },
+    { version: "1.5.21", probe: "mismatch", plain: false },
+    { version: "1.5.20", probe: "replaced", plain: false },
+    { version: "1.5.20", probe: "timeout", plain: false },
+    { version: "1.5.20", probe: "error", plain: false },
+  ])("only removes the Antigravity worker flag after a verified match ($probe)", async ({ version, probe, plain }) => {
     const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-version-"));
     const executable = path.join(owner, process.platform === "win32" ? "agy.exe" : "agy");
     writeFileSync(executable, "", { mode: 0o700 });
     const readAntigravityVersion = vi.fn(async () => {
-      if (replaced) writeFileSync(executable, "replacement");
+      if (probe === "replaced") writeFileSync(executable, "replacement");
+      if (probe === "timeout") throw Object.assign(new Error("private output"), { killed: true, code: null });
+      if (probe === "error") throw new Error("private output");
       return version;
     });
     const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
@@ -109,9 +113,39 @@ describe("AcpStdioJsonRpcTransport", () => {
       expect(realpathSync(resolved)).toBe(realpathSync(executable));
       expect(args).toEqual(plain ? ["acp"] : ["acp", "--process-per-session"]);
       expect(transport.antigravityPlain).toBe(plain);
+      expect(transport.antigravityLaunch).toEqual({
+        mode: plain ? "plain" : "worker", probe, probeMs: expect.any(Number),
+      });
     } finally {
       await transport.close();
       rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
+  it("never spawns an ACP process when the in-flight Antigravity probe is cancelled", async () => {
+    const controller = new AbortController();
+    const probing = Promise.withResolvers<void>();
+    const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({
+        backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
+        command: process.execPath, args: ["acp", "--process-per-session"], antigravityPlainVersion: "1.5.20",
+      }),
+      readAntigravityVersion: async () => {
+        probing.resolve();
+        await once(controller.signal, "abort");
+        throw controller.signal.reason;
+      },
+      spawn,
+    });
+    try {
+      const connecting = transport.connect();
+      await probing.promise;
+      controller.abort();
+      await expect.soft(connecting).rejects.toBe(controller.signal.reason);
+      expect(spawn.mock.calls).toHaveLength(0);
+    } finally {
+      await transport.close();
     }
   });
 
