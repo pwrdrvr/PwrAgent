@@ -224,6 +224,19 @@ export class ReadError extends Error {
   constructor(readonly code: number) { super("PWF3 read refused"); }
 }
 
+export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, before?: string | Uint8Array) {
+  const target = tuple(thread.id, thread.backend);
+  try {
+    return await viewer.read("thread.history", tuple(target, 10, before));
+  } catch (error) {
+    // A page can exceed the frame limit even when its newest message fits.
+    // Only an explicit size refusal permits one smaller read at this anchor.
+    if (!(error instanceof ReadError) || error.code !== WireErrorCode.ERR_ITEM_TOO_LARGE) throw error;
+    return viewer.read("thread.history", tuple(target, 1, before));
+  }
+}
+
 function browserSocket(hostname: string) {
   const socket = new WebSocket("wss://" + hostname + "/v3/fed/ws", "pwragent-fed.v3");
   socket.binaryType = "arraybuffer";

@@ -1,6 +1,6 @@
 import { check } from "../src/pwf3/cbor-values";
 import { connectAuthor } from "../src/connect";
-import { deviceId, fields, inventory, selectedRow, transcriptItems, openViewer, ReadError, tuple, type Machine } from "./viewer";
+import { deviceId, fields, inventory, readHistory, selectedRow, transcriptItems, openViewer, ReadError, type Machine } from "./viewer";
 
 const byId = (id: string) => document.getElementById(id)!;
 const button = (id: string) => byId(id) as HTMLButtonElement;
@@ -138,7 +138,7 @@ function displayHost(host: Machine) {
     try {
       const [header, page] = await Promise.all([
         thread && !next ? selectedRow(viewer, thread, "compact") : undefined,
-        thread ? viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, next))
+        thread ? readHistory(viewer, thread, next)
           : viewer.read("collection.read", inventory(next)),
       ]);
       if (generation !== display) return;

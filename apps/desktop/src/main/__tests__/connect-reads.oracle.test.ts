@@ -9,6 +9,7 @@ import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { Pwf3PeerRole, Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { createNavigationQuerySnapshot } from "@pwragent/owner-core/navigation-query-projection";
 import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { durableFederationCallerScope, type DurableTurnReceipt, type SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
@@ -40,13 +41,18 @@ function dispatchParams(thread: string, backend: string, id: string, created: nu
   return tuple("turn.start", owner.id, id, created, hash, key, input);
 }
 const lookup = (id: string) => tuple("turn.start", owner.id, id, target);
-const foreign = { ...local, id: "b", federation: {} } as NavigationThreadSummary;
+const foreign: NavigationThreadSummary = {
+  ...local, id: "b", linkedDirectories: [],
+  federation: { ref: { backend: "codex", threadId: "b", target: { scope: "remote", instanceId: "other" } }, instanceLabel: "Peer" },
+};
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
 async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
   delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false) {
   const lifetime = new AbortController();
-  let index: Awaited<ReturnType<ConstructorParameters<typeof ConnectReads>[0]["index"]>> = { threads: [local, foreign] };
+  let index = createNavigationQuerySnapshot({
+    directories: [], threads: [{ ...local, linkedDirectories: [] }, foreign],
+  });
   let granted = true;
   const handler = new ConnectReads({ index: async () => index, read, replies: delivery });
   let refresh = () => {};
@@ -73,8 +79,11 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
   return {
     close: () => lifetime.abort(),
     revoke: () => { granted = false; refresh(); },
-    remove: () => { index = { threads: [] }; },
-    replace: (value: typeof index) => { index = value; handler.invalidate(); },
+    remove: () => { index = { directories: [], threads: [] }; },
+    replace: (value: Omit<typeof index, "directories">) => {
+      index = { directories: [], ...value };
+      handler.invalidate();
+    },
     nextEvent: () => new Promise<Pwf3Frame>(resolve => { replies.set(0, resolve); }),
     invalidate: (keys: string[]) => handler.invalidate(new Set(keys)),
     peer,
@@ -416,7 +425,7 @@ it("publishes coverage changes on empty pages and binds them to the revision", a
   const f = await fixture(async () => empty);
   try {
     const versions = new Set<string>();
-    for (const state of ["checking", "degraded", "complete"]) {
+    for (const state of ["checking", "degraded", "complete"] as const) {
       f.replace({ threads: [foreign], coverage: { state } });
       const page = record(body((await f.call("collection.read", inventory)).payload).get(1));
       expect(page.get(6)).toEqual([]);
@@ -424,5 +433,61 @@ it("publishes coverage changes on empty pages and binds them to the revision", a
       versions.add(String(page.get(2)));
     }
     expect(versions.size).toBe(3);
+  } finally { f.close(); }
+});
+
+it("reads a transcript and its compact header without projecting unrelated dashboard rows", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    let titles = 0;
+    const other = { ...local, id: "other", get title() { titles++; return "Unrelated"; } };
+    for (const version of [1, 2]) {
+      f.replace({ threads: [other, { ...local, updatedAt: version }] });
+      const header = await f.call("collection.read", tuple(Id.THREAD_LIST, tuple("exact", "compact", target)));
+      const history = await f.call("thread.history", tuple(target, 10));
+      expect([header.frameType, history.frameType]).toEqual([2, 2]);
+    }
+    expect(titles).toBe(0);
+    await f.call("collection.read", inventory);
+    await f.call("collection.read", inventory);
+    expect(titles).toBe(1);
+  } finally { f.close(); }
+});
+
+it("replaces unpaired surrogates in dashboard text without losing the inventory", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const broken = "a\ud800📱\udc00";
+    f.replace({ threads: [local, { ...local, id: "other", summary: broken,
+      checkoutProject: { key: "key", label: broken }, prs: [{ ...local.prs![0]!, title: broken }] }] });
+    const page = await f.call("collection.read", inventory);
+    expect(page.frameType).toBe(2);
+    const rows = record(body(page.payload).get(1)).get(6);
+    if (!Array.isArray(rows)) throw new Error("Missing inventory");
+    const row = record(rows[1]);
+    const reviews = row.get(21);
+    if (!Array.isArray(reviews)) throw new Error("Missing reviews");
+    expect([row.get(20), row.get(23), record(reviews[0]).get(5)]).toEqual(Array(3).fill("a\uFFFD📱\uFFFD"));
+  } finally { f.close(); }
+});
+
+it("keeps the last delivered history anchor when a multi-message page exceeds the frame budget", async () => {
+  const f = await fixture(async request => {
+    const large = request.before && request.limit !== 1;
+    const messages = Array.from({ length: large ? 2 : 1 }, (_, i) => ({
+      id: request.before ? "older-" + i : "latest", role: "user" as const, text: large ? "x".repeat(135000) : "ok",
+    }));
+    return { replay: { ...empty.replay, messages,
+      pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: request.before ? "end" : "previous" } } };
+  });
+  try {
+    const page = await f.call("thread.history", tuple(target, 10));
+    const anchor = record(body(page.payload).get(1)).get(2);
+    expect(anchor).toBe("latest");
+    expect(code(await f.call("thread.history", tuple(target, 10, anchor)))).toBe(E.ERR_ITEM_TOO_LARGE);
+    const retry = await f.call("thread.history", tuple(target, 1, anchor));
+    expect(retry.frameType).toBe(2);
+    expect(record(body(retry.payload).get(1)).get(2)).toBe("older-0");
+    expect(code(await f.call("thread.history", tuple(target, 1, anchor)))).toBe(E.ERR_CURSOR_EXPIRED);
   } finally { f.close(); }
 });

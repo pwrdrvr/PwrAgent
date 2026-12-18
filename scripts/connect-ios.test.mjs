@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
-import { openViewer, tuple } from "../packages/federation/relay/viewer";
+import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+import { openViewer, ReadError, tuple } from "../packages/federation/relay/viewer";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
   ...await importOriginal(), openViewer: vi.fn(),
@@ -34,7 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function phone({ page, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ page, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -94,7 +95,11 @@ async function phone({ page, write, reply, pending, updated, width = 3, multiple
         return row;
       });
       const next = String(cursor + 1);
-      if (!list) return tuple(rows.map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
+      if (!list) {
+        const limit = args.get(2);
+        history?.(cursor, limit);
+        return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
+      }
       const result = new Map([[6, rows], [7, next]]);
       const response = page ? await page(result, cursor) : result;
       if (exact) return new Map([[6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1))]]);
@@ -130,6 +135,22 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
     expect(added).toBe(expected.length);
   }
   observer.disconnect();
+});
+
+it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at most once (%s)", async outcome => {
+  const attempts = [];
+  const { main, tick } = await phone({ history(cursor, limit) {
+    attempts.push([cursor, limit]);
+    if (!cursor) return;
+    if (outcome === "denied") throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+    if (limit > 1 || outcome === "oversized") throw new ReadError(WireErrorCode.ERR_ITEM_TOO_LARGE);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  main.firstElementChild.click();
+  await tick();
+  expect(attempts).toEqual(outcome === "denied" ? [[0, 10], [1, 10]] : [[0, 10], [1, 10], [1, 1]]);
+  expect(main.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : 3);
 });
 
 it("keeps the earlier page after a double tap on its cursor", async () => {

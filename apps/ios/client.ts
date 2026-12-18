@@ -1,4 +1,4 @@
-import { fields, inventory, openViewer, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { fields, inventory, openViewer, readHistory, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -927,7 +927,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       const [header, page] = await Promise.all([
         cursor ? undefined : selectedRow(viewer, thread, "compact"),
-        viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, cursor)),
+        readHistory(viewer, thread, cursor),
       ]);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));

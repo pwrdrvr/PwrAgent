@@ -13,6 +13,7 @@ import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
 import { ConnectFeed } from "./connect-feed";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
+import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
@@ -24,16 +25,6 @@ for (const id of Object.values(Id)) {
   deniedSources[id] = () => {
     throw Object.assign(new Error("Collection unavailable"), { code: E.ERR_SCOPE_DENIED });
   };
-}
-
-interface Inventory {
-  threads: readonly NavigationThreadSummary[];
-  evaluatedAt?: number;
-  approvalRequestThreadKeys?: ReadonlySet<string>;
-  userInputRequestThreadKeys?: ReadonlySet<string>;
-  inputRequestThreadKeys?: ReadonlySet<string>;
-  openQuestionThreadKeys?: ReadonlySet<string>;
-  coverage?: { state: string };
 }
 
 interface Owner {
@@ -68,9 +59,9 @@ function attention(thread: NavigationThreadSummary, index: Inventory, now: numbe
 // Budgets count UTF-16 units. Keep a complete scalar at the cut so one
 // presentation field cannot make the entire CBOR inventory unencodable.
 function boundedText(text: string, limit: number) {
-  if (text.length <= limit) return text;
   const last = text.charCodeAt(limit - 1);
-  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+  const end = text.length > limit && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  return text.slice(0, end).replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
 }
 
 function wireTitle(value: string) {
@@ -117,23 +108,15 @@ function threadRow(thread: NavigationThreadSummary, index: Inventory, now: numbe
 
 function project(index: Inventory, seq: bigint) {
   const now = index.evaluatedAt ?? Date.now();
-  const members = new Map<string, NavigationThreadSummary>();
   const attentionRows = [], otherRows = [];
   for (const thread of index.threads) {
     if (thread.federation) continue;
-    members.set(JSON.stringify([thread.source, thread.id]), thread);
     const row = threadRow(thread, index, now, "list");
     if (row.get(18) === "recent") otherRows.push(row);
     else attentionRows.push(row);
   }
   const metadata = tuple(index.coverage?.state ?? "complete");
-  return {
-    snapshot: projectCollection(attentionRows.concat(otherRows), seq, undefined, { scope: inventoryScope, metadata }),
-    members,
-    exact(thread: NavigationThreadSummary, compact: boolean) {
-      return projectCollection([threadRow(thread, index, now, compact ? "compact" : "exact")], seq);
-    },
-  };
+  return projectCollection(attentionRows.concat(otherRows), seq, undefined, { scope: inventoryScope, metadata });
 }
 
 export class ConnectReads {
@@ -149,10 +132,14 @@ export class ConnectReads {
   private async inventory(signal: AbortSignal) {
     const index = await this.owner.index(signal);
     signal.throwIfAborted();
+    return index;
+  }
+
+  private dashboard(index: Inventory) {
     let value = this.projections.get(index);
     if (!value) {
       value = project(index, this.sequence);
-      if (value.snapshot.backingBytes <= MAX_PWF3_PROJECTION_BYTES) this.projections.set(index, value);
+      if (value.backingBytes <= MAX_PWF3_PROJECTION_BYTES) this.projections.set(index, value);
     }
     return value;
   }
@@ -201,13 +188,14 @@ export class ConnectReads {
         // A one-shot selection must not invalidate the active list or transcript.
         const cursor = exact ? undefined : feed.select();
         const index = await this.inventory(abort);
-        let snapshot = index.snapshot;
+        let snapshot: ReturnType<typeof project>;
         if (exact) {
           const key = record(scope.get(3));
-          const thread = index.members.get(JSON.stringify([key.get(2), key.get(1)]));
+          const thread = findLocalNavigationThread(index, string(key.get(2)), string(key.get(1)));
           if (!thread) return failure(E.ERR_SCOPE_DENIED);
-          snapshot = index.exact(thread, scope.get(2) === "compact");
-        }
+          const row = threadRow(thread, index, index.evaluatedAt ?? Date.now(), scope.get(2) === "compact" ? "compact" : "exact");
+          snapshot = projectCollection([row], this.sequence);
+        } else snapshot = this.dashboard(index);
         session.refresh();
         abort.throwIfAborted();
         return this.collections.read("connect:" + session.peer, request, {
@@ -228,7 +216,7 @@ export class ConnectReads {
           || args.get(2) !== session.localId || args.has(dispatch ? 8 : 5)) return refuse(E.ERR_SCOPE_DENIED);
         const requestId = string(args.get(3));
         if (!hostId.test(requestId)) return refuse(E.ERR_INVALID_REQUEST);
-        const thread = (await this.inventory(signal)).members.get(JSON.stringify([source, id]));
+        const thread = findLocalNavigationThread(await this.inventory(signal), source, id);
         session.refresh();
         signal.throwIfAborted();
         if (!thread || (session.scopes & 7n) !== 7n) return refuse(E.ERR_SCOPE_DENIED);
@@ -281,7 +269,7 @@ export class ConnectReads {
       const key = JSON.stringify([source, id]);
       const before = args.has(3) ? feed.resolve(key, string(args.get(3))) : undefined;
       if (args.has(3) && !before) return refuse(E.ERR_CURSOR_EXPIRED);
-      const thread = (await this.inventory(signal)).members.get(key);
+      const thread = findLocalNavigationThread(await this.inventory(signal), source, id);
       if (!thread) return refuse(E.ERR_SCOPE_DENIED);
       const { epoch, seq } = feed.select({ threadId: id, backend: source });
       const { replay } = await this.owner.read({
@@ -292,7 +280,7 @@ export class ConnectReads {
       signal.throwIfAborted();
       const latest = await this.inventory(signal);
       session.refresh();
-      const current = latest.members.get(key);
+      const current = findLocalNavigationThread(latest, source, id);
       if (!current || signal.aborted) return refuse(E.ERR_SCOPE_DENIED);
       const turns = replay.messages.map(message => {
         if (Buffer.byteLength(message.text) > 262144) throw new CborSizeError();
@@ -305,10 +293,11 @@ export class ConnectReads {
         }
         return tuple(message.id, items);
       });
-      const cursor = feed.anchor(key, replay.messages[0]?.id,
-        replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined);
-      session.send({ lane: 2, streamId, flags: 0, frameType: 2,
-        payload: fields(tuple(turns, cursor, undefined, tuple(epoch, seq))) });
+      feed.sendPage(key, replay.messages[0]?.id,
+        replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined, anchor => {
+          session.send({ lane: 2, streamId, flags: 0, frameType: 2,
+            payload: fields(tuple(turns, anchor, undefined, tuple(epoch, seq))) });
+        });
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "request_conflict") return refuse(E.ERR_CONFLICT);
       refuse(error instanceof CborSizeError ? E.ERR_ITEM_TOO_LARGE : E.ERR_INVALID_REQUEST);
