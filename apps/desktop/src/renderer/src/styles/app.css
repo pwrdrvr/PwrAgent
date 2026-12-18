@@ -19758,8 +19758,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 .cloudflare-setup__intro { max-width: 76ch; font-size: 14px; }
 .cloudflare-setup__help { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 .cloudflare-setup__help summary { cursor: pointer; color: var(--text-primary); }
-.cloudflare-setup__help[open] > summary { margin-bottom: 10px; }
-.cloudflare-setup__help > :not(summary) + :not(summary) { margin-top: 10px; }
+.cloudflare-setup__help[open] > :not(summary) { margin-top: 10px; }
 .cloudflare-setup__account,
 .cloudflare-setup__endpoint,
 .cloudflare-setup__client { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-block: 12px; border-bottom: 1px solid var(--border-subtle); }
