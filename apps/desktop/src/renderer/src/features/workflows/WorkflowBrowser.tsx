@@ -15,6 +15,7 @@ import { ScriptStepHistory } from "../scripts/ScriptStepHistory";
 import { WorkflowInspector, workflowCount } from "./WorkflowInspector";
 import { WorkflowCatalog, WorkflowCopy, stockEvent, type WorkflowEntry, type WorkflowTarget } from "./WorkflowCatalog";
 import { WorkflowStepDetails, WorkflowTask, stepMode, type TaskRequest } from "./WorkflowStepDetails";
+import { WorkflowWebhook, type EndpointRequest } from "./WorkflowWebhook";
 import { WorkflowRead } from "./workflow-draft";
 import type { WorkflowProjects } from "./WorkflowProjects";
 import { WorkflowEditor, WorkflowChanges } from "./WorkflowEditor";
@@ -275,7 +276,7 @@ function WorkflowView({
       }
       return saved;
     } catch (e) {
-      setError(message(e));
+      setError(args.triggers ? "Event rules were declined. Check the inputs and permissions, then refresh if setup changed." : message(e));
       return undefined;
     } finally {
       setBusy(false);
@@ -319,6 +320,7 @@ function WorkflowView({
   const spend = receipt?.spend;
   // Keep drafts mounted across refresh, but never submit an old form against
   // a new definition while the graph and setup requests are in flight.
+  const endpoint: EndpointRequest = action => call("workflow_event_endpoint", { action }) as ReturnType<EndpointRequest>;
   const form = setup && { setup, save, busy: busy || setup.version !== version || graph?.version !== version };
   if (!graph) return <p role="status">{error || "Loading workflow…"}</p>;
   return <>
@@ -386,7 +388,9 @@ function WorkflowView({
     {form && section === "Triggers" && <WorkflowRunPlan key={generation + ":" + form.setup.revision}
       graph={graph} agentName={agentName} revision={form.setup.revision} busy={form.busy}
       load={() => call("workflow_run_preview", { slug, version, setupRevision: form.setup.revision }) as Promise<WorkflowRunPreview>} />}
+    {!form && actor && error && section === "Triggers" && <WorkflowWebhook request={endpoint} agent={agentName} revokeOnly />}
     {form && <div hidden={section !== "Triggers"}><TriggerForm {...form} graph={graph}
+      agentName={agentName} visible={section === "Triggers"} endpoint={endpoint}
       onDirty={setTriggerDirty} run={input => void control("workflow_trigger", { slug, version, input, setupRevision: form.setup.revision })} /></div>}
     {section === "Versions" && <>
       <h3>Compare with v{graph.version}</h3>

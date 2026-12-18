@@ -29,8 +29,9 @@ async function request({ operation }: WorkflowDesktopRequest) {
       route: { backend: "codex", model: "backup", candidates: ["primary", "backup"], skipped: [0], chosen: 1 },
     }] };
     case "workflow_pr_runs": return [{ ...run, actor: { backend: "codex", threadId: "review-agent" } }];
+    case "workflow_event_endpoint": return { enabled: true, url: "http://127.0.0.1:1234/events/" + "a".repeat(48) };
     case "workflow_setup": return { scope: "agent", version: 1, revision: 1, schema: {}, effective: {},
-      values: {}, missing: [], valid: true, availability: { tasks: true, scriptPins: true, schedule: true, turn_completed: true },
+      values: {}, missing: [], valid: true, availability: { events: true, tasks: true, scriptPins: true, schedule: true, turn_completed: true },
       history: [] } satisfies WorkflowPreview;
     case "workflow_runs": return {
       runs: [run], spend: { baseline: "regular", saved: 920000, measured: 80000, estimated: 0, promptCacheSavedMicros: 36 },

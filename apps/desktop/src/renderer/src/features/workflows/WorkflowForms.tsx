@@ -12,7 +12,10 @@ import { WorkflowConnectors } from "./WorkflowConnectors";
 import { ProjectPicker, type WorkflowProjects } from "./WorkflowProjects";
 import { forgeBinding, workflowInput } from "./workflow-draft";
 import { Select } from "../../components/Select";
-import { SettingsSwitch } from "../settings/SettingsSwitch";
+import { WorkflowInputField } from "./WorkflowInputField";
+import { readSchedule, scheduleFields, WorkflowScheduleFields } from "./WorkflowScheduleFields";
+import type { EndpointRequest } from "./WorkflowWebhook";
+import { WorkflowTriggersPanel } from "./WorkflowTriggersPanel";
 
 type FormProps = {
   onDirty?: (dirty: boolean) => void;
@@ -217,8 +220,7 @@ export function SetupForm({
       {injected.length > 0 && <small>Supplied by the event · {injected.join(", ")}</small>}
       {fixedInputs.map(([key, type]) => <div key={key} className="wf-field">
         <strong>{key} · {type}</strong>
-        <Field disabled={busy} field={{ label: key, type: type === "array" || type === "object" ? "string" : type }}
-          value={typeof binding.input[key] === "object" ? JSON.stringify(binding.input[key]) : binding.input[key]}
+        <WorkflowInputField disabled={busy} label={key} type={type} value={binding.input[key]}
           change={value => update({ input: { ...binding.input, [key]: value } })} />
       </div>)}
       {!available && <p role="alert">Forge triggers are unavailable on this owner.</p>}
@@ -320,109 +322,39 @@ export function SetupForm({
   </div>;
 }
 
-const cooldownUnits = { seconds: 1000, minutes: 60000, hours: 3600000 };
-
-function Cooldown({ value, change, disabled }: { value: number; change: (ms: number) => void; disabled: boolean }) {
-  const [unit, setUnit] = useState<keyof typeof cooldownUnits>("seconds");
-  const factor = cooldownUnits[unit];
-  const [draft, setDraft] = useState<string>();
-  const amount = draft !== undefined && Number(draft) * factor === value ? draft : String(value / factor);
-  return <div className="wf-tools">
-    <label>Cooldown
-      <input inputMode="decimal" value={amount} disabled={disabled} onChange={e => {
-        const text = e.target.value;
-        if (!/^\d*(?:\.\d{0,3})?$/.test(text)) return;
-        const next = Math.round(Number(text || 0) * factor);
-        if (!Number.isSafeInteger(next) || next > 604800000) return;
-        setDraft(text);
-        change(next);
-      }} onBlur={() => setDraft(undefined)} />
-    </label>
-    <Select aria-label="Cooldown unit" value={unit} disabled={disabled}
-      options={Object.keys(cooldownUnits).map(value => ({ label: value, value }))}
-      onChange={next => { setDraft(undefined); setUnit(next as keyof typeof cooldownUnits); }} />
-  </div>;
-}
-
-function eventRows(text: string): Record<string, unknown>[] | undefined {
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed) && parsed.length <= 16 && parsed.every(rule => rule && typeof rule === "object"
-      && ["turn_completed", "inbound_message"].includes(rule.kind))) return parsed;
-  } catch {
-    // An incomplete edit must not clear the last valid fields.
-  }
-  return undefined;
-}
-
-export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProps & {
+export function TriggerForm({ setup, save, busy, graph, run, onDirty, endpoint, visible, agentName }: FormProps & {
+  endpoint?: EndpointRequest; visible?: boolean; agentName?: string;
   graph: WorkflowGraph; run: (input: WorkflowValues) => void;
 }) {
   const { binding, availability } = setup;
   const initialSource = binding?.kind === "turn_completed" ? "turn_completed" : "schedule";
   const [source, setSource] = useState<"schedule" | "turn_completed">(initialSource);
   const [turnId, setTurn] = useState(binding?.kind === "turn_completed" ? binding.turnId : "");
-  const interval = binding?.kind === "schedule" && binding.schedule.kind === "interval" ? binding.schedule : undefined;
-  const [every, setEvery] = useState(String(interval?.every ?? 60));
-  const [unit, setUnit] = useState(interval?.unit ?? "minutes");
-  const [advanced, setAdvanced] = useState(binding?.kind === "schedule" && !interval);
-  const [schedule, setSchedule] = useState(JSON.stringify(binding?.kind === "schedule"
-    ? binding.schedule : { kind: "interval", every: 60, unit: "minutes" }, null, 2));
+  const savedSchedule = binding?.kind === "schedule" ? binding.schedule : undefined;
+  const [schedule, setSchedule] = useState(() => scheduleFields(savedSchedule));
   const [values, setValues] = useState<WorkflowValues>(binding?.input ?? {});
   const [error, setError] = useState("");
   const current = setup.version + ":" + setup.revision;
   const [draft, setDraft] = useState<string>();
-  const [events, setEvents] = useState<{ revision: number; text: string; previous?: Record<string, unknown>[] }>();
-  const eventHint = useId();
-  const [validated, setValidated] = useState<string>();
-  const eventText = events?.text ?? JSON.stringify(setup.triggers ?? [], null, 2);
-  const parsed = eventRows(eventText);
-  const rows = parsed ?? events?.previous ?? [];
-  function writeEvents(rules: unknown[]) {
-    setValidated(undefined);
-    setEvents({ revision: events?.revision ?? setup.revision, text: JSON.stringify(rules, null, 2) });
-    setError("");
-  }
+  const [events, setEvents] = useState(false);
   const stale = !!draft && current !== draft;
-  const staleEvents = !!events && setup.revision !== events.revision;
-  const primaryLocked = busy || !!events;
-  const rulesLocked = busy || !!draft;
-  const rowsLocked = rulesLocked || staleEvents || !parsed;
-  async function submitEvents(action: "preview" | "bind_events") {
-    try {
-      setError("");
-      const triggers = JSON.parse(eventText);
-      const result = await save({ action, revision: setup.revision, triggers });
-      if (!result) return;
-      if (action === "preview") setValidated(eventText);
-      else {
-        setEvents(undefined);
-        setValidated(undefined);
-      }
-    } catch {
-      setError("Check the event rules JSON.");
-    }
-  }
+  const primaryLocked = busy || events;
   useEffect(() => onDirty?.(!!draft || !!events), [draft, events, onDirty]);
   const edit = () => setDraft(draft ?? current);
   useEffect(() => {
     if (draft) return;
     setSource(initialSource);
-    setEvery(String(interval?.every ?? 60));
-    setUnit(interval?.unit ?? "minutes");
-    setAdvanced(binding?.kind === "schedule" && !interval);
     setTurn(binding?.kind === "turn_completed" ? binding.turnId : "");
-    setSchedule(JSON.stringify(binding?.kind === "schedule" ? binding.schedule
-      : { kind: "interval", every: 60, unit: "minutes" }, null, 2));
+    setSchedule(scheduleFields(savedSchedule));
     setValues(binding?.input ?? {});
-  }, [binding, draft, interval, initialSource]);
+  }, [binding, draft, savedSchedule, initialSource]);
   function submit(manual: boolean) {
     try {
       setError("");
       const input = workflowInput(graph.inputs, values, false);
       if (manual) return run(input);
       const details = source === "schedule" ? {
-        schedule: advanced ? JSON.parse(schedule) : { kind: "interval", every: Number(every), unit },
+        schedule: readSchedule(schedule),
       } : { turnId };
       void save({ action: "bind", revision: setup.revision, binding: { kind: source, ...details, enabled: true, input } })
         .then(result => { if (result) setDraft(undefined); });
@@ -447,8 +379,7 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
     <p>Each manual run uses these inputs once. A saved trigger reuses them until replaced or paused.</p>
     {Object.entries(graph.inputs).map(([key, type]) => <div className="wf-field" key={key}>
       <strong>{key} · {type}</strong>
-      <Field disabled={primaryLocked} field={{ label: key, type: type === "array" || type === "object" ? "string" : type }}
-        value={typeof values[key] === "object" ? JSON.stringify(values[key]) : values[key]}
+      <WorkflowInputField disabled={primaryLocked} label={key} type={type} value={values[key]}
         change={value => { edit(); setValues({ ...values, [key]: value }); }} />
     </div>)}
     {setup.missing.length > 0 && <p>Required setup · {setup.missing.join(", ")}</p>}
@@ -467,25 +398,8 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
     <Select aria-label="Trigger source" disabled={primaryLocked} value={source} onChange={value => { edit(); setSource(value); }} options={[
       { value: "schedule", label: "Schedule" }, { value: "turn_completed", label: "Local turn completed" },
     ]} />
-    {source === "schedule" ? <>
-      <div className="wf-tools">
-        <Select aria-label="Schedule format" disabled={primaryLocked} value={advanced ? "advanced" : "interval"}
-          options={[{ value: "interval", label: "Repeat every" }, { value: "advanced", label: "Advanced schedule" }]}
-          onChange={v => { edit(); setAdvanced(v === "advanced"); }} />
-        {!advanced && <>
-          <input inputMode="numeric" aria-label="Repeat interval" disabled={primaryLocked} value={every}
-            onChange={e => { if (/^\d*$/.test(e.target.value)) { edit(); setEvery(e.target.value); } }} />
-          <Select aria-label="Interval unit" disabled={primaryLocked} value={unit} options={[
-            { value: "minutes", label: "minutes" }, { value: "hours", label: "hours" },
-          ]} onChange={v => { edit(); setUnit(v); }} />
-        </>}
-      </div>
-      {advanced && <>
-        <p>Use an interval, weekdays or weekly automation schedule in local time.</p>
-        <textarea aria-label="Automation schedule JSON" disabled={primaryLocked} rows={6} value={schedule}
-          onChange={e => { edit(); setSchedule(e.target.value); }} />
-      </>}
-    </> : <label>Turn ID · one successful completion in this Agent while the owner is online
+    {source === "schedule" ? <WorkflowScheduleFields fields={schedule} disabled={primaryLocked}
+      change={next => { edit(); setSchedule(next); }} /> : <label>Turn ID · one successful completion in this Agent while the owner is online
       <input disabled={primaryLocked} value={turnId} onChange={e => { edit(); setTurn(e.target.value); }} /></label>}
     {!availability[source] && <p>This trigger source is unavailable on this owner.</p>}
     {availability.forge && <p>{binding?.kind === "forge"
@@ -496,79 +410,8 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
     <button type="button" disabled={!ready || !!events || !availability[source]} onClick={() => submit(false)}>
       {binding?.enabled ? "Replace trigger" : "Enable trigger"}
     </button>
-    {!stockEvent(graph.slug) && graph.slug !== "dreaming" && <>
-      <h3>Additional event rules · v{graph.version}</h3>
-      <p>Inbound messages · {availability.inbound_message ? "Listening for authorized messages" : "Unavailable on this owner"}.
-        {" "}Choose a channel and sender. Message rules can only run conditions and pinned scripts without tool or data access.</p>
-      <p>Up to 16 rules, in order. The first match sets inputs and cooldown. An event starts this workflow once per Agent.</p>
-      {setup.triggers?.map((rule, i) => <small key={i}>
-        {i + 1} · {rule.enabled ? "Enabled" : "Paused"} · {rule.kind === "turn_completed"
-          ? "Local turn " + rule.turnId : rule.kind === "event" ? rule.eventName : [rule.platform, rule.conversationId, rule.actorId, rule.prefix].filter(Boolean).join(" / ")}
-        {" · "}{(rule.cooldownMs ?? 0) / 1000} s cooldown
-      </small>)}
-      <details open={!!events || undefined}>
-        <summary>Edit event rules</summary>
-        <p>Use an empty array to clear additional rules. Message inputs may declare text, platform, connectionId, conversationId, actorId and id as strings.</p>
-        <div className="wf-tools">
-          {(["turn_completed", "inbound_message"] as const).map(kind => <button type="button" key={kind} disabled={rowsLocked}
-            onClick={() => {
-              try {
-                const rules = JSON.parse(eventText);
-                if (!Array.isArray(rules)) throw new Error();
-                const fields = kind === "turn_completed" ? { turnId: "" }
-                  : { platform: "", conversationId: "", actorId: "" };
-                const rule = { kind, enabled: false, ...fields, input: {}, cooldownMs: 0 };
-                if (rules.length >= 16) return setError("Remove a rule before adding another.");
-                writeEvents([...rules, rule]);
-              } catch {
-                setError("Enter a JSON array of event rules.");
-              }
-            }}>{kind === "turn_completed" ? "Add completion rule" : "Add message rule"}</button>)}
-        </div>
-        {rows.map((rule, index) => {
-          const fields = rule.kind === "turn_completed" ? { turnId: "Turn ID" } : {
-            platform: "Platform", connectionId: "Connection ID (optional)", conversationId: "Conversation ID",
-            actorId: "Sender ID", prefix: "Message prefix (optional)",
-          };
-          function update(key: string, value: unknown) {
-            writeEvents(rows.map((row, i) => i === index ? { ...row, [key]: value } : row));
-          }
-          return <fieldset key={index} disabled={rowsLocked}>
-            <legend>Rule {index + 1} · {rule.kind === "turn_completed" ? "Local turn completed" : "Inbound message"}</legend>
-            {Object.entries(fields).map(([key, label]) => <label key={key} className="wf-field">{label}
-              <input value={String(rule[key] ?? "")} onChange={event => update(key, event.target.value || undefined)} />
-            </label>)}
-            <Cooldown value={Number(rule.cooldownMs ?? 0)} disabled={rowsLocked} change={ms => update("cooldownMs", ms)} />
-            <div className="wf-tools">Enabled
-              <SettingsSwitch label={"Enable rule " + (index + 1)} checked={rule.enabled === true} disabled={rowsLocked}
-                onChange={enabled => update("enabled", enabled)} />
-            </div>
-            <button type="button" onClick={() => writeEvents(rows.filter((_, i) => i !== index))}>Remove rule {index + 1}</button>
-          </fieldset>;
-        })}
-        <p>Use the JSON below for fixed input values and rule order.</p>
-        <textarea aria-label="Event rules JSON" rows={10} disabled={rulesLocked} value={eventText}
-          aria-invalid={!parsed} aria-describedby={parsed ? undefined : eventHint} onChange={event => {
-            setValidated(undefined);
-            setEvents({ revision: events?.revision ?? setup.revision, text: event.target.value, previous: rows });
-          }} />
-        {!parsed && <p role="alert" id={eventHint}>Enter an array of up to 16 completion or message rules. The fields show the last valid rules.</p>}
-        {staleEvents && <p role="alert">Setup changed. Compare the saved rules above before keeping your edits.
-          <button type="button" onClick={() => {
-            setValidated(undefined);
-            setEvents({ revision: setup.revision, text: eventText, previous: rows });
-          }}>Keep event edits</button></p>}
-        {draft ? <p>Save or discard trigger edits before editing event rules.</p>
-          : events && <p role="status">{validated === eventText ? "Rules validated." : "Validate rules before saving."}</p>}
-        <button type="button" disabled={rowsLocked || !events} onClick={() => void submitEvents("preview")}>Validate rules</button>
-        <button type="button" disabled={!ready || staleEvents || !!draft || validated !== eventText}
-          onClick={() => void submitEvents("bind_events")}>Save event rules</button>
-        <button type="button" disabled={busy || !events} onClick={() => {
-          setEvents(undefined);
-          setValidated(undefined);
-          setError("");
-        }}>Discard event edits</button>
-      </details>
-    </> }
+    {!stockEvent(graph.slug) && graph.slug !== "dreaming" && <WorkflowTriggersPanel
+      setup={setup} graph={graph} save={save} busy={busy} primaryDraft={!!draft} onDirty={setEvents}
+      agent={agentName} endpoint={visible !== false ? endpoint : undefined} />}
   </div>;
 }
