@@ -1,3 +1,4 @@
+import { DelimitedTextReader } from "../delimited-text-reader.js";
 import path from "node:path";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
@@ -1282,7 +1283,7 @@ async function listUntrackedDirectoryFilesLimited(
   }
 
   const repoPaths: string[] = [];
-  let pending = "";
+  const records = new DelimitedTextReader("\0");
   let bytesRead = 0;
   const result = await streamGitCommand(cwd, [
     "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--", repoPath,
@@ -1292,17 +1293,13 @@ async function listUntrackedDirectoryFilesLimited(
     purpose: "working-state",
     onStdout: (chunk) => {
       bytesRead += Buffer.byteLength(chunk);
-      pending += chunk;
-      let separatorIndex = pending.indexOf("\0");
-      while (separatorIndex >= 0) {
-        const record = pending.slice(0, separatorIndex);
-        pending = pending.slice(separatorIndex + 1);
+      for (const record of records.push(chunk)) {
+        if (record === null) return false;
         const normalized = normalizeGitRelativePath(record);
         if (normalized && includeRepoPath(normalized)) {
           repoPaths.push(normalized);
           if (repoPaths.length > limit) return false;
         }
-        separatorIndex = pending.indexOf("\0");
       }
       return bytesRead <= UNTRACKED_DIRECTORY_EXPANSION_MAX_BYTES;
     },
