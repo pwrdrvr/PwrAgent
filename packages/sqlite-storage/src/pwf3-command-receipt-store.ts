@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { DurableRequestReceipt } from "@pwragent/owner-core/durable-turn-request-storage";
 import type { CommandReceiptStore, StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
 import { commandSchemas, type Receipt, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
-import { SqliteDurableTurnRequestStore } from "./durable-turn-request-store";
+import { legacyCommandKey, SqliteDurableTurnRequestStore } from "./durable-turn-request-store";
 import type { StateDb } from "./state-db";
 
 type Row = {
@@ -12,12 +12,11 @@ type Row = {
   receipt_json: string;
 };
 
-// A reattach result includes the terminal screen. Only the live caller
-// receives it. After reconnect, use the authorized pty.snapshot query.
+// Terminal screens and generated commit messages are live responses only.
 // Validate before projecting so unexpected command fields still fail closed.
 function metadata(receipt: Receipt) {
   const { value } = commandSchemas(receipt.tag).receipt.parse(receipt, "encode", []);
-  if (value.tag === "pty.reattach") delete value.result;
+  if (value.tag === "pty.reattach" || value.tag === "git.draft") delete value.result;
   return value;
 }
 
@@ -46,7 +45,6 @@ function newEpoch() {
 
 export class SqliteCommandReceiptStore implements CommandReceiptStore {
   private readonly legacy: SqliteDurableTurnRequestStore;
-  private readonly emptyEpoch = newEpoch();
   private reservation?: { key: string; cursor: ReplayCursor };
 
   constructor(private readonly stateDb: StateDb) {
@@ -83,9 +81,7 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
   }
 
   writeLegacy(scope: string, receipt: DurableRequestReceipt, event: Receipt) {
-    const caller = "operation" in receipt ? JSON.parse(scope)[1] as string : scope;
-    const key = JSON.stringify([receipt.ownerInstanceId, caller, receipt.id]);
-    this.append(key, event);
+    this.append(legacyCommandKey(scope, receipt), event);
     this.legacy.write(scope, receipt);
   }
 
@@ -93,8 +89,9 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
     const row = this.stateDb.raw.prepare(`
       SELECT epoch, seq FROM pwf3_command_events WHERE command_key = ? ORDER BY seq DESC LIMIT 1
     `).safeIntegers().get(key) as { epoch: string; seq: bigint } | undefined;
-    // A pre-cutover lookup has no proven replay history across a restart.
-    return row ? { epoch: BigInt(row.epoch), seq: row.seq } : { epoch: this.emptyEpoch, seq: 0n };
+    // Without a log, even two reads on this handle cannot prove continuity.
+    // Another WAL writer may have created and retired the log between reads.
+    return row ? { epoch: BigInt(row.epoch), seq: row.seq } : { epoch: newEpoch(), seq: 0n };
   }
 
   advance(key: string, admissionAt?: bigint): ReplayCursor {
@@ -108,7 +105,7 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
       db.prepare("DELETE FROM pwf3_command_events WHERE command_key = ? AND expires_at <= ?").run(key, admissionAt);
     }
     // A pruned and recreated log cannot inherit a previous replay position.
-    const cursor = seq === 0n || admissionAt !== undefined
+    const cursor = seq > 0n && admissionAt !== undefined
       ? { epoch: newEpoch(), seq: 1n }
       : { epoch, seq: seq + 1n };
     this.reservation = { key, cursor };

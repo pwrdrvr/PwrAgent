@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import fc from "fast-check";
+import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { CommandReceipts, commandHash, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import { durableFederationCallerScope, DURABLE_TURN_REQUEST_RETENTION_MS } from "@pwragent/shared/contracts/durable-turn-requests";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -134,6 +137,35 @@ it("never repeats an effect when completion could not commit after dispatch", as
   expect(run).toHaveBeenCalledTimes(1);
 });
 
+it("fences legacy start and steer against a native claim on another WAL handle until expiry", async () => {
+  const open = profile();
+  const native = engine(new SqliteCommandReceiptStore(open()));
+  const storage = new SqliteDurableTurnRequestStore(open());
+  const id = "00000000-0000-4000-8000-000000000001";
+  let now = 101;
+  const dispatch = vi.fn(async () => ({ ...target, turnId: "turn" }));
+  const steer = vi.fn(async () => ({ ...target, ok: true, requestId: id, turnId: "turn", disposition: "steered" } as const));
+  const legacy = new DurableTurnRequestService({
+    storage, ownerInstanceId: "owner", now: () => now, authorize: async () => {}, dispatch, steer,
+  });
+  const start = {
+    clientRequest: { version: 1 as const, id, createdAt: now, payloadHash: "" },
+    request: { ...target, input: [{ type: "text" as const, text: body }] },
+  };
+  const control = { clientRequest: { ...start.clientRequest }, request: { ...start.request, expectedTurnId: "turn" } };
+  start.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", start)).digest("hex");
+  control.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableSteerRequest("owner", control)).digest("hex");
+  await native.dispatch(caller, await command(id), dispatched);
+  await expect(legacy.submit(scope, start)).rejects.toMatchObject({ code: "request_conflict" });
+  await expect(legacy.submitSteer(scope, control)).rejects.toMatchObject({ code: "request_conflict" });
+  expect(storage.count()).toBe(0);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(steer).not.toHaveBeenCalled();
+  now = expiry;
+  expect((await legacy.submit(scope, start)).state).toBe("dispatched");
+  expect(dispatch).toHaveBeenCalledOnce();
+});
+
 function seedLegacy(db: StateDb, steerExpiry = expiry) {
   const legacy = new SqliteDurableTurnRequestStore(db);
   const row = {
@@ -188,19 +220,45 @@ it("returns a live terminal snapshot without recording output in any command eve
   expect(run).toHaveBeenCalledOnce();
 });
 
-it("never rewinds the same replay epoch when a later legacy event expires first", () => {
-  const db = profile()();
+it("returns a generated Git draft only to the live caller and never stores the message", async () => {
+  const open = profile();
+  const db = open();
+  const service = engine(new SqliteCommandReceiptStore(db));
+  const viewer = { ...caller, grants: 32n };
+  const identity = { ...lookup, tag: "git.draft", target: { dirId: "dir" } } as const;
+  const request = { ...identity, createdAtMs: 100n, payloadHash: new Uint8Array(32),
+    typedInput: { branch: "main", expectedHead: "abc" } } satisfies Dispatch;
+  const dispatch = { ...request, payloadHash: await commandHash(request, encode) };
+  const result = { message: "private helper-generated commit message" };
+  const run = vi.fn(async (_work: CommandWork) => ({ state: "dispatched" as const, result }));
+  expect((await service.dispatch(viewer, dispatch, run)).result).toEqual(result);
+  service.update(run.mock.calls[0][0], { state: "completed", outcome: "completed" });
+  const events = db.raw.prepare("SELECT receipt_json FROM pwf3_command_events").pluck().all();
+  expect(JSON.stringify(events)).not.toContain(result.message);
+  const reopened = engine(new SqliteCommandReceiptStore(open()));
+  expect(reopened.lookup(viewer, identity).result).toBeUndefined();
+  expect((await reopened.dispatch(viewer, dispatch, run)).result).toBeUndefined();
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("never reuses either legacy replay epoch after another writer prunes a shorter-lived steer", () => {
+  const open = profile();
+  const db = open();
   seedLegacy(db, expiry - 1);
   const store = new SqliteCommandReceiptStore(db);
   const service = engine(store, 300100);
   const start = { ...lookup, tag: "turn.start" as const };
+  const initial = engine(store).lookup(caller, start);
+  expect(initial).toMatchObject({ state: "dispatching", snapshot: { seq: 0n } });
   service.lookup(caller, start);
   const head = service.lookup(caller, { ...lookup, tag: "turn.steer" }).snapshot;
   expect(head.seq).toBe(2n);
-  store.transaction(() => store.pruneExpired(BigInt(expiry - 1)));
+  const writer = new SqliteCommandReceiptStore(open());
+  writer.transaction(() => writer.pruneExpired(BigInt(expiry - 1)));
   const remaining = engine(store, expiry - 1).lookup(caller, start);
-  expect(remaining.queueEntryId).toBe("old");
-  expect(remaining.snapshot.epoch !== head.epoch || remaining.snapshot.seq >= head.seq).toBe(true);
+  expect(remaining).toMatchObject({ state: "uncertain", queueEntryId: "old", snapshot: { seq: 0n } });
+  expect(remaining.snapshot.epoch).not.toBe(head.epoch);
+  expect(remaining.snapshot.epoch).not.toBe(initial.snapshot.epoch);
 });
 
 it("starts a new epoch even if a second owner inserted a shorter lifetime between sweeps", async () => {
