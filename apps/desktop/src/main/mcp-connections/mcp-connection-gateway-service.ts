@@ -3461,7 +3461,10 @@ export class McpConnectionGatewayService {
     this.bridgeServer = undefined;
     this.bridgeSocketPath = undefined;
     if (server) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const socket of this.rpcSockets) socket.destroy();
+      });
     }
     const directory = this.bridgeSocketDirectory;
     this.bridgeSocketDirectory = undefined;
@@ -5586,9 +5589,9 @@ export class McpConnectionGatewayService {
   }
 
   private handleBridgeSocket(socket: Socket): void {
-    // In-flight RPCs keep their old bound of 32 sockets. A socket that turns
-    // out to be an attach leaves this count when it is classified.
-    if (this.activeRpcSockets >= MAX_RPC_CONNECTIONS) {
+    // In-flight RPCs are bounded at 32 sockets. Accepted attachments move
+    // out of this count and into their own pool.
+    if (this.closePromise || this.activeRpcSockets >= MAX_RPC_CONNECTIONS) {
       socket.destroy();
       return;
     }
@@ -5611,9 +5614,12 @@ export class McpConnectionGatewayService {
       if (refused) return;
       for (const line of lines.push(chunk)) {
         if (line === null) {
-          // Stop reading while the refusal drains.
+          // Discard further input while the refusal drains so the peer's FIN
+          // can reach the close handler. Traffic cannot extend this deadline.
           refused = true;
-          socket.pause();
+          const deadline = setTimeout(() => socket.destroy(), MCP_CONNECTION_TOOL_TIMEOUT_MS);
+          deadline.unref();
+          socket.once("close", () => clearTimeout(deadline));
           this.respond(socket, { ok: false, error: "request too large" });
           return;
         }
@@ -5757,11 +5763,11 @@ export class McpConnectionGatewayService {
    * same thread, and the next request starts a fresh process.
    */
   private attachBridge(token: string, grant: BridgeGrant, socket: Socket): void {
-    if (this.rpcSockets.delete(socket)) this.activeRpcSockets -= 1;
     if (this.bridgeAttachmentCount >= MAX_BRIDGE_ATTACHMENTS) {
       this.respond(socket, { ok: false, error: "too many attached bridges" });
       return;
     }
+    if (this.rpcSockets.delete(socket)) this.activeRpcSockets -= 1;
     socket.setTimeout(0);
     let sockets = this.bridgeAttachments.get(token);
     if (!sockets) {

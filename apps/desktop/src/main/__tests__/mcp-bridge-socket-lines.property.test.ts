@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { connect } from "node:net";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +19,28 @@ const lines = fc.oneof(fc.json(), fc.string(), fc.constantFrom("null", "[]", "0"
 
 const services: McpConnectionGatewayService[] = [];
 
+async function openBridge() {
+  const service = new McpConnectionGatewayService({
+    bridgeEntryPath: "/test/mcp-connection-bridge.js",
+    settings: {
+      clearMcpConnectionCredentials: vi.fn(async () => undefined),
+      clearPwrSnapMcpCredential: vi.fn(async () => undefined),
+      resolveMcpConnectionCredentials: vi.fn(async () => undefined),
+      resolvePwrSnapMcpCredential: vi.fn(async () => undefined),
+      resolvePwrGitMcpCredential: vi.fn(async () => undefined),
+      clearPwrGitMcpCredential: vi.fn(async () => undefined),
+      saveMcpConnectionCredentials: vi.fn(async () => undefined),
+      savePwrSnapMcpCredential: vi.fn(async () => undefined),
+    },
+    resolveInstallPaths: () => [pwrSuiteInstall("pwrsnap")],
+    leaseManager: null,
+  });
+  services.push(service);
+  const socketPath = (await service.registerBridge("pwrsnap", "thread-1")).server.env.PWRAGENT_MCP_CONNECTION_SOCKET!;
+  const open = (): number => (service as unknown as { activeRpcSockets: number }).activeRpcSockets;
+  return { service, socketPath, open };
+}
+
 afterEach(async () => {
   await Promise.all(services.splice(0).map(async (service) => await service.close()));
   removePwrSuiteInstalls();
@@ -34,23 +57,7 @@ describe("ElicitationWireChannel.receive", () => {
 
 describe.skipIf(process.platform === "win32")("the gateway bridge socket", () => {
   it("answers every first line exactly once, whatever it holds", async () => {
-    const service = new McpConnectionGatewayService({
-      bridgeEntryPath: "/test/mcp-connection-bridge.js",
-      settings: {
-        clearMcpConnectionCredentials: vi.fn(async () => undefined),
-        clearPwrSnapMcpCredential: vi.fn(async () => undefined),
-        resolveMcpConnectionCredentials: vi.fn(async () => undefined),
-        resolvePwrSnapMcpCredential: vi.fn(async () => undefined),
-        resolvePwrGitMcpCredential: vi.fn(async () => undefined),
-        clearPwrGitMcpCredential: vi.fn(async () => undefined),
-        saveMcpConnectionCredentials: vi.fn(async () => undefined),
-        savePwrSnapMcpCredential: vi.fn(async () => undefined),
-      },
-      resolveInstallPaths: () => [pwrSuiteInstall("pwrsnap")],
-      leaseManager: null,
-    });
-    services.push(service);
-    const socketPath = (await service.registerBridge("pwrsnap", "thread-1")).server.env.PWRAGENT_MCP_CONNECTION_SOCKET!;
+    const { socketPath } = await openBridge();
 
     await fc.assert(fc.asyncProperty(lines, async (line) => {
       const answer = await new Promise<string>((resolve, reject) => {
@@ -76,24 +83,7 @@ describe.skipIf(process.platform === "win32")("the gateway bridge socket", () =>
   });
 
   it("lets go of a socket that sent an over-limit request once its peer closes", async () => {
-    const service = new McpConnectionGatewayService({
-      bridgeEntryPath: "/test/mcp-connection-bridge.js",
-      settings: {
-        clearMcpConnectionCredentials: vi.fn(async () => undefined),
-        clearPwrSnapMcpCredential: vi.fn(async () => undefined),
-        resolveMcpConnectionCredentials: vi.fn(async () => undefined),
-        resolvePwrSnapMcpCredential: vi.fn(async () => undefined),
-        resolvePwrGitMcpCredential: vi.fn(async () => undefined),
-        clearPwrGitMcpCredential: vi.fn(async () => undefined),
-        saveMcpConnectionCredentials: vi.fn(async () => undefined),
-        savePwrSnapMcpCredential: vi.fn(async () => undefined),
-      },
-      resolveInstallPaths: () => [pwrSuiteInstall("pwrsnap")],
-      leaseManager: null,
-    });
-    services.push(service);
-    const socketPath = (await service.registerBridge("pwrsnap", "thread-1")).server.env.PWRAGENT_MCP_CONNECTION_SOCKET!;
-    const open = (): number => (service as unknown as { activeRpcSockets: number }).activeRpcSockets;
+    const { socketPath, open } = await openBridge();
 
     const answer = await new Promise<string>((resolve) => {
       const socket = connect(socketPath);
@@ -114,5 +104,21 @@ describe.skipIf(process.platform === "win32")("the gateway bridge socket", () =>
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     expect(open()).toBe(0);
+  });
+
+  it("closes idle RPC sockets when the gateway shuts down", async () => {
+    const { service, socketPath, open } = await openBridge();
+    const socket = connect(socketPath);
+    try {
+      await once(socket, "connect");
+      await vi.waitFor(() => expect(open()).toBe(1));
+      const closed = service.close();
+      // The gateway owns the accepted socket and must release it even if the
+      // peer is still waiting to send its first request.
+      await vi.waitFor(() => expect(open()).toBe(0));
+      await closed;
+    } finally {
+      socket.destroy();
+    }
   });
 });
