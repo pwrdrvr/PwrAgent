@@ -36,10 +36,17 @@ export type FederationInstanceChipModel = {
 export function federationInstanceChips(health: FederationHealthStatus): FederationInstanceChipModel[] {
   const serving = health.enabled && !health.leaseHolder;
   const connections = serving ? health.activeConnections ?? [] : [];
+  // One pass to index the sockets: a gateway holds one per client, and a
+  // per-peer scan made each poll quadratic in the size of the federation.
+  // The first socket for a peer wins, as a scan from the front would pick.
+  const connectionByPeer = new Map<string, FederationActiveConnection>();
+  for (const connection of connections) {
+    if (!connectionByPeer.has(connection.peerId)) connectionByPeer.set(connection.peerId, connection);
+  }
   const chips: FederationInstanceChipModel[] = health.peers
     .filter((peer) => peer.id !== health.instanceId)
     .map((peer) => {
-      const connection = connections.find((candidate) => candidate.peerId === peer.id);
+      const connection = connectionByPeer.get(peer.id);
       const online = serving && (Boolean(connection) || peer.status === "connected");
       const parts = formatFederationPeerDisplayLabelParts(peer);
       return {
@@ -54,8 +61,10 @@ export function federationInstanceChips(health: FederationHealthStatus): Federat
         connection,
       };
     });
-  for (const connection of connections) {
-    if (chips.some((chip) => chip.instanceId === connection.peerId)) continue;
+  const listed = new Set(chips.map((chip) => chip.instanceId));
+  for (const connection of connectionByPeer.values()) {
+    if (listed.has(connection.peerId)) continue;
+    listed.add(connection.peerId);
     chips.push({
       instanceId: connection.peerId,
       label: connection.peerId,

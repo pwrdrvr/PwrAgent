@@ -251,13 +251,12 @@ export function buildTranscriptRenderItems(params: {
     );
     const groups = buildCompletedGroups(
       entries,
+      classified,
       activeReview ? undefined : activeTurnId,
       params.alwaysVisibleEntryIds,
       reviewTurnIds,
       reviewRootByTurnId,
       activeReview,
-      params.backend,
-      classified,
     );
     const activeGroups = activeReview
       ? []
@@ -283,14 +282,14 @@ export function buildTranscriptRenderItems(params: {
     );
   }
 
+  const classified = classifyTurnEntries(entries, params.backend);
   const completedGroups = buildCompletedGroups(
     entries,
+    classified,
     undefined,
     params.alwaysVisibleEntryIds,
     reviewTurnIds,
     reviewRootByTurnId,
-    undefined,
-    params.backend,
   );
   if (completedGroups.length > 0) {
     return attachCards(renderWithGroups(entries, completedGroups));
@@ -301,6 +300,7 @@ export function buildTranscriptRenderItems(params: {
   }
   const fallbackGroups = buildCommentaryOnlyGroups(
     entries,
+    classified.visibleAcpReplies,
     params.alwaysVisibleEntryIds,
   );
   if (fallbackGroups.length === 0) {
@@ -703,13 +703,12 @@ function buildActiveWorkGroups(
 
 function buildCompletedGroups(
   entries: AppServerThreadEntry[],
+  classified: ClassifiedTurnEntries,
   excludeTurnId?: string,
   alwaysVisibleEntryIds?: ReadonlySet<string>,
   reviewTurnIds?: ReadonlySet<string>,
   reviewRootByTurnId?: ReadonlyMap<string, string>,
   activeReview?: { startedAt?: number; turnId: string; turnIds: ReadonlySet<string> },
-  backend?: AppServerBackendKind,
-  classified?: ClassifiedTurnEntries,
 ): RenderGroup[] {
   const groups: RenderGroup[] = [];
   const groupIds = new Set<string>();
@@ -724,8 +723,7 @@ function buildCompletedGroups(
       lastReviewIndexByTurn.set(canonicalId, index);
     }
   });
-  const { interimReplies, trailingFileDiffs } =
-    classified ?? classifyTurnEntries(entries, backend);
+  const { interimReplies, trailingFileDiffs, visibleAcpReplies } = classified;
   let currentEntries: AppServerThreadEntry[] = [];
   let currentTurnId: string | undefined;
 
@@ -736,7 +734,8 @@ function buildCompletedGroups(
       return;
     }
 
-    const turn = readCompletedTurn(currentEntries);
+    // The visible answer may be the only row that has received completion.
+    const turn = readCompletedTurn(currentEntries) ?? classified.completedAcpTurns.get(currentTurnId);
     const liveReview =
       !turn && activeReview?.turnIds.has(currentTurnId) ? activeReview : undefined;
     if (!turn && !liveReview) {
@@ -809,8 +808,9 @@ function buildCompletedGroups(
         || index < (lastReviewIndexByTurn.get(reviewCanonicalTurnId) ?? -1));
     const canJoinGroup =
       !staysInView(entry, alwaysVisibleEntryIds)
-      && Boolean(turnId)
+      && turnId
       && turnId !== excludeTurnId
+      && (visibleAcpReplies.get(turnId) !== entry || isReplyBetweenReviewCards)
       && (
         isWorkPhaseEntry(entry, trailingFileDiffs)
         || isReplyBetweenReviewCards
@@ -900,16 +900,17 @@ function openStoppedTurnTails(
  *    expandable inside the group and in the Edits rail/panel.
  *
  * 2. Interim assistant replies: Codex tags mid-turn prose `commentary`, while
- *    Claude tags no reply and ACP agents tag thoughts `commentary` but every
- *    visible `agent_message_chunk` (both mid-turn updates and the final
- *    answer) `final`. A reply followed by work in the same turn — or followed
- *    by a failed tool call or thought and a later reply — was not the answer.
+ *    Claude tags no reply and ACP replay tags even mid-turn replies `final`.
+ *    Work after a reply usually makes it interim. On successful ACP turns,
+ *    keep the last reply visible even if a tool update lands after it.
  *    A user message or rewind marker resets the search so a steered reply
  *    stays in view. A non-ACP turn that tags commentary still protects its
  *    sole/last `final` answer from a late tool row, and an all-failed trailing
  *    tool call never folds the answer before it.
  */
 type ClassifiedTurnEntries = {
+  completedAcpTurns: Map<string, AppServerThreadTurnMetadata>;
+  visibleAcpReplies: Map<string, AppServerThreadEntry>;
   interimReplies: Set<AppServerThreadEntry>;
   trailingFileDiffs: Set<AppServerThreadEntry>;
 };
@@ -920,12 +921,18 @@ function classifyTurnEntries(
   activeTurnId?: string,
 ): ClassifiedTurnEntries {
   const acpBackend = isAcpBackend(backend);
+  const completedAcpTurns = new Map<string, AppServerThreadTurnMetadata>();
+  const visibleAcpReplies = new Map<string, AppServerThreadEntry>();
   const phaseTaggedTurnIds = new Set<string>();
   const fileDiffImmediatelyAfterAnswer = new Set<AppServerThreadEntry>();
 
   let forwardTurnId: string | undefined;
   let immediatelyAfterAnswer = false;
   for (const entry of entries) {
+    // Live and replay rows can disagree until the completion reaches every row.
+    if (acpBackend && entry.turn?.status === "completed" && entry.turn.id !== activeTurnId) {
+      completedAcpTurns.set(entry.turn.id, entry.turn);
+    }
     if (isStandaloneOverlayActivity(entry)) {
       continue;
     }
@@ -1055,6 +1062,19 @@ function classifyTurnEntries(
       continue;
     }
     if (isAssistantMessage(entry)) {
+      // A pre-tool ACP reply can still be partial when the turn completes.
+      // Keep its phase intact and never promote thoughts or empty stream tails.
+      if (
+        completedAcpTurns.has(turnId)
+        && !visibleAcpReplies.has(turnId)
+        && !sawSteerAfterInTurn
+        && entry.phase !== "commentary"
+        && /\S/.test(entry.text)
+      ) {
+        visibleAcpReplies.set(turnId, entry);
+        sawReplyAfter = true;
+        continue;
+      }
       if (entry.phase === "commentary" || entry.phase === "partial") {
         sawAnyWorkOrCommentaryAfter = true;
         continue;
@@ -1077,7 +1097,7 @@ function classifyTurnEntries(
     }
   }
 
-  return { interimReplies, trailingFileDiffs };
+  return { interimReplies, trailingFileDiffs, completedAcpTurns, visibleAcpReplies };
 }
 
 function isAcpBackend(backend: AppServerBackendKind | undefined): boolean {
@@ -1097,6 +1117,7 @@ function buildCommentaryOnlyGroup(
 
 function buildCommentaryOnlyGroups(
   entries: AppServerThreadEntry[],
+  visibleAcpReplies: ReadonlyMap<string, AppServerThreadEntry>,
   alwaysVisibleEntryIds?: ReadonlySet<string>,
 ): RenderGroup[] {
   const groups: RenderGroup[] = [];
@@ -1123,6 +1144,7 @@ function buildCommentaryOnlyGroups(
     }
     if (
       !staysInView(entry, alwaysVisibleEntryIds)
+      && (!entry.turn || visibleAcpReplies.get(entry.turn.id) !== entry)
       && isAssistantInterimMessage(entry)
       && !isLiveInProgressTurn(entry.turn, completedTurnIds)
     ) {

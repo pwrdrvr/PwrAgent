@@ -1,3 +1,4 @@
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import { assignedAgentRequiresFullAccess } from "../agent-tools/pwragent-assigned-agent-tools";
 import { workflowRequiresFullAccess } from "../agent-tools/pwragent-workflow-graph-agent-tools";
@@ -7,7 +8,12 @@ import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
 import { SCRIPT_CONNECTOR_GRANT_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 
-export type ScriptPolicy = { capabilities: ScriptCapabilities; profile?: AutomationExecutionProfile };
+export type ScriptPolicy = {
+  capabilities: ScriptCapabilities;
+  profile?: AutomationExecutionProfile;
+  scriptProject?: string;
+  readThrough?: (load: () => Promise<unknown>) => Promise<unknown>;
+};
 
 export function scriptOperationSupported(name: string): boolean {
   if (name !== "decisions_invoke" && !scriptToolName(name)) return false;
@@ -53,6 +59,7 @@ export function scriptRequestAllowed(
       || checkAgentAccessRequest(profile.executionMode, args)))) return false;
   if (capabilities && !scriptDeclared(capabilities, name, args)) return false;
   if (role && !role.includes(name)) return false;
+  if (name === EMBEDDINGS_EMBED_TOOL) return automationMcpToolAllowed(profile?.toolAllowlist, ["pwragent"], name);
   if (name !== "call_mcp_tool") return !profile?.toolAllowlist?.length || profile.toolAllowlist.includes(name);
 
   const { connectionId, toolName } = args;

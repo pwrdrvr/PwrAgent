@@ -2188,7 +2188,7 @@ export function registerFederationBackendHandlers(params: {
       const rawRequest = envelope.params as Omit<
         FederationStartTurnRequest,
         "input"
-      > & { input: FederationWireTurnInputItem[]; turnInputSource?: unknown };
+      > & { input: FederationWireTurnInputItem[]; turnInputSource?: unknown; mountCreatedThreads?: false };
       const messageOrigin = authenticateMessageOrigin({
         messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
@@ -2204,8 +2204,10 @@ export function registerFederationBackendHandlers(params: {
         request,
         federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true),
       );
-      turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
-        startTurnInputOutcome(response));
+      if (rawRequest.mountCreatedThreads !== false) {
+        turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
+          startTurnInputOutcome(response));
+      }
       return response;
     },
   );
@@ -2525,10 +2527,13 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.steerTurn,
     async (envelope) => {
-      const request = pickFederatedSteerTurnIngress(envelope.params);
+      const rawRequest = envelope.params as SteerTurnRequest & { mountCreatedThreads?: false };
+      const request = pickFederatedSteerTurnIngress(rawRequest);
       const response = await params.backend.steerTurn(request, "federation");
-      turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
-        steerInputOutcome(response));
+      if (rawRequest.mountCreatedThreads !== false) {
+        turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
+          steerInputOutcome(response));
+      }
       return response;
     },
   );
@@ -3929,7 +3934,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async startTurn(
-    request: FederationStartTurnRequest,
+    request: FederationStartTurnRequest & { mountCreatedThreads?: false },
   ): Promise<StartTurnResponse> {
     const qualified = this.qualifyThreadLinks(request.input);
     const input = this.prepareTurnInput
@@ -4295,7 +4300,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async steerTurn(request: SteerTurnRequest): Promise<SteerTurnResponse> {
+  async steerTurn(request: SteerTurnRequest & { mountCreatedThreads?: false }): Promise<SteerTurnResponse> {
     // The owner's steer handler resolves no attachment blobs, so steer input
     // gets only the link pass, not `prepareTurnInput`.
     return await this.rpc.request<SteerTurnResponse>({

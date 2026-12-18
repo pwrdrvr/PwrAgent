@@ -554,7 +554,7 @@ for (const jobName of ["linux-package", "windows-prepare"]) {
 
 // Both signers and the asset publisher require every validation lane directly.
 for (const jobName of ["sign", "windows-sign", "publish-release-assets"]) {
-  for (const dependency of ["outpost-validate", "lint", "test"]) {
+  for (const dependency of ["outpost-validate", "lint", "test", "unit-replay"]) {
     assertReleaseJobNeeds(jobName, dependency);
   }
 }
@@ -566,7 +566,7 @@ for (const [jobName, dependency] of [
   assertReleaseJobNeeds(jobName, dependency);
 }
 for (const jobName of [
-  "release-preflight", "outpost-validate", "install-deps", "lint", "test", "prepare",
+  "release-preflight", "outpost-validate", "install-deps", "lint", "test", "unit-replay", "prepare",
   "linux-package", "windows-prepare", "sign", "assemble-macos", "windows-sign",
   "publish-release-assets", "publish-release-notes",
 ]) {

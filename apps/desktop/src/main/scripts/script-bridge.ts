@@ -2,7 +2,7 @@
 // terminal result. Only calls get replies. A port belongs to exactly one run.
 export const scriptOperations = [
   "tools.call", "kv.digest", "kv.get", "kv.set", "kv.delete",
-  "decisions.invoke", "decisions.invokeBatch", "decisions.classify", "agent.prompt",
+  "decisions.available", "agent.select", "decisions.invoke", "decisions.invokeBatch", "decisions.classify", "agent.prompt",
 ] as const;
 
 export type ScriptOperation = typeof scriptOperations[number];

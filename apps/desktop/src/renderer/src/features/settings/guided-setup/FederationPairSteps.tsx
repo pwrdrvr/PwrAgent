@@ -7,7 +7,6 @@ import {
 } from "react";
 import { renderSVG } from "uqr";
 import type {
-  FederationEndpointStatus,
   FederationPairCandidate,
   FederationPairingSessionSnapshot,
   FederationPeerRole,
@@ -24,7 +23,6 @@ import {
 import { PendingSpinner } from "../../../components/PendingSpinner";
 import { Select } from "../../../components/Select";
 import {
-  describeFailedEndpoints,
   evaluateServeChoiceAvailability,
   formatClientEndpointRouteLabel,
   formatCountdownMmSs,
@@ -845,6 +843,7 @@ export function JoinConnectingStep(props: {
   hostLabel: string;
   stage: "finding" | "found" | "code-accepted" | "connecting";
   foundHostDisplay?: string;
+  viaFullInvite?: boolean;
 }) {
   const step1State = props.stage === "finding" ? "now" : "done";
   const step2State =
@@ -865,17 +864,17 @@ export function JoinConnectingStep(props: {
     <>
       <h2 className="guided-setup__title">Connecting to {props.hostLabel}</h2>
       <ul className="pair-progress">
-        <li className={`is-${step1State}`}>
+        {!props.viaFullInvite && <li className={`is-${step1State}`}>
           <span>{markFor(step1State)}</span>
           <span>
             {props.foundHostDisplay
               ? `Found PwrAgent at ${props.foundHostDisplay}`
               : `Looking for PwrAgent at ${props.hostLabel}…`}
           </span>
-        </li>
+        </li>}
         <li className={`is-${step2State}`}>
           <span>{markFor(step2State)}</span>
-          <span>Code accepted</span>
+          <span>{props.viaFullInvite ? "Invite imported" : "Code accepted"}</span>
         </li>
         <li className={`is-${step3State}`}>
           <span>{markFor(step3State)}</span>
@@ -920,23 +919,29 @@ export function JoinConnectedStep(props: {
 export function JoinPairedNotConnectedStep(props: {
   gatewayLabel: string;
   foundHostDisplay?: string;
-  endpointStatuses?: readonly FederationEndpointStatus[];
+  failed: readonly { url: string; detail: string }[];
+  accessRefused: boolean;
   helloReachedHost: boolean;
-  viaFullInvite?: boolean;
+  fullInvite?: "pending" | "enrolled";
 }) {
-  const failed = describeFailedEndpoints(props.endpointStatuses);
+  const pending = props.fullInvite === "pending";
   return (
     <>
       <h2 className="guided-setup__title">
-        Paired with {props.gatewayLabel}, not connected yet
+        {pending ? "Enrollment pending" : `Paired with ${props.gatewayLabel}, not connected yet`}
       </h2>
       <p className="guided-setup__sub">
-        {props.viaFullInvite
-          ? "The invite was imported and this computer is enrolled. The secure connection hasn't opened yet; PwrAgent keeps trying each address."
-          : "The code worked and this computer is enrolled. The secure connection hasn't opened yet; PwrAgent keeps trying each address."}
+        {pending
+          ? "This computer saved the invite. Pairing finishes when the gateway accepts it."
+          : "This computer is enrolled. The secure connection hasn't opened yet."}
       </p>
+      {props.accessRefused && <p className="guided-setup__sub pair-recovery">
+        If this gateway uses Cloudflare Access, confirm its address with the owner.
+        In PwrAgent Connect, choose <strong>Enter Cloudflare credentials manually</strong>.
+        Enter the Cloudflare endpoint, turn on Access sign-in, then choose Save edge policy and sign in.
+      </p>}
       <ul className="pair-progress">
-        {props.viaFullInvite ? (
+        {props.fullInvite ? (
           <li className="is-done">
             <span>DONE</span>
             <span>Invite imported</span>
@@ -955,7 +960,7 @@ export function JoinPairedNotConnectedStep(props: {
             </li>
           </>
         )}
-        {failed.map((row) => (
+        {props.failed.map((row) => (
           <li key={row.url} className="is-fail">
             <span>FAIL</span>
             <span>

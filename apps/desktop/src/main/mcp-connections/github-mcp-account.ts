@@ -214,6 +214,18 @@ export function githubMcpHostedFetch(
 type CachedCheck = { check: GithubMcpAccountCheck; at: number; key: string };
 
 /**
+ * Whether two reads name the same account with the same grant: source,
+ * state, login and classic scopes. Scope order is GitHub's, not meaning.
+ */
+export function sameGithubMcpAccount(a: GithubMcpAccountCheck, b: GithubMcpAccountCheck): boolean {
+  if (a.source !== b.source || a.state !== b.state || a.login !== b.login) return false;
+  if (a.scopes === undefined || b.scopes === undefined) return a.scopes === b.scopes;
+  const left = [...a.scopes].sort();
+  const right = [...b.scopes].sort();
+  return left.length === right.length && left.every((scope, index) => scope === right[index]);
+}
+
+/**
  * The account each GitHub row shows, read at most once a minute.
  *
  * Settings lists connections on every window focus; asking `gh` and GitHub
@@ -243,6 +255,14 @@ export class GithubMcpAccountStatusCache {
       if (key.startsWith(prefix)) this.pending.delete(key);
     }
     return next;
+  }
+
+  /**
+   * Moves whenever an answer is recorded or dropped. A caller that saw the
+   * same version before and after its read knows no newer answer overtook it.
+   */
+  version(connectionId: string): number {
+    return this.generation(connectionId);
   }
 
   cached(connectionId: string, key: string): GithubMcpAccountCheck | undefined {

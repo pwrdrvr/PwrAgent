@@ -863,6 +863,15 @@ export type McpConnectionStatus = McpConnectionRecord & {
     /** True when the last discovery or startup failure was an auth/sign-in error. */
     authFailed?: boolean;
     lastSuccessAt?: number;
+    /**
+     * Bumped whenever the owner drops what it knew about this connection's
+     * catalog for a real reason: a sign-in or reauthorization, a disconnect,
+     * an address or header change, or the server's own list_changed. Compare
+     * it for change only; its value means nothing across owners or restarts.
+     * A Settings row re-reads tools and access when it moves, whichever
+     * window or agent caused the change. Absent from an older owner.
+     */
+    revision?: number;
     lastFailure?: {
       at: number;
       message: string;
@@ -1175,7 +1184,61 @@ export type RemoveMcpConnectionRequest = {
 export type ListMcpConnectionToolsRequest = {
   connectionId: McpConnectionId;
   refresh?: boolean;
+  /**
+   * The operator asked, from Settings, to check what the signed-in account
+   * can reach. Implies `refresh`. It lets the gateway call the server's
+   * access report even when this connection's Tool approval would otherwise
+   * ask first. It never reaches a tool that is not a read-only access report.
+   */
+  readAccess?: boolean;
 };
+
+/** Permissions the server granted the signed-in account in one workspace. */
+export type McpConnectionAccessWorkspace = {
+  /** The server's own identifier for the workspace. */
+  id: string;
+  name: string;
+  role?: string;
+  /**
+   * The server marked this workspace as its operator or platform workspace.
+   * Only an explicit `platform: true` from the server sets it.
+   */
+  platform?: true;
+  /** Only an explicit `production: true` from the server sets it. */
+  production?: true;
+  /** Permission names, exactly as the server reported them. */
+  permissions: string[];
+};
+
+/**
+ * What the signed-in account can reach, read from the server's own report.
+ *
+ * Nothing here is inferred from advertised scopes, tool names, or tool
+ * counts. A server without a recognised read-only report has no `access`
+ * at all, and Settings shows only its tools and sign-in state.
+ */
+export type McpConnectionAccess =
+  | {
+    state: "reported";
+    /** The tool that reported it, such as `list_workspaces`. */
+    source: string;
+    workspaces: McpConnectionAccessWorkspace[];
+  }
+  | {
+    /**
+     * The server offers a report, but this connection's Tool approval asks
+     * before calling it, or the connection is off. The operator can check it
+     * from Settings.
+     */
+    state: "needs_confirmation";
+    source: string;
+  }
+  | {
+    /** The report could not be read, or did not have the expected shape. */
+    state: "failed";
+    source: string;
+    message: string;
+  };
 
 export type ListMcpConnectionToolsResponse = {
   connectionId: McpConnectionId;
@@ -1188,6 +1251,14 @@ export type ListMcpConnectionToolsResponse = {
   skillCount?: number;
   /** When the gateway read this list from the server, in epoch ms. */
   fetchedAt: number;
+  /**
+   * The server's own name for itself (`serverInfo.title`, else `name`),
+   * cleaned the way a new connection's suggested name is. Absent when the
+   * server sent nothing usable, and from an older owner broker.
+   */
+  serverName?: string;
+  /** Absent when the server offers no recognised access report. */
+  access?: McpConnectionAccess;
 };
 
 export type MutateMcpConnectionResponse = {

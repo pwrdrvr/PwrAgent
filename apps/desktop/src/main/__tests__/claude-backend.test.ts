@@ -1448,6 +1448,48 @@ describe("Claude SDK backend", () => {
     await expect(f.backend.steerTurn({ threadId, expectedTurnId: started.turnId, input: [] })).rejects.toThrow("no active turn");
   });
 
+  it.each(["boundary", "failed", "success"] as const)("guards Claude SDK compaction until %s", async (end) => {
+    const active = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    const f = await fixture(async function* (): AsyncGenerator<SDKMessage> {
+      yield { type: "system", subtype: "status", status: "compacting" } as SDKMessage;
+      yield { type: "system", subtype: "status", status: null, permissionMode: "default" } as SDKMessage;
+      active.resolve();
+      await resume.promise;
+      const identity = { uuid: "00000000-0000-4000-8000-000000000002", session_id: "fixture" } as const;
+      yield end === "boundary"
+        ? { ...identity, type: "system", subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 180_000 } }
+        : { ...identity, type: "system", subtype: "status", status: null, compact_result: end };
+      // A duplicate end signal must not wake the queue twice.
+      yield { type: "system", subtype: "status", status: null, compact_result: "success" } as SDKMessage;
+      released.resolve();
+      await done.promise;
+      yield { type: "result", subtype: "success", is_error: false } as unknown as SDKMessage;
+    });
+    const onCompactionReleased = vi.fn();
+    const backend = f.openBackend({ ...f.backendOptions, onCompactionReleased });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const started = await backend.startTurn({ threadId, input: [{ type: "text", text: "Work" }] });
+    try {
+      await active.promise;
+      expect(backend.isSessionCompacting(threadId)).toBe(true);
+      await expect(backend.steerTurn({
+        threadId, expectedTurnId: started.turnId, input: [{ type: "text", text: "Wait" }], rejectIfCompacting: true,
+      })).rejects.toThrow("is compacting");
+      resume.resolve();
+      await released.promise;
+      expect(backend.isSessionCompacting(threadId)).toBe(false);
+      expect(onCompactionReleased).toHaveBeenCalledExactlyOnceWith(threadId);
+    } finally {
+      resume.resolve();
+      done.resolve();
+      await f.waitForTurn();
+    }
+  });
+
   it("tracks active /compact turns in isSessionCompacting until the turn completes", async () => {
     const compactDone = Promise.withResolvers<void>();
     const f = await fixture(async function* () {
@@ -2849,6 +2891,71 @@ describe("Claude SDK backend", () => {
       return { type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0,
         errors: [`No conversation found with session ID: ${sessionId}`] } as unknown as SDKMessage;
     }
+
+    it("resolves relative Claude session directories from the launch cwd for selection and recovery", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      const relative = "project-account";
+      const absolute = path.resolve(session.cwd, relative);
+      vi.stubEnv("CLAUDE_CONFIG_DIR", relative);
+      f.backendOptions.resolveEnv = async () => ({ CLAUDE_CONFIG_DIR: relative });
+      const openSessionReader = vi.fn((env: NodeJS.ProcessEnv) => ({
+        getSessionMessages: vi.fn(), getSubagentMessages: vi.fn(), close: vi.fn(),
+        getSessionInfo: vi.fn().mockResolvedValue(env.CLAUDE_CONFIG_DIR === absolute ? { sessionId: SDK_SESSION } : undefined),
+      }));
+      Object.assign(f.backendOptions, { openSessionReader });
+      const missing = await f.backend.isResumeSessionMissing(threadId);
+      await expect(f.backend.continueInNewSession(threadId)).rejects.toThrow(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
+      expect(missing).toBe(false);
+      expect(openSessionReader.mock.calls.map(([env]) => env.CLAUDE_CONFIG_DIR)).toEqual([absolute, absolute]);
+      expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
+    });
+
+    it("checks the actual resume target before composing without launching or changing the thread", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      const read = f.backendOptions.getSessionInfo;
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read).not.toHaveBeenCalled();
+      session.forkFromSdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      expect(read).toHaveBeenCalledWith(SDK_SESSION);
+      delete session.forkFromSdkSessionId;
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      read.mockRejectedValueOnce(new Error("unreadable")).mockResolvedValueOnce({ sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
+      expect(f.run).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("recovers only the resumed session when startup rejects before init (matches: %s)", async (matches) => {
+      const id = matches ? SDK_SESSION : "00000000-0000-4000-8000-000000000001";
+      const failure = `Claude Code returned an error result: No conversation found with session ID: ${id}`;
+      const f = await fixture(undefined, { initializationResult: vi.fn().mockRejectedValue(new Error(failure)) });
+      const onOwnSessionGone = vi.fn();
+      const backend = f.openBackend({ ...f.backendOptions, onOwnSessionGone });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      const message = matches ? CLAUDE_SESSION_GONE_MESSAGE : failure;
+      await expect(backend.startTurn({
+        threadId, input: [{ type: "text", text: "Hello again" }],
+        mcpServers: { pwragent: { type: "http", url: "http://127.0.0.1:9/mcp" } },
+      })).rejects.toThrow(message);
+      expect(f.events.at(-1)?.notification).toMatchObject({
+        method: "turn/failed", params: { turn: { error: { message, ...(matches ? { recovery: "claudeSessionGone" } : {}) } } },
+      });
+      expect(onOwnSessionGone.mock.calls).toEqual(matches ? [[{ threadId, sdkSessionId: SDK_SESSION, source: "resume" }]] : []);
+    });
 
     it("says Claude no longer has the conversation, on every send, and keeps the thread's own copy", async () => {
       const f = await fixture(async function* (options, prompt) {

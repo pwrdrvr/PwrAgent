@@ -169,6 +169,23 @@
   "models/decision-local": [
     "Model id"
   ],
+  "models/embeddings": [
+    "API key",
+    "Agent access",
+    "Base URL",
+    "Configuration version",
+    "Connection test",
+    "Cost",
+    "Destination",
+    "Dimensions",
+    "Document prefix",
+    "Let agents request embeddings",
+    "Local setup",
+    "Model",
+    "Ollama",
+    "Query prefix",
+    "llama.cpp"
+  ],
   "models/grok": [
     "Detected paths",
     "Runtime"

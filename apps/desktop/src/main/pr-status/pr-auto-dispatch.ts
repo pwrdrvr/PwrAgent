@@ -19,6 +19,7 @@ import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
   parseThreadIdentityKey,
+  resolvePullRequestIdentity,
 } from "@pwragent/shared/contracts/navigation";
 import {
   DEFAULT_PAUSE_PR_AUTO_DISPATCH_WHEN_BUDGET_EMPTY,
@@ -97,7 +98,30 @@ type PrAutoDispatchRegistry = {
   >;
 };
 
+type Identity = { backend: AppServerBackendKind; threadId: string };
+
+export type MergeConflictDispatch = Identity & {
+  prKey: string;
+  prNumber: number;
+  cwd: string;
+  branch: string;
+  headSha: string;
+  baseRefName: string;
+  baseSha: string;
+  canAdmit: () => Promise<boolean>;
+  isIdle: () => boolean;
+};
+
+type MergeConflictWorkflow = {
+  enabled: (identity: Identity) => boolean;
+  directory: (identity: Identity) => Promise<string | undefined>;
+  isIdle: (identity: Identity) => boolean;
+  // Explicit cancellation settles the incident without a repair turn.
+  run: (input: MergeConflictDispatch) => Promise<string | null>;
+};
+
 export type PrAutoDispatchEvent = {
+  conflict?: { baseRefName: string; baseSha: string };
   eventKinds: ThreadPrAutoDispatchEventKind[];
   fingerprint: string;
   headSha: string;
@@ -123,6 +147,11 @@ export class PrAutoDispatchCoordinator {
   constructor(
     private readonly options: {
       store: PrAutoDispatchStorage;
+      mergeConflictWorkflow?: MergeConflictWorkflow;
+      // Resolve only on the winning thread. A bound CI workflow replaces the
+      // wake for this incident. Its own isolated workers acquire provider slots.
+      ciWorkflow?: (owner: Identity, pr: PrSummary) =>
+        ((canAdmit: () => Promise<boolean>) => Promise<string | undefined>) | undefined;
       onActivity?: (event: Omit<PrActivityEvent, "id" | "occurredAt">) => void;
       registry: PrAutoDispatchRegistry;
       providerConcurrency?: ProviderConcurrencyScheduler;
@@ -291,7 +320,7 @@ export class PrAutoDispatchCoordinator {
       // The project's Forge Automation narrows the incident to the kinds it
       // allows; the fingerprint follows, so dispatch can tell a change.
       const event = unfilteredEvent
-        ? buildPrAutoDispatchEvent(params.pr, this.kindFilter(identity))
+        ? this.eventFor(identity, params.pr)
         : undefined;
       if (unfilteredEvent && !event) {
         const record = await this.options.store
@@ -375,6 +404,7 @@ export class PrAutoDispatchCoordinator {
         }),
         maxAttempts: MAX_PR_AUTO_DISPATCH_ATTEMPTS_PER_INCIDENT,
         allowCancelledRearm: params.operatorInitiated,
+        ...(event.conflict ? { freshConflict: true } : {}),
       });
       outcomes.push({
         threadKey,
@@ -587,7 +617,7 @@ export class PrAutoDispatchCoordinator {
       return;
     }
     const currentEvent = currentPr
-      ? buildPrAutoDispatchEvent(currentPr, this.kindFilter(identity))
+      ? this.eventFor(identity, currentPr)
       : undefined;
     if (
       attached
@@ -627,7 +657,13 @@ export class PrAutoDispatchCoordinator {
     }
 
     if (this.closed || !stillEligible()) return;
-    if (this.options.providerConcurrency && !ownsSlot) {
+    // Workflow child turns acquire their own provider slots. Holding a slot
+    // for the parent while waiting for those turns can deadlock a cap of one.
+    const ciWorkflow = currentPr && currentPr.mergeState !== "conflicting"
+      && currentEvent.eventKinds.includes("ci-failure")
+      ? this.options.ciWorkflow?.(identity, currentPr) : undefined;
+    const background = Boolean(currentEvent.conflict || ciWorkflow);
+    if (!background && this.options.providerConcurrency && !ownsSlot) {
       const slot = this.options.providerConcurrency.requestSlot({
         id: waitId,
         provider: identity.backend,
@@ -729,10 +765,12 @@ export class PrAutoDispatchCoordinator {
     let admissionHandsOff: string | undefined;
     let admissionWinnerChanged = false;
     const currentAdmissionPr = () => {
+      if (background && (this.closed || this.options.isBackgroundPollingEnabled?.() === false)) return;
       if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
       const latest = this.options.getCurrentPr?.(record.pending.prKey);
-      const latestEvent = latest && buildPrAutoDispatchEvent(latest, this.kindFilter(identity));
+      const latestEvent = latest && this.eventFor(identity, latest);
       if (!latest || latestEvent?.fingerprint !== fingerprint) return;
+      if (background && latest.headRefName !== currentPr?.headRefName) return;
       admissionHandsOff = this.options.handsOff?.(identity, latest);
       return admissionHandsOff ? undefined : latest;
     };
@@ -750,6 +788,11 @@ export class PrAutoDispatchCoordinator {
       return;
     }
 
+    let leaseLost = false;
+    const ownsLease = async () => {
+      const lease = await this.options.store.getThreadPrAutoDispatchLease({ ...identity, fingerprint });
+      return !leaseLost && lease?.ownerId === this.ownerId && lease.expiresAt > this.now();
+    };
     const canAdmit = async () => {
       const latest = currentAdmissionPr();
       if (!latest) return false;
@@ -760,20 +803,35 @@ export class PrAutoDispatchCoordinator {
         admissionWinnerChanged = true;
         return false;
       }
+      if (background) {
+        const owner = await this.options.store.getThreadOverlayState(identity);
+        if (!owner?.prAutoDispatchEnabled || owner.lock || owner.archiveRetentionStartedAt !== undefined
+          || owner.archiveTombstonedAt !== undefined || this.options.providerAutomationBlockedReason?.(identity.backend)
+          || await this.options.isPrAttached?.({ ...identity, prKey: currentEvent.prKey }) === false) return false;
+      }
+      if (background && !await ownsLease()) return false;
       const current = currentAdmissionPr();
-      // The incident fingerprint survives a retarget. Settlement evidence
+      // The legacy incident fingerprint survives a retarget. Settlement evidence
       // still belongs to the base branch and tip that the stack read saw.
       return Boolean(current && current.baseRefName === baseRefName && current.baseSha === baseSha);
     };
-    const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint);
-    let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>;
+    const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint, () => { leaseLost = true; });
+    let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>
+      | { status: "silent"; receipt: string };
+    let conflictFailure = begin.record.conflictFailure;
     try {
-      submission = await this.options.registry.submitTurnIfIdle({
+      const wakeOwner = () => this.options.registry.submitTurnIfIdle({
         ...identity,
         canAdmit,
         input: [{
           type: "text",
-          text: [
+          text: conflictFailure && currentEvent.conflict ? [
+            `Merge conflict workflow stopped for ${currentEvent.prKey}.`,
+            `Expected head ${normalizeBranch(currentPr?.headRefName)} @ ${currentEvent.headSha}.`,
+            `Expected base ${currentEvent.conflict.baseRefName} @ ${currentEvent.conflict.baseSha}.`,
+            `Reason: ${conflictFailure}`,
+            "Verify the live PR and local state before continuing the repair. Preserve local edits.",
+          ].join("\n") : [
             begin.record.prompt,
             `- Automatic attempt: ${begin.attemptCount}/${MAX_PR_AUTO_DISPATCH_ATTEMPTS_PER_INCIDENT}`,
           ].join("\n"),
@@ -796,6 +854,56 @@ export class PrAutoDispatchCoordinator {
           },
         },
       });
+      const workflow = this.options.mergeConflictWorkflow;
+      if (ciWorkflow) {
+        const receipt = await ciWorkflow(canAdmit);
+        submission = receipt ? { status: "silent", receipt } : { status: "busy" };
+      } else if (!currentEvent.conflict || !workflow || conflictFailure) {
+        submission = await wakeOwner();
+      } else if (begin.record.conflictWorkspace) {
+        // A previous process crossed the durable admission boundary. An
+        // expired heartbeat cannot prove a push failed, so never run it again.
+        conflictFailure = "The previous workflow was interrupted and its push outcome is unknown. Inspect workflow runs and the remote head before taking action.";
+        submission = await wakeOwner();
+      } else if (!currentPr || !await canAdmit()) {
+        submission = { status: "busy" };
+      } else {
+        const branch = normalizeBranch(currentPr.headRefName);
+        const workspace = JSON.stringify([currentEvent.prKey.split("#")[0], branch]);
+        const claimed = await this.options.store.claimMergeConflictWorkflow({
+          ...identity, fingerprint, ownerId: this.ownerId, workspace,
+        });
+        if (!claimed) {
+          submission = { status: "busy" };
+        } else {
+          const { baseRefName, baseSha } = currentEvent.conflict;
+          try {
+            const cwd = await workflow.directory(identity);
+            if (!cwd || !branch || !baseRefName || !baseSha) {
+              throw new Error("Missing workspace, PR branch or verified base tip. No rebase attempted.");
+            }
+            if (isForkConflict(currentPr, currentEvent.prKey)) {
+              throw new Error("Fork PR requires manual resolution. No rebase attempted.");
+            }
+            const receipt = await workflow.run({
+              ...identity, prKey: currentEvent.prKey, prNumber: currentPr.number,
+              headSha: currentEvent.headSha, cwd, branch, baseRefName, baseSha,
+              canAdmit: async () => {
+                if (await workflow.directory(identity) !== cwd || !await canAdmit()) return false;
+                const latest = currentAdmissionPr();
+                return Boolean(latest && !isForkConflict(latest, currentEvent.prKey));
+              },
+              isIdle: () => workflow.isIdle(identity),
+            });
+            submission = { status: "silent", receipt: receipt ?? "Merge conflict workflow cancelled." };
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            conflictFailure = reason.slice(0, 1200) || "Unknown workflow failure";
+            activity(`Merge conflict workflow stopped: ${conflictFailure}`, "warning");
+            submission = await wakeOwner();
+          }
+        }
+      }
     } catch (error) {
       const completion = await this.options.store.finishThreadPrAutoDispatch({
         ...identity,
@@ -824,15 +932,15 @@ export class PrAutoDispatchCoordinator {
         await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`, "dispatching");
         return;
       }
-      if (await this.restoreAfterBusy(identity, fingerprint, this.now())) {
+      if (await this.restoreAfterBusy(identity, fingerprint, this.now(), conflictFailure)) {
         if (admissionHold || admissionWinnerChanged) this.clearTimer(this.threadKey(identity));
         activity(admissionHold ?? (admissionWinnerChanged ? "Auto-fix owner changed: repair refunded"
           : "Thread busy: repair refunded, retrying in 30 seconds"), "warning", { delta: 1 });
       }
       return;
     }
-    // Submission succeeded; the started turn now owns the provider slot.
-    ownsSlot = false;
+    // Only a started parent turn takes ownership of its provider slot.
+    if (submission.status === "started") ownsSlot = false;
     // Submission succeeded. Persistence or notification failures after this
     // boundary must not be reported or refunded as rejected submissions.
     const completion = await this.options.store.finishThreadPrAutoDispatch({
@@ -843,7 +951,8 @@ export class PrAutoDispatchCoordinator {
       status: "dispatched",
       now: this.now(),
     });
-    activity(`Repair started (attempt ${begin.attemptCount}/${MAX_PR_AUTO_DISPATCH_ATTEMPTS_PER_INCIDENT})`, "active");
+    if (submission.status === "silent") activity(submission.receipt, "ok");
+    else activity(`Repair started (attempt ${begin.attemptCount}/${MAX_PR_AUTO_DISPATCH_ATTEMPTS_PER_INCIDENT})`, "active");
     if (completion?.budget.paused) {
       await this.notifyBudgetStatus(completion.budget);
     }
@@ -863,8 +972,10 @@ export class PrAutoDispatchCoordinator {
     identity: { backend: AppServerBackendKind; threadId: string },
     fingerprint: string,
     now: number,
+    conflictFailure?: string,
   ): Promise<boolean> {
     const result = await this.options.store.refundThreadPrAutoDispatch({
+      ...(conflictFailure ? { conflictFailure } : {}),
       ...identity,
       budgetConfig: this.budgetConfig(),
       fingerprint,
@@ -942,6 +1053,7 @@ export class PrAutoDispatchCoordinator {
   private startLeaseHeartbeat(
     identity: { backend: AppServerBackendKind; threadId: string },
     fingerprint: string,
+    onLost: () => void,
   ): () => void {
     const timer = setInterval(() => {
       const now = this.now();
@@ -953,10 +1065,15 @@ export class PrAutoDispatchCoordinator {
           now,
           ownerId: this.ownerId,
         })
-        .catch(() => undefined);
+        .then(renewed => { if (!renewed) onLost(); }, onLost);
     }, PR_AUTO_DISPATCH_LEASE_HEARTBEAT_MS);
     timer.unref?.();
     return () => clearInterval(timer);
+  }
+
+  private eventFor(identity: Identity, pr: PrSummary): PrAutoDispatchEvent | undefined {
+    return buildPrAutoDispatchEvent(pr, this.kindFilter(identity),
+      pr.mergeState === "conflicting" && this.options.mergeConflictWorkflow?.enabled(identity));
   }
 
   private kindFilter(
@@ -1067,8 +1184,10 @@ export class PrAutoDispatchCoordinator {
 
 export function getPrAutoDispatchEventKinds(
   pr: PrSummary,
+  workflowEnabled = false,
 ): ThreadPrAutoDispatchEventKind[] {
   if (isTerminalPullRequest(pr)) return [];
+  if (workflowEnabled && pr.mergeState === "conflicting") return ["merge-conflict"];
   const eventKinds: ThreadPrAutoDispatchEventKind[] = [];
   if (pr.checkState === "failing" && !pr.checksStillRunning) {
     eventKinds.push("ci-failure");
@@ -1089,14 +1208,36 @@ export function buildPrRepositoryKey(
 
 export { pullRequestMatchesRepositoryKey } from "@pwragent/shared/contracts/navigation";
 
+function isForkConflict(pr: PrSummary, prKey: string): boolean {
+  const source = resolvePullRequestIdentity(pr).sourceRepository;
+  return Boolean(source && buildPrRepositoryKey(source.provider, source.org, source.repo) !== prKey.split("#")[0]);
+}
+
+function normalizeBranch(ref: string | undefined): string {
+  return ref?.trim().replace(/^refs\/heads\//, "") ?? "";
+}
+
 export function buildPrAutoDispatchEvent(
   pr: PrSummary,
   allowsKind?: (kind: ThreadPrAutoDispatchEventKind) => boolean,
+  workflowEnabled = false,
 ): PrAutoDispatchEvent | undefined {
-  const eventKinds = getPrAutoDispatchEventKinds(pr)
+  const eventKinds = getPrAutoDispatchEventKinds(pr, workflowEnabled)
     .filter((kind) => !allowsKind || allowsKind(kind));
   if (eventKinds.length === 0 || !pr.headSha) return undefined;
   const prKey = buildPullRequestStatusKey(pr);
+  if (workflowEnabled && eventKinds.includes("merge-conflict")) {
+    const headSha = pr.headSha.trim().toLowerCase();
+    if (!headSha) return undefined;
+    const baseRefName = normalizeBranch(pr.baseRefName);
+    const baseSha = pr.baseSha?.trim().toLowerCase() ?? "";
+    return {
+      eventKinds, prKey, headSha, conflict: { baseRefName, baseSha },
+      fingerprint: createHash("sha256")
+        .update(JSON.stringify(["conflict-v1", prKey, headSha, baseRefName, baseSha]))
+        .digest("hex"),
+    };
+  }
   const fingerprintPayload = {
     version: 2,
     prKey,

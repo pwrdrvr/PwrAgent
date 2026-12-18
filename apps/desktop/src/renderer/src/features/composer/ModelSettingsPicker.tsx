@@ -119,6 +119,8 @@ export type ModelSettingsPickerProps = {
     disabled?: boolean;
     onChange: (value: string) => void;
     cyber?: CyberPickerSettings;
+    /** Show catalog badges on pickers that only select the model. */
+    showCyberAvailability?: boolean;
   };
   effort?: {
     /** The bar's stops in catalog order, without a `default` entry. */

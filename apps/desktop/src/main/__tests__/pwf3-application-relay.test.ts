@@ -5,7 +5,8 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
-import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { type Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "../federation/pwf3-application";
 import type { CarrierConfig } from "../federation/pwf3-carrier-host";
@@ -25,6 +26,12 @@ function relay() {
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => [], directory: () => [], resourceCheckoutProtocol: () => undefined,
     routing: { local: "owner", revoked: () => false, source: () => grants },
+    dependencies: async () => [{
+      id: "dep", mode: "all", onFailure: "wait", conditions: [
+        { threadId: "a", backend: "codex" }, { threadId: "", subject: "operator" },
+        { threadId: "remote", backend: "codex", target: { scope: "remote", instanceId: "other" } }, { threadId: "a", backend: "claude" },
+      ],
+    }],
     todos: async () => {
       work.todos++;
       return ["a", "b", "c"].map(id => ({ id, title: id, status: "open" }));
@@ -34,7 +41,7 @@ function relay() {
   const responses: Pwf3Frame[] = [];
   const session = {
     peer: "hop", sessionBindingId: Buffer.alloc(32), signal: controller.signal, scopes: 8191n, receiveScopes: 8191n, features: 15n,
-    profiles: new Map([[1, 1], [3, 1]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
+    profiles: new Map([[1, 1], [3, 1], [4, 1]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
   } as unknown as Session;
   carrier.adaptClient!(session, { onEnvelope: vi.fn() });
   onTestFinished(() => {
@@ -45,9 +52,7 @@ function relay() {
   let streamId = 0;
   async function read(request: CollectionRead, viewer = "viewer") {
     const params = requestMap(request);
-    params.set(9, "owner");
-    params.set(10, [viewer, "hop"]);
-    const payload = fields("relay.collection.read", 5000, params);
+    const payload = encodeCbor(tuple("collection.read", 5000, params, undefined, tuple("owner", [viewer, "hop"], 8191)));
     await delegate.mock.calls[0][0]({ lane: 2, streamId: ++streamId, frameType: 1, flags: 0, payload }, session.signal, session);
     const response = responses.shift()!;
     if (response.frameType === 3) {
@@ -68,7 +73,7 @@ function relay() {
   return { publish, read, work, grant: (next: string[]) => { grants = next; } };
 }
 
-const todos = { collection_id: Id.THREAD_TODOS, scope_params: tuple("0", "codex"), page_limit: 1 };
+const todos = { collection_id: Id.THREAD_TODOS, scope_params: tuple("thread", tuple("0", "codex")), page_limit: 1 };
 
 it("retains a routed detail snapshot for the same viewer across interleaved reads", async () => {
   const { publish, read, work, grant } = relay();
@@ -80,7 +85,7 @@ it("retains a routed detail snapshot for the same viewer across interleaved read
   expect(await read(next, "other")).toBe(WireErrorCode.ERR_CURSOR_EXPIRED);
   await read(todos, "other");
   grant(["thread_detail", "thread_navigation"]);
-  expect(await read(next)).toMatchObject({ items: [tuple("b", "b", "open")] });
+  expect(await read(next)).toMatchObject({ items: [tuple("b", "b", "open", tuple("0", "codex"))] });
   expect(work.todos).toBe(2);
   grant(["thread_navigation"]);
   expect(await read(next)).toBe(WireErrorCode.ERR_CURSOR_EXPIRED);
@@ -91,7 +96,7 @@ async function scan(read: ReturnType<typeof relay>["read"], size: number, limit:
   let cursor: Uint8Array | undefined;
   const ids: unknown[] = [];
   do {
-    const page = await read({ collection_id: Id.THREAD_LIST, scope_params: null, page_limit: limit, cursor }, viewer);
+    const page = await read({ collection_id: Id.THREAD_LIST, scope_params: tuple("lens", "full", tuple("inventory")), page_limit: limit, cursor }, viewer);
     if (typeof page === "number") throw new Error(String(page));
     for (const item of page.items) ids.push(item instanceof Map && item.get(1));
     cursor = page.next_cursor;
@@ -120,4 +125,18 @@ it("evicts the least recently read routed viewer without rebuilding a hot list",
   expect(work.rows).toBe(17);
   await scan(read, 1, 1, "1");
   expect(work.rows).toBe(18);
+});
+
+it("pages each owner-local prerequisite as a distinct native edge of the same dependency", async () => {
+  const { publish, read, grant } = relay();
+  publish(1);
+  grant(["thread_navigation", "turn_control"]);
+  const request = { ...todos, collection_id: Id.THREAD_DEPENDENCIES };
+  const first = await read(request);
+  if (typeof first === "number") throw new Error(String(first));
+  expect(first.items).toEqual([tuple("dep", "all", "wait", tuple("0", "codex"), tuple("a", "codex"))]);
+  expect(first.next_cursor).toBeDefined();
+  expect(await read({ ...request, cursor: first.next_cursor })).toMatchObject({
+    items: [tuple("dep", "all", "wait", tuple("0", "codex"), tuple("a", "claude"))],
+  });
 });

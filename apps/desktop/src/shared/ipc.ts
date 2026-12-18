@@ -367,6 +367,7 @@ export const AGENT_STEER_TURN_CHANNEL = "agent:steer-turn";
 export const AGENT_REWIND_THREAD_CHANNEL = "agent:rewind-thread";
 export const AGENT_PREVIEW_THREAD_REWIND_CHANNEL = "agent:preview-thread-rewind";
 export const AGENT_UNDO_THREAD_REWIND_CHANNEL = "agent:undo-thread-rewind";
+export const AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL = "agent:is-claude-resume-session-missing";
 export const AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL =
   "agent:continue-claude-thread-in-new-session";
 export const AGENT_SIGN_IN_CLAUDE_CHANNEL = "agent:sign-in-claude";
@@ -1010,6 +1011,7 @@ export const MESSAGING_SAVE_TELEGRAM_CONNECTION_CHANNEL = "messaging:save-telegr
 export const SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL =
   "settings:read-full-access-policy";
 export const SETTINGS_WRITE_CONFIG_CHANNEL = "settings:write-config";
+export const SETTINGS_MANAGED_EMBEDDINGS_CHANNEL = "settings:managed-embeddings";
 export const SETTINGS_REPLACE_SECRET_CHANNEL = "settings:replace-secret";
 export const SETTINGS_CLEAR_SECRET_CHANNEL = "settings:clear-secret";
 export const SETTINGS_API_KEY_CREATE_CHANNEL = "settings:api-key-create";
@@ -1061,6 +1063,8 @@ export const APPLICATIONS_READ_CHANNEL = "applications:read";
 export const APPLICATION_OPEN_CHANNEL = "application:open";
 export const PATH_OPEN_CHANNEL = "path:open";
 export const PATH_REVEAL_CHANNEL = "path:reveal";
+export const MARKDOWN_COPY_REVEAL_CHANNEL = "markdown-file:reveal-copy";
+export const MARKDOWN_COPY_SAVE_CHANNEL = "markdown-file:save-copy";
 export const MARKDOWN_FILE_READ_CHANNEL = "markdown-file:read";
 export const PLAN_SAVE_TO_WORKSPACE_CHANNEL = "plan:save-to-workspace";
 export const HTML_PREVIEW_ASSETS_READ_CHANNEL = "html-preview:assets:read";
@@ -1257,6 +1261,7 @@ export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
 // Saved prompts (see @pwragent/shared/saved-prompts). `list` reads the
 // operator's prompts for a project plus the project's `.agents/prompts`;
 // `save` writes one of the operator's own.
+export const FACTORY_ROUTING_CHANNEL = "factory:routing";
 export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
 export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
 export const SAVED_PROMPTS_DELETE_CHANNEL = "saved-prompts:delete";

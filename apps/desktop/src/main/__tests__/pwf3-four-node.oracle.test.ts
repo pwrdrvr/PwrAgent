@@ -543,7 +543,7 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
   }
   const beforeRead = await counters();
   await expect(directoryRead()).resolves.toMatchObject({ ok: true });
-  await assertHops(beforeRead, ["2/relay.collection.read/plain"]);
+  await assertHops(beforeRead, ["2/collection.read/plain"]);
   await call("D", "holdRead", ids.B);
   const pending = call("B", "cancellableRead", { id: ids.D,
     request: { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 } });

@@ -53,7 +53,7 @@ export function allowedPins(devices: ConnectDevice[], now: number): Pin[] {
   }));
 }
 
-export const litePath = "/v3/fed/lite";
+export const federationSocketPath = "/v3/fed/ws";
 
 export type ConnectHostOptions = {
   origin: string;
@@ -77,7 +77,7 @@ type Access = {
 };
 
 // Only the isolated workerd fixture uses the dedicated loopback server.
-// The installed phone uses a separate, Access-protected route on the gateway.
+// The installed phone shares the gateway path with a separate Access-protected host.
 export function createConnectRoute(options: ConnectHostOptions, access?: Access) {
   const { signal, identity, origin, handle } = options;
   signal.throwIfAborted();
@@ -111,13 +111,19 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
     if (sessions.size) void update();
   }, options.refreshMs ?? 30000);
   let stopped = false;
+  const dispatch: Options["handle"] = async (frame, abort, active) => {
+    active.refresh();
+    abort.throwIfAborted();
+    if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
+    await handle(frame, abort, active);
+  };
   function upgrade(request: IncomingMessage, socket: Duplex, head: Buffer) {
     if (!(socket instanceof Socket) || stopped || signal.aborted || upgrading.size >= 32) return socket.destroy();
     upgrading.add(socket);
     socket.setTimeout(7000, () => socket.destroy());
     socket.once("close", () => upgrading.delete(socket));
     socket.on("error", () => socket.destroy());
-    if (request.method !== "GET" || request.url !== (access ? litePath : "/v3/fed/ws") || request.headers["sec-websocket-protocol"] !== subprotocol
+    if (request.method !== "GET" || request.url !== federationSocketPath || request.headers["sec-websocket-protocol"] !== subprotocol
       || (request.headers.origin !== undefined && request.headers.origin !== origin
         && !(options.local && request.headers.origin === "file://")) || sessions.size >= 16) {
       socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");
@@ -139,15 +145,9 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
         const session = bindSocket(ws, {
           identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: options.local ? 7n : 3n,
           supportsNative: () => false,
-          pins, transcriptPages: true, liteReplies: !!options.local,
+          pins, handle: dispatch, handleThread: dispatch,
           observePairing: options.local?.observe,
           now: () => performance.now(),
-          async handle(frame, abort, active) {
-            active.refresh();
-            abort.throwIfAborted();
-            if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
-            await handle(frame, abort, active);
-          },
         });
         sessions.add(session);
         ws.once("close", () => {

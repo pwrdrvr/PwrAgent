@@ -98,6 +98,11 @@ function createMemoryRestartContinuationStore(
       }
       return saved;
     },
+    replaceQueued(instanceId, oldId, entry) {
+      if (rows.get(oldId)?.owner !== instanceId) throw new Error("Checkpoint owner changed");
+      rows.delete(oldId);
+      rows.set(entry.id, { owner: instanceId, entry });
+    },
     remove(entryId) {
       rows.delete(entryId);
     },

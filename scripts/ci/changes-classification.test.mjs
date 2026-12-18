@@ -510,9 +510,53 @@ function testGate(env) {
   const gate = jobSection("test-result");
   const script = gate.split("        run: |\n")[1].split("\n").map((line) => line.slice(10)).join("\n");
   return spawnSync("bash", ["-c", script], {
-    env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null", ...env }, encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null",
+      LINUX_REPLAY: env.TEST_RESULT === "success" ? "success" : "skipped",
+      FULL_PLATFORMS: "false", MACOS_NATIVE: "false",
+      UNIT_MACOS_LANES: "[]", UNIT_WINDOWS_MAIN_LANES: "[]", UNIT_WINDOWS_RENDERER_LANES: "[]",
+      MACOS_RESULT: "skipped", MACOS_REPLAY: "skipped",
+      WINDOWS_MAIN: "skipped", WINDOWS_RENDERER: "skipped", WINDOWS_REPLAY: "skipped",
+      ...env,
+    }, encoding: "utf8",
   }).status === 0;
 }
+
+it("blocks unresolved unit failures on every selected platform", () => {
+  const green = { IOS_REQUIRED: "false", WORKSPACE_REQUIRED: "true", TEST_RESULT: "success", LAYOUT_RESULT: "success" };
+  expect(testGate({ ...green, LINUX_REPLAY: "failure" })).toBe(false);
+  expect(testGate({ ...green, MACOS_RESULT: "success", MACOS_REPLAY: "skipped" })).toBe(false);
+  expect(testGate({ ...green, WINDOWS_MAIN: "success", WINDOWS_REPLAY: "failure" })).toBe(false);
+  expect(testGate({ ...green, WINDOWS_RENDERER: "success", WINDOWS_REPLAY: "success" })).toBe(true);
+  expect(testGate({ ...green, WINDOWS_MAIN: "failure", WINDOWS_RENDERER: "success", WINDOWS_REPLAY: "success" })).toBe(false);
+});
+
+it("rejects setup skips for selected lanes even when another Windows group passed", () => {
+  const green = { IOS_REQUIRED: "false", WORKSPACE_REQUIRED: "true", TEST_RESULT: "success", LAYOUT_RESULT: "success" };
+  const mainPassed = { WINDOWS_MAIN: "success", WINDOWS_REPLAY: "success" };
+  expect(testGate({ ...green, FULL_PLATFORMS: "true" })).toBe(true);
+  expect(testGate({ ...green, UNIT_MACOS_LANES: "[1]", UNIT_WINDOWS_RENDERER_LANES: "[2]" })).toBe(true);
+  expect(testGate({ ...green, UNIT_WINDOWS_MAIN_LANES: "[1]" })).toBe(false);
+  expect(testGate({ ...green, MACOS_NATIVE: "true", UNIT_MACOS_LANES: "[1]" })).toBe(false);
+  expect(testGate({ ...green, FULL_PLATFORMS: "true", UNIT_MACOS_LANES: "[1]" })).toBe(false);
+  expect(testGate({ ...green, ...mainPassed, FULL_PLATFORMS: "true", UNIT_WINDOWS_RENDERER_LANES: "[2]" })).toBe(false);
+  // Without a successful plan, every enabled group falls back to the full matrix.
+  expect(testGate({ ...green, UNIT_WINDOWS_MAIN_LANES: "" })).toBe(false);
+});
+
+it("instruments Linux PR replays and retains measurements even on failure", () => {
+  const replay = readFileSync(resolve(root, ".github/workflows/unit-replay.yml"), "utf8");
+  const steps = replay.split("\n      - name: ");
+  const run = steps.find((step) => step.startsWith("Run unresolved unit tests"));
+  const condition = "inputs.platform == 'linux' && github.event_name == 'pull_request'";
+  expect(run).toContain("PWRAGENT_DEV_SQLITE_WRITE_METRICS: ${{ " + condition + " && '1' || '' }}");
+  expect(run).toContain("PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE: ${{ " + condition);
+  expect(run).toContain("{0}/.local/ci/sqlite-writes/replay.jsonl");
+  const upload = steps.find((step) => step.includes("actions/upload-artifact@"));
+  expect(upload).toContain("!cancelled() && " + condition);
+  expect(upload).toContain("path: .local/ci/sqlite-writes/replay.jsonl");
+  expect(upload).toContain("github.run_attempt");
+});
 
 it("requires the iPhone job for iOS-only and mixed changes even if the job skipped", () => {
   expect(jobSection("ios")).toContain("if: needs.changes.outputs.ios == 'true'");

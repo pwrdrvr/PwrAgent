@@ -9,6 +9,7 @@ Use the advertised tool description and input schema for each call.
 Use search_threads with contentMode=metadata to find a thread by title, project, or recent activity.
 Set contentMode=available when the lookup depends on text inside a local transcript.
 Use get_thread_status for compact state.
+A queued send_message_to_thread or steer_thread result confirms admission only. Check queueBlocker and position. When paused messages or hidden goal activations are ahead, sendPosition gives the place shown in the composer. On a local target, get_thread_status returns your current thread.pendingMessages, including after a restart. To consolidate one pending message, call send_message_to_thread with its queueEntryId as replaceQueueEntryId and the full prompt. Keep unrelated tasks separate. If the ID is stale, check status before sending anything else.
 Use read_thread for transcript detail.
 To clean up old threads, worktrees, or disk space, call scan_thread_maintenance first.
 A large scan returns maintenanceScanPending while it runs. Call scan_thread_maintenance again with only its scanId.
@@ -56,6 +57,9 @@ Use get_current_turn_input_source when an action depends on the surface that sta
 For delegated or completion turns without a live inbound origin, use list_messaging_surfaces and attach_thread_to_surface.
 Prefer the causal recommendation over unrelated newer traffic. Sole-surface selection requires complete discovery.
 Send messages or files only when authorized.
+Use embeddings_embed with purpose query or document. For local file jobs, generate a JSON array or JSONL inputsFile with a workspace script and specify a new outputFile. Both are absolute workspace paths. Document rows can be text or {"path":"docs/guide.pdf"} relative to the manifest. The owner splits UTF-8 and PDF text automatically. No base64 or OCR. Full Access also allows absolute source paths outside the workspace and scratch or temporary manifests and outputs. Private storage stays excluded. Queries take strings only.
+
+Use at most 500 rows, 8 MiB for the manifest and 8 MiB total for referenced files, 256 PDF pages, 4096 chunks and 2,048,000 vector coordinates per job. For larger sets, shard the list of documents. Pass expectedSpaceId from the first reply on later calls. Read ordered vectors from .json or .jsonl with a script. For file references or split documents, JSON sources or JSONL rows give zero-based sourceIndex and chunkIndex plus one-based PDF page. Sandboxed scripts and hosted calls use inline inputs only.
 Use decisions_list, then decisions_invoke, to run a registered decision on new evidence. Each entry's inputCapabilities.images gives its configured model's image support and limits.
 decisions_register stores one locally. decisions_invoke also takes an ad hoc definition (omit provider to use the operator's default, or pick openai, jev, or local), and inputs or inputsFile for a batch of up to 500.
 For batches or image-heavy evidence, generate a JSON array (.json) or JSONL (.jsonl/.ndjson) inputsFile by script in the workspace, scratch dir, or $TMPDIR (not /tmp on macOS) instead of reading source text into context, pass outputFile (or inlineResults false), filter scores by script, and read only flagged items.

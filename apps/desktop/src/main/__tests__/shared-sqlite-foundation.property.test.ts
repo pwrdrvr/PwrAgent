@@ -71,11 +71,12 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // transcript accounting indexes, pending ACP compaction storage, Factory
   // workflow tables (review coverage verdicts too), the active merge-hold
   // lookup, active notice protection, Factory owner device name, turn routing,
-  // workflow setup and bindings, automation savings, Dreaming correction indexes
-  // and the callback handle lookup index.
+  // workflow setup and bindings, automation savings, Dreaming correction indexes,
+  // the callback handle lookup index, and the PWF3 command log.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
+    && row.tbl_name !== "pwf3_command_events"
     && row.name !== "idx_callback_handles_handle_expiry"
     && row.tbl_name !== "automation_savings"
     && row.tbl_name !== "automation_savings_usage"
@@ -119,6 +120,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "workflow_graph_steps"
     && row.tbl_name !== "workflow_setup_history"
     && row.tbl_name !== "workflow_bindings"
+    && row.tbl_name !== "workflow_forge_bindings"
+    && row.tbl_name !== "workflow_forge_admissions"
     && row.tbl_name !== "script_versions"
     && row.tbl_name !== "script_kv"
     && row.tbl_name !== "script_runs"
@@ -283,11 +286,12 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // These are old profile shapes already supported by the versioned ladder.
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE pwf3_command_events" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE assigned_agents; DROP TABLE assigned_waiters; DROP TABLE assigned_isolated_starts; DROP TABLE assigned_threads; DROP TABLE task_edges; DROP TRIGGER task_handoff_insert; DROP TRIGGER task_handoff_update; DROP TRIGGER task_handoff_delete; DROP VIEW task_handoff_source; DROP TABLE task_handoffs" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings; DROP VIEW automation_savings_usage; DROP INDEX automation_runs_completed; DROP INDEX automation_dreaming_schedule; ALTER TABLE factory_workflow_runs DROP COLUMN turn_ids_json" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX dreaming_corrections; DROP INDEX dreaming_reviews" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_graph_versions; DROP TABLE workflow_graph_runs; DROP TABLE workflow_graph_steps" },
-  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_setup_history; DROP TABLE workflow_bindings" },
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_forge_admissions; DROP TABLE workflow_forge_bindings; DROP TABLE workflow_setup_history; DROP TABLE workflow_bindings" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE script_versions; DROP TABLE script_kv; DROP TABLE script_runs" },
   { version: 70, sql: "ALTER TABLE thread_usage_lines DROP COLUMN account_key" },
   { version: 72, sql: "ALTER TABLE thread_todos DROP COLUMN items_json" },

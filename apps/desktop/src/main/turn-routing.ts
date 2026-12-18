@@ -1,6 +1,6 @@
 import { canonicalServiceTier } from "@pwragent/shared/model-option-selections";
 import {
-  isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
+  explainTurnRoute, isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
 } from "@pwragent/owner-core/turn-routing-engine";
 import { evaluateApiKeyEligibility, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
@@ -9,6 +9,8 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type TurnRouteTarget, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
+import { hasAcpStructuredHelper } from "./app-server/acp-structured-generation";
+import { evaluateDesktopProviderAutomationPolicy } from "./settings/provider-automation-policy-service";
 import { getMainLogger } from "./log";
 
 export type RoutingVault = {
@@ -50,7 +52,7 @@ export class TurnRoutingService {
   constructor(
     readonly storage: TurnRoutingStorage,
     readonly vault: RoutingVault | undefined,
-    private readonly catalog: (backend: AppServerBackendKind) => Promise<BackendLaunchpadOptions | undefined>,
+    private readonly catalog: (backend: AppServerBackendKind, discoveredOnly: boolean) => Promise<BackendLaunchpadOptions | undefined>,
     private readonly fastAllowed: () => boolean,
   ) {}
 
@@ -104,17 +106,31 @@ export class TurnRoutingService {
     return decision.effective;
   }
 
-  test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
-    return this.evaluate(context, this.matches(context, rules), allowBackendChange);
+  async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
+    const decision = await this.evaluate(context, this.matches(context, rules), allowBackendChange);
+    return { ...decision, selection: explainTurnRoute(context, rules, decision) };
   }
 
   private async evaluate(context: TurnRouteContext, matches: StoredTurnRoutingRule[], allowBackendChange = false) {
     const decision = context.callerKind === "decision";
-    if (!matches.length) return resolveTurnRoute(context, matches, {});
+    const prompt = context.callerKind === "script" && context.stepKind === "prompt";
+    if (!matches.length && !prompt) return resolveTurnRoute(context, matches, {});
     const destination = turnRouteDestination(context, matches);
     const backend = allowBackendChange ? destination.backend : context.backend;
-    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend);
-    const key = destination.apiKeyId && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
+    if (prompt) {
+      const reason = backend !== "codex" && !hasAcpStructuredHelper(backend)
+        ? "Backend does not support data-only script prompts."
+        : evaluateDesktopProviderAutomationPolicy({ provider: backend, callerOrigin: "automation" }).decision === "require_human_dispatch"
+          ? "This backend requires human dispatch." : undefined;
+      if (reason) {
+        const result = resolveTurnRoute(context, matches, {});
+        return { ...result, auditReason: "rejected" as const, diagnostics: [reason] };
+      }
+    }
+    if (!matches.length && !context.selector) return resolveTurnRoute(context, matches, {});
+    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend, prompt);
+    const key = context.callerKind !== "script" && destination.apiKeyId
+      && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
     return resolveTurnRoute(context, matches, {
       ...options, allowBackendChange, fastAllowed: this.fastAllowed(),
       eligibleKeyIds: key && eligible(key, backend, decision) ? new Set([key.id]) : undefined,
@@ -161,6 +177,8 @@ export class TurnRoutingService {
     if (callerKind === "decision") throw new Error("Invalid caller for a harness turn.");
     const raw = {
       backend: params.backend, model, reasoningEffort, serviceTier, callerKind, stepKind,
+      selector: params.routing?.selector,
+      provenance: params.routing?.provenance ?? params.turnInputSource ?? origin?.kind ?? params.origin,
       projectKey: params.routing?.projectKey ?? projectKey, role: params.routing?.role,
     };
     // Project identity may only become available after the handoff creates its thread.
@@ -185,9 +203,10 @@ export class TurnRoutingService {
     };
   }
 
-  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule) {
-    const rules = this.storage.list().filter(({ id }) => id !== candidate?.id);
+  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule, snapshot = this.storage.list()) {
+    const rules = snapshot.filter(({ id }) => id !== candidate?.id);
     if (candidate) rules.push(candidate);
-    return this.test(context, rules, context.callerKind === "handoff");
+    return this.test(context, rules, context.callerKind === "handoff" || context.callerKind === "script"
+      || (context.callerKind === "workflow" && Boolean(context.selector)));
   }
 }

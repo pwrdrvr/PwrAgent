@@ -6,6 +6,9 @@ import { bindApplication } from "../federation/pwf3-application";
 import type { CarrierConfig } from "../federation/pwf3-carrier-host";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { fields, type FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeWireError, Pwf3Codec, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { WireErrorCode, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -16,6 +19,9 @@ import {
 } from "../federation/pwf3-telemetry";
 
 afterEach(resetPwf3Telemetry);
+
+const route = { destination: "owner", path: ["viewer"], effectiveScopeMask: 1n };
+const directory = tuple(Pwf3CollectionId.PEER_DIRECTORY, tuple("visible"));
 
 const envelope = { kind: "request" as const, id: "secret-id", protocolVersion: 1, sourceInstanceId: "secret-source",
   targetInstanceId: "secret-target", createdAt: 1, method: "backend.startThread", params: { title: "secret-title" } };
@@ -30,8 +36,8 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
     profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), allocateRpcId: () => ++id,
     close: () => controller.abort(),
     observeFrames(value: FrameObserver) { observer = value; },
-    request(streamId: number, method: string, budget: number, params: DetCbor) {
-      observer.selected(method);
+    request(streamId: number, method: string, budget: number, params: DetCbor, _signal: AbortSignal, via?: typeof route) {
+      observer.selected(method, !!via);
       const frame = { lane: 2, streamId, frameType: 1, flags: 0, payload: fields(method, budget, params) } as const;
       const wire = Pwf3Codec.encode(frame);
       if (!wire.ok) throw new Error("Expected valid frame");
@@ -55,9 +61,9 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
     sentBytes: { "federation.envelope": bytes[0], "backend.readThread": bytes[1] },
   });
   resetPwf3Telemetry();
-  session.request(3, "relay.collection.read", 10, new Map(), controller.signal);
-  expect(snapshotPwf3Telemetry().emissions).toEqual({ "relay.collection.read": 1 });
-  expect(snapshotPwf3Telemetry().selections).toEqual({ "pwf3_ws/routed/relay.collection.read": 1 });
+  session.request(3, "collection.read", 10, directory, controller.signal, route);
+  expect(snapshotPwf3Telemetry().emissions).toEqual({ "collection.read": 1 });
+  expect(snapshotPwf3Telemetry().selections).toEqual({ "pwf3_ws/routed/collection.read": 1 });
   controller.abort();
 });
 
@@ -164,7 +170,7 @@ it("counts a segmented request only after its final write and never counts a can
   const params = new Map([[1, Buffer.alloc(70000)]]);
   client.request(1, "navigation.read", 5000, params, client.signal);
   const cancel = new AbortController();
-  client.request(2, "relay.collection.read", 5000, new Map(), cancel.signal);
+  client.request(2, "collection.read", 5000, directory, cancel.signal, route);
   cancel.abort();
   complete();
   expect(snapshotPwf3Telemetry().emissions).toEqual({});
@@ -172,7 +178,7 @@ it("counts a segmented request only after its final write and never counts a can
   complete();
   await Promise.resolve();
   const snapshot = snapshotPwf3Telemetry();
-  expect(snapshot.selections).toEqual({ "pwf3_ws/direct/navigation.read": 1, "pwf3_ws/routed/relay.collection.read": 1 });
+  expect(snapshot.selections).toEqual({ "pwf3_ws/direct/navigation.read": 1, "pwf3_ws/routed/collection.read": 1 });
   expect(snapshot.emissions).toEqual({ "navigation.read": 1 });
   expect(snapshot.sentBytes).toEqual({ "navigation.read": 16 + fields("navigation.read", 5000, params).length });
 });
@@ -180,7 +186,7 @@ it("counts a segmented request only after its final write and never counts a can
 it("excludes expired writes and synthetic deadline and disconnect errors from wire counts", async () => {
   const { client, advance, complete, delivered } = await pair();
   client.request(1, "navigation.read", 5000, new Map(), new AbortController().signal);
-  client.request(2, "relay.collection.read", 1000, new Map(), client.signal);
+  client.request(2, "collection.read", 1000, directory, client.signal, route);
   advance(1100);
   complete();
   await Promise.resolve();
@@ -207,11 +213,11 @@ it("counts a decoded peer RPC error once", async () => {
 it("measures the final encoded budget when queue time shrinks the CBOR integer", async () => {
   const { client, advance, complete } = await pair();
   client.request(1, "navigation.read", 5000, new Map(), client.signal);
-  client.request(2, "relay.collection.read", 1000, new Map(), client.signal);
+  client.request(2, "collection.read", 1000, directory, client.signal, route);
   advance(800);
   complete();
   await Promise.resolve();
   complete();
-  expect(snapshotPwf3Telemetry().sentBytes["relay.collection.read"])
-    .toBe(16 + fields("relay.collection.read", 200, new Map()).length);
+  expect(snapshotPwf3Telemetry().sentBytes["collection.read"])
+    .toBe(16 + encodeCbor(tuple("collection.read", 200, directory, undefined, tuple(route.destination, route.path, 1))).length);
 });

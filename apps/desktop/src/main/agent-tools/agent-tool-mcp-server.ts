@@ -5,6 +5,7 @@ import { describeScriptSdk } from "../scripts/script-sdk";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { scriptDecisionSchema, validateScriptArguments } from "../scripts/script-tool-schema";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createResponseFlush } from "../util/response-flush";
@@ -1073,7 +1074,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         : randomUUID(),
       tool: name,
       args,
-      signal: name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
+      signal: name === EMBEDDINGS_EMBED_TOOL || name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
         || (clientContext.stdioFallback && name === HANDOFF_TASK)
         ? AbortSignal.any([extra.signal, disconnectSignal])
         : extra.signal,
@@ -1189,21 +1190,26 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const schema = policy && name === "decisions_invoke" ? scriptDecisionSchema(tool.inputSchema) : tool.inputSchema;
     await validateScriptArguments(name, schema, args);
     await authorize();
-    const response = await catalog.router.handleMcpToolCall({
-      ...context, callId: randomUUID(), tool: name, args, signal,
-      ...(gateway ? { recheckScriptAccess: authorize } : {}),
-    });
-    if (response.isError) {
-      const code = response.structuredContent?.code;
-      if (code === "invalid_arguments" || code === "invalid_input" || code === "invalid_definition" || code === "invalid_image") {
-        throw new ScriptToolError("VALIDATION_ERROR");
+    const load = async () => {
+      const response = await catalog.router.handleMcpToolCall({
+        ...context, callId: randomUUID(), tool: name, args, signal, source: "script",
+        scriptProject: policy?.scriptProject,
+        ...(gateway ? { recheckScriptAccess: authorize } : {}),
+      });
+      if (response.isError) {
+        const code = response.structuredContent?.code;
+        if (code === "invalid_arguments" || code === "invalid_input" || code === "invalid_definition" || code === "invalid_image") {
+          throw new ScriptToolError("VALIDATION_ERROR");
+        }
+        if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        throw new Error("Script tool failed: " + name);
       }
-      if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
-        throw new ScriptToolError("CAPABILITY_DENIED");
-      }
-      throw new Error("Script tool failed: " + name);
-    }
-    return response.structuredContent ?? response.content;
+      return response.structuredContent ?? response.content;
+    };
+    // Share only the result. Every read still validates its arguments and current grants.
+    return policy?.readThrough ? policy.readThrough(load) : load();
   }
 
   private async toolPermissionDenial(

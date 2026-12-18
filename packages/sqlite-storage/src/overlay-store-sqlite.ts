@@ -81,6 +81,7 @@ import { ThreadDependencyStore } from "./thread-dependency-store";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
+import { forgetWorkflowForgeBindings } from "./workflow-setup-store";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 import { CodexEnvironmentLiveOutput } from "./codex-environment-live-output";
 import type {
@@ -10442,7 +10443,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const claims = this.stateDb.raw
         .prepare(
           `DELETE FROM pr_auto_dispatch_claims
-           WHERE backend = ? AND thread_id = ? AND status != 'dispatching'`,
+           WHERE backend = ? AND thread_id = ? AND status != 'dispatching'
+             AND json_extract(payload, '$.conflictWorkspace') IS NULL`,
         )
         .run(params.backend, params.threadId);
       const incidents = this.stateDb.raw
@@ -10475,6 +10477,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     prompt: string;
     maxAttempts: number;
     allowCancelledRearm?: boolean;
+    freshConflict?: boolean;
   }): Promise<PrAutoDispatchScheduleResult> {
     const schedule = this.stateDb.raw.transaction((): PrAutoDispatchScheduleResult => {
       const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
@@ -10497,6 +10500,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           thread_id: string;
         }) | undefined;
       if (duplicate) {
+        const previous = parsePrAutoDispatchPendingRecord(duplicate.payload);
+        if (previous?.conflictWorkspace && duplicate.status !== "pending") {
+          return { status: "duplicate" };
+        }
         if (
           duplicate.status === "deferred"
           || (
@@ -10564,7 +10571,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const addsKind = params.pending.eventKinds.some(
         (kind) => !incidentKinds.includes(kind),
       );
-      const attemptCount = addsKind ? 0 : (incident?.attempt_count ?? 0);
+      // A workflow fingerprint also identifies the exact rebase target.
+      // Duplicates were excluded above, so this is a new conflict state.
+      const attemptCount = addsKind || params.freshConflict ? 0 : (incident?.attempt_count ?? 0);
       // A dispatching claim reserves an attempt until submission returns.
       // Observe its ownership before reporting a limit that a busy or failed
       // submission may still refund.
@@ -10962,7 +10971,45 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return reject.immediate();
   }
 
+  async getThreadPrAutoDispatchLease(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    fingerprint: string;
+  }): Promise<PrAutoDispatchPendingRecord["dispatchLease"]> {
+    const row = this.stateDb.raw.prepare(
+      `SELECT payload FROM pr_auto_dispatch_claims
+       WHERE backend = ? AND thread_id = ? AND fingerprint = ? AND status = 'dispatching'`,
+    ).get(params.backend, params.threadId, params.fingerprint) as { payload: string } | undefined;
+    return row ? parsePrAutoDispatchPendingRecord(row.payload)?.dispatchLease : undefined;
+  }
+
+  // The existing PR/fingerprint row is the durable at-most-once marker.
+  // One statement owns the branch across profile connections. Only active
+  // dispatches compete, so a completed run never blocks a new base tip.
+  async claimMergeConflictWorkflow(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    fingerprint: string;
+    ownerId: string;
+    workspace: string;
+  }): Promise<boolean> {
+    return this.stateDb.raw.prepare(
+      `UPDATE pr_auto_dispatch_claims
+       SET payload = json_set(payload, '$.conflictWorkspace', ?)
+       WHERE backend = ? AND thread_id = ? AND fingerprint = ?
+         AND status = 'dispatching'
+         AND json_extract(payload, '$.dispatchLease.ownerId') = ?
+         AND json_extract(payload, '$.conflictWorkspace') IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM pr_auto_dispatch_claims
+           WHERE status = 'dispatching' AND json_extract(payload, '$.conflictWorkspace') = ?
+         )`,
+    ).run(params.workspace, params.backend, params.threadId, params.fingerprint,
+      params.ownerId, params.workspace).changes === 1;
+  }
+
   async refundThreadPrAutoDispatch(params: {
+    conflictFailure?: string;
     backend: ThreadOverlayState["backend"];
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
@@ -10997,7 +11044,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const pending = params.next.status === "pending"
         ? { ...record.pending, scheduledAt: params.next.scheduledAt }
         : record.pending;
-      const pendingRecord = clearPrAutoDispatchLease({ ...record, pending });
+      const pendingRecord = clearPrAutoDispatchLease({
+        ...record,
+        pending,
+        ...(params.conflictFailure ? { conflictFailure: params.conflictFailure } : {}),
+      });
       this.stateDb.raw
         .prepare(
           `UPDATE pr_auto_dispatch_claims
@@ -11067,6 +11118,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         || claim.status !== "dispatching"
         || !record
         || record.dispatchLease?.ownerId !== params.ownerId
+        || record.dispatchLease.expiresAt <= params.now
       ) {
         return false;
       }
@@ -14292,6 +14344,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       // fires delete triggers, which would erase a live thread's cards.
       this.subAgentTable.deleteForThreads(storageKeys);
       this.usageActivityTable.deleteForThreads(storageKeys);
+      forgetWorkflowForgeBindings(this.stateDb, records);
     })();
     this.navigationOverlayCache = undefined;
   }
@@ -16620,6 +16673,8 @@ export type OverlayStoreLike = Pick<
   | "resumePrAutoDispatchBudget"
   | "reserveThreadPrAutoDispatchBudget"
   | "rejectThreadPrAutoDispatchForBudget"
+  | "getThreadPrAutoDispatchLease"
+  | "claimMergeConflictWorkflow"
   | "refundThreadPrAutoDispatch"
   | "renewThreadPrAutoDispatchLease"
   | "finishThreadPrAutoDispatch"

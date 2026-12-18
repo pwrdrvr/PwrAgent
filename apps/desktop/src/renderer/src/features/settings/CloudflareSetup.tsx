@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import type {
   CloudflareClientConnection,
   CloudflareFederationGate,
@@ -9,11 +9,19 @@ import type {
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopFederationMode, DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { FederationPairingSessionSnapshot } from "@pwragent/shared/contracts/federation";
+import { ComputerCode, JoinComputer } from "./ConnectComputer";
 import { AutomationFlow, AutomationStage } from "../automations/AutomationFunnel";
-import { SettingsField, SettingsPendingIndicator, SettingsSection, type SettingsChipTone } from "./SettingsLayout";
+import { ConnectGatewaySetup, DnsCountdown, DomainChoice } from "./ConnectGatewaySetup";
+import { SettingsCopyValue } from "./SettingsCopyValue";
+import { SettingsField, SettingsPendingIndicator, SettingsSection, useFocusSettingsSection, type SettingsChipTone } from "./SettingsLayout";
 
 type Props = {
   api?: DesktopApi;
+  edgePolicyRevision?: number;
+  phones?: (enabled: boolean, checking: boolean) => ReactNode;
+  onPair?: () => void;
+  pairingSession?: FederationPairingSessionSnapshot | null;
   listenPort: string;
   listenHost?: string;
   mode?: DesktopFederationMode;
@@ -44,9 +52,10 @@ type Stage = "gateway" | "account" | "connector" | "endpoint" | "verify" | "shar
 
 const ACTION_STAGE: Partial<Record<CloudflareSetupRequest["action"], Stage>> = {
   "set-gateway-enabled": "gateway",
+  "authorize-account": "account", "account-token-link": "account", "select-zone": "account",
   connect: "account", disconnect: "account", "token-link": "account", "save-draft": "account",
   "install-link": "connector", status: "connector",
-  provision: "endpoint", remove: "endpoint", "set-emails": "endpoint",
+  provision: "endpoint", remove: "endpoint", "set-emails": "gateway",
   audit: "verify", validate: "verify", start: "verify", stop: "verify",
   "export-client": "share", "revoke-client": "share",
   "import-client": "import",
@@ -110,9 +119,15 @@ function draftKey(accountId: string, zoneId: string, hostname: string, gate: Clo
 export function CloudflareSetup(props: Props) {
   const { api, listenPort, onWriteConfig, onSettingsChanged } = props;
   const [status, setStatus] = useState<CloudflareSetupStatus>();
+  const focusSection = useFocusSettingsSection();
+  const [guideHost, setGuideHost] = useState<HTMLElement | null>(null);
+  const guide = Boolean(guideHost);
+  const computerPanel = useRef<HTMLDivElement>(null);
+  const advanced = useRef<HTMLDetailsElement>(null);
+  const [copyStatus, setCopyStatus] = useState("");
   const [token, setToken] = useState("");
-  const [accountId, setAccountId] = useState("");
-  const [zoneId, setZoneId] = useState("");
+  const [draftAccountId, setAccountId] = useState("");
+  const [draftZoneId, setZoneId] = useState("");
   const [hostname, setHostname] = useState("");
   const [emailsText, setEmailsText] = useState("");
   const [allowlistText, setAllowlistText] = useState("");
@@ -134,6 +149,8 @@ export function CloudflareSetup(props: Props) {
   const [gate, setGate] = useState<CloudflareFederationGate>("service-token");
   const [savedDraft, setSavedDraft] = useState("");
   const operationGeneration = useRef(0);
+  const clientFlow = useRef<HTMLDivElement>(null);
+  const refreshedPolicy = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -170,15 +187,43 @@ export function CloudflareSetup(props: Props) {
   const oauth = effectiveGate === "oauth";
   const emails = parseEmails(emailsText);
   const disabled = Boolean(listenerBusy) || Boolean(busy) || !api?.configureFederationCloudflare;
+  const loaded = Boolean(status);
+  // A manual policy save or Forget gateway changes the client even in dual mode.
+  // Refresh just that side without reloading a gateway draft or relying on
+  // the published-gateway poll, which doesn't run on client-only profiles.
+  useEffect(() => {
+    const revision = props.edgePolicyRevision;
+    const configure = api?.configureFederationCloudflare;
+    if (!revision || revision === refreshedPolicy.current || !loaded || disabled || !configure) return;
+    let active = true;
+    void configure({ action: "status" }).then(({ signIn, clientConnection, computerPairing }) => {
+      if (!active) return;
+      refreshedPolicy.current = revision;
+      setStatus(current => current && { ...current, signIn, clientConnection, computerPairing });
+      if (signIn || clientConnection) {
+        setTab("client");
+        requestAnimationFrame(() => clientFlow.current?.scrollIntoView?.({ block: "nearest" }));
+      }
+    }).catch((err: unknown) => {
+      if (active) setError({ message: errorText(err, "Could not refresh Cloudflare sign-in.") });
+    });
+    return () => { active = false; };
+  }, [api, disabled, loaded, props.edgePolicyRevision]);
   const created = Boolean(status?.hostname);
+  // Guided discovery can select a different scope from the manual draft.
+  // Locked fields and all token actions must use the saved gateway together.
+  const accountId = created ? status?.accountId ?? "" : draftAccountId;
+  const zoneId = created ? status?.zoneId ?? "" : draftZoneId;
   const published = status?.phase === "Published";
+  const dnsCheckAfter = status?.dnsCheckAfter;
   const gatewayEnabled = status?.gatewayEnabled !== false;
+  const waitingForClient = tab === "client" && status?.clientConnection?.state === "connecting";
   const gatewayConnected = gatewayEnabled && status?.gatewayConnection?.state === "connected";
   // Readiness is transient. Refresh while the published gateway is visible,
   // without overlapping requests or allowing an old poll to undo an action.
   useEffect(() => {
     const configure = api?.configureFederationCloudflare;
-    if (!published || tab !== "gateway" || busy || listenerBusy || !configure) return;
+    if (guide || (!waitingForClient && (dnsCheckAfter || !published || tab !== "gateway")) || busy || listenerBusy || !configure) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
@@ -189,7 +234,7 @@ export function CloudflareSetup(props: Props) {
           setStatus((previous) => ({ ...next, message: previous?.message }));
         }
       } catch {
-        if (active && generation === operationGeneration.current) {
+        if (!waitingForClient && active && generation === operationGeneration.current) {
           setStatus((previous) => previous ? {
             ...previous,
             gatewayConnection: {
@@ -203,7 +248,7 @@ export function CloudflareSetup(props: Props) {
     };
     timer = setTimeout(() => { void poll(); }, 5000);
     return () => { active = false; clearTimeout(timer); };
-  }, [api, published, tab, busy, listenerBusy]);
+  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter, waitingForClient]);
   // Once the account is connected, offer a free conventional name as a real
   // value. As a placeholder it read as already filled in, while Create stayed
   // disabled. The main process picks one nothing in the zone uses yet, since
@@ -226,8 +271,7 @@ export function CloudflareSetup(props: Props) {
   const installed = Boolean(status?.connectorInstalled);
   const connectorVersion = status?.connectorVersion ? ` ${status.connectorVersion}` : "";
   // Validation has run — not just the audit — and nothing failed.
-  const verified = Boolean(status?.checks?.length && status.checks.every((check) => check.passed)
-    && status.checks.some((check) => check.label.startsWith("WebSocket upgrade without")));
+  const verified = status?.admissionVerified === true;
   const draft: CloudflareSetupDraft = {
     accountId, zoneId, hostname, gate: effectiveGate, emails: oauth ? emails : undefined,
   };
@@ -272,6 +316,12 @@ export function CloudflareSetup(props: Props) {
       if (request.action === "provision") {
         const port = Number(listenPort);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Enter a valid federation listener port above.");
+        if (request.reviewedTeamDomain !== undefined) {
+          if (!request.reviewKey || !request.emails) throw new Error("Review the gateway again before creating it.");
+          await api.configureFederationCloudflare({
+            action: "check-gateway-review", hostname: request.hostname, emails: request.emails, reviewKey: request.reviewKey,
+          });
+        }
         const mode: DesktopFederationMode = props.mode === "client" || props.mode === "dual" ? "dual" : "gateway";
         const saved = await onWriteConfig({ federation: { mode, listenHost, listenPort: port } });
         if (!saved) throw new Error("The gateway listener could not be enabled.");
@@ -281,19 +331,36 @@ export function CloudflareSetup(props: Props) {
       }
       const next = await api.configureFederationCloudflare(request);
       adopt(next, request.action === "set-emails");
-      if (request.action === "connect") setToken("");
+      if (request.action === "connect" || request.action === "authorize-account") setToken("");
+      if (request.action === "provision" && next.hostname) {
+        setHostname(next.hostname);
+        setCopyStatus("");
+        setEmailsText((next.emails ?? []).join("\n"));
+        setAllowlistText((next.emails ?? []).join("\n"));
+      }
+      if (request.action === "start-computer") {
+        requestAnimationFrame(() => computerPanel.current?.scrollIntoView?.({ block: "center" }));
+      }
       if (request.action === "save-draft") setSavedDraft(currentDraftKey);
       // A removed setup's hostname goes with it, so the field takes the next
       // free name rather than offering the one just given up.
       if (request.action === "remove" && !next.hostname) setHostname("");
       if (request.action === "export-client" || request.action === "import-client") setPassword("");
       await onSettingsChanged();
+      return next;
     } catch (err) {
       let message = errorText(err, "Cloudflare setup failed.");
       let next: CloudflareSetupStatus | undefined;
       setError({ message, action: request.action, stage });
       if (request.action === "provision") {
-        try { next = await api.configureFederationCloudflare({ action: "status" }); adopt(next); } catch { /* Preserve the original error. */ }
+        try {
+          next = await api.configureFederationCloudflare({ action: "status" });
+          adopt(next);
+          if (next.hostname) {
+            setHostname(next.hostname);
+            setEmailsText((next.emails ?? []).join("\n"));
+          }
+        } catch { /* Preserve the original error. */ }
       } else {
         // Issuing a credential or removing an endpoint can persist changes
         // before a later step fails. Reconcile without holding the controls,
@@ -321,13 +388,41 @@ export function CloudflareSetup(props: Props) {
     }
   };
 
+  // On remount the setup service also reports an elapsed, unconsumed deadline.
+  // Retain it across other operations until this pane can run the check.
+  const admissionDeadline = dnsCheckAfter ?? status?.dnsValidationDue;
+  const pendingValidation = useRef<{ hostname: string; tunnelId?: string; deadline: number } | undefined>(undefined);
+  const publishedHost = published ? status.hostname : undefined;
+  const tunnelId = status?.tunnelId;
+  const finishDnsWait = useEffectEvent((deadline: number) => {
+    const pending = pendingValidation.current;
+    if (!pending || pending.deadline !== deadline || pending.hostname !== publishedHost
+      || pending.tunnelId !== tunnelId || disabled) return;
+    pendingValidation.current = undefined;
+    setStatus(current => current?.dnsCheckAfter === deadline || current?.dnsValidationDue === deadline
+      ? { ...current, dnsCheckAfter: undefined, dnsValidationDue: undefined } : current);
+    if (gatewayEnabled && connected) void run({ action: "validate" }, "Checking HTTPS and WebSocket admission…");
+  });
+  useEffect(() => {
+    if (publishedHost && admissionDeadline) {
+      pendingValidation.current = { hostname: publishedHost, tunnelId, deadline: admissionDeadline };
+    } else if (!publishedHost || pendingValidation.current?.hostname !== publishedHost
+      || pendingValidation.current.tunnelId !== tunnelId) {
+      pendingValidation.current = undefined;
+    }
+    const deadline = pendingValidation.current?.deadline;
+    if (!deadline || disabled) return;
+    const timer = setTimeout(() => finishDnsWait(deadline), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [admissionDeadline, disabled, publishedHost, tunnelId]);
+
   // What stands between this form and a published endpoint, in the order the
   // stages ask for it. Empty once the endpoint exists.
   const missing: string[] = [];
   if (!created) {
     if (!connected) {
-      if (!accountId.trim()) missing.push("Account ID");
-      if (!zoneId.trim()) missing.push("Zone ID");
+      if (zoneId.trim() && !accountId.trim()) missing.push("Account ID");
+      if (accountId.trim() && !zoneId.trim()) missing.push("Zone ID");
       if (!token.trim()) missing.push("API token");
     }
     if (!installed) missing.push("cloudflared");
@@ -336,8 +431,9 @@ export function CloudflareSetup(props: Props) {
     if (!listenerReachable) missing.push("listener address");
   }
   const present = (items: Array<string | false>) => items.filter((entry): entry is string => Boolean(entry));
-  const connectMissing = present([!accountId.trim() && "Account ID", !zoneId.trim() && "Zone ID", !token.trim() && "API token"]);
+  const connectMissing = present([!!zoneId.trim() && !accountId.trim() && "Account ID", !!accountId.trim() && !zoneId.trim() && "Zone ID", !token.trim() && "API token"]);
   const createMissing = present([
+    oauth && !gatewayEnabled && "an enabled gateway",
     !connected && "a connected Cloudflare account",
     !installed && "cloudflared",
     !hostname.trim() && "a public hostname",
@@ -366,6 +462,7 @@ export function CloudflareSetup(props: Props) {
   const failedAction = error?.action ? ACTION_FAILED[error.action] : undefined;
   const [chip, chipKind]: [string, SettingsChipTone] =
     published && !gatewayEnabled ? ["Disabled", "muted"]
+    : dnsCheckAfter ? ["Waiting for DNS", "muted"]
     : failedAction ? [failedAction, "err"]
     : status?.signIn?.state === "sign-in-required" ? ["Sign-in required", "warn"]
       : failedChecks ? ["Check failed", "err"]
@@ -389,7 +486,7 @@ export function CloudflareSetup(props: Props) {
     return <>
       <button type="button" className={`button button--${primary ? "primary" : "secondary"}`} disabled={disabled || blocked}
         onClick={() => void run(request, progressText, stage)} aria-busy={pending || undefined}>{name}</button>
-      <SettingsPendingIndicator pending={pending} label={progressText} />
+      <SettingsPendingIndicator pending={pending && !(stage === "gateway" && request.action === "validate" && status?.checks?.length)} label={progressText} />
     </>;
   };
   // A new failure scrolls itself into view; the key remounts it per message,
@@ -481,9 +578,19 @@ export function CloudflareSetup(props: Props) {
     {listenerMessage ? <p role="status">{listenerMessage}</p> : null}
   </>;
 
+  const session = props.pairingSession;
+  const computerReady = gatewayConnected && status?.gatewayListening && !failedChecks && !dnsCheckAfter && !status?.dnsValidationDue;
+  const computer = published && oauth && status.hostname && <>
+    {session?.connectEndpoint === `wss://${status.hostname}` && <ComputerCode panel={computerPanel} key={session.id} session={session} api={api} />}
+    {session?.state === "open" || session?.state === "claimed"
+      ? !session.connectEndpoint && <p>Finish or stop the current pairing code before opening another.</p>
+      : <div className="settings-button-row">
+        {action("Pair a computer", { action: "start-computer", hostname: status.hostname }, "Opening a one-time code…", true, !computerReady, "gateway")}
+      </div>}
+  </>;
   const importSteps = <div className="automation-funnel cloudflare-setup__funnel">
     <AutomationStage verb="Get" title="Setup file from the gateway">
-      <p>On the gateway, open Settings → Federation → Cloudflare Access and save a client setup file. Bring the <code>.pwrcf</code> file to this computer, and get its password from the person who made it.</p>
+      <p>On the gateway, open Settings → Federation → PwrAgent Connect → Add a computer or manage clients, and save a client setup file. Bring the <code>.pwrcf</code> file to this computer, and get its password from the person who made it.</p>
     </AutomationStage>
     <AutomationFlow caption="The file names the endpoint and carries a one-time enrollment invite" />
     <AutomationStage verb="Open" title="Connect with the file">
@@ -497,24 +604,45 @@ export function CloudflareSetup(props: Props) {
     </AutomationStage>
   </div>;
 
-  return <SettingsSection sectionId="cloudflare" eyebrow="Private access over the Internet" title="Cloudflare Access" chip={chip} chipKind={chipKind}>
+  return <SettingsSection sectionId="connect" eyebrow="Remote access · Cloudflare" title="PwrAgent Connect"
+    searchKeywords={["Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
+    description="Reach this computer from your iPhone and other computers through Cloudflare on your own domain." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
-      <p className="cloudflare-setup__intro">Give this gateway a public <code>wss://</code> address that Cloudflare guards. Anyone without an approved credential or sign-in is turned away at Cloudflare&rsquo;s edge, before the request reaches this computer. PwrAgent&rsquo;s own encryption still authenticates every peer behind it.</p>
-      <ul className="cloudflare-setup__facts">
-        <li><strong>Cost</strong> Free on Cloudflare&rsquo;s Zero Trust Free plan (up to 50 users), with a domain already on Cloudflare. Nothing to buy: no signing certificate and no certificate authority.</li>
-        <li><strong>Installs</strong> The gateway runs <code>cloudflared</code>. Client machines need only PwrAgent.</li>
-        <li><strong>Hand-off</strong> Each client gets one encrypted setup file, and a password you send separately.</li>
-      </ul>
-      {error && !error.stage ? <p className="cloudflare-setup__error" role="alert">{error.message}</p> : null}
+      {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
+        status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error}
+        listener={`${listenHost}:${port}`} listenPort={livePort} reachable={listenerReachable} modeChange={modeChange}
+        onClose={() => { setGuideHost(null); setError(undefined); setTab("gateway"); }}
+        computer={computer}
+        onPair={() => { setGuideHost(null); focusSection?.("connect"); props.onPair?.(); }} />}
+      {(!created || !published && oauth) && tab === "gateway" && <div className="settings-button-row">
+        <button type="button" className="button button--primary" disabled={disabled || !status}
+          onClick={event => {
+            setError(undefined);
+            // Join the other guided dialogs in the Settings stacking context.
+            // A body portal sits behind the sheet while trapping keyboard focus.
+            setGuideHost(event.currentTarget.closest<HTMLElement>(".settings-screen") ?? document.body);
+          }}>{created ? "Resume setup" : "Set up PwrAgent Connect"}</button>
+        {!created && <button type="button" className="button button--secondary" disabled={disabled}
+          onClick={() => setTab("client")}>Connect to a gateway</button>}
+      </div>}
+      {error && !error.stage && !guide ? <p className="cloudflare-setup__error" role="alert">{error.message}</p> : null}
+      {tab === "client" && <button type="button" className="cloudflare-setup__link" onClick={() => setTab("gateway")}>
+        {created ? "Back to this gateway" : "Back to gateway setup"}
+      </button>}
+      <details className="cloudflare-setup__help">
+        <summary>Gateway and client options</summary>
       <div className="settings-button-row" role="group" aria-label="Cloudflare setup role">
         <button type="button" className={`button button--${tab === "gateway" ? "primary" : "secondary"}`} aria-pressed={tab === "gateway"} disabled={disabled} onClick={() => setTab("gateway")}>Set up this gateway</button>
         <button type="button" className={`button button--${tab === "client" ? "primary" : "secondary"}`} aria-pressed={tab === "client"} disabled={disabled} onClick={() => setTab("client")}>Connect this client</button>
       </div>
 
+      </details>
       {tab === "gateway" ? <>
-        {published ? <div className="cloudflare-setup__state" role="status">
-          <strong>Gateway setup saved · {status?.hostname}</strong>
-          <div className="settings-button-row">
+        {published ? <div className="cloudflare-setup__state connect-gateway">
+          <strong>Gateway setup saved</strong>
+          {status?.hostname && <SettingsCopyValue label="hostname" value={status.hostname} desktopApi={api} />}
+          <div className="settings-button-row connect-gateway__switch">
+            <span aria-hidden="true">Cloudflare Access</span>
             <button type="button" role="switch" aria-label="Cloudflare Access for this gateway" aria-checked={gatewayEnabled}
               className="button button--secondary" disabled={disabled}
               onClick={() => void run({ action: "set-gateway-enabled", enabled: !gatewayEnabled }, gatewayEnabled ? "Disabling Cloudflare Access…" : "Enabling Cloudflare Access…")}>
@@ -530,26 +658,72 @@ export function CloudflareSetup(props: Props) {
                 : status.gatewayConnection?.detail ?? "The public endpoint’s connection to this gateway has not been confirmed."}</p>
           {gatewayEnabled && !gatewayConnected && status?.connectorHealth?.state === "failed" ? <p>{status.connectorHealth.detail}</p> : null}
           {status?.gatewayConnection?.checkedAt ? <small>Last checked {new Date(status.gatewayConnection.checkedAt).toLocaleTimeString()}.</small> : null}
-          <p>{verified ? "Endpoint security validation passed this session."
-            : "Client access still depends on the Access policy and credentials. Validate Endpoint Security checks that path."}</p>
-          {!connected ? <p>No account API token is loaded. It is needed only to manage or validate the endpoint; it is not needed to run the saved gateway.</p> : null}
+          {dnsCheckAfter && gatewayEnabled
+            ? !guide && <DnsCountdown deadline={dnsCheckAfter} />
+            : <p>{verified ? "Endpoint security validation passed this session."
+              : "Check the Access policy and verify HTTPS and WebSocket access before pairing."}</p>}
+          {!connected && <p>Authorize Cloudflare to change the sign-in list, check policies or remove this gateway. The gateway keeps running without setup access.</p>}
+          {!connected && status?.browserAuthorization && !mtls && <div className="settings-button-row">
+            {action("Sign in with Cloudflare", { action: "authorize-account" }, "Finish in your browser…", true, false, "gateway")}
+            {busy?.action === "authorize-account" && <button type="button" className="button button--secondary"
+              onClick={() => void api?.configureFederationCloudflare?.({ action: "cancel-authorization" })}>Cancel sign-in</button>}
+          </div>}
+          {status?.checks?.length ? <small className="connect-check-summary">
+            {busy?.action === "validate" ? <SettingsPendingIndicator pending label={busy.progress} />
+              : `${status.checks.filter(check => check.passed).length} of ${status.checks.length} checks passed`}
+          </small> : null}
+          {/* What failed, where the chip says "Check failed", not only under Advanced. */}
+          {failedChecks ? <div className="cloudflare-setup__checks" aria-label="Failed gateway checks">
+            {status?.checks?.filter(check => !check.passed).map(check => <div key={check.label} className="is-fail">
+              <span>{check.transient ? "WAIT" : "FAIL"}</span><div><strong>{check.label}</strong><p>{check.detail}</p></div>
+            </div>)}
+          </div> : null}
+          {/* Both checks share a row, so a run's ring lands beside them, not on a new line under the card's text. */}
           <div className="settings-button-row">
-            {action("Check gateway status", { action: "status", refresh: true }, "Checking gateway…", false, !gatewayEnabled, "gateway")}
+            {connected && action("Check now", { action: "validate" }, "Checking Access and admission…", false, !!dnsCheckAfter || !gatewayEnabled || !status?.gatewayListening, "gateway")}
+            {action("Check gateway status", { action: "status", refresh: true }, "Checking gateway…", false, !!dnsCheckAfter || !gatewayEnabled, "gateway")}
             {gatewayEnabled && !gatewayConnected && !status?.connectorRunning
               ? action("Start connector", { action: "start" }, "Checking for an existing tunnel, then starting connector…", false, !installed, "gateway") : null}
           </div>
+          <div className="cloudflare-setup__endpoint">
+            <code>wss://{status?.hostname}</code>
+            <button type="button" className="button button--secondary" onClick={() => {
+              void navigator.clipboard.writeText("wss://" + status?.hostname).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy failed"));
+            }}>Copy address</button>
+            <small role="status">{copyStatus}</small>
+          </div>
+          {(!connected || failedChecks) && <button type="button" className="cloudflare-setup__link" onClick={() => {
+            if (advanced.current) {
+              advanced.current.open = true;
+              advanced.current.scrollIntoView?.({ block: "nearest" });
+            }
+          }}>{!connected ? status?.browserAuthorization && !mtls ? "Use an API token instead" : "Connect with an account token" : "Inspect failed checks"}</button>}
+          {oauth ? <>
+            <SettingsField layout="stacked" label="Who can sign in" sub="One email per line. A removed person&rsquo;s PwrAgent disconnects at its next access refresh, within 15 minutes; revoke their peer in Federation to end the session now."
+              control={<textarea className="settings-input settings-input--multiline" aria-label="People who can sign in" value={allowlistText} rows={3}
+                onChange={(event) => setAllowlistText(event.target.value)} spellCheck={false} disabled={disabled || !connected} />} />
+            <div className="settings-button-row">
+              {action("Update allowlist", { action: "set-emails", emails: parseEmails(allowlistText) }, "Updating the Access policy…", false,
+                !connected || allowlistPristine || parseEmails(allowlistText).length === 0)}
+            </div>
+            {!allowlistPristine && <button type="button" className="cloudflare-setup__link" disabled={disabled} onClick={() => setAllowlistText((status?.emails ?? []).join("\n"))}>Discard changes</button>}
+          </> : null}
+          {!guide && computer}
           {outcome("gateway")}
         </div> : null}
-        {!published && started ? <p className="cloudflare-setup__state" role="status">
+        {!guide && !published && started && (created || !connected) ? <p className="cloudflare-setup__state" role="status">
           {created
-            ? "Endpoint creation stopped partway. Resume it or start over in step 4; nothing is published until every check passes."
+            ? "Setup stopped before DNS publication was confirmed. Resume it or remove the resources under Advanced."
             : missing.length
               ? <><strong>Incomplete.</strong> Still needed: {missing.join(", ")}. Save a draft to finish later; nothing is enabled until you create the endpoint.</>
               : <><strong>Ready.</strong> Everything needed to create the endpoint is in place.</>}
         </p> : null}
+        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks, busy?.action === "validate")}
+        <details ref={advanced} hidden={guide} className="cloudflare-setup__advanced" open={created && !published || undefined}>
+          <summary>Advanced · authorization, connector, policies and removal</summary>
         <div className="automation-funnel cloudflare-setup__funnel">
           <AutomationStage verb="Choose" title="How clients get in" progress={{ state: "done", label: created ? "Locked" : GATE_NAMES[effectiveGate] }}>
-            <fieldset className="cloudflare-setup__gate" disabled={disabled || created}>
+            <fieldset className="cloudflare-setup__gate" disabled={guide || disabled || created}>
               <legend>Admission</legend>
               <label>
                 <input type="radio" name="cloudflare-gate" value="service-token" checked={effectiveGate === "service-token"}
@@ -592,34 +766,30 @@ export function CloudflareSetup(props: Props) {
             ? { state: "waiting", label: "Optional · manage endpoint" } : progress("account", connected, "Connected")}>
             {connected ? <div className="cloudflare-setup__account">
               <span>Connected · {status?.zoneName}</span>
-              {action("Disconnect API token", { action: "disconnect" }, "Disconnecting…")}
-            </div> : <>
-              {created ? <p>The API token is held only in memory, so it is needed again after PwrAgent restarts — to audit, validate, or change Cloudflare settings{oauth ? ". Saving sign-in client setup files does not need it" : ", or issue client credentials"}. The published endpoint keeps working without it.</p>
-                : <p>Use a domain already active on Cloudflare. The API token is held in memory until you disconnect or quit PwrAgent; the account and zone IDs can be saved as a draft.</p>}
+              {action("Disconnect account", { action: "disconnect" }, "Disconnecting…")}
+            </div> : status?.zones ? <DomainChoice status={status} run={run} busy={busy} configure={api?.configureFederationCloudflare} /> : <>
+              <p>Setup access stays in memory until you disconnect or quit. A saved gateway keeps running without it.</p>
               <div className="settings-button-row">
-                {action("Create API token in Cloudflare", { action: "token-link", accountId: accountId.trim(), zoneId: zoneId.trim() }, "Opening Cloudflare…")}
-                {link("Open your domain’s Overview for the IDs", "dash-zone-overview")}
+                {!published && !mtls && status?.browserAuthorization && action("Sign in with Cloudflare", { action: "authorize-account" }, "Finish in your browser…", true)}
+                {!published && busy?.action === "authorize-account" && <button type="button" className="button button--secondary"
+                  onClick={() => void api?.configureFederationCloudflare?.({ action: "cancel-authorization" })}>Cancel sign-in</button>}
+                {action("Create account token in Cloudflare", { action: "account-token-link", gate: effectiveGate }, "Opening Cloudflare…")}
               </div>
+              <p>Choose your account and domain in Cloudflare, then paste the prefilled token. PwrAgent discovers your domains automatically.</p>
               <details className="cloudflare-setup__help">
-                <summary>Token permissions</summary>
-                <p>The link fills in every permission below except the two marked Add, which Cloudflare cannot prefill. Enter the account and zone IDs first and it also scopes the token to them. Add the two marked permissions and choose an expiry.</p>
-                <ul>
-                  <li>Account → Cloudflare Tunnel → Edit</li>
-                  <li>Account → Access: Apps and Policies → Edit</li>
-                  <li><strong>Add:</strong> {mtls ? "Account → Access: Mutual TLS Certificates → Edit" : "Account → Access: Service Tokens → Edit"}</li>
-                  <li><strong>Add:</strong> Zone → Access: Apps and Policies → Read</li>
-                  <li>Zone → DNS → Edit; Zone → Zone → Read</li>
-                </ul>
-                {oauth ? <p>Sign-in still uses one service token: the gateway&rsquo;s own, for checking the endpoint with no person present.</p> : null}
+                <summary>Advanced · user token or specific IDs</summary>
+                <p>If you cannot create account tokens, use a scoped user token. Add Zone Access Apps and Policies Read, Account Access Organizations Read and {mtls ? "Access Mutual TLS Certificates Edit" : "Access Service Tokens Edit"}. Leave both IDs blank for discovery.</p>
                 <div className="settings-button-row">
+                  {action("Create user token", { action: "token-link", accountId: accountId.trim(), zoneId: zoneId.trim() }, "Opening Cloudflare…")}
+                  {link("Domain overview", "dash-zone-overview")}
                   {mtls ? link("Allowed CA signature algorithms", "signature-algorithms") : link("Service token documentation", "service-token-docs")}
                 </div>
+                <SettingsField layout="trailing" label="Account ID" control={field("Cloudflare account ID", accountId, setAccountId, "Optional", { locked: created })} />
+                <SettingsField layout="trailing" label="Zone ID" control={field("Cloudflare zone ID", zoneId, setZoneId, "Optional", { locked: created })} />
               </details>
-              <SettingsField layout="trailing" label="Account ID" control={field("Cloudflare account ID", accountId, setAccountId, "32-character account ID", { locked: created })} />
-              <SettingsField layout="trailing" label="Zone ID" control={field("Cloudflare zone ID", zoneId, setZoneId, "32-character zone ID", { locked: created })} />
               <SettingsField layout="trailing" label="API token" sub="Not saved to disk." control={field("Cloudflare setup API token", token, setToken, "Paste scoped API token", { secret: true })} />
               <div className="settings-button-row">
-                {action("Connect Cloudflare", { action: "connect", token, accountId, zoneId, gate: effectiveGate }, "Checking account and permissions…", true, connectMissing.length > 0)}
+                {action("Connect Cloudflare", { action: "connect", token: token.trim(), accountId: accountId.trim(), zoneId: zoneId.trim(), gate: effectiveGate }, "Checking account and permissions…", true, connectMissing.length > 0)}
                 {created ? null : saveDraft("account")}
               </div>
               {needs(connectMissing)}
@@ -662,16 +832,6 @@ export function CloudflareSetup(props: Props) {
                 {!connected ? <p className="cloudflare-setup__hint">Connect the Cloudflare account in step 2 to move the tunnel.</p> : null}
               </div> : null}
               {listenerNotice}
-              {oauth ? <>
-                <SettingsField layout="stacked" label="Who can sign in" sub="One email per line. A removed person&rsquo;s PwrAgent disconnects at its next access refresh, within 15 minutes; revoke their peer in Federation to end the session now."
-                  control={<textarea className="settings-input settings-input--multiline" aria-label="People who can sign in" value={allowlistText} rows={3}
-                    onChange={(event) => setAllowlistText(event.target.value)} spellCheck={false} disabled={disabled} />} />
-                <div className="settings-button-row">
-                  {action("Update allowlist", { action: "set-emails", emails: parseEmails(allowlistText) }, "Updating the Access policy…", false,
-                    !connected || allowlistPristine || parseEmails(allowlistText).length === 0)}
-                </div>
-                {!connected ? <p className="cloudflare-setup__hint">Connect the Cloudflare account in step 2 to change the allowlist.</p> : null}
-              </> : null}
               <div className="settings-button-row">
                 {action("Remove endpoint", { action: "remove" }, "Removing the endpoint from Cloudflare…", false, !connected)}
               </div>
@@ -693,6 +853,8 @@ export function CloudflareSetup(props: Props) {
                   placeholder="you@example.com" onChange={(event) => setEmailsText(event.target.value)} spellCheck={false} disabled={disabled || created} />} /> : null}
               <p>Creating the endpoint uses this profile&rsquo;s saved listener, {listenHost}:{port}; to use another port, change it in Configuration and save it first.{modeChange} PwrAgent then creates {oauth ? "the gateway’s validation token, an Access application with sign-in and an email allowlist," : mtls ? "a private certificate authority, an Access application with a certificate-only policy," : "the gateway’s validation token, an Access application with a token-only policy,"} and a tunnel — and publishes {hostname.trim() || "the hostname"} only after reading the policy back.</p>
               {listenerNotice}
+              {oauth && !gatewayEnabled && action("Enable gateway", { action: "set-gateway-enabled", enabled: true },
+                "Enabling gateway…", false, false, "endpoint")}
               <div className="settings-button-row">
                 {action(created ? portMoved ? `Resume and move tunnel to ${livePort}` : "Resume endpoint creation" : "Create protected endpoint",
                   { action: "provision", hostname, listenPort: Number(listenPort), gate: effectiveGate, emails: oauth ? emails : undefined },
@@ -710,7 +872,7 @@ export function CloudflareSetup(props: Props) {
             {status?.tunnelId ? <>
               <div className="settings-button-row">
                 {action("Audit Cloudflare settings", { action: "audit" }, "Auditing live Cloudflare configuration…", false, !connected)}
-                {action("Validate Endpoint Security", { action: "validate" }, oauth ? "Testing sign-in refusal and gateway observations…" : "Testing credential admission and gateway observations…", true, !connected || !gatewayEnabled || !status.gatewayListening)}
+                {action("Validate Endpoint Security", { action: "validate" }, oauth ? "Testing sign-in refusal and gateway observations…" : "Testing credential admission and gateway observations…", true, !!dnsCheckAfter || !connected || !gatewayEnabled || !status.gatewayListening)}
               </div>
               <p className="cloudflare-setup__hint">Validation reads the live policy back, then sends HTTPS and WebSocket requests with and without {oauth ? "the gateway’s token" : `a ${mtls ? "certificate" : "service token"}`}. A pass needs Cloudflare to refuse the second at its edge and this gateway to see none of it.{!connected ? " Connect the Cloudflare account in step 2 to run it." : ""}</p>
               {status.checks ? <div className="cloudflare-setup__checks" aria-label="Endpoint security results">
@@ -728,13 +890,15 @@ export function CloudflareSetup(props: Props) {
             </> : <p className="cloudflare-setup__hint">Available once the endpoint exists.</p>}
             {outcome("verify")}
           </AutomationStage>
-          <AutomationFlow caption="Each client receives one encrypted file; its password travels separately" />
+        </div>
+        </details>
+        {!oauth && <details className="cloudflare-setup__advanced" hidden={!published}>
+          <summary>Add a computer or manage clients</summary>
+          <div className="automation-funnel cloudflare-setup__funnel">
 
           <AutomationStage verb="Share" title="Clients" progress={progress("share", false, "Ready")}>
             {published ? <>
-              <p>{oauth
-                ? "The setup file holds this endpoint and a one-time enrollment invite — no credential. The person opens it on their machine and signs in with an allowed email. Saving this file does not need a Cloudflare API token."
-                : `The setup file holds this endpoint, a one-time enrollment invite, and a new 90-day ${mtls ? "client certificate" : "service token"} for that client alone. Move it any way you like; it is encrypted with the transfer password.`}</p>
+              <p>{`The setup file holds this endpoint, a one-time enrollment invite, and a new 90-day ${mtls ? "client certificate" : "service token"} for that client alone. Move it any way you like; it is encrypted with the transfer password.`}</p>
               <SettingsField layout="trailing" label="Client name" sub="Shown in this list and in Federation." control={field("Cloudflare client name", label, setLabel, "Travel laptop")} />
               <SettingsField layout="trailing" label="Transfer password" sub="At least 12 characters. Send it separately from the file."
                 control={field("Cloudflare client transfer password", password, setPassword, "Password for the encrypted setup file", { secret: true })} />
@@ -744,9 +908,9 @@ export function CloudflareSetup(props: Props) {
                   {INVITE_HOURS.map((hours) => <option key={hours} value={hours}>{hours === 1 ? "1 hour" : `${hours} hours`}</option>)}
                 </select>} />
               <div className="settings-button-row">
-                {action(oauth ? "Save client setup file" : "Issue & save client setup", { action: "export-client", label, password, inviteTtlHours: inviteHours },
-                  oauth ? "Creating the invite and encrypting setup…" : `Issuing ${mtls ? "client certificate" : "service token"} and encrypting setup…`, false,
-                  shareMissing.length > 0)}
+                {action("Issue & save client setup", { action: "export-client", label, password, inviteTtlHours: inviteHours },
+                  `Issuing ${mtls ? "client certificate" : "service token"} and encrypting setup…`, false,
+                  shareMissing.length > 0 || failedChecks)}
               </div>
               {needs(shareMissing)}
               {status?.clients.map((client) => <div className="cloudflare-setup__client" key={client.id}>
@@ -758,11 +922,12 @@ export function CloudflareSetup(props: Props) {
             </> : <p className="cloudflare-setup__hint">Available once the endpoint is published.</p>}
             {outcome("share")}
           </AutomationStage>
-        </div>
+          </div>
+        </details>}
       </> : <>
         {/* Once this profile is a client, lead with whether it is connected; the
             first-time import steps are what it did once, not what it needs now. */}
-        {connection || status?.signIn ? <div className="automation-funnel cloudflare-setup__funnel">
+        {connection || status?.signIn ? <div ref={clientFlow} className="automation-funnel cloudflare-setup__funnel">
           {connection ? <AutomationStage verb="Status" title="Connection"
             progress={{ state: connection.state === "connected" ? "done" : "current", label: CONNECTION_LABEL[connection.state] }}>
             <div className="cloudflare-setup__endpoint"><code>{connection.endpoint}</code></div>
@@ -789,10 +954,17 @@ export function CloudflareSetup(props: Props) {
             </AutomationStage>
           </> : null}
         </div> : null}
-        {connection ? <details className="cloudflare-setup__reimport" open={busy?.action === "import-client" || error?.stage === "import" || messageStage === "import"}>
-          <summary>Connect with a different setup file</summary>
+        {status && (status.computerPairing ? status.computerPairing === "available" : !connection)
+          && api?.configureFederationCloudflare && <JoinComputer configure={api.configureFederationCloudflare}
+          disabled={disabled} connected={(next, recovered) => {
+            setError(recovered ? { message: "Pairing was saved. Check the connection status before trying again." } : undefined);
+            adopt(next);
+            void onSettingsChanged();
+          }} />}
+        <details className="cloudflare-setup__reimport" open={busy?.action === "import-client" || error?.stage === "import" || messageStage === "import"}>
+          <summary>{connection ? "Connect with a different setup file" : "Use a setup file instead"}</summary>
           {importSteps}
-        </details> : importSteps}
+        </details>
       </>}
 
       {props.manual ? <details className="cloudflare-setup__manual">

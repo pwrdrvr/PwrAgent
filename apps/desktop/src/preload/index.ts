@@ -273,6 +273,7 @@ import {
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
   SAVED_PROMPTS_DELETE_CHANNEL,
+  FACTORY_ROUTING_CHANNEL,
   SAVED_PROMPTS_LIST_CHANNEL,
   SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
@@ -638,6 +639,8 @@ import type {
   OpenPathRequest,
   OpenPathResponse,
   ReadMarkdownFileRequest,
+  SaveMarkdownCopyRequest,
+  SavedMarkdownCopy,
   ReadMarkdownFileResponse,
   ReadHtmlPreviewAssetsRequest,
   ReadHtmlPreviewAssetsResponse,
@@ -1157,6 +1160,7 @@ import {
   AGENT_PREVIEW_THREAD_REWIND_CHANNEL,
   AGENT_REWIND_THREAD_CHANNEL,
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
+  AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
   AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
@@ -1294,6 +1298,8 @@ import {
   APPLICATION_WORKSPACE_EXISTS_CHANNEL,
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
+  MARKDOWN_COPY_REVEAL_CHANNEL,
+  MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
@@ -1646,6 +1652,7 @@ import {
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
   SETTINGS_WRITE_CONFIG_CHANNEL,
+  SETTINGS_MANAGED_EMBEDDINGS_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCES_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCE_THREADS_CHANNEL,
   THREAD_MIGRATION_RETRY_CHANNEL,
@@ -2792,6 +2799,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
   discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
+  managedEmbeddings: async (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ): Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null> =>
+    await ipcRenderer.invoke(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL, action),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>
@@ -2809,6 +2820,10 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  factoryRouting: async (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
+    await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
   ): Promise<SavedPromptsListResult> =>
@@ -3020,6 +3035,10 @@ const desktopApi = Object.freeze({
     request: ResolveTranscriptFilesRequest,
   ): Promise<ResolveTranscriptFilesResponse> =>
     await ipcRenderer.invoke(TRANSCRIPT_FILES_RESOLVE_CHANNEL, request),
+  revealSavedMarkdownCopy: async (id: string): Promise<boolean> =>
+    await ipcRenderer.invoke(MARKDOWN_COPY_REVEAL_CHANNEL, id),
+  saveMarkdownCopy: async (request: SaveMarkdownCopyRequest): Promise<SavedMarkdownCopy | false> =>
+    await ipcRenderer.invoke(MARKDOWN_COPY_SAVE_CHANNEL, request),
   readMarkdownFile: async (
     request: ReadMarkdownFileRequest,
   ): Promise<ReadMarkdownFileResponse> =>
@@ -3705,6 +3724,8 @@ const desktopApi = Object.freeze({
     request: UndoThreadRewindRequest,
   ): Promise<UndoThreadRewindResponse> =>
     await ipcRenderer.invoke(AGENT_UNDO_THREAD_REWIND_CHANNEL, request),
+  isClaudeResumeSessionMissing: async (request: { threadId: string }): Promise<boolean> =>
+    await ipcRenderer.invoke(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL, request),
   continueClaudeThreadInNewSession: async (
     request: { threadId: string },
   ): Promise<{ threadId: string }> =>

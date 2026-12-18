@@ -144,6 +144,7 @@ import {
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
   SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
+  SETTINGS_MANAGED_EMBEDDINGS_CHANNEL,
   SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
   TOKEN_MISER_READ_USAGE_CHANNEL,
@@ -2007,6 +2008,8 @@ export function registerSettingsIpcHandlers(
   injectedService?: DesktopSettingsService,
   options?: {
     isOwnerRunning?: () => boolean;
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>;
+    managedEmbeddings?: ReturnType<typeof import("../../embeddings/managed-embedding-owner").createManagedEmbeddingOwner>;
     onConfigPatchWritten?: (patch: DesktopSettingsConfigPatch) => void | Promise<void>;
   },
 ): void {
@@ -2220,6 +2223,16 @@ export function registerSettingsIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL);
+  ipcMain.handle(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL, (event, action: unknown) => {
+    const managed = options?.managedEmbeddings;
+    if (!managed || !isOwnerRunning() || isFederationWindowWebContents(event.sender)) return null;
+    if (action === "enable") managed.enable();
+    else if (action === "cancel") managed.cancel();
+    else if (action !== "status") throw new Error("Unknown local embedding setup action.");
+    return managed.status();
+  });
+
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.handle(
     SETTINGS_READ_CHANNEL,
@@ -2298,12 +2311,16 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     SETTINGS_WRITE_CONFIG_CHANNEL,
     async (
-      _event,
+      event,
       request: WriteDesktopSettingsConfigRequest,
     ): Promise<DesktopSettingsWriteResponse> => {
       if (request.patch.messaging?.telegram?.connections !== undefined) {
         throw new Error("Use Telegram connection setup to change these settings.");
       }
+      if (request.patch.models?.embeddings?.managedLocal === true && (
+        !options?.managedEmbeddings || !isOwnerRunning() || isFederationWindowWebContents(event?.sender)
+        || service.readModelsConfig().embeddings?.managedLocal !== true
+      )) throw new Error("Use local embedding setup to activate the managed model.");
       // A downloaded Git is chosen only through the managed-Git action,
       // which verifies the release first.
       if (request.patch.applications?.git) {
@@ -2884,8 +2901,19 @@ export function registerSettingsIpcHandlers(
       _event,
       request: SettingsCredentialTestRequest,
     ): Promise<SettingsCredentialTestResult> => {
+      if (request.kind === "embeddings"
+        && (!request.configurationId || request.configurationId !== service.readEmbeddingConfigurationId())) {
+        return {
+          kind: request.kind,
+          status: "failed",
+          configurationId: request.configurationId,
+          testedAt: Date.now(),
+          durationMs: 0,
+          errorMessage: "Embedding settings changed. Open the current settings and try again.",
+        };
+      }
       const tester = getCredentialTester(service);
-      return await tester.test(request.kind);
+      return await tester.test(request.kind, isOwnerRunning() ? options?.testEmbeddings : undefined);
     },
   );
 
@@ -2921,7 +2949,9 @@ export function registerSettingsIpcHandlers(
       request: { kind: SettingsCredentialTestKind },
     ): Promise<SettingsCredentialTestResult | undefined> => {
       const tester = getCredentialTester(service);
-      return tester.lastResult(request.kind) ?? startupCredentialResult(request.kind);
+      const result = tester.lastResult(request.kind) ?? startupCredentialResult(request.kind);
+      if (request.kind === "embeddings" && result?.configurationId !== service.readEmbeddingConfigurationId()) return undefined;
+      return result;
     },
   );
 
@@ -3181,6 +3211,7 @@ export async function disposeSettingsIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_BOOTSTRAP_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_MESSAGING_CHANNEL);

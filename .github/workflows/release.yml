@@ -265,7 +265,7 @@ jobs:
       - name: Verify the unit slice completed
         id: unit-completion
         if: steps.unit-tests.outcome == 'success'
-        run: node scripts/ci/run-retry-failures.mjs unit-verify
+        run: node scripts/ci/run-retry-failures.mjs unit-verify macos-${{ matrix.lane }}
 
       - name: Retry failed unit tests
         id: unit-retry
@@ -273,7 +273,17 @@ jobs:
         env:
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
-        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit macos-${{ matrix.lane }}
+
+      - name: Publish unit lane result
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-replay-macos-${{ matrix.lane }}
+          path: .local/ci/retry/macos-${{ matrix.lane }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Upload unit timings
         if: always()
@@ -286,6 +296,13 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  unit-replay:
+    needs: test
+    uses: ./.github/workflows/unit-replay.yml
+    with:
+      platform: macos
+      lanes: '{"macos":[1,2,3,4]}'
 
   prepare:
     name: Prepare macOS signing input (${{ matrix.arch }})
@@ -382,6 +399,7 @@ jobs:
       - outpost-validate
       - lint
       - test
+      - unit-replay
     timeout-minutes: 60
     environment: apple-signing
     permissions:
@@ -638,6 +656,7 @@ jobs:
       - outpost-validate
       - lint
       - test
+      - unit-replay
     timeout-minutes: 45
     permissions:
       contents: read
@@ -747,6 +766,7 @@ jobs:
       - outpost-validate
       - lint
       - test
+      - unit-replay
     timeout-minutes: 45
     permissions:
       contents: write

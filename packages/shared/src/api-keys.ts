@@ -29,6 +29,7 @@ export type ApiKeyProvider = (typeof API_KEY_PROVIDERS)[number];
 export const API_KEY_FEATURES = [
   "audio_transcription",
   "openai_decisions",
+  "embeddings",
   "codex_model_provider",
   "decision_jev",
   "decision_local",
@@ -178,6 +179,14 @@ export const API_KEY_FEATURE_META: Readonly<Record<ApiKeyFeatureId, ApiKeyFeatur
     defaultProvider: "openai",
     singleton: true,
   },
+  embeddings: {
+    id: "embeddings",
+    label: "Embeddings",
+    shortLabel: "Embeddings",
+    description: "Text embeddings through the configured hosted provider",
+    defaultProvider: "openai",
+    singleton: true,
+  },
   codex_model_provider: {
     id: "codex_model_provider",
     label: "Model providers",
@@ -259,6 +268,7 @@ const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly Api
   openai: [
     "audio_transcription",
     "openai_decisions",
+    "embeddings",
     "codex_model_provider",
     "research_harness_model",
     "outpost_model_proxy",
@@ -272,13 +282,14 @@ const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly Api
     "outpost_model_proxy",
     "agent_environment",
   ],
-  openrouter: ["codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
+  openrouter: ["embeddings", "codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
   anthropic: ["claude_turn", "codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
   xai: ["codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
   google: ["codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
   custom: [
     "codex_model_provider",
     "decision_local",
+    "embeddings",
     "research_harness_model",
     "outpost_model_proxy",
     "agent_environment",

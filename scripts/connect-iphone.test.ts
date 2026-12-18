@@ -11,10 +11,11 @@ import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { buildThreadIdentityKey } from "../packages/shared/src/contracts/navigation";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
-import { createConnectRoute, litePath } from "../packages/federation/src/pwf3-transport/connect-host";
+import { createConnectRoute, federationSocketPath } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
 import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
 import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
@@ -41,6 +42,13 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const params = new URLSearchParams({ id, name: "Studio", host: "gateway.example.com",
     access: "oauth", team: "fixture.cloudflareaccess.com",
     key: Buffer.from(identity.key).toString("base64url"), nonce: qr.nonce, expires: String(qr.expires) });
+  const secondIdentity = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
+  const secondPair = new PhonePairing();
+  const secondQr = secondPair.begin();
+  const secondParams = new URLSearchParams({ id: secondIdentity.id, name: "Office", host: "office.example.com",
+    access: "oauth", team: "fixture.cloudflareaccess.com", key: Buffer.from(secondIdentity.key).toString("base64url"),
+    nonce: secondQr.nonce, expires: String(secondQr.expires) });
+  let secondApproved: string | undefined;
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
   let approved: string | undefined;
@@ -76,9 +84,18 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     },
   });
   let ledger = owner();
+  let listed = false;
+  const rotationStarted = Promise.withResolvers<void>();
+  const resumeRotation = Promise.withResolvers<void>();
   const service = new ConnectReads({
-    index: async () => ({ threads: [{ id: "a", title: receipts === 4 ? "Renamed thread" : "Review the iPhone preview",
-      source: "codex", updatedAt: 1 }] }),
+    index: async () => {
+      listed = true;
+      return { threads: [{
+        id: "a", title: receipts === 4 ? "Renamed thread" : "Review the iPhone preview",
+        source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+        checkoutProject: { label: "Mobile", key: "mobile" }, summary: "The preview is ready. Which screen should we check first?",
+      }] };
+    },
     read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
     replies: {
       ownerId: () => id,
@@ -129,6 +146,33 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       subscribe: callback => { refresh = callback; return () => {}; },
     },
   }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
+  // The read-only computer has the same backend and thread id.
+  const second = new ConnectReads({
+    index: async () => ({
+      threads: [
+        { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+          checkoutProject: { label: "Workspace", key: "workspace" },
+          prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
+            url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
+            changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
+            baseRefName: "main", headRefName: "checkout", state: "passing" }] },
+        { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
+          inbox: { inInbox: false }, updatedAt: Date.now(), summary: "The first 12 tests passed." },
+      ],
+      approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
+    }),
+    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread." }],
+      pagination: { hasPreviousPage: false } } }),
+  });
+  const office = createConnectRoute({
+    identity: secondIdentity, signal: lifetime.signal, origin: "null", handle: second.handle, closed: second.closed,
+    local: {
+      pins: () => secondApproved ? [{ id: "device-" + secondApproved, key: Buffer.from(secondApproved, "base64url"), scopes: 3n }] : [],
+      pairing: () => !!secondPair.current,
+      observe: secondPair.observe,
+      subscribe: () => () => {},
+    },
+  }, { hostname: "office.example.com", verify: async (_, token) => token === "edge-assertion" });
   let origins = 0, refreshes = 0, signIns = 0, refused = 0;
   const origin = createOrigin((_, response) => {
     origins++;
@@ -136,7 +180,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   });
   origin.on("upgrade", (req, socket, head) => {
     origins++;
-    route.upgrade(req, socket, head);
+    assert.equal(req.headers["x-pwragent-device"], "1");
+    (req.headers.host === "office.example.com" ? office : route).upgrade(req, socket, head);
   });
   origin.listen(0, "127.0.0.1");
   await once(origin, "listening");
@@ -161,6 +206,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     }
     if (url.pathname === "/register") {
       const registration = JSON.parse(raw);
+      if (registration.resource === "https://office.example.com") resumeRotation.resolve();
       assert.equal(registration.token_endpoint_auth_method, "none");
       redirect = registration.redirect_uris[0];
       assert.match(redirect, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
@@ -169,32 +215,47 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     if (url.pathname === "/authorize") {
       const query = url.searchParams;
       assert.equal(query.get("redirect_uri"), redirect);
-      assert.equal(query.get("resource"), "https://gateway.example.com");
+      assert.equal(query.get("resource"), approved ? "https://office.example.com" : "https://gateway.example.com");
       assert.equal(query.get("code_challenge_method"), "S256");
       challenge = query.get("code_challenge")!;
       return res.writeHead(302, { Location: redirect + "?code=fixture&state=" + query.get("state") }).end();
     }
     if (url.pathname === "/token") {
       const form = new URLSearchParams(raw);
-      assert.equal(form.get("resource"), "https://gateway.example.com");
+      const officeToken = form.get("resource") === "https://office.example.com";
+      if (!officeToken) assert.equal(form.get("resource"), "https://gateway.example.com");
       assert.equal(form.get("client_id"), "phone");
       if (form.get("grant_type") === "authorization_code") {
         assert.equal(form.get("code"), "fixture");
         assert.equal(form.get("redirect_uri"), redirect);
         assert.equal(createHash("sha256").update(form.get("code_verifier")!).digest("base64url"), challenge);
         if (++signIns === 1) return json({ access_token: "denied", refresh_token: "unused", expires_in: 900 });
+        if (officeToken) return json({ access_token: "office", refresh_token: "unused", expires_in: 900 });
         return json({ access_token: "first", refresh_token: "rotate+once", expires_in: 10 });
       }
       assert.equal(form.get("grant_type"), "refresh_token");
-      assert.equal(form.get("refresh_token"), "rotate+once");
+      if (form.get("refresh_token") !== (refreshes ? "rotated-" + refreshes : "rotate+once")) {
+        result.reject(new Error("Reused a consumed refresh token after navigation"));
+        return res.writeHead(401).end();
+      }
       refreshes++;
-      return json({ access_token: "next", refresh_token: "rotated", expires_in: 900 });
+      // Keep grants short until the first inventory is shown. Hold the next
+      // rotation across navigation, after consuming the old token.
+      if (listed) {
+        rotationStarted.resolve();
+        await resumeRotation.promise;
+      }
+      return json({ access_token: "next", refresh_token: "rotated-" + refreshes, expires_in: listed ? 900 : 10 });
     }
     res.writeHead(401).end();
   });
   proxy.on("upgrade", (request, socket, head) => {
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
+      if (event === "switch-owner") {
+        void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+      }
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       if (seen.has(event)) return;
       if (!event.startsWith("code/") || pair.current?.candidate) seen.add(event);
@@ -206,6 +267,14 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           approved = pair.consume(qr.nonce, key);
         }
       }
+      if (event.startsWith("code/") && secondPair.current?.candidate) {
+        const { code, key } = secondPair.current.candidate;
+        assert.equal(event.slice(5), code);
+        assert.notEqual(key, approved);
+        secondApproved = secondPair.consume(secondQr.nonce, key);
+      }
+      if (event === "dashboard") capture("dashboard");
+      if (event === "review") capture("review");
       if (event === "sent") {
         capture("sent");
         approved = undefined;
@@ -215,8 +284,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       if (event.startsWith("error")) result.reject(new Error(event));
       return;
     }
-    assert.equal(request.url, litePath);
-    if (request.headers.authorization !== "Bearer " + (refreshes ? "next" : "first")) {
+    assert.equal(request.url, federationSocketPath);
+    assert.equal(request.headers["x-pwragent-device"], "1");
+    const officeRequest = request.headers.authorization === "Bearer office";
+    if (!officeRequest && request.headers.authorization !== "Bearer " + (refreshes ? "next" : "first")) {
       if (request.headers.authorization === "Bearer denied") {
         assert.equal(origins, 0);
         refused++;
@@ -225,10 +296,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       return;
     }
     delete request.headers.authorization;
-    request.headers.host = "gateway.example.com";
+    request.headers.host = officeRequest ? "office.example.com" : "gateway.example.com";
     request.headers["cf-access-jwt-assertion"] = "edge-assertion";
     const upstream = connect(port, "127.0.0.1");
-    drop = () => { socket.destroy(); upstream.destroy(); };
+    if (!officeRequest) drop = () => { socket.destroy(); upstream.destroy(); };
     socket.on("error", () => upstream.destroy());
     socket.on("close", () => upstream.destroy());
     upstream.on("error", () => socket.destroy());
@@ -244,8 +315,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const endpoint = "wss://127.0.0.1:" + proxy.address().port;
   const edge = endpoint.replace("wss:", "https:");
   for (const upgrade of [true, false]) {
-    const denied = httpsRequest(edge + litePath, { ca: readFileSync(cert), agent: false, headers: upgrade
-      ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3" } : {} });
+    const denied = httpsRequest(edge + federationSocketPath, { ca: readFileSync(cert), agent: false, headers: upgrade
+      ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3", "X-PwrAgent-Device": "1" } : {} });
     denied.end();
     const [response] = await once(denied, "response");
     assert.equal(response.statusCode, 401);
@@ -266,7 +337,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     .replace('let origin = "https://" + host', 'let origin = "' + edge + '"')
     .replace('url.port == nil,', 'url.port == ' + proxy.address().port + ',')
     .replace("url.host == host || url.host == team", 'url.host == "127.0.0.1"')
-    .replace('"wss://" + host + "/v3/fed/lite"', '"' + endpoint + litePath + '"')
+    .replace('"wss://" + host + "/v3/fed/ws"', '"' + endpoint + federationSocketPath + '"')
     .replace(/let browser = ASWebAuthenticationSession[\s\S]*?if !browser.start\(\) \{ self.close\(\) \}/, `
               let http = URLSession(configuration: .ephemeral, delegate: Transport(), delegateQueue: .main)
               let (_, response) = try await http.data(from: url)
@@ -278,6 +349,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               self.complete?(.success(code))
               self.complete = nil
     `);
+  assert.ok(swift.includes(endpoint + federationSocketPath));
   assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
   writeFileSync(join(app, "Access.swift"), swift);
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
@@ -288,13 +360,48 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
-      let step = 0, sent = false;
+      let step = 0, sent = false, paired = false, readOnly = false, reviewed = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
         if (q("#main .primary")) q("#main .primary").click();
         if (q("code")) notify("code/" + q("code").textContent);
-        if (q(".thread")) q(".thread").click();
+        if (q(".review")) {
+          q(".review").click();
+          if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
+            || !q("#main").textContent.includes("passing")) return notify("error/review");
+          notify("review");
+          return;
+        }
+        if (q("#title").textContent === "Review") {
+          reviewed = true;
+          q("#back").click();
+          q("#tabs button").click();
+          return;
+        }
+        if (q(".thread")) {
+          if (!paired) {
+            paired = true;
+            const gate = new RealSocket("${endpoint}/test/switch-owner");
+            gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
+            q("#refresh").click();
+            return;
+          }
+          const rows = [...document.querySelectorAll(".thread")];
+          if (rows.length !== 3) return;
+          const office = rows.find(row => row.textContent.includes("Office"));
+          const studio = rows.find(row => row.textContent.includes("Studio"));
+          if (!studio || !office) return notify("error/owner-collision");
+          if (!window.dashboardSeen) { window.dashboardSeen = true; notify("dashboard"); return; }
+          if (!reviewed) { q("#tabs button:nth-child(3)").click(); return; }
+          (readOnly ? studio : office).click();
+        }
+        if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
+          if (!q("footer").hidden) return notify("error/office-grants");
+          readOnly = true;
+          q("#back").click();
+          return;
+        }
         const editor = q("footer .row textarea");
         if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
         if (q("footer").hidden) return;
@@ -323,6 +430,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           if (editor.value !== "Recover this draft.") return notify("error/lost-text");
           step++;
           editor.value = "Check pairing first.";
+          editor.dispatchEvent(new Event("input"));
           q("#send").click(); q("#send").click();
         } else if (step >= 4 && step <= 6 && action("Check delivery")) {
           const queued = q("#receipt").textContent.includes("Queued on computer");
@@ -359,8 +467,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
-  assert.equal(signIns, 2);
-  assert.equal(refreshes, 1);
+  assert.equal(signIns, 3);
+  assert.ok(refreshes >= 2);
   assert.equal(sends, 1);
   assert.equal(missing, 1);
   assert.equal(receipts, 4);

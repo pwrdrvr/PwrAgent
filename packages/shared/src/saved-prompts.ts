@@ -45,6 +45,8 @@ export type SavedPrompt = {
   projectPath?: string;
   filePath: string;
   updatedAt?: number;
+  /** Opaque revision of the file as read by its owner. */
+  version?: string;
 };
 
 export type SavedPromptsListRequest = {
@@ -75,9 +77,13 @@ export type SavedPromptSaveRequest = {
   projectPath?: string;
   /** Replace this personal prompt's file instead of adding one. */
   id?: string;
+  /** Reject a stale replacement. "new" requires an unused name in this scope. */
+  expectedVersion?: string;
+  /** Existing destination to replace during a guarded rename. */
+  replace?: { id: string; expectedVersion: string };
 };
 
-export type SavedPromptDeleteRequest = { id: string };
+export type SavedPromptDeleteRequest = { id: string; expectedVersion?: string };
 
 /** Repository folders Settings reads at once; more is a typo or a loop. */
 export const SAVED_PROMPT_REPOSITORY_PROJECTS_MAX = 64;

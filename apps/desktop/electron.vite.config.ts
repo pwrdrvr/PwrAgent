@@ -142,7 +142,10 @@ export default defineConfig(({ command }) => {
 
   const config: UserConfig = {
     main: {
-      define: productionDefine,
+      define: {
+        ...productionDefine,
+        __CLOUDFLARE_SETUP_CLIENT_ID__: JSON.stringify(process.env.PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID?.trim() ?? ""),
+      },
       build: {
         externalizeDeps: {
           exclude: [

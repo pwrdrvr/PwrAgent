@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type {
   AppServerBackendKind,
@@ -96,8 +96,22 @@ function byReceiptTime(a: ReceiptPosition, b: ReceiptPosition): number {
   return a.time - b.time || a.order - b.order;
 }
 
+function completionBlock(text: string) {
+  // UTF-8 bytes conservatively bound the model tokens without loading a
+  // provider tokenizer in the turn path. Leave space for a second notice.
+  let body = text;
+  if (Buffer.byteLength(body) > 2200) {
+    body = Buffer.from(body).subarray(0, 2150).toString("utf8") + "… (see workflow_runs)";
+  }
+  return "<pwragent-workflow-completion>\n" + body + "\n</pwragent-workflow-completion>";
+}
+
+type Delivery = { time: number; bytes: number };
+
 /** PwrAgent-owned supplemental correspondence, never provider history or SQLite. */
 export class ThreadCorrespondenceStore {
+  private readonly completions = new Map<string, { offset: number; ino?: number; entries: Map<string, string>; delivered: Delivery[] }>();
+  private readonly unsavedNotices = new Map<string, Map<string, string>>();
   private readonly records = new Map<string, Map<string, StoredCorrespondence>>();
   private readonly replayIndexes = new Map<string, ReplayIndex>();
   private readonly stackReads = new Map<string, Set<string>>();
@@ -190,6 +204,115 @@ export class ThreadCorrespondenceStore {
       this.pendingStackReads.delete(this.key(record.source));
     }
     return true;
+  }
+
+  // Separate journal so older releases can still replay the correspondence log.
+  private workflowFile(key: string) {
+    return this.directory && path.join(this.directory, key + ".workflow.jsonl");
+  }
+
+  private workflowJournal(key: string) {
+    const file = this.workflowFile(key);
+    const cached = this.completions.get(key);
+    // Read through the sampled size only. Neither our own appends nor a
+    // concurrent writer can advance this reader past unseen records.
+    const stat = file ? statSync(file, { throwIfNoEntry: false }) : undefined;
+    const size = stat?.size ?? 0;
+    const journal = cached && cached.ino === stat?.ino && cached.offset <= size
+      ? cached : { offset: 0, ino: stat?.ino, entries: new Map<string, string>(), delivered: [] as Delivery[] };
+    if (file && journal.offset < size) {
+      const { entries, delivered, offset } = journal;
+      const cutoff = Date.now() - 300_000;
+      let fd: number | undefined;
+      try {
+        fd = openSync(file, "r");
+        const data = Buffer.allocUnsafe(size - offset);
+        let length = 0;
+        while (length < data.length) {
+          const bytes = readSync(fd, data, length, data.length - length, offset + length);
+          if (!bytes) break;
+          length += bytes;
+        }
+        // Leave a partial line (including a split UTF-8 character) for the
+        // next read. Writers always prefix new records with a newline.
+        const end = data.subarray(0, length).lastIndexOf(10) + 1;
+        for (const line of data.toString("utf8", 0, end).split("\n")) {
+          if (!line) continue;
+          // A torn tail must not block the owning thread or erase valid entries.
+          let entry: unknown;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (!entry || typeof entry !== "object" || !("id" in entry) || typeof entry.id !== "string") continue;
+          if (!("text" in entry)) {
+            entries.delete(entry.id);
+            if ("time" in entry && typeof entry.time === "number" && entry.time > cutoff
+              && "bytes" in entry && typeof entry.bytes === "number" && entry.bytes > 0) {
+              delivered.push({ time: entry.time, bytes: entry.bytes });
+            }
+          } else if (typeof entry.text === "string" && entry.text) entries.set(entry.id, entry.text);
+        }
+        journal.offset = offset + end;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+      }
+    }
+    this.completions.set(key, journal);
+    return journal;
+  }
+
+  workflowNotice(source: ThreadRef, id: string, text?: string, admittedBytes?: number) {
+    const key = this.key(source);
+    const file = this.workflowFile(key);
+    const delivery = text === undefined ? {
+      time: Date.now(),
+      bytes: admittedBytes ?? Buffer.byteLength(completionBlock(this.workflowJournal(key).entries.get(id) ?? "")),
+    } : undefined;
+    if (file) {
+      try {
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        // Start on a fresh line even when a previous writer died before its newline.
+        appendFileSync(file, "\n" + JSON.stringify({ id, text, ...delivery }) + "\n", { mode: 0o600, flush: true });
+      } catch (error) {
+        if (text) {
+          const pending = this.unsavedNotices.get(key) ?? new Map<string, string>();
+          pending.set(id, text);
+          this.unsavedNotices.set(key, pending);
+        }
+        throw error;
+      }
+      const pending = this.unsavedNotices.get(key);
+      pending?.delete(id);
+      if (!pending?.size) this.unsavedNotices.delete(key);
+      return;
+    }
+    const { entries, delivered } = this.workflowJournal(key);
+    if (delivery) delivered.push(delivery);
+    if (text) entries.set(id, text);
+    else entries.delete(id);
+  }
+
+  pendingWorkflowNotices(source: ThreadRef) {
+    const key = this.key(source);
+    const journal = this.workflowJournal(key);
+    const cutoff = Date.now() - 300_000;
+    journal.delivered = journal.delivered.filter(entry => entry.time > cutoff);
+    let available = 5000 - journal.delivered.reduce((total, entry) => total + entry.bytes, 0);
+    const pending = this.unsavedNotices.get(key);
+    const entries = pending ? new Map([...journal.entries, ...pending]) : journal.entries;
+    const notices: { id: string; text: string }[] = [];
+    for (const [id, body] of entries) {
+      const text = completionBlock(body);
+      available -= Buffer.byteLength(text);
+      if (available < 0) break;
+      notices.push({ id, text });
+      if (notices.length === 2) break;
+    }
+    return notices;
   }
 
   pendingStackNotices(source: ThreadRef): Array<{ id: string; text: string }> {

@@ -5,6 +5,7 @@ import fc from "fast-check";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { factoryRouting } from "../factory-routing";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildTurnRoutingTools } from "../agent-tools/pwragent-turn-routing-agent-tools";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -252,6 +253,41 @@ it("does not revisit unrelated role predicates on every dispatch", async () => {
     expect(result.reasoningEffort).toBe("low");
   } finally {
     db.close();
+  }
+});
+
+it("rejects a competing owner's write between preview and the mutation transaction", async () => {
+  const { tempDir, dbPath } = createTempStateDb("routing-revision-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  try {
+    const { caller, service, store } = fixture(db);
+    const writer = new TurnRoutingStore(peer);
+    const next = parseTurnRoutingRule({ id: "revision", match: { selector: "merge-low" }, set: { model: "sonnet" } });
+    const competing = { ...next, set: { model: "opus" } };
+    const upsert = store.upsert.bind(store);
+    const remove = store.delete.bind(store);
+    const intercept = vi.spyOn(store, "upsert");
+    for (const expectedVersion of [0, 1]) {
+      intercept.mockImplementationOnce((...args) => {
+        writer.upsert({ ...competing, priority: expectedVersion });
+        return upsert(...args);
+      });
+      await expect(factoryRouting(service, { action: "upsert", rule: next, expectedVersion })).rejects.toThrow(/changed/);
+      expect(store.get(next.id)?.set.model).toBe("opus");
+    }
+    const expectedVersion = store.get(next.id)!.version;
+    vi.spyOn(store, "delete").mockImplementationOnce((...args) => {
+      writer.upsert(next);
+      return remove(...args);
+    });
+    const result = await caller("full-access")("routing_rule_delete", { id: next.id, expectedVersion });
+    expect(result.isError).toBe(true);
+    expect(store.get(next.id)?.set.model).toBe("sonnet");
+  } finally {
+    peer.close();
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });
 

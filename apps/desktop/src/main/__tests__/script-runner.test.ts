@@ -137,3 +137,147 @@ it("exposes only declared tool methods and returns typed errors without forwardi
     [...Array(4).fill("VALIDATION_ERROR"), "CAPABILITY_DENIED"], "accepted"]);
   expect(tool).toHaveBeenCalledOnce();
 });
+
+it("denies even a one-item workflow batch before a prompt, and cannot infer again", async () => {
+  const script = defineScript({ slug: "one", capabilities: { decisions: true, agentPrompt: true } },
+    `export default async function(ctx) {
+      const code = error => error.code;
+      return [
+        await ctx.decisions.invokeBatch("id", [{}]).catch(code),
+        await ctx.agent.prompt({ prompt: "only" }),
+        await ctx.decisions.invoke("id", {}).catch(code),
+      ];
+    }`);
+  const decision = vi.fn();
+  expect(await runScript(script, {}, { ...caller, workflow: true, decision })).toMatchObject({
+    status: "succeeded", agentPromptCount: 1, decisionCallCount: 0,
+    result: ["CAPABILITY_DENIED", "ok", "CAPABILITY_DENIED"],
+  });
+  expect(decision).not.toHaveBeenCalled();
+});
+
+it("enforces the underlying tool grants for every SDK operation and keeps task handles distinct from inference", async () => {
+  const task = { backend: "codex", threadId: "child", turnId: "one" };
+  const tool = vi.fn(async (name: string, args) => {
+    if (name === "prompt_template_render") return { text: "Rendered " + args.vars.subject };
+    if (name === "handoff_task") return task;
+    if (name === "call_mcp_tool") return { vectors: [[1, 0]] };
+    return { state: "complete" };
+  });
+  const source = `export default async function(ctx) {
+    const vars = { subject: "PR" };
+    const selection = await ctx.agent.select({ selector: "test", stepKind: "handoff" });
+    const handle = await ctx.agent.start({ template: "review", vars, selector: "test" });
+    const status = await ctx.agent.status(handle);
+    const answer = await ctx.agent.prompt({ template: "ask", vars, selector: "cheap" });
+    const vectors = await ctx.embeddings.embed({connectionId:"selected", toolName:"embed", schemaRevision:"r1",
+      arguments:{input:[answer]}});
+    return { handle, status, answer, vectors, selection };
+  }`;
+  const tools = ["routing_rule_test", "handoff_task", "get_thread_status", "prompt_template_render", "call_mcp_tool"];
+  const allowed = { ...caller, tool, select: async () => ({ matchedRuleIds: ["first"] }) };
+  const script = defineScript({
+    slug: "sdk", capabilities: { tools: [...tools, "mcp__selected__embed"], agentPrompt: true },
+  }, source);
+  for (const excluded of tools) {
+    expect((await runScript(script, {}, { ...allowed, toolAllowlist: tools.filter(t => t !== excluded) })).status).toBe("failed");
+  }
+  expect(await runScript(script, {}, allowed)).toMatchObject({
+    status: "succeeded", agentPromptCount: 1, result: { handle: task, status: { state: "complete" },
+      answer: "ok", vectors: { vectors: [[1, 0]] }, selection: { matchedRuleIds: ["first"] } },
+  });
+  expect(tool).toHaveBeenCalledWith("handoff_task", { selector: "test", task: "Rendered PR" }, expect.any(AbortSignal));
+  expect(tool).toHaveBeenCalledWith("get_thread_status", { backend: "codex", threadId: "child" }, expect.any(AbortSignal));
+});
+
+it("rejects a multibyte expanded request without quarantining the script", async () => {
+  const script = defineScript({ slug: "large-template", capabilities: {
+    tools: ["prompt_template_render", "handoff_task"],
+  } }, `export default async function(ctx) {
+    return ctx.agent.start({ template: "large" }).catch(e => e.code);
+  }`);
+  const tool = vi.fn().mockResolvedValueOnce({ text: "界".repeat(22000) })
+    .mockResolvedValueOnce({ text: "small" }).mockResolvedValueOnce({ threadId: "new" });
+  const run = () => runScript(script, {}, { ...caller, tool });
+  expect(await run()).toMatchObject({ status: "succeeded", result: "VALIDATION_ERROR" });
+  expect(await run()).toMatchObject({ status: "succeeded", result: { threadId: "new" } });
+  expect(tool).toHaveBeenCalledTimes(3);
+});
+
+it("does not inspect the parent if a handoff was redirected", async () => {
+  const script = defineScript({ slug: "redirect", capabilities: { tools: ["handoff_task", "get_thread_status"] } },
+    `export default async function(ctx) {
+      return ctx.agent.status(await ctx.agent.start({ task: "review" }));
+    }`);
+  const tool = vi.fn(async () => ({ backend: "codex", redirectedToTodo: true }));
+  expect((await runScript(script, {}, { ...caller, tool })).status).toBe("failed");
+  expect(tool).toHaveBeenCalledOnce();
+});
+
+it("uses the permitted prompt when an automation allowlist omits Decisions", async () => {
+  const script = defineScript({ slug: "fallback", capabilities: { decisions: true, agentPrompt: true } },
+    `export default async function(ctx) {
+      if (await ctx.decisions.available()) return ctx.decisions.invoke("blocked", {});
+      return ctx.agent.prompt({ prompt: "classify" });
+    }`);
+  const decision = vi.fn();
+  expect(await runScript(script, {}, {
+    ...caller, decision, toolAllowlist: ["get_pull_request"], decisionsAvailable: () => true,
+  })).toMatchObject({ status: "succeeded", result: "ok", agentPromptCount: 1, decisionCallCount: 0 });
+  expect(decision).not.toHaveBeenCalled();
+});
+
+it("reserves the single call before the workflow deadline and replaces the estimate when priced", async () => {
+  const script = defineScript({ slug: "metered", capabilities: { decisions: true } },
+    'export default function(ctx) { return ctx.decisions.invoke("classify", {}); }');
+  const controller = new AbortController();
+  const reportSpend = vi.fn();
+  const estimate = { estimatedMicros: 1000, measuredMicros: 0, tokens: 0 };
+  let snapshot: unknown;
+  const timedOut = await runScript(script, {}, {
+    ...caller, workflow: true, reportSpend,
+    decision: async () => {
+      snapshot = reportSpend.mock.lastCall?.[0];
+      controller.abort("timeout");
+      return { usage: { estimatedCostUsd: 1 } };
+    },
+  }, undefined, controller.signal);
+  expect(timedOut.status).toBe("failed");
+  expect(snapshot).toEqual(estimate);
+  expect(reportSpend.mock.calls).toEqual([[estimate]]);
+  reportSpend.mockClear();
+  const priced = await runScript(script, {}, {
+    ...caller, workflow: true, reportSpend,
+    decision: async () => ({ usage: { estimatedCostUsd: 0.00005, inputTokens: 5, outputTokens: 2 } }),
+  });
+  expect(priced.status).toBe("succeeded");
+  expect(reportSpend.mock.calls).toEqual([[estimate], [{ estimatedMicros: 0, measuredMicros: 50, tokens: 7 }]]);
+});
+
+it("queues workflow scripts above the worker cap and withdraws cancelled waiters", async () => {
+  const script = defineScript({ slug: "burst", timeoutMs: 10000, capabilities: { tools: ["wait"] } },
+    'export default async function(ctx) { return await ctx.tools.wait({}); }');
+  const busy = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const visits: number[] = [];
+  const runOne = (index: number, signal?: AbortSignal) => runScript(script, {}, {
+    ...caller, workflow: true, tool: async () => {
+      visits.push(index);
+      if (visits.length === 8) busy.resolve();
+      await release.promise;
+      return index;
+    },
+  }, undefined, signal);
+  const workers = Array.from({ length: 8 }, (_, i) => runOne(i));
+  await Promise.race([busy.promise, Promise.all(workers)]);
+  const stop = new AbortController();
+  const cancelled = runOne(8, stop.signal);
+  const next = runOne(9);
+  stop.abort();
+  release.resolve();
+  const results = await Promise.all([...workers, next]);
+  expect(results.map(r => r.result)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 9]);
+  expect((await cancelled).error).toMatch(/cancel/i);
+  expect(visits).not.toContain(8);
+  expect(visits.at(-1)).toBe(9);
+});

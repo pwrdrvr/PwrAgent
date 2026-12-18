@@ -190,6 +190,7 @@ import {
   AGENT_PREVIEW_THREAD_REWIND_CHANNEL,
   AGENT_REWIND_THREAD_CHANNEL,
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
+  AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
   AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
@@ -665,7 +666,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_START_TURN_CHANNEL,
     async (
-      _event,
+      event,
       request: StartTurnRequest
     ): Promise<StartTurnResponse> => {
       logDebug("startTurn", {
@@ -685,7 +686,11 @@ export function registerAgentIpcHandlers(): void {
         ) {
           return await getDesktopFederationRuntime()
             .remoteBackend(request.federationTarget)
-            .startTurn(stripFederationTarget(request));
+            .startTurn({
+              ...stripFederationTarget(request),
+              ...(federationTargetForChannelSubscriber(event.sender)
+                ? { mountCreatedThreads: false as const } : {}),
+            });
         }
         const submitted = await registry.submitTurn({
           ...request,
@@ -1232,7 +1237,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_STEER_TURN_CHANNEL,
     async (
-      _event,
+      event,
       request: SteerTurnRequest
     ): Promise<SteerTurnResponse> => {
       logDebug("steerTurn", {
@@ -1250,7 +1255,11 @@ export function registerAgentIpcHandlers(): void {
         ) {
           return await getDesktopFederationRuntime()
             .remoteBackend(request.federationTarget)
-            .steerTurn(stripFederationTarget(request));
+            .steerTurn({
+              ...stripFederationTarget(request),
+              ...(federationTargetForChannelSubscriber(event.sender)
+                ? { mountCreatedThreads: false as const } : {}),
+            });
         }
         const { admitSteerTurn } = await import(
           "../../scheduled-actions/steer-turn-admission.js"
@@ -1325,7 +1334,13 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
+  ipcMain.removeHandler(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL);
   ipcMain.removeHandler(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL);
+  ipcMain.handle(
+    AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
+    async (_event, request: { threadId: string }): Promise<boolean> =>
+      await registry.isClaudeResumeSessionMissing({ threadId: String(request?.threadId ?? "") }),
+  );
   ipcMain.handle(
     AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
     async (_event, request: { threadId: string }): Promise<{ threadId: string }> => {
@@ -1895,6 +1910,7 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_PREVIEW_THREAD_REWIND_CHANNEL);
   ipcMain.removeHandler(AGENT_REWIND_THREAD_CHANNEL);
   ipcMain.removeHandler(AGENT_UNDO_THREAD_REWIND_CHANNEL);
+  ipcMain.removeHandler(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL);
   ipcMain.removeHandler(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL);
   ipcMain.removeHandler(AGENT_SIGN_IN_CLAUDE_CHANNEL);
   ipcMain.removeHandler(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL);

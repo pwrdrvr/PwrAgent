@@ -9,6 +9,7 @@ import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connection
 import { pwrSuiteInstall, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import * as appState from "../state/app-state";
+import { MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS } from "../mcp-connections/mcp-connection-timeouts";
 import { McpConnectionBrokerDiscovery } from "../mcp-connections/mcp-connection-broker-discovery";
 import { PwrGitConnectionService } from "../mcp-connections/pwrgit-connection-service";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -1318,6 +1319,735 @@ describe("McpConnectionGatewayService", () => {
       await expect(
         broker.dispatchBrokerOperation("broker/list-tools", {}),
       ).rejects.toThrow("Invalid MCP connection tool list request.");
+    });
+
+    describe("after a sign-in changes what the account can reach", () => {
+      const accessReport = {
+        name: "list_workspaces",
+        annotations: { readOnlyHint: true, destructiveHint: false },
+        inputSchema: { type: "object", properties: {} },
+      };
+      const tools = [{ name: "list_apps" }, { name: "create_app" }, accessReport];
+
+      function workspaceEntry(workspace: string, permissions: string[], extra: object = {}) {
+        return { workspace, name: workspace.toUpperCase(), role: "owner", permissions, ...extra };
+      }
+
+      function reportingUpstream(answers: unknown[], serverInfo: object = { name: "pwrapps", title: "PwrApps", version: "1.0.0" }) {
+        const close = vi.fn(async () => undefined);
+        const callTool = vi.fn(async () => answers.shift() ?? answers.at(-1));
+        const listTools = vi.fn(async () => ({ tools }));
+        const connect = vi.fn(async () => ({
+          client: { listTools, callTool, close, getServerVersion: () => serverInfo },
+          transport: { close: vi.fn(async () => undefined) },
+        }));
+        return { callTool, close, connect };
+      }
+
+      const revision = async (service: McpConnectionGatewayService, connectionId: string) =>
+        (await service.listConnections()).find((candidate) => candidate.id === connectionId)?.discovery?.revision;
+
+      it("gives the row a new revision when its credentials change, and not when Settings re-reads", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, service } = serviceWith({ upstream });
+        const before = await revision(service, connection.id);
+        expect(before).toEqual(expect.any(Number));
+
+        // Settings' own refresh and access check must not tell every other
+        // window that the catalog changed, or each would re-read it in turn.
+        await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        await service.listConnectionTools({ connectionId: connection.id, readAccess: true });
+        expect(await revision(service, connection.id)).toBe(before);
+
+        // Disconnecting or signing in again goes through the same
+        // invalidation; the tools it lists may be the same either way.
+        // The revision is compared for change only.
+        await service.disconnectConnection(connection.id);
+        const after = await revision(service, connection.id);
+        expect(after).not.toBe(before);
+        // A rename keeps the connection, its sign-in and its catalog.
+        await service.updateConnection({ connectionId: connection.id, displayName: "PwrApps" });
+        expect(await revision(service, connection.id)).toBe(after);
+      });
+
+      it("gives a GitHub row a new revision when reauthorizing finds another account, and not when it finds the same one", async () => {
+        // gh is a pair of fakes and api.github.com/user answers from a table:
+        // nothing runs gh or reaches GitHub.
+        const accounts: Record<string, { login: string; scopes: string }> = {
+          gho_fixture_first: { login: "octo-first", scopes: "repo, read:org" },
+          gho_fixture_second: { login: "octo-second", scopes: "repo" },
+          gho_fixture_wider: { login: "octo-second", scopes: "repo, workflow" },
+        };
+        let ghToken = "gho_fixture_first";
+        let offline = false;
+        const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+          if (offline) throw new TypeError("fetch failed");
+          const url = new URL(String(input));
+          if (url.href !== "https://api.github.com/user") throw new Error(`unexpected request to ${url.href}`);
+          const bearer = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+          const account = accounts[bearer];
+          if (!account) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+          return new Response(JSON.stringify({ login: account.login }), {
+            headers: { "content-type": "application/json", "x-oauth-scopes": account.scopes },
+          });
+        });
+        const service = new McpConnectionGatewayService({
+          registry: temporaryRegistry(),
+          settings: createSettings(),
+          leaseManager: null,
+          fetchFn: fetchFn as unknown as typeof fetch,
+          findGh: async () => "/opt/homebrew/bin/gh",
+          readGhToken: async () => ghToken,
+        });
+        services.push(service);
+        const connection = await service.createConnection({
+          displayName: "GitHub",
+          github: { account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: false },
+        });
+        expect(connection.githubAccount).toMatchObject({ state: "ready", login: "octo-first" });
+        const before = await revision(service, connection.id);
+        expect(before).toEqual(expect.any(Number));
+
+        // Reauthorizing re-reads the same sign-in: nothing changed, so no
+        // window is told to read the row again.
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { login: "octo-first" }, discovery: { revision: before } });
+        expect(await revision(service, connection.id)).toBe(before);
+
+        // gh switched accounts outside PwrAgent.
+        ghToken = "gho_fixture_second";
+        const switched = await service.authorizeConnection(connection.id);
+        expect(switched.githubAccount).toMatchObject({ login: "octo-second" });
+        expect(switched.discovery?.revision).not.toBe(before);
+        expect(await revision(service, connection.id)).toBe(switched.discovery?.revision);
+
+        // Same login, wider grant: also a different account read.
+        ghToken = "gho_fixture_wider";
+        const widened = await service.authorizeConnection(connection.id);
+        expect(widened.githubAccount).toMatchObject({ login: "octo-second", scopes: ["repo", "workflow"] });
+        expect(widened.discovery?.revision).not.toBe(switched.discovery?.revision);
+
+        // GitHub out of reach says nothing about the account, and coming
+        // back to the same one is no change either.
+        const settled = widened.discovery?.revision;
+        offline = true;
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { state: "unreachable" }, discovery: { revision: settled } });
+        offline = false;
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { state: "ready" }, discovery: { revision: settled } });
+
+        // Two reauthorizations at once find the same account.
+        const together = await Promise.all([
+          service.authorizeConnection(connection.id),
+          service.authorizeConnection(connection.id),
+        ]);
+        expect(together.map((status) => status.discovery?.revision)).toEqual([settled, settled]);
+        expect(await revision(service, connection.id)).toBe(settled);
+      });
+
+      describe("GitHub account changes, whichever read notices them", () => {
+        // A gh account switch can be seen first by a Settings list (once the
+        // minute's answer expires), not by Reauthorize. The row's revision
+        // follows the account the row shows; Reauthorize closes thread
+        // sessions whose account differs from the one they connect with. An
+        // edit closes them too, so the next ones connect with the account
+        // GitHub answers next. `overtaken` holds a Settings list's GitHub
+        // answer while gh switches and Reauthorize reads the new account.
+        type Token = "first" | "second" | "wider" | "bogus" | "none";
+        type Command =
+          | { kind: "gh"; token: Token }
+          | { kind: "offline"; value: boolean }
+          | { kind: "list" }
+          | { kind: "authorize" }
+          | { kind: "authorizeTwice" }
+          | { kind: "edit" }
+          | { kind: "overtaken"; token: Token };
+        type Scenario = [ttlMs: number, commands: Command[]];
+        const accounts: Record<string, { login: string; scopes: string }> = {
+          gho_model_first: { login: "octo-first", scopes: "repo, read:org" },
+          gho_model_second: { login: "octo-second", scopes: "repo" },
+          gho_model_wider: { login: "octo-second", scopes: "workflow, repo" },
+        };
+        const tokens: Record<Token, string | null> = {
+          first: "gho_model_first",
+          second: "gho_model_second",
+          wider: "gho_model_wider",
+          bogus: "gho_model_bogus",
+          none: null,
+        };
+        // The model's own notion of one account: what the row would show.
+        const identity = (account: { state?: string; login?: string; scopes?: string[] } | undefined) =>
+          account ? `${account.state}\n${account.login ?? ""}\n${[...(account.scopes ?? [])].sort().join(",")}` : "";
+
+        async function replay([ttlMs, commands]: Scenario): Promise<void> {
+          let token: Token = "first";
+          let offline = false;
+          let holdNext = false;
+          let release: (() => void) | undefined;
+          const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+            if (holdNext) {
+              holdNext = false;
+              await new Promise<void>((resolve) => { release = resolve; });
+            }
+            if (offline) throw new TypeError("fetch failed");
+            const url = new URL(String(input));
+            if (url.href !== "https://api.github.com/user") throw new Error(`unexpected request to ${url.href}`);
+            const bearer = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+            const account = accounts[bearer];
+            if (!account) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+            return new Response(JSON.stringify({ login: account.login }), {
+              headers: { "content-type": "application/json", "x-oauth-scopes": account.scopes },
+            });
+          });
+          const service = new McpConnectionGatewayService({
+            registry: temporaryRegistry(),
+            settings: createSettings(),
+            leaseManager: null,
+            fetchFn: fetchFn as unknown as typeof fetch,
+            findGh: async () => "/opt/homebrew/bin/gh",
+            readGhToken: async () => tokens[token],
+            githubAccountTtlMs: ttlMs,
+          });
+          services.push(service);
+          const closes = vi.spyOn(
+            service as unknown as { closeConnectionSessions: (id: string) => Promise<void> },
+            "closeConnectionSessions",
+          );
+          const created = await service.createConnection({
+            displayName: "GitHub",
+            github: { account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: false },
+          });
+          let shown = identity(created.githubAccount);
+          // Unknown after an edit closed the sessions, until GitHub answers.
+          let sessions: string | undefined = shown;
+          let widerToolsets = false;
+          let lastRevision = created.discovery?.revision;
+          const settledRevision = async () =>
+            (await service.listConnections()).find((row) => row.id === created.id)?.discovery?.revision;
+          expect(shown).toBe(identity({ state: "ready", login: "octo-first", scopes: ["repo", "read:org"] }));
+
+          for (const [step, command] of commands.entries()) {
+            if (command.kind === "gh") {
+              token = command.token;
+              continue;
+            }
+            if (command.kind === "offline") {
+              offline = command.value;
+              continue;
+            }
+            const closedBefore = closes.mock.calls.length;
+            if (command.kind === "edit") {
+              widerToolsets = !widerToolsets;
+              const status = await service.updateConnection({
+                connectionId: created.id,
+                github: {
+                  account: "gh_cli",
+                  server: "hosted",
+                  toolsets: widerToolsets ? ["repos", "issues"] : ["repos"],
+                  readOnly: false,
+                  skills: false,
+                },
+              });
+              const account = status.githubAccount;
+              const reachable = account !== undefined && account.state !== "unreachable";
+              const revision = await settledRevision();
+              expect({
+                step,
+                command: command.kind,
+                closes: closes.mock.calls.length - closedBefore,
+                revisionMoved: revision !== lastRevision,
+              }).toEqual({ step, command: command.kind, closes: 1, revisionMoved: true });
+              if (reachable) shown = identity(account);
+              sessions = reachable ? shown : undefined;
+              lastRevision = revision;
+              continue;
+            }
+            let held: Promise<Awaited<ReturnType<typeof service.listConnections>>> | undefined;
+            let listMoved = false;
+            if (command.kind === "overtaken") {
+              // Hold the list's GitHub answer, if it asks, under the old gh.
+              holdNext = true;
+              let listed = false;
+              held = service.listConnections().finally(() => { listed = true; });
+              for (let attempt = 0; attempt < 200 && !release && !listed; attempt++) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
+              holdNext = false;
+              if (!release) {
+                // A cached or signed-out answer asks GitHub nothing, so
+                // nothing was held: the list is an ordinary read.
+                const listed = (await held).find((row) => row.id === created.id)?.githubAccount;
+                held = undefined;
+                if (listed && listed.state !== "unreachable") {
+                  listMoved = identity(listed) !== shown;
+                  shown = identity(listed);
+                  sessions ??= shown;
+                }
+              }
+              token = command.token;
+            }
+            const statuses = command.kind === "list"
+              ? (await service.listConnections()).filter((status) => status.id === created.id)
+              : command.kind === "authorizeTwice"
+                ? await Promise.all([service.authorizeConnection(created.id), service.authorizeConnection(created.id)])
+                : [await service.authorizeConnection(created.id)];
+            const status = statuses.at(-1)!;
+            const account = status.githubAccount;
+            const reachable = account !== undefined && account.state !== "unreachable";
+            const seen = reachable ? identity(account) : shown;
+            const rowChanged = seen !== shown;
+            if (reachable) sessions ??= seen;
+            const closed = command.kind !== "list" && reachable && seen !== sessions;
+            const revision = await settledRevision();
+            expect({
+              step,
+              command: command.kind,
+              closes: closes.mock.calls.length - closedBefore,
+              revisionMoved: revision !== lastRevision,
+            }).toEqual({
+              step,
+              command: command.kind,
+              closes: closed ? 1 : 0,
+              revisionMoved: rowChanged || closed || listMoved,
+            });
+            if (held) {
+              // The held answer is older than Reauthorize's and moves nothing.
+              release?.();
+              release = undefined;
+              await held;
+              expect({ step, afterHeldList: await settledRevision() }).toEqual({ step, afterHeldList: revision });
+            }
+            shown = seen;
+            if (closed) sessions = seen;
+            lastRevision = revision;
+          }
+        }
+
+        const command: fc.Arbitrary<Command> = fc.oneof(
+          fc.record({ kind: fc.constant("gh" as const), token: fc.constantFrom<Token>("first", "second", "wider", "bogus", "none") }),
+          fc.record({ kind: fc.constant("offline" as const), value: fc.boolean() }),
+          fc.constant({ kind: "list" as const }),
+          fc.constant({ kind: "authorize" as const }),
+          fc.constant({ kind: "authorizeTwice" as const }),
+          fc.constant({ kind: "edit" as const }),
+          fc.record({ kind: fc.constant("overtaken" as const), token: fc.constantFrom<Token>("first", "second", "wider", "bogus", "none") }),
+        );
+        const scenario: fc.Arbitrary<Scenario> = fc.tuple(
+          fc.constantFrom(0, 60_000),
+          fc.array(command, { minLength: 1, maxLength: 16 }),
+        );
+
+        // Shrunk counterexample: Settings saw the switch before Reauthorize
+        // did, so Reauthorize found the account it had last seen, kept the
+        // revision and left the threads on the old account.
+        it("moves the revision when a Settings list sees the switch, and Reauthorize still closes sessions", async () => {
+          await replay([0, [{ kind: "gh", token: "second" }, { kind: "list" }, { kind: "authorize" }]]);
+        });
+
+        // A minute's cached answer hides the switch until Reauthorize reads.
+        it("moves the revision when Reauthorize is the first to see the switch", async () => {
+          await replay([60_000, [{ kind: "gh", token: "second" }, { kind: "list" }, { kind: "authorize" }]]);
+        });
+
+        // A switch and a switch back between two Settings reads.
+        it("moves the revision for each account a Settings list shows", async () => {
+          await replay([0, [
+            { kind: "gh", token: "wider" },
+            { kind: "list" },
+            { kind: "gh", token: "first" },
+            { kind: "list" },
+            { kind: "authorizeTwice" },
+          ]]);
+        });
+
+        // Two reauthorizations at once each found the change and each closed
+        // the threads' sessions.
+        it("closes the sessions once when two reauthorizations find a rejected token", async () => {
+          await replay([0, [{ kind: "gh", token: "bogus" }, { kind: "authorizeTwice" }]]);
+        });
+
+        // A Settings list read the old account and answered after Reauthorize
+        // read the new one. Its stale answer settled the row back, so the
+        // revision moved twice and the tools were dropped for nothing.
+        it("keeps the revision when a list's older answer lands after Reauthorize", async () => {
+          await replay([0, [{ kind: "overtaken", token: "second" }]]);
+        });
+
+        // An edit closed the sessions after gh switched; the next ones
+        // connected as the new account. Reauthorize still compared with the
+        // account from before the edit and closed them again.
+        it("leaves sessions an edit reopened under the new account to Reauthorize", async () => {
+          await replay([0, [{ kind: "gh", token: "second" }, { kind: "edit" }, { kind: "authorize" }]]);
+        });
+
+        it("agrees with the account model across reads", async () => {
+          await fc.assert(fc.asyncProperty(scenario, replay), {
+            numRuns: Number(process.env.MBT_RUNS ?? 5),
+          });
+        });
+      });
+
+      it("reports the new access when the tool list is unchanged", async () => {
+        const threeWorkspaces = ["personal", "demos", "pwrdrvr"].map((id) =>
+          workspaceEntry(id, ["apps:read", "apps:write"]));
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: threeWorkspaces } },
+          {
+            structuredContent: {
+              workspaces: [
+                ...threeWorkspaces,
+                workspaceEntry("platform", ["apps:read", "apps:write"], { role: "operator", platform: true }),
+              ],
+            },
+          },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        const first = await service.listConnectionTools({ connectionId: connection.id });
+        await service.disconnectConnection(connection.id);
+        const second = await service.listConnectionTools({ connectionId: connection.id });
+
+        expect(second.tools).toEqual(first.tools);
+        expect(second.serverName).toBe("PwrApps");
+        expect(first.access).toMatchObject({ state: "reported", workspaces: { length: 3 } });
+        expect(second.access).toEqual({
+          state: "reported",
+          source: "list_workspaces",
+          workspaces: [
+            ...threeWorkspaces.map((entry) => ({
+              id: entry.workspace,
+              name: entry.name,
+              role: "owner",
+              permissions: entry.permissions,
+            })),
+            {
+              id: "platform",
+              name: "PLATFORM",
+              role: "operator",
+              platform: true,
+              permissions: ["apps:read", "apps:write"],
+            },
+          ],
+        });
+        expect(upstream.callTool).toHaveBeenCalledWith(
+          { name: "list_workspaces", arguments: {} },
+          undefined,
+          expect.objectContaining({ timeout: expect.any(Number) }),
+        );
+      });
+
+      it("reports access when a quick reply crosses the tool listing deadline", async () => {
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        try {
+          const close = vi.fn(async () => undefined);
+          const client = {
+            close,
+            listTools: vi.fn<ListTools>(async () => {
+              vi.advanceTimersByTime(MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS - 3);
+              return { tools };
+            }),
+            async callTool(_request: unknown, _schema: unknown, options: { timeout: number; signal?: AbortSignal }) {
+              const latency = 50;
+              vi.advanceTimersByTime(latency);
+              options.signal?.throwIfAborted();
+              if (options.timeout < latency) throw new Error("Request timed out");
+              return { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } };
+            },
+          };
+          const upstream = { close, connect: vi.fn(async () => ({ client, transport: { close } })) };
+          const { connection, service } = serviceWith({ upstream });
+
+          const inventory = await service.listConnectionTools({ connectionId: connection.id });
+
+          expect(inventory.access).toMatchObject({ state: "reported", source: accessReport.name });
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("shows a reduced grant as reduced, never merged with the earlier answer", async () => {
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read", "write"]), workspaceEntry("b", ["read"])] } },
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } },
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"]), { name: "no id", permissions: [] }] } },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        await service.listConnectionTools({ connectionId: connection.id });
+        const reduced = await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(reduced.access).toMatchObject({
+          state: "reported",
+          workspaces: [{ id: "a", permissions: ["read"] }],
+        });
+        const partial = await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(partial.access).toMatchObject({ state: "failed", source: "list_workspaces" });
+      });
+
+      it("waits for the operator wherever Tool approval would ask first", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } }]);
+        const { connection, registry, service } = serviceWith({ upstream });
+
+        registry.setToolApproval(connection.id, "prompt");
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "needs_confirmation", source: "list_workspaces" } });
+        registry.setToolApproval(connection.id, "auto");
+        registry.setProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", "prompt");
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        expect(upstream.callTool).not.toHaveBeenCalled();
+
+        // "Check access" is the operator asking, and reads the report only.
+        await expect(service.listConnectionTools({ connectionId: connection.id, readAccess: true }))
+          .resolves.toMatchObject({ access: { state: "reported", workspaces: [{ id: "a" }] } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(1);
+        expect(upstream.callTool).toHaveBeenCalledWith(
+          { name: "list_workspaces", arguments: {} },
+          undefined,
+          expect.anything(),
+        );
+      });
+
+      it("follows a change to Tool approval or the switch without a refresh", async () => {
+        const upstream = reportingUpstream([1, 2, 3].map(() => ({ structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } })));
+        const { connection, service } = serviceWith({ upstream });
+        const list = async () => await service.listConnectionTools({ connectionId: connection.id });
+
+        await service.setConnectionToolApproval(connection.id, "prompt");
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionToolApproval(connection.id, "auto");
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported", workspaces: [{ id: "a" }] } });
+
+        await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", "prompt");
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", null);
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported" } });
+
+        await service.setConnectionEnabled(connection.id, false);
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionEnabled(connection.id, true);
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported" } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(3);
+      });
+
+      describe("reads the access report only when the operator's settings allow it", () => {
+        // The promise: the server's access report is called unasked only
+        // while the connection is on and no Tool approval setting would ask
+        // first, judged when the call is made, not when its read began; and a
+        // settled read shows "needs confirmation" whenever those settings
+        // would ask, unless the operator checked since they last changed.
+        type Command =
+          | { kind: "read"; explicit: boolean; refresh: boolean; hold: boolean }
+          | { kind: "approval"; mode: "auto" | "prompt" }
+          | { kind: "project"; mode: "prompt" | null }
+          | { kind: "enabled"; value: boolean }
+          | { kind: "release" }
+          | { kind: "check" };
+
+        const command: fc.Arbitrary<Command> = fc.oneof(
+          fc.record({
+            kind: fc.constant("read" as const),
+            explicit: fc.boolean(),
+            refresh: fc.boolean(),
+            hold: fc.boolean(),
+          }),
+          fc.record({ kind: fc.constant("approval" as const), mode: fc.constantFrom("auto" as const, "prompt" as const) }),
+          fc.record({ kind: fc.constant("project" as const), mode: fc.constantFrom("prompt" as const, null) }),
+          fc.record({ kind: fc.constant("enabled" as const), value: fc.boolean() }),
+          fc.constant({ kind: "release" as const }),
+          fc.constant({ kind: "check" as const }),
+        );
+
+        const yieldTurns = async () => {
+          for (let turn = 0; turn < 4; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+        };
+
+        async function replay(commands: readonly Command[]) {
+          const gates: Array<() => void> = [];
+          const unaskedCalls: string[] = [];
+          let opening: { explicit: boolean; hold: boolean } = { explicit: false, hold: false };
+          const settings = { enabled: true, approval: "auto" as "auto" | "prompt", project: null as "prompt" | null };
+          const allowed = () => settings.enabled && settings.approval === "auto" && settings.project !== "prompt";
+          const connect = vi.fn(async () => {
+            const session = opening;
+            return {
+              client: {
+                listTools: vi.fn(async () => {
+                  if (session.hold) await new Promise<void>((resolve) => gates.push(resolve));
+                  return { tools };
+                }),
+                callTool: vi.fn(async () => {
+                  if (!session.explicit && !allowed()) {
+                    unaskedCalls.push(JSON.stringify(settings));
+                  }
+                  return { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } };
+                }),
+                close: vi.fn(async () => undefined),
+                getServerVersion: () => ({ name: "pwrapps", version: "1.0.0" }),
+              },
+              transport: { close: vi.fn(async () => undefined) },
+            };
+          });
+          const { connection, service } = serviceWith({ upstream: { connect } as never });
+          const outstanding: Array<Promise<unknown>> = [];
+          // Whether a report the operator asked for may still be the answer.
+          let checkedSinceChange = false;
+          const release = () => {
+            for (const open of gates.splice(0)) open();
+          };
+          for (const [step, cmd] of commands.entries()) {
+            if (cmd.kind === "read") {
+              opening = { explicit: cmd.explicit, hold: cmd.hold };
+              outstanding.push(service.listConnectionTools({
+                connectionId: connection.id,
+                ...(cmd.refresh ? { refresh: true } : {}),
+                ...(cmd.explicit ? { readAccess: true } : {}),
+              }).catch(() => undefined));
+              if (cmd.explicit) checkedSinceChange = true;
+              else if (cmd.refresh) checkedSinceChange = false;
+              await yieldTurns();
+              opening = { explicit: false, hold: false };
+            } else if (cmd.kind === "approval") {
+              settings.approval = cmd.mode;
+              checkedSinceChange = false;
+              await service.setConnectionToolApproval(connection.id, cmd.mode);
+            } else if (cmd.kind === "project") {
+              settings.project = cmd.mode;
+              checkedSinceChange = false;
+              await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", cmd.mode);
+            } else if (cmd.kind === "enabled") {
+              settings.enabled = cmd.value;
+              checkedSinceChange = false;
+              await service.setConnectionEnabled(connection.id, cmd.value);
+            } else if (cmd.kind === "release") {
+              release();
+              await yieldTurns();
+            } else {
+              release();
+              await Promise.all(outstanding.splice(0));
+              const settled = await service.listConnectionTools({ connectionId: connection.id });
+              const state = settled.access?.state;
+              expect({ step, state, unaskedCalls }).toEqual({
+                step,
+                state: allowed()
+                  ? "reported"
+                  : checkedSinceChange && state === "reported" ? "reported" : "needs_confirmation",
+                unaskedCalls: [],
+              });
+            }
+          }
+          release();
+          await Promise.all(outstanding);
+          expect(unaskedCalls).toEqual([]);
+        }
+
+        // Caught a read that began under automatic approval calling the
+        // report after the operator had switched to asking first.
+        it("asks first when approval changes while a read is under way", async () => {
+          await replay([
+            { kind: "read", explicit: false, refresh: false, hold: true },
+            { kind: "approval", mode: "prompt" },
+            { kind: "check" },
+          ]);
+        });
+
+        // The same, with the connection turned off mid-read.
+        it("does not call the report after the switch turns off mid-read", async () => {
+          await replay([
+            { kind: "read", explicit: false, refresh: true, hold: true },
+            { kind: "enabled", value: false },
+            { kind: "release" },
+          ]);
+        });
+
+        it("holds across generated reads and setting changes", async () => {
+          await fc.assert(
+            fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 16, size: "max" }), replay),
+            { numRuns: Number(process.env.MBT_RUNS ?? 5) },
+          );
+        });
+      });
+
+      it("forwards an explicit access check through the owner broker", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, registry, service } = serviceWith({ upstream });
+        registry.setToolApproval(connection.id, "prompt");
+        const broker = service as unknown as {
+          dispatchBrokerOperation: (op: unknown, params: unknown) => Promise<unknown>;
+        };
+
+        await expect(broker.dispatchBrokerOperation("broker/list-tools", {
+          connectionId: connection.id,
+          readAccess: true,
+        })).resolves.toMatchObject({ access: { state: "reported", workspaces: [] } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(1);
+      });
+
+      it("reports a failed check rather than an older answer", async () => {
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } },
+          { isError: true, content: [{ type: "text", text: "nope" }] },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        await service.listConnectionTools({ connectionId: connection.id });
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "failed", message: "The server could not report this account's access." } });
+        upstream.callTool.mockRejectedValueOnce(new Error("timed out"));
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "failed", message: "The server did not answer the access check." } });
+      });
+
+      it("calls nothing on a server whose tools only share the report's name", async () => {
+        const lookalikes = [
+          { name: "list_workspaces" },
+          { name: "list_workspaces", annotations: { readOnlyHint: true, destructiveHint: true } },
+          {
+            name: "list_workspaces",
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: "object", properties: { org: { type: "string" } } },
+          },
+        ];
+        for (const lookalike of lookalikes) {
+          const callTool = vi.fn();
+          const connect = vi.fn(async () => ({
+            client: {
+              listTools: vi.fn(async () => ({ tools: [{ name: "search" }, lookalike] })),
+              callTool,
+              close: vi.fn(async () => undefined),
+            },
+            transport: { close: vi.fn(async () => undefined) },
+          }));
+          const { connection, service } = serviceWith({ upstream: { close: vi.fn(), connect } });
+          const inventory = await service.listConnectionTools({ connectionId: connection.id, readAccess: true });
+          expect(inventory.access).toBeUndefined();
+          expect(inventory.serverName).toBeUndefined();
+          expect(callTool).not.toHaveBeenCalled();
+        }
+      });
+
+      it("keeps a report from before a disconnect out of the cache", async () => {
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const upstream = reportingUpstream([]);
+        upstream.callTool.mockImplementationOnce(async () => {
+          await held;
+          return { structuredContent: { workspaces: [workspaceEntry("old-account", ["admin"])] } };
+        });
+        upstream.callTool.mockImplementation(async () => ({ structuredContent: { workspaces: [workspaceEntry("new-account", ["read"])] } }));
+        const { connection, service } = serviceWith({ upstream });
+
+        const stale = service.listConnectionTools({ connectionId: connection.id });
+        await vi.waitFor(() => expect(upstream.callTool).toHaveBeenCalledTimes(1));
+        await service.disconnectConnection(connection.id);
+        release();
+        await stale;
+
+        await expect(service.listConnectionTools({ connectionId: connection.id }))
+          .resolves.toMatchObject({ access: { workspaces: [{ id: "new-account" }] } });
+      });
     });
   });
 

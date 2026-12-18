@@ -1,4 +1,5 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
 import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
 import {
@@ -23,6 +24,7 @@ import { setProviderConcurrencyStatusResolver } from "../settings/provider-autom
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import { getTurnRoutingStorage } from "../storage/turn-routing-storage";
+import { buildLaunchpadOptions } from "./thread-model-options";
 import { resolveRoutedKey, TurnRoutingService } from "../turn-routing";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
 import { TurnEventObservers, type TurnEventObserver } from "./turn-event-observer";
@@ -243,7 +245,7 @@ const registryModulesByRegistry = new WeakMap<DesktopBackendRegistry, RegistryMo
  * instead of placing the thread in `Held` state.
  */
 export function isRetryableQueuedSteerError(error: unknown): boolean {
-  if (error instanceof GrokTurnTargetChanged) return true;
+  if (error instanceof GrokTurnTargetChanged || error instanceof CompactTurnSteerDeferred) return true;
   const message = error instanceof Error ? error.message : String(error);
   return /no active turn|expected active turn id/i.test(message)
     || /\bturn (?:finished|was cancelled) before steering was accepted\b/i.test(message)
@@ -1505,6 +1507,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               threadTodoHandler: ports.threadTodoHandler,
               fileOutlineTool: ports.fileOutlineTool,
               terminalOutputHandler: ports.terminalOutputHandler,
+              embeddingAgentTool: ports.embeddingAgentTool,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               factoryHandler: ports.factoryHandler,
               researchHandler: context.backend === "codex" ? ports.advertisedResearchHandler : ports.mcpResearchHandler,
@@ -1552,9 +1555,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               ],
             })
           : undefined);
-  const storage = settingsService && getTurnRoutingStorage();
+  // Selector rules belong to the profile owner, even when the provider is
+  // a replay client. Injected clients without an owner stay storage-free.
+  const storage = settingsService || ownerAdmission ? getTurnRoutingStorage() : undefined;
   const routing = options?.turnRouting ?? (storage ? new TurnRoutingService(storage, settingsService,
-    (backend) => ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
+    async (backend, discoveredOnly) => backend === "codex" && discoveredOnly
+      ? buildLaunchpadOptions(backend, await ports.readCodexDefaultModelsOnce("thread-start-defaults"), { allowFallbackModels: false })
+      : ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
   const routingTools: RegistryDependencies["routingTools"] = routing && {
     service: routing,
     access: async (caller) => {
@@ -1564,6 +1571,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   };
   const claudeBackend = new ClaudeBackend({
+    onCompactionReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "claude", threadId }),
     routedKeyRevision: (id) => {
       const key = routing?.vault?.readApiKeyRecords().find((record) => record.id === id);
       return key && `${key.updatedAt}:${key.valueSha256Prefix}`;
@@ -2160,6 +2168,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             expectedTurnId: active.turnId,
             requestId: delivery.id,
             input: delivery.input,
+            ...(delivery.backend === "claude" && delivery.interruptTurnId === active.turnId
+              ? { delivery: "now" as const } : {}),
           }, delivery.messageOrigin);
           return { backend: result.backend, threadId: result.threadId, turnId: result.turnId };
         } catch (error) {

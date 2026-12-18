@@ -35,8 +35,8 @@ it.each([
     threads[0] = { ...root(0), linkedDirectories: [{ ...projectLink(0), path }] };
   }
   if (mode === "off-page secondary") {
-    threads.push({ ...root(1), id: "visible", parentThreadId: "1", updatedAt: 3 },
-      { ...root(1), id: "off-page", parentThreadId: "1", updatedAt: 1,
+    threads.push({ ...root(1), id: "visible", parentThreadId: "1", createdAt: 3, updatedAt: 3 },
+      { ...root(1), id: "off-page", parentThreadId: "1", createdAt: 1, updatedAt: 1,
         linkedDirectories: [projectLink(1), projectLink(0)] });
   }
   const directories = buildDirectorySummaries({ threads });

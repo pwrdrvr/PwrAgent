@@ -1,3 +1,5 @@
+import { resolveEmbeddingSettings } from "../embeddings/embedding-config";
+import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import {
   BOUNDED_COMMAND_HELPER_MODES,
   TOKEN_MISER_GATE_PROVIDERS,
@@ -170,7 +172,9 @@ import type {
   DesktopUpdateSelectionSource,
   DesktopUpdateTrain,
   DesktopWorktreeStorageLocation,
+  MergeConflictWorkflowSettings,
 } from "@pwragent/shared/contracts/settings";
+import { mergeConflictWorkflowEdits, readMergeConflictWorkflow } from "./merge-conflict-config";
 import type { DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
 import type { DesktopHelperModelChoice, DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
@@ -406,6 +410,7 @@ export type DesktopSettingsConfig = {
     allowFilePullOutsideThreadDirectories?: boolean;
     filePushDirectory?: string;
     remoteProjectRoots?: string[];
+    nativeThreadManagePeers?: string[];
     remoteProjectManagerIds?: string[];
     publicUrl?: string;
     gatewayUrl?: string;
@@ -520,6 +525,7 @@ export type DesktopSettingsConfig = {
     providerAutomationPolicies?: ProviderAutomationPolicyTable;
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
+    embeddings?: EmbeddingSettings;
     audioTranscriptionEnabled?: boolean;
     audioTranscriptionProvider?: DesktopAudioTranscriptionProvider;
     audioTranscriptionApiKeyId?: string;
@@ -601,6 +607,7 @@ export type DesktopSettingsConfig = {
     prAutoDispatchAllowed?: boolean;
     defaultPrAutoDispatchEnabled?: boolean;
     watchMergeBuilds?: boolean;
+    mergeConflictWorkflow?: MergeConflictWorkflowSettings;
     prAutoDispatchBudgetCapacity?: number;
     prAutoDispatchBudgetRefillPerMinute?: number;
     pausePrAutoDispatchWhenBudgetEmpty?: boolean;
@@ -786,6 +793,8 @@ export function acpAgentEnabledFor(
   return agents?.[registryId]?.enabled !== false;
 }
 
+export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined };
+
 /**
  * Apply a settings patch to the on-disk config by editing only the keys named
  * in the patch. Sections, comments, blank lines, and unknown keys outside the
@@ -795,12 +804,22 @@ export function acpAgentEnabledFor(
 export function applyDesktopSettingsPatch(
   configPath: string,
   patch: DesktopSettingsConfigPatch,
-  options?: { omitUnacknowledgedProviderEnables?: boolean; appVersion?: string },
+  options?: {
+    omitUnacknowledgedProviderEnables?: boolean;
+    appVersion?: string;
+    guard?: DesktopConfigWriteGuard;
+  },
 ): DesktopSettingsPatchWriteResult {
   const source = fs.existsSync(configPath)
     ? fs.readFileSync(configPath, "utf8")
     : "";
   const tables = parseTomlTables(source, configPath, { retainUnsupportedValuePaths: RETAIN_UNSUPPORTED_CONFIG_VALUES });
+  // The watcher can lag another instance. Compare the same saved table
+  // that supplies the edits, preserving unrelated changes during startup.
+  if (options?.guard && JSON.stringify(readEmbeddingsTable(tables["models.embeddings"]))
+    !== JSON.stringify(options.guard.expectedEmbeddings)) {
+    throw new Error("The saved embedding selection changed during setup.");
+  }
   const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion);
   if (edits.length === 0) {
     return { changed: false, text: source };
@@ -837,6 +856,15 @@ export function applyDesktopSettingsPatch(
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   const temporaryPath = `${configPath}.${process.pid}.tmp`;
   fs.writeFileSync(temporaryPath, next, "utf8");
+  if (options?.guard) {
+    // Avoid publishing a stale patch if another instance saved while we
+    // prepared the temporary file. Leave its new contents intact.
+    const latest = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
+    if (latest !== source) {
+      fs.rmSync(temporaryPath, { force: true });
+      throw new Error("Settings changed during embedding setup.");
+    }
+  }
   fs.renameSync(temporaryPath, configPath);
   return { changed: true, text: next };
 }
@@ -2607,6 +2635,7 @@ export function desktopSettingsPatchToEdits(
       ...(rule.idleCacheTtlMinutes !== undefined ? { idle_cache_ttl_minutes: rule.idleCacheTtlMinutes } : {}),
       ...(rule.idleLeadMinutes !== undefined ? { idle_lead_minutes: rule.idleLeadMinutes } : {}),
       ...(rule.idleMinTokens !== undefined ? { idle_min_tokens: rule.idleMinTokens } : {}),
+      ...(rule.preSleepMinTokens !== undefined ? { pre_sleep_min_tokens: rule.preSleepMinTokens } : {}),
     }));
     edits.push(entries.length
       ? { op: "setTableArray", path: ["models", "auto_compaction"], value: entries }
@@ -2679,6 +2708,9 @@ export function desktopSettingsPatchToEdits(
       ["git", "default_pr_auto_dispatch_enabled"],
       patch.git.defaultPrAutoDispatchEnabled,
     );
+  }
+  if (patch.git?.mergeConflictWorkflow !== undefined) {
+    edits.push(...mergeConflictWorkflowEdits(patch.git.mergeConflictWorkflow));
   }
   if (patch.git?.watchMergeBuilds !== undefined) {
     set(["git", "watch_merge_builds"], patch.git.watchMergeBuilds);
@@ -2839,7 +2871,16 @@ function worktreeFolderEdits(
   return edits;
 }
 
-const RETAIN_UNSUPPORTED_CONFIG_VALUES = ["messaging.telegram.connections", "git.github_enterprise_hosts"];
+const RETAIN_UNSUPPORTED_CONFIG_VALUES = [
+  "messaging.telegram.connections",
+  "git.github_enterprise_hosts",
+  // Even an unsupported literal (e.g. nan) must disable an invalid cap rather than restore a default.
+  "git.merge_conflict_workflow.thresholds.max_cost_usd",
+  "git.merge_conflict_workflow.thresholds.max_fix_iterations",
+  "git.merge_conflict_workflow.thresholds.low_risk_max_files",
+  "git.merge_conflict_workflow.thresholds.low_risk_max_conflict_lines",
+  "git.merge_conflict_workflow.thresholds.high_risk_path_patterns",
+];
 
 export function parseDesktopSettingsToml(
   contents: string,
@@ -2887,6 +2928,7 @@ function normalizeDesktopConfig(
   const codexAppServerRecycle = tables["models.codex.app_server_recycle"];
   const decision = tables["models.decision"];
   const openaiDecisions = tables["models.openai_decisions"];
+  const embeddings = readEmbeddingsTable(tables["models.embeddings"]);
   const acpAgentsAntigravity = tables["acp_agents.antigravity"];
   const acpAgentsAntigravityAttestation = readAntigravityApiBillingAttestation(
     tables["acp_agents.antigravity.api_billing_attestation"],
@@ -3255,6 +3297,7 @@ function normalizeDesktopConfig(
       allowFilePullOutsideThreadDirectories: readBoolean(federation?.allow_file_pull_outside_thread_directories),
       filePushDirectory: readString(federation?.file_push_directory),
       remoteProjectRoots: readStringArray(federation?.remote_project_roots),
+      nativeThreadManagePeers: readStringArray(federation?.native_thread_manage_peers),
       remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
       gatewayUrl: readString(federation?.gateway_url),
@@ -3467,6 +3510,7 @@ function normalizeDesktopConfig(
         localApiKeyId: readString(decision?.local_api_key_id),
         jevApiKeyId: readString(decision?.jev_api_key_id),
       }),
+      ...(embeddings ? { embeddings } : {}),
       openaiDecisions: normalizeOpenAIDecisionsSettings({
         enabled: readBoolean(openaiDecisions?.enabled),
         organizationId: readString(openaiDecisions?.organization_id),
@@ -3560,6 +3604,7 @@ function normalizeDesktopConfig(
       defaultPrAutoDispatchEnabled: readBoolean(
         git?.default_pr_auto_dispatch_enabled,
       ),
+      mergeConflictWorkflow: readMergeConflictWorkflow(tables),
       watchMergeBuilds: readBoolean(git?.watch_merge_builds),
       prAutoDispatchBudgetCapacity: readNumber(
         git?.pr_auto_dispatch_budget_capacity,
@@ -4105,6 +4150,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const usageAccountNames = config.models?.usageAccountNames;
   const decisionModels = config.models?.decisionModels;
   const openaiDecisions = config.models?.openaiDecisions;
+  const embeddings = config.models?.embeddings;
   const audioTranscriptionEnabled = config.models?.audioTranscriptionEnabled;
   const audioTranscriptionProvider = config.models?.audioTranscriptionProvider;
   const audioTranscriptionApiKeyId = config.models?.audioTranscriptionApiKeyId;
@@ -4135,6 +4181,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || (usageAccountNames && Object.keys(usageAccountNames).length > 0)
     || decisionModels
     || openaiDecisions
+    || embeddings
     || audioTranscriptionEnabled !== undefined
     || audioTranscriptionProvider !== undefined
     || audioTranscriptionApiKeyId !== undefined
@@ -4151,6 +4198,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(hasProviderAutomationPolicies ? { providerAutomationPolicies } : {}),
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
+      ...(embeddings ? { embeddings } : {}),
       ...(audioTranscriptionEnabled !== undefined ? { audioTranscriptionEnabled } : {}),
       ...(audioTranscriptionProvider !== undefined ? { audioTranscriptionProvider } : {}),
       ...(audioTranscriptionApiKeyId !== undefined ? { audioTranscriptionApiKeyId } : {}),
@@ -4942,6 +4990,27 @@ function appendDecisionAndOpenAIModelPatchEdits(
       else edits.push({ op: "set", path: ["models", "decision", key], value });
     }
   }
+  if (modelsPatch.embeddings !== undefined) {
+    const input = modelsPatch.embeddings;
+    const normalized = resolveEmbeddingSettings(input);
+    if (!normalized && input?.provider !== "off") throw new Error("Invalid embedding provider settings.");
+    const keys: [string, TomlEditScalar | undefined][] = [
+      ["provider", normalized?.provider ?? "off"],
+      ["managed_local", normalized?.managedLocal],
+      ["model", normalized?.managedLocal ? undefined : normalized?.model],
+      ["dimensions", normalized && !normalized.managedLocal ? input.dimensions : undefined],
+      ["endpoint", !normalized?.managedLocal && (normalized?.provider === "local" || normalized?.provider === "custom") ? normalized.endpoint : undefined],
+      ["api_key_id", normalized?.apiKeyId],
+      ["query_prefix", normalized?.managedLocal ? undefined : normalized?.queryPrefix],
+      ["document_prefix", normalized?.managedLocal ? undefined : normalized?.documentPrefix],
+      ["config_version", normalized?.managedLocal ? undefined : normalized?.configVersion],
+      ["mcp_access", normalized?.mcpAccess],
+    ];
+    for (const [key, value] of keys) {
+      if (value === undefined) edits.push({ op: "delete", path: ["models", "embeddings", key] });
+      else edits.push({ op: "set", path: ["models", "embeddings", key], value });
+    }
+  }
   if (modelsPatch.openaiDecisions !== undefined) {
     // `[models.openai_decisions]`: new keys with no legacy shape. Dashboard
     // ids and optional named key id only; raw API keys live in the secret store.
@@ -5262,6 +5331,31 @@ function readClaudeModelSettings(
 
 function readBoolean(value: TomlScalar | undefined): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
+}
+
+function readEmbeddingsTable(table?: Record<string, TomlScalar>): EmbeddingSettings | undefined {
+  const provider = table?.provider;
+  if (provider === "off") return { provider };
+  if (provider !== "openai" && provider !== "openrouter" && provider !== "custom" && provider !== "local") {
+    return undefined;
+  }
+  const access = table?.mcp_access;
+  if (provider === "local" && table?.managed_local === true) {
+    return { provider, managedLocal: true, mcpAccess: access === "local" ? "local" : "off" };
+  }
+  const dimensions = readNumber(table?.dimensions);
+  const resolved = resolveEmbeddingSettings({
+    provider,
+    model: readString(table?.model),
+    dimensions,
+    endpoint: readString(table?.endpoint),
+    apiKeyId: readString(table?.api_key_id),
+    configVersion: readString(table?.config_version),
+    queryPrefix: typeof table?.query_prefix === "string" ? table.query_prefix : undefined,
+    documentPrefix: typeof table?.document_prefix === "string" ? table.document_prefix : undefined,
+    mcpAccess: access === "local" || access === "openai" ? access : "off",
+  });
+  return resolved ? { ...resolved, dimensions } : undefined;
 }
 
 function readString(value: TomlScalar | undefined): string | undefined {
@@ -6031,6 +6125,7 @@ function readAutoCompactionRules(
       idleCacheTtlMinutes: item.idle_cache_ttl_minutes,
       idleLeadMinutes: item.idle_lead_minutes,
       idleMinTokens: item.idle_min_tokens,
+      preSleepMinTokens: item.pre_sleep_min_tokens,
     }];
   }));
   return rules.length > 0 ? rules : undefined;

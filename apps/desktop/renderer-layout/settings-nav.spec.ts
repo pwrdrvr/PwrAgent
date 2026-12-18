@@ -425,6 +425,22 @@ test("the field shows a focus ring when Tab reaches it", async ({ page }) => {
   expect(ring.width).toBeGreaterThanOrEqual(2);
 });
 
+for (const [query, label] of [
+  ["Account ID", "Cloudflare account ID"],
+  ["Zone ID", "Cloudflare zone ID"],
+  ["API token", "Cloudflare setup API token"],
+  ["Public hostname", "Cloudflare public hostname"],
+] as const) {
+  test(`search reveals Connect ${query} through Advanced disclosures`, async ({ page }) => {
+    const field = await openSearch(page, { pane: "federation" });
+    await field.fill(query);
+    await page.getByRole("option").filter({ hasText: "PwrAgent Connect" }).filter({ hasText: query }).first().click();
+    const control = page.getByLabel(label, { exact: true });
+    await expect(control).toBeFocused();
+    await expect(control).toBeInViewport();
+  });
+}
+
 test("a result opens its page and reveals the setting below its card's pinned header", async ({ page }) => {
   const field = await openSearch(page, { pane: "about" });
   await field.fill("confirm quit");

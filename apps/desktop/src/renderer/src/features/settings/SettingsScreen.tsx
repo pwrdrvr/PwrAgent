@@ -258,6 +258,7 @@ export function SettingsScreen(props: {
   pendingGuidedSetup?: { id: number; request: GuidedSetupRequest };
   onPendingGuidedSetupConsumed?: () => void;
   onClose?: () => void;
+  onOpenWorkflows?: () => void;
   onOpenThread?: (target: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -1132,6 +1133,7 @@ export function SettingsScreen(props: {
                     desktopApi={props.desktopApi}
                     onForgeStatusChange={reportForgeStatus}
                     onOpenRoute={openRoute}
+                    onOpenWorkflows={props.onOpenWorkflows}
                     onOpenThread={props.onOpenThread}
                     onShowNotice={props.onShowNotice}
                     onThreadArchived={props.onThreadArchived}
@@ -1188,6 +1190,7 @@ function SettingsSectionBody(props: {
     status: GhStatus | undefined,
   ) => void;
   onOpenRoute: (section: SettingsSection, sub?: string) => void;
+  onOpenWorkflows?: () => void;
   onOpenThread?: (target: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -1798,6 +1801,7 @@ function SettingsSectionBody(props: {
   if (props.section === "git") {
     return (
       <GitSettings
+        onOpenWorkflows={props.onOpenWorkflows}
         acpAgents={props.acpAgents}
         backends={props.cachedBackends}
         desktopApi={props.desktopApi}
@@ -2048,6 +2052,9 @@ function SettingsSectionBody(props: {
         return await props.settings.writeConfig({
           models: { openaiDecisions },
         });
+      }}
+      onSaveEmbeddings={async (embeddings, onError) => {
+        return await props.settings.writeConfig({ models: { embeddings } }, onError);
       }}
       onAudioTranscriptionEnabledChange={async (audioTranscriptionEnabled) => {
         return await props.settings.writeConfig({

@@ -21,7 +21,7 @@ async function replay(steps: Step[], tcp: boolean) {
   const setup: Promise<boolean>[] = [];
   const leg = (peer: string, signal: AbortSignal) => ({
     peer, signal, features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 192n, streamSignal: () => signal,
-    send() {}, allocateRpcId: () => ++serial,
+    send() {}, discardQueuedRealtime() {}, retireRelayStream() {}, allocateRpcId: () => ++serial,
     request(value: number, _method: string, _ms: number, _params: unknown, aborted: AbortSignal) {
       rpc = value;
       outstanding.add(value);

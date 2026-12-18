@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MessagingCredentialValidationResult } from "@pwragent/messaging-interface";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { SettingsCredentialTestResult } from "@pwragent/shared/contracts/settings";
 import { CredentialTester } from "../credential-tester/credential-tester";
 import type { CredentialValidationRequest } from "../messaging/messaging-runtime";
 
@@ -68,6 +69,17 @@ function buildTester(options: TesterOptions = {}) {
 }
 
 describe("CredentialTester", () => {
+  it("keeps the latest embedding probe when the previous configuration finishes later", async () => {
+    const { tester } = buildTester();
+    const previous = Promise.withResolvers<SettingsCredentialTestResult>();
+    const base = { kind: "embeddings", status: "ok", durationMs: 1 } as const;
+    const oldTest = tester.test("embeddings", () => previous.promise);
+    const current = await tester.test("embeddings", async () => ({ ...base, configurationId: "current", testedAt: 1 }));
+    previous.resolve({ ...base, configurationId: "previous", testedAt: 2 });
+    await oldTest;
+    expect(tester.lastResult("embeddings")).toEqual(current);
+  });
+
   describe("telegram", () => {
     it("dispatches to the messaging runtime and lifts the result", async () => {
       // Telegram probes are NOT raw fetch — the tester calls

@@ -138,6 +138,49 @@ export async function inspectPdfDocument(params: {
   }
 }
 
+/** Read the text layer only. Never render a page or follow links in the document. */
+export async function* pdfTextPages(data: Uint8Array, maxPages: number, maxChars: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const task = await loadPdfDocument(data);
+  const abort = () => { void task.destroy().catch(() => {}); };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const document = await task.promise;
+    if (document.numPages > maxPages) throw new Error("PDF page limit exceeded.");
+    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+      signal.throwIfAborted();
+      const page = await document.getPage(pageNumber);
+      try {
+        const parts: string[] = [];
+        const reader = page.streamTextContent().getReader();
+        try {
+          while (true) {
+            signal.throwIfAborted();
+            const { done, value } = await reader.read();
+            if (done) break;
+            for (const item of value.items) {
+              const text = readPdfTextItem(item);
+              if (!text) continue;
+              maxChars -= text.length + 1;
+              if (maxChars < 0) throw new Error("PDF text limit exceeded.");
+              parts.push(text);
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+        yield { page: pageNumber, text: parts.join(" ") };
+      } finally {
+        page.cleanup();
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", abort);
+    await task.destroy();
+  }
+}
+
 export async function searchPdfText(params: {
   data: Uint8Array;
   pageEnd?: number;

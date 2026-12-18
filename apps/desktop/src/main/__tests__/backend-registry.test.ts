@@ -13340,6 +13340,7 @@ command = "pnpm dev"
       parts: [{ type: "text", text: "Reply ONLY with PINEAPPLE" }],
       content: [{ type: "text", text: "Reply ONLY with PINEAPPLE" }],
       interjectionId: "agy-steer-1",
+      rejectIfCompacting: true,
     });
 
     await registry.close();

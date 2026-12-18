@@ -45,11 +45,11 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
    [Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
    is required for development builds.
 2. Run the desktop from this branch on the computer that owns your threads.
-   Under **Settings → Federation → Cloudflare Access**, use an online gateway
+   Under **Settings → Federation → PwrAgent Connect**, use an online gateway
    set up on this profile with **Sign in with an identity**. First-time users
-   can jump there from **PwrAgent Connect → Set up Cloudflare Access**.
+   can choose **Set up PwrAgent Connect** and follow the guide.
    Keep Managed OAuth and the 127.0.0.1 callback enabled. The Access application
-   must cover the whole hostname including `/v3/fed/lite`. Keep the gateway's
+   must cover the whole hostname including `/v3/fed/ws`. Keep the gateway's
    validation service token active. The phone receives no service token.
 3. In **PwrAgent Connect**, choose **Use protected gateway**. Once **Online**,
    choose **Pair iPhone**. Scan the QR with Camera or paste the link in the app.
@@ -60,7 +60,7 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
 4. Choose **Allow reading** or **Allow reading and sending** on the computer.
    Sending can start agent work with the existing thread's permissions and
    incur provider charges. Browse local threads, open one, load earlier messages
-   and send plain text. Reopen the app and pick the saved computer to reconnect.
+   and send plain text. The dashboard reconnects saved computers when reopened.
    Pair each additional computer independently.
 5. **Revoke** on the computer removes one phone's grant and closes its session.
    Already accepted work can continue. **Forget** on the phone clears its key,
@@ -83,14 +83,25 @@ forget the old entry and pair again.
 
 ## What the phone can do
 
-The list covers local threads only. The active screen refreshes on owner
+Attention combines local inventories from paired owners. The owner supplies
+Attention membership, request kind, unread and pinned flags, and a bounded
+summary of up to eight attached reviews per thread. The phone never follows
+a federated copy. The thread key includes the pinned computer, backend and
+thread ID. Older computers still show their basic thread list. Filters and
+Reviews cover loaded pages only. Load more from any owner at the end of
+the list. Star a thread to include it in the phone’s Watched filter.
+
+The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
 workspace transfers, new threads, steering, approvals and remote routing.
-A phone can save 32 computers and view one at a time. Each owner allows up
-to 16 devices.
+A phone can save 32 computers. The dashboard starts up to four initial
+connections at once. Each owner allows up to 16 devices. Opening a thread
+closes dashboard sessions and subscribes to just the selected computer.
+Disconnect clears that owner’s rows because a lost session can also mean
+the owner revoked access. A failed page on a connected session shows Stale.
 
 An approved sender can submit one pending text reply per computer, up to
 16 KiB. The phone stores an ID and pending reply in the device Keychain before
@@ -101,7 +112,8 @@ delivery**. The phone checks the original receipt after reconnect and never
 resubmits automatically. **Resolve** lets you copy the original text or restore
 it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
-Unsubmitted drafts stay in memory on the phone.
+Unsubmitted drafts and watches stay in a separate per-computer entry in
+the unlocked-device-only Keychain. Forgetting the computer clears them.
 
 ## Security and protocol
 
@@ -113,7 +125,9 @@ Unsubmitted drafts stay in memory on the phone.
   bearer on the WebSocket upgrade. WebKit never receives the tokens.
 * The gateway requires the configured hostname, a loopback connection from
   cloudflared and a signed Access assertion for its team and application
-  audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/lite`. An identity
+  audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/ws`. The phone sends
+  `X-PwrAgent-Device: 1` to select the separate device pins on that shared
+  endpoint. Keep this header intact through the proxy. An identity
   admitted by Access can reach this route. It still needs owner approval to
   read or send. The encrypted phone registration contains the owner ID,
   private key, gateway identity and per-device keys and grants.
@@ -183,8 +197,8 @@ pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
 The disposable simulator uses an isolated CA and a local TLS fixture in
 place of Cloudflare and the browser tap. It checks anonymous HTTP and
 upgrade rejection with zero origin requests, a denied bearer, reauthentication,
-PKCE, the loopback callback and token rotation. The app pairs with the PWF3
-owner, reads an automated message, recovers a refused submission, taps Send
+PKCE, the loopback callback and token rotation. The app pairs with two PWF3
+owners with colliding thread IDs, opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
 twice and loses the connection after dispatch. The owner reopens the SQLite
 ledger. The fixture models provisional and queued receipts before returning
 the saved dispatch result. The phone receives an update and disconnects on revocation.

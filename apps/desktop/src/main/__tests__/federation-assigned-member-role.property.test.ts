@@ -289,6 +289,38 @@ it("drops the gateway's assignment with its pairing, and ignores a report from a
   } finally { await host.close(); }
 });
 
+it("installs Connect credentials and a single route without replacing an enrolled peer or pinning a failed setup", async () => {
+  const previous = getOwnerHostServices();
+  onTestFinished(() => installOwnerHostServices(previous));
+  await openAppState();
+  configure("full");
+  const write = vi.fn().mockRejectedValueOnce(new Error("Cannot save configuration")).mockResolvedValue(undefined);
+  vi.mocked(getDesktopSettingsService).mockReturnValue({
+    readFederationConfig: () => ({ mode: "gateway" }), writeConfigPatchTargeted: write,
+  } as unknown as ReturnType<typeof getDesktopSettingsService>);
+  const runtime = new DesktopFederationRuntime();
+  const restart = vi.spyOn(runtime, "restart").mockResolvedValue(undefined);
+  const endpoint = "wss://studio.example.test";
+  const invite = encodeFederationInvite({ version: FEDERATION_INVITE_VERSION, token: "fixture-token",
+    gatewayInstanceId: "gateway-new", gatewayPublicKeyPem: "fixture-pem", gatewayNoisePublicKey: "fixture-noise",
+    gatewayUrl: endpoint, expiresAt: Date.now() + 60_000 });
+  await expect(runtime.importInvite(invite, endpoint)).rejects.toThrow("Cannot save configuration");
+  expect(desktopFederationState.read("gatewayInstanceId")).toBeFalsy();
+  expect(desktopFederationState.read("pendingInviteToken")).toBeFalsy();
+  expect(restart).not.toHaveBeenCalled();
+  await runtime.importInvite(invite, endpoint);
+  expect(write).toHaveBeenLastCalledWith({ federation: {
+    mode: "dual", gatewayUrl: endpoint, gatewayEndpoints: [endpoint], cloudflareEndpoint: endpoint,
+    cloudflareAccessOAuthEnabled: true, cloudflareAccessServiceAuthEnabled: false, cloudflareMtlsEnabled: false,
+  } });
+  expect(desktopFederationState.read("gatewayInstanceId")).toBe("gateway-new");
+  expect(desktopFederationState.read("gatewayNoisePublicKey")).toBe("fixture-noise");
+  expect(desktopFederationState.read("pendingInviteToken")).toBe("fixture-token");
+  await expect(runtime.importInvite(invite, endpoint)).rejects.toThrow(/gateway changed/);
+  expect(restart).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
 it("sees an assignment another instance on this profile recorded, within seconds", async () => {
   const previous = getOwnerHostServices();
   onTestFinished(() => installOwnerHostServices(previous));

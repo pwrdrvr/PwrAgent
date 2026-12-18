@@ -143,8 +143,9 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
       protocolMode: failure || unsafe ? "experimental_v3" : scenario === "unset" ? undefined : scenario,
     } satisfies Parameters<typeof resolveFederationRuntimeConfig>[0];
     const storage = vi.fn(() => ({ available: scenario !== "unavailable", encrypted: !unsafe, backend: scenario === "auto" ? "file-key" : "safeStorage" }));
+    const readConfig = vi.fn(() => settings);
     mocks.settings.mockReturnValue({
-      readFederationConfig: () => settings,
+      readFederationConfig: readConfig,
       readSecretStorageState: storage,
       getOrCreateFederationNoiseStaticKeyPair: async () => noise,
       getOrCreateFederationIdentityKeyPair: async () => keys,
@@ -177,6 +178,25 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
         expect(runtime.productionCarrier!.pins()).toContainEqual(expect.objectContaining({
           id: "offline_one", scopes: 1n,
         }));
+        if (scenario === "auto") {
+          for (let i = 0; i < 4; i++) {
+            store.upsertPeer({ peer: {
+              id: "peer_" + i, label: "Peer", role: "client", status: "disconnected",
+              capabilities: [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
+            }, assignedRole: "full", updatedAt: 1 });
+          }
+          const approved = ["peer_1"];
+          const readEntry = vi.fn(() => "peer_1");
+          Object.defineProperty(approved, 0, { get: readEntry });
+          Object.assign(settings, { nativeThreadManagePeers: approved });
+          readConfig.mockClear();
+          const pins = runtime.productionCarrier!.pins();
+          expect(pins.filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_1"]);
+          expect(readConfig).toHaveBeenCalledTimes(1);
+          expect(readEntry).toHaveBeenCalledOnce();
+          Object.assign(settings, { nativeThreadManagePeers: ["peer_3"] });
+          expect(runtime.productionCarrier!.pins().filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_3"]);
+        }
         store.revokePeer("offline_one", 2);
         expect(runtime.productionCarrier!.pins().some(pin => pin.id === "offline_one" && pin.scopes !== 0n)).toBe(false);
 

@@ -3,6 +3,7 @@ import {
   type NavigationThreadSummary,
 } from "./contracts/navigation";
 import { federatedThreadIdentityKey } from "./contracts/federation";
+import { compareThreadIdentity } from "./thread-pins";
 
 type SubthreadParent = Pick<NavigationThreadSummary, "subthreadOrder">;
 type SubthreadChild = Pick<NavigationThreadSummary, "id" | "createdAt">;
@@ -68,6 +69,10 @@ export function resolveThreadParentKey<T extends ParentLinkedThread>(
   return legacyMatch;
 }
 
+export function compareUnrankedSubthreads(left: SubthreadChild, right: SubthreadChild): number {
+  return (right.createdAt ?? 0) - (left.createdAt ?? 0) || compareThreadIdentity(left, right);
+}
+
 /**
  * Order a parent's child threads for display. Children explicitly listed in the
  * parent's `subthreadOrder` come first, in that order; any remaining children
@@ -85,13 +90,13 @@ export function sortSubthreadSummaries<T extends SubthreadChild>(
   return [...children].sort((left, right) => {
     const leftRank = order.get(left.id);
     const rightRank = order.get(right.id);
-    if (leftRank !== undefined || rightRank !== undefined) {
+    if (leftRank !== rightRank) {
       return (
         (leftRank ?? Number.MAX_SAFE_INTEGER) -
         (rightRank ?? Number.MAX_SAFE_INTEGER)
       );
     }
-    return (right.createdAt ?? 0) - (left.createdAt ?? 0);
+    return compareUnrankedSubthreads(left, right);
   });
 }
 

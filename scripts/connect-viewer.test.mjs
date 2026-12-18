@@ -29,7 +29,7 @@ function message(lane, type, ...values) {
   return Buffer.concat([header, payload]);
 }
 
-async function handshake() {
+async function handshake(grantReduced) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
   const closed = vi.fn(), changed = vi.fn();
@@ -44,7 +44,7 @@ async function handshake() {
   }
   const opening = openViewer({ ...host, label: "", hostname: "example.com", key: host.key.toString("base64url"),
     provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
-    new AbortController().signal, changed, () => {});
+    new AbortController().signal, changed, () => {}, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
   expect(init.pq).toBeUndefined();
@@ -61,8 +61,8 @@ async function handshake() {
   return { changed, closed, sent, send, tx, rx, take, opening };
 }
 
-async function connect() {
-  const { changed, closed, sent, send, tx, rx, take, opening } = await handshake();
+async function connect(grantReduced) {
+  const { changed, closed, sent, send, tx, rx, take, opening } = await handshake(grantReduced);
   send(message(1, 11, 2, 7));
   expect(rx.receive(await take())).toEqual(message(3, 2, 1, 1, null));
   send(frame(3, 3, 1));
@@ -99,14 +99,17 @@ it("returns feed credit in batches across increasing burst sizes", async () => {
 });
 
 it("allows successive subsets and closes on regrant", async () => {
-  const peer = await connect();
+  const grants = [];
+  const peer = await connect(scopes => grants.push(scopes));
   try {
+    peer.send(frame(1, 10, 7)); // Repeating the current grant is not a reduction.
     for (const grant of [5, 1, 0, 1]) {
       peer.send(frame(1, 10, grant));
       peer.send(frame(3, 1, 1));
     }
     await vi.waitFor(() => expect(peer.closed).toHaveBeenCalled());
     expect(peer.changed).toHaveBeenCalledTimes(3);
+    expect(grants).toEqual([5, 1, 0]);
   } finally { peer.close(); }
 });
 

@@ -286,6 +286,11 @@ export const localThreadTodoOperations = {
   runAction: async (
     request: RunThreadTodoActionRequest,
   ): Promise<ThreadTodoMutationResponse> => {
+    if (request.cyberAccessProgram !== undefined
+      && (request.cyberAccessProgram !== "daybreakBlue" && request.cyberAccessProgram !== "daybreakRed"
+        || request.modelSettings?.backend !== "codex" || !request.modelSettings.model)) {
+      throw new Error("Choose an OpenAI model and an available Daybreak program.");
+    }
     const messageTarget = request.messageTarget === undefined ? undefined : parseThreadTodoMessageTarget(request.messageTarget);
     if (request.messageTarget !== undefined && !messageTarget) throw new Error("Choose a valid destination thread.");
     return {
@@ -310,6 +315,7 @@ export const localThreadTodoOperations = {
         ...(typeof request.environment === "string" && request.environment.trim()
           ? { environment: request.environment.trim() }
           : {}),
+        ...(request.cyberAccessProgram ? { cyberAccessProgram: request.cyberAccessProgram } : {}),
         ...(isCodexSpeed(request.speed) ? { speed: request.speed } : {}),
         ...(isThreadTodoSeenExecutionMode(request.seenExecutionMode)
           ? { seenExecutionMode: request.seenExecutionMode }

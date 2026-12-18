@@ -74,7 +74,7 @@ const CLOUDFLARE_ID = /^[a-f0-9]{32}$/;
 /**
  * The dashboard's API-token form, pre-filled with the permissions setup uses.
  *
- * `argotunnel` is Cloudflare Tunnel. Cloudflare publishes no template key for
+ * `argotunnel` is Cloudflare Tunnel. Cloudflare publishes no user-token template key for
  * Access: Service Tokens or zone-level Access apps, so the setup's permission
  * list names those for the operator to add. The token is scoped to the first
  * well-formed account and zone id among the candidates — the setup record's,
@@ -94,5 +94,25 @@ export function cloudflareTokenTemplateUrl(
   url.searchParams.set("accountId", first(accountIds) ?? "*");
   url.searchParams.set("zoneId", first(zoneIds) ?? "all");
   url.searchParams.set("name", "PwrAgent Federation setup");
+  return url.toString();
+}
+
+/**
+ * Account templates accept stable permission group IDs, including the two
+ * different groups named Access: Apps and Policies. The account picker and
+ * resource constraints stay in Cloudflare. User templates only accept keys.
+ */
+export function cloudflareAccountTokenUrl(mtls: boolean): string {
+  const url = new URL("https://dash.cloudflare.com/?to=/:account/api-tokens");
+  url.searchParams.set("permissionGroupKeys", JSON.stringify([
+    { key: "c07321b023e944ff818fec44d8203567", type: "edit" },
+    { key: "1e13c5124ca64b72b1969a67e8829049", type: "edit" }, // Account apps and policies
+    { key: "eb258a38ea634c86a0c89da6b27cb6b6", type: "read" }, // Zone apps and policies
+    { key: "26bc23f853634eb4bff59983b9064fde", type: "read" }, // Access organization
+    { key: mtls ? "29d3afbfd4054af9accdd1118815ed05" : "a1c0fec57cf94af79479a6d827fa518c", type: "edit" },
+    { key: "4755a26eedb94da69e1066d98aa820be", type: "edit" },
+    { key: "c8fed203ed3043cba015a93ad1616f1f", type: "read" },
+  ]));
+  url.searchParams.set("name", "PwrAgent Connect setup");
   return url.toString();
 }

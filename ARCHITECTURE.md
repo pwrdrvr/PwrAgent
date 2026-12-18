@@ -705,6 +705,23 @@ delivery use the same queue's individual `submitSteer` admission on both hosts.
 Each accepted message keeps one immutable queue identity, including additional
 input from the same sender, and nothing is appended to an earlier acceptance.
 Cancel, replace and pause by id therefore touch exactly one message.
+
+**Coordination receipts.** A queued `send_message_to_thread` or `steer_thread`
+result reports admission. The legacy `turnId` then names the queue entry.
+`queueEntryId`, one-based `position` and any known `queueBlocker` describe
+that admission. When paused rows or internal goal activations sit ahead of a
+message, `sendPosition` excludes them to match the composer. A protected review
+Auto-fix blocks even explicit steers.
+For current state, `get_thread_status` on the local recipient returns
+`thread.pendingMessages` in FIFO order for the calling thread. This lookup
+survives a new coordinator turn and uses the restored queue after a quiet
+restart. Dispatch, cancellation and operator edits retire sender access.
+To consolidate one pending instruction, pass its ID as `replaceQueueEntryId`
+with the full prompt to `send_message_to_thread`. The new acceptance takes
+the old FIFO and provider wait slots with a fresh ID. A checkpointed row
+changes identity in one write before the old acceptance is retired. A stale
+ID never appends work.
+
 **Combined deliveries.** Combining happens at dispatch, never at admission. When
 the FIFO head is such a message, `planQueuedDeliveries` takes the contiguous run
 behind it that shares its turn terms (requested settings and operator

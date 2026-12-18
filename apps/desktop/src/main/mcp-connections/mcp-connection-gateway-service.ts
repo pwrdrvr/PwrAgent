@@ -26,6 +26,7 @@ import type {
   Notification,
   Progress,
   Root,
+  Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClientStreamableHttp, mcpTypes } from "./mcp-sdk";
 import { McpInitializationTransport } from "./mcp-initialization-transport";
@@ -90,6 +91,7 @@ import {
   verbatimElicitRequestSchema,
 } from "./mcp-upstream-elicitation";
 import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
+import { findMcpAccessReportTool, mayReadMcpAccessUnasked, parseMcpAccessReport } from "./mcp-connection-access";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
@@ -211,6 +213,7 @@ import {
   githubMcpHostedFetch,
   normalizeGithubMcpToken,
   readGithubMcpToken,
+  sameGithubMcpAccount,
   type GithubMcpTokenSources,
 } from "./github-mcp-account";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
@@ -221,7 +224,7 @@ import { readGithubDotComAuthToken } from "../pr-status/github-graphql-client";
 import { PwrSnapMediaLinks, readPwrSnapImageContents, type PwrSnapMediaRead } from "./pwrsnap-media-links";
 import { RelaySessionPool } from "./mcp-relay-session-pool";
 import { createMcpIpcTransport, normalizeMcpIpcBearerToken } from "./mcp-ipc-http";
-import { probeMcpConnectionUrl } from "./mcp-connection-probe";
+import { mcpServerInfoDisplayName, probeMcpConnectionUrl } from "./mcp-connection-probe";
 import {
   resolveAgentMcpCopyRequest,
   resolveAgentMcpCopyRequests,
@@ -229,6 +232,7 @@ import {
 } from "./agent-mcp-import";
 import {
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+  MCP_CONNECTION_PROBE_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
   MCP_SKILLS_INDEX_MAX_PAGES,
   MCP_SKILLS_INDEX_TIMEOUT_MS,
@@ -463,6 +467,8 @@ export type McpConnectionGatewayServiceOptions = {
   findGh?: () => Promise<string | undefined>;
   /** Test seam: `gh`'s token for `host` (default `github.com`). Null or a throw means signed out. */
   readGhToken?: (command: string, host: string) => Promise<string | null>;
+  /** Test seam: how long a GitHub row's account answer is reused (default a minute). */
+  githubAccountTtlMs?: number;
   /** Test seam: enterprise hosts discovered via `gh auth status --json hosts`. */
   discoverEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
 };
@@ -855,6 +861,10 @@ export class McpConnectionGatewayService {
   // Inventory eviction must discard stale Settings reads without changing
   // the schema/consent revisions of unrelated live thread sessions.
   private readonly toolInventoryCacheGenerations = new Map<string, number>();
+  // Settings' compare-for-change signal (`discovery.revision`). Moved only by
+  // a real change to what a connection reaches, never by a plain refresh, so
+  // a "Test connection" cannot make every window re-read in turn.
+  private readonly catalogRevisions = new Map<string, number>();
   private readonly sessionIdentities = new WeakMap<Client, string>();
   private readonly initializations = new WeakMap<Client, InitializeResult>();
   private readonly disconnectedStdioGrants = new Set<string>();
@@ -881,7 +891,20 @@ export class McpConnectionGatewayService {
   private enterpriseDiscoveryPending: Promise<GithubEnterpriseDiscovery> | undefined;
   private enterpriseDiscoveryGen = 0;
   /** The account line each GitHub row shows. A connect never reads it. */
-  private readonly githubAccounts = new GithubMcpAccountStatusCache();
+  private readonly githubAccounts: GithubMcpAccountStatusCache;
+  /**
+   * Per GitHub row, for one account configuration (`key`): the account its
+   * tools and revision were last read under (`row`), and the one its thread
+   * sessions connect with (`sessions`). Closing the sessions clears
+   * `sessions`: the next ones connect with whatever account GitHub answers
+   * next. Only answers from GitHub land here: an unreachable one says
+   * nothing about the account.
+   */
+  private readonly githubSettledAccounts = new Map<string, {
+    key: string;
+    row: GithubMcpAccountCheck;
+    sessions?: GithubMcpAccountCheck;
+  }>();
   /** Live local command processes, per connection, on this machine. */
   private readonly stdioProcessCounts = new Map<string, number>();
   /** Settings tests in flight, so shutdown can stop them too. */
@@ -1001,6 +1024,7 @@ export class McpConnectionGatewayService {
       host === GITHUB_MCP_PUBLIC_HOST
         ? await readGithubDotComAuthToken(command)
         : await readEnterpriseGithubToken(command, host, undefined));
+    this.githubAccounts = new GithubMcpAccountStatusCache(options.githubAccountTtlMs);
     this.discoverEnterpriseAccounts = options.discoverEnterpriseAccounts
       ?? (options.findGh
         ? (async () => ({ state: (await this.findGh()) ? "ready" : "missing", servers: [] }))
@@ -2014,9 +2038,30 @@ export class McpConnectionGatewayService {
     }
     if (connection.kind === "github") {
       // The sign-in lives in gh or in the stored token. Re-reading it is
-      // the one thing "authorize" can mean here.
+      // the one thing "authorize" can mean here; the read itself moves the
+      // row's revision when the account or its grant changed. A thread's
+      // open session connected with the account it was last reset for, so
+      // it closes when that one differs, as it does when a connection's
+      // headers or secrets change. Sessions an edit already closed connect
+      // with the account this read finds. With no earlier answer to compare,
+      // the change cannot be ruled out. An unreachable GitHub says nothing
+      // about the account, so it changes nothing.
+      const key = githubAccountCacheKey(connection.github!);
+      const before = this.githubSettledAccounts.get(connection.id);
+      const compared = before?.key === key;
       this.githubAccounts.forget(connection.id);
-      return this.announced(await this.connectionStatus(connection));
+      const status = await this.connectionStatus(connection);
+      const current = status.githubAccount;
+      const settled = this.githubSettledAccounts.get(connection.id);
+      if (!current || current.state === "unreachable" || !settled || settled.key !== key) {
+        return this.announced(status);
+      }
+      if (compared && settled.sessions && sameGithubMcpAccount(settled.sessions, current)) {
+        return this.announced(status);
+      }
+      // Closing also drops the tools and moves the revision.
+      await this.closeConnectionSessions(connection.id, false, current);
+      return this.announced({ ...status, discovery: this.discoveryStatus(connection.id) });
     }
     if (isPwrSuiteRelayKind(connection.kind)) {
       // The app approves each session in its own window, so there is nothing
@@ -2822,6 +2867,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setEnabled(connectionId, enabled);
+    this.forgetAccessReport(connectionId);
     if (!enabled) {
       this.cancelAutomaticSignIn(connectionId);
       await this.closeConnectionSessions(connectionId);
@@ -2920,6 +2966,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setToolApproval(connectionId, toolApproval);
+    this.forgetAccessReport(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
 
@@ -2943,6 +2990,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setProjectToolApproval(connectionId, repository, toolApproval);
+    this.forgetAccessReport(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
 
@@ -2975,13 +3023,14 @@ export class McpConnectionGatewayService {
     }
     if (!this.gatewayEnabled()) throw new Error(GATEWAY_OFF_ERROR);
     const connection = this.requireConnection(request.connectionId);
-    if (request.refresh) this.invalidateConnectionTools(connection.id);
+    const readAccess = request.readAccess === true;
+    if (request.refresh || readAccess) this.invalidateConnectionTools(connection.id, { revise: false });
     const cached = this.toolInventories.get(connection.id);
     if (cached) return cached;
     const pending = this.toolInventoryReads.get(connection.id);
     if (pending) return await pending;
     const generation = this.toolInventoryCacheGenerations.get(connection.id) ?? 0;
-    const read = this.readConnectionTools(connection, generation).finally(() => {
+    const read = this.readConnectionTools(connection, generation, readAccess).finally(() => {
       if (this.toolInventoryReads.get(connection.id) === read) {
         this.toolInventoryReads.delete(connection.id);
       }
@@ -2990,11 +3039,30 @@ export class McpConnectionGatewayService {
     return await read;
   }
 
-  private invalidateConnectionTools(connectionId: string): void {
+  private invalidateConnectionTools(connectionId: string, options: { revise?: boolean } = {}): void {
     this.evictConnectionToolInventory(connectionId);
     this.toolInventoryGenerations.set(
       connectionId,
       (this.toolInventoryGenerations.get(connectionId) ?? 0) + 1,
+    );
+    if (options.revise !== false) {
+      this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
+    }
+  }
+
+  /**
+   * Whether Settings may read the access report unasked depends on the
+   * switch and on Tool approval, so a change to either drops a report read
+   * under the old settings. The tools and health stay: nothing about the
+   * server changed.
+   */
+  private forgetAccessReport(connectionId: string): void {
+    if (!this.toolInventories.get(connectionId)?.access && !this.toolInventoryReads.has(connectionId)) return;
+    this.toolInventories.delete(connectionId);
+    this.toolInventoryReads.delete(connectionId);
+    this.toolInventoryCacheGenerations.set(
+      connectionId,
+      (this.toolInventoryCacheGenerations.get(connectionId) ?? 0) + 1,
     );
   }
 
@@ -3016,6 +3084,7 @@ export class McpConnectionGatewayService {
   private async readConnectionTools(
     connection: McpConnectionRecord,
     generation: number,
+    readAccess = false,
   ): Promise<ListMcpConnectionToolsResponse> {
     const discovery = new McpDiscovery(connection.id, Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS);
     let session: UpstreamSession | undefined;
@@ -3025,6 +3094,7 @@ export class McpConnectionGatewayService {
         discovery,
       }));
       const tools: string[] = [];
+      const definitions: Tool[] = [];
       const cursors = new Set<string>();
       let cursor: string | undefined;
       const listsTools = serverListsTools(session.client.getServerCapabilities?.());
@@ -3034,6 +3104,7 @@ export class McpConnectionGatewayService {
           { timeout: discovery.remaining(), signal: discovery.signal },
         ), page + 1);
         tools.push(...result.tools.map((tool) => tool.name));
+        definitions.push(...result.tools);
         cursor = result.nextCursor;
         if (!cursor) break;
         if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
@@ -3042,11 +3113,15 @@ export class McpConnectionGatewayService {
         cursors.add(cursor);
       }
       const skillCount = await this.countMcpSkills(session.client, discovery);
+      const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
+      const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
       const inventory: ListMcpConnectionToolsResponse = {
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
         fetchedAt: Date.now(),
+        ...(serverName ? { serverName } : {}),
+        ...(access ? { access } : {}),
       };
       if ((this.toolInventoryCacheGenerations.get(connection.id) ?? 0) === generation) {
         this.toolInventories.set(connection.id, inventory);
@@ -3061,6 +3136,48 @@ export class McpConnectionGatewayService {
       if (session) await session.client.close().catch(async () => {
         await session!.transport.close().catch(() => undefined);
       });
+    }
+  }
+
+  /**
+   * What the signed-in account can reach, from the server's own read-only
+   * report, read in the same short-lived Settings session as its tools. A
+   * server without one has no `access`. A report that would ask first under
+   * any of this connection's Tool approval settings waits for the operator's
+   * "Check access" (`readAccess`); a failed read is reported, never replaced
+   * with an older answer.
+   */
+  private async readConnectionAccess(
+    connection: McpConnectionRecord,
+    client: Client,
+    tools: readonly Tool[],
+    listingDeadlineAt: number,
+    readAccess: boolean,
+  ): Promise<ListMcpConnectionToolsResponse["access"]> {
+    const tool = findMcpAccessReportTool(tools);
+    if (!tool) return undefined;
+    // The switch or Tool approval may have changed while the session opened
+    // and listed: judge the settings as they are now, at the call.
+    const current = this.registry.get(connection.id);
+    if (!readAccess && (!current || !mayReadMcpAccessUnasked(current, tool))) {
+      return { state: "needs_confirmation", source: tool.name };
+    }
+    try {
+      const result = await client.callTool(
+        { name: tool.name, arguments: {} },
+        undefined,
+        // Keep any unused listing time, but give the report at least one
+        // Settings probe window. The listing signal expires too early for that.
+        { timeout: Math.max(MCP_CONNECTION_PROBE_TIMEOUT_MS, listingDeadlineAt - Date.now()) },
+      );
+      return parseMcpAccessReport(tool.name, result);
+    } catch (error) {
+      connectionLog.warn("MCP access report failed", { connectionId: connection.id, error });
+      return {
+        state: "failed",
+        source: tool.name,
+        message: "The server did not answer the access check.",
+      };
     }
   }
 
@@ -3085,6 +3202,7 @@ export class McpConnectionGatewayService {
       this.invalidateConnectionTools(connectionId);
       this.discoveryHealth.delete(connectionId);
       this.githubAccounts.forget(connectionId);
+      this.githubSettledAccounts.delete(connectionId);
       // Secrets first: if storage refuses, the row stays and Remove can be
       // tried again, rather than leaving a token with no row to reach it.
       await this.stdioSecrets.delete(connectionId);
@@ -4024,6 +4142,11 @@ export class McpConnectionGatewayService {
     });
   }
 
+  private discoveryStatus(connectionId: string): NonNullable<McpConnectionStatus["discovery"]> {
+    const health = this.discoveryHealth.get(connectionId) ?? { state: "untested" as const };
+    return { ...health, revision: this.catalogRevisions.get(connectionId) ?? 0 };
+  }
+
   private async connectionStatus(
     connection: McpConnectionRecord,
     cachedLocalStatus = false,
@@ -4033,7 +4156,7 @@ export class McpConnectionGatewayService {
       return {
         ...connection, configured: true, state: "ready",
         ...(iconDataUrl ? { iconDataUrl } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     if (connection.kind === "boat") {
@@ -4052,7 +4175,7 @@ export class McpConnectionGatewayService {
         ...status,
         ...(boatCliAvailable === undefined ? {} : { boatCliAvailable }),
         ...(boatSignIn ? { boatSignIn } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     if (connection.kind === "stdio") return await this.stdioConnectionStatus(connection);
@@ -4068,7 +4191,7 @@ export class McpConnectionGatewayService {
         state: "ready",
         ...(relay ? {} : { detail: pwrSuiteUpdateDetail(connection.kind) }),
         ...(running > 0 ? { localProcesses: running } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     const iconDataUrl = connection.kind === "remote"
@@ -4098,7 +4221,7 @@ export class McpConnectionGatewayService {
         state: "ready",
         ...(detail ? { detail } : {}),
         ...(iconDataUrl ? { iconDataUrl } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     const coordinator = await this.ensureCoordinatorFor(connection);
@@ -4114,7 +4237,7 @@ export class McpConnectionGatewayService {
     return {
       ...connection,
       configured,
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
       state: configured ? coordinator.state : "disconnected",
       ...(coordinator.detail ? { detail: coordinator.detail } : {}),
       ...(iconDataUrl ? { iconDataUrl } : {}),
@@ -4153,11 +4276,17 @@ export class McpConnectionGatewayService {
       this.githubAccounts.forget(connection.id);
       account = undefined;
     }
+    // A read that a newer answer overtook, such as a Reauthorize's, shows
+    // its caller what it found but must not settle the row back to it.
+    const version = this.githubAccounts.version(connection.id);
     if (!account && cachedOnly) {
       void this.githubAccounts.read(connection.id, cacheKey, read)
         .then(() => this.announceChanged([connection.id]), () => undefined);
     } else if (!account) {
       account = await this.githubAccounts.read(connection.id, cacheKey, read);
+    }
+    if (account && this.githubAccounts.version(connection.id) === version) {
+      this.settleGithubAccount(connection.id, cacheKey, account);
     }
     let githubSetupProblem: "server_missing" | "needs_local_server" | undefined;
     let setupDetail: string | undefined;
@@ -4188,8 +4317,30 @@ export class McpConnectionGatewayService {
       ...(githubSetupProblem ? { githubSetupProblem } : {}),
       ...(detail ? { detail } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
     };
+  }
+
+  /**
+   * Record the account a GitHub row shows. When it differs from the one the
+   * row's tools were read under, those tools are stale whichever read
+   * noticed: a Settings list, a test or a reauthorization. The new revision
+   * tells every window to read the row again. Thread sessions are left to
+   * Reauthorize, which closes them; a background read must not end a turn's
+   * session.
+   */
+  private settleGithubAccount(connectionId: string, key: string, account: GithubMcpAccountCheck): void {
+    if (account.state === "unreachable") return;
+    const settled = this.githubSettledAccounts.get(connectionId);
+    if (!settled || settled.key !== key) {
+      this.githubSettledAccounts.set(connectionId, { key, row: account, sessions: account });
+      return;
+    }
+    settled.sessions ??= account;
+    if (sameGithubMcpAccount(settled.row, account)) return;
+    settled.row = account;
+    this.evictConnectionToolInventory(connectionId);
+    this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
   }
 
   /**
@@ -4242,7 +4393,7 @@ export class McpConnectionGatewayService {
       ...(detail ? { detail } : {}),
       ...(iconDataUrl ? { iconDataUrl } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
     };
   }
 
@@ -4464,7 +4615,18 @@ export class McpConnectionGatewayService {
     }
   }
 
-  private installDiscoveryNotifications(client: Client, connection: McpConnectionRecord): void {
+  /**
+   * `threadSession` says whether a tools/list_changed notice moves the
+   * catalog revision every Settings window follows. A notice on a session
+   * Settings opened to list the tools only retires that read: the server may
+   * send one to whoever lists, and moving the revision for it would have
+   * each window read again after every test or failed read.
+   */
+  private installDiscoveryNotifications(
+    client: Client,
+    connection: McpConnectionRecord,
+    threadSession: boolean,
+  ): void {
     const forward = (notification: Notification): void => {
       const caps = client.getServerCapabilities();
       const method = notification.method;
@@ -4473,7 +4635,9 @@ export class McpConnectionGatewayService {
         : method === "notifications/resources/list_changed" ? caps?.resources?.listChanged
         : caps?.resources?.subscribe;
       if (!supported) return;
-      if (method === "notifications/tools/list_changed") this.invalidateConnectionTools(connection.id);
+      if (method === "notifications/tools/list_changed") {
+        this.invalidateConnectionTools(connection.id, { revise: threadSession });
+      }
       const pool = this.relayPools.get(connection.id)?.pool;
       if (pool?.has(client)) {
         // Every session announces the same app's changes, and requests that
@@ -4599,7 +4763,12 @@ export class McpConnectionGatewayService {
     }
     // Build the client before the transport, so a failed SDK load cannot
     // leave an opened transport behind.
-    const client = await this.createUpstreamClient(connection, options.clientName, options.handlers);
+    const client = await this.createUpstreamClient(
+      connection,
+      options.clientName,
+      options.handlers,
+      options.threadSession === true,
+    );
     if (isMcpIpcUrl(connection.serverUrl)) {
       const credential = await this.credentialVault.read(connection.id, connection.serverUrl);
       transport = await createMcpIpcTransport(connection.serverUrl, { bearerToken: credential?.ipcBearerToken });
@@ -4723,7 +4892,12 @@ export class McpConnectionGatewayService {
   ): Promise<UpstreamSession> {
     if (!launch) throw new Error(`${connection.displayName} has no command to run.`);
     let transport: OwnedStdioClientTransport | undefined;
-    const client = await this.createUpstreamClient(connection, options.clientName, options.handlers);
+    const client = await this.createUpstreamClient(
+      connection,
+      options.clientName,
+      options.handlers,
+      options.threadSession === true,
+    );
     const abort = (): void => { void transport?.close().catch(() => undefined); };
     options.discovery.signal.addEventListener("abort", abort, { once: true });
     try {
@@ -4814,6 +4988,7 @@ export class McpConnectionGatewayService {
     connection: McpConnectionRecord,
     clientName: string,
     handlers: UpstreamSessionHandlers = {},
+    threadSession = false,
   ): Promise<Client> {
     const [{ Client }, { ElicitationCompleteNotificationSchema, ListRootsRequestSchema }, VerbatimElicitRequestSchema] = await Promise.all([
       mcpClient.load(), mcpTypes.load(), verbatimElicitRequestSchema.load(),
@@ -4823,7 +4998,7 @@ export class McpConnectionGatewayService {
       ...(handlers.onListRoots ? { roots: { listChanged: true } } : {}),
     };
     const client = new Client({ name: clientName, version: "1.0.0" }, { capabilities });
-    this.installDiscoveryNotifications(client, connection);
+    this.installDiscoveryNotifications(client, connection, threadSession);
     const { onElicit, onListRoots, onElicitationComplete } = handlers;
     if (onElicit) {
       client.setRequestHandler(VerbatimElicitRequestSchema, async (request, extra) =>
@@ -5329,9 +5504,20 @@ export class McpConnectionGatewayService {
     ]);
   }
 
-  private async closeConnectionSessions(connectionId: string, preserveBridge = false): Promise<void> {
+  /**
+   * `githubSessions` is the GitHub account the next sessions connect with,
+   * when the caller just read it; otherwise the next answer from GitHub
+   * records it.
+   */
+  private async closeConnectionSessions(
+    connectionId: string,
+    preserveBridge = false,
+    githubSessions?: GithubMcpAccountCheck,
+  ): Promise<void> {
     // Invalidate before awaiting close, including sessions still opening.
     this.invalidateConnectionTools(connectionId);
+    const settled = this.githubSettledAccounts.get(connectionId);
+    if (settled) settled.sessions = githubSessions;
     await Promise.all([
       ...[...this.grants.entries()]
         .filter(([, grant]) => grant.connectionId === connectionId)
@@ -5849,6 +6035,7 @@ export class McpConnectionGatewayService {
       return await this.listConnectionTools({
         connectionId: values.connectionId,
         ...(values.refresh === true ? { refresh: true } : {}),
+        ...(values.readAccess === true ? { readAccess: true } : {}),
       });
     }
     if (operation === "broker/set-enabled") {

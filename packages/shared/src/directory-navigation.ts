@@ -352,8 +352,22 @@ function collectStablePathByLabel(
   );
 }
 
+// A registered project can be a standalone checkout inside a managed tree.
+// Test the parent path so registering the managed root itself still
+// groups it with its primary repository.
+export function isRegisteredWorktreeSubdirectory(
+  path: string | undefined,
+  launchpad: DirectoryLaunchpadOverlayState | undefined,
+): boolean {
+  if (!path || launchpad?.registeredAt == null || launchpad.directoryKind !== "directory") return false;
+  const canonical = canonicalizeNavigationPath(path);
+  const end = canonical.lastIndexOf("/");
+  return end > 0 && isToolManagedWorktreePath(canonical.slice(0, end));
+}
+
 function collectManagedWorktreeDescriptorByOrigin(
   threads: NavigationThreadSummary[],
+  launchpads?: Record<string, DirectoryLaunchpadOverlayState | undefined>,
 ): Map<string, DirectoryDescriptor> {
   const descriptorsByOrigin = new Map<string, DirectoryDescriptor>();
 
@@ -368,6 +382,7 @@ function collectManagedWorktreeDescriptorByOrigin(
       if (!descriptor.path || !isToolManagedWorktreePath(descriptor.path)) {
         continue;
       }
+      if (isRegisteredWorktreeSubdirectory(descriptor.path, launchpads?.[descriptor.key])) continue;
       descriptorsByOrigin.set(origin, descriptor);
       break;
     }
@@ -733,7 +748,7 @@ export function buildDirectorySummaries(params: {
   const redirectMap = buildProjectPathRedirectMap(params.pathRedirects);
   const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots, redirectMap);
   const managedWorktreeDescriptorByOrigin =
-    collectManagedWorktreeDescriptorByOrigin(params.threads);
+    collectManagedWorktreeDescriptorByOrigin(params.threads, params.launchpadsByKey);
   const allowedWorkspaceRoots = workspaceRootSet(params.workspaceRoots);
 
   for (const thread of params.threads) {
@@ -768,10 +783,10 @@ export function buildDirectorySummaries(params: {
         descriptor.path && isToolManagedWorktreePath(descriptor.path) && origin
           ? managedWorktreeDescriptorByOrigin.get(origin)
           : undefined;
-      const baseNormalizedDescriptor = normalizeDirectoryDescriptor(descriptor, {
-        managedWorktreeOriginDescriptor,
-        stablePath,
-      });
+      const registration = params.launchpadsByKey?.[descriptor.key];
+      const baseNormalizedDescriptor = registration && isRegisteredWorktreeSubdirectory(descriptor.path, registration)
+        ? { ...descriptor, label: displayDirectoryLabel({ ...descriptor, label: registration.directoryLabel }) }
+        : normalizeDirectoryDescriptor(descriptor, { managedWorktreeOriginDescriptor, stablePath });
       const redirectedPath =
         baseNormalizedDescriptor.kind === "directory" && baseNormalizedDescriptor.path && redirectMap.size > 0
           ? redirectMap.get(redirectPathIdentity(baseNormalizedDescriptor.path))

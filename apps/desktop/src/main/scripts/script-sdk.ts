@@ -1,4 +1,5 @@
 import { promptSchema, type ScriptData } from "@pwragent/shared/scripts";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import type { AgentMcpTool } from "../agent-tools/agent-tool-router";
 import { scriptDecisionSchema } from "./script-tool-schema";
 
@@ -61,7 +62,18 @@ const outputs = new Map<string, [string, string]>([
 ]);
 
 function scriptDetail(tool: AgentMcpTool) {
-  const { name, description, inputSchema, annotations } = tool;
+  const { name, annotations } = tool;
+  let { description, inputSchema } = tool;
+  if (name === EMBEDDINGS_EMBED_TOOL) {
+    // The sandbox has no file grant. Only advertise the inline contract.
+    description = "Embed up to four inline texts using the owner's local provider.";
+    const fields = record(inputSchema.properties);
+    inputSchema = {
+      ...inputSchema,
+      properties: { purpose: fields.purpose, inputs: fields.inputs, expectedSpaceId: fields.expectedSpaceId },
+      required: ["purpose", "inputs"],
+    };
+  }
   const decision = name === "decisions_invoke";
   const [outputDescription, outputType] = outputs.get(name)
     ?? ["MCP structured content, or content items when no structured result is provided.", "unknown"];
@@ -87,6 +99,7 @@ function scriptDefinitions(details: Detail[]): string {
     if (name === "decisions_invoke") {
       const fields = record(inputSchema.properties);
       decisions = `decisions: {
+    available(): Promise<boolean>;
     invoke(id: string, input: ${typeOfSchema(fields.input)}): Promise<${outputType}>;
     invokeBatch(id: string, inputs: ${typeOfSchema(fields.inputs)}): Promise<${outputType}>;
     classify(spec: ${input}): Promise<${outputType}>;
@@ -95,17 +108,51 @@ function scriptDefinitions(details: Detail[]): string {
       entries.push(`  ${JSON.stringify(name)}: { input: ${input}; output: ${outputType} };`);
     }
   }
+  const available = new Set(details.map(detail => detail.name));
+  const prompts: string[] = [];
+  const agent: string[] = [];
+  const template = available.has("prompt_template_render");
+  for (const [action, signature] of [
+    ["list", "()"], ["get", "(name: string)"], ["delete", "(name: string, expectedVersion?: string)"],
+    ["upsert", '(spec: Definitions["prompt_template_upsert"]["input"])'],
+    ["preview", "(name: string, vars?: Vars)"], ["render", "(name: string, vars?: Vars)"],
+  ] as const) {
+    const name = "prompt_template_" + action;
+    if (available.has(name)) {
+      const result = action === "render" ? "string" : `Definitions["${name}"]["output"]`;
+      prompts.push(`${action}${signature}: Promise<${result}>`);
+    }
+  }
+  if (available.has("routing_rule_test")) {
+    agent.push('select(spec: Model & { stepKind?: "prompt" | "handoff" }): Promise<Definitions["routing_rule_test"]["output"] & { provenance: string }>');
+  }
+  if (available.has("handoff_task")) {
+    const text = template ? '({ task: string; template?: never } | Template & { task?: never })' : '{ task: string }';
+    agent.push(`start(spec: Model & Omit<Definitions["handoff_task"]["input"], "task"> & ${text}): Promise<Definitions["handoff_task"]["output"]>`);
+  }
+  if (available.has("get_thread_status")) {
+    agent.push('status(handle: { backend: string; threadId: string }): Promise<Definitions["get_thread_status"]["output"]>');
+  }
+  agent.push(template
+    ? 'prompt(spec: Prompt & { template?: never } | Omit<Prompt, "prompt"> & Template & { prompt?: never }): Promise<string>'
+    : "prompt(spec: Prompt): Promise<string>");
   return `export type Definitions = {
 ${entries.join("\n")}
 };
 type Args<T> = Record<never, never> extends T ? [args?: T] : [args: T];
+type Prompt = ${typeOfSchema(promptSchema)};
+type Vars = Record<string, string | number | boolean>;
+type Template = { template: string; vars?: Vars };
+type Model = Omit<Prompt, "prompt" | "cwd" | "maxTokens">;
 export type ScriptContext = {
   input: Readonly<Record<string, unknown>>;
   tools: { [K in keyof Definitions]: (...args: Args<Definitions[K]["input"]>) => Promise<Definitions[K]["output"]> } & {
     call<K extends keyof Definitions>(name: K, ...args: Args<Definitions[K]["input"]>): Promise<Definitions[K]["output"]>;
   };
   ${decisions}
-  agent: { prompt(spec: ${typeOfSchema(promptSchema)}): Promise<string> };
+  agent: { ${agent.join("; ")} };
+  ${prompts.length ? "prompts: { " + prompts.join("; ") + " };" : ""}
+  ${available.has("call_mcp_tool") ? 'embeddings: { embed(request: Definitions["call_mcp_tool"]["input"]): Promise<unknown> };' : ""}
   kv: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; digest(value: unknown): Promise<string> };
   log(...args: unknown[]): void;
   warn(...args: unknown[]): void;
@@ -113,9 +160,27 @@ export type ScriptContext = {
 };`;
 }
 
+const methods = new Map([
+  ["routing_rule_test", "ctx.agent.select({selector,role,backend,model,reasoningEffort,serviceTier,stepKind})"],
+  ["handoff_task", "ctx.agent.start({task,selector,continueAfter})"],
+  ["get_thread_status", "ctx.agent.status(handle)"],
+  ["prompt_template_render", "ctx.prompts.render(name,vars) or {template,vars} instead of task or prompt"],
+  ["prompt_template_list", "ctx.prompts.list()"],
+  ["prompt_template_get", "ctx.prompts.get(name)"],
+  ["prompt_template_preview", "ctx.prompts.preview(name,vars)"],
+  ["prompt_template_upsert", "ctx.prompts.upsert(spec)"],
+  ["prompt_template_delete", "ctx.prompts.delete(name,expectedVersion?)"],
+  ["decisions_invoke", "ctx.decisions.available()/invoke(id,input)/invokeBatch(id,inputs)/classify(spec)"],
+  ["call_mcp_tool", "ctx.embeddings.embed({connectionId,toolName,schemaRevision,arguments})"],
+]);
+
 export function describeScriptSdk(tools: AgentMcpTool[], names?: string[]) {
   if (!names) return {
     tools: tools.map(tool => tool.name).sort(),
+    methods: Object.fromEntries(tools.flatMap(({ name }) => {
+      const method = methods.get(name);
+      return method ? [[method, name]] : [];
+    })),
     usage: "Pass tool for details or tools for TypeScript declarations. Declare exact capabilities with script_upsert. Use script_test with fixtures before script_run.",
     agentPrompt: { capability: "agentPrompt", usage: "ctx.agent.prompt(spec)", inputSchema: promptSchema,
       outputDescription: "One bounded text answer per run. Creates no child thread." },

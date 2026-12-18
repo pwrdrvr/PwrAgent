@@ -12,6 +12,9 @@ import type {
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 
 export type PrAutoDispatchPendingRecord = {
+  /** Once set, only escalation delivery may be retried, never the rebase. */
+  conflictWorkspace?: string;
+  conflictFailure?: string;
   dispatchLease?: {
     expiresAt: number;
     ownerId: string;
@@ -101,6 +104,7 @@ export interface PrAutoDispatchStorage {
     prompt: string;
     maxAttempts: number;
     allowCancelledRearm?: boolean;
+    freshConflict?: boolean;
   }): Promise<PrAutoDispatchScheduleResult>;
   resetThreadPrAutoDispatchForOperator(params: {
     backend: AppServerBackendKind;
@@ -133,7 +137,20 @@ export interface PrAutoDispatchStorage {
     ownerId: string;
     threadId: string;
   }): Promise<boolean>;
+  getThreadPrAutoDispatchLease(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    fingerprint: string;
+  }): Promise<PrAutoDispatchPendingRecord["dispatchLease"]>;
+  claimMergeConflictWorkflow(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    fingerprint: string;
+    ownerId: string;
+    workspace: string;
+  }): Promise<boolean>;
   refundThreadPrAutoDispatch(params: {
+    conflictFailure?: string;
     backend: AppServerBackendKind;
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;

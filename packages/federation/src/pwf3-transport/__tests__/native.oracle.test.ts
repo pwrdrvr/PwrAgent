@@ -238,6 +238,29 @@ const queueEntry = tuple(Id.THREAD_QUEUE, tuple(threadKey, "entry", "id"));
 const queueSummary = tuple(Id.THREAD_QUEUE, tuple(threadKey, "summary"));
 const queueProfiles = new Map([[1, 1], [2, 1]]);
 
+it.each([
+  ["missing idempotency key", PeerRole.client, undefined, undefined, E.ERR_INVALID_REQUEST],
+  ["changed idempotency key", PeerRole.client, "other", undefined, E.ERR_INVALID_REQUEST],
+  ["self-attested caller", PeerRole.client, "id", tuple("owner", ["viewer"], 7, "phone:device-x"), E.ERR_SCOPE_DENIED],
+  ["fictitious prior hop", PeerRole.client, "id", tuple("owner", ["origin", "viewer"], 7), E.ERR_SCOPE_DENIED],
+  ["wrong last hop", PeerRole.gateway, "id", tuple("owner", ["origin", "other"], 7), E.ERR_SCOPE_DENIED],
+  ["gateway as origin", PeerRole.gateway, "id", tuple("owner", ["viewer"], 7), E.ERR_SCOPE_DENIED],
+  ["receiver loop", PeerRole.gateway, "id", tuple("owner", ["host", "viewer"], 7), E.ERR_SCOPE_DENIED],
+  ["narrowed route grant", PeerRole.gateway, "id", tuple("owner", ["origin", "viewer"], 3), E.ERR_SCOPE_DENIED],
+] as const)("rejects a dispatch with %s before calling the application", (_, sender, key, route, code) => {
+  const p = link({ profiles: queueProfiles, scopes: 7n });
+  try {
+    p.send(role(sender));
+    const params = tuple("turn.queue", "owner", "id", 100, Buffer.alloc(32), threadKey, tuple("go"));
+    p.send({ ...rpc, payload: encodeCbor(tuple("command.dispatch", 500, params, key, route)) });
+    const reply = p.read().find(f => f.lane === 2);
+    expect(unwrap(decodeWireError(reply!.payload)).code).toBe(code);
+    expect(p.handle).not.toHaveBeenCalled();
+  } finally {
+    p.session.close();
+  }
+});
+
 it("admits a queue summary with the read-only grant", () => {
   const p = link({ profiles: queueProfiles, scopes: 1n });
   try {

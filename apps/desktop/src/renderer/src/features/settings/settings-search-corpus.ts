@@ -3,6 +3,7 @@ import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connect
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import { isMessagingAcknowledged } from "./guided-setup/messaging-acknowledgment";
 import { pluginsConnectionRoute } from "./plugins-route";
+import { EMBEDDINGS_FOCUS } from "./provider-kinds";
 import {
   SETTINGS_NAV_CATEGORIES,
   SETTINGS_SECTION_LABELS,
@@ -75,6 +76,39 @@ export function settingsSearchRequirements(
       available: Boolean(snapshot.models.codex.discovery.selectedCommand),
       reason: "Set up Codex first",
       fix: { section: "models", sub: "codex" },
+    };
+    // The Embeddings page shows its model, agent and setup cards for the
+    // saved choice in its Embedding model picker; each says what to choose
+    // there first. The managed local model sets its own model and server, so
+    // it hides them.
+    const embeddingsProvider = snapshot.models.embeddings?.provider ?? "off";
+    const embeddingsManaged = embeddingsProvider === "local" && snapshot.models.embeddings?.managedLocal === true;
+    const embeddingsPage = { section: "models" as const, sub: EMBEDDINGS_FOCUS };
+    const useOwnServer = "Choose Your own server first";
+    requirements["embeddings-provider"] = {
+      available: embeddingsProvider !== "off" && !embeddingsManaged,
+      reason: embeddingsManaged ? "Choose Your own server or a hosted provider first" : "Choose an embeddings provider first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-agent-access"] = {
+      available: embeddingsProvider === "openai" || embeddingsProvider === "local",
+      reason: "Choose OpenAI or a model on this Mac first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-endpoint"] = {
+      available: embeddingsProvider === "custom" || (embeddingsProvider === "local" && !embeddingsManaged),
+      reason: embeddingsManaged ? useOwnServer : "Choose Custom hosted or Your own server first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-key"] = {
+      available: embeddingsProvider === "openai" || embeddingsProvider === "openrouter" || embeddingsProvider === "custom",
+      reason: "Choose a hosted embeddings provider first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-local"] = {
+      available: embeddingsProvider === "local" && !embeddingsManaged,
+      reason: useOwnServer,
+      fix: embeddingsPage,
     };
   }
   if (connections) {

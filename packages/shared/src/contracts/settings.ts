@@ -1,3 +1,4 @@
+import type { EmbeddingSettings } from "../embeddings";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { HotCpuCaptureRules, HotCpuRulePlan } from "../hot-cpu-rules";
 import type { DesktopThreadArchivePolicy } from "../thread-archive-policy";
@@ -126,6 +127,48 @@ export const DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS = true;
  * wake the thread only if it fails. A pass ends the watch quietly.
  */
 export const DEFAULT_WATCH_MERGE_BUILDS = true;
+
+export type MergeConflictWorkflowModel = {
+  backend: AppServerBackendKind;
+  model: string;
+  reasoningEffort?: string;
+};
+
+export type MergeConflictWorkflowSettings = {
+  enabled: boolean;
+  workflowSlug: string;
+  modelPlan: {
+    classifier: "default" | "none";
+    judge: "default" | "lowRisk";
+    /** Missing tiers are selected at run time from the available model catalog. */
+    lowRisk?: MergeConflictWorkflowModel;
+    highRisk?: MergeConflictWorkflowModel;
+    testRunner?: MergeConflictWorkflowModel;
+  };
+  thresholds: {
+    lowRiskMaxFiles: number;
+    lowRiskMaxConflictLines: number;
+    maxFixIterations: number;
+    maxCostUsd: number;
+    highRiskPathPatterns: string[];
+  };
+  verificationPolicy: "auto" | "always" | "never";
+};
+
+export const DEFAULT_MERGE_CONFLICT_WORKFLOW: MergeConflictWorkflowSettings = {
+  enabled: false,
+  workflowSlug: "pr-merge-conflict-resolution",
+  modelPlan: { classifier: "default", judge: "default" },
+  thresholds: {
+    lowRiskMaxFiles: 3,
+    lowRiskMaxConflictLines: 80,
+    maxFixIterations: 2,
+    maxCostUsd: 1.5,
+    highRiskPathPatterns: ["**/migrations/**", "**/auth/**", ".github/workflows/**", "**/*lock*"],
+  },
+  verificationPolicy: "auto",
+};
+
 export const DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY = 30;
 export const DEFAULT_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE = 1;
 export const DEFAULT_PAUSE_PR_AUTO_DISPATCH_WHEN_BUDGET_EMPTY = true;
@@ -2133,6 +2176,9 @@ export type DesktopSettingsSnapshot = {
      */
     providerAutomationStatus?: Record<string, DesktopProviderAutomationStatus>;
     /** The decision model and its providers. Absent on older builds. */
+    embeddings?: EmbeddingSettings;
+    embeddingsKeyPresent?: boolean;
+    embeddingsConfigurationId?: string;
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
       /** Optional; sent as a bearer token to the local decision server. */
@@ -2307,6 +2353,7 @@ export type DesktopSettingsSnapshot = {
      * its merge commit on the target branch and wake the thread if it fails.
      */
     watchMergeBuilds?: DesktopSettingsValue<boolean>;
+    mergeConflictWorkflow?: MergeConflictWorkflowSettings;
     /** Configured entries, including entries ignored by the CI run parser. */
     githubEnterpriseHosts?: DesktopGithubEnterpriseHostsSetting;
     githubEnterpriseAccounts?: GithubEnterpriseAccountPin[];
@@ -2631,6 +2678,7 @@ export type DesktopSettingsConfigPatch = {
     /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
     providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */
+    embeddings?: EmbeddingSettings;
     decisionModels?: DesktopDecisionModelSettings;
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
@@ -2702,6 +2750,7 @@ export type DesktopSettingsConfigPatch = {
     prAutoDispatchAllowed?: boolean;
     defaultPrAutoDispatchEnabled?: boolean;
     watchMergeBuilds?: boolean;
+    mergeConflictWorkflow?: MergeConflictWorkflowSettings;
     /** Replaces [git] github_enterprise_hosts. An empty list clears it. */
     githubEnterpriseHosts?: DesktopGithubEnterpriseHostsPatch;
     /** Update these exact hosts. An empty login clears a pin. */
@@ -3493,6 +3542,14 @@ export type OpenPathResponse = {
   missing?: true;
 };
 
+/** Only the saving window can reveal this copy. The destination stays in main. */
+export type SavedMarkdownCopy = { id: string; name: string };
+
+export type SaveMarkdownCopyRequest = {
+  name: string;
+  content: string;
+};
+
 export type ReadMarkdownFileRequest = {
   path: string;
   federationTarget?: FederationTarget;
@@ -3559,6 +3616,7 @@ export type ResolvedTranscriptFile = {
 };
 
 export type ResolveTranscriptFilesResponse = {
+  unavailable?: { reason: "disabled" | "unsupported" | "offline" | "unavailable"; owner?: string };
   files: ResolvedTranscriptFile[];
 };
 
@@ -3757,6 +3815,7 @@ export const SETTINGS_CREDENTIAL_TEST_KINDS = [
   "line",
   "decision-local",
   "decision-jev",
+  "embeddings",
 ] as const;
 
 export type SettingsCredentialTestKind =
@@ -3775,6 +3834,8 @@ export type SettingsCredentialTestResult = {
   status: SettingsCredentialTestStatus;
   /** Wall-clock ms when the test finished. */
   testedAt: number;
+  /** Saved configuration used by the probe, when the probe has one. */
+  configurationId?: string;
   /** Round-trip duration in ms (subprocess wall-clock or HTTP). */
   durationMs: number;
   /** Identity returned by the probe — bot username, account name, etc.
@@ -3790,6 +3851,8 @@ export type SettingsCredentialTestResult = {
 
 export type SettingsCredentialTestRequest = {
   kind: SettingsCredentialTestKind;
+  /** Bind a probe to the settings the operator saw when requesting it. */
+  configurationId?: string;
 };
 
 export type LineRichMenuSetupRequest =

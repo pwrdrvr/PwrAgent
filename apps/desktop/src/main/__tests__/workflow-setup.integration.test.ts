@@ -284,11 +284,11 @@ it("dispatches the stored script revision after publication and never falls back
     expect(await owner.handle("workflow_setup", { ...ref, action: "read" }, caller))
       .toMatchObject({ availability: { scriptPins: true } });
     await run(owner, 1, { status: "succeeded", exit: "historical" });
-    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining(actor), slug, {}, expect.any(AbortSignal), pin);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining(actor), slug, {}, expect.any(AbortSignal), pin, undefined, undefined);
     const mismatch = { ...pin, sourceHash: "0".repeat(64) };
     await owner.handle("workflow_patch_node", { ...ref, node: { ...inspect, pin: mismatch } }, caller);
     await run(owner, 2, { status: "failed" });
-    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining(actor), slug, {}, expect.any(AbortSignal), mismatch);
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining(actor), slug, {}, expect.any(AbortSignal), mismatch, undefined, undefined);
     expect(await scripts.handle("script_runs", { slug }, caller)).toMatchObject([
       { slug, version: 1, sourceHash, revision, status: "succeeded" },
     ]);

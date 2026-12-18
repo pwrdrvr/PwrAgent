@@ -1,3 +1,12 @@
+import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
+import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
+import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
+import { managedEmbeddingAvailable, MANAGED_EMBEDDING_REVISION } from "./embeddings/managed-embedding-manifest";
+import { createManagedEmbeddingOwner } from "./embeddings/managed-embedding-owner";
+import { startManagedEmbeddingProcess } from "./embeddings/managed-embedding-process";
+import { resolveActiveProfileDir, resolvePwragentRoot } from "./profile";
+import { resolveScratchProjectsRoots } from "./app-server/scratch-projects";
+import { tmpdir } from "node:os";
 import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
@@ -131,7 +140,7 @@ import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } fro
 import { initializeDesktopConfigStore } from "./settings/config-store/desktop-config-store-singleton";
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
-import { readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "./app-server/navigation-query-source";
+import { readCreationNavigationIndex, readPublishedCreationNavigationIndex, resetNavigationIndexReads } from "./app-server/navigation-query-source";
 import { appendViewerNavigationPins, loadViewerNavigationPins } from "./app-server/navigation-viewer-pins";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { disposeDesktopAppServerService, getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
@@ -460,6 +469,17 @@ function prewarmInitialThreadList(permit: ProviderDiscoveryPermit): void {
     });
 }
 
+function createManagedEmbeddingRuntime(settings: ReturnType<typeof initializeDesktopSettingsService>) {
+  const directory = path.join(resolveActiveProfileDir(), "models", "managed-embeddings", MANAGED_EMBEDDING_REVISION);
+  return createManagedEmbeddingOwner({
+    readSelection: () => settings.readModelsConfig().embeddings,
+    enableSelection: (expected) => settings.activateManagedEmbeddings(expected),
+    findInstalled: (signal) => readManagedEmbeddingArtifacts(directory, signal),
+    install: (signal, progress) => installManagedEmbeddingArtifacts(directory, signal, progress),
+    start: startManagedEmbeddingProcess,
+  });
+}
+
 let ownerStartup: Promise<OwnerServices> | undefined;
 export type OwnerServices = Awaited<ReturnType<typeof constructOwnerServices>>;
 
@@ -476,6 +496,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const isRunning = (): boolean => !ownerShutdownStarted && ownerStartup === startup;
   installOwnerHostServices(host);
   ownerSubscriptions.add(subscribeManagedRuntimeProgress((event) => host.renderer.managedRuntimeProgress(event)));
+  let managedEmbeddings: ReturnType<typeof createManagedEmbeddingOwner> | undefined;
   shutdownOwner = createShutdownBarrier({
     globalTimeoutMs: MAIN_PROCESS_SHUTDOWN_TIMEOUT_MS,
     logger: mainLog,
@@ -542,7 +563,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       {
         name: "settings-discovery",
         timeoutMs: APP_SERVER_SHUTDOWN_TIMEOUT_MS,
-        run: closeOwnerCommandDiscovery,
+        run: async () => {
+          await Promise.all([closeOwnerCommandDiscovery(), managedEmbeddings?.dispose()]);
+        },
       },
       {
         name: "app-server",
@@ -602,6 +625,27 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     useMachineAcpDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.some(isAcpBackendId),
     useMachineClaudeDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.includes("claude"),
   }));
+  managedEmbeddings = bootMode === "active-profile" && options.recordsRendererReady && managedEmbeddingAvailable()
+    ? createManagedEmbeddingRuntime(settings) : undefined;
+  if (managedEmbeddings) {
+    ownerSubscriptions.add(config.subscribe(["models"], managedEmbeddings.reconcile));
+    ownerSubscriptions.add(managedEmbeddings.dispose);
+    managedEmbeddings.reconcile();
+  }
+  const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(
+    settings, isRunning, undefined, managedEmbeddings?.connection,
+  );
+  registry.setEmbeddingAgentTool(() => embeddingAgentTool(
+    mcpEmbeddings,
+    async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
+    async (caller, fullAccess) => ({
+      allowedRoots: [
+        ...await registry.resolveThreadFileAccessRoots(caller.backend, caller.threadId),
+        ...(fullAccess ? [...resolveScratchProjectsRoots(), tmpdir()] : []),
+      ],
+      privateStorageRoots: [...registry.getLocalFilePrivateStorageRoots(), resolvePwragentRoot()],
+    }),
+  ));
   const service = initializeDesktopAppServerService();
   ownerSubscriptions.add(installGithubMergeStackTransport({
     requestGithubForOperatorMergePreflight: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
@@ -2085,8 +2129,8 @@ wireOwnerRendererEvents();
     },
     // Clicking a card approves the mode it shows, so these handlers skip the agent access ceiling.
     federation: createFederationAgentToolsHandler({ ...federationAgentToolOptions, operatorApproved: true }),
-    federationWithOrigin: (messageOrigin: AppServerThreadMessageOrigin) => createFederationAgentToolsHandler({
-      ...federationAgentToolOptions, operatorApproved: true, resolveMessageOrigin: () => messageOrigin,
+    federationWithOrigin: (messageOrigin: AppServerThreadMessageOrigin, cyberAccessProgram) => createFederationAgentToolsHandler({
+      ...federationAgentToolOptions, operatorApproved: true, cyberAccessProgram, resolveMessageOrigin: () => messageOrigin,
     }),
   });
   ownerSubscriptions.add(registry.onEvent((event) => {
@@ -2811,7 +2855,7 @@ wireOwnerRendererEvents();
   })() : undefined;
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   return {
-    isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, managedEmbeddings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
@@ -2963,6 +3007,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   try {
     await appServerService?.close();
   } finally {
+    resetNavigationIndexReads();
     disposeOperatorRequestService();
   }
 }
