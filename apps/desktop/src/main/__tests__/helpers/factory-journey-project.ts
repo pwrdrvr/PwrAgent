@@ -116,12 +116,12 @@ export function journeySetup(root: string, projectKey: string, base: string, top
       operation: "configure_factory_project_workflow", context: {},
       args: { projectKey, action: "assign_workflow", workflowId: "pr-late", openPrAuthority },
     }),
-    async enable(turnMaxUsd: number) {
+    async enable(turnMaxUsd: number, mergeAuthority: "auto_low" | "observe" = "auto_low") {
       const current = await read();
       const assignment: FactoryProjectWorkflowAssignment = {
         ...current.assignment, openPrAuthority: "auto_ready",
         automation: { ...resolveFactoryProjectAutomation(), mode: "live", spendUsd: 10, jevMaxUsd: 0.02, turnMaxUsd,
-          repairAuthority: "auto_push", mergeAuthority: "auto_low",
+          repairAuthority: "auto_push", mergeAuthority,
           models: { investigation: "coder", review: "coder", repair: "coder", decision: "jev-1.14" } },
       };
       const request = { projectKey, expectedRevision: current.revision, assignment, tracked: true, reattestCosts: true };

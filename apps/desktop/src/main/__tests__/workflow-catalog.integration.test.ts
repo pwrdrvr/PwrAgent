@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { postWorkflowEvent } from "./helpers/signed-workflow-event";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
@@ -29,20 +29,8 @@ const sample = {
   eventName: "webhook", headers: { "x-event": "opened" }, payload: { issue: { id: 42, label: "bug" } },
 };
 
-async function post(pair: WorkflowEventEndpoint, id: string, data: unknown = sample, suffix = "") {
-  const body = JSON.stringify(data);
-  const stamp = String(Math.floor(Date.now() / 1000));
-  const signature = createHmac("sha256", Buffer.from(pair.signingKey!.slice(6), "base64"))
-    .update([id, stamp, body].join(".")).digest("base64");
-  const response = await fetch(pair.url!, {
-    method: "POST", body: body + suffix,
-    headers: {
-      "content-type": "application/json", "webhook-id": id,
-      "webhook-timestamp": stamp, "webhook-signature": "v1," + signature,
-    },
-  });
-  expect(await response.text()).toBe("");
-  return response.status;
+function post(pair: WorkflowEventEndpoint, id: string, data: unknown = sample, suffix = "") {
+  return postWorkflowEvent(pair, id, data, suffix);
 }
 
 function openCatalog(dbPath: string, tempDir: string, allowed = () => true) {

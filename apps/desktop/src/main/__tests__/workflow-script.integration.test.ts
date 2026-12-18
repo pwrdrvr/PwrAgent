@@ -7,6 +7,7 @@ import { WorkflowEngine, workflowSummary } from "@pwragent/owner-core/workflow-g
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { AGENT_NOTIFICATION_LIMITS_DEFAULT } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ScriptCapabilities } from "@pwragent/shared/scripts";
+import type { WorkflowEventEndpoint } from "@pwragent/shared/workflow-event-catalog";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
@@ -25,6 +26,7 @@ import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { openProbe } from "./helpers/workflow-connector";
+import { postWorkflowEvent } from "./helpers/signed-workflow-event";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const actor = { backend: "codex" as const, threadId: "author", turnId: "turn" };
@@ -705,6 +707,8 @@ it("dispatches an exact no-capability message pin after reopen and denies a pin 
         { ...event, kind: "inbound_message", input: {}, enabled: true },
         { kind: "event", eventName: "app.row.created", match: { appId: "A" }, enabled: true,
           input: {}, mapping: { text: "after.text" } },
+        { kind: "event", eventName: "webhook", enabled: true, headers: { "X-Event": "triage" },
+          input: {}, schema: { "issue.title": "string" }, mapping: { text: "issue.title" } },
       ] });
   }
   const owner = await listen();
@@ -742,6 +746,27 @@ it("dispatches an exact no-capability message pin after reopen and denies a pin 
   vi.spyOn(store, "recover").mockImplementationOnce((_, report) => recover(() => false, report));
   next.start({ available: () => true, changed: () => {} });
   await check(2);
+  // A real signed delivery both wakes a filtered run and starts the two
+  // subscribed rules. Neither a delivery replay nor its data grants tools.
+  const listener = { slug: "watch-issue", version: 1 };
+  await call("workflow_upsert", { graph: {
+    ...listener, id: listener.slug, inputs: {}, limits: { maxIterations: 1, maxStepsPerRun: 1 },
+    nodes: [{ id: "listen", type: "wait", when: "event", event: "webhook", filter: { "issue.number": 7 }, timeoutMs: 60000 }],
+    edges: [{ from: "listen", port: "ok", exit: "confirmed" }],
+  } });
+  const { id } = await call("workflow_trigger", listener);
+  const waiting = () => store.load(actor, String(id));
+  await vi.waitFor(() => expect(waiting().status).toBe("waiting"));
+  const pair = await next.desktop({ operation: "workflow_event_endpoint", actor, args: { action: "rotate" } }) as WorkflowEventEndpoint;
+  const fire = (delivery: string, number: number, kind: string) => postWorkflowEvent(pair, delivery, {
+    eventName: "webhook", headers: { "x-event": kind }, payload: { issue: { title: "inspect fixture", number } },
+  });
+  expect(await fire("miss", 8, "ignored")).toBe(202);
+  expect(waiting().status).toBe("waiting");
+  await check(2);
+  expect(await Promise.all([fire("match", 7, "triage"), fire("match", 7, "triage")])).toEqual([202, 202]);
+  await check(3);
+  await vi.waitFor(() => expect(waiting()).toMatchObject({ status: "succeeded", exit: "confirmed", count: 1 }));
   expect(forge).not.toHaveBeenCalled();
 });
 
