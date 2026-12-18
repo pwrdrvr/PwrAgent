@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { planUnitRetry, unitRetryNamePattern, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { planUnitRetry, unitRetryNamePattern, verifyInitialUnitRun, unresolvedUnitTests } from "./retry-failures.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const vitest = path.join(root, "node_modules/vitest/vitest.mjs");
@@ -47,11 +47,11 @@ describe("Vitest retry name oracle", () => {
         const pattern = unitRetryNamePattern([test]);
         const retry = run(directory, `retry-${index}`, "retry", { pattern });
         expect(retry.result.status, retry.result.stderr).toBe(0);
-        expect(verifyUnitRetry({ tests: [test] }, retry.report), test.name).toBe(true);
+        expect(unresolvedUnitTests({ tests: [test] }, retry.report, retry.result.status), test.name).toEqual([]);
       }
       const batch = run(directory, "retry-batch", "retry", { pattern: unitRetryNamePattern(plan.tests) });
       expect(batch.result.status, batch.result.stderr).toBe(0);
-      expect(verifyUnitRetry(plan, batch.report)).toBe(true);
+      expect(unresolvedUnitTests(plan, batch.report, batch.result.status)).toEqual([]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -86,8 +86,8 @@ describe("Vitest retry name oracle", () => {
       expect(forced.report.suites).toEqual(clean.report.suites);
       expect(verifyInitialUnitRun(clean.report)).toBe(true);
       expect(verifyInitialUnitRun(forced.report)).toBe(false);
-      expect(verifyUnitRetry({ tests: [test] }, clean.report)).toBe(true);
-      expect(verifyUnitRetry({ tests: [test] }, forced.report)).toBe(false);
+      expect(unresolvedUnitTests({ tests: [test] }, clean.report, clean.result.status)).toEqual([]);
+      expect(() => unresolvedUnitTests({ tests: [test] }, forced.report, forced.result.status)).toThrow();
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
