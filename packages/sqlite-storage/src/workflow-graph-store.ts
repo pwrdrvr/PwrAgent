@@ -81,6 +81,10 @@ export type WorkflowEntry = WorkflowTaskDetail & {
   receipt?: WorkflowAccounting;
   evidence?: Pick<WorkflowStep, "prompts" | "routes">;
   fingerprint?: string;
+  // Only pinned guests that have used exclusively journaled operations
+  // may be reconstructed. These digests never contain guest payloads.
+  script?: { invocation: string; paid?: string };
+  scriptTask?: true;
   project?: string;
 };
 
@@ -133,6 +137,13 @@ export class WorkflowGraphStore implements WorkflowStore {
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(taskId, scope(actor), key, runId, process.pid, entry.status, JSON.stringify(entry));
       return entry;
     }).immediate();
+  }
+
+  scriptHandoff(actor: WorkflowActor, id: string): WorkflowEntry | undefined {
+    const key = JSON.stringify(["handoff:" + actor.turnId, "s-" + id, 1, 0]);
+    const row = this.state.raw.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND identity = ?")
+      .get(scope(actor), key) as { metadata: string } | undefined;
+    return row && JSON.parse(row.metadata);
   }
 
   task(actor: WorkflowActor, taskId: string): WorkflowEntry {

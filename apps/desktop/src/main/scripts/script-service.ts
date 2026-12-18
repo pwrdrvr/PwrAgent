@@ -28,6 +28,8 @@ import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
+import type { ScriptJournal } from "../workflows/workflow-script-journal";
+import { taskOperation } from "./script-steps";
 import { runScript, runScriptFixture } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
@@ -155,6 +157,7 @@ export class ScriptService {
     reportPrompt?: (receipt: import("@pwragent/shared/prompt-template").PromptReceipt) => void,
     reportRoute?: (decision: TurnRouteDecision) => void,
     capabilityFree = false,
+    journal?: ScriptJournal,
   ) {
     const location = await this.location(actor);
     signal.throwIfAborted();
@@ -173,19 +176,33 @@ export class ScriptService {
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
     if (capabilityFree && (!pin?.revision || Object.values(script.manifest.capabilities).some(value =>
       Array.isArray(value) ? value.length : !!value))) throw new Error("Message scripts must have no capabilities");
-    tools?.forEach(checkWorkflowTool);
+    const grants = journal?.recovering ? this.host.assignedAgents?.store.tools(actor) : undefined;
+    if (grants && ((decisions && !grants.includes("decisions_invoke"))
+      || (script.manifest.capabilities.scripts && !grants.includes("script_run"))
+      || tools?.some(name => !grants.includes(name)))) throw new ScriptToolError("CAPABILITY_DENIED");
+    for (const name of tools ?? []) {
+      if (journal && taskOperation(name) && (name !== "workflow_task_start" || reportSpend)) continue;
+      checkWorkflowTool(name);
+    }
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
     // Carry the owner-observed digest through copies and retries independently
     // of the graph's editable arguments. Manual runs have no admitted revision.
     if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
       input = { ...input, feedbackRevision: forge.feedbackRevision };
     }
-    const execute = () => this.execute(script, project, actor, input, signal, { workflow: true, pinned: !!pin?.revision, forge, reportSpend, reportRoute });
+    journal?.bind(script.revision, project, input);
+    const execute = () => this.execute(script, project, actor, input, signal, {
+      workflow: true, pinned: !!pin?.revision, forge, journal, reportRoute,
+      reportSpend: reportSpend && (usage => {
+        reportSpend(usage);
+        journal?.admitted();
+      }),
+    });
     const result = script.scope === "builtin" && slug === "pr-ci-classify"
       ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute, input)
       : await execute();
     result.prompts?.forEach(receipt => reportPrompt?.(receipt));
-    if (!result.agentPromptCount && !result.decisionCallCount) {
+    if (!journal && !result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
     }
     if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
@@ -213,7 +230,8 @@ export class ScriptService {
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs, reportSpend, reportRoute, pinned, parentRunId, nestedBudget = { remaining: 8 } }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend, reportRoute, pinned, parentRunId, journal, nestedBudget = { remaining: 8 } }: {
+      journal?: ScriptJournal;
       reportRoute?: (decision: TurnRouteDecision) => void;
       pinned?: boolean;
       parentRunId?: string;
@@ -356,7 +374,7 @@ export class ScriptService {
         if (timeoutMs <= 0) throw Error("Script deadline exceeded");
         return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs, admit);
       },
-    }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge), signal, runTimeoutMs)
+    }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge, journal?.recovering), signal, runTimeoutMs, journal)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 

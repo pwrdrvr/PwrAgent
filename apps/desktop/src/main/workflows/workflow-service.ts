@@ -684,7 +684,7 @@ export class WorkflowService {
         return this.wait(actor, node, signal);
       },
       journaled: true,
-      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute) => {
+      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute, journal) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         let latest: PromptReceipt | undefined;
@@ -721,7 +721,7 @@ export class WorkflowService {
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
             const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
-              node.inference === "bounded" ? reportSpend : undefined, forge, record, reportRoute);
+              node.inference === "bounded" ? reportSpend : undefined, forge, record, reportRoute, false, journal);
             if (latest?.skipped) return suppressedScript;
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());

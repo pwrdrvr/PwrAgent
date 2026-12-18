@@ -96,8 +96,32 @@ export type ScriptTask = ScriptModelRequest & ({ task: string } | ScriptTemplate
 export type ScriptTaskHandle = { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string };
 export type ScriptMcpRequest = ScriptConnectorGrant & { arguments: ScriptData };
 
+export type ScriptStepTask = ScriptModelRequest & {
+  task: string;
+  title?: string;
+  workspaceMode?: "none";
+  waitForCompletion?: boolean;
+  timeoutMs?: number;
+  failOnTaskFailure?: boolean;
+  outputSchema?: ScriptData;
+};
+
+/** Use each label once per invocation. Pinned graph steps replay inside the
+ * same occurrence. A standalone invocation always starts a fresh scope. */
+export type ScriptSteps = {
+  rawLlm(label: string, config: ScriptPrompt & { schema?: never }): Promise<string>;
+  rawLlm(label: string, config: ScriptPrompt & { schema: ScriptData }): Promise<unknown>;
+  agentTask(label: string, config: ScriptStepTask & { waitForCompletion: false }): Promise<import("./workflow-setup").WorkflowTaskDetail>;
+  agentTask(label: string, config: ScriptStepTask): Promise<unknown>;
+  status(label: string, handle: { taskId: string }): Promise<import("./workflow-setup").WorkflowTaskDetail>;
+  cancel(label: string, handle: { taskId: string }): Promise<import("./workflow-setup").WorkflowTaskDetail>;
+  swarmScript(label: string, config: ScriptPin & { slug: string; revision: string; input?: ScriptData }): Promise<unknown>;
+  decision(label: string, config: ScriptData): Promise<unknown>;
+};
+
 export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefined> = Readonly<{
   input: Readonly<ScriptData>;
+  step: ScriptSteps;
   tools: T extends ScriptToolDefinitions ? ScriptTools<T> : { call(name: string, args?: ScriptData): Promise<unknown> }
     & Record<string, (args?: ScriptData) => Promise<unknown>>;
   scripts: { run(spec: ScriptPin & { slug: string; revision: string; input?: ScriptData }): Promise<unknown> };

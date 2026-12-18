@@ -10,13 +10,14 @@ import { finalTurnOutputText } from "@pwragent/shared/turn-output";
 import { workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
 import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
 import { getMainLogger } from "../log";
+import { workflowScriptJournal, type ScriptJournal } from "./workflow-script-journal";
 import type { ScriptPolicy } from "../scripts/script-access";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { assistantOutputForTurn } from "../app-server/thread-transcript-helpers";
 import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
 
 type Start = (signal: AbortSignal, accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void,
-  redirect: (todoId?: string) => void) => Promise<unknown>;
+  redirect: (todoId?: string) => void, entry: WorkflowEntry) => Promise<unknown>;
 type Active = { stop: AbortController; result: Promise<WorkflowEntry>; handle: Promise<WorkflowEntry> };
 
 function detail(entry: WorkflowEntry): WorkflowTaskDetail {
@@ -37,6 +38,7 @@ class UnconfirmedTurn extends Error {
 export class WorkflowTasks {
   private readonly deadlines = new Map<string, NodeJS.Timeout>();
   private readonly active = new Map<string, Active>();
+  private readonly scriptAdmissions = new Map<string, (turn: WorkflowActor, taskId: string) => void>();
 
   constructor(
     private readonly store: WorkflowGraphStore,
@@ -54,6 +56,8 @@ export class WorkflowTasks {
 
   recover(alive: (pid: number) => boolean) {
     for (const entry of this.store.pendingTasks(alive)) {
+      if (entry.kind === "action" && entry.script && entry.status === "running") continue;
+      if (entry.scriptTask && this.store.scriptHandoff(entry.actor, entry.taskId)) continue;
       if (entry.status === "dispatching" || entry.kind === "action") {
         this.store.transitionTask(entry, "unknown", {});
       } else if (entry.deadline <= this.now() || entry.detached || entry.kind === "handoff") {
@@ -240,7 +244,7 @@ export class WorkflowTasks {
     const redirect = (todoId?: string) => finish("redirected_to_todo", { redirectedToTodo: true, todoId });
     void Promise.resolve().then(() => {
       signal.throwIfAborted();
-      return start ? start(signal, admit, redirect) : this.resume(entry, signal);
+      return start ? start(signal, admit, redirect, entry) : this.resume(entry, signal);
     }).then(value => {
       if (signal.aborted || ended(entry.status)) return;
       if (this.now() >= entry.deadline) return stop.abort("timeout");
@@ -302,8 +306,8 @@ export class WorkflowTasks {
     }
     if (!ended(entry.status)) {
       const active = this.active.get(entry.taskId)
-        ?? (fresh || (entry.turn && entry.kind !== "action")
-          ? this.watch(entry, fresh ? start : undefined, accepted, signal, receipt, evidence) : undefined);
+        ?? (fresh || entry.script || (entry.turn && entry.kind !== "action")
+          ? this.watch(entry, fresh || entry.script ? start : undefined, accepted, signal, receipt, evidence) : undefined);
       if (!active) {
         // An unacknowledged submission can have reached the provider. Another
         // owner may still supply a receipt. Never manufacture a second task.
@@ -329,7 +333,9 @@ export class WorkflowTasks {
     return { ...workflowObject(value), taskId: entry.taskId, status: entry.status };
   }
 
-  wrap(actor: WorkflowActor, forge: WorkflowForgeContext | undefined, action: WorkflowPorts["action"]): WorkflowPorts["action"] {
+  wrap(actor: WorkflowActor, forge: WorkflowForgeContext | undefined, action: (
+    ...args: [...Parameters<WorkflowPorts["action"]>, journal?: ScriptJournal]
+  ) => Promise<unknown>): WorkflowPorts["action"] {
     return async (node, args, signal, accepted, step, origin, spend, receipt, reportRoute) => {
       if (!step.journaled) return action(node, args, signal, accepted, step, origin, spend, receipt, reportRoute);
       const taskId = randomUUID();
@@ -363,9 +369,16 @@ export class WorkflowTasks {
         }
       };
       try {
-        return await this.execute(entry, (abort, admit) =>
+        return await this.execute(entry, (abort, admit, _redirect, current) =>
           action(node, args, abort, admit, item, { ...origin, ...(child ? { taskId } : {}) }, spend, receipt,
-            decision => reportRoute?.(decision, item)),
+            decision => reportRoute?.(decision, item),
+            node.type === "script" && node.pin?.revision
+              ? workflowScriptJournal(this.store, current, receipt, evidence, abort, admit,
+                (id, listener) => {
+                  const key = this.admissionKey(actor, "s-" + id);
+                  this.scriptAdmissions.set(key, listener);
+                  return () => this.scriptAdmissions.delete(key);
+                }, id => this.resumeScriptTask(actor, id, abort)) : undefined),
         (turn, effective) => {
           publish();
           accepted(turn, effective);
@@ -374,6 +387,33 @@ export class WorkflowTasks {
         publish();
       }
     };
+  }
+
+  private admissionKey(actor: WorkflowActor, stepId: string) {
+    return JSON.stringify([actor.backend, actor.threadId, actor.turnId, stepId]);
+  }
+
+  // The existing handoff owns the absolute deadline, cancellation and
+  // observer. Reattach by the owner's opaque label ID, never delegate again.
+  private async resumeScriptTask(actor: WorkflowActor, id: string, signal: AbortSignal) {
+    let entry = this.store.scriptHandoff(actor, id);
+    workflowCheck(entry?.kind === "handoff", "missing script handoff");
+    await this.check(entry);
+    signal.throwIfAborted();
+    if (!entry.detached && !ended(entry.status)) {
+      const active = this.active.get(entry.taskId);
+      workflowCheck(active, "missing handoff observer");
+      const cancel = () => active.stop.abort(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        entry = await active.result;
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
+    }
+    signal.throwIfAborted();
+    const output = entry.result && !entry.detached ? workflowObject(this.store.read(entry.result)).value : undefined;
+    return { ...detail(entry), output };
   }
 
   async start(actor: WorkflowActor, args: WorkflowData, signal?: AbortSignal, scriptRouting?: ScriptPolicy["scriptRouting"]) {
@@ -387,6 +427,7 @@ export class WorkflowTasks {
       deadline: this.now() + duration, detached: waitForCompletion === false,
       fingerprint: createHash("sha256").update(canonicalJson([task, duration, waitForCompletion !== false])).digest("hex"),
     };
+    const onAdmission = this.scriptAdmissions.get(this.admissionKey(actor, entry.stepId));
     return this.execute(entry, async (abort, admit, redirect) => {
       await this.check(entry);
       abort.throwIfAborted();
@@ -402,6 +443,6 @@ export class WorkflowTasks {
       const turn = { backend, threadId, turnId };
       admit(turn);
       return this.resume({ ...entry, turn }, abort);
-    }, undefined, signal) as Promise<WorkflowTaskDetail & { output?: unknown }>;
+    }, onAdmission && (turn => onAdmission(turn, entry.taskId)), signal) as Promise<WorkflowTaskDetail & { output?: unknown }>;
   }
 }

@@ -65,11 +65,14 @@ export function cursorProject(
 // Bind the receipt to the verified publication, before a scheduler applies
 // its shorter deadline. Keep the runner and its single finish transaction.
 export function scriptRunStore(
-  store: ScriptStorePort, manifest: ScriptManifest, revision: string, merge?: ScriptCursorMerge,
+  store: ScriptStorePort, manifest: ScriptManifest, revision: string, merge?: ScriptCursorMerge, recovering = false,
 ): Pick<ScriptStorePort, "read" | "finish"> {
   return {
     read: (scope, key) => store.read(scope, key),
     finish(scope, record, changes) {
+      // A crash can follow history insertion but precede the graph checkpoint.
+      // Reconstruct only a missing receipt. History reads are capped at 100.
+      if (recovering && store.runs(scope).some(item => item.runId === record.runId)) return;
       store.finish(scope, { ...record, revision, sourceHash: manifest.sourceHash }, changes, merge);
     },
   };

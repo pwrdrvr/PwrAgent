@@ -1,0 +1,198 @@
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import { StaleWorkflowCheckpoint, type WorkflowRun, type WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
+import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ScriptFileStore } from "../scripts/script-file-store";
+import { ScriptService } from "../scripts/script-service";
+import { compileScript } from "../scripts/script-worker";
+import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { WorkflowService } from "../workflows/workflow-service";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+
+const actor = { backend: "codex" as const, threadId: "owner", turnId: "turn" };
+
+it("reconstructs a pinned guest twice from its labeled success and caught failure with one effect and one bill each", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("script-step-");
+  const nested = vi.fn(async () => ({ number: 7 }));
+  const prompt = vi.fn(async () => { throw Error("private provider error"); });
+  const host = {
+    getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
+    resolveThreadFileAccessRoots: async () => [tempDir], callScriptTool: nested, generateStructuredObject: prompt,
+  } as unknown as DesktopBackendRegistry;
+
+  function open(crash: boolean) {
+    const db = StateDb.open(dbPath);
+    const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+    const scripts = new ScriptService(host, registry);
+    const terminal = Promise.withResolvers<WorkflowRun>();
+    class Store extends WorkflowGraphStore {
+      override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+        const done = ["failed", "succeeded"].includes(run.status);
+        if (done && crash) {
+          terminal.resolve(structuredClone(run));
+          throw new StaleWorkflowCheckpoint("Lost owner before checkpoint");
+        }
+        super.save(run, ...steps);
+        if (done) terminal.resolve(run);
+      }
+      override recover() { return super.recover(() => false); }
+      override pendingTasks() { return super.pendingTasks(() => false); }
+    }
+    const store = new Store(db, path.join(tempDir, "graphs"), []);
+    const service = new WorkflowService(host, vi.fn(), () => false, url => url, store, scripts);
+    return { store, db, service, registry, scripts, terminal: terminal.promise, close() { service.stop(); db.close(); } };
+  }
+
+  let owner = open(true);
+  try {
+    owner.registry.upsert({ slug: "inner", capabilities: { tools: ["get_forge_status"] },
+      source: "export default async function(ctx) { return ctx.tools.get_forge_status({}); }" });
+    const child = owner.registry.get("inner");
+    owner.registry.upsert({ slug: "parent", capabilities: { tools: ["get_forge_status"], scripts: true, agentPrompt: true },
+      source: `export default async function(ctx) {
+        const result = await ctx.step.swarmScript("inspect", { slug: "inner", revision: "${child.revision}" });
+        try { await ctx.step.rawLlm("review", { prompt: "private prompt" }); }
+        catch (e) { if (e.code === "CALL_FAILED" && result.number === 7) return "accepted"; }
+        throw Error("wrong replay");
+      }` });
+    const pin = { revision: owner.registry.get("parent").revision };
+    owner.store.publish({ id: "probe", slug: "probe", version: 1, inputs: {},
+      nodes: [{ id: "run", type: "script", slug: "parent", inference: "bounded", pin, timeoutMs: 30000 }],
+      edges: [{ from: "run", port: "ok", exit: "done" }], limits: { maxStepsPerRun: 2, maxIterations: 1 } });
+    const { writes } = await measureSqliteWrites(async () => {
+      await owner.service.handle("workflow_trigger", { slug: "probe", input: {} }, { ...actor, transport: "mcp" });
+      await owner.terminal;
+    });
+    const original = await owner.terminal;
+    expect(original).toMatchObject({ status: "succeeded", count: 1 });
+    for (const crash of [true, false]) {
+      // Lose just the outer result, as if the process died between the final
+      // labeled call and the guest returning to the workflow owner.
+      owner.db.raw.prepare(`UPDATE workflow_action_journal SET state = 'running',
+        metadata = json_set(json_remove(metadata, '$.result'), '$.status', 'running')
+        WHERE run = ? AND json_extract(metadata, '$.stepId') = 'run'`).run(original.id);
+      owner.close();
+      owner = open(crash);
+      const guest = vi.spyOn(owner.scripts, "workflow");
+      owner.service.start();
+      expect(await owner.terminal).toMatchObject({ id: original.id, status: "succeeded", count: 1 });
+      expect(guest).toHaveBeenCalledOnce();
+      expect(nested).toHaveBeenCalledOnce();
+      expect(prompt).toHaveBeenCalledOnce();
+    }
+    const runs = (slug: string) => owner.scripts.handle("script_runs", { slug }, { ...actor, transport: "mcp" });
+    const parents = await runs("parent") as { runId: string }[];
+    expect(parents).toHaveLength(1);
+    expect(await runs("inner")).toMatchObject([{ parentRunId: parents[0]!.runId, revision: child.revision }]);
+    const history = owner.store.runs(actor, original.id);
+    expect(history.steps![0]!.accounting).toMatchObject([{ estimatedMicros: 100000 }]);
+    expect(owner.db.raw.prepare("SELECT id FROM automation_savings WHERE run_id = ?").all(original.id)).toHaveLength(1);
+    expect(JSON.stringify(owner.db.raw.prepare("SELECT * FROM workflow_action_journal").all())).not.toContain("private");
+    expectSqliteWriteBudget({ scenario: "workflow-script-steps", note: "Pinned nested success and paid failure before lost graph checkpoint", writes });
+  } finally {
+    owner.close();
+    removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
+  }
+});
+
+it("reattaches a waiting task by the owner claim without another submission or a renewed deadline", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("script-step-task-");
+  const turn = { ...actor, threadId: "worker", turnId: "answer" };
+  const handoff = vi.fn(async () => turn);
+  const admission = Promise.withResolvers<void>();
+  const requests: string[] = [];
+
+  function open(ready: boolean) {
+    const db = StateDb.open(dbPath);
+    const terminal = Promise.withResolvers<WorkflowRun>();
+    class Store extends WorkflowGraphStore {
+      override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+        super.save(run, ...steps);
+        if (["failed", "succeeded"].includes(run.status)) terminal.resolve(run);
+      }
+      override recover() { return super.recover(() => false); }
+      override pendingTasks() { return super.pendingTasks(() => false); }
+      override admitTurn(run: WorkflowRun, step: WorkflowStep, index: number) {
+        super.admitTurn(run, step, index);
+        admission.resolve();
+      }
+    }
+    const store = new Store(db, path.join(tempDir, "graphs"), []);
+    const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+    const host = {
+      getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
+      resolveThreadFileAccessRoots: async () => [tempDir], onEvent: () => () => {}, interruptTurn: vi.fn(async () => {}),
+      readThread: async () => ({ replay: { entries: [{
+        type: "message", role: "assistant", turn: { id: "answer", status: "completed" }, text: '{"ok":true}',
+      }] } }),
+      callScriptTool: async (...args: Parameters<DesktopBackendRegistry["callScriptTool"]>) => {
+        const [who, name, params, signal, policy] = args;
+        requests.push(name);
+        if (name === "handoff_task") return handoff();
+        return server.callFromScript(who, name, params, signal, policy, async () => true);
+      },
+    } as unknown as DesktopBackendRegistry;
+    const scripts = new ScriptService(host, registry);
+    const workflow = vi.spyOn(scripts, "workflow");
+    const service = new WorkflowService(host, async () => ({ state: ready ? "satisfied" : "waiting" }),
+      () => false, url => url, store, scripts);
+    const catalogs = resolveAgentToolCatalogs({ workflowHandler: service.handle });
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => catalogs, resolveCallContext: () => actor, authorizeToolCall: () => null,
+    });
+    return { service, store, registry, db, terminal: terminal.promise, async close() {
+      service.stop();
+      await Promise.allSettled(workflow.mock.results.map(result => result.value));
+      db.close();
+    } };
+  }
+
+  let owner = open(false);
+  try {
+    owner.registry.upsert({ slug: "task", capabilities: { tools: ["workflow_task_start"] },
+      source: `export default async function(ctx) {
+        const result = await ctx.step.agentTask("answer", { task: "Check", timeoutMs: 20000,
+          outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } });
+        if (!result.ok) throw Error("missing structured answer");
+        return result;
+      }` });
+    owner.store.publish({ id: "probe", slug: "probe", version: 1, inputs: {},
+      nodes: [{ id: "run", type: "script", slug: "task", inference: "bounded",
+        pin: { revision: owner.registry.get("task").revision }, timeoutMs: 30000 }],
+      edges: [{ from: "run", port: "ok", exit: "done" }], limits: { maxStepsPerRun: 2, maxIterations: 1 } });
+    const { writes } = await measureSqliteWrites(async () => {
+      await owner.service.handle("workflow_trigger", { slug: "probe", input: {} }, { ...actor, transport: "mcp" });
+      expect(await Promise.race([admission.promise, owner.terminal])).toBeUndefined();
+    });
+    const handle = () => owner.db.raw.prepare(`SELECT task, json_extract(metadata, '$.deadline') AS deadline
+      FROM workflow_action_journal WHERE json_extract(metadata, '$.kind') = 'handoff'`).get() as { task: string; deadline: number };
+    const initial = handle();
+    await owner.close();
+    owner = open(true);
+    owner.service.start();
+    const run = await owner.terminal;
+    expect(run.status).toBe("succeeded");
+    expect(handle()).toEqual(initial);
+    expect(requests).toEqual(["workflow_task_start", "handoff_task"]);
+    expect(handoff).toHaveBeenCalledOnce();
+    expect(owner.store.runs(actor, run.id).steps![0]!.accounting).toMatchObject([
+      { turn, taskId: initial.task, taskStatus: "completed" },
+    ]);
+    expect(owner.store.savings().workflowReceipts(run.id)).toHaveLength(1);
+    expectSqliteWriteBudget({ scenario: "workflow-script-task", note: "Claim graph script and admit its exact handoff turn", writes });
+  } finally {
+    await owner.close();
+    removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
+  }
+});
