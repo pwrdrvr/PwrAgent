@@ -125,7 +125,7 @@ export interface FactoryOpenTrackerSettingsRequest {
  * and no back bar, because the control that asks for it floats over every
  * Factory view rather than belonging to one project's place.
  */
-export type FactorySettingsDestination = "director-voice";
+export type FactorySettingsDestination = "director-voice" | "forge-tools" | "pr-automation";
 
 /**
  * Where Director voice is configured. Voice runs on the local Codex App
@@ -141,6 +141,8 @@ export const FACTORY_DESTINATION_SETTINGS_ROUTES: Readonly<
   Record<FactorySettingsDestination, FactorySettingsRoute>
 > = {
   "director-voice": DIRECTOR_VOICE_SETTINGS_ROUTE,
+  "forge-tools": { section: "git", subsection: "agent-forge-tools" },
+  "pr-automation": { section: "git", subsection: "pull-request-automation" },
 };
 
 export function factoryDestinationSettingsRoute(

@@ -1,0 +1,63 @@
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import { resolveFactoryProjectAutomation, type FactoryLocalItem, type FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
+import { changeLaunchModel, launchThreads } from "../factory-launch-policy";
+import { stageTurnLink } from "../factory-stage-link";
+
+const reference = "pwragent://thread/one?backend=codex";
+
+it("never inherits a cost guarantee across a role change, including a fallback change", () => {
+  fc.assert(fc.property(fc.constantFrom(...(["decision", "investigation", "repair", "review", "fallback"] as const)), fc.nat(200), (role, bound) => {
+    const automation = { ...resolveFactoryProjectAutomation(), jevMaxUsd: 0, turnMaxUsd: bound };
+    const changed = changeLaunchModel({
+      tracked: true, daily: "3", turn: String(bound), jev: "0", ready: false, steps: [], automation, attest: true,
+    }, role, "another");
+    expect([changed.turn, changed.jev, changed.attest]).toEqual(["", "", false]);
+    expect(changed.automation.turnMaxUsd).toBeUndefined();
+    expect(changed.automation.jevMaxUsd).toBeUndefined();
+  }));
+});
+
+it("uses one indexed pass and lists each owner reference once even when peers repeat rows", () => {
+  const names = fc.array(fc.integer({ min: 0, max: 24 }), { maxLength: 48, size: "max" }).map((ids) => ids.map(String));
+  fc.assert(fc.property(names, names, names, (eligible, excluded, refs) => {
+    let visits = 0;
+    const items = refs.map((ref) => ({
+      get projectKey() { visits++; return "p"; }, threadRef: ref,
+    } as FactoryLocalItem));
+    const saved = { projectKey: "p", eligibleThreadRefs: eligible } as FactoryProjectSetupSnapshot;
+    const result = launchThreads(saved, items, excluded);
+    const expected = [...eligible, ...excluded, ...refs].filter((ref, i, all) => all.indexOf(ref) === i);
+    expect(result.map(({ ref }) => ref)).toEqual(expected);
+    expect(result.filter((row) => row.excluded).map((row) => row.ref)).toEqual(expected.filter((ref) => excluded.includes(ref)));
+    expect(visits).toBe(refs.length);
+  }));
+});
+
+it("fences a late transcript page after changing the active trace", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 0, max: 4 }), async (scheduler, target) => {
+    let active = true;
+    let reads = 0;
+    const link = stageTurnLink(async (request) => {
+      expect(request.viewOnly).toBe(true);
+      expect(request.countsAsActivity).toBe(false);
+      const page = reads++;
+      return scheduler.schedule(Promise.resolve({
+        threadId: "one", backend: "codex" as const, fetchedAt: 1,
+        replay: {
+          messages: [],
+          entries: [{ type: "message" as const, role: "assistant" as const, text: "", id: "msg-" + page, turn: { id: "turn-" + page } }],
+          pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: String(page) },
+        },
+      }), "page");
+    }, reference, "turn-" + target, () => active);
+    const close = scheduler.schedule(Promise.resolve(), "close").then(() => { active = false; });
+    await scheduler.waitAll();
+    const result = await link;
+    await close;
+    const events = scheduler.report().map((event) => event.label);
+    const firstClose = events.indexOf("close");
+    expect(result).toBe(firstClose > target ? reference + "&messageId=msg-" + target : undefined);
+    expect(reads).toBeLessThanOrEqual(Math.min(firstClose + 1, target + 1));
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
+});

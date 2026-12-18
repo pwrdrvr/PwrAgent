@@ -23,6 +23,7 @@ import {
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
@@ -589,6 +590,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     snoozeFactoryPullRequest: vi.fn(async () => ({ ok: "snooze" })),
     unsnoozeFactoryPullRequest: vi.fn(async () => ({ removed: true })),
     listFactoryProjects: vi.fn(async () => [{ key: "directory:/repo" }]),
+    readFactoryStageHistory: vi.fn(),
     readFactoryLocalItems: vi.fn(async () => []),
     advanceFactoryLocalStep: vi.fn(async () => ({ ok: "advance" })),
     openFactoryLocalPullRequest: vi.fn(async () => ({ ok: "openPr" })),
@@ -626,6 +628,12 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, policy: "local_main_only", payload: false, spy: () => ipcMocks.settingsReturn.dismiss },
     { channel: FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, policy: "local_factory_only", spy: () => ipcMocks.settingsReturn.takeRestore },
     { channel: FACTORY_PROJECTS_CHANNEL, policy: "local_factory_only", spy: () => ownerMocks.listFactoryProjects },
+    {
+      channel: FACTORY_READ_STAGE_HISTORY_CHANNEL,
+      policy: "local_factory_only",
+      payload: "pwragent://thread/thr-1?backend=codex",
+      spy: () => ownerMocks.readFactoryStageHistory,
+    },
     {
       channel: FACTORY_OPEN_THREAD_CHANNEL,
       policy: "local_factory_only",

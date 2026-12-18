@@ -16,6 +16,8 @@ import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
+import { launchApproval } from "./factory-launch-policy";
+import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
   resolveFactoryLocalDrawerOwnerCopy,
@@ -58,6 +60,7 @@ function FactoryLocalDrawerSheet(props: {
     commitMessage?: string;
     branchName?: string;
     draft?: boolean;
+    approval?: FactoryAdvanceLocalStepRequestPayload["approval"];
     landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
   }) => Promise<void> | void;
   onControlContinuation?: (params: {
@@ -100,6 +103,7 @@ function FactoryLocalDrawerSheet(props: {
   const protectedLate = item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
+  const approval = launchApproval(item);
   const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
   const landingHead = item.headOid;
   const landingBase = item.git.baseTipCommit;
@@ -184,6 +188,15 @@ function FactoryLocalDrawerSheet(props: {
         label: "Open thread",
         onClick: () => onOpenThread(item.threadRef),
       };
+    }
+    if (protectedLate) {
+      if (approval && !isHeld) {
+        return {
+          label: "Approve ready PR at " + approval.headOid.slice(0, 10),
+          onClick: () => onAdvanceStep({ stepId: nextStep.step.id, approval }),
+        };
+      }
+      return { label: "Open thread", onClick: () => onOpenThread(item.threadRef) };
     }
     switch (nextStep.step.kind) {
       case "commit":
@@ -421,7 +434,7 @@ function FactoryLocalDrawerSheet(props: {
               {activeStepIndex >= 0 ? `Step ${activeStepIndex + 1} of ${item.plan.length}` : `${item.plan.length} steps`}
             </span>
             <button type="button" className="button button--ghost factory-btn--sm" onClick={onEditWorkflow}>
-              Edit workflow
+              {protectedLate ? "PR Late setup" : "Edit workflow"}
             </button>
           </div>
           <ol className="factory-prepr-stepper__list">
@@ -489,7 +502,15 @@ function FactoryLocalDrawerSheet(props: {
             : "No PR yet. CI starts when you open the PR."}
         </p>
 
+        {protectedLate && item.run && (
+          <FactoryStageTrace key={item.threadRef} reference={item.threadRef} run={item.run}
+            head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
+        )}
         <section className="factory-decision-card" data-testid="factory-decision-card">
+          {approval && !isHeld && (
+            <p className="factory-stage-trace">Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>.</p>
+          )}
+          {protectedLate && !item.run?.failed && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
           <div className="factory-decision-card__eyebrow">{eyebrow}</div>
           {resolvedNextPrompt ? (
             <div className="factory-decision-card__quote">
@@ -530,7 +551,7 @@ function FactoryLocalDrawerSheet(props: {
                 {primaryAction.label}
               </button>
 
-              {nextStep?.step.kind === "commit" && (!localOnly || item.git.localDeliveryBranchReady !== false) && totalDirty > 0 && !item.agentRunning ? (
+              {!protectedLate && nextStep?.step.kind === "commit" && (!localOnly || item.git.localDeliveryBranchReady !== false) && totalDirty > 0 && !item.agentRunning ? (
                 <button
                   type="button"
                   className="button button--secondary"
@@ -669,7 +690,15 @@ function FactoryLocalDrawerSheet(props: {
           ) : null}
 
           <div className="factory-decision-card__autopilot">
-            {autopilotOff ? (
+            {protectedLate ? (
+              <>
+                <span>{isHeld ? "This thread is paused." : "Manage eligibility and permissions on the owning machine."}</span>
+                {isHeld && <button type="button" className="factory-link-btn" disabled={busy}
+                  onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
+                  Resume for this thread
+                </button>}
+              </>
+            ) : autopilotOff ? (
               <>
                 <span>Autopilot is off for {item.projectLabel}; each step waits for you.</span>
                 {onSetupSemiAuto ? (

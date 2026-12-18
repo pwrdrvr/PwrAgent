@@ -1,0 +1,134 @@
+.factory-launch,
+.factory-launch fieldset,
+.factory-launch section,
+.factory-launch label,
+.factory-launch-steps li {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  align-content: start;
+}
+
+.factory-launch {
+  gap: 16px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.factory-launch :is(h3, p, ol, ul, fieldset) {
+  margin: 0;
+}
+
+.factory-launch fieldset {
+  padding: 0;
+  border: 0;
+  gap: 16px;
+}
+
+.factory-launch legend {
+  padding: 0 0 8px;
+  font-weight: 600;
+}
+
+.factory-launch section,
+.factory-launch-thread,
+.factory-launch-steps li {
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 12px;
+}
+
+.factory-launch :is(p, ul, ol) {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.factory-launch :is(ul, ol) {
+  padding-inline-start: 18px;
+}
+
+.factory-launch .factory-launch-steps {
+  padding-inline-start: 0;
+  counter-reset: launch;
+}
+
+.factory-launch-steps li > strong::before {
+  counter-increment: launch;
+  content: counter(launch) ". ";
+}
+
+.factory-launch :is(strong, label, h3) {
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.factory-launch :is(input, textarea, .select-trigger) {
+  min-height: 32px;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.factory-launch textarea {
+  font-family: var(--font-editor);
+  resize: vertical;
+}
+
+.factory-launch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.factory-launch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 12px;
+}
+
+.factory-launch :is(button, summary),
+.factory-stage-trace summary {
+  min-height: 26px;
+  cursor: pointer;
+  justify-self: start;
+}
+
+.factory-launch button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.factory-launch button:disabled {
+  cursor: default;
+}
+
+.factory-stage-trace {
+  min-width: 0;
+  padding: 8px 4px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.factory-stage-trace details {
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 6px;
+}
+
+.factory-stage-trace code {
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.factory-stage-trace p {
+  margin: 4px 0;
+}

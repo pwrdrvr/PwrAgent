@@ -192,7 +192,8 @@ export function FactoryLocalAutopilotPanel(props: {
   federationPolicyBusy?: boolean;
   desktopApi?: DesktopApi;
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
-  initialSection?: "capacity" | "backend";
+  onLaunchSetup?: () => void;
+  initialSection?: "capacity" | "backend" | "mode";
   onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<unknown> | void;
   onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
   onReconnectPeer?: (hostId: string) => void;
@@ -584,6 +585,11 @@ export function FactoryLocalAutopilotPanel(props: {
         />
       </div>
 
+      {props.onLaunchSetup && !isRemoteOnly && (
+        <button type="button" className="button button--secondary" onClick={props.onLaunchSetup}>
+          PR Late setup
+        </button>
+      )}
       <FactoryGateSummary gates={landingGates} />
 
       <nav className="factory-ap-sectionnav" aria-label="Autopilot sections">

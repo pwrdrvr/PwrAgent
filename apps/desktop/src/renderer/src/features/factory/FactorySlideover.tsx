@@ -12,7 +12,7 @@ export function FactorySlideover(props: {
   children: ReactNode;
 }) {
   const { title, titleId, testId, headerTabs, footer, onClose, children } = props;
-  const dialogRef = useModalDialog<HTMLElement>({ onClose });
+  const dialogRef = useModalDialog<HTMLDivElement>({ onClose });
 
   return (
     <div
@@ -21,7 +21,7 @@ export function FactorySlideover(props: {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <aside
+      <div
         ref={dialogRef}
         className="factory-slideover"
         role="dialog"
@@ -43,7 +43,7 @@ export function FactorySlideover(props: {
         {headerTabs ? <div className="factory-slideover__tabs">{headerTabs}</div> : null}
         <div className="factory-slideover__body">{children}</div>
         {footer ? <footer className="factory-sheet__foot">{footer}</footer> : null}
-      </aside>
+      </div>
     </div>
   );
 }

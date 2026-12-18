@@ -1,3 +1,4 @@
+import { PublishedStageTrace } from "./FactoryStageTrace";
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRun, FactoryRunStep } from "@pwragent/shared/factory-autopilot";
@@ -1171,6 +1172,10 @@ function EvidenceTabPanel(props: {
 
   return (
     <>
+      {run?.conditionalMergeGate?.publication && (
+        <PublishedStageTrace key={run.conditionalMergeGate.id} gate={run.conditionalMergeGate}
+          head={revision?.headOid ?? row.pr?.revision?.headOid} base={revision?.baseOid ?? row.pr?.revision?.baseOid} />
+      )}
       <section className="factory-sect" aria-labelledby="factory-ev-checks">
         <div className="factory-sect__h">
           <h3 id="factory-ev-checks">

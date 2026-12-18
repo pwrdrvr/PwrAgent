@@ -316,6 +316,42 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.getByText(/1 PR and 1 local thread/)).toBeInTheDocument();
   });
 
+  it("binds one publication decision to the reviewed and verified head, base and policy", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    const approval = { headOid: HEAD, baseOid: "b".repeat(40), policyKey: "f".repeat(64) };
+    item.workflowId = "pr-late";
+    item.git.baseTipCommit = approval.baseOid;
+    item.policyKey = approval.policyKey;
+    item.disposition.nextStep = {
+      status: "current", phase: "pre_pr", step: { kind: "open_pr", id: "open_pr", label: "Open PR", gate: "ask" },
+    };
+    item.run = {
+      backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, resumedGates: [], updatedAt: NOW,
+      done: [
+        { ...approval, stepId: "review", reviewedHeadOid: HEAD, at: NOW, turnId: "review-turn", model: "coder", spendUsd: 0.21 },
+        { ...approval, stepId: "verify", at: NOW, verification: {
+          commands: [{ command: "pnpm lint", exitCode: 0, outputDigest: "digest" }], signature: "sig", claimId: "claim",
+        } },
+      ],
+    };
+    const advance = vi.fn();
+    const drawer = () => (
+      <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+        drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+        onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />
+    );
+    const view = render(drawer());
+    expect(screen.getByText("pnpm lint")).toBeInTheDocument();
+    expect(screen.getByText("Open turn review-turn")).toBeInTheDocument();
+    expect(screen.getByText(/coder .*Spend .*0.21/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Approve ready PR/ }));
+    expect(advance.mock.calls).toEqual([[{ stepId: "open_pr", approval }]]);
+    item.git.baseTipCommit = "c".repeat(40);
+    view.rerender(drawer());
+    expect(screen.queryByText(/Approve ready PR/)).toBeNull();
+    expect(screen.getAllByText(/Base changed/)).toHaveLength(2);
+  });
+
   it("offers no skip or parallel publisher on the protected PR Late path", () => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";

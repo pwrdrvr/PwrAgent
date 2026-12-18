@@ -222,7 +222,9 @@ import { useFactoryBackendCatalogs } from "./useFactoryBackendCatalogs";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
+import { FactoryLaunchSetup } from "./FactoryLaunchSetup";
 import "./factory.css";
+import "./factory-launch.css";
 import "./factory-guided-setup.css";
 
 const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
@@ -232,7 +234,7 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
-type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
+type FactoryOverlay = "launch" | "policy" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
 
 const AUTOPILOT_IPC_CONCURRENCY = 2;
 
@@ -453,7 +455,7 @@ export function FactoryWindow() {
   const narrow = useFactoryNarrowWidth(windowRef);
 
   const closeOverlay = useCallback(() => {
-    if (overlay === "policy") {
+    if (overlay === "policy" || overlay === "launch") {
       unsaved.confirmLeave(() => setOverlay(null));
     } else {
       setOverlay(null);
@@ -554,6 +556,7 @@ export function FactoryWindow() {
             autopilotTargetProjectKey={autopilotTargetProjectKey}
             setOverlay={setOverlay}
             closeOverlay={closeOverlay}
+            confirmLeave={unsaved.confirmLeave}
             openPolicyOverlay={openPolicyOverlay}
             onRefreshProjects={refreshProjects}
             onMarkProjectTracked={markProjectTracked}
@@ -684,6 +687,7 @@ function FactoryWorkspace(props: {
   autopilotTargetProjectKey?: string;
   setOverlay: (overlay: FactoryOverlay) => void;
   closeOverlay: () => void;
+  confirmLeave: (leave: () => void) => void;
   openPolicyOverlay: (targetProjectKey?: string) => void;
   onRefreshProjects: () => void;
   onMarkProjectTracked: (projectKey: string) => void;
@@ -2042,7 +2046,14 @@ function FactoryWorkspace(props: {
   }, [primaryLocalOnly, primaryProjectKey, primaryRepoWorkflow, projectWorkflowLibrary]);
 
   const [setupSaving, setSetupSaving] = useState(false);
-  const [initialPolicySection, setInitialPolicySection] = useState<"capacity" | "backend">();
+  const [initialPolicySection, setInitialPolicySection] = useState<"capacity" | "backend" | "mode">();
+  const [launchProjectKey, setLaunchProjectKey] = useState<string>();
+  function openLaunchSetup(key?: string) {
+    props.confirmLeave(() => {
+      setLaunchProjectKey(key);
+      props.setOverlay("launch");
+    });
+  }
   const primaryProjectKeyRef = useRef(primaryProjectKey);
   primaryProjectKeyRef.current = primaryProjectKey;
 
@@ -2371,10 +2382,15 @@ function FactoryWorkspace(props: {
       commitMessage?: string;
       branchName?: string;
       draft?: boolean;
+      approval?: FactoryAdvanceLocalStepRequestPayload["approval"];
       landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
     },
     existingReceipt?: FactoryActionReceiptModel,
   ) => {
+    if (localItem.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && !params.approval && !params.override) {
+      showToast("Open the thread in Factory to inspect PR Late evidence before taking action.");
+      return;
+    }
     const advance = api?.advanceFactoryLocalStep;
     if (!advance) return;
     setLocalStepBusy(true);
@@ -2414,6 +2430,7 @@ function FactoryWorkspace(props: {
         commitMessage: params.commitMessage,
         branchName: params.branchName,
         draft: params.draft,
+        ...(params.approval ? { approval: params.approval } : {}),
         landing: params.landing,
         ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
         ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
@@ -3674,7 +3691,8 @@ function FactoryWorkspace(props: {
           titleRef={titleRef}
           onClose={closeBoardDrawer}
           onOpenThread={(ref) => void props.openThread(ref)}
-          onEditWorkflow={() => props.openPolicyOverlay(item.projectKey)}
+          onEditWorkflow={() => api?.factoryProjectSetup && localItem.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+            ? openLaunchSetup(item.projectKey) : props.openPolicyOverlay(item.projectKey)}
           onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
           onAdvanceStep={(stepParams) => handleAdvanceLocalStep(localItem, stepParams)}
           onControlContinuation={
@@ -4189,6 +4207,7 @@ function FactoryWorkspace(props: {
           onUntrackProject={props.autopilot && !ownership.holder ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
           trackingBlocked={Boolean(ownership.holder)}
+          onLaunchSetup={api?.factoryProjectSetup ? () => openLaunchSetup(primaryProject?.key) : undefined}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
           homeView={homeView}
@@ -4611,7 +4630,9 @@ function FactoryWorkspace(props: {
                               ...baseLib,
                               assignments: {
                                 ...baseLib.assignments,
-                                [primaryProject.key]: { workflowId: targetWorkflowId,
+                                [primaryProject.key]: baseLib.assignments[primaryProject.key]?.workflowId === targetWorkflowId
+                                  ? baseLib.assignments[primaryProject.key]!
+                                  : { workflowId: targetWorkflowId,
                                   openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
                               },
                             });
@@ -5133,6 +5154,23 @@ function FactoryWorkspace(props: {
           </FactorySlideover>
         ) : null}
 
+        {props.overlay === "launch" && api && (
+          <FactorySlideover title="PR Late setup" titleId="factory-launch-title" onClose={props.closeOverlay}>
+            <FactoryLaunchSetup api={api} projects={props.pickerProjects} initialProjectKey={launchProjectKey}
+              items={localItems} snippets={workflowLibrary?.snippets ?? []}
+              onSaved={(saved) => {
+                if (saved.tracked) props.onMarkProjectTracked(saved.projectKey);
+                else props.onMarkProjectUntracked(saved.projectKey);
+                setWorkflowLibraryRefreshNonce((n) => n + 1);
+                setLocalRefreshNonce((n) => n + 1);
+                setAutopilotRefreshNonce((n) => n + 1);
+              }}
+              onPolicy={(key) => {
+                setInitialPolicySection("mode");
+                props.openPolicyOverlay(key);
+              }} />
+          </FactorySlideover>
+        )}
         {props.overlay === "policy" && effectiveAutopilotProject ? (
           <FactorySlideover
             title="Autopilot"
@@ -5172,6 +5210,7 @@ function FactoryWorkspace(props: {
             <FactoryLocalAutopilotPanel
               projects={props.projects}
               selectedProject={effectiveAutopilotProject}
+              onLaunchSetup={api?.factoryProjectSetup ? () => openLaunchSetup(effectiveAutopilotProject.key) : undefined}
               initialSection={initialPolicySection}
               selectedPrNumber={activeDrawerItem?.projectKey === effectiveAutopilotProject.key
                 ? activeDrawerItem.row.pr?.number
