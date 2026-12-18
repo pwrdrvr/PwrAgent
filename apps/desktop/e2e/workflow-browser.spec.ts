@@ -82,8 +82,8 @@ for (const theme of ["dark", "light"] as const) {
       await browser.getByRole("combobox", { name: "Workflow definition" }).click();
       await page.getByRole("option", { name: /orchard-inspection/ }).click();
       const button = (name: string) => browser.getByRole("button", { name, exact: true });
-      await browser.getByRole("button", { name: /^inspect,/ }).press("ArrowDown");
-      await expect(browser.getByRole("button", { name: /^sample,/ })).toBeFocused();
+      await browser.getByRole("button", { name: /^inspect Entry · match\b/ }).press("ArrowDown");
+      await expect(browser.getByRole("button", { name: /^sample 2 · foreach\b/ })).toBeFocused();
       await button("Setup").click();
       const crates = browser.getByLabel("Crate limit", { exact: true });
       await crates.fill("7");
@@ -97,7 +97,9 @@ for (const theme of ["dark", "light"] as const) {
         .toMatchObject([{ status: "succeeded", exit: "manual_check" }]);
       await button("Refresh").click();
       await expect(browser.getByText(/1 recovered failure/).first()).toBeVisible();
-      await expect(browser.getByText(/setup.crates = 7/)).toBeVisible();
+      const initial = browser.locator(".wf-step").filter({ hasText: "#1 orchard-inspection / inspect" });
+      await initial.locator(":scope > summary").press("Enter");
+      await expect(initial.getByText("Input · setup.crates = 7", { exact: true })).toBeVisible();
       await call("workflow_setup", { ...ref, action: "patch", revision: 1, values: { crates: 11 } });
       await button("Refresh").click();
       await button("Setup").click();

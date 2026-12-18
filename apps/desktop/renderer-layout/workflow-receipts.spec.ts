@@ -25,6 +25,7 @@ test("linked workflow receipts expose the worker, route and prompt at narrow and
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto("/workflow-receipts.html");
+  await expect(page.getByRole("button", { name: /^review Entry · agent_turn\b/ })).toBeVisible();
   const step = page.locator(".wf-step");
   await expect(step).toBeVisible();
   await step.locator(":scope > summary").press("Enter");
