@@ -467,7 +467,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           const turnDone = gate.status === "waiting_review_and_ci" || turnOutcomeOverride === "completed";
           const liveReviewRunning = prRow?.localState?.managedReview === "running"
             || hasLiveReviewForPr(gate.repository, gate.prNumber);
-          const agentRunning = !turnDone || Boolean(prRow?.localState?.agentRunning);
+          const agentRunning = !turnDone ? true : prRow?.localState?.agentRunning;
           const baseOid = live?.baseOid?.toLowerCase();
           const projectDir = await resolveProjectDirForCoverage(gate.projectKey);
           const coverageResolution = await resolveFactoryPrReviewCoverage({
@@ -503,7 +503,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           ) && (gate.publication
             ? gate.reviewedHeadOid === headOid || exactReview
             : coverageResolution.coversCurrentHead);
-          const openBlockers = coverageResolution.openBlockers;
+          const openBlockers = coverageResolution.openBlockers
+            + Math.max(run.review.pendingComments?.length ?? 0, live?.reviewComments.length ?? 0);
 
           const lifecycle = live?.lifecycle;
           const draft = live?.draft;
@@ -589,7 +590,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             ? await readFactoryMergeRequirements({
                 repository: gate.repository, prNumber: gate.prNumber, headOid, baseOid,
                 requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
-              }).catch(() => ({ requirementsError: "Unable to confirm repository rules, approvals and passing checks for this revision." }))
+              }).catch(() => ({ requirementsError: "Unable to verify required checks, repository rules or approvals. Check GitHub access and refresh the PR." }))
             : undefined;
           return {
             lifecycle,

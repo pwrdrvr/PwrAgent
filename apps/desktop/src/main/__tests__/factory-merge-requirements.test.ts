@@ -9,7 +9,7 @@ const active = [{ type: "required_status_checks", parameters: {
 } }];
 const complete = { hasNextPage: false };
 
-function fixture() {
+function fixture(protectedBranch = true) {
   const nodes = required.map((name) => ({
     __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SUCCESS",
     checkSuite: { app: { databaseId: 11 } },
@@ -25,10 +25,10 @@ function fixture() {
     reviewDecision: "APPROVED", latestOpinionatedReviews: { pageInfo: { hasPreviousPage: false }, nodes: reviews },
     baseRef: {
       target: { oid: baseOid },
-      branchProtectionRule: {
+      branchProtectionRule: protectedBranch ? {
         requiresStatusChecks: true, requiredStatusChecks: [{ context: "Lint", app: null }],
         requiresApprovingReviews: true, requiredApprovingReviewCount: 1,
-      },
+      } : null,
     },
     commits: { nodes: [{ commit: { oid: headOid, statusCheckRollup: {
       state: "SUCCESS", contexts: { pageInfo: { ...complete }, nodes },
@@ -57,7 +57,7 @@ it("combines active rules and classic protection, excluding stale, missing, dupl
   });
   const pr = fixture();
   pr.baseRefName = "lower";
-  pr.baseRef.branchProtectionRule.requiredApprovingReviewCount = 2;
+  pr.baseRef.branchProtectionRule!.requiredApprovingReviewCount = 2;
   const result = await read(pr);
   expect(result.stackReady).toBe(false);
   expect(result.requirementsError).toContain("approval");
@@ -82,4 +82,18 @@ it("rejects incomplete rules, partial review pages and changing base", async () 
   pr.latestOpinionatedReviews.pageInfo.hasPreviousPage = false;
   pr.baseRef.target.oid = headOid;
   await expect(read(pr)).rejects.toThrow("identity");
+});
+
+it("allows parameterless rules while requiring parameters for check and review policies", async () => {
+  const standard = [{ type: "deletion" }, { type: "non_fast_forward" }, { type: "required_linear_history" }];
+  expect((await read(fixture(), [...standard, ...active])).requiredChecks).toEqual(required);
+  await expect(read(fixture(), [{ type: "required_status_checks" }])).rejects.toThrow();
+  await expect(read(fixture(), [{ type: "pull_request" }])).rejects.toThrow();
+});
+
+it("distinguishes an unprotected branch with four green jobs from a failed rules read", async () => {
+  const pr = fixture(false);
+  expect(pr.commits.nodes[0]!.commit.statusCheckRollup.contexts.nodes).toHaveLength(4);
+  expect(await read(pr, [])).toMatchObject({ requiredChecks: [], successfulChecks: [], requirementsError: undefined });
+  await expect(read(pr, null)).rejects.toThrow();
 });

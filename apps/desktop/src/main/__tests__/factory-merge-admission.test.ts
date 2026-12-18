@@ -45,6 +45,27 @@ describe("conditional merge admission", () => {
   });
 
   it.each([
+    [5, 80, "merge"], [6, 80, "wait"], [5, 81, "wait"],
+  ] as const)("bounds low-risk admission at %i files and %i lines", (count, lines, expected) => {
+    const files = Array.from({ length: count }, (_, index) => ({
+      path: index ? `docs/page-${index}.md` : "src/unit.test.ts",
+      additions: index ? 1 : lines - count + 1, deletions: 0,
+    }));
+    expect(evaluate({
+      changedFiles: files.map((file) => file.path),
+      assessment: { ...green.assessment!, files, additions: lines, deletions: 0 },
+    }).outcome).toBe(expected);
+  });
+
+  it("holds a production file renamed into documentation", () => {
+    const assessment = green.assessment!;
+    expect(evaluate({
+      changedFiles: ["docs/example.md", "src/app.ts"],
+      assessment: { ...assessment, files: [{ ...assessment.files[0]!, previousPath: "src/app.ts" }] },
+    }).outcome).not.toBe("merge");
+  });
+
+  it.each([
     ["saved head only", { headOid: undefined }],
     ["unknown mergeability", { mergeableState: undefined }],
     ["missing assessment", { assessment: undefined }],

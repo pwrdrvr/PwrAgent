@@ -509,6 +509,8 @@ export interface FactoryMergeAssessment {
 
 export interface FactoryConditionalMergeGate {
   publication?: boolean;
+  /** Immutable publication identity, separate from the last observed base. */
+  publishedBaseOid?: string;
   reviewedHeadOid?: string;
   recommendation?: "hold" | "merge" | "human_review";
   assessment?: FactoryMergeAssessment;

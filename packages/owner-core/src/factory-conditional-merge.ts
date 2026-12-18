@@ -357,15 +357,10 @@ function smallDocumentationOrTestChange(
 }
 
 /**
- * Pure owner-side evaluator for `schedule_factory_merge_after_ready`.
- *
- * Executes merge ONLY when ALL four invariants hold at the resulting head:
- * (a) follow-up turn completed cleanly with no unresolved blockers,
- * (b) independent review covers the resulting head with zero open findings,
- * (c) CI is green at that exact head with clean mergeability,
- * (d) landing risk stays within policy limits (never silently merging
- *     `alwaysHuman` paths or `severe` impact).
- * Any violation aborts auto-merge so the owner parks and raises a Decision card.
+ * Both a scheduled follow-up and a PR Late publication need a current
+ * low-risk assessment, human seats, settled review, verified CI and clear
+ * guards. A publication also pins its revision and needs explicit opt-in.
+ * Observation can recommend a merge without returning the merge action.
  */
 export function evaluateConditionalMergeGate(input: {
   gate: FactoryConditionalMergeGate;
@@ -583,13 +578,23 @@ export function evaluateConditionalMergeGate(input: {
   const wait = (reason: string, recommendation?: "merge" | "human_review"): ConditionalMergeEvaluation => ({
     outcome: "wait", nextStatus: "waiting_review_and_ci", targetHeadOid: targetHead, reason, recommendation,
   });
+  if (gate.publication && (targetHead !== gate.initialHeadOid || gate.publishedBaseOid !== observation.baseOid
+    || gate.reviewedHeadOid !== targetHead)) {
+    return wait("Verify and publish the current head and base before automatic merge.");
+  }
+  if (observation.agentRunning === undefined) return wait("Confirm activity for the linked thread before merging.");
   if (observation.lifecycle !== "open" || observation.draft !== false
     || observation.liveReviewRunning !== false || observation.agentRunning !== false || observation.openReviewBlockers !== 0) {
     return wait("Confirm an open, ready PR with settled review and no active work.");
   }
   if (observation.requirementsError) return wait(observation.requirementsError);
   if (observation.stackReady !== true) return wait("Confirm the lower stack layers have landed and the PR targets trunk.");
-  if (!observation.requiredChecks?.length || !observation.successfulChecks) return wait("Read required checks from the base branch.");
+  if (observation.requiredChecks?.length === 0) {
+    return wait("No required checks are configured on the base branch. Automatic merge is on hold. Review the PR manually.");
+  }
+  if (!observation.requiredChecks || !observation.successfulChecks) {
+    return wait("Unable to verify required checks. Check GitHub access and refresh the PR.");
+  }
   const passed = new Set(observation.successfulChecks);
   const missing = observation.requiredChecks.find((name) => !name || !passed.has(name));
   if (missing !== undefined) return wait(`Waiting for required check ${missing} to pass on ${targetHead.slice(0, 7)}.`);
@@ -603,6 +608,9 @@ export function evaluateConditionalMergeGate(input: {
     || !assessment.tests.length || !assessment.reviews.length || !assessment.intent?.trim()
     || !observation.assessmentImpact || observation.assessmentImpact === "unknown") {
     return wait("Refresh model, test and review evidence for the current head and base.");
+  }
+  if (policy.source.commitOid.toLowerCase() !== observation.baseOid) {
+    return wait("Refresh Factory policy from the current base commit.");
   }
   if (assessment.protectedPaths.length) return wait("Protected changes require human review.", "human_review");
   const { requiredHumanSeats, filledHumanSeats } = conditionalHumanSeats(observation, policy);

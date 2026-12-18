@@ -454,9 +454,9 @@ export class GithubPrFetcher {
     // GitHub's own stacks merge only through its asynchronous merge, which
     // also takes a required merge queue.
     if (checked?.nativeStack) return await this.mergeAsynchronously(reference, params, run, matchHead, checked.nativeStack);
-    // A repository never seen with a queue merges exactly as before.
+    // Conditional admission must discover a required queue even before the first poll.
     const queueRepository = isMergeQueueRepository(reference.provider, reference.org, reference.repo);
-    if (queueRepository) {
+    if (queueRepository || params.beforeConditionalMerge) {
       const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
       if (queued) return queued;
     }
@@ -685,12 +685,12 @@ export class GithubPrFetcher {
     checkedHead?: string,
     beforeConditionalMerge?: GithubMergeOptions["beforeConditionalMerge"],
   ): Promise<{ summary: string; queued: true } | undefined> {
-    const graphql = this.queueGraphql(reference, run);
+    const graphql = this.queueGraphql(reference, run, Boolean(beforeConditionalMerge));
     let gate;
     try {
       gate = parseGithubMergeQueueGate(await graphql(GITHUB_MERGE_QUEUE_GATE_QUERY, [
         "-f", `owner=${reference.org}`, "-f", `repo=${reference.repo}`, "-F", `number=${reference.number}`,
-      ]));
+      ]), Boolean(beforeConditionalMerge));
     } catch (error) {
       if (beforeConditionalMerge) throw error;
       // A queue read that fails (an Enterprise Server without the queue
@@ -703,6 +703,12 @@ export class GithubPrFetcher {
       return undefined;
     }
     if (checkedBase !== undefined) assertStackMergeBaseUnchanged(checkedBase, gate.baseRef);
+    if (beforeConditionalMerge && gate.checks !== "SUCCESS") {
+      throw new ForgeReadError("rejected", "The current commit is no longer green.");
+    }
+    if (beforeConditionalMerge && (!checkedHead || !gate.baseRef || gate.headSha !== checkedHead)) {
+      throw new ForgeReadError("head_changed", "Cannot verify the merge queue for the selected revision.");
+    }
     if (!gate.required) return undefined;
     if (checkedHead && gate.headSha && checkedHead !== gate.headSha) {
       throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");

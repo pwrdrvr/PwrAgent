@@ -385,6 +385,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 isDraft: false,
                 headRefOid: HEAD_B,
                 baseRefOid: BASE_SHA,
+                baseRef: { target: { oid: BASE_SHA } },
                 mergeable: "MERGEABLE",
                 mergeStateStatus: "CLEAN",
                 reviewDecision: null,
@@ -526,6 +527,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(recordTerminalPrLifecycle).not.toHaveBeenCalled();
     const finalRun = engine.readRun(PROJECT_KEY, armed.run.id);
     expect(finalRun?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
+    expect(finalRun?.conditionalMergeGate?.reason).toContain("activity");
     expect(finalRun?.prLifecycle).not.toBe("merged");
   });
 
@@ -642,6 +644,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 isDraft: false,
                 headRefOid: HEAD_B,
                 baseRefOid: BASE_SHA,
+                baseRef: { target: { oid: BASE_SHA } },
                 mergeable: "MERGEABLE",
                 mergeStateStatus: "CLEAN",
                 reviewDecision: null,
@@ -922,6 +925,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                       isDraft: false,
                       headRefOid: HEAD_B,
                       baseRefOid: BASE_SHA,
+                      baseRef: { target: { oid: BASE_SHA } },
                       mergeable: "MERGEABLE",
                       mergeStateStatus: "CLEAN",
                       reviewDecision: null,
@@ -1131,6 +1135,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                       isDraft: false,
                       headRefOid: HEAD_B,
                       baseRefOid: BASE_SHA,
+                      baseRef: { target: { oid: BASE_SHA } },
                       mergeable: "MERGEABLE",
                       mergeStateStatus: "CLEAN",
                       reviewDecision: null,

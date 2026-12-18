@@ -88,7 +88,7 @@ const response = z.object({
   }),
 });
 
-const rules = z.array(z.object({ type: name, parameters: z.unknown() })).max(99);
+const rules = z.array(z.object({ type: name, parameters: z.unknown().optional() })).max(99);
 const checksRule = z.object({
   required_status_checks: z.array(z.object({ context: name, integration_id: z.int().nullish() })).min(1),
 });
