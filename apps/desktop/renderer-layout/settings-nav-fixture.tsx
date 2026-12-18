@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
-import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
+import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectRepairStop } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
@@ -152,8 +152,23 @@ const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line
 const cloudflareScenario = params.get("cloudflare");
 const olderDetail = "The saved gateway is missing the Access application audience and Access team domain. "
   + "The tunnel and computer federation keep working without them; iPhone pairing needs them to check each phone’s Cloudflare sign-in. "
-  + "Refresh them on this computer: connect the Cloudflare account in step 2, then run Audit Cloudflare settings in step 5. "
+  + "Choose Repair and pair iPhone: it signs in to Cloudflare only if this computer is not, reads the values back and checks Connect. "
   + "Nothing in Cloudflare changes and nothing is re-paired.";
+// `&repair=<step|stop>` with `older`: Repair and pair iPhone either stays on
+// that step (sign-in, read, check) or stops for that reason.
+const repairScenario = params.get("repair");
+const repairSteps = ["sign-in", "read", "check"] as const;
+let repairStep: (typeof repairSteps)[number] | undefined;
+async function cloudflareRepair(request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> {
+  if (request.action === "connect-status" && repairStep) return { ...cloudflareStatus(), connectRepair: { step: repairStep } };
+  if (request.action !== "connect-repair" || !repairScenario) return cloudflareStatus();
+  const step = repairSteps.find(name => name === repairScenario);
+  if (step) {
+    repairStep = step;
+    return new Promise(() => undefined);
+  }
+  return { ...cloudflareStatus(), connectRepair: { stopped: repairScenario as ConnectRepairStop } };
+}
 const mismatchDetail = "A paired iPhone signed in through Cloudflare but closed before the Connect session role exchange this computer requires."
   + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
 function cloudflareStatus(): CloudflareSetupStatus {
@@ -248,7 +263,7 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
 const desktopApi: DesktopApi = {
   platform: "darwin",
   configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
-    if (cloudflareScenario) return cloudflareStatus();
+    if (cloudflareScenario) return cloudflareRepair(request);
     const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };
     const scenario = await connectScenario(request);
     if (scenario) return scenario;

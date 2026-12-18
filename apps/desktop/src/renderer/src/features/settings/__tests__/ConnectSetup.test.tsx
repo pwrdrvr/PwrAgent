@@ -45,15 +45,23 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
 });
 
-it("sends an older sign-in gateway to the audit, then pairs once it is refreshed", async () => {
+it("repairs an older sign-in gateway in one click, showing each step, then shows the pairing code", async () => {
   const detail = "The saved gateway is missing the Access application audience and Access team domain.";
-  let refreshed = false;
-  // Like the main process, a status read repeats the last outcome.
   let current = off;
-  const configure = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
-    if (action === "connect-gateway") current = refreshed ? { ...off, connect: { linked: true, state: "online" } } : { ...off, connect: {
+  let step: "sign-in" | "read" | "check" | undefined;
+  const repaired = Promise.withResolvers<void>();
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-gateway") current = { ...off, connect: {
       linked: false, state: "failed", detail, readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] },
     } };
+    if (request.action === "connect-status" && step) return { ...current, connectRepair: { step } };
+    if (request.action === "connect-repair") {
+      await repaired.promise;
+      current = { ...off, connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [] } };
+    }
+    if (request.action === "connect-pair") current = { ...off, connect: { ...current.connect!, invite: {
+      nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example",
+    } } };
     return current;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
@@ -61,16 +69,82 @@ it("sends an older sign-in gateway to the audit, then pairs once it is refreshed
   await waitFor(() => expect(use).toBeEnabled());
   fireEvent.click(use);
   await screen.findByText(detail);
-  const steps = screen.getByRole("list", { name: "Refresh iPhone sign-in values" });
-  expect(steps.querySelectorAll("li")).toHaveLength(3);
-  expect(steps).toHaveTextContent(/step 2.*Audit Cloudflare settings in step 5.*Pair iPhone/);
-  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("note")).not.toBeInTheDocument();
-  refreshed = true;
-  await waitFor(() => expect(use).toBeEnabled());
-  fireEvent.click(use);
-  await screen.findByRole("button", { name: "Pair iPhone" });
-  expect(screen.queryByRole("list", { name: "Refresh iPhone sign-in values" })).not.toBeInTheDocument();
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(/iPhone.*Cloudflare Access.*This Mac.*Access values missing/);
+  expect(screen.queryByRole("button", { name: "Use protected gateway" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
+  expect(screen.queryByRole("note")).toBeNull();
+  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  step = "read";
+  fireEvent.click(repair);
+  const steps = await screen.findByRole("list", { name: "Repair steps" });
+  await waitFor(() => expect(steps.querySelector("[aria-current=step]")).toHaveTextContent("Read Access values"));
+  // An account already connected skips the browser.
+  expect(steps.querySelector("li")).toHaveTextContent("Sign in to CloudflareNot needed");
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent("Saving values…");
+  expect(screen.queryByText(detail)).toBeNull();
+  step = undefined;
+  repaired.resolve();
+  await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
+  expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
+    .toEqual(["connect-gateway", "connect-repair", "connect-pair"]);
+});
+
+it("cancels the repair's browser sign-in from its step", async () => {
+  const signingIn = Promise.withResolvers<CloudflareSetupStatus>();
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") return signingIn.promise;
+    if (request.action === "cancel-authorization") signingIn.resolve(off);
+    if (request.action === "connect-status") return { ...off, connectRepair: { step: "sign-in" } };
+    return off;
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
+  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  fireEvent.click(repair);
+  await screen.findByText("Finish in your browser…");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(await screen.findByRole("button", { name: "Repair and pair iPhone" })).toBeEnabled();
+  expect(screen.queryByRole("list", { name: "Repair steps" })).toBeNull();
+  expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
+    .toEqual(["connect-repair", "cancel-authorization"]);
+});
+
+const stopCases = [
+  { stopped: "account-token", node: "Signed out", failed: undefined, actions: ["Connect with an account token", "Repair again"],
+    follow: { action: "account-token-link", gate: "oauth" } },
+  { stopped: "refused", node: "Read refused", failed: "Read Access values", actions: ["Sign in with Cloudflare instead"],
+    follow: { action: "connect-repair", reauthorize: true } },
+  { stopped: "no-organization", node: "No organization", failed: "Read Access values", actions: ["Open Zero Trust", "Repair again"],
+    follow: { action: "open-link", link: "dash-zero-trust" } },
+  { stopped: "unavailable", node: "No answer", failed: "Read Access values", actions: ["Repair again"],
+    follow: { action: "connect-repair" } },
+  { stopped: "missing", node: "Values not returned", failed: "Read Access values", actions: ["Repair again"],
+    follow: { action: "connect-repair" } },
+] as const;
+
+it.each(stopCases)("names the $stopped stop on the route and offers only its way on", async ({ stopped, node, failed, actions, follow }) => {
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> =>
+    request.action === "connect-repair" ? { ...off, connect: { linked: false, state: "failed" }, connectRepair: { stopped } } : off);
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
+  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  fireEvent.click(repair);
+  await screen.findByRole("alert");
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(node);
+  expect(screen.getByText(/iPhones/)).toHaveTextContent("iPhones · Stopped");
+  const steps = screen.queryByRole("list", { name: "Repair steps" });
+  if (failed) {
+    expect(steps?.querySelector(".connect-repair__step--failed")).toHaveTextContent(failed);
+    expect(steps?.querySelectorAll(".connect-repair__step--done")).toHaveLength(1);
+  } else expect(steps).toBeNull();
+  const offered = screen.getAllByRole("button").map(button => button.textContent);
+  expect(offered).toEqual(actions);
+  const before = configure.mock.calls.length;
+  fireEvent.click(screen.getByRole("button", { name: actions[0] }));
+  await waitFor(() => expect(configure.mock.calls.slice(before).map(([call]) => call)
+    .filter(call => call.action !== "connect-status")).toEqual([follow]));
 });
 
 it("shows build-mismatch evidence beside a working link without blocking pairing", async () => {
@@ -83,19 +157,28 @@ it("shows build-mismatch evidence beside a working link without blocking pairing
   expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeInTheDocument();
 });
 
-it("offers no refresh steps for a link repaired by unlinking, and names Retry Connect for a linked refresh", async () => {
+it("offers no repair for a link repaired by unlinking, and replaces Retry Connect for a linked refresh", async () => {
   let connect: CloudflareSetupStatus["connect"] = {
     linked: true, state: "failed", hostname: "gateway.example.com", devices: [], readiness: { kind: "legacy-link" },
   };
   const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...off, connect }));
   const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   await screen.findByRole("button", { name: "Retry Connect" });
-  expect(screen.queryByRole("list", { name: "Refresh iPhone sign-in values" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
   unmount();
   connect = { ...connect, readiness: { kind: "verification-metadata", missing: ["team-domain"] } };
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const steps = await screen.findByRole("list", { name: "Refresh iPhone sign-in values" });
-  expect(steps).toHaveTextContent("Choose Retry Connect here.");
+  await screen.findByRole("group", { name: "iPhone route" });
+  expect(screen.getByRole("button", { name: "Repair and pair iPhone" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry Connect" })).toBeNull();
+});
+
+it("points to the repair while gateway checks keep pairing closed", async () => {
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => off);
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled={false} repair />);
+  await waitFor(() => expect(configure).toHaveBeenCalled());
+  expect(await screen.findByRole("status")).toHaveTextContent("Repair and pair iPhone appears here once the gateway checks pass.");
+  expect(screen.queryByRole("button")).toBeNull();
 });
 
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {

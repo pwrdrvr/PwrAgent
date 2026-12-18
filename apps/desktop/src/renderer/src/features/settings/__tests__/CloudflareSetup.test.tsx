@@ -320,8 +320,9 @@ describe("Cloudflare setup flow", () => {
     const phone = screen.getByLabelText("iPhone pairing");
     expect(phone).toHaveTextContent("lacks the Access application audience and Access team domain");
     expect(phone).toHaveTextContent("The tunnel and computer federation keep working without them.");
-    expect(phone).toHaveTextContent(token ? "Cloudflare account connected in step 2." : "Connect your account API token in step 2.");
-    expect(phone).toHaveTextContent("changes nothing in Cloudflare");
+    expect(phone).toHaveTextContent("Choose Repair and pair iPhone under iPhones below.");
+    expect(phone).toHaveTextContent("It signs in to Cloudflare only if this computer is not");
+    expect(phone).toHaveTextContent("Nothing in Cloudflare changes.");
     if (!token) expect(screen.getByText("Needed · iPhone pairing")).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /Sign in with an identity/ })).toBeDisabled();
   });
@@ -336,7 +337,7 @@ describe("Cloudflare setup flow", () => {
     const phone = await screen.findByLabelText("iPhone pairing");
     expect(phone).toHaveTextContent("Cloudflare refused this connection’s read of the Access organization.");
     expect(phone).toHaveTextContent("Access: Organizations, Identity Providers, and Groups Read");
-    expect(phone).not.toHaveTextContent("Cloudflare account connected in step 2.");
+    expect(phone).toHaveTextContent("The repair then offers Sign in with Cloudflare");
   });
 
   it("shows no iPhone refresh once the gateway has its Access values", async () => {

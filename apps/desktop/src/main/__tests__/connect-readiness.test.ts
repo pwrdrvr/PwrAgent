@@ -57,7 +57,8 @@ it("tells an older sign-in gateway what still works and how to refresh it withou
   const detail = connectReadinessDetail({ kind: "verification-metadata", missing: ["audience", "team-domain"] });
   expect(detail).toContain("Access application audience and Access team domain");
   expect(detail).toContain("computer federation keep working");
-  expect(detail).toContain("Audit Cloudflare settings");
+  expect(detail).toContain("Choose Repair and pair iPhone");
+  expect(detail).toContain("Nothing in Cloudflare changes");
   expect(detail).toContain("nothing is re-paired");
   expect(detail).not.toMatch(/from scratch|set up browser sign-in/i);
 });
@@ -68,7 +69,7 @@ it("reports what an audit did for iPhone pairing, staying quiet when nothing was
   expect(phoneVerificationMessage([], { missing: [] })).toBeUndefined();
   expect(phoneVerificationMessage(both, { missing: [] })).toBe(
     "Saved the Access application audience and Access team domain from Cloudflare. "
-    + "Choose Use protected gateway under PwrAgent Connect; nothing needs to be re-paired.");
+    + "Choose Repair and pair iPhone under iPhones; nothing needs to be re-paired.");
   expect(phoneVerificationMessage(both, { missing: ["team-domain"] })).toMatch(/^Cloudflare did not return the Access team domain, so/);
   expect(phoneVerificationMessage([], { missing: ["audience"] })).toContain("iPhone pairing stays unavailable");
   // A refusal names the permission; only an outage is worth simply retrying.

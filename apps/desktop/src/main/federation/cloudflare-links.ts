@@ -36,6 +36,9 @@ export const CLOUDFLARE_LINKS: Record<CloudflareSetupLink, string> = {
   "dash-tunnels": "https://dash.cloudflare.com/:account/one/networks/connectors",
   "dash-login-methods": "https://dash.cloudflare.com/:account/one/integrations/identity-providers",
   "dash-zone-overview": "https://dash.cloudflare.com/:account/:zone",
+  // Zero Trust's own home: an account without an organization is offered
+  // the one-time team setup there.
+  "dash-zero-trust": "https://dash.cloudflare.com/:account/one",
   "cloudflared-update-docs":
     "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/update-cloudflared/",
 };

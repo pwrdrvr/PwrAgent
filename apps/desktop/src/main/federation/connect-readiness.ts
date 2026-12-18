@@ -71,7 +71,7 @@ export function connectReadinessDetail(readiness: ConnectGatewayReadiness): stri
     case "verification-metadata":
       return `The saved gateway is missing the ${readiness.missing.map(field => fieldNames[field]).join(" and ")}. `
         + "The tunnel and computer federation keep working without them; iPhone pairing needs them to check each phone’s Cloudflare sign-in. "
-        + "Refresh them on this computer: connect the Cloudflare account in step 2, then run Audit Cloudflare settings in step 5. "
+        + "Choose Repair and pair iPhone: it signs in to Cloudflare only if this computer is not, reads the values back and checks Connect. "
         + "Nothing in Cloudflare changes and nothing is re-paired.";
     case "access-changed":
       return "The Access application changed. Unlink your phones and pair again.";
@@ -117,6 +117,6 @@ export function phoneVerificationMessage(
         : "Run the audit again; if this repeats, check that the token can read Access applications.");
   }
   return before.length
-    ? `Saved the ${names(before)} from Cloudflare. Choose Use protected gateway under PwrAgent Connect; nothing needs to be re-paired.`
+    ? `Saved the ${names(before)} from Cloudflare. Choose Repair and pair iPhone under iPhones; nothing needs to be re-paired.`
     : undefined;
 }

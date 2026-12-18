@@ -17,7 +17,7 @@ import { SettingsField, SettingsPendingIndicator, SettingsSection, useFocusSetti
 type Props = {
   api?: DesktopApi;
   edgePolicyRevision?: number;
-  phones?: (enabled: boolean, checking: boolean) => ReactNode;
+  phones?: (enabled: boolean, checking: boolean, repair: boolean) => ReactNode;
   onPair?: () => void;
   listenPort: string;
   listenHost?: string;
@@ -662,15 +662,9 @@ export function CloudflareSetup(props: Props) {
           </div>}
           {phoneRefresh.length ? <div className="cloudflare-setup__phone" aria-label="iPhone pairing">
             <p><strong>iPhone pairing needs a refresh.</strong> This saved gateway lacks the {phoneRefresh.map((field) => field === "audience" ? "Access application audience" : "Access team domain").join(" and ")}, which PwrAgent Connect checks each phone’s sign-in against. The tunnel and computer federation keep working without them.</p>
-            <ol className="cloudflare-setup__steps">
-              <li>{connected ? status?.accessVerification?.teamDomainRead === "refused"
-                ? "Cloudflare refused this connection’s read of the Access organization. Connect again in step 2 with Sign in with Cloudflare, or with a token that has Access: Organizations, Identity Providers, and Groups Read."
-                : "Cloudflare account connected in step 2."
-                : status?.browserAuthorization && !mtls ? "Choose Sign in with Cloudflare above."
-                : "Connect your account API token in step 2. It stays in memory only."}</li>
-              <li>Run Audit Cloudflare settings in step 5. It reads the values back and changes nothing in Cloudflare.</li>
-              <li>Under PwrAgent Connect, choose Use protected gateway, then Pair iPhone.</li>
-            </ol>
+            {connected && status?.accessVerification?.teamDomainRead === "refused"
+              ? <p>Cloudflare refused this connection’s read of the Access organization. The repair then offers Sign in with Cloudflare; a token needs Access: Organizations, Identity Providers, and Groups Read.</p> : null}
+            <p>Choose <strong>Repair and pair iPhone</strong> under iPhones below. It signs in to Cloudflare only if this computer is not, reads the values back, checks Connect and shows the pairing code. Nothing in Cloudflare changes.</p>
           </div> : null}
           {status?.checks?.length ? <small className="connect-check-summary">
             {busy?.action === "validate" ? <SettingsPendingIndicator pending label={busy.progress} />
@@ -721,7 +715,7 @@ export function CloudflareSetup(props: Props) {
               ? <><strong>Incomplete.</strong> Still needed: {missing.join(", ")}. Save a draft to finish later; nothing is enabled until you create the endpoint.</>
               : <><strong>Ready.</strong> Everything needed to create the endpoint is in place.</>}
         </p> : null}
-        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks, busy?.action === "validate")}
+        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks, busy?.action === "validate", phoneRefresh.length > 0)}
         <details ref={advanced} hidden={guide} className="cloudflare-setup__advanced" open={created && !published || undefined}>
           <summary>Advanced · authorization, connector, policies and removal</summary>
         <div className="automation-funnel cloudflare-setup__funnel">

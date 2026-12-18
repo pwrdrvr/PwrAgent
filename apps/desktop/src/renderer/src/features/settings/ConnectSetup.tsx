@@ -1,22 +1,84 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
+type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;
+type Step = NonNullable<Repair["step"]>;
+type Stop = NonNullable<Repair["stopped"]>;
+type Tone = "idle" | "dim" | "active" | "ok" | "warn" | "fail";
+type Node = [tone: Tone, note: string];
 
 const states: Record<Status["state"], string> = {
   off: "Off", starting: "Starting", online: "Online",
   reconnecting: "Reconnecting", failed: "Unavailable",
 };
 
-export function ConnectSetup({ api, enabled = true, checking = false, pairRef }: {
+const steps: readonly [Step, string, string][] = [
+  ["sign-in", "Sign in to Cloudflare", "Opens your browser"],
+  ["read", "Read Access values", "Audience and team domain"],
+  ["check", "Check Connect", "Lets a signed-in phone through"],
+];
+
+/** Where each stop leaves the route, and what to say about it. */
+const stops: Record<Stop, { access: Node; failed: Step; message: string }> = {
+  "account-token": {
+    access: ["idle", "Signed out"], failed: "sign-in",
+    message: "This build can’t sign in through the browser. Connect an account token in step 2 once; after that the repair takes one click.",
+  },
+  refused: {
+    access: ["fail", "Read refused"], failed: "read",
+    message: "Cloudflare refused to let this computer’s account token read the Access organization. Browser sign-in includes that permission.",
+  },
+  "no-organization": {
+    access: ["fail", "No organization"], failed: "read",
+    message: "This Cloudflare account has no Zero Trust organization, so there’s no team domain to read. Finish setting it up in Zero Trust, then repair again.",
+  },
+  unavailable: {
+    access: ["fail", "No answer"], failed: "read",
+    message: "Cloudflare didn’t answer when PwrAgent asked for the Access values. Nothing was changed. Try again in a moment.",
+  },
+  missing: {
+    access: ["fail", "Values not returned"], failed: "read",
+    message: "Cloudflare answered without the Access values. Repair again; if this repeats, run Audit Cloudflare settings under Cloudflare Access for details.",
+  },
+};
+
+const glyphs = {
+  phone: <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.5" /><path d="M10.5 5h3" /></svg>,
+  access: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18.5h10.5a4 4 0 0 0 .4-8 6 6 0 0 0-11.6 1.2A3.4 3.4 0 0 0 7 18.5z" /><path d="M10 14l1.6 1.6L14.5 12.7" /></svg>,
+  mac: <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="1.5" /><path d="M2 19h20" /></svg>,
+};
+
+const badges: Partial<Record<Tone, ReactNode>> = {
+  ok: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>,
+  warn: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v7M12 17.5v.5" /></svg>,
+  fail: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" /></svg>,
+};
+
+function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; label: string; node: Node }) {
+  return <div className={`connect-route__node connect-route__node--${tone}`}>
+    <span className="connect-route__tile">
+      {glyph}
+      {tone === "active" ? <span className="connect-route__badge"><PendingSpinner pairing="paired" size="sm" /></span>
+        : badges[tone] && <span className="connect-route__badge">{badges[tone]}</span>}
+    </span>
+    <b>{label}</b>
+    <small>{note}</small>
+  </div>;
+}
+
+export function ConnectSetup({ api, enabled = true, checking = false, repair = false, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
+  /** The saved sign-in gateway lacks the values Connect checks phones against. */
+  repair?: boolean;
   pairRef?: Ref<() => void>;
 }) {
   const configure = api?.configureFederationCloudflare;
@@ -24,6 +86,9 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<Action>();
   const [confirmUnlink, setConfirmUnlink] = useState(false);
+  const [step, setStep] = useState<Step>();
+  const [stopped, setStopped] = useState<Stop>();
+  const [reached, setReached] = useState<ReadonlySet<Step>>(new Set());
   const interval = status?.invite ? 1200 : 5000;
   const generation = useRef(0);
   const polling = status?.linked || status?.state === "starting";
@@ -47,14 +112,39 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
     return () => { active = false; clearTimeout(timer); };
   }, [configure, busy, polling, interval]);
 
+  // The repair holds the setup latch for a browser sign-in; its step is read
+  // from the status the main process keeps for it.
+  useEffect(() => {
+    if (!configure || busy !== "connect-repair") return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      const current = (await configure({ action: "connect-status" }).catch(() => undefined))?.connectRepair?.step;
+      if (!active) return;
+      if (current) {
+        setReached(previous => previous.has(current) ? previous : new Set(previous).add(current));
+        setStep(current);
+      }
+      timer = setTimeout(() => void poll(), 500);
+    };
+    void poll();
+    return () => { active = false; clearTimeout(timer); };
+  }, [configure, busy]);
+
   const run = useCallback(async (request: Request, pairAfterCheck = false) => {
     if (!configure) return;
     if (busy) return;
     generation.current++;
     setBusy(request.action);
     setError(undefined);
+    if (request.action === "connect-repair") {
+      setReached(new Set());
+      setStep(undefined);
+      setStopped(undefined);
+    }
     try {
       const result = await configure(request);
+      if (request.action === "connect-repair") setStopped(result.connectRepair?.stopped);
       if (pairAfterCheck && result.connect?.state === "online") {
         const pairing = await configure({ action: "connect-pair" });
         setStatus(pairing.connect);
@@ -64,8 +154,13 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
       setError("Connect could not complete that change. Check the connection and try again.");
     } finally {
       setBusy(undefined);
+      setStep(undefined);
     }
   }, [busy, configure]);
+  const open = (request: CloudflareSetupRequest) => {
+    void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
+  };
+  const cancelRepair = () => void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
 
   useImperativeHandle(pairRef, () => () => {
     if (enabled) void run({ action: "connect-gateway" }, true);
@@ -86,13 +181,72 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
   useEffect(() => {
     if (qrNonce) qr.current?.focus();
   }, [qrNonce]);
+  const repairing = busy === "connect-repair";
+  const showRepair = enabled && (repair || readiness === "verification-metadata" || !!stopped || repairing);
   if (!enabled && !status?.linked) {
+    if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
     return status?.detail ? <p role="status">{status.detail}</p> : null;
   }
+  const stop = stopped && stops[stopped];
+  // A step the repair passed without stopping to show it was not needed.
+  const current = repairing ? step : stop?.failed;
+  const position = current ? steps.findIndex(([id]) => id === current) : -1;
+  const route: Record<"phone" | "access" | "mac", Node> = repairing && step === "check"
+    ? { phone: ["active", "Checking…"], access: ["ok", "Signed in"], mac: ["ok", "Values saved"] }
+    : {
+      phone: ["dim", "Not paired"],
+      access: stop ? stop.access
+        : repairing && step === "sign-in" ? ["active", "Finish in your browser…"]
+        : repairing && step === "read" ? ["ok", "Signed in"]
+        : ["idle", "Checks each sign-in"],
+      mac: repairing && step === "read" ? ["active", "Saving values…"] : ["warn", "Access values missing"],
+    };
+  const repairButton = (label: string, primary: boolean, reauthorize = false) => <button type="button"
+    className={primary ? "button button--primary" : "button button--secondary"}
+    disabled={!configure || !status || !!busy}
+    onClick={() => void run(reauthorize ? { action: "connect-repair", reauthorize } : { action: "connect-repair" }, true)}>{label}</button>;
+  const repairView = showRepair && <div className="connect-repair">
+    <div className="connect-route" role="group" aria-label="iPhone route">
+      <RouteNode glyph={glyphs.phone} label="iPhone" node={route.phone} />
+      <span aria-hidden="true" className={`connect-route__segment${route.phone[0] === "active" ? " connect-route__segment--drawing" : ""}`} />
+      <RouteNode glyph={glyphs.access} label="Cloudflare Access" node={route.access} />
+      <span aria-hidden="true" className="connect-route__segment connect-route__segment--ok" />
+      <RouteNode glyph={glyphs.mac} label="This Mac" node={route.mac} />
+    </div>
+    {stop ? <p role="alert" className="cloudflare-setup__error">{stop.message}</p>
+      : !repairing && !status?.detail && <p>This gateway is missing the values Connect checks each iPhone’s sign-in against. Computers are unaffected.</p>}
+    {(repairing || (stop && stopped !== "account-token")) && <ol className="connect-repair__steps" aria-label="Repair steps">
+      {steps.map(([id, title, note], index) => {
+        const state = index < position ? "done" : index > position ? "pending" : repairing ? "current" : "failed";
+        const skipped = state === "done" && !reached.has(id);
+        return <li key={id} className={`connect-repair__step connect-repair__step--${state}`}
+          aria-current={state === "current" ? "step" : undefined}>
+          <span className="connect-repair__dot">
+            {state === "current" ? <PendingSpinner pairing="paired" size="sm" />
+              : state === "done" ? badges.ok : state === "failed" ? badges.fail : index + 1}
+          </span>
+          <span>{title}<small>{skipped ? "Not needed" : note}</small></span>
+          {state === "current" && id !== "check" && <button type="button" className="button button--ghost"
+            onClick={cancelRepair}>Cancel</button>}
+        </li>;
+      })}
+    </ol>}
+    {!repairing && <div className="settings-button-row">
+      {!stop && repairButton("Repair and pair iPhone", true)}
+      {stopped === "account-token" && <button type="button" className="button button--primary"
+        onClick={() => open({ action: "account-token-link", gate: "oauth" })}>Connect with an account token</button>}
+      {stopped === "refused" && repairButton("Sign in with Cloudflare instead", true, true)}
+      {stopped === "no-organization" && <button type="button" className="button button--primary"
+        onClick={() => open({ action: "open-link", link: "dash-zero-trust" })}>Open Zero Trust</button>}
+      {stop && stopped !== "refused"
+        && repairButton("Repair again", stopped === "unavailable" || stopped === "missing")}
+    </div>}
+  </div>;
   return <div className="cloudflare-setup">
-      <strong>iPhones{status && " · " + states[status.state]}</strong>
-      {!status?.linked ? <>
+      <strong>iPhones{status && " · " + (repairing ? "Repairing" : stopped ? "Stopped" : states[status.state])}</strong>
+      {repairView}
+      {!status?.linked ? !showRepair && <>
         <p>Cloudflare checks sign-in before traffic reaches this computer. You approve each phone here.</p>
         <div className="settings-button-row">
           {button("Use protected gateway", { action: "connect-gateway" }, true)}
@@ -125,7 +279,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
           </div>
         </>}
         <div className="settings-button-row">
-          {status.state === "failed" && button("Retry Connect", { action: "connect-retry" }, true)}
+          {status.state === "failed" && !showRepair && button("Retry Connect", { action: "connect-retry" }, true)}
           {enabled && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"
@@ -139,13 +293,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
           </div>
         </>}
       </>}
-      <SettingsPendingIndicator pending={!!busy} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
-      {status?.detail && <p role="status">{status.detail}</p>}
-      {readiness === "verification-metadata" && <ol className="cloudflare-setup__steps" aria-label="Refresh iPhone sign-in values">
-        <li>Connect the Cloudflare account in step 2.</li>
-        <li>Run Audit Cloudflare settings in step 5 and check that it saved the values.</li>
-        <li>Choose {status?.linked ? "Retry Connect" : "Use protected gateway"} here. Pair iPhone appears once Connect is online.</li>
-      </ol>}
+      <SettingsPendingIndicator pending={!!busy && !repairing} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
+      {status?.detail && !repairing && !stop && <p role="status">{status.detail}</p>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}
     </div>;

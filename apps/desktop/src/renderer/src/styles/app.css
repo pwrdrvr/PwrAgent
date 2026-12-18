@@ -19755,6 +19755,138 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   background: var(--bg-panel);
 }
 .connect-check-summary { display: flex; align-items: center; min-height: 18px; }
+
+/* iPhone repair: the route a phone takes to this computer, each stop marked
+   with its state, then the steps the one-click repair runs. Three 92px nodes
+   and two segments fit a 380px pane beside a chat. */
+.connect-repair { display: grid; gap: 12px; }
+.connect-route {
+  display: grid;
+  grid-template-columns: auto minmax(16px, 1fr) auto minmax(16px, 1fr) auto;
+  align-items: start;
+  padding: 16px 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.connect-route__node {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  width: 92px;
+  text-align: center;
+}
+.connect-route__node b { color: var(--text-primary); font-size: 12px; font-weight: 600; }
+.connect-route__node small { min-height: 2.6em; color: var(--text-muted); font-size: 12px; line-height: 1.3; }
+.connect-route__tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+.connect-route__tile > svg {
+  width: 28px;
+  height: 28px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+}
+.connect-route__badge {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--bg-panel);
+  border-radius: 50%;
+  background: var(--bg-panel);
+  color: var(--bg-panel);
+}
+.connect-route__badge svg,
+.connect-repair__dot svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 2.6;
+}
+.connect-route__node--dim .connect-route__tile { color: var(--text-muted); }
+.connect-route__node--active .connect-route__tile { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.connect-route__node--active small { color: var(--accent); }
+.connect-route__node--ok .connect-route__tile { border-color: var(--success-border); }
+.connect-route__node--ok .connect-route__badge { background: var(--status-ok); }
+.connect-route__node--ok small { color: var(--success-text); }
+.connect-route__node--warn .connect-route__tile { border-color: var(--status-warning); }
+.connect-route__node--warn .connect-route__badge { background: var(--status-warning); }
+.connect-route__node--warn small { color: var(--status-warning-text); }
+.connect-route__node--fail .connect-route__tile { border-color: var(--status-error); box-shadow: 0 0 0 3px var(--danger-soft); }
+.connect-route__node--fail .connect-route__badge { background: var(--status-error); }
+.connect-route__node--fail small { color: var(--danger-text); }
+.connect-route__segment { position: relative; height: 52px; }
+.connect-route__segment::before {
+  position: absolute;
+  top: 25px;
+  right: 0;
+  left: 0;
+  border-top: 2px dashed var(--border-strong);
+  content: "";
+}
+.connect-route__segment--ok::before { border-top: 2px solid var(--status-ok); }
+.connect-route__segment--drawing::before {
+  border-top: 2px solid var(--accent);
+  transform-origin: right;
+  animation: connect-route-draw 1.2s ease-out both;
+}
+@keyframes connect-route-draw {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .connect-route__segment--drawing::before { animation: none; }
+}
+.connect-repair__steps { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.connect-repair__step {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+.connect-repair__step small { display: block; color: var(--text-muted); font-size: 12px; }
+.connect-repair__step--done,
+.connect-repair__step--current,
+.connect-repair__step--failed { color: var(--text-primary); }
+.connect-repair__step--current { background: var(--accent-soft); }
+.connect-repair__step--failed { background: var(--danger-soft); }
+/* Outranks the later `.cloudflare-setup small`: muted text fails contrast on
+   the tinted current and failed rows. */
+.connect-repair .connect-repair__step--current small,
+.connect-repair .connect-repair__step--failed small { color: var(--text-secondary); }
+.connect-repair__dot {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 50%;
+  font-size: 11px;
+}
+.connect-repair__step--current .connect-repair__dot { border-color: transparent; }
+.connect-repair__step--done .connect-repair__dot { border-color: var(--status-ok); background: var(--status-ok); color: var(--bg-panel); }
+.connect-repair__step--failed .connect-repair__dot { border-color: var(--status-error); background: var(--status-error); color: var(--bg-panel); }
 .cloudflare-setup__intro { max-width: 76ch; font-size: 14px; }
 .cloudflare-setup__help { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 .cloudflare-setup__help summary { cursor: pointer; color: var(--text-primary); }
@@ -19939,20 +20071,11 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 }
 
 /* A published sign-in gateway that phones cannot use yet: what is missing,
-   then the steps that refresh it, in the order the stages below run them. */
+   and where the one-click repair is. */
 .cloudflare-setup__phone {
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
-}
-
-.cloudflare-setup__steps {
-  display: grid;
-  gap: 4px;
-  margin: 6px 0 0;
-  padding-left: 18px;
-  color: var(--text-secondary);
-  line-height: 1.5;
 }
 
 .cloudflare-setup .cloudflare-setup__needs {

@@ -19,6 +19,7 @@ export type CloudflareSetupLink =
   | "dash-tunnels"
   | "dash-login-methods"
   | "dash-zone-overview"
+  | "dash-zero-trust"
   | "cloudflared-update-docs";
 
 /**
@@ -70,6 +71,12 @@ export type CloudflareSignInStatus = {
 export type CloudflareSetupRequest =
   | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
   | { action: "connect-gateway" }
+  /**
+   * One click from Unavailable to Connect online for a sign-in gateway missing
+   * its Access values: sign in if needed, read the values back, then check
+   * Connect. `reauthorize` replaces an account authorization Cloudflare refused.
+   */
+  | { action: "connect-repair"; reauthorize?: boolean }
   | { action: "connect-approve"; nonce: string; key: string; send: boolean }
   | { action: "connect-revoke"; key: string }
   /** `refresh` re-reads the installed connector, for the pane's "Check again". */
@@ -165,6 +172,16 @@ export type ConnectVerificationField = "audience" | "team-domain";
  */
 export type AccessTeamDomainReadFailure = "refused" | "no-organization" | "unavailable";
 
+/** The step the one-click iPhone repair is on. */
+export type ConnectRepairStep = "sign-in" | "read" | "check";
+
+/**
+ * Why the one-click iPhone repair stopped before checking Connect: no browser
+ * sign-in in this build and no account authorization, the team-domain read
+ * failed, or Cloudflare returned the values without saying why.
+ */
+export type ConnectRepairStop = "account-token" | AccessTeamDomainReadFailure | "missing";
+
 /**
  * Why PwrAgent Connect could not use this computer's gateway for phones. It
  * names what is wrong, never a credential, so the UI can say what still works
@@ -204,6 +221,8 @@ export type CloudflareSetupStatus = {
    * setup lacks. Computer federation does not use them.
    */
   accessVerification?: { missing: ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure };
+  /** The one-click iPhone repair: the step it is on while running, or why its last run stopped. */
+  connectRepair?: { step?: ConnectRepairStep; stopped?: ConnectRepairStop };
   connected: boolean;
   gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; reviewKey: string; resources: string[] };
   gatewayProgress?: string[];
