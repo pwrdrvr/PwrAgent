@@ -1,3 +1,4 @@
+import { ScriptObjects, SCRIPT_SERVICE_SCHEMA } from "./script-services";
 import { privatePrefix } from "@pwragent/owner-core/script-selection";
 import { scriptRevision, scriptSlug, type ScriptCursorMerge, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
 import type { ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
@@ -5,6 +6,7 @@ import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const SCRIPT_SCHEMA = `
+  ${SCRIPT_SERVICE_SCHEMA}
   CREATE TABLE IF NOT EXISTS script_versions (
     slug TEXT NOT NULL, version INTEGER NOT NULL, manifest TEXT NOT NULL, active INTEGER NOT NULL,
     PRIMARY KEY (slug, version)
@@ -34,7 +36,10 @@ function decode(row: VersionRow): ScriptManifest {
 }
 
 export class ScriptStore implements ScriptStorePort {
-  constructor(private readonly state: StateDb) {}
+  readonly services: ScriptObjects;
+  constructor(private readonly state: StateDb) {
+    this.services = new ScriptObjects(state);
+  }
 
   current(slug: string): ScriptManifest | undefined {
     const row = this.state.raw.prepare("SELECT * FROM script_versions WHERE slug = ? AND active = 1")

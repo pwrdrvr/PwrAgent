@@ -1,3 +1,5 @@
+import type { ScriptServiceRequest, ScriptServiceResponse } from "@pwragent/shared/script-services";
+import { ScriptServicesController, type ActionSession } from "./script-services";
 import { parseFactorySelection, parseTurnRouteContext, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { checkWorkflowTool, type WorkflowNode } from "@pwragent/shared/workflow-graph";
 import type { WorkflowConnector } from "@pwragent/shared/workflow-setup";
@@ -73,6 +75,9 @@ function fixtureCaller(args: ScriptData, script: ScriptDefinition): ScriptCaller
   };
 }
 
+// The workbench, scheduler and workflow service share the owner's listener and per-key queue.
+const controllers = new WeakMap<Host, ScriptServicesController>();
+
 export class ScriptService {
   private readonly ciHistory = new CiReadCache();
   readonly supportsWorkflowPins = true;
@@ -84,6 +89,35 @@ export class ScriptService {
       builtinScripts, compileScript,
     ),
   ) {}
+
+  private controller() {
+    let controller = controllers.get(this.host);
+    if (!controller) {
+      controller = new ScriptServicesController(this.registry, async (actor, surface) => {
+        if (surface === "mcp") await this.location(actor, "script_action_call");
+        return this.location(actor);
+      }, (script, project, actor, args, signal, actionSession) =>
+        this.execute(script, project, actor, args, signal, { pinned: true, actionSession }));
+      controllers.set(this.host, controller);
+    }
+    return controller;
+  }
+
+  async startServices() {
+    if (this.registry.store.services) await this.controller().start();
+  }
+
+  stopServices() {
+    controllers.get(this.host)?.stop();
+    controllers.delete(this.host);
+  }
+
+  async services(actor: AutomationAgentAssignment, request: ScriptServiceRequest): Promise<ScriptServiceResponse> {
+    const owner = { backend: actor.backend, threadId: actor.threadId };
+    await this.location(owner, "script_get");
+    if (request.op === "destroy") await this.location(owner, "script_upsert");
+    return this.controller().manage(owner, request);
+  }
 
   private async location(actor: Actor, operation: ScriptOperation = "script_run") {
     const { backend, threadId } = actor;
@@ -108,6 +142,19 @@ export class ScriptService {
     const { root, project, access } = await this.location(context, operation);
     context.signal?.throwIfAborted();
     switch (operation) {
+      case "script_action_list": {
+        await this.location(context, "script_get");
+        if (args.scope !== "agent" && args.scope !== "profile") throw new Error("Expected managed script scope");
+        const script = this.registry.get(args.slug, root, { scope: args.scope }, access);
+        const services = script.manifest.services;
+        return {
+          slug: script.manifest.slug, scope: script.scope, revision: script.revision, objectVersion: services?.objectVersion,
+          actions: services?.actions.filter(action => action.expose?.includes("mcp")) ?? [],
+        };
+      }
+      case "script_action_call":
+        return { value: await this.controller().call(context,
+          { ...args, op: "call" } as Extract<ScriptServiceRequest, { op: "call" }>, "mcp", context.signal) };
       case "script_runs": {
         if (args.scope === "repository") {
           if (!root) throw new Error("Expected an authorized workspace");
@@ -185,6 +232,26 @@ export class ScriptService {
       checkWorkflowTool(name);
     }
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
+    if (script.manifest.services) {
+      if (!pin?.revision || (script.scope !== "agent" && script.scope !== "profile")
+        || capabilityFree || project !== location.project
+        || Object.keys(input).some(key => !["action", "key", "args"].includes(key))) {
+        throw new Error("Expected a pinned workflow service action in this project");
+      }
+      return this.controller().call(actor, {
+        ...input, op: "call", slug, scope: script.scope, revision: pin.revision,
+      } as Extract<ScriptServiceRequest, { op: "call" }>, "workflow", signal, undefined,
+      async (service, current, caller, args, abort, actionSession) => {
+        if (current !== project) throw new Error("Workflow project changed");
+        const record = await this.execute(service, project, caller, args, abort,
+          { workflow: true, pinned: true, forge, reportSpend, reportRoute, actionSession });
+        record.prompts?.forEach(receipt => reportPrompt?.(receipt));
+        if (!record.agentPromptCount && !record.decisionCallCount) {
+          reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
+        }
+        return record;
+      });
+    }
     // Carry the owner-observed digest through copies and retries independently
     // of the graph's editable arguments. Manual runs have no admitted revision.
     if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
@@ -214,6 +281,7 @@ export class ScriptService {
     if (binding.executionMode !== "script") return binding;
     const { root, access } = await this.location(actor);
     const script = this.registry.get(binding.scriptSlug, root, { scope: binding.scriptScope }, access);
+    if (script.manifest.services) throw new Error("Use a pinned workflow action for service scripts");
     compileScript(script);
     return { ...binding, scriptScope: script.scope, scriptRevision: script.revision };
   }
@@ -230,16 +298,19 @@ export class ScriptService {
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs, reportSpend, reportRoute, pinned, parentRunId, journal, nestedBudget = { remaining: 8 } }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend, reportRoute, pinned, actionSession, parentRunId, journal, nestedBudget = { remaining: 8 } }: {
       journal?: ScriptJournal;
       reportRoute?: (decision: TurnRouteDecision) => void;
       pinned?: boolean;
+      actionSession?: ActionSession;
       parentRunId?: string;
       nestedBudget?: { remaining: number };
       reportSpend?: ScriptCaller["reportSpend"];
       profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
     } = {},
   ): Promise<ScriptRunRecord> {
+    if (script.manifest.services && !actionSession) throw new Error("Use a declared script action");
+    actionSession?.guard();
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     // Derive identity and provenance on the owner. Script input can name a
     // selector, never impersonate the operator, a project or a transport.
@@ -281,6 +352,7 @@ export class ScriptService {
       return { backend, model, reasoningEffort, serviceTier };
     };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
+      actionSession?.guard();
       if (name === "call_mcp_tool" && ((workflow && !pinned)
         || !scriptDeclared(script.manifest.capabilities, name, args, pinned))) {
         throw new ScriptToolError("CAPABILITY_DENIED");
@@ -311,6 +383,7 @@ export class ScriptService {
       // SelectedScript is a verified wrapper, not the original built-in object.
       const readThrough = script.scope === "builtin" && script.manifest.slug === "pr-ci-evidence"
         ? this.ciHistory.reader(name, args, JSON.stringify([project, actor.backend, actor.threadId])) : undefined;
+      if (actionSession) await actionSession.authorize();
       return this.host.callScriptTool(context, name, args, abort, {
         capabilities: script.manifest.capabilities, profile, readThrough,
         ...(args.selection !== undefined ? { scriptRouting: {
@@ -372,9 +445,10 @@ export class ScriptService {
         const selected = await select(spec, "prompt");
         const timeoutMs = Math.floor(deadline - performance.now());
         if (timeoutMs <= 0) throw Error("Script deadline exceeded");
+        if (actionSession) await actionSession.authorize();
         return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs, admit);
       },
-    }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge, journal?.recovering), signal, runTimeoutMs, journal)
+    }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge, journal?.recovering, actionSession?.store), signal, runTimeoutMs, journal)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 

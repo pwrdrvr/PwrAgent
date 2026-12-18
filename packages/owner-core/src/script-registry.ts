@@ -1,4 +1,5 @@
 import { SCRIPT_SCHEMA_REVISION_PATTERN, scriptConnectorGrant, scriptToolGrant } from "@pwragent/shared/script-tools";
+import { scriptServices } from "./script-actions";
 import { createHash } from "node:crypto";
 import type { ScriptCapabilities, ScriptData, ScriptDefinition, ScriptManifest, ScriptPin, ScriptRunRecord, ScriptScope } from "@pwragent/shared/scripts";
 import {
@@ -9,6 +10,7 @@ import {
 export type ScriptCursorMerge = (key: string, value: string, prior: string | undefined) => string;
 
 export type ScriptStorePort = {
+  services?: import("./script-services").ScriptObjectsPort;
   current(slug: string): ScriptManifest | undefined;
   latest(slug: string): ScriptManifest | undefined;
   hasLegacyProfile(slug: string): boolean;
@@ -95,9 +97,14 @@ export function defineScript(args: ScriptData, source: string, version = 1): Scr
   }
   const inputSchema = scriptObject(args.inputSchema ?? {});
   if (JSON.stringify(inputSchema).length > 8192) throw new Error("Script schema too large");
+  const services = args.services === undefined ? undefined : scriptServices(args.services);
+  const grants = capabilities(args.capabilities ?? {});
+  if (services && (Object.keys(inputSchema).length || grants.kv || grants.scripts)) {
+    throw new Error("Use action schemas and object state for service scripts. KV and nested scripts are unavailable");
+  }
   return { source, manifest: {
     slug, name, description, timeoutMs, version, sourceHash: hash(source),
-    capabilities: capabilities(args.capabilities ?? {}), inputSchema,
+    capabilities: grants, inputSchema, ...(services ? { services } : {}),
   } };
 }
 

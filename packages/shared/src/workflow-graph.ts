@@ -71,7 +71,7 @@ export type WorkflowGraph = {
 // Validate again when preparing a stored graph. Older versions may have
 // admitted a tool that now needs a dedicated, metered action.
 export function checkWorkflowTool(name: string) {
-  workflowCheck(!/^(workflow_|script_run$|decisions_invoke$|assigned_agent_dispatch$|handoff_task$)/.test(name), "recursive or metered tool");
+  workflowCheck(!/^(workflow_|script_run$|script_action_call$|decisions_invoke$|assigned_agent_dispatch$|handoff_task$)/.test(name), "recursive or metered tool");
 }
 
 export function workflowCheck(condition: unknown, reason: string): asserts condition {
