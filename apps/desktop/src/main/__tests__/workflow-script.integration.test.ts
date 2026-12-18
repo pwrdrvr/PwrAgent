@@ -150,6 +150,34 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   };
 }
 
+it.each([
+  { name: "notify_operator", args: { action: "send", title: "Issue", body: "Checked" } },
+  { name: "add_issue_comment", args: { number: 17, body: "Checked" } },
+])("rechecks $name at dispatch after the manual preview", async ({ name, args }) => {
+  const grants = new Set(["workflow_get", "workflow_upsert", "workflow_trigger", "workflow_runs", name]);
+  const f = fixture(grants);
+  const ref = { slug: "notify", version: 1 };
+  await f.call("workflow_upsert", { graph: {
+    ...ref, id: ref.slug, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ id: "post", type: "tool", name, args, timeoutMs: 5000 }],
+    edges: [{ from: "post", port: "ok", exit: "done" }],
+  } });
+  const preview = () => f.current().workflows.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } });
+  const dispatch = async (status: string) => {
+    const { id } = await f.call("workflow_trigger", ref);
+    await vi.waitFor(() => expect(f.current().store.load(actor, String(id)).status).toBe(status));
+  };
+  await expect(preview()).resolves.toMatchObject({ rows: [{ tools: [name], denied: [] }] });
+  grants.delete(name);
+  await dispatch("failed");
+  await expect(preview()).resolves.toMatchObject({ rows: [{ denied: [name] }] });
+  expect(f.notice).not.toHaveBeenCalled();
+  expect(f.comment).not.toHaveBeenCalled();
+  grants.add(name);
+  await dispatch("succeeded");
+  expect(name === "notify_operator" ? f.notice : f.comment).toHaveBeenCalledOnce();
+});
+
 it("checks the labeled result before a keyed action and authorized notification and Forge dispatch", async () => {
   const f = fixture();
   const child = await f.call("script_upsert", {

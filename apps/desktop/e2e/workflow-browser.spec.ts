@@ -124,6 +124,39 @@ for (const theme of ["dark", "light"] as const) {
       const initial = browser.locator(".wf-step").filter({ hasText: "#1 orchard-inspection / inspect" });
       await initial.locator(":scope > summary").press("Enter");
       await expect(initial.getByText("Input · setup.crates = 7", { exact: true })).toBeVisible();
+      const report = browser.locator(".wf-step").filter({ hasText: "orchard-inspection / report" });
+      await report.locator(":scope > summary").press("Enter");
+      const openPin = report.getByRole("button", { name: "Open in workbench" });
+      await openPin.click();
+      const workbench = page.getByRole("dialog", { name: "Scripts", exact: true });
+      const action = (name: string) => workbench.getByRole("button", { name, exact: true });
+      await expect(workbench.getByText(sourceHash, { exact: true })).toBeVisible();
+      await expect(workbench.getByLabel("JavaScript source")).toHaveValue(/ctx\.step\.swarmScript/);
+      await expect(action("View current version")).toBeVisible();
+      await action("Back to workflow").click();
+      await expect(openPin).toBeFocused();
+
+      // Exercise the inverse direction too. A desktop publication is visible
+      // on the owner's MCP surface, without opening a listener or making a token.
+      await openPin.click();
+      await action("New script").click();
+      await workbench.getByLabel("Slug", { exact: true }).fill("orchard-counter");
+      await action("Use counter service example").click();
+      await action("Validate").click();
+      await expect(workbench.getByText(/^Valid · source/)).toBeVisible();
+      await action("Review publish").click();
+      await workbench.getByRole("dialog", { name: "Publish orchard-counter" }).getByRole("button", { name: "Publish" }).click();
+      await workbench.getByRole("tab", { name: "Services" }).click();
+      expect(await call("script_get", { slug: "orchard-counter", scope: "agent" })).toMatchObject({
+        manifest: { version: 1, services: { objectVersion: 1, actions: [{ name: "increment" }] } },
+      });
+      await workbench.getByLabel("Object key").fill("sample");
+      await action("Review action").click();
+      await workbench.getByRole("dialog", { name: "Confirm call" }).getByRole("button", { name: "Run" }).click();
+      await action("Inspect").click();
+      await expect(workbench.getByRole("status").filter({ hasText: '"state"' })).toContainText('"n": 1');
+      await expect(action("Create endpoint")).toBeVisible();
+      await action("Back to workflow").click();
       await call("workflow_setup", { ...ref, action: "patch", revision: 1, values: { crates: 11 } });
       await button("Refresh").click();
       await button("Setup").click();

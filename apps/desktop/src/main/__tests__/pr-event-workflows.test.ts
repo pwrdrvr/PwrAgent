@@ -174,7 +174,7 @@ it("shares the baseline and decision across distinct and repeated heads while re
   expect(f.decision).toHaveBeenCalledTimes(2);
 });
 
-it("shares one cold classification and one base listing for ten concurrent Forge PRs on ten heads", async () => {
+it.each([5, 10])("shares one cold classification and one base listing for ten concurrent Forge PRs on %i heads", async heads => {
   // Exercise real Decisions request/response parsing and pricing at a
   // controlled HTTP boundary. These synthetic counts are never live proof.
   const fetch = vi.fn(async () => new Response(JSON.stringify({
@@ -199,7 +199,7 @@ it("shares one cold classification and one base listing for ten concurrent Forge
   await bind(true, 1);
   const owner = { backend: "codex", threadId: "observer" } as const;
   const dispatch = async (number: number, project: string, current = true) => {
-    const sha = (number - 1).toString(16).padStart(40, "0");
+    const sha = String((number - 1) % heads).repeat(40);
     f.heads.set(number, current ? sha : headSha);
     const run = await f.service.dispatchForge({
       match: f.service.matchForge(event, project)!, canAdmit: async () => true,
