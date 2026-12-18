@@ -1,10 +1,16 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import type {
+  FactoryAdvanceLocalStepRequestPayload,
   FactoryLocalItem,
   FactoryOpenPrAuthority,
   FactoryProjectAutomation,
   FactoryProjectSetupSnapshot,
   FactoryWorkflowCompletedStep,
+  FactoryWorkflowRun,
+  FactoryWorkflowLogEntry,
   FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
 
@@ -25,6 +31,7 @@ export interface FactoryLaunchInput {
   openPrAuthority: FactoryOpenPrAuthority;
   approved?: boolean;
   claimId: string;
+  planDigest: string;
   /** Reconcile a prior admission by claimId. Never repeat an uncertain effect. */
   resume: boolean;
   /** Check immediately before every effect. Rejects if this observation is stale. */

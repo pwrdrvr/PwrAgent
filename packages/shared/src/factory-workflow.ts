@@ -224,6 +224,7 @@ export interface FactoryWorkflowRunningStep {
   /** Only the claiming owner adapter can reconcile this effect, even on restart. */
   claim?: {
     claimId: string;
+    planDigest: string;
     projectKey: string;
     worktreePath: string;
     branch: string;
@@ -259,7 +260,7 @@ export interface FactoryWorkflowRun {
   workflowId: string;
   done: FactoryWorkflowCompletedStep[];
   running?: FactoryWorkflowRunningStep;
-  failed?: { stepId: string; headOid?: string; reason: string; at: number };
+  failed?: { stepId: string; headOid?: string; baseOid?: string; policyKey?: string; reason: string; at: number };
   resumedGates: FactoryWorkflowResumedGate[];
   heldUntil?: number;
   log?: FactoryWorkflowLogEntry[];
