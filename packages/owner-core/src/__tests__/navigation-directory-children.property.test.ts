@@ -4,12 +4,12 @@ import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/
 import { createNavigationQuerySnapshot, projectNavigationQuery, replaceNavigationQueryRows, type NavigationQueryIndex } from "../navigation-query-projection";
 import { NavigationQueryStore } from "../navigation-query-store";
 
-function inventory(projects: number[], parents: number[]): NavigationQueryIndex {
+function inventory(projects: number[], parents: number[], ids?: string[]): NavigationQueryIndex {
   const threads: NavigationThreadSummary[] = projects.map((project, index) => ({
-    id: `thread-${index}`, source: "codex", title: `Thread ${index}`, titleSource: "explicit",
+    id: ids?.[index] ?? `thread-${index}`, source: "codex", title: `Thread ${index}`, titleSource: "explicit",
     linkedDirectories: [{ id: `project-${project}`, kind: "local", label: `Project ${project}`, path: `/project-${project}` }],
     inbox: { inInbox: false },
-    ...(parents[index]! >= 0 ? { parentThreadId: `thread-${parents[index]}`, parentThreadBackend: "codex" as const } : {}),
+    ...(parents[index]! >= 0 ? { parentThreadId: ids?.[parents[index]!] ?? `thread-${parents[index]}`, parentThreadBackend: "codex" as const } : {}),
   }));
   return { threads, directories: [...new Set(projects)].map((project) => ({
     key: `directory:/project-${project}`, kind: "directory", label: `Project ${project}`, path: `/project-${project}`,
@@ -210,7 +210,8 @@ it("keeps a cross-project audit and its fixes in their own directory", () => {
 });
 
 it.each([undefined, 123])("preserves sibling positions across inventory refreshes with tied creation time %s", (createdAt) => {
-  const index = inventory([0, 0, 0], [-1, 0, 0]);
+  // Distinct opaque IDs can have the same Unicode collation weight.
+  const index = inventory([0, 0, 0], [-1, 0, 0], ["thread-0", "\u00e9", "e\u0301"]);
   for (const child of index.threads.slice(1)) child.createdAt = createdAt;
   const parent = { backend: "codex" as const, threadId: "thread-0" };
   const page = project(index, { kind: "children", parent, directoryKey: "directory:/project-0" });
