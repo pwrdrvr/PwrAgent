@@ -5125,10 +5125,10 @@ class DesktopAppServerService {
         ? this.canonicalizePrs(rawPrs)
         : undefined;
       const worktreePath = this.resolveThreadWorkingStatePath(thread);
-      const factoryTurnCwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories);
-      const expected = resolveExpectedThreadBranch({ thread, overlay });
+      const factoryTurnCwd = includeFactoryTurnCwd ? resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) : undefined;
+      const expected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread, overlay }) : undefined;
       const cached = worktreePath
-        ? registry?.getThreadGitWorkingStateCache().get(includeFactoryTurnCwd ? factoryTurnCwd ?? worktreePath : worktreePath)
+        ? registry?.getThreadGitWorkingStateCache().get(factoryTurnCwd ?? worktreePath)
         : undefined;
       return {
         ...thread,

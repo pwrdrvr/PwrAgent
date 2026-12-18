@@ -540,7 +540,7 @@ export function normalizeFactoryLocalProjectKey(
   thread: NavigationThreadSummary, directories = thread.linkedDirectories,
 ): string | undefined {
   const linked = directories[0];
-  if (linked?.worktreePath && (!thread.projectKey || thread.projectKey === linked.worktreePath
+  if (linked?.worktreePath && linked.path !== linked.worktreePath && (!thread.projectKey || thread.projectKey === linked.worktreePath
     || thread.projectKey === `directory:${linked.worktreePath}`)) return `directory:${linked.path}`;
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
   if (thread.projectKey) return `directory:${thread.projectKey}`;

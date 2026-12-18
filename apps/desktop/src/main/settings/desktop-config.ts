@@ -2814,11 +2814,21 @@ export function desktopSettingsPatchToEdits(
     set(["worktrees", "storage"], patch.worktrees.storage);
   }
   if (patch.worktrees) edits.push(...worktreeFolderEdits(patch.worktrees, currentTables));
-  const projectPolicy = patch.factory?.projectPolicy;
-  const projectTracking = patch.factory?.projectTracking;
-  const workflowLibrary = patch.factory?.workflowLibrary;
+  if (patch.factory) edits.push(...factorySettingsEdits(patch.factory, currentTables, setup));
+  return edits;
+}
+
+function factorySettingsEdits(
+  factory: NonNullable<DesktopSettingsConfigPatch["factory"]>,
+  currentTables: TomlTables,
+  setup?: FactorySetupWriteGuard,
+): TomlEdit[] {
+  const edits: TomlEdit[] = [];
+  const projectPolicy = factory.projectPolicy;
+  const projectTracking = factory.projectTracking;
+  const workflowLibrary = factory.workflowLibrary;
   let updatedProjects = currentTables.factory?.projects;
-  const projectWorkflow = patch.factory?.projectWorkflow;
+  const projectWorkflow = factory.projectWorkflow;
   if (projectWorkflow && (workflowLibrary || projectPolicy || projectTracking)) {
     throw new Error("Save a project workflow assignment separately from other Factory project edits.");
   }
@@ -2857,15 +2867,15 @@ export function desktopSettingsPatchToEdits(
       ),
     );
   }
-  if (patch.factory?.requireExactHeadReview !== undefined) {
+  if (factory.requireExactHeadReview !== undefined) {
     edits.push({
       op: "set",
       path: ["factory", "require_exact_head_review"],
-      value: patch.factory.requireExactHeadReview,
+      value: factory.requireExactHeadReview,
     });
   }
-  if (patch.factory?.refineryAssignment) {
-    edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, patch.factory.refineryAssignment));
+  if (factory.refineryAssignment) {
+    edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, factory.refineryAssignment));
   }
 
   return edits;

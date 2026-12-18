@@ -208,10 +208,13 @@ describe("FactoryWindow federated remote refresh & action routing", () => {
     vi.unstubAllGlobals();
   });
 
-  it("refreshes local items on remote navigation/invalidated and peerStatus events and forwards instanceId/ownerProjectKey", async () => {
+  it.each(["pr-late", "repo"])("refreshes remote items and routes only peer-safe actions for %s", async (workflowId) => {
     vi.useFakeTimers();
     let emitEvent: ((event: AgentEvent) => void) | undefined;
-    const readFactoryLocalItems = vi.fn(async () => [makeRemoteLocalItem()]);
+    const remote = makeRemoteLocalItem();
+    remote.workflowId = workflowId;
+    if (workflowId === "repo") remote.workflowName = "Team review";
+    const readFactoryLocalItems = vi.fn(async () => [remote]);
     const advanceFactoryLocalStep = vi.fn(async () => ({ ok: true as const, action: "started_review" }));
     const readFactoryProject = vi.fn(async () => makeEmptyProjection());
 
@@ -274,6 +277,12 @@ describe("FactoryWindow federated remote refresh & action routing", () => {
     await act(async () => {
       await Promise.resolve();
     });
+    if (workflowId === "pr-late") {
+      expect(screen.queryByRole("button", { name: "Run /review" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Open thread" })).toBeEnabled();
+      expect(advanceFactoryLocalStep).not.toHaveBeenCalled();
+      return;
+    }
     const actionButton = screen.getByRole("button", { name: "Run /review" });
     await act(async () => {
       fireEvent.click(actionButton);

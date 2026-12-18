@@ -446,6 +446,9 @@ export function createFactoryConditionalMergeCoordinator(
     }
     inFlight.add(gate.id);
     let activeOverride = turnOutcomeOverride;
+    // Binding a queued turn can invalidate the save while the card is in flight.
+    // Retry the observation for this gate without repeating its decision request.
+    let decision: { todoId?: string } | undefined;
     let lastResult: FactoryConditionalMergeGate | undefined = gate;
     let followUpOverride: ConditionalMergeObservation["turnOutcome"] | undefined;
     let needsFollowUp = false;
@@ -542,17 +545,16 @@ export function createFactoryConditionalMergeCoordinator(
           }
           lastResult = nextGate;
         } else if (evaluation.outcome === "abort") {
-          let decisionTodoId = currentGate.decisionTodoId;
-          if (!decisionTodoId) {
+          if (!currentGate.decisionTodoId && !decision) {
             try {
-              const raised = await ports.raiseDecisionTodo({
+              decision = await ports.raiseDecisionTodo({
                 gate: currentGate,
                 violationKind: evaluation.violationKind,
                 reason: evaluation.reason,
                 targetHeadOid: evaluation.targetHeadOid,
               });
-              decisionTodoId = raised.todoId;
             } catch (error) {
+              decision = {};
               ports.onError?.("Failed to raise Project to-do decision card for aborted conditional merge", {
                 gateId: currentGate.id,
                 prNumber: currentGate.prNumber,
@@ -565,6 +567,7 @@ export function createFactoryConditionalMergeCoordinator(
             lastResult = engine.readRun(projectKey, runId)?.conditionalMergeGate;
             break;
           }
+          const decisionTodoId = currentGate.decisionTodoId ?? decision?.todoId;
           const abortedGate: FactoryConditionalMergeGate = {
             ...currentGate,
             status: "aborted",

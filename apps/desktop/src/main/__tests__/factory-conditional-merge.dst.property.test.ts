@@ -1526,23 +1526,31 @@ describe("publication approval belongs to a single run and revision", () => {
   });
 });
 
-it("retains an archive that races the queue binding during observation", async () => {
+it.each(["observation", "decision"] as const)("retains one archive decision when queue binding races %s", async (phase) => {
   const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
   const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
   const blocked = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   let at = 100;
+  let decisions = 0;
+  async function suspend() {
+    started.resolve();
+    await blocked.promise;
+  }
   const coordinator = createFactoryConditionalMergeCoordinator(engine, {
     now: () => ++at,
     readPolicy: async () => policy,
     readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
     readLiveObservation: async () => {
-      started.resolve();
-      await blocked.promise;
+      if (phase === "observation") await suspend();
       return { lifecycle: "open", headOid: HEAD_A };
     },
     mergePullRequest: async () => { throw new Error("Unexpected merge"); },
-    raiseDecisionTodo: async () => ({}),
+    raiseDecisionTodo: async () => {
+      const todoId = `todo-${++decisions}`;
+      if (phase === "decision") await suspend();
+      return { todoId };
+    },
   });
   const { run } = await coordinator.armGate({
     projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
@@ -1555,5 +1563,8 @@ it("retains an archive that races the queue binding during observation", async (
   await coordinator.observeTurnEvent({ ...thread, status: "started", turnId: "turn", queueEntryId: "q" });
   blocked.resolve();
   await archive;
-  expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("aborted");
+  expect(decisions).toBe(1);
+  expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate).toMatchObject({
+    status: "aborted", decisionTodoId: "todo-1", turnId: "turn",
+  });
 });
