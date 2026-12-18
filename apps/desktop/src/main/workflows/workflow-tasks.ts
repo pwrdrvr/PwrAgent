@@ -50,7 +50,18 @@ export class WorkflowTasks {
     private readonly authorize: (actor: WorkflowActor, args?: WorkflowData) => Promise<void>,
     private readonly wait: (turn: WorkflowActor, signal: AbortSignal) => Promise<unknown>,
     private readonly now = Date.now,
+    private readonly onTransition?: (entry: WorkflowEntry, previous: WorkflowTaskStatus) => void,
   ) {}
+
+  private transition(entry: WorkflowEntry, status: WorkflowTaskStatus, patch: Partial<WorkflowEntry>, admitted?: () => void) {
+    let changed = false;
+    const next = this.store.transitionTask(entry, status, patch, () => {
+      changed = true;
+      admitted?.();
+    });
+    if (changed && entry.kind !== "action" && entry.status !== next.status) this.onTransition?.(next, entry.status);
+    return next;
+  }
 
   stop() {
     for (const timer of this.deadlines.values()) clearTimeout(timer);
@@ -64,7 +75,7 @@ export class WorkflowTasks {
       if (entry.scriptTask && entry.scriptParent && this.store.canResumeScript(entry)
         && this.store.scriptHandoff(entry.actor, entry.taskId)) continue;
       if (entry.status === "dispatching" || entry.kind === "action") {
-        this.store.transitionTask(entry, "unknown", {});
+        this.transition(entry, "unknown", {});
       } else if (entry.deadline <= this.now() || entry.detached || entry.kind === "handoff") {
         this.watch(entry);
       } else {
@@ -98,7 +109,7 @@ export class WorkflowTasks {
         // compare-and-set wins, retry against the newly admitted turn.
         let interrupt: WorkflowActor | undefined;
         for (let attempt = 0; attempt < 2 && !ended(entry.status); attempt++) {
-          entry = this.store.transitionTask(entry, status, {}, () => {
+          entry = this.transition(entry, status, {}, () => {
             if (entry.kind === "child" && entry.turn) this.host.assignedAgents?.store.finish(entry.turn, status);
             interrupt = entry.turn;
           });
@@ -193,7 +204,7 @@ export class WorkflowTasks {
       try {
         if (signal.reason !== "shutdown") {
           if (receipt && entry.kind === "child" && !entry.turn) receipt.estimatedMicros = 0;
-          entry = this.store.transitionTask(entry, status, { ...patch, receipt, evidence }, () => {
+          entry = this.transition(entry, status, { ...patch, receipt, evidence }, () => {
             transitioned = true;
             if (!start && entry.kind === "child" && entry.turn) this.host.assignedAgents?.store.finish(entry.turn, status);
           });
@@ -226,7 +237,7 @@ export class WorkflowTasks {
           receipt.turn = turn;
           if (effective && receipt.requested) receipt.requested.effective = effective;
         }
-        const admitted = this.store.transitionTask(entry, "running", { turn, receipt, evidence }, () => accepted?.(turn, effective));
+        const admitted = this.transition(entry, "running", { turn, receipt, evidence }, () => accepted?.(turn, effective));
         // The script journal holds this action object too. Admission and
         // revoking replay permission must advance the same state for finish.
         if (entry.kind === "action") Object.assign(entry, admitted);

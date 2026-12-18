@@ -1,0 +1,180 @@
+import {
+  validWorkflowEventPath, workflowEventCatalog, workflowEventValue, workflowEventWhere,
+  type WorkflowCatalogRule, type WorkflowEventSample,
+} from "@pwragent/shared/workflow-event-catalog";
+import { workflowCheck, workflowObject, workflowTypedValue, type WorkflowData, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
+import type { WorkflowEventRule } from "@pwragent/shared/workflow-setup";
+import { isSecretFieldName } from "@pwragent/shared/secret-field-names";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
+
+const sensitive = /cookie|signature|signing[-_]?key|authorization|credential|password|secret|token|api[-_]?key/i;
+
+function definition(name: unknown) {
+  const found = workflowEventCatalog.find(item => item.name === name);
+  workflowCheck(found, "catalog event");
+  return found;
+}
+
+function fields(raw: unknown) {
+  const entries = Object.entries(workflowObject(raw === undefined ? {} : raw));
+  workflowCheck(entries.length <= 32, "event field count");
+  return entries;
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256 && !!value.trim() && !/[\0\r\n]/.test(value);
+}
+
+// Header filters refer only to sender metadata inside the signed envelope.
+// Never make transport credentials or arbitrary request headers graph inputs.
+function headers(raw: unknown) {
+  const result: Record<string, string> = Object.create(null);
+  for (const [key, value] of fields(raw)) {
+    const name = key.toLowerCase();
+    workflowCheck(/^[a-z][a-z0-9-]{0,63}$/.test(name) && !sensitive.test(name)
+      && !Object.hasOwn(result, name) && text(value), "event header");
+    result[name] = value;
+  }
+  return result;
+}
+
+function bounded(value: unknown, depth = 0) {
+  workflowCheck(depth <= 12, "event depth");
+  if (typeof value === "string") {
+    workflowCheck(value.length <= 32768 && !value.includes("\0") && redactSecretStringValue(value) === value
+      && !/(?:whsec_|sk-[A-Za-z0-9_-]{18,}|github_pat_|gh[pousr]_[a-zA-Z0-9]{16,}|AKIA[A-Z0-9]{16}|xox[baprs]-)/.test(value),
+    "sensitive event value");
+  } else if (value !== null && typeof value === "object") {
+    for (const [key, child] of Object.entries(value)) {
+      workflowCheck(!["__proto__", "prototype", "constructor"].includes(key)
+        && !isSecretFieldName(key) && !sensitive.test(key), "sensitive event field");
+      bounded(child, depth + 1);
+    }
+  } else {
+    workflowCheck(value === null || typeof value === "boolean" || Number.isFinite(value), "event value");
+  }
+}
+
+const types = ["string", "boolean", "number", "array", "object"];
+
+export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
+  workflowObject(rule, ["kind", "eventName", "enabled", "input", "cooldownMs", "mapping", "match", "schema", "headers"]);
+  const { name, fields: catalog } = definition(rule.eventName);
+  const custom = name === "webhook";
+  const row = name.startsWith("app.row.");
+  const allowed = ["where"];
+  if (name.startsWith("github.")) allowed.push("repo", "label", "assignee");
+  if (name.startsWith("jira.") || name.startsWith("azure-devops.")) allowed.push("project", "status", "assignee", "label");
+  if (row) allowed.push("appId", "model");
+  if (row || name === "swarm:task.updated") allowed.push("changed");
+  const match = workflowObject(rule.match === undefined ? {} : rule.match, allowed);
+  workflowCheck(!row || text(match.appId), "row appId");
+  for (const [key, value] of Object.entries(match)) {
+    if (key === "where") {
+      for (const [path] of fields(value)) workflowCheck(validWorkflowEventPath(path), "event filter path");
+    } else if (key === "changed") {
+      workflowCheck(Array.isArray(value) && value.length && value.length <= 32 && value.every(text), "changed fields");
+    } else {
+      workflowCheck(text(value), "event match");
+    }
+  }
+  headers(rule.headers);
+  workflowCheck(custom || rule.schema === undefined, "schema only applies to webhooks");
+  const schema = Object.fromEntries(fields(rule.schema));
+  for (const [path, type] of Object.entries(schema)) {
+    workflowCheck(validWorkflowEventPath(path) && typeof type === "string" && types.includes(type), "event schema");
+  }
+  const input = workflowObject(rule.input, Object.keys(graph.inputs));
+  const mapping = workflowObject(rule.mapping === undefined ? {} : rule.mapping, Object.keys(graph.inputs));
+  for (const [key, type] of Object.entries(graph.inputs)) {
+    if (!Object.hasOwn(mapping, key)) {
+      workflowTypedValue(input[key], type);
+      continue;
+    }
+    const path = mapping[key];
+    workflowCheck(!Object.hasOwn(input, key) && typeof path === "string" && validWorkflowEventPath(path), "event mapping");
+    const root = path.split(".")[0]!;
+    const nested = path.includes(".") && (catalog[root] === "object" || catalog[root] === "array");
+    workflowCheck(custom ? !Object.hasOwn(schema, path) || schema[path] === type : nested || catalog[path] === type,
+      "event mapping type for " + key);
+  }
+  bounded(rule);
+}
+
+export function eventSample(raw: unknown): WorkflowEventSample {
+  const sample = workflowObject(raw, ["eventName", "payload", "headers"]);
+  const { name, fields, required } = definition(sample.eventName);
+  const payload = workflowObject(sample.payload, name === "webhook" ? undefined : Object.keys(fields));
+  bounded(sample);
+  workflowCheck(Buffer.byteLength(JSON.stringify(sample)) <= 65536, "event size");
+  for (const key of required) workflowCheck(Object.hasOwn(payload, key), "missing event field " + key);
+  if (name !== "webhook") {
+    for (const [key, value] of Object.entries(payload)) {
+      workflowTypedValue(value, fields[key]);
+      if (Array.isArray(value)) {
+        workflowCheck(value.every(item => key === "pull_requests" ? Number.isSafeInteger(item) : text(item)), "event array");
+      }
+      if (required.includes(key) && typeof value === "string" && key !== "text" && key !== "comment") {
+        workflowCheck(!!value.trim(), "empty event field");
+      }
+    }
+    if (name.startsWith("github.") || payload.action !== undefined) {
+      workflowCheck(payload.action === name.split(".").at(-1), "event action");
+    }
+  }
+  return { eventName: name, payload, headers: headers(sample.headers) };
+}
+
+function candidates(payload: WorkflowData, key: string) {
+  if (key === "label") return Object.hasOwn(payload, "label") ? [payload.label] : payload.labels;
+  if (key === "assignee") return Object.hasOwn(payload, "assigned_to")
+    ? [payload.assigned_to, payload.assigned_to_account_id]
+    : [payload.assignee, payload.assignee_account_id, payload.assignees].flat();
+  return [payload[key]];
+}
+
+export function catalogMatches(rule: WorkflowCatalogRule, event: WorkflowEventSample) {
+  const { payload } = event;
+  if (event.eventName !== rule.eventName) return false;
+  for (const [key, value] of Object.entries(rule.headers ?? {})) {
+    if (event.headers?.[key.toLowerCase()] !== value) return false;
+  }
+  for (const [key, type] of Object.entries(rule.schema ?? {})) {
+    const value = workflowEventValue(payload, key);
+    if (value == null || (Array.isArray(value) ? "array" : typeof value) !== type) return false;
+  }
+  for (const [key, value] of Object.entries(rule.match ?? {})) {
+    if (key === "where") {
+      if (!workflowEventWhere(payload, rule.match!.where!)) return false;
+    } else if (key === "appId" || key === "model") {
+      if (payload[key] !== value) return false;
+    } else if (key === "changed") {
+      const changed = new Set(payload.changed as string[] | undefined);
+      if (!rule.match!.changed!.some(column => changed.has(column))) return false;
+    } else {
+      const actual = candidates(payload, key);
+      if (!Array.isArray(actual) || typeof value !== "string"
+        || !actual.some(item => typeof item === "string" && item.trim().toLowerCase() === value.trim().toLowerCase())) return false;
+    }
+  }
+  return true;
+}
+
+export function mappedInput(graph: WorkflowGraph, rule: WorkflowCatalogRule, event: WorkflowEventSample) {
+  const input = { ...rule.input };
+  for (const [key, path] of Object.entries(rule.mapping ?? {})) {
+    input[key] = workflowTypedValue(workflowEventValue(event.payload, path), graph.inputs[key]);
+  }
+  workflowCheck(Buffer.byteLength(JSON.stringify(input)) <= 131072, "mapped event size");
+  return input;
+}
+
+export function testEvent(graph: WorkflowGraph, rules: WorkflowEventRule[], sample: unknown) {
+  const event = eventSample(sample);
+  for (const [index, rule] of rules.entries()) {
+    if (rule.kind === "event" && rule.enabled && catalogMatches(rule, event)) {
+      return { matched: true, index, inputs: Object.keys(mappedInput(graph, rule, event)) };
+    }
+  }
+  return { matched: false };
+}

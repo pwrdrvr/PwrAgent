@@ -1,3 +1,4 @@
+import { canonicalJson } from "@pwragent/shared/openai-decisions";
 import { createHash } from "node:crypto";
 import type { WorkflowActor, WorkflowRun } from "@pwragent/owner-core/workflow-graph-engine";
 import type {
@@ -91,7 +92,12 @@ export class WorkflowSetupStore {
         WHERE scope = ? AND slug = ? AND source = ? AND fingerprint = ?`).get(scope, slug, rule.kind, fingerprint)) return;
       // Reordering or editing inputs must not reset a filter's cooldown.
       // Keep source fingerprints workflow-wide even across overlapping filters.
-      const prefix = rule.kind === "inbound_message" ? rule.prefix ?? "" : "";
+      const prefix = rule.kind === "event"
+        ? canonicalJson({
+          ...rule.match, changed: rule.match?.changed?.slice().sort(), schema: rule.schema,
+          headers: Object.fromEntries(Object.entries(rule.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
+        })
+        : rule.kind === "inbound_message" ? rule.prefix ?? "" : "";
       const ruleKey = createHash("sha256").update(JSON.stringify([selector, prefix])).digest();
       if (rule.cooldownMs && db.prepare(`SELECT 1 FROM workflow_event_claims
         WHERE scope = ? AND slug = ? AND rule_key = ? AND at > ? LIMIT 1`).get(scope, slug, ruleKey, now - rule.cooldownMs)) return;
@@ -138,9 +144,24 @@ export class WorkflowSetupStore {
       }
     }
     const priorForge = prior?.binding?.kind === "forge" ? liveBinding(prior.binding, active?.event) : undefined;
+    // An explicit upgrade can still copy a paused set after the new version
+    // saved its required setup. Never arm historical rules on a read.
+    const previous = version > 1 ? db.prepare(`SELECT file, version FROM workflow_setup_history
+      WHERE scope = ? AND slug = ? AND version < ? ORDER BY revision DESC LIMIT 1`)
+      .get(scope, slug, version) as { file: string; version: number } | undefined : undefined;
+    let priorTriggers: WorkflowEventRule[] | undefined;
+    if (previous) {
+      try {
+        const older = previous.file === active?.file && prior ? prior : this.files.read(previous.file) as WorkflowSetup;
+        priorTriggers = older.triggers?.map(rule => ({ ...rule, enabled: false }));
+      } catch {
+        // Missing history cannot prevent reading the current version.
+      }
+    }
     const saved = row ? this.files.read(row.file) as WorkflowSetup : undefined;
     const binding = saved?.binding?.kind === "forge" ? liveBinding(saved.binding, row?.event) : saved?.binding;
     return {
+      ...(priorTriggers?.length && { priorTriggers, priorTriggersVersion: previous?.version }),
       history, activeVersion, ...(priorForge && { priorForge, priorForgeValues: prior?.values }),
       priorBinding: !!active && (!!active.has_events || active.next_at !== null || active.turn_id !== null || !!active.event),
       version, revision: history[0]?.revision ?? 0,

@@ -39,7 +39,7 @@ const jira = {
   issue_key: "string", issue_id: "string", title: "string", project: "string", status: "string", labels: "array",
   assignee: "string", assignee_account_id: "string", user_login: "string", user_account_id: "string", action: "string",
 } as const;
-const workItem = { id: "number", project: "string", title: "string", status: "string", url: "string" } as const;
+const workItem = { work_item_id: "number", action: "string", user_login: "string", id: "number", project: "string", title: "string", status: "string", url: "string" } as const;
 
 function definition(name: string, fields: WorkflowEventFields, ...required: string[]): WorkflowEventDefinition {
   return { name, fields, required };
@@ -49,8 +49,9 @@ export const workflowEventCatalog: readonly WorkflowEventDefinition[] = [
   definition("webhook", {}),
   definition("slack.message", {
     channel: "string", user: "string", text: "string", ts: "string", thread_ts: "string", team_id: "string",
+    channelId: "string", userId: "string", threadTs: "string", botId: "string",
   }, "channel", "user", "text", "ts"),
-  definition("azure-devops.work_item.assigned", { ...workItem, assigned_to: "string" }, "id", "assigned_to"),
+  definition("azure-devops.work_item.assigned", { ...workItem, assigned_to: "string", previous_assignee: "string" }, "id", "assigned_to"),
   definition("azure-devops.work_item.commented", { ...workItem, comment: "string" }, "id", "comment"),
   ...["opened", "ready_for_review", "synchronize", "closed"].map(action =>
     definition("github.pull_request." + action, pr, "repo", "number", "action")),
@@ -73,10 +74,10 @@ export const workflowEventCatalog: readonly WorkflowEventDefinition[] = [
   definition("jira.issue.commented", { ...jira, comment: "string", comment_id: "string" }, "issue_key", "comment"),
   definition("jira.issue.transitioned", { ...jira, previous_status: "string" }, "issue_key", "status"),
   ...["created", "updated", "deleted"].map(action => definition("app.row." + action, {
-    appId: "string", model: "string", id: "string", changed: "array", before: "object", after: "object",
+    appId: "string", model: "string", id: "string", rowId: "string", op: "string", changed: "array", before: "object", after: "object",
   }, "appId", "model", "id")),
   definition("swarm:task.updated", {
-    taskId: "string", status: "string", changed: "array", before: "object", after: "object",
+    taskId: "string", model: "string", rowId: "string", op: "string", status: "string", changed: "array", before: "object", after: "object",
   }, "taskId", "status"),
 ];
 

@@ -24,6 +24,10 @@ import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
 import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
+import { catalogMatches, mappedInput } from "./workflow-event-match";
+import { deliveries } from "./workflow-event-adapters";
+import { WorkflowEventEndpoints } from "./workflow-event-endpoint";
+import { workflowEventCatalog, type WorkflowEventDelivery } from "@pwragent/shared/workflow-event-catalog";
 import { eventInput, messageSource } from "./workflow-events";
 import { workflowEventKey, type WorkflowInbound, type WorkflowSetup } from "@pwragent/shared/workflow-setup";
 import { createHash, randomUUID } from "node:crypto";
@@ -112,6 +116,9 @@ export class WorkflowService {
     });
   }
 
+  private readonly endpoints = new WorkflowEventEndpoints(() => this.catalogEnabled(),
+    (actor, event, current) => this.receiveEvent(actor, event, current));
+
   private readonly feedback = new ForgeFeedback();
   private stopped = false;
   private previewTail?: { started: boolean; result: Promise<DreamingResult> };
@@ -134,7 +141,13 @@ export class WorkflowService {
     private readonly scripts = new ScriptService(host),
   ) {
     this.tasks = new WorkflowTasks(store, host, (actor, args) => this.authorize(actor, args),
-      (turn, signal) => this.wait(turn, { type: "wait", when: "turn_completed", turnId: turn.turnId }, signal));
+      (turn, signal) => this.wait(turn, { type: "wait", when: "turn_completed", turnId: turn.turnId }, signal),
+      Date.now, (entry, previous) => {
+        const { actor, taskId, status } = entry;
+        const payload = { taskId, status, before: { status: previous }, after: { status }, changed: ["status"] };
+        void this.publishEvent(actor, "swarm:task.updated", taskId + ":" + status, payload)
+          .catch(() => log.warn("Workflow task event not admitted"));
+      });
   }
 
   private unsubscribeEvents?: () => void;
@@ -166,11 +179,12 @@ export class WorkflowService {
       log.warn("Workflow checkpoint unavailable", { id, revision, pending });
       if (pending) this.pending.set(id, { revision, reason: "checkpoint_unavailable" });
     });
-    for (const run of runs) this.launch(run, this.engine(run.actor, run.forge, run.source === "inbound_message"));
+    for (const run of runs) this.launch(run, this.engine(run.actor, run.forge, run.source === "inbound_message" || run.source === "event"));
   }
 
   stop() {
     this.stopped = true;
+    this.endpoints.stop();
     this.feedback.stop();
     this.tasks.stop();
     this.unsubscribeEvents?.();
@@ -252,8 +266,33 @@ export class WorkflowService {
     return !this.stopped && (this.scheduling?.eventsEnabled?.() ?? true) && !!this.scheduling?.inboundEnabled?.();
   }
 
+  private catalogEnabled() {
+    return !this.stopped && !!this.scheduling && (this.scheduling.eventsEnabled?.() ?? true);
+  }
+
+  // The wait engine consumes the same scoped delivery and independently
+  // claims its fingerprint with the suspended run checkpoint.
+  eventWaits?(actor: WorkflowActor, event: WorkflowEventDelivery): Promise<void>;
+
+  async publishEvent(actor: WorkflowActor, eventName: string, id: string, payload: WorkflowData) {
+    if (!this.catalogEnabled()) return;
+    workflowCheck(eventName === "swarm:task.updated" || eventName.startsWith("app.row."), "owner event");
+    const [event] = deliveries({ eventName, payload }, id);
+    await this.receiveEvent(actor, event!, () => this.catalogEnabled());
+  }
+
+  private async receiveEvent(actor: WorkflowActor, event: WorkflowEventDelivery, current: () => boolean) {
+    await this.authorize(actor);
+    if (!current()) return;
+    const { eventName, payload, fingerprint } = event;
+    await this.eventWaits?.(actor, { eventName, payload, fingerprint });
+    if (!current()) return;
+    const selector = workflowEventKey({ kind: "event", eventName, enabled: true, input: {} });
+    await this.dispatchEvents(selector, fingerprint, current, Date.now, actor, undefined, event);
+  }
+
   private async dispatchEvents(selector: string, fingerprint: string, enabled: () => boolean,
-    clock: () => number, source?: WorkflowActor, message?: WorkflowInbound) {
+    clock: () => number, source?: WorkflowActor, message?: WorkflowInbound, event?: WorkflowEventDelivery) {
     const rows = this.store.setup.eventCandidates(selector, source);
     for (const row of rows) {
       try {
@@ -262,20 +301,23 @@ export class WorkflowService {
         // The first matching rule owns the input and cooldown. A broader
         // overlap cannot bypass its cooldown or launch a second run.
         const rule = saved.triggers?.find(candidate => candidate.enabled && workflowEventKey(candidate) === selector
+          && (candidate.kind !== "event" || event && catalogMatches(candidate, event))
           && (candidate.kind !== "inbound_message" || message?.text.startsWith(candidate.prefix ?? "")));
         if (!rule || rule.kind === "event") continue;
         const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
         const actor = { backend, threadId, turnId: randomUUID() };
         await this.authorize(actor);
-        const engine = this.engine(actor, undefined, !!message);
+        const engine = this.engine(actor, undefined, !!message || !!event);
         const run = this.store.setup.admitEvent(row, selector, rule, fingerprint, clock(), () => {
           if (!enabled()) return;
           const graph = this.store.get(row.slug, row.version);
-          return engine.create(graph, eventInput(graph, rule, message), actor, saved.values,
+          const input = rule.kind === "event" ? mappedInput(graph, rule, event!) : eventInput(graph, rule, message);
+          return engine.create(graph, input, actor, saved.values,
             { source: rule.kind, setupRevision: row.revision });
         });
         if (run) this.launch(run, engine);
       } catch {
+        if (event) throw new Error("Workflow event not admitted");
         log.warn("Workflow event not admitted");
       }
     }
@@ -347,6 +389,15 @@ export class WorkflowService {
         : !current, "access changed. Preview the workflow again.");
       workflowCheck(!this.stopped && read().revision === saved.revision, "setup changed. Refresh before previewing.");
       return plan;
+    }
+    if (operation === "workflow_event_endpoint") {
+      workflowCheck(!this.stopped && actor && isAppServerBackendKind(actor.backend)
+        && typeof actor.threadId === "string" && actor.threadId.trim(), "local Agent");
+      workflowObject(args, ["action"]);
+      const owner = { backend: actor.backend, threadId: actor.threadId, turnId: randomUUID() };
+      // Revocation must still work after an Agent loses access.
+      if (args.action !== "disable") await this.authorize(owner);
+      return this.endpoints.configure(owner, args.action);
     }
     if (operation === "workflow_pr_runs") {
       workflowCheck(!this.stopped && typeof args.prKey === "string" && args.prKey.length <= 2048, "PR key");
@@ -424,9 +475,11 @@ export class WorkflowService {
         return typeof proposal === "string" ? { ...history, proposal: redactWorkflowData(proposal.slice(0, 4096)) } : history;
       }
       case "workflow_setup": {
+        if (args.action === "catalog") return workflowEventCatalog;
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         const preview = configureWorkflow(this.store, actor, args, {
           tasks: this.tasksAvailable,
+          events: this.catalogEnabled(),
           inbound_message: this.inboundEnabled(),
           schedule: this.scheduling?.available() ?? false,
           forge: this.scheduling?.eventsEnabled?.() ?? true,
@@ -476,6 +529,7 @@ export class WorkflowService {
         const run = this.store.load(actor, id);
         const from = args.from === undefined ? "entry" : args.from;
         workflowCheck(from === "entry" || from === "failed_step", "retry starting point");
+        workflowCheck(run.source !== "event", "catalog events cannot be replayed manually");
         workflowCheck(run.source !== "inbound_message", "message events cannot be replayed manually");
         workflowCheck(run.forge?.event !== "merge-conflict", "unsafe retry. Merge stages require a live Forge incident.");
         const engine = this.engine(actor, run.forge);

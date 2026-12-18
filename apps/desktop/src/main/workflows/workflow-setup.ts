@@ -6,6 +6,7 @@ import {
   type WorkflowBinding, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
 import { createHash } from "node:crypto";
+import { testEvent } from "./workflow-event-match";
 import { eventRules } from "./workflow-events";
 import { posix, win32 } from "node:path";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
@@ -174,6 +175,7 @@ export function configureWorkflow(
     return { ...state, scope: "agent", schema, ...result, valid: !result.missing.length && !(pending && pending.invalid.length),
       ...(pending && { legacy: pending }), availability, latestVersion };
   };
+  workflowCheck(args.sample === undefined || action === "preview" || action === "validate", "sample requires preview");
   if (action === "read") return describe(saved);
   workflowCheck(args.revision === saved.revision, "setup conflict. Refresh before saving.");
   workflowCheck(!saved.priorBinding || action !== "patch", "pause the previous version’s trigger before editing");
@@ -249,6 +251,7 @@ export function configureWorkflow(
   workflowCheck(primary?.kind !== "turn_completed" || !primary.enabled || !next.triggers?.some(rule =>
     rule.enabled && rule.kind === "turn_completed" && rule.turnId === primary.turnId), "duplicate primary turn trigger");
   const preview = describe(next);
+  if (args.sample !== undefined) preview.eventTest = testEvent(graph, next.triggers ?? [], args.sample);
   if (previewing) return preview;
   workflowCheck(action === "reset" || !preview.missing.length || (action === "bind" && !next.binding?.enabled),
     "missing required setup: " + preview.missing.join(", "));
