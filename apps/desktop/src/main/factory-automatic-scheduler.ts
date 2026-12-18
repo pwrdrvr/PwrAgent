@@ -60,6 +60,8 @@ export interface FactoryAutomaticSchedulerPorts {
   discover(): Promise<FactoryLocalItem[]>;
   /** Synchronous final lease, activity and grant fence. */
   ready(item: FactoryLocalItem): boolean;
+  /** A dispatched turn may already occupy the thread when its ID comes back. */
+  ownsClaim?(): boolean;
   /** Fresh owner activity, intended checkout, branch, head, base and cleanliness. */
   confirm(item: FactoryLocalItem): Promise<void>;
   store: {
@@ -120,7 +122,8 @@ function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, 
     && setup.localPolicy?.autopilotMode === "semi_auto"
     && (setup.effectiveMode === "semi_auto" || setup.effectiveMode === "enforce")
     && automation.mode === "live" && !automation.paused && !automation.excludedThreadRefs.includes(item.threadRef)
-    && (step.kind !== "review" && step.kind !== "prompt" || (Number.isFinite(automation.spendUsd) && automation.spendUsd > 0))
+    && (step.kind !== "review" && step.kind !== "prompt" || (Number.isFinite(automation.spendUsd) && automation.spendUsd > 0
+      && Number.isFinite(automation.turnMaxUsd) && (automation.turnMaxUsd ?? 0) > 0))
     && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
     && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
     && isDeepStrictEqual(effective, step)
@@ -149,8 +152,11 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
       && (!investigation || (step.kind === "review" && investigation.stepId === "investigate"
         && investigation.policyKey === policyKey && investigation.headOid === evidence.headOid && investigation.baseOid === baseOid));
     if (valid) {
-      const receipts = investigation ? [investigation, evidence] : [evidence];
-      const done = run.done.filter((prior) => !receipts.some((receipt) => receipt.stepId === prior.stepId));
+      const original = run.running!.claim!;
+      const moved = step.kind === "rebase" && (evidence.headOid !== original.headOid || evidence.baseOid !== original.baseOid);
+      // Refresh must run again after review of the newly observed range.
+      const receipts = moved ? [] : investigation ? [investigation, evidence] : [evidence];
+      const done = run.done.filter((prior) => prior.stepId !== step.id && prior.stepId !== investigation?.stepId);
       return append({ ...stopped, done: [...done, ...receipts], failed: undefined },
         step, "passed", evidence.headOid, at, result.detail);
     }
@@ -214,7 +220,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       };
       const result = await owner.advance(input);
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
-      if (disposed || !ports.ready(item)) return;
+      if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
       const next = settle(run, input, result, now());
       if (next && !store.compareAndSet(run, next)) return;
       if (result.status === "completed" && !next?.failed && step.kind !== "open_pr") request();

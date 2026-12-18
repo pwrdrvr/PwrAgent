@@ -532,11 +532,14 @@ function isOpenPr(pr: PrSummary): boolean {
   return pr.lifecycleState === "open" || (pr.lifecycleState === undefined && pr.state !== "merged" && pr.state !== "closed");
 }
 
-function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
+export function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
   return thread.prs?.some(isOpenPr) ?? false;
 }
 
 export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary): string | undefined {
+  const linked = thread.linkedDirectories[0];
+  if (linked?.worktreePath && (!thread.projectKey || thread.projectKey === linked.worktreePath
+    || thread.projectKey === `directory:${linked.worktreePath}`)) return `directory:${linked.path}`;
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
   if (thread.projectKey) return `directory:${thread.projectKey}`;
   const checkoutKey = thread.checkoutProject?.key;
@@ -671,6 +674,25 @@ async function readLaunchBase(
     // A missing ref or failed inspection cannot fall back to a different editor base.
     return {};
   }
+}
+
+export function resolveFactoryLaunchPlan(
+  projectKey: string, worktreePath: string, branch: string | undefined, baseBranch: string,
+  library: FactoryWorkflowLibrarySnapshot, effectiveWorkflow: ReturnType<typeof resolveEffectiveProjectWorkflow>,
+) {
+  const late = effectiveWorkflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && effectiveWorkflow.prMode === "late";
+  const steps = late ? effectiveWorkflow.steps.map((step) => {
+    if (!step.snippetId || step.kind !== "prompt") return step;
+    const prompt = resolveStepPromptText(step, projectKey, library.snippets);
+    return { ...step, text: prompt.source === "snippet_missing" ? "" : prompt.text };
+  }) : effectiveWorkflow.steps;
+  // Bind the saved attestation, resolved snippet text, automation, workspace
+  // and branch names. The scheduler also checks live plan attestation on use.
+  const policyKey = late ? createHash("sha256").update(JSON.stringify([
+    "pr-late-v2", projectKey, worktreePath, branch, baseBranch,
+    library.assignments[projectKey], factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
+  ])).digest("hex") : undefined;
+  return { steps, policyKey };
 }
 
 export async function collectFactoryLocalItems(
@@ -813,17 +835,9 @@ export async function collectFactoryLocalItems(
         : review.headOid);
 
     const late = effectiveWorkflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && effectiveWorkflow.prMode === "late";
-    const steps = late ? effectiveWorkflow.steps.map((step) => {
-      if (!step.snippetId || step.kind !== "prompt") return step;
-      const prompt = resolveStepPromptText(step, projectKey, library.snippets);
-      return { ...step, text: prompt.source === "snippet_missing" ? "" : prompt.text };
-    }) : effectiveWorkflow.steps;
-    // Bind the saved attestation, resolved snippet text, automation, workspace
-    // and branch names. The scheduler also checks live plan attestation on use.
-    const policyKey = late ? createHash("sha256").update(JSON.stringify([
-      "pr-late-v2", projectKey, primaryDir.worktreePath ?? primaryDir.path, branch, baseBranch,
-      library.assignments[projectKey], factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
-    ])).digest("hex") : undefined;
+    const { steps, policyKey } = resolveFactoryLaunchPlan(
+      projectKey, primaryDir.worktreePath ?? primaryDir.path, branch, baseBranch, library, effectiveWorkflow,
+    );
 
     const gitSummary: FactoryLocalGitSummary = {
       dirtyFiles: gitState?.dirtyFiles ?? 0,

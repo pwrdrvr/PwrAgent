@@ -177,6 +177,7 @@ export function registerFactoryIpcHandlers(
     listFactoryProjects(includePinned?: boolean): Promise<FactoryProjectOption[]>;
     readFactoryLocalItems?(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]>;
     advanceFactoryLocalStep?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
+    approveFactoryLaunch?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
     openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
     controlFactoryThreadContinuation?(request: FactoryControlThreadContinuationRequest): Promise<FactoryControlThreadContinuationResult>;
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
@@ -314,6 +315,10 @@ export function registerFactoryIpcHandlers(
     ipcMain.handle(channel, (event, request) => {
       if (!isLocalFactoryOperator(event)) {
         throw new Error("Factory actions require the local operator window.");
+      }
+      if (method === "advanceFactoryLocalStep" && request?.approval !== undefined) {
+        if (request.instanceId || !owner.approveFactoryLaunch) throw new Error("Approve on the owning machine.");
+        return owner.approveFactoryLaunch(request);
       }
       if (!owner[method]) throw new Error("Factory requires an active owner profile.");
       return owner[method](request);

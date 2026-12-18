@@ -593,6 +593,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     readFactoryStageHistory: vi.fn(),
     readFactoryLocalItems: vi.fn(async () => []),
     advanceFactoryLocalStep: vi.fn(async () => ({ ok: "advance" })),
+    approveFactoryLaunch: vi.fn(async () => ({ ok: "approval" })),
     openFactoryLocalPullRequest: vi.fn(async () => ({ ok: "openPr" })),
     controlFactoryThreadContinuation: vi.fn(async () => ({ ok: "continuation" })),
     listFactoryProjectSkills: vi.fn(async () => ({ skills: [] })),
@@ -690,6 +691,17 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     disposeFactoryIpcHandlers();
     resetFactoryCommandBus();
     vi.clearAllMocks();
+  });
+
+  it("sends exact publication approval only through the local operator route", async () => {
+    const handler = ipcMocks.handlers.get(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL)!;
+    const request = { approval: { headOid: "head", baseOid: "base", policyKey: "policy" } };
+    const senders = buildSenders();
+    await handler(senders.localFactory, request);
+    expect(() => handler(senders.remoteFactoryRegistry, request)).toThrow("local operator");
+    expect(() => handler(senders.localFactory, { ...request, instanceId: "peer" })).toThrow("owning machine");
+    expect(ownerMocks.approveFactoryLaunch).toHaveBeenCalledExactlyOnceWith(request);
+    expect(ownerMocks.advanceFactoryLocalStep).not.toHaveBeenCalled();
   });
 
   it("covers every registered Factory IPC handler with exact allow/deny enforcement across all 9 sender roles", async () => {

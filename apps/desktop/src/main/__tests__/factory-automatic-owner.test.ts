@@ -1,0 +1,138 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import * as registry from "../app-server/backend-registry";
+import * as admission from "../storage/factory-admission-storage";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { afterEach, expect, it, vi } from "vitest";
+import type { FactoryLocalItem, FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
+import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import { reconcileSettledWorkflowRun } from "../factory/factory-local-threads";
+import * as leases from "../runtime-lease-manager";
+import * as settings from "../settings/desktop-settings-singleton";
+
+const projectKey = "directory:/test/project";
+const headOid = "a".repeat(40);
+const baseOid = "b".repeat(40);
+const step = { id: "investigate", label: "Investigate", kind: "prompt", gate: "auto" } as const;
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetAppServerServiceForTests();
+});
+
+it("the real owner wakes for an automatic investigation before Open PR", () => {
+  resetAppServerServiceForTests();
+  vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({
+    snapshot: () => ({ leaseHeld: true }),
+  } as unknown as ReturnType<typeof leases.getExistingRuntimeLeaseManager>);
+  vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
+    read: () => ({ tracking: { [projectKey]: true }, projectPolicies: { [projectKey]: { autopilotMode: "semi_auto" } } }),
+  } as unknown as ReturnType<typeof settings.getExistingDesktopConfigStore>);
+  const owner = appServerService as unknown as {
+    factoryLaunchScheduler: { request(): void };
+    scheduleAutomaticFactorySteps(items: FactoryLocalItem[]): void;
+  };
+  const request = vi.fn();
+  owner.factoryLaunchScheduler = { request };
+  owner.scheduleAutomaticFactorySteps([{
+    projectKey, backend: "codex", threadId: "ordinary", headOid, workflowId: "pr-late", prMode: "late",
+    git: { baseTipCommit: baseOid }, disposition: { auto: true, nextStep: { step } },
+  } as FactoryLocalItem]);
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it("idle alone cannot certify a claimed investigation after a restart", () => {
+  const run: FactoryWorkflowRun = {
+    backend: "codex", threadId: "ordinary", workflowId: "pr-late", done: [], resumedGates: [], updatedAt: 10,
+    running: { stepId: step.id, startedAt: 10, claim: {
+      claimId: "one", planDigest: "plan", projectKey, headOid, baseOid, policyKey: "policy", baseBranch: "main",
+      worktreePath: "/test/project/topic", branch: "topic",
+    } },
+  };
+  expect(reconcileSettledWorkflowRun({
+    run, steps: [step], headOid, agentRunning: false, now: 1_000,
+    review: { status: "none", open: 0, rounds: 0 },
+    git: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1 },
+  })).toEqual({ run, changed: false });
+});
+
+it("starts without a Factory window and rechecks a real linked checkout and the implementing turn", async () => {
+  resetAppServerServiceForTests();
+  const root = mkdtempSync(path.join(tmpdir(), "factory-owner-"));
+  const repo = path.join(root, "project");
+  const linked = path.join(root, "linked");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", [
+    "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args,
+  ], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  try {
+    git(root, "init", "-b", "main", repo);
+    git(repo, "remote", "add", "origin", "https://github.com/example/project.git");
+    git(repo, "commit", "--allow-empty", "-m", "Base");
+    const base = git(repo, "rev-parse", "HEAD");
+    git(repo, "update-ref", "refs/remotes/origin/main", base);
+    git(repo, "worktree", "add", "-b", "topic", linked);
+    writeFileSync(path.join(linked, "work"), "done");
+    git(linked, "add", "work");
+    git(linked, "commit", "-m", "Work");
+    const fixture = automaticFixture("auto_ready", `directory:${repo}`);
+    const { ports, events, setup, identity, library } = fixture;
+    const key = setup.projectKey;
+    const config = { tracking: { [key]: true }, projectPolicies: { [key]: setup.localPolicy }, workflowLibrary: library };
+    const thread = {
+      source: identity.backend, id: identity.threadId, title: "Ordinary", threadStatus: "idle", updatedAt: 1,
+      projectKey: linked, factoryTurnCwd: linked, gitBranch: "topic",
+      linkedDirectories: [{ path: repo, worktreePath: linked, gitBranch: "topic", kind: "worktree" }],
+    };
+    let active = true;
+    let granted = true;
+    let status = "in_progress";
+    const backend = {
+      listThreads: async () => [thread], isRestartGateClosed: () => false, getStartupProviderRefreshStatus: () => ({ state: "ready" }),
+      getActiveTurnForThread: () => active ? "implement" : undefined, reviewsInProgress: () => [],
+      stackThreadActive: () => active, threadSettleBusy: () => undefined, resolvePausedThreadProject: () => undefined,
+      resolveThreadWorkspaceCwd: async () => linked, isThreadLocked: async () => false,
+      readThread: async () => ({ replay: { entries: [{ turn: { id: "implement", status } }] } }),
+    };
+    vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(backend as never);
+    vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: granted }) } as never);
+    vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => config } as never);
+    vi.spyOn(admission, "createFactoryWorkflowRunStorage").mockReturnValue(ports.store as never);
+    const host = appServerService as unknown as {
+      ownerNavigationActive: boolean;
+      hydrateFactoryLocalThreadSummaries: () => Promise<unknown[]>;
+      resolveFactoryProject: () => Promise<unknown>;
+      readEffectiveFactoryProjectPolicies: () => Promise<unknown>;
+    };
+    host.ownerNavigationActive = true;
+    host.hydrateFactoryLocalThreadSummaries = async () => [thread];
+    host.resolveFactoryProject = async () => ({ path: repo, origin: { host: "github.com", owner: "example", repo: "project" } });
+    host.readEffectiveFactoryProjectPolicies = async () => new Map([[key, {
+      source: { ref: "refs/remotes/origin/main", commitOid: base }, autopilot: { mode: "semi_auto" },
+    }]]);
+    vi.spyOn(appServerService, "readFactoryDeliveryRepoThreads").mockResolvedValue([{
+      threadRef: setup.eligibleThreadRefs[0]!, title: "Work", hostLabel: "local", status: "idle", adoptionAllowed: true,
+      worktreePath: linked, branches: ["topic"], issueReferences: [], pullRequests: [],
+    }]);
+    appServerService.installFactoryLaunchOwner(ports.owner);
+    await appServerService.requestFactoryLaunch();
+    active = false;
+    await appServerService.requestFactoryLaunch();
+    expect(events).toEqual([]);
+    status = "completed";
+    granted = false;
+    await appServerService.requestFactoryLaunch();
+    granted = true;
+    writeFileSync(path.join(linked, "unfinished"), "edits");
+    await appServerService.requestFactoryLaunch();
+    expect(events).toEqual([]);
+    rmSync(path.join(linked, "unfinished"));
+    await appServerService.requestFactoryLaunch();
+    expect(events.map((input) => input.step.id)).toEqual(["investigate", "review", "rebase", "verify", "open_pr"]);
+    expect(events[0]).toMatchObject({ projectKey: key, worktreePath: linked, headOid: git(linked, "rev-parse", "HEAD"), baseOid: base });
+  } finally {
+    appServerService.preparePrPollingShutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
