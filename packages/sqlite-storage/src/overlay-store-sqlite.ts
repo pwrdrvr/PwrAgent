@@ -9882,6 +9882,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     updatedAt?: number;
     codexSkillProfile?: ThreadOverlayState["codexSkillProfile"];
     codexAgentToolsMcp?: true;
+    codexAgentToolsMcpTransport?: ThreadOverlayState["codexAgentToolsMcpTransport"];
     codexCapabilityToolNames?: string[];
   }): Promise<ThreadOverlayState> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
@@ -9897,6 +9898,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionModeUpdatedAt: params.updatedAt ?? Date.now(),
       ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
       ...(params.codexAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+      ...(params.codexAgentToolsMcpTransport ? { codexAgentToolsMcpTransport: params.codexAgentToolsMcpTransport } : {}),
       ...(params.codexCapabilityToolNames ? {
         codexCapabilityToolNames: params.codexCapabilityToolNames, codexCheckoutToolsRecorded: true as const,
       } : {}),
@@ -9909,6 +9911,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && stored.executionMode === nextState.executionMode
       && stored.codexSkillProfile === nextState.codexSkillProfile
       && stored.codexAgentToolsMcp === nextState.codexAgentToolsMcp
+      && stored.codexAgentToolsMcpTransport === nextState.codexAgentToolsMcpTransport
       && stored.codexCapabilityToolNames === nextState.codexCapabilityToolNames
       && stored.codexCheckoutToolsRecorded === nextState.codexCheckoutToolsRecorded
       && (

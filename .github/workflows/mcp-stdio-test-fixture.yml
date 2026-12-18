@@ -1,0 +1,54 @@
+name: Publish the Rust MCP test fixture
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/mcp-stdio-test-fixture.yml
+      - .github/actions/select-xcode-for-actool/action.yml
+      - apps/desktop/native/mcp-stdio-relay/**
+      - apps/desktop/scripts/build-mcp-stdio-relay.mjs
+      - apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs
+      - '**/.cargo/config*'
+      - '**/rust-toolchain*'
+  schedule:
+    # Hosted runner images and their toolchains can change without a source edit.
+    - cron: '13 8 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'pwrdrvr/PwrAgent' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-26]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: ./.github/actions/select-xcode-for-actool
+        if: runner.os == 'macOS'
+        id: xcode
+      - name: Build unsigned test binary from source
+        id: build
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+        shell: bash
+        run: |
+          fixture="$RUNNER_TEMP/mcp-stdio-test-artifact"
+          node apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs publish "$fixture"
+          echo "name=$(jq -er .key "$fixture/fixture.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: ${{ runner.temp }}/mcp-stdio-test-artifact
+          if-no-files-found: error
+          retention-days: 7

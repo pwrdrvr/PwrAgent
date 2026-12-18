@@ -490,6 +490,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       return false;
     }
   });
+  // Pin the IPC opt-in for the owner lifetime. A rollback needs a cold
+  // resume, so an already subscribed Codex session keeps its live grants.
+  const codexAgentToolsNativeIpc = options?.codexAgentToolsNativeIpc
+    ?? (settingsService?.readExperimentalConfig?.()?.codexAgentToolsNativeIpc === true);
   const resolveDefaultPrAutoDispatchEnabledFn =
     options?.resolveDefaultPrAutoDispatchEnabled ??
     (() => {
@@ -2604,6 +2608,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     pendingEnvironmentLaunchStore,
     resolveCodexDefaultModeRequestUserInputFn,
     resolveCodexAgentToolsMcpFn,
+    codexAgentToolsNativeIpc,
     resolveDefaultPrAutoDispatchEnabledFn,
     resolveProviderModelDefaultsFn,
     resolveHelperModelSettingsFn,

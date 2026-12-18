@@ -45,6 +45,9 @@ jobs:
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           "
 
+      - name: Install Rust targets for the universal MCP stdio relay
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       # electron-builder compiles build/icon.icon with actool 26. The macos-26
       # host provides its matching AssetCatalogAgent runtime. Unlike release.yml
       # this single step also runs build:native, so a preview's helpers compile

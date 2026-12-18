@@ -353,6 +353,70 @@ describe("opencode-provider-config", () => {
     await expect(stat(stagedDir)).rejects.toThrow();
   });
 
+  it("supplies staged OpenCode provider configuration to the pooled ACP process", async () => {
+    const tempDir = await makeTempDir();
+    const fixture = path.join(tempDir, "acp-fixture.cjs");
+    const capturePath = path.join(tempDir, "config-path");
+    await writeFile(fixture, [
+      "const { writeFileSync } = require('node:fs');",
+      "writeFileSync(process.argv[2], process.env.OPENCODE_CONFIG ?? '');",
+      "require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {",
+      "  const { id } = JSON.parse(line);",
+      "  if (id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }));",
+      "});",
+    ].join("\n"));
+    const agent: AcpInstalledAgentRecord = {
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      name: "OpenCode",
+      version: "1.4.2",
+      installStatus: "installed",
+      authStatus: "not-required",
+      distributionKind: "local",
+      distributionSource: process.execPath,
+      verificationStatus: "verified",
+      allowlistRuleId: "local-opencode-cli",
+      launchDescriptor: {
+        backendId: "acp:opencode",
+        registryId: "opencode",
+        distributionKind: "local",
+        command: process.execPath,
+        args: [fixture, capturePath],
+        env: {},
+      },
+      installedAt: 1,
+      updatedAt: 1,
+    };
+    const baseUrl = "https://models.example.test/v1";
+    const adapter = new AcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: {
+        getInstalledAgent: () => agent,
+        listInstalledAgents: () => [agent],
+        upsertInstalledAgent: () => undefined,
+      },
+      acpRolloutStore: null,
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: () => undefined },
+      discoverLocalAcpAgents: async () => [agent],
+      resolveBaseEnv: () => ({}),
+      resolveOpenCodeRuntimeConfig: () => buildOpenCodeProviderConfig({
+        providers: [{ id: "fixture", name: "Fixture", baseUrl, models: ["fixture-model"] }],
+        providerKeys: { fixture: "sk-fixture" },
+      }),
+      emit: async () => undefined,
+      handleServerRequest: async () => ({}),
+    });
+
+    try {
+      await adapter.getClient("acp:opencode");
+      const configPath = await readFile(capturePath, "utf8");
+      expect(configPath).not.toBe("");
+      expect(await readFile(configPath, "utf8")).toContain(baseUrl);
+    } finally {
+      await adapter.close();
+    }
+  });
+
   it("emits onOpenCodeVaultConfigChanged when standalone OpenCode-eligible vault keys change without triggering Codex reconnect", async () => {
     const tempDir = await makeTempDir();
     const secretStore = new MemoryDesktopSecretStore();

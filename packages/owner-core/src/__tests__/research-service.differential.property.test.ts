@@ -62,6 +62,17 @@ describe("research service, validated against projections", () => {
     for (const refusal of ["Only the operator can change a run's bounds", "Choose 1–64 workers"]) expect(coverage.refusals[refusal] ?? 0, refusal).toBeGreaterThan(0);
   });
 
+  it("agrees on a queued resume admitted during overlapping deadline stops", async () => {
+    const storage = new MemoryResearchStorage();
+    await expectResearchServicesAgree(uuid, [
+      step("start"),
+      step("restart"),
+      step("start"),
+      step("resume", { faults: { spawn: "ok", stop: "ok", notify: "queued", cancel: "plain" } }),
+      step("advance", { other: 7, faults: { spawn: "ok", stop: "ok", notify: "plain", cancel: "turn" } }),
+    ], storage, (id) => storage.records.get(id));
+  });
+
   /**
    * Generated sequences rarely line up a takeover, a queued resume and a lowered per-worker limit, so this drives
    * that path directly: both services must withdraw the same resume messages and record the same journal.

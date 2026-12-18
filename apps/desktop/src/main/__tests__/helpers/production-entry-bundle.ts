@@ -60,7 +60,8 @@ function oraclePlugin(cost: BundleCost): Plugin {
     name: "production-owner-getter-oracle",
     setup(builder) {
       builder.onResolve({ filter: /^@renderer\// }, (args) => ({ path: path.join(desktop, "src/renderer/src", args.path.slice("@renderer/".length)) }));
-      builder.onResolve({ filter: /^\.\/(?:stage-runtime|build-mcp-ipc-relay)\.mjs$/ }, args => {
+      // Follow the source files copied into the package during Outpost staging.
+      builder.onResolve({ filter: /^\.\/(?:stage-runtime|build-mcp-(?:ipc|stdio)-relay)\.mjs$/ }, args => {
         if (args.importer === path.resolve(desktop, "../../packages/pwragent/scripts/install.mjs")) {
           return { path: path.join(desktop, "scripts", path.basename(args.path)) };
         }
