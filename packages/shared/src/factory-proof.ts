@@ -289,18 +289,35 @@ export function extractFactoryUserSummary(input: FactoryUserSummaryInput): strin
   return summary.length > 320 ? summary.slice(0, 319).trimEnd() + "…" : summary;
 }
 
-function isLowRiskFactoryDiff(input: FactoryQueueInput): boolean {
-  const paths = input.changedFiles;
-  if (!paths?.length || input.riskRouting?.allowLowRiskFastPath === false || input.reviewDecision === "changes_requested") return false;
-  let docsAndTestsOnly = true;
-  for (const path of paths) {
+/** Merge protection applies even inside test and documentation directories. */
+export function isProtectedFactoryPath(path: string): boolean {
+  const normalized = path.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
+  return policy(path) || /(^|\/)\.pwragent\//i.test(path) || Boolean(sensitiveKind(path)) || migration.test(normalized)
+    || /(?:^|[/._-])(?:polic(?:y|ies)|auth(?:n|z|entication|orization)?|oauth|credentials?|login|permissions?|rbac|acl|secrets?|schema|migrations?|dependencies|deps?|dependabot|renovate|ci|github|gitlab|circleci|workflows?|actions|releases?|deploy|publish|signing|changelog|dependency-cruiser|jenkinsfile|buildkite|travis|codeowners)(?:[/._-]|$)/.test(normalized)
+    || /(?:^|\/)(?:package(?:-lock)?\.json|pnpm-(?:lock|workspace)\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|pipfile|gemfile|composer\.json|pom\.xml|build\.gradle(?:\.kts)?|cargo\.toml|go\.(?:mod|sum)|deno\.jsonc?|npm-shrinkwrap\.json)$|\.lock$/i.test(path);
+}
+
+export function isSmallFactoryChange(
+  files: readonly { path: string; previousPath?: string }[],
+  lines: number | undefined,
+  routing?: FactoryRiskRouting,
+): boolean {
+  const eligible = (path: string) => {
+    if (!path || path !== path.trim() || path.includes("\\") || /\p{Cc}/u.test(path) || isProtectedFactoryPath(path)) return false;
     const group = classifyFactoryChangedFileGroup(path);
-    if (group === "deps_config" || sensitiveKind(path) || changesMigration(path) || policy(path)) return false;
-    if (group === "Logic") docsAndTestsOnly = false;
-  }
-  return docsAndTestsOnly || (input.changedLines !== undefined && input.changedLines >= 0
-    && input.changedLines <= (input.riskRouting?.lowRiskMaxLines ?? 80)
-    && paths.length <= (input.riskRouting?.lowRiskMaxFiles ?? 5));
+    return group === "Docs" || (group === "Tests"
+      && /(?:^|\/)(?:__tests__|tests?|e2e)\/|\.(?:test|spec)\.[a-z0-9]+$/i.test(path));
+  };
+  return routing?.allowLowRiskFastPath !== false
+    && files.length > 0 && files.length <= Math.min(5, routing?.lowRiskMaxFiles ?? 5)
+    && lines !== undefined && Number.isSafeInteger(lines) && lines >= 0
+    && lines <= Math.min(80, routing?.lowRiskMaxLines ?? 80)
+    && files.every((file) => eligible(file.path) && (file.previousPath === undefined || eligible(file.previousPath)));
+}
+
+function isLowRiskFactoryDiff(input: FactoryQueueInput): boolean {
+  return input.reviewDecision !== "changes_requested"
+    && isSmallFactoryChange((input.changedFiles ?? []).map((path) => ({ path })), input.changedLines, input.riskRouting);
 }
 
 export function factoryMergeability(pr?: FactoryProjectPullRequest): FactoryPrMergeableState {

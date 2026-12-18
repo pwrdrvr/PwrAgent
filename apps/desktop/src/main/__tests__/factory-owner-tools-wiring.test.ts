@@ -317,14 +317,22 @@ describe("wireOwnerFactoryTools production wiring", () => {
     const remoteListeners: Array<(event: AgentEvent) => void> = [];
     const prListeners: Array<(event: { pr: { number?: number } }) => void> = [];
     const remoteStartReview = vi.fn(async () => ({}));
-    const invokeFactoryAssessment = vi.fn(async () => ({
-      answers: {
-        impact: "limited",
-        regression_risk: "low",
-        evidence_coverage: "strong",
-        verification_confidence: "high",
-      },
-    }));
+    const settle = vi.fn(async () => {});
+    const reserveSpend = vi.fn(async () => settle);
+    const invokeFactoryAssessment = vi.fn(async (_caller, authority) => {
+      (await authority.prepareDispatch())();
+      return {
+        name: "factory_pr_review_v1", version: 1,
+        provider: "openai",
+        model: "gpt-6-luna",
+        answers: [
+          { name: "impact", type: "choice", choice: "limited", confidence: 1 },
+          { name: "evidence_coverage", type: "score", score: 3, confidence: 1 },
+          { name: "regression_risk", type: "choice", choice: "low", confidence: 1 },
+        ],
+        usage: { priceStatus: "estimated", estimatedCostUsd: 0.0001 },
+      };
+    });
     const recordTerminalPrLifecycle = vi.fn();
     mocks.addTodo.mockReturnValue({ todo: { id: "todo-wired-1" } });
     mocks.readDecisionProvidersReadiness.mockResolvedValue({
@@ -389,13 +397,20 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 mergeable: "MERGEABLE",
                 mergeStateStatus: "CLEAN",
                 reviewDecision: null,
-                files: { nodes: [{ path: "apps/desktop/src/main/factory/voice.ts" }] },
+                title: "Update docs",
+                additions: 1, deletions: 0, changedFiles: 1,
+                commits: { nodes: [{ commit: { oid: HEAD_B, statusCheckRollup: { state: "SUCCESS" } } }] },
+                files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "docs/voice.md" }] },
                 reviews: { nodes: [] },
               },
             },
           },
         };
       }
+      if (req.path.includes("/files")) return [{
+        filename: "docs/voice.md", status: "added", changes: 1, additions: 1, deletions: 0,
+        patch: "@@ -0,0 +1 @@\n+Updated documentation",
+      }];
       return undefined;
     });
 
@@ -427,6 +442,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
       } as never,
       settings: {
         isForgeEnabled: () => true,
+        resolveOpenAIDecisionsSettings: () => ({ apiKeyId: "fixture" }),
       } as never,
       federationRuntime: {
         onRemoteBackendEvent: (cb: (event: AgentEvent) => void) => {
@@ -438,6 +454,8 @@ describe("wireOwnerFactoryTools production wiring", () => {
           startReview: remoteStartReview,
         }),
       } as never,
+      readRiskAutomation: async () => ({ spendUsd: 1, models: { decision: "gpt-6-luna" }, planDigest: "plan" }),
+      reserveSpend,
       decisionHandler: { invokeFactoryAssessment } as never,
       factoryAutopilot: {
         engine,
@@ -518,10 +536,19 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(invokeFactoryAssessment).toHaveBeenCalledWith(
       { backend: "claude", threadId: "remote-t42" },
       expect.anything(),
-      expect.objectContaining({ headSha: HEAD_B, baseSha: BASE_SHA }),
+      expect.objectContaining({
+        headSha: HEAD_B, baseSha: BASE_SHA,
+        change: expect.stringContaining("+Updated documentation"),
+        evidence: expect.arrayContaining([
+          expect.objectContaining({ kind: "integration" }),
+          expect.objectContaining({ kind: "review" }),
+        ]),
+      }),
       expect.anything(),
     );
 
+    expect(reserveSpend).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith(0.0001);
     // A model answer and a projected green rollup cannot authorize a merge.
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(recordTerminalPrLifecycle).not.toHaveBeenCalled();

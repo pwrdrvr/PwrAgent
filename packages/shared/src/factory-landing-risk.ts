@@ -155,7 +155,7 @@ export interface LandingRiskJevOverrides {
  */
 export function landingRisk(
   change: FactoryChangeSummary,
-  evidence?: FactoryEvidenceSnapshot,
+  evidence?: Pick<FactoryEvidenceSnapshot, "revisionState" | "ci">,
   rollupPassed = false,
   jevOverrides?: LandingRiskJevOverrides,
 ): LandingRisk {

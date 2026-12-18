@@ -531,6 +531,16 @@ describe("Factory agent tools and board review coverage agreement", () => {
   };
   const REPO_SLUG = "northwind-labs/Aster";
 
+  function riskSnapshot(headOid: string) {
+    const path = "apps/desktop/src/main/factory/factory-board-loader.ts";
+    return {
+      lifecycle: "open" as const, draft: false, headOid, baseOid: BASE, title: "PR #10",
+      mergeableState: "clean" as const, checksPassedAtHead: true, humanApprovals: [], reviewComments: [],
+      fileCount: 1, additions: 5, deletions: 1, changedFiles: [path],
+      patchFiles: [{ path, status: "modified", additions: 5, deletions: 1, patch: "@@ -1 +1,5 @@\n-old\n+a\n+b\n+c\n+d\n+e" }],
+    };
+  }
+
   function makeBoardAndToolProjection(params: {
     headOid: string;
     boardState: Awaited<ReturnType<typeof collectFactoryLocalPrStates>>;
@@ -610,7 +620,12 @@ describe("Factory agent tools and board review coverage agreement", () => {
 
     const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
     const invokeFactoryAssessment = vi.fn(async () => ({
-      answers: { impact: "limited", regression_risk: "low", evidence_coverage: "substantial" },
+      provider: "openai", model: "gpt-6-luna", name: "factory_pr_review_v1", version: 1,
+      answers: [
+        { name: "impact", type: "choice", choice: "limited", confidence: 1 },
+        { name: "regression_risk", type: "choice", choice: "low", confidence: 1 },
+        { name: "evidence_coverage", type: "score", score: 2, confidence: 1 },
+      ],
     }));
     const focus: OperatorFocusSnapshot = {
       view: "factory",
@@ -631,9 +646,10 @@ describe("Factory agent tools and board review coverage agreement", () => {
       readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
       readThreadReviewsForPr: () => [review],
       evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      readLivePrSnapshot: async () => riskSnapshot(movedHead),
       resolveDecisionAuthority: async () => ({
         provider: "openai",
-        model: "gpt-4o-mini",
+        model: "gpt-6-luna",
         prepareDispatch: async () => () => {},
       }),
       invokeFactoryAssessment,
@@ -1393,7 +1409,12 @@ describe("Factory agent tools and board review coverage agreement", () => {
       localPorts([...oldReviews, coveringReview], evaluateWith(coverage)),
     );
     const invokeFactoryAssessment = vi.fn(async () => ({
-      answers: { impact: "limited", regression_risk: "low", evidence_coverage: "substantial" },
+      provider: "openai", model: "gpt-6-luna", name: "factory_pr_review_v1", version: 1,
+      answers: [
+        { name: "impact", type: "choice", choice: "limited", confidence: 1 },
+        { name: "regression_risk", type: "choice", choice: "low", confidence: 1 },
+        { name: "evidence_coverage", type: "score", score: 2, confidence: 1 },
+      ],
     }));
     const readLocalDiff = vi.fn(async () => ({ patchEqual: true }));
     const readGithubCompare = vi.fn(async () => ({ files: [], truncated: false }));
@@ -1418,9 +1439,10 @@ describe("Factory agent tools and board review coverage agreement", () => {
       evaluateReviewCoverage: (req) => coverage.evaluate(req),
       reviewDiffPorts: { readLocalDiff },
       readGithubCompare,
+      readLivePrSnapshot: async () => riskSnapshot(headC),
       resolveDecisionAuthority: async () => ({
         provider: "openai",
-        model: "gpt-4o-mini",
+        model: "gpt-6-luna",
         prepareDispatch: async () => () => {},
       }),
       invokeFactoryAssessment,

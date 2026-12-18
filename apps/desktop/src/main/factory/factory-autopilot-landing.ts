@@ -6,6 +6,8 @@ import type {
 import {
   landingRisk,
   type LandingRiskJevOverrides,
+  type FactoryRiskAssessment,
+  type LandingRisk,
 } from "@pwragent/shared/factory-landing-risk";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
@@ -249,6 +251,7 @@ export interface FactoryAutopilotLanding {
     evidence?: FactoryEvidenceSnapshot;
     rollupPassed?: boolean;
     jevOverrides?: LandingRiskJevOverrides;
+    assessed?: { assessment: FactoryRiskAssessment; risk: LandingRisk; changedFiles: string[] };
   }): Promise<FactoryAutopilotTransitionResult>;
 }
 
@@ -392,11 +395,12 @@ export function createFactoryAutopilotLanding(
     evidence?: FactoryEvidenceSnapshot;
     rollupPassed?: boolean;
     jevOverrides?: LandingRiskJevOverrides;
+    assessed?: { assessment: FactoryRiskAssessment; risk: LandingRisk; changedFiles: string[] };
   }): Promise<FactoryAutopilotTransitionResult> {
-    const risk = landingRisk(input.change, input.evidence, input.rollupPassed ?? false, input.jevOverrides);
-    const jevMissing = !input.jevOverrides?.alignment || !input.jevOverrides?.errorDetection;
+    const risk = input.assessed?.risk ?? landingRisk(input.change, input.evidence, input.rollupPassed ?? false, input.jevOverrides);
+    const jevMissing = !input.assessed && (!input.jevOverrides?.alignment || !input.jevOverrides?.errorDetection);
     // When Jev is present, low === high; when missing, range.bands[1] is the stricter bound.
-    const band = jevMissing ? risk.range.bands[1] : risk.range.bands[0];
+    const band = input.assessed?.assessment.band ?? (jevMissing ? risk.range.bands[1] : risk.range.bands[0]);
     const score = jevMissing ? risk.range.high : risk.range.low;
 
     const existing = engine.readRun(input.projectKey, input.runId);
@@ -408,7 +412,7 @@ export function createFactoryAutopilotLanding(
       kind: "risk_assessed",
       filesIncomplete: input.change.truncated || input.change.files.length !== input.change.changedFiles,
       commitOid: input.commitOid,
-      changedFiles: input.change.files.map((file) => file.path),
+      changedFiles: input.assessed?.changedFiles ?? input.change.files.map((file) => file.path),
       band,
       score,
       jevMissing,

@@ -518,3 +518,14 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
     );
   });
 });
+
+it("reads the actual Decisions compact answer array including the numeric coverage score", () => {
+  const overrides = mapFactoryPrAssessmentToJevOverrides({
+    answers: [
+      { name: "impact", type: "choice", choice: "limited", confidence: 1 },
+      { name: "evidence_coverage", type: "score", score: 3, confidence: 1 },
+      { name: "regression_risk", type: "choice", choice: "low", confidence: 1 },
+    ],
+  });
+  expect(overrides).toMatchObject({ alignment: { points: 1 }, errorDetection: { points: 1 } });
+});
