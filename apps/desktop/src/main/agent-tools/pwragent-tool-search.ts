@@ -81,7 +81,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   manage_stack_operation: "stack undo abort status local stack operation",
   steer_thread: "send attach file files transfer attachments",
   send_message_to_thread: "attach file files transfer attachments",
-  handoff_task: "attach file files attachments delegate delegation child subagent worker workers spawn split parallel tasks worktree",
+  handoff_task: "attach file files attachments delegate delegation child thread subagent worker workers spawn split parallel tasks worktree",
   start_review: "review code review run start launch trigger schedule reviewer sub agent pwragent codex claude model reasoning effort auto fix autofix pr pull request branch commit uncommitted changes",
   create_monitor_delegation: "job monitor polling long running command parallel tasks collect results",
   attach_thread_pull_request: "attach link associate pull request pr mr url number thread",
