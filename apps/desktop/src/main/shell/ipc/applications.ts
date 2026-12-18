@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { basename } from "node:path";
-import { access, realpath, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { access, open, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { openPath } from "../open-external";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
@@ -319,6 +319,23 @@ async function readApplications(
   return { applications: await withApplicationIcons(await discoverDesktopApplications()) };
 }
 
+async function saveMarkdownAtomically(destination: string, content: string): Promise<void> {
+  const temporary = join(dirname(destination), `.pwragent-${randomUUID()}.tmp`);
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    try {
+      await writeFile(handle, content);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, destination);
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
 export function registerApplicationIpcHandlers(): void {
   ipcMain.removeHandler(TRANSCRIPT_FILES_RESOLVE_CHANNEL);
   ipcMain.handle(
@@ -413,7 +430,7 @@ export function registerApplicationIpcHandlers(): void {
       filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
     });
     if (result.canceled || !result.filePath) return false;
-    await writeFile(result.filePath, request.content, { mode: 0o600 });
+    await saveMarkdownAtomically(result.filePath, request.content);
     const copies = savedCopies.get(event.sender) ?? new Map<string, string>();
     savedCopies.set(event.sender, copies);
     const id = randomUUID();

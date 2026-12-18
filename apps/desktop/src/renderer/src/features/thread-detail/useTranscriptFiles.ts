@@ -43,6 +43,7 @@ export function useTranscriptFiles(
   const hydrator = useMemo(() => {
     const seen = new Set<string>();
     const pending = new Set<string>();
+    const retrying = new Set<string>();
     const files: Files = new Map();
     const reasons = new Map<string, string>();
     let timer: number | undefined;
@@ -64,6 +65,8 @@ export function useTranscriptFiles(
           publish?.({ files: new Map(files), reasons: new Map(reasons) });
         }).catch(() => {
           // An offline/older owner leaves code literal; never fall back to local stat.
+        }).finally(() => {
+          for (const reference of references) retrying.delete(reference);
         });
       }, 120);
     };
@@ -75,7 +78,8 @@ export function useTranscriptFiles(
         schedule();
       },
       retry: (reference: string): void => {
-        if (!reasons.delete(reference)) return;
+        if (!reasons.has(reference) || retrying.has(reference)) return;
+        retrying.add(reference);
         pending.add(reference);
         schedule();
       },

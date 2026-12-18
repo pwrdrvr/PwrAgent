@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { transcriptFileReference } from "@pwragent/shared/transcript-file-reference";
@@ -11,6 +11,7 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
+import { useTranscriptFiles } from "../useTranscriptFiles";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 
 vi.mock("@pwragent/shared/transcript-file-reference", async (importOriginal) => {
@@ -503,6 +504,40 @@ describe("inline file links", () => {
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path });
     expect(readMarkdownFile).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps retry available after rejection and an unrelated successful batch", async () => {
+    vi.useFakeTimers();
+    const reference = "REPORT.md";
+    const file = { reference, path: "/owner/REPORT.md", previewable: true };
+    const resolveTranscriptFiles = vi.fn<NonNullable<DesktopApi["resolveTranscriptFiles"]>>()
+      .mockResolvedValueOnce({ files: [], unavailable: { reason: "offline" } })
+      .mockRejectedValueOnce(new Error("Disconnected"))
+      .mockResolvedValueOnce({ files: [] })
+      .mockResolvedValueOnce({ files: [file] });
+    const { result, unmount } = renderHook(() => useTranscriptFiles({ resolveTranscriptFiles }, {
+      ...context, federationTarget: { scope: "remote", instanceId: "owner" },
+    }));
+    async function flush() {
+      await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+    }
+    try {
+      result.current.register(reference);
+      await flush();
+      expect(result.current.reasons.has(reference)).toBe(true);
+      result.current.retry(reference);
+      await flush();
+      result.current.register("other.md");
+      await flush();
+      expect(result.current.reasons.has(reference)).toBe(true);
+      result.current.retry(reference);
+      await flush();
+      expect(result.current.files.get(reference)).toEqual(file);
+      expect(result.current.reasons.has(reference)).toBe(false);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
   });
 
   it("explains disabled file pull without treating an unverified name as a file", async () => {
