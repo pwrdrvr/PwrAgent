@@ -1,4 +1,5 @@
 {
+  "workflow-connector-read": {"commits": 0, "note": "Inspect pinned grants from MCP and desktop", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "messaging-callback-nonce": {"commits": 1, "note": "Claim one privileged button before dispatch.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "workflow-forge-duplicate": {"commits": 0, "note": "Reject duplicate and unauthorized Forge deliveries", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-forge-admission": {"commits": 3, "note": "Admit once and complete one Forge script step", "observedWalBytes": 65920, "rowsChanged": 7, "statements": 7},

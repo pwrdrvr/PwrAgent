@@ -5,7 +5,7 @@ import { workflowRequiresFullAccess } from "../agent-tools/pwragent-workflow-gra
 import { automationMcpToolAllowed, type AutomationMcpServer, selectAutomationMcpServers } from "../automations/automation-mcp-policy";
 import type { AutomationExecutionProfile } from "@pwragent/shared/contracts/automations";
 import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
-import { SCRIPT_CONNECTOR_GRANT_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
+import { SCRIPT_CONNECTOR_GRANT_PATTERN, SCRIPT_SCHEMA_REVISION_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 
 export type ScriptPolicy = {
@@ -46,7 +46,13 @@ export function scriptDeclared(capabilities: ScriptCapabilities, name: string, a
   if (!scriptOperationSupported(name) || !capabilities.tools?.includes(name)) return false;
   if (name !== "call_mcp_tool") return true;
   const grant = scriptConnectorGrant(args.connectionId, args.toolName);
-  return Boolean(grant && capabilities.tools.includes(grant));
+  if (!grant || !capabilities.tools.includes(grant)) return false;
+  // Older direct scripts can present a live session revision. Never let one
+  // opt into a durable pin just by supplying it as an argument.
+  const pinned = typeof args.schemaRevision === "string" && SCRIPT_SCHEMA_REVISION_PATTERN.test(args.schemaRevision);
+  if (capabilities.connectorGrants === undefined) return !pinned;
+  return pinned && capabilities.connectorGrants.some(entry => entry.connectionId === args.connectionId
+    && entry.toolName === args.toolName && entry.schemaRevision === args.schemaRevision);
 }
 
 export function scriptRequestAllowed(

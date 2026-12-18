@@ -1,4 +1,4 @@
-import { scriptToolGrant } from "@pwragent/shared/script-tools";
+import { SCRIPT_SCHEMA_REVISION_PATTERN, scriptConnectorGrant, scriptToolGrant } from "@pwragent/shared/script-tools";
 import { createHash } from "node:crypto";
 import type { ScriptCapabilities, ScriptData, ScriptDefinition, ScriptManifest, ScriptPin, ScriptRunRecord, ScriptScope } from "@pwragent/shared/scripts";
 import {
@@ -46,6 +46,24 @@ function capabilities(value: unknown): ScriptCapabilities {
     if (key === "tools" && Array.isArray(flag) && flag.length <= 64
       && flag.every(scriptToolGrant)) {
       result.tools = [...new Set<string>(flag)];
+    } else if (key === "connectorGrants" && Array.isArray(flag) && flag.length <= 64) {
+      const declared = new Set(Array.isArray(raw.tools) ? raw.tools : []);
+      const seen = new Set<string>();
+      result.connectorGrants = flag.map(entry => {
+        const grant = scriptObject(entry);
+        const { connectionId, toolName, schemaRevision } = grant;
+        const name = scriptConnectorGrant(connectionId, toolName);
+        if (Object.keys(grant).length !== 3 || typeof connectionId !== "string" || typeof toolName !== "string"
+          || typeof schemaRevision !== "string" || !SCRIPT_SCHEMA_REVISION_PATTERN.test(schemaRevision)
+          || !name || seen.has(name) || !declared.has("call_mcp_tool") || !declared.has(name)) {
+          throw new Error("Expected one schema revision per declared connector tool");
+        }
+        seen.add(name);
+        return { connectionId, toolName, schemaRevision };
+      });
+      if ([...declared].some(name => typeof name === "string" && name.startsWith("mcp__") && !seen.has(name))) {
+        throw new Error("Missing schema revision for a declared connector tool");
+      }
     } else if ((key === "kv" || key === "decisions" || key === "agentPrompt") && typeof flag === "boolean") {
       result[key] = flag;
     } else {

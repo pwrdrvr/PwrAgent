@@ -155,11 +155,23 @@ and its capabilities without editing the checkout.
   replay or idempotency guarantee across runs.
 - Discover a connected tool as the Agent with `search_mcp_tools`. Declare
   both `call_mcp_tool` and `mcp__<connectionId>__<toolName>` in the manifest.
-  The second entry is a grant only. Pass the exact connection, tool,
-  current schema revision and arguments to `ctx.tools.call_mcp_tool`.
-  Script calls require a live gateway turn. Any restricted role must grant
-  both entries. Discovery checks for a selected connection permitted by the
-  role without opening it. The call checks the exact tool and revision.
-  Automation connection and tool filters apply independently.
-  Fixture calls enforce the same declaration without contacting the connector.
-  Existing scripts with only the transport grant require an explicit target.
+  The second entry is a grant only. For each tool add one object to
+  `capabilities.connectorGrants` containing `connectionId`, `toolName` and
+  `schemaRevision`. Use the search result's **`scriptSchemaRevision`** in
+  that last field. Pass the same three fields and `arguments` to
+  `ctx.tools.call_mcp_tool`. A restricted role must allow both tool entries
+  and script execution. The manifest can only narrow those permissions.
+- `script_get` reads the verified manifest. Pin the returned script revision
+  in a workflow. `workflow_setup` and the desktop Setup tab show the pinned
+  tools and Agent selection without connecting to the server. Deselecting
+  the connection revokes it for the thread. Re-selecting it still requires
+  the same schema, role and approval. Review any changed definition, then
+  publish a new script revision and update the workflow pin.
+- Start the workflow via `workflow_trigger` in a live Agent turn. Desktop
+  Run, timers and event delivery cannot supply that authority. A fresh
+  Agent turn after restart can use the same pin. The gateway validates
+  the current session and asks for approval under the current policy.
+  A missing or stale grant returns `CAPABILITY_DENIED` before dispatch.
+  Direct unpinned legacy scripts can still supply the current session's
+  `schemaRevision`. Ordinary gateway calls continue to require that value.
+  Fixture calls check declared grants without contacting a connector.

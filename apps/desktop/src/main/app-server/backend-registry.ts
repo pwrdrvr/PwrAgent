@@ -3786,8 +3786,11 @@ export class DesktopBackendRegistry {
     return this.agentToolMcpServer.callFromScript(context, name, args, signal, policy, async () => {
       const servers = name === "call_mcp_tool" ? await this.scriptMcpServers(context) : undefined;
       const mode = await this.resolveAgentCallerExecutionMode(context);
-      return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities,
-        this.assignedAgents?.store.tools(context));
+      if (name === "call_mcp_tool" && (!await this.getThreadAgentMetadata(context)
+        || !this.isLiveDynamicToolCall(context.backend, context))) return false;
+      const role = this.assignedAgents?.store.tools(context);
+      if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
+      return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
     });
   }
 

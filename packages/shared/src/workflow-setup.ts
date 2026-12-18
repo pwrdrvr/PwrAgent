@@ -1,6 +1,6 @@
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
-import type { ScriptPin } from "./scripts";
+import type { ScriptConnectorGrant, ScriptPin } from "./scripts";
 import { isSavedPromptName } from "./saved-prompts";
 import { isTurnRouteSelector } from "./turn-routing";
 import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
@@ -68,7 +68,17 @@ export type WorkflowSetup = {
   nextAt?: number;
   delivered?: boolean;
 };
+export type WorkflowConnector = {
+  nodeIds: string[];
+  slug: string;
+  revision: string;
+  version?: number;
+  unavailable?: boolean;
+  grants: (ScriptConnectorGrant & { state: "selected" | "not_selected" | "role_denied" | "unknown" })[];
+};
 export type WorkflowPreview = WorkflowSetup & {
+  connectors?: WorkflowConnector[];
+  connectorsUnavailable?: boolean;
   schema: WorkflowSchema;
   effective: WorkflowValues;
   missing: string[];

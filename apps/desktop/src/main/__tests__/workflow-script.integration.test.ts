@@ -1,3 +1,4 @@
+import { unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -13,17 +14,20 @@ import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { ScriptFileStore } from "../scripts/script-file-store";
 import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { StateDb } from "../state/state-db";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
+import { openProbe } from "./helpers/workflow-connector";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const actor = { backend: "codex" as const, threadId: "author", turnId: "turn" };
 const slug = "inspect-branch";
 const tool = "get_forge_status";
 
-function fixture(grants?: Set<string>) {
+function fixture(grants?: Set<string>, selected?: string[]) {
   const { dbPath, tempDir } = createTempStateDb("workflow-script-");
   vi.stubEnv("PWRAGENT_HOME", tempDir);
   const projects = ["one", "two", "excluded"].map(name => path.join(tempDir, name, "repo"));
@@ -31,21 +35,26 @@ function fixture(grants?: Set<string>) {
     source: "cache", observations: [{ pr: { headSha: "abc" } }],
   }));
 
+  let generation = 0;
   function open() {
+    const turn = { ...actor, turnId: "turn-" + ++generation };
     const db = StateDb.open(dbPath);
+    const probe = selected && openProbe(tempDir, selected);
     const host = Object.create(DesktopBackendRegistry.prototype) as DesktopBackendRegistry;
     const server = new AgentToolMcpServer({
       resolveCatalogs: () => catalogs,
-      resolveCallContext: () => actor,
+      resolveCallContext: () => turn,
       authorizeToolCall: params => host["authorizeAgentToolMcpCall"](params),
       discoverScriptTools: (context, entries) => host.discoverScriptTools(context, entries),
     });
     Object.assign(host, {
       agentToolMcpServer: server,
       isFactoryBuilderCall: () => false,
-      isLiveDynamicToolCall: () => true,
+      isLiveDynamicToolCall: (_backend: string, context: typeof actor) => context.turnId === turn.turnId,
       readCausalMessagingContext: async () => ({}),
-      overlayStore: { getThreadOverlayState: async () => ({ agent: { name: "Author" } }) },
+      overlayStore: { getThreadOverlayState: async () => ({ agent: { name: "Author" }, mcpConnectionIds: selected }) },
+      scriptMcpServers: async () => selected?.map(connectionId => ({ name: connectionId, connectionId })),
+      readThreadMcpConnections: async () => ({ connectionIds: selected ?? [] }),
       resolveThreadFileAccessRoots: async () => [tempDir, ...projects],
       resolveAgentCallerExecutionMode: async () => "full-access",
       assignedAgents: grants && { store: { tools: () => [...grants] } },
@@ -57,20 +66,23 @@ function fixture(grants?: Set<string>) {
     const workflows = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, store, scripts);
     host.scriptHandler = scripts.handle;
     const catalogs: ResolvedAgentToolCatalog[] = resolveAgentToolCatalogs({
+      mcpGatewayTools: probe?.gateway,
       scriptHandler: scripts.handle, scriptSdk: host["scriptSdk"], workflowHandler: workflows.handle, forgeReadHandler: forge,
     });
-    const router = catalogs.find(c => c.id === "automation_inspection")!.router;
+
     async function call(name: string, args: Record<string, unknown>) {
-      const response = await router.handleMcpToolCall({ ...actor, tool: name, args });
+      const router = catalogs.find(c => c.id === (name === "search_mcp_tools" ? "mcp_connections" : "automation_inspection"))!.router;
+      const response = await router.handleMcpToolCall({ ...turn, tool: name, args });
       expect(response.isError, name + " " + JSON.stringify(response.structuredContent)).toBeFalsy();
       return response.structuredContent!;
     }
     async function close() {
       workflows.stop();
       await server.close();
+      await probe?.close();
       db.close();
     }
-    return { call, workflows, close };
+    return { call, workflows, close, probe };
   }
 
   let owner = open();
@@ -80,7 +92,7 @@ function fixture(grants?: Set<string>) {
     removeTempStateDbDir(tempDir);
   });
   return {
-    forge, projects,
+    forge, projects, tempDir, probe: () => owner.probe!,
     call: (name: string, args: Record<string, unknown>) => owner.call(name, args),
     async reopen() {
       await owner.close();
@@ -137,9 +149,11 @@ it("runs the private pin with desktop setup after reopening and shares its curso
     limits: { maxStepsPerRun: 2, maxIterations: 1 },
   };
   await call("workflow_upsert", { graph });
-  await workflows.desktop({
+  const inspect = vi.spyOn(workflows["scripts"], "connectors").mockRejectedValueOnce(new Error("Read unavailable"));
+  await expect(workflows.desktop({
     actor, operation: "workflow_setup", args: { ...ref, action: "patch", revision: 0, values: { branch: "main" } },
-  });
+  })).resolves.toMatchObject({ revision: 1, connectorsUnavailable: true });
+  inspect.mockRestore();
   await reopen();
   expect(await call("workflow_versions", { slug: ref.slug })).toEqual({ result: [1] });
   expect(await call("workflow_get", ref)).toMatchObject({ nodes: [{ slug, pin }, { id: "check" }] });
@@ -264,4 +278,102 @@ it("keeps a desktop copy and an MCP-authored graph isolated across two projects 
       expect.objectContaining({ threadId: actor.threadId }));
   }
   expect(forge).toHaveBeenCalledTimes(2);
+});
+
+it("executes a pinned script through the stdio gateway across restart and counts zero downstream calls on denial", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const selected: string[] = [];
+  const grants = new Set(["script_sdk", "script_upsert", "script_get", "script_run", "script_runs",
+    "call_mcp_tool", "workflow_upsert", "workflow_trigger", "workflow_runs", "workflow_setup"]);
+  const { probe, call, publish, reopen, tempDir } = fixture(grants, selected);
+  const connectionId = await probe().connect();
+  const target = "mcp__" + connectionId + "__read_probe";
+  grants.add(target);
+  const search = async () => {
+    const found = await call("search_mcp_tools", { query: "read_probe", connectionId });
+    expect(found).toMatchObject({ tools: [{ connectionId, toolName: "read_probe",
+      scriptSchemaRevision: expect.stringMatching(/^script-v1:[a-f0-9]{64}$/) }], unavailable: [] });
+    return (found.tools as { schemaRevision: string; scriptSchemaRevision: string }[])[0];
+  };
+  const initial = await search();
+  expect(await call("script_sdk", { tool: "call_mcp_tool" })).toMatchObject({
+    available: true, usage: expect.stringContaining("connectorGrants"),
+  });
+  const grant = { connectionId, toolName: "read_probe", schemaRevision: initial.scriptSchemaRevision };
+  const capabilities = { tools: ["call_mcp_tool", target], connectorGrants: [grant] };
+  const pin = await publish(`export default async function(ctx) {
+    try {
+      const result = await ctx.tools.call_mcp_tool({
+        ...${JSON.stringify(grant)}, ...ctx.input.override, arguments: { project: "B" }
+      });
+      return { code: result.project };
+    } catch (error) { return { code: error.code }; }
+  }`, capabilities);
+  expect(await call("script_get", { slug, ...pin })).toMatchObject({ manifest: { capabilities } });
+  const ref = { slug: "read-probe", version: 1 };
+  const graph: WorkflowGraph = {
+    ...ref, id: ref.slug, inputs: { override: "object" },
+    nodes: [
+      { id: "read", type: "script", slug, pin, args: { override: "$input.override" }, timeoutMs: 5000 },
+      { id: "check", type: "match", path: "nodes.read.code", op: "eq", value: "B", timeoutMs: 5000 },
+      { id: "denied", type: "match", path: "nodes.read.code", op: "eq", value: "CAPABILITY_DENIED", timeoutMs: 5000 },
+    ],
+    edges: [
+      { from: "read", port: "ok", to: "check" },
+      { from: "check", port: "true", exit: "verified" },
+      { from: "check", port: "false", to: "denied" },
+      { from: "denied", port: "true", exit: "refused" },
+      { from: "denied", port: "false", exit: "unexpected" },
+    ],
+    limits: { maxStepsPerRun: 3, maxIterations: 1 },
+  };
+  await call("workflow_upsert", { graph });
+  const args = { ...ref, action: "read" };
+  const preview = await call("workflow_setup", args);
+  expect(preview).toMatchObject({ connectors: [{ nodeIds: ["read"], grants: [{ ...grant, state: "selected" }] }] });
+  const trigger = async (exit: "verified" | "refused", override = {}, viewer?: WorkflowService) => {
+    const count = probe().calls().length;
+    const request = { ...ref, input: { override } };
+    const run = viewer ? await viewer.desktop({ actor, operation: "workflow_trigger", args: request }) as { id: string }
+      : await call("workflow_trigger", request);
+    await vi.waitFor(async () => {
+      expect(await call("workflow_runs", { runId: run.id })).toMatchObject({
+        runs: [{ id: run.id, status: "succeeded", exit }],
+      });
+    }, { timeout: 4000 });
+    expect(probe().calls()).toHaveLength(count + Number(exit === "verified"));
+    const history = await call("script_runs", { slug });
+    expect((history.result as unknown[])[0]).toMatchObject({ status: "succeeded", revision: pin.revision });
+  };
+  await trigger("verified");
+  const desktop = await reopen();
+  const current = await search();
+  expect(current.schemaRevision).not.toBe(initial.schemaRevision);
+  expect(current.scriptSchemaRevision).toBe(initial.scriptSchemaRevision);
+  await trigger("verified");
+  expect(probe().calls()[1].pid).not.toBe(probe().calls()[0].pid);
+  await trigger("refused", {}, desktop);
+  grants.delete(target);
+  expect(await call("workflow_setup", args)).toMatchObject({ connectors: [{ grants: [{ state: "role_denied" }] }] });
+  await trigger("refused");
+  grants.add(target);
+  selected.pop();
+  expect(await call("workflow_setup", args)).toMatchObject({ connectors: [{ grants: [{ state: "not_selected" }] }] });
+  await trigger("refused");
+  selected.push(connectionId);
+  writeFileSync(path.join(tempDir, "changed"), "");
+  expect((await search()).scriptSchemaRevision).not.toBe(initial.scriptSchemaRevision);
+  await trigger("refused");
+  unlinkSync(path.join(tempDir, "changed"));
+  for (const override of [{ toolName: "unlisted_probe" }, { connectionId: "other" }, { schemaRevision: current.schemaRevision }]) {
+    await trigger("refused", override);
+  }
+  expect(probe().calls()).toHaveLength(2);
+  await trigger("verified");
+  expect(probe().calls().every(call => call.ok)).toBe(true);
+  const { writes } = await measureSqliteWrites(async () => {
+    expect(await call("workflow_setup", args)).toEqual(preview);
+    expect(await desktop.desktop({ actor, operation: "workflow_setup", args })).toEqual(preview);
+  });
+  expectSqliteWriteBudget({ scenario: "workflow-connector-read", note: "Inspect pinned grants from MCP and desktop", writes });
 });

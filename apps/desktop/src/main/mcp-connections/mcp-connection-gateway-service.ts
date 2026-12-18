@@ -6227,6 +6227,9 @@ export class McpConnectionGatewayService {
     const scope = this.gatewaySelectionScope(grant);
     const owner = scope.delegation?.selectionOwner ?? scope;
     const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
+    // Preserve the authorization/session fence below. Only this independent
+    // definition fingerprint survives a clean restart of the same connection.
+    const scriptIdentity = JSON.stringify([connection.id, connection.kind, connection.createdAt, connection.updatedAt]);
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
     const cursors = new Set<string>();
@@ -6253,6 +6256,7 @@ export class McpConnectionGatewayService {
             serverName: connection.displayName,
             toolName: definition.name,
             schemaRevision: gatewayToolRevision(JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]), generation, definition),
+            scriptSchemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, definition),
             consentRevision: gatewayToolRevision(JSON.stringify([this.consentEpoch, connection.id, consentEpoch]), generation, definition),
             definition,
           });

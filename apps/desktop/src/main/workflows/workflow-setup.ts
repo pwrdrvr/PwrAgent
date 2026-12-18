@@ -94,10 +94,11 @@ export function configureWorkflow(
   store: WorkflowGraphStore, actor: WorkflowActor, args: WorkflowData,
   availability: WorkflowPreview["availability"], changed: () => void,
   legacy?: MergeConflictWorkflowSettings,
+  loadedGraph?: WorkflowGraph,
 ): WorkflowPreview {
   const slug = workflowKey(args.slug);
   const version = workflowNumber(args.version);
-  const graph = store.get(slug, version);
+  const graph = loadedGraph ?? store.get(slug, version);
   const schema = graph.setup ?? {};
   const saved = store.setup.read(actor, slug, version);
   // Old profiles have no Agent or project selection. Seed editable values on

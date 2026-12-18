@@ -309,7 +309,7 @@ function WorkflowView({
       }}>Pause v{setup.activeVersion}</button>
     </div>}
     {form && <div hidden={section !== "Setup"}>
-      <SetupForm {...form} graph={graph} projects={projects} agentName={agentName} suggestedEvent={target.event}
+      <SetupForm {...form} onOpenAgent={onOpenAgent} graph={graph} projects={projects} agentName={agentName} suggestedEvent={target.event}
         onOpenPrompts={onOpenPrompts} otherDraft={triggerDirty || copying || !!editing} onDirty={setSetupDirty} />
     </div>}
     {form && <div hidden={section !== "Triggers"}><TriggerForm {...form} graph={graph}

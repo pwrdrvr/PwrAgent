@@ -5,8 +5,15 @@ import type { TurnRouteTarget } from "./turn-routing";
 
 export type ScriptData = Record<string, unknown>;
 
+export type ScriptConnectorGrant = {
+  connectionId: string;
+  toolName: string;
+  schemaRevision: string;
+};
+
 export type ScriptCapabilities = {
   tools?: string[];
+  connectorGrants?: ScriptConnectorGrant[];
   decisions?: boolean;
   agentPrompt?: boolean;
   kv?: boolean;
@@ -82,9 +89,7 @@ export type ScriptTask = ScriptModelRequest & ({ task: string } | ScriptTemplate
   continueAfter?: ScriptData;
 };
 export type ScriptTaskHandle = { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string };
-export type ScriptMcpRequest = {
-  connectionId: string; toolName: string; schemaRevision: string; arguments: ScriptData;
-};
+export type ScriptMcpRequest = ScriptConnectorGrant & { arguments: ScriptData };
 
 export type ScriptContext<T extends ScriptToolDefinitions | undefined = undefined> = Readonly<{
   input: Readonly<ScriptData>;

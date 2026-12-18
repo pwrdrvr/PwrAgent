@@ -6,6 +6,7 @@ import {
   type WorkflowForgeEvent, type WorkflowPreview, type WorkflowValues,
 } from "@pwragent/shared/workflow-setup";
 import { forgeLabels, stockEvent } from "./WorkflowCatalog";
+import { WorkflowConnectors } from "./WorkflowConnectors";
 import { ProjectPicker, type WorkflowProjects } from "./WorkflowProjects";
 import { forgeBinding, workflowInput } from "./workflow-draft";
 import { Select } from "../../components/Select";
@@ -66,6 +67,7 @@ function Field({ field, value, change, disabled, multiline }: {
 
 type SetupProps = FormProps & {
   otherDraft?: boolean;
+  onOpenAgent?: () => void;
   graph?: WorkflowGraph;
   projects?: WorkflowProjects;
   suggestedEvent?: WorkflowForgeEvent;
@@ -87,7 +89,7 @@ function scopeLabel(binding: Pick<WorkflowForgeBinding, "projects" | "scope">) {
 type ForgeDraft = Omit<WorkflowForgeBinding, "event"> & { event?: WorkflowForgeEvent };
 
 export function SetupForm({
-  setup, save, busy, graph, projects, suggestedEvent, agentName, onOpenPrompts, otherDraft, onDirty,
+  setup, save, busy, graph, projects, suggestedEvent, agentName, onOpenAgent, onOpenPrompts, otherDraft, onDirty,
 }: SetupProps) {
   const [changes, setChanges] = useState<WorkflowValues>({});
   const [preview, setPreview] = useState<WorkflowPreview>();
@@ -270,6 +272,8 @@ export function SetupForm({
       {!event ? "Choose an event to preview." : binding.scope !== "all" && !binding.projects.length
         ? "Select at least one project to preview." : "Preview the current settings and project scope before enabling."}
     </small>}
+    <WorkflowConnectors connectors={setup.connectors} unavailable={setup.connectorsUnavailable}
+      onOpenAgent={onOpenAgent} busy={busy} dirty={dirty || !!otherDraft} />
     <details><summary>Reset setup and remove trigger</summary>
       <p>Clears saved values and stops this workflow from handling new events. Other matching workflows can still run.</p>
       <button type="button" disabled={busy || stale} onClick={() => void submit("reset")}>Reset and remove trigger</button>

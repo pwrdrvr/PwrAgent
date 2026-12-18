@@ -60,3 +60,31 @@ it("offers Agent search even on short continuation pages and refreshes the inven
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   expect(refresh).toHaveBeenCalledOnce();
 });
+
+it("shows the exact saved connector pin without claiming approval or changing a setup draft", () => {
+  const grant = { connectionId: "local", toolName: "read_probe", schemaRevision: "script-v1:" + "a".repeat(64) };
+  const setup: WorkflowPreview = {
+    scope: "agent", revision: 1, version: 2, history: [], valid: true, missing: [],
+    schema: { size: { type: "integer", label: "Batch size" } }, values: {}, effective: {},
+    availability: { schedule: false, scriptPins: true, turn_completed: false },
+  };
+  const save = vi.fn();
+  const open = vi.fn();
+  const form = (state: "selected" | "not_selected" | "role_denied") => <SetupForm save={save} busy={false} onOpenAgent={open}
+    setup={{ ...setup, connectors: [{ nodeIds: ["load"], slug: "check", version: 1, revision: "b".repeat(64),
+      grants: [{ ...grant, state }] }] }} />;
+  const { rerender } = render(form("selected"));
+  expect(screen.getByText(/Automatic runs and desktop runs/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Open Agent thread" }));
+  expect(open).toHaveBeenCalledOnce();
+  fireEvent.change(screen.getByLabelText("Batch size"), { target: { value: "3" } });
+  fireEvent.click(screen.getByText("local · read_probe"));
+  expect(screen.getByText(grant.schemaRevision)).toBeTruthy();
+  rerender(form("not_selected"));
+  expect(screen.getByText("Not selected for Agent")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Open Agent thread" }).matches(":disabled")).toBe(true);
+  rerender(form("role_denied"));
+  expect(screen.getByText("Blocked by role")).toBeTruthy();
+  expect((screen.getByLabelText("Batch size") as HTMLInputElement).value).toBe("3");
+  expect(save).not.toHaveBeenCalled();
+});

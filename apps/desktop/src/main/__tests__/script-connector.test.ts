@@ -32,9 +32,13 @@ it("keeps the exact connected tool, arguments, current revision and approval gra
   });
   const valid = { connectionId, toolName, schemaRevision: "current", arguments: { number: 1 } };
   const grants = [name, "mcp__selected-1__inspect"];
-  let role = grants;
+  let role = [...grants, "script_run"];
+  let live = true;
+  let agent = true;
   const host = {
     agentToolMcpServer: server,
+    isLiveDynamicToolCall: () => live,
+    getThreadAgentMetadata: async () => agent ? { name: "Fixture" } : undefined,
     scriptMcpServers: async () => [{ name: "Fixture", connectionId }],
     resolveAgentCallerExecutionMode: async () => "default",
     assignedAgents: { store: { tools: () => role } },
@@ -53,7 +57,17 @@ it("keeps the exact connected tool, arguments, current revision and approval gra
   approve.mockImplementationOnce(async () => { role = [name]; return true; });
   await expect(call()).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
   expect(invoke).not.toHaveBeenCalled();
-  role = grants;
+  role = [...grants, "script_run"];
+  approve.mockImplementationOnce(async () => { role = grants; return true; });
+  await expect(call()).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
+  role = [...grants, "script_run"];
+  approve.mockImplementationOnce(async () => { live = false; return true; });
+  await expect(call()).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
+  live = true;
+  approve.mockImplementationOnce(async () => { agent = false; return true; });
+  await expect(call()).rejects.toMatchObject({ code: "CAPABILITY_DENIED" });
+  agent = true;
+  expect(invoke).not.toHaveBeenCalled();
   // Final owner check can still reject the revision after approval. Never retry.
   const { McpError, ErrorCode } = await mcpTypes.load();
   invoke.mockRejectedValueOnce(new McpToolReauthorized("new"));
@@ -66,4 +80,27 @@ it("keeps the exact connected tool, arguments, current revision and approval gra
   invoke.mockClear();
   await expect(call()).resolves.toEqual({ status: "ok" });
   expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("refuses a script whose role changes during the post-approval selection read", async () => {
+  let approved = false;
+  let permitted = true;
+  const invoke = vi.fn(async () => ({ content: [] }));
+  const request = { connectionId: "probe", toolName: "read", schemaRevision: "session", arguments: {} };
+  const service = new McpGatewayToolService({
+    selectedConnections: async () => {
+      if (approved) permitted = false;
+      return ["probe"];
+    },
+    connections: { requestGatewayToolOperation: async ({ operation }) => operation === "gateway/tools/list"
+      ? [{ ...request, serverName: "probe", definition: { name: "read", inputSchema: { type: "object" as const } } }]
+      : invoke() },
+    approve: async () => { approved = true; return true; },
+  });
+  await expect(service.call(request, {
+    backend: "codex", threadId: "owner", turnId: "turn", transport: "mcp",
+    recheckScriptAccess: async () => { if (!permitted) throw new Error("Role revoked"); },
+  })).rejects.toThrow("Role revoked");
+  expect(approved).toBe(true);
+  expect(invoke).not.toHaveBeenCalled();
 });

@@ -1,5 +1,7 @@
 import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
-import { checkWorkflowTool } from "@pwragent/shared/workflow-graph";
+import { checkWorkflowTool, type WorkflowNode } from "@pwragent/shared/workflow-graph";
+import type { WorkflowConnector } from "@pwragent/shared/workflow-setup";
+import { pinnedConnectors } from "./script-connectors";
 import { randomUUID } from "node:crypto";
 import {
   defineScript, ScriptRegistry, scriptObject, scriptSlug, type SelectedScript,
@@ -119,11 +121,23 @@ export class ScriptService {
       }
       case "script_run":
         return this.execute(this.registry.get(args.slug, root, args, access, true), project, context,
-          scriptObject(args.input ?? {}), context.signal);
+          scriptObject(args.input ?? {}), context.signal, { pinned: args.revision !== undefined || args.version !== undefined });
       default:
         return manageScript(this.registry, operation, args, root, access);
     }
   };
+
+  async connectors(actor: Actor, nodes: WorkflowNode[], selection: () => Promise<string[]>): Promise<WorkflowConnector[]> {
+    if (!nodes.some(node => {
+      const action = node.type === "foreach" ? node.action : node;
+      return action.type === "script" && action.pin;
+    })) return [];
+    const location = await this.location(actor, "script_get").catch(() => undefined);
+    return pinnedConnectors(nodes, (slug, pin) => {
+      if (!location) return undefined;
+      return this.registry.get(slug, location.root, pin, location.access, true).manifest;
+    }, selection, () => this.host.assignedAgents?.store.tools(actor));
+  }
 
   async workflow(
     actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin,
@@ -174,13 +188,14 @@ export class ScriptService {
     if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     // Keep the published manifest intact for revision quarantine.
     return this.execute(script, project, record, scriptObject(record.scriptInput ?? {}),
-      signal, { profile: record.executionProfile, runTimeoutMs: record.runTimeoutMs });
+      signal, { profile: record.executionProfile, runTimeoutMs: record.runTimeoutMs, pinned: true });
   }
 
   private execute(
     script: SelectedScript, project: string, actor: Actor, input: ScriptData,
     signal?: AbortSignal,
-    { profile, workflow, forge, runTimeoutMs, reportSpend }: {
+    { profile, workflow, forge, runTimeoutMs, reportSpend, pinned }: {
+      pinned?: boolean;
       reportSpend?: ScriptCaller["reportSpend"];
       profile?: AutomationRecord["executionProfile"]; workflow?: boolean; forge?: ForgeContext; runTimeoutMs?: number;
     } = {},
@@ -214,6 +229,10 @@ export class ScriptService {
       return { backend, model, reasoningEffort, serviceTier };
     };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
+      if (name === "call_mcp_tool" && (workflow || pinned)
+        && !script.manifest.capabilities.connectorGrants?.length) {
+        throw new ScriptToolError("CAPABILITY_DENIED");
+      }
       if (name === "handoff_task" && (args.selector !== undefined || args.role !== undefined)) {
         const { selector, role, ...task } = args;
         const selected = await select({ ...task, selector, role }, "handoff");

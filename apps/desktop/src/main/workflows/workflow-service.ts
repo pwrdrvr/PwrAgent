@@ -305,18 +305,26 @@ export class WorkflowService {
         return typeof proposal === "string" ? { ...history, proposal: redactWorkflowData(proposal.slice(0, 4096)) } : history;
       }
       case "workflow_setup": {
+        const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         const preview = configureWorkflow(this.store, actor, args, {
           schedule: this.scheduling?.available() ?? false,
           forge: this.scheduling?.eventsEnabled?.() ?? true,
           turn_completed: !!this.unsubscribeEvents && (this.scheduling?.eventsEnabled?.() ?? true),
           scriptPins: this.pinsAvailable,
-        }, () => this.scheduling?.changed(), this.scheduling?.legacyConflict?.());
+        }, () => this.scheduling?.changed(), this.scheduling?.legacyConflict?.(), graph);
         if (args.action === "preview" && preview.binding?.kind === "forge" && preview.binding.event === "merge-conflict"
-          && preview.effective.requireDatabaseMigrationCheck === true && this.store.get(workflowKey(args.slug), preview.version)
-            .nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
+          && preview.effective.requireDatabaseMigrationCheck === true && graph.nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
           preview.availability.databaseMigrationCheck = !!await findDatabaseMigrationChecker();
         }
-        return preview;
+        if (!this.pinsAvailable) return preview;
+        try {
+          const connectors = await this.scripts.connectors(actor, graph.nodes,
+            async () => (await this.host.readThreadMcpConnections(actor)).connectionIds);
+          return connectors.length ? { ...preview, connectors } : preview;
+        } catch {
+          // A setup edit may already be committed. Keep its receipt intact.
+          return { ...preview, connectorsUnavailable: true };
+        }
       }
       case "workflow_copy": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));

@@ -72,7 +72,7 @@ function scriptDetail(tool: AgentMcpTool) {
     capability: decision ? { decisions: true } : { tools: [name] },
     usage: decision ? "ctx.decisions.invoke(id, input), invokeBatch(id, inputs) or classify(spec)"
       : name === "call_mcp_tool"
-        ? "Also declare mcp__<connectionId>__<toolName> from search_mcp_tools. Use the current schemaRevision. Optional providers such as embeddings require a selected tool."
+        ? "From search_mcp_tools declare mcp__<connectionId>__<toolName> in tools and capabilities.connectorGrants: [{connectionId,toolName,schemaRevision:scriptSchemaRevision}]. Pass that same scriptSchemaRevision as schemaRevision to ctx.tools.call_mcp_tool. Requires a live Agent turn, current selection and approval."
         : "await ctx.tools." + name + "(args)",
   };
 }
