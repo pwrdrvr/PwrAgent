@@ -107,6 +107,13 @@ describe("native helper fixture ownership", () => {
         writeFileSync(path.join(args[1]!, "pwragent-windows-job.exe"), source);
       }
     });
+    const preparing = `[native-helper-fixtures] preparing ${consumer}`;
+    const ready = `[native-helper-fixtures] ready ${consumer}`;
+    const info = console.info.bind(console);
+    const progress = vi.spyOn(console, "info").mockImplementation((...args) => {
+      if (args.length === 1 && (args[0] === preparing || args[0] === ready)) return;
+      info(...args);
+    });
     let dispose: (() => Promise<void>) | undefined;
     try {
       Object.defineProperty(process, "platform", { value: "win32" });
@@ -121,10 +128,12 @@ describe("native helper fixture ownership", () => {
       const second = provide.mock.lastCall![1][consumer];
       expect(readFileSync(second, "utf8")).toBe(source);
       expect(existsSync(first)).toBe(false);
+      expect(progress.mock.calls).toEqual([[preparing], [ready], [preparing], [ready]]);
     } finally {
       Object.defineProperty(process, "platform", { value: platform });
       Object.defineProperty(process, "arch", { value: arch });
       build.mockRestore();
+      progress.mockRestore();
       await dispose?.();
     }
   });
