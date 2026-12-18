@@ -1,6 +1,6 @@
 import { createOwnerEventLog } from "./helpers/owner-event-log";
 import { openClaudeOwnerCliReleases, type ClaudeOwnerCliReleases } from "./helpers/claude-owner-cli-releases";
-import { checkOwnerParity, prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
+import { prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
 import { LocalOwnerNavigationTransport } from "../federation/local-owner-navigation-transport";
 import fc from "fast-check";
 import { execFileSync } from "node:child_process";
@@ -240,8 +240,6 @@ function runWithOwnedStartup(
   onTestFinished(async () => { await running.catch(() => undefined); });
   return running;
 }
-
-const parityOwnerStarters = [startDesktopOwner, startOutpostOwner];
 
 /**
  * Waits until the owner has sent nothing for a while, so each event is
@@ -1608,15 +1606,17 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     await host.client.interruptTurn(active);
   });
 
-  const durableSteeringTest = it.extend("steeringOwners", ({ signal, onTestFinished }) =>
+  // Cold startup, viewer enrollment and command selection must finish on both
+  // owners before the five-second durable request scenario begins.
+  const durableRequestTest = it.extend("durableOwners", ({ signal, onTestFinished }) =>
     prepareOwnerParity({ signal, onTestFinished }, [
       () => startDesktopOwner(),
       (startupSignal) => startOutpostOwner("headless", { signal: startupSignal, waitForCodexCommand: true }),
     ]));
-  durableSteeringTest.beforeEach(async ({ steeringOwners }) => { await steeringOwners?.ready; });
+  durableRequestTest.beforeEach(async ({ durableOwners }) => { await durableOwners?.ready; });
 
-  durableSteeringTest("the existing durable steering caller delivers once to the active turn on both registered owners and leaves waiting input intact", async ({ steeringOwners }) => {
-    await steeringOwners.check(async (host) => {
+  durableRequestTest("the existing durable steering caller delivers once to the active turn on both registered owners and leaves waiting input intact", async ({ durableOwners }) => {
+    await durableOwners.check(async (host) => {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
       const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
       const waiting = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "Invented waiting input" }] });
@@ -1673,8 +1673,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     });
   });
 
-  it("the existing durable federation runtime caller shares one acceptance through queue cancellation and terminal reconciliation on both owners", async (context) => {
-    await checkOwnerParity(context, parityOwnerStarters, async (host) => {
+  durableRequestTest("the existing durable federation runtime caller shares one acceptance through queue cancellation and terminal reconciliation on both owners", async ({ durableOwners, signal }) => {
+    await durableOwners.check(async (host) => {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
       const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
       const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
@@ -1696,13 +1696,13 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         host.waitForEvent("thread/turnQueue/updated", ({ backend, notification }) =>
           backend === identity.backend && notification.method === "thread/turnQueue/updated"
           && notification.params.threadId === identity.threadId && notification.params.queueEntryId === queueEntryId
-          && notification.params.status === status, context.signal);
+          && notification.params.status === status, signal);
       await host.client.cancelQueuedTurn({ queueEntryId: receipt.queueEntryId });
       await waitForQueueEntry(receipt.queueEntryId, "cancelled");
       expect(await runtime.getDurableTurnRequest("mobile:device", lookup, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
       expect(await runtime.submitDurableTurnRequest("mobile:device", request, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
 
-      const completion = await openCodexGate(context.signal);
+      const completion = await openCodexGate(signal);
       try {
         const changed = submission(`hold-completion ${completion.port}`);
         const replacement = await runtime.submitDurableTurnRequest("mobile:device", changed, target);
