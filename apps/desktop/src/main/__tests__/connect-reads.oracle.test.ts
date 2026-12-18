@@ -23,14 +23,20 @@ const pin = { ...owner, scopes: 8191n };
 const device = Pwf3IdentityKeyStore.fromPem("viewer", generateFederationIdentityKeyPair().privateKeyPem);
 const key = Buffer.from(device.key).toString("base64url");
 const viewer = { ...device, id: "device-" + key };
-const local = { source: "codex", id: "a", title: "Local", updatedAt: 17 } as NavigationThreadSummary;
+const local = {
+  source: "codex", id: "a", title: "Local", updatedAt: 17, inbox: { inInbox: true },
+  checkoutProject: { key: "/private/checkout", label: "Project" },
+  prs: [{ provider: "gitlab.example.org", org: "group", repo: "repo", number: 42,
+    url: "https://gitlab.example.org/group/repo/-/merge_requests/42",
+    state: "passing", checksAllSkipped: true, changedFiles: 0, headSha: "abc", linkedDirectoryPaths: ["/private/checkout"] }],
+} as NavigationThreadSummary;
 const foreign = { ...local, id: "b", federation: {} } as NavigationThreadSummary;
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
 async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
   delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false) {
   const lifetime = new AbortController();
-  let index = { threads: [local, foreign] };
+  let index: Awaited<ReturnType<ConstructorParameters<typeof ConnectReads>[0]["index"]>> = { threads: [local, foreign] };
   let granted = true;
   const handler = new ConnectReads({ index: async () => index, read, replies: delivery });
   let refresh = () => {};
@@ -58,6 +64,7 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
     close: () => lifetime.abort(),
     revoke: () => { granted = false; refresh(); },
     remove: () => { index = { threads: [] }; },
+    replace: (value: typeof index) => { index = value; handler.invalidate(); },
     nextEvent: () => new Promise<Pwf3Frame>(resolve => { replies.set(0, resolve); }),
     invalidate: (keys: string[]) => handler.invalidate(new Set(keys)),
     peer,
@@ -85,6 +92,14 @@ it("grants only local ownership and read scopes even to a native viewer requesti
     expect(f.peer.session.scopes).toBe(3n);
     const rows = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1)).get(6);
     expect(rows).toHaveLength(1);
+    if (!Array.isArray(rows)) throw new Error("Missing dashboard");
+    const row = record(rows[0]);
+    expect(row.get(18)).toBe("Review");
+    expect(row.get(19)).toBe(true);
+    expect(row.get(20)).toBe("Project");
+    expect(row.get(21)).toEqual([tuple("gitlab.example.org", "group", "repo", 42, undefined,
+      "skipped", "open", undefined, undefined, undefined, undefined, "abc", "gitlab", undefined,
+      undefined, undefined, undefined, 0)]);
     for (const id of Object.values(Id)) {
       if (id !== Id.THREAD_LIST) expect(code(await f.call("navigation.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
     }
@@ -281,5 +296,44 @@ it("refuses an oversized transcript page and continues serving bounded pages", a
   try {
     expect(code(await f.call("thread.readPage", tuple("a", "codex")))).toBe(E.ERR_ITEM_TOO_LARGE);
     expect((await f.call("thread.readPage", tuple("a", "codex", "earlier"))).frameType).toBe(2);
+  } finally { f.close(); }
+});
+
+it("keeps the entire local inventory readable at UTF-16 presentation boundaries", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    for (const offset of [1, 2]) {
+      const input = (limit: number) => "a".repeat(limit - offset) + "📱!";
+      const expected = (limit: number) => "a".repeat(limit - offset) + (offset === 2 ? "📱" : "");
+      const other = { ...local, id: "other", summary: input(160), model: input(120),
+        checkoutProject: { key: "key", label: input(100) },
+        prs: [{ ...local.prs![0]!, title: input(160) }] };
+      f.replace({ threads: [local, other] });
+      const page = await f.call("navigation.read", tuple(Id.THREAD_LIST, null));
+      expect(page.frameType).toBe(2);
+      const rows = record(body(page.payload).get(1)).get(6);
+      if (!Array.isArray(rows)) throw new Error("Missing inventory");
+      const row = record(rows[1]);
+      const reviews = row.get(21);
+      if (!Array.isArray(reviews)) throw new Error("Missing reviews");
+      expect([row.get(20), row.get(23), row.get(26), record(reviews[0]).get(5)])
+        .toEqual([expected(100), expected(160), expected(120), expected(160)]);
+      expect((await f.call("thread.readPage", tuple("a", "codex"))).frameType).toBe(2);
+    }
+  } finally { f.close(); }
+});
+
+it("publishes coverage changes on empty pages and binds them to the revision", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const versions = new Set<string>();
+    for (const state of ["checking", "degraded", "complete"]) {
+      f.replace({ threads: [foreign], coverage: { state } });
+      const page = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1));
+      expect(page.get(6)).toEqual([]);
+      expect(page.get(10)).toEqual(tuple(state));
+      versions.add(String(page.get(2)));
+    }
+    expect(versions.size).toBe(3);
   } finally { f.close(); }
 });

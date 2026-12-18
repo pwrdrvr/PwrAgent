@@ -202,7 +202,8 @@ function displayHost(host: Machine) {
     if (signal.aborted) return;
     status.textContent = "Connecting to " + host.label + "…";
     try {
-      viewer = await openViewer(host, pair, signal, () => { update.hidden = false; }, offline);
+      viewer = await openViewer(host, pair, signal, () => { update.hidden = false; }, offline,
+        (_scopes, close) => close());
       attempts = 0;
       await load();
     } catch { offline(); }
