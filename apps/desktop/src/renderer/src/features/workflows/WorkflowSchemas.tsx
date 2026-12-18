@@ -108,7 +108,7 @@ export function SchemaFields({ label, value, change, depth = 0 }: SchemaProps) {
       create={() => ({ type: "string" })} change={next => {
         // A renamed key retains its required flag. Deletion removes it.
         const fresh = Object.keys(next).find(key => !Object.hasOwn(properties, key));
-        patch({ properties: next, required: required.flatMap(key => Object.hasOwn(next, key) ? [key] : fresh ? [fresh] : []) });
+        patch({ properties: next, required: required.flatMap(key => Object.hasOwn(next, key) ? [key] : fresh !== undefined ? [fresh] : []) });
       }} render={(name, field, set) => <>
         <Toggle label={"Require " + name} value={required.includes(name)}
           change={on => patch({ required: on ? [...required, name] : required.filter(k => k !== name) })} />

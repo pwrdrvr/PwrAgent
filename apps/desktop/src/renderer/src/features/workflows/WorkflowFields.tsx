@@ -50,33 +50,46 @@ export function NamedFields<T>({ label, value, change, create, render, disabled,
   render: (key: string, item: T, update: (item: T) => void) => ReactNode;
   limit?: number;
 }) {
-  const entries = Object.entries(value);
+  // Object.keys sorts integer-like names first. Keep the editing order separate
+  // from serialization so typing "2nd" never moves focus at the "2" keystroke.
+  const [order, setOrder] = useState<{ name: string; id: number }[]>([]);
+  const rows = order.filter(row => Object.hasOwn(value, row.name));
+  const known = new Set(rows.map(row => row.name));
+  let id = order.reduce((next, row) => Math.max(next, row.id + 1), 0);
+  for (const name of Object.keys(value)) {
+    if (!known.has(name)) rows.push({ name, id: id++ });
+  }
   const [conflict, setConflict] = useState<number>();
   const prefix = label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-  let serial = entries.length + 1;
+  let serial = rows.length + 1;
   while (Object.hasOwn(value, prefix + serial)) serial++;
   const next = prefix + serial;
   return <>
-    {entries.map(([name, item], index) => <div className="wf-property" key={index}>
+    {rows.map(({ name, id }, index) => <div className="wf-property" key={id}>
       <div className="wf-controls">
         <TextField label={label + " name " + (index + 1)} value={name} disabled={disabled} change={key => {
           if (key !== name && Object.hasOwn(value, key)) {
-            setConflict(index);
+            setConflict(id);
             return;
           }
           setConflict(undefined);
-          change(Object.fromEntries(entries.map(([k, v]) => [k === name ? key : k, v])));
+          setOrder(rows.map(row => row.id === id ? { id, name: key } : row));
+          change(Object.fromEntries(rows.map(row => [row.id === id ? key : row.name, value[row.name]])));
         }} />
         <button type="button" disabled={disabled} onClick={() => {
           setConflict(undefined);
+          setOrder(rows.filter(row => row.id !== id));
           change(without(value, name));
         }}>Remove {name || label}</button>
       </div>
-      {conflict === index && <small role="alert">That name is in use. Choose another name.</small>}
-      {render(name, item, updated => change({ ...value, [name]: updated }))}
+      {conflict === id && <small role="alert">That name is in use. Choose another name.</small>}
+      {render(name, value[name]!, updated => change({ ...value, [name]: updated }))}
     </div>)}
-    <button type="button" disabled={disabled || (limit !== undefined && entries.length >= limit)}
-      onClick={() => change({ ...value, [next]: create(next) })}>Add {label.toLowerCase()}</button>
+    <button type="button" disabled={disabled || (limit !== undefined && rows.length >= limit)}
+      onClick={() => {
+        setOrder([...rows, { name: next, id }]);
+        change({ ...value, [next]: create(next) });
+      }}>Add {label.toLowerCase()}</button>
   </>;
 }
 

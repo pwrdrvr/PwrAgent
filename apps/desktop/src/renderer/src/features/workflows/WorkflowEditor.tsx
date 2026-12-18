@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ScriptSummary } from "@pwragent/shared/script-workbench";
 import type { WorkflowGraph, WorkflowNode } from "@pwragent/shared/workflow-graph";
 import type { WorkflowValues } from "@pwragent/shared/workflow-setup";
 import type { WorkflowEntry } from "./WorkflowCatalog";
@@ -7,7 +8,7 @@ import { Choice, Numeric, TextField, WorkflowReferences } from "./WorkflowFields
 import { WorkflowInspector } from "./WorkflowInspector";
 import { GraphSettings, update } from "./WorkflowSchemas";
 import { InsertStep, ReplaceStep, Routes, StepOutline } from "./WorkflowRoutes";
-import type { ScriptSource } from "./WorkflowScriptFields";
+import type { ScriptSource, ScriptContext } from "./WorkflowScriptFields";
 import { WorkflowStepForm } from "./WorkflowStepForm";
 import {
   changeStep, equal, insertStep, kinds, publication, referenceOptions, removeStep, validateDraft, type Edge,
@@ -69,7 +70,8 @@ function Validation({ graph, validate }: Pick<EditorProps, "graph" | "validate">
 
 function StepFields({ node, graph, change, source, catalog }: {
   node: WorkflowNode; graph: WorkflowGraph; change: (node: WorkflowNode) => void;
-} & Pick<EditorProps, "source" | "catalog">) {
+  source?: ScriptContext; catalog: WorkflowEntry[];
+}) {
   const [collision, setCollision] = useState(false);
   const references = useMemo(() => {
     let options: string[] | undefined;
@@ -125,7 +127,9 @@ export function WorkflowEditor({ graph, initialNode, busy, blockSave, cancel, pu
   }, [addition, selected, preview, json]);
   const node = working.nodes.find(item => item.id === selected) ?? working.nodes[0]!;
   const definition = useMemo(() => slug === undefined ? working : { ...working, id: slug, slug }, [working, slug]);
-  const { candidate, error } = useMemo(() => validateDraft(definition, json, tasksAvailable), [definition, json, tasksAvailable]);
+  const [picks, setPicks] = useState(() => new Map<string, ScriptSummary>());
+  const { candidate, error } = useMemo(() => validateDraft(definition, json, tasksAvailable, picks),
+    [definition, json, tasksAvailable, picks]);
   const next = useMemo(() => candidate && { ...candidate, version: creating ? 1 : graph.version + 1 },
     [candidate, graph.version, creating]);
   const changed = creating || !equal(candidate, graph);
@@ -192,7 +196,7 @@ export function WorkflowEditor({ graph, initialNode, busy, blockSave, cancel, pu
           setConfirm(undefined);
         }}>Apply to draft</button>
         <button type="button" onClick={discardJson}>Discard JSON edits</button>
-        {candidate && modifiedJson && <WorkflowChanges before={definition} after={candidate} />}
+        {creating && candidate && modifiedJson && <WorkflowChanges before={definition} after={candidate} />}
       </> : <>
         <GraphSettings graph={working} change={apply} />
         <div className="wf-draft">
@@ -202,9 +206,10 @@ export function WorkflowEditor({ graph, initialNode, busy, blockSave, cancel, pu
             <StepOutline graph={working} select={select} selected={node.id} edit={edit} />
           </div>
           <div className="wf-inspect" key={working.nodes.indexOf(node)}>
-            <StepFields graph={working} node={node} source={source} catalog={catalog}
+            <StepFields graph={working} node={node} catalog={catalog}
+              source={source && { ...source, picks, remember: item => setPicks(last => new Map(last).set(item.revision, item)) }}
               change={after => apply(changeStep(working, node, after), after.id)} />
-            <Routes graph={working} node={node} select={select}
+            <Routes key={node.id} graph={working} node={node} select={select}
               route={(edge, next) => apply({ ...working, edges: working.edges.map(item => item === edge ? next : item) })}
               add={setAddition}
               remove={edge => {
@@ -215,6 +220,6 @@ export function WorkflowEditor({ graph, initialNode, busy, blockSave, cancel, pu
         </div>
       </>}
     </fieldset>
-    {next && changed && !creating && json === undefined && <WorkflowChanges before={graph} after={next} />}
+    {next && changed && !creating && <WorkflowChanges before={graph} after={next} />}
   </div>;
 }

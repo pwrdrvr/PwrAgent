@@ -47,18 +47,18 @@ export function WorkflowChanges({ before, after }: { before: WorkflowGraph; afte
   const left = parts(before);
   const right = parts(after);
   const changes = [...new Set([...left.keys(), ...right.keys()])].filter(key => !equal(left.get(key), right.get(key)));
-  if (!changes.length) {
-    for (const [name, order] of [
-      ["Step order", (graph: WorkflowGraph) => graph.nodes.map(node => node.id)],
-      ["Port order", (graph: WorkflowGraph) => graph.edges.map(edge => edge.from + "." + edge.port)],
-    ] as const) {
-      const old = order(before);
-      const next = order(after);
-      if (!equal(old, next)) {
-        left.set(name, old);
-        right.set(name, next);
-        changes.push(name);
-      }
+  for (const [name, order] of [
+    ["Step order", (graph: WorkflowGraph) => graph.nodes.map(node => node.id)],
+    ["Port order", (graph: WorkflowGraph) => graph.edges.map(edge => edge.from + "." + edge.port)],
+  ] as const) {
+    const old = order(before);
+    const next = order(after);
+    const previous = new Set(old);
+    const current = new Set(next);
+    if (!equal(old.filter(id => current.has(id)), next.filter(id => previous.has(id)))) {
+      left.set(name, old);
+      right.set(name, next);
+      changes.push(name);
     }
   }
   return <>

@@ -5,10 +5,11 @@ import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import { openScriptWorkbench } from "../scripts/open-script-workbench";
 import { Choice, TextField, Toggle, WorkflowValue } from "./WorkflowFields";
 import { OptionalNumber, SchemaFields, update } from "./WorkflowSchemas";
-import { answerSchema } from "./workflow-authoring";
+import { answerSchema, pickedScript, workflowActions, type ScriptPicks } from "./workflow-authoring";
 import { WorkflowRead } from "./workflow-draft";
 
 export type ScriptSource = { api: ScriptWorkbenchApi; actor: ScriptOwner };
+export type ScriptContext = ScriptSource & { picks: ScriptPicks; remember: (item: ScriptSummary) => void };
 type Script = Extract<WorkflowAction, { type: "script" }>;
 
 function PinPicker({ source, select }: { source: ScriptSource; select: (item: ScriptSummary) => void }) {
@@ -35,28 +36,27 @@ function PinPicker({ source, select }: { source: ScriptSource; select: (item: Sc
 }
 
 export function WorkflowScriptFields({ node, change, source }: {
-  node: Script; change: (node: Script) => void; source?: ScriptSource;
+  node: Script; change: (node: Script) => void; source?: ScriptContext;
 }) {
   const [unavailable, setUnavailable] = useState(false);
-  const [picked, setPicked] = useState<ScriptSummary>();
+  const picked = pickedScript(node, source?.picks);
+  const available = workflowActions(picked);
   const { pin, args = {} } = node;
   const patch = (fields: Partial<Script>) => change(update(node, fields));
   const patchPin = (fields: Partial<WorkflowPin>) => { if (pin) patch({ pin: update(pin, fields) }); };
-  const services = picked && picked.slug === node.slug && picked.scope === pin?.scope && picked.revision === pin.revision
-    && picked.version === pin.version ? picked.services : undefined;
   const model = node.slug === "workflow-model" && node.inference === "bounded";
   const arg = (fields: WorkflowData) => patch({ args: update(args, fields) });
   return <>
     {source && <PinPicker source={source} select={item => {
       const { slug, revision, sourceHash, scope, version } = item;
-      setPicked(item);
+      source.remember(item);
       patch({ slug, pin: { revision, sourceHash, scope, version } });
     }} />}
-    {services && <>
+    {!!available?.length && <>
       <Choice label="Service action" value={String(args.action ?? "")} options={{ "": "Choose an action",
-        ...Object.fromEntries(services.actions.map(action => [action.name, action.name])) }}
+        ...Object.fromEntries(available.map(action => [action.name, action.name])) }}
         change={action => arg({ action: action || undefined, args: args.args ?? {} })} />
-      {services.objectVersion !== undefined && <TextField label="Object key" value={String(args.key ?? "")}
+      {picked?.services?.objectVersion !== undefined && <TextField label="Object key" value={String(args.key ?? "")}
         change={key => arg({ key })} />}
       <small>Supply action parameters in Arguments under args.</small>
     </>}

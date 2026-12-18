@@ -5,7 +5,7 @@ import {
 import { workflowEventCatalog } from "@pwragent/shared/workflow-event-catalog";
 import { Choice, NamedFields, Numeric, TextField, Toggle, WorkflowValue } from "./WorkflowFields";
 import { OptionalNumber, SchemaFields, update } from "./WorkflowSchemas";
-import { WorkflowScriptFields, type ScriptSource } from "./WorkflowScriptFields";
+import { WorkflowScriptFields, type ScriptContext } from "./WorkflowScriptFields";
 import { WorkflowTurnFields } from "./WorkflowTurnFields";
 import { actions, newAction } from "./workflow-authoring";
 import type { WorkflowEntry } from "./WorkflowCatalog";
@@ -66,8 +66,13 @@ function DecisionFields({ node, change }: { node: Decision; change: (value: Work
       </>}
     </div>
     {source === "definition" && <WorkflowValue fixed label="Definition" value={args.definition} change={definition => patch({ definition })} />}
-    <Toggle label="Batch" value={input === "inputs"}
-      change={on => patch(on ? { input: undefined, inputs: [args.input] } : { inputs: undefined, input: "$input" })} />
+    <Toggle label="Batch" value={input === "inputs"} change={on => {
+      const path = on ? node.path.replace(/^answers\./, "results.0.answers.")
+        : node.path.replace(/^results\.\d+\.answers\./, "answers.");
+      const fields = on ? { input: undefined, inputs: [args.input] }
+        : { inputs: undefined, input: Array.isArray(args.inputs) && args.inputs.length === 1 ? args.inputs[0] : "$input" };
+      change({ ...node, path, args: update(args, fields) });
+    }} />
     <WorkflowValue label="Decision input" value={args[input]} change={v => patch({ [input]: v })} />
     <TextField label="Result path" value={node.path} change={path => change({ ...node, path })} />
     <h3>Named ports</h3>
@@ -89,7 +94,7 @@ function DecisionFields({ node, change }: { node: Decision; change: (value: Work
   </>;
 }
 
-type Context = { graph: WorkflowGraph; source?: ScriptSource; catalog: WorkflowEntry[] };
+type Context = { graph: WorkflowGraph; source?: ScriptContext; catalog: WorkflowEntry[] };
 function ActionFields({ node, change, context }: {
   node: WorkflowAction; change: (value: WorkflowAction) => void; context: Context;
 }) {

@@ -77,7 +77,8 @@ export function Routes({ graph, node, route, add, remove, select }: RoutesProps)
   const targets = Object.fromEntries(graph.nodes.slice(1).map(n => [n.id, n.id + (node.id === n.id ? " · repeat" : "")]));
   return <>
     <h3>Outgoing routes</h3>
-    <small>Routes may loop back to any step except the entry. Limit of {graph.limits.maxIterations} visits per step.</small>
+    <small>Routes may loop back to any step except the entry. Each cycle-closing route can be traversed up to {graph.limits.maxIterations} times.
+      The total budget is {graph.limits.maxStepsPerRun} steps per run.</small>
     {outgoing.map(edge => {
       const { from, port } = edge;
       const mustExit = node.type === "approval" && port === "rejected";

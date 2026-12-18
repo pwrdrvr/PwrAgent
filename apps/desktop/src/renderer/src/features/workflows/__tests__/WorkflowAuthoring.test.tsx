@@ -4,7 +4,7 @@ import { patchWorkflowGraph, validateWorkflowGraph, type WorkflowGraph } from "@
 import type { WorkflowDesktopRequest } from "@pwragent/shared/workflow-setup";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { cleanup, fireEvent, render, screen } from "../../../test/phase-probes";
-import { chooseSelectOption } from "../../../test/select";
+import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import { subscribeScriptWorkbench } from "../../scripts/open-script-workbench";
 import { WorkflowBrowser } from "../WorkflowBrowser";
 
@@ -113,8 +113,8 @@ it("keeps a rejected edit and offers no create control to a restricted Agent", a
   expect((await screen.findByRole("button", { name: "New workflow" })).matches(":disabled")).toBe(true);
 });
 
-async function start(kind: string) {
-  const result = author();
+async function start(kind: string, desktopApi?: DesktopApi) {
+  const result = author([agent], desktopApi);
   fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
   change("Workflow slug", "demo");
   select("First step", kind);
@@ -273,4 +273,142 @@ it("pins the selected script and passes its exact revision and actor to the work
   } finally {
     unsubscribe();
   }
+});
+
+it("keeps a new workflow bound to the original Agent as inventory expands or access changes", async () => {
+  const { inventory, saved } = await start("Wait");
+  const other = { ...agent, id: "b" };
+  inventory([other]);
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+  inventory([other, { ...agent, executionMode: "auto" }]);
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+  inventory([other, agent]);
+  expect(button("Create workflow").matches(":disabled")).toBe(false);
+  fireEvent.click(button("Create workflow"));
+  await screen.findByRole("button", { name: "Edit graph" });
+  expect(saved).toHaveLength(1);
+});
+
+it("keeps a required schema property required while replacing the whole name", async () => {
+  const { saved } = await start("Structured extraction");
+  change("Property name 1", "");
+  change("Property name 1", "title");
+  fireEvent.click(button("Create workflow"));
+  await screen.findByRole("button", { name: "Edit graph" });
+  expect(saved[0]?.nodes[0]).toMatchObject({ answerJsonSchema: { required: ["title"] } });
+});
+
+it("keeps focus and the value attached to a row while typing an integer-like key", async () => {
+  const { saved } = await start("Wait");
+  fireEvent.click(screen.getByText(/Inputs \(0\)/));
+  fireEvent.click(button("Add input"));
+  fireEvent.click(button("Add input"));
+  select("input2 type", "boolean");
+  const field = screen.getByLabelText("Input name 2") as HTMLInputElement;
+  field.focus();
+  for (const value of ["2", "2n", "2nd"]) {
+    fireEvent.change(field, { target: { value } });
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe(value);
+  }
+  fireEvent.click(button("Create workflow"));
+  await screen.findByRole("button", { name: "Edit graph" });
+  expect(saved[0]?.inputs).toEqual({ input1: "string", "2nd": "boolean" });
+});
+
+it("compares all publishable JSON edits with the saved version, including earlier typed changes", async () => {
+  author();
+  await screen.findByRole("button", { name: "Inspect" });
+  await copy();
+  change("Delay (ms)", "300");
+  fireEvent.click(button("Advanced graph JSON"));
+  expect(screen.getByText("v1 → v2 · Changes")).toBeTruthy();
+  const graph = JSON.parse((screen.getByLabelText("Graph JSON") as HTMLTextAreaElement).value);
+  graph.limits.maxIterations = 8;
+  change("Graph JSON", JSON.stringify(graph));
+  expect(screen.getByText("Node · start · Changed")).toBeTruthy();
+  expect(screen.getByText("Limits · Changed")).toBeTruthy();
+});
+
+it("routes a decision by the first compact answer when switching to a batch and back", async () => {
+  await start("Decision");
+  change("Decision name", "label");
+  change("Decision input", "$input");
+  fireEvent.click(button("Batch"));
+  expect((screen.getByLabelText("Result path") as HTMLInputElement).value).toBe("results.0.answers.0.choice");
+  fireEvent.click(button("Batch"));
+  expect((screen.getByLabelText("Result path") as HTMLInputElement).value).toBe("answers.0.choice");
+});
+
+async function pickScript(manifest: object) {
+  const item = { slug: "audit", scope: "profile", version: 3, revision: "c".repeat(64), sourceHash: "b".repeat(64),
+    capabilities: {}, ...manifest };
+  const scriptWorkbench = async () => ({ op: "list", items: [item] });
+  await start("Script", { scriptWorkbench } as unknown as DesktopApi);
+  fireEvent.click(button("Browse scripts"));
+  await screen.findByLabelText("Pin a script");
+  select("Pin a script", /audit · profile · v3/);
+}
+
+it("offers only explicitly workflow-exposed service actions", async () => {
+  await pickScript({ services: { actions: [
+    { name: "private" }, { name: "external", expose: ["api", "mcp"] }, { name: "allowed", expose: ["workflow"] },
+  ] } });
+  expect(selectOptionLabels(screen.getByLabelText("Service action"))).toEqual(["Choose an action", "allowed"]);
+  select("Service action", "allowed");
+  expect(button("Create workflow").matches(":disabled")).toBe(false);
+  fireEvent.click(button("Advanced graph JSON"));
+  const graph = JSON.parse((screen.getByLabelText("Graph JSON") as HTMLTextAreaElement).value);
+  graph.nodes[0].args.action = "private";
+  change("Graph JSON", JSON.stringify(graph));
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+});
+
+it("explains why a script with no exposed actions is unavailable", async () => {
+  await pickScript({ services: { actions: [{ name: "private" }] } });
+  expect(screen.queryByLabelText("Service action")).toBeNull();
+  expect(screen.getByText(/no actions exposed to workflows/i)).toBeTruthy();
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+});
+
+it.each(["agentPrompt", "decisions"])("requires bounded inference for %s pins even away from their form", async capability => {
+  await pickScript({ capabilities: { [capability]: true } });
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+  fireEvent.click(button("Add step after ok"));
+  fireEvent.click(button("Insert step"));
+  fireEvent.click(button("Advanced graph JSON"));
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+  fireEvent.click(button("Discard JSON edits"));
+  select("Edit node", "script-1 · script");
+  fireEvent.click(button("Bounded inference"));
+  expect(button("Create workflow").matches(":disabled")).toBe(false);
+});
+
+it("rejects a selected script with capabilities in an event-wait workflow", async () => {
+  await pickScript({ capabilities: { tools: ["get_forge_status"] } });
+  fireEvent.click(button("Add step after ok"));
+  fireEvent.click(button("Insert step"));
+  select("Wait for", "Filtered event");
+  expect(button("Create workflow").matches(":disabled")).toBe(true);
+  expect(screen.getByText(/script-1.*capability-free/i)).toBeTruthy();
+  select("Wait for", "Timer");
+  expect(button("Create workflow").matches(":disabled")).toBe(false);
+});
+
+it("requires a fresh removal confirmation for the successor at the same array position", async () => {
+  await start("Wait");
+  fireEvent.click(button("Add step after ok"));
+  fireEvent.click(button("Insert step"));
+  fireEvent.click(button("Add step after ok"));
+  fireEvent.click(button("Insert step"));
+  select("Edit node", "wait-2 · wait");
+  fireEvent.click(button("Remove wait-2"));
+  fireEvent.click(button("Remove and reconnect"));
+  expect(screen.queryByRole("button", { name: "Remove and reconnect" })).toBeNull();
+  expect(button("Remove wait-3")).toBeTruthy();
+});
+
+it("distinguishes the closing edge budget from the whole run limit", async () => {
+  await start("Wait");
+  expect(screen.getByText(/each cycle-closing route.*5.*100 steps per run/i)).toBeTruthy();
 });

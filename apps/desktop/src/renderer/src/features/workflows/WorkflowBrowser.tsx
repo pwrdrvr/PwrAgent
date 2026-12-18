@@ -137,7 +137,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   // Inventory changes must not remount an editor or transfer a draft to
   // another implicit single-Agent selection.
   const [draftAgent, setDraftAgent] = useState<typeof selectedAgent>();
-  const agent = draftEntry ? draftAgent : selectedAgent;
+  const creationKey = creating && buildThreadIdentityKey(creating.backend, creating.threadId);
+  const agent = creationKey ? agents.find(a => a.value === creationKey) : draftEntry ? draftAgent : selectedAgent;
   const markDraft = useCallback((next?: WorkflowEntry) => {
     setDraftEntry(next);
     setDraftAgent(previous => next ? previous ?? agent : undefined);
@@ -161,6 +162,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const newer = draftEntry && latest && latest.version > draftEntry.version ? latest : undefined;
   const published = (graph: WorkflowGraph) => {
     catalogRead.invalidate();
+    if (creationKey) setActorKey(creationKey);
     setCreating(undefined);
     markDraft(undefined);
     setCatalog(items => [...(items ?? []).filter(item => item.slug !== graph.slug),

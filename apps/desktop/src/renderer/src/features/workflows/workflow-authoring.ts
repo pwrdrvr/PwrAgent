@@ -1,7 +1,8 @@
 import {
-  workflowModelPin, validateWorkflowGraph, type WorkflowAction, type WorkflowGraph,
+  patchWorkflowGraph, workflowModelPin, validateWorkflowGraph, workflowWaitsForEvent, type WorkflowAction, type WorkflowGraph,
   type WorkflowNode, type WorkflowJsonSchema,
 } from "@pwragent/shared/workflow-graph";
+import type { ScriptSummary } from "@pwragent/shared/script-workbench";
 import type { WorkflowValues } from "@pwragent/shared/workflow-setup";
 
 export type Edge = WorkflowGraph["edges"][number];
@@ -127,6 +128,53 @@ export function removeStep(graph: WorkflowGraph, id: string, onward: Edge): Work
   return { ...graph, nodes, edges };
 }
 
+// Follow the same binding sites as validateWorkflowGraph. In particular, a
+// match value is literal and a decision path belongs to the service response.
+function renameProducer(node: WorkflowNode, from: string, to: string): WorkflowNode {
+  const prefix = "nodes." + from;
+  function path(value: string) {
+    if (value === prefix || value.startsWith(prefix + ".") || value.startsWith(prefix + ":")) {
+      return "nodes." + to + value.slice(prefix.length);
+    }
+    return value;
+  }
+  function bindings(value: unknown): unknown {
+    if (typeof value === "string" && value.startsWith("$")) return "$" + path(value.slice(1));
+    if (!value || typeof value !== "object") return value;
+    // Draft history shares untouched argument subtrees between keystrokes.
+    if (Array.isArray(value)) {
+      const next = value.map(bindings);
+      return next.some((item, index) => item !== value[index]) ? next : value;
+    }
+    let next: WorkflowValues | undefined;
+    for (const [key, part] of Object.entries(value)) {
+      const replacement = bindings(part);
+      if (!Object.is(replacement, part)) {
+        next ??= { ...value };
+        next[key] = replacement;
+      }
+    }
+    return next ?? value;
+  }
+  function action<T extends WorkflowNode | WorkflowAction>(step: T): T {
+    if (step.type === "agent_turn" && step.vars) {
+      const vars = bindings(step.vars);
+      if (vars !== step.vars) return { ...step, vars };
+    }
+    if ("args" in step && step.args) {
+      const args = bindings(step.args);
+      if (args !== step.args) return { ...step, args };
+    }
+    return step;
+  }
+  switch (node.type) {
+    case "match": case "validate": return { ...node, path: path(node.path) };
+    case "foreach": return { ...node, items: path(node.items), action: action(node.action) };
+    case "wait": return node.when === "event" ? node : bindings(node) as WorkflowNode;
+    default: return action(node);
+  }
+}
+
 // Keep the original ordering and identities of unrelated edges. A decision
 // rename changes its port in place, adding/removing a port uses name identity.
 export function changeStep(graph: WorkflowGraph, before: WorkflowNode, after: WorkflowNode): WorkflowGraph {
@@ -151,7 +199,11 @@ export function changeStep(graph: WorkflowGraph, before: WorkflowNode, after: Wo
     edges.push({ ...next, from: after.id, port });
   }
   for (const port of ports) edges.push(connect(after.id, port));
-  return { ...graph, edges, nodes: graph.nodes.map(node => node === before ? after : node) };
+  const nodes = graph.nodes.map(node => {
+    const updated = node === before ? after : node;
+    return before.id === after.id ? updated : renameProducer(updated, before.id, after.id);
+  });
+  return { ...graph, edges, nodes };
 }
 
 export function equal(a: unknown, b: unknown): boolean {
@@ -178,12 +230,10 @@ export function publication(before: WorkflowGraph, next: WorkflowGraph) {
   const routes = groupRoutes(next.edges);
   const old = new Map(before.nodes.map(node => [node.id, node]));
   const changes: WorkflowValues[] = [];
-  const order = [...old.keys()].filter(id => routes.has(id));
   for (const node of next.nodes) {
     const id = node.id;
     const change: WorkflowValues = { id };
     if (!old.has(id)) {
-      order.push(id);
       change.insert = node;
     } else if (!equal(old.get(id), node)) change.node = node;
     if (!equal(previous.get(id), routes.get(id))) change.edges = routes.get(id)?.map(({ from: _from, ...edge }) => edge);
@@ -191,23 +241,74 @@ export function publication(before: WorkflowGraph, next: WorkflowGraph) {
     old.delete(id);
   }
   for (const id of old.keys()) changes.push({ id, remove: true });
-  if (!equal(order, next.nodes.map(node => node.id)) || !equal(before.limits, next.limits)
-    || !equal(before.inputs, next.inputs) || !equal(before.setup, next.setup)
-    || !changes.length || changes.length > 256) {
-    return { operation: "workflow_upsert", args: { graph: next } } as const;
+  if (changes.length && changes.length <= 256) {
+    const only = changes.length === 1 && changes[0];
+    const args = { slug: before.slug, version: before.version,
+      ...(only && only.node && !only.edges ? { node: only.node } : { changes }) };
+    // Owner patches group outgoing routes by source. Only use one when it
+    // reproduces the entire reviewed graph, including array order.
+    try {
+      if (equal(patchWorkflowGraph(before, args), next)) return { operation: "workflow_patch_node", args } as const;
+    } catch {
+      // The new steps can depend on inputs or setup absent from the old version.
+    }
   }
-  const only = changes.length === 1 && changes[0];
-  return { operation: "workflow_patch_node", args: { slug: before.slug, version: before.version,
-    ...(only && only.node && !only.edges ? { node: only.node } : { changes }) } } as const;
+  return { operation: "workflow_upsert", args: { graph: next } } as const;
 }
 
-export function validateDraft(graph: WorkflowGraph, json?: string, tasksAvailable = true) {
+export type ScriptPicks = ReadonlyMap<string, ScriptSummary>;
+
+export function pickedScript(node: Extract<WorkflowAction, { type: "script" }>, picks?: ScriptPicks) {
+  const item = node.pin && picks?.get(node.pin.revision);
+  return item?.slug === node.slug ? item : undefined;
+}
+
+export function workflowActions(item?: ScriptSummary) {
+  return item?.services?.actions.filter(action => action.expose?.includes("workflow"));
+}
+
+function checkPreset(node: WorkflowNode, capabilityFree: boolean, picks?: ScriptPicks) {
+  const action = node.type === "foreach" ? node.action : node;
+  const missing = (v: unknown) => typeof v !== "string" || !v.trim();
+  if (action.type === "decision") {
+    const { name, decisionId, definition } = action.args;
+    if (definition === undefined && missing(name ?? decisionId)) throw Error(node.id + " needs a decision name or ID.");
+    if (definition && !Object.keys(definition).length) throw Error(node.id + " needs a decision definition.");
+  }
+  if (action.type === "tool" && action.name === "create_pull_request"
+    && (missing(action.args?.head) || missing(action.args?.title))) {
+    throw Error(node.id + " needs a pull request title and head branch.");
+  }
+  if (action.type !== "script") return;
+  const picked = pickedScript(action, picks);
+  const model = action.slug === "workflow-model" && action.pin?.revision === workflowModelPin.revision;
+  const capabilities = picked?.capabilities;
+  if (capabilityFree && (model || picked?.services
+    || Object.values(capabilities ?? {}).some(v => Array.isArray(v) ? v.length : !!v))) {
+    throw Error(node.id + " must be a capability-free script without services when waiting for events.");
+  }
+  if ((model || capabilities?.agentPrompt || capabilities?.decisions) && !action.inference) {
+    throw Error(node.id + " requires bounded inference. Enable it on the pinned script.");
+  }
+  if (model && missing(action.args?.prompt)) throw Error(node.id + " needs a model prompt.");
+  const actions = workflowActions(picked);
+  if (!actions) return;
+  if (!actions.length) throw Error(node.id + " has no actions exposed to workflows. Choose another script.");
+  const name = action.args?.action;
+  if (typeof name !== "string" || (!name.startsWith("$") && !actions.some(item => item.name === name))) {
+    throw Error(node.id + " needs a service action exposed to workflows.");
+  }
+}
+
+export function validateDraft(graph: WorkflowGraph, json?: string, tasksAvailable = true, picks?: ScriptPicks) {
   try {
     const value = json === undefined ? graph : JSON.parse(json);
     const candidate = validateWorkflowGraph(value, tasksAvailable);
     if (candidate.id !== graph.id || candidate.slug !== graph.slug || candidate.version !== graph.version) {
       throw Error("Keep the workflow ID, slug and version unchanged.");
     }
+    const capabilityFree = workflowWaitsForEvent(candidate);
+    for (const node of candidate.nodes) checkPreset(node, capabilityFree, picks);
     return { candidate, error: "" };
   } catch (error) {
     return { candidate: undefined, error: error instanceof Error ? error.message : "Check the workflow definition." };
