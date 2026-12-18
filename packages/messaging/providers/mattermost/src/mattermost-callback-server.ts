@@ -301,8 +301,8 @@ export function createMattermostCallbackServer(
 
     let rawBody = "";
     try {
-      for await (const chunk of request) {
-        rawBody += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      for await (const chunk of request.setEncoding("utf8")) {
+        rawBody += chunk;
         if (rawBody.length > 1_000_000) {
           // Mattermost's MaximumPayloadSizeBytes default is 300 KB.
           // 1 MB is a generous absolute upper bound that protects the
