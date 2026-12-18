@@ -1,4 +1,6 @@
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
+import { previewWorkflowRun } from "./workflow-run-preview";
+import { effectiveSetup } from "@pwragent/shared/workflow-setup";
 import { factoryAgent, isTurnRouteSelector } from "@pwragent/shared/turn-routing";
 import { isPromptValues, type PromptReceipt } from "@pwragent/shared/prompt-template";
 import { checkPromptData, promptReceipt, PromptSkipped } from "../saved-prompts/prompt-template-service";
@@ -313,6 +315,27 @@ export class WorkflowService {
 
   async desktop(request: WorkflowDesktopRequest) {
     const { actor, operation, args } = request;
+    if (operation === "workflow_run_preview") {
+      workflowCheck(!this.stopped && actor && isAppServerBackendKind(actor.backend)
+        && typeof actor.threadId === "string" && actor.threadId.trim(), "local Agent");
+      const caller = { backend: actor.backend, threadId: actor.threadId, turnId: randomUUID() };
+      await this.authorize(caller);
+      const graph = this.store.get(workflowKey(args.slug), workflowNumber(args.version));
+      const read = () => this.store.setup.read(caller, graph.slug, graph.version);
+      const saved = read();
+      workflowCheck(args.setupRevision === saved.revision, "setup conflict. Refresh before previewing.");
+      const { effective } = effectiveSetup(graph.setup ?? {}, saved.values);
+      const grants = () => this.host.assignedAgents?.store.tools(caller);
+      const initial = grants();
+      const allowed = initial && new Set(initial);
+      const plan = await previewWorkflowRun(graph, effective, caller, this.host, this.scripts, allowed);
+      await this.authorize(caller);
+      const current = grants();
+      workflowCheck(allowed ? current && current.length === allowed.size && current.every(name => allowed.has(name))
+        : !current, "access changed. Preview the workflow again.");
+      workflowCheck(!this.stopped && read().revision === saved.revision, "setup changed. Refresh before previewing.");
+      return plan;
+    }
     if (operation === "workflow_pr_runs") {
       workflowCheck(!this.stopped && typeof args.prKey === "string" && args.prKey.length <= 2048, "PR key");
       // Desktop-only jump list. Never trust graph inputs to establish a PR link.

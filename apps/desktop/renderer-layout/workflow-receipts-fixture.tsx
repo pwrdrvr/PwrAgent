@@ -24,6 +24,10 @@ async function request({ operation }: WorkflowDesktopRequest) {
     case "workflow_list": return [{ slug, version: 1, id: slug }];
     case "workflow_get": return graph;
     case "workflow_versions": return [1];
+    case "workflow_run_preview": return { incomplete: false, rows: [{ node: "review", worker: "reviewer",
+      prompt: { key: "review.pull_request", scope: "repository", version: "b".repeat(64) },
+      route: { backend: "codex", model: "backup", candidates: ["primary", "backup"], skipped: [0], chosen: 1 },
+    }] };
     case "workflow_pr_runs": return [{ ...run, actor: { backend: "codex", threadId: "review-agent" } }];
     case "workflow_setup": return { scope: "agent", version: 1, revision: 1, schema: {}, effective: {},
       values: {}, missing: [], valid: true, availability: { tasks: true, scriptPins: true, schedule: true, turn_completed: true },

@@ -133,13 +133,19 @@ export class ScriptService {
     }
   };
 
+  async previewResolver(actor: Actor) {
+    const { root, access } = await this.location(actor, "script_get");
+    return (slug: string, pin?: ScriptPin) => {
+      const { scope, revision, manifest } = this.registry.get(slug, root, pin, access, true);
+      return { scope, revision, manifest };
+    };
+  }
+
   async connectors(actor: Actor, nodes: WorkflowNode[], selection: () => Promise<string[]>): Promise<WorkflowConnector[]> {
     if (!nodes.length) return [];
-    const location = await this.location(actor, "script_get").catch(() => undefined);
-    return pinnedConnectors(nodes, (slug, pin) => {
-      if (!location) return undefined;
-      return this.registry.get(slug, location.root, pin, location.access, true).manifest;
-    }, selection, () => this.host.assignedAgents?.store.tools(actor));
+    const resolve = await this.previewResolver(actor).catch(() => undefined);
+    return pinnedConnectors(nodes, (slug, pin) => resolve?.(slug, pin).manifest,
+      selection, () => this.host.assignedAgents?.store.tools(actor));
   }
 
   async workflow(

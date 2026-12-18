@@ -4,12 +4,13 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { savingsPresets } from "@pwragent/shared/automation-savings";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type {
-  WorkflowDesktopRequest, WorkflowPreview, WorkflowPrRun, WorkflowReceipt, WorkflowRunInfo, WorkflowValues,
+  WorkflowDesktopRequest, WorkflowPreview, WorkflowPrRun, WorkflowReceipt, WorkflowRunInfo, WorkflowRunPreview, WorkflowValues,
 } from "@pwragent/shared/workflow-setup";
 import { Select } from "../../components/Select";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SetupForm, TriggerForm } from "./WorkflowForms";
+import { WorkflowRunPlan } from "./WorkflowRunPlan";
 import { WorkflowInspector, workflowCount } from "./WorkflowInspector";
 import { WorkflowCatalog, WorkflowCopy, stockEvent, type WorkflowEntry, type WorkflowTarget } from "./WorkflowCatalog";
 import { WorkflowStepDetails, WorkflowTask, stepMode, type TaskRequest } from "./WorkflowStepDetails";
@@ -380,6 +381,9 @@ function WorkflowView({
       <SetupForm {...form} onOpenAgent={onOpenAgent} graph={graph} projects={projects} agentName={agentName} suggestedEvent={target.event}
         onOpenPrompts={onOpenPrompts} otherDraft={triggerDirty || copying || !!editing} onDirty={setSetupDirty} />
     </div>}
+    {form && section === "Triggers" && <WorkflowRunPlan key={generation + ":" + form.setup.revision}
+      graph={graph} agentName={agentName} revision={form.setup.revision} busy={form.busy}
+      load={() => call("workflow_run_preview", { slug, version, setupRevision: form.setup.revision }) as Promise<WorkflowRunPreview>} />}
     {form && <div hidden={section !== "Triggers"}><TriggerForm {...form} graph={graph}
       onDirty={setTriggerDirty} run={input => void control("workflow_trigger", { slug, version, input, setupRevision: form.setup.revision })} /></div>}
     {section === "Versions" && <>

@@ -1,6 +1,8 @@
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import { automationSavings } from "@pwragent/owner-core/automation-savings-ledger";
+import { savingsPresets } from "@pwragent/shared/automation-savings";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import { buildOpenAIDecisionsRequestBody, parseOpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-decisions";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
@@ -119,6 +121,7 @@ function fixture(decisions?: (db: StateDb) => OpenAIDecisionsService) {
   });
   onTestFinished(() => server.close());
   const host = {
+    promptTemplateOwner: async () => ({ service: new PromptTemplateService(tempDir) }),
     resolveThreadFileAccessRoots: async () => [tempDir],
     resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
@@ -143,7 +146,7 @@ function fixture(decisions?: (db: StateDb) => OpenAIDecisionsService) {
     await Promise.resolve();
     return result;
   }
-  return { prompts: new PromptTemplateService(tempDir), run, terminal, completion, heads, db, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
+  return { host, prompts: new PromptTemplateService(tempDir), run, terminal, completion, heads, db, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
 }
 
 it("shares the baseline and decision across distinct and repeated heads while rechecking each PR", async () => {
@@ -171,7 +174,7 @@ it("shares the baseline and decision across distinct and repeated heads while re
   expect(f.decision).toHaveBeenCalledTimes(2);
 });
 
-it("shares one cold classification and one base listing for ten concurrent Forge PRs on five heads", async () => {
+it("shares one cold classification and one base listing for ten concurrent Forge PRs on ten heads", async () => {
   // Exercise real Decisions request/response parsing and pricing at a
   // controlled HTTP boundary. These synthetic counts are never live proof.
   const fetch = vi.fn(async () => new Response(JSON.stringify({
@@ -196,7 +199,7 @@ it("shares one cold classification and one base listing for ten concurrent Forge
   await bind(true, 1);
   const owner = { backend: "codex", threadId: "observer" } as const;
   const dispatch = async (number: number, project: string, current = true) => {
-    const sha = String((number - 1) % 5).repeat(40);
+    const sha = (number - 1).toString(16).padStart(40, "0");
     f.heads.set(number, current ? sha : headSha);
     const run = await f.service.dispatchForge({
       match: f.service.matchForge(event, project)!, canAdmit: async () => true,
@@ -219,6 +222,16 @@ it("shares one cold classification and one base listing for ten concurrent Forge
     measuredMicros: 67, promptCacheSavedMicros: 36, tokens: 1000,
   })]);
   expect(charges.reduce((sum, row) => sum + row.estimatedMicros, 0)).toBe(0);
+  // Reconcile the same priced HTTP observation through both views. Nine
+  // verdict hits have no paid inference and no provider cache discount.
+  for (const baseline of savingsPresets) {
+    const ledger = automationSavings(f.store.savings(), { days: 7, baseline });
+    expect(ledger).toMatchObject({ measuredUsd: 0.000067, promptCacheSavedUsd: 0.000036, estimatedUsd: 0 });
+    const receipts = runs.map(run => f.store.runs(actor, run.id, undefined, baseline).spend!);
+    expect(receipts.reduce((sum, row) => sum + row.measured, 0)).toBe(67);
+    expect(receipts.reduce((sum, row) => sum + (row.promptCacheSavedMicros ?? 0), 0)).toBe(36);
+    expect(receipts.reduce((sum, row) => sum + row.saved, 0)).toBe(Math.round(ledger.savedUsd.p50 * 1e6));
+  }
   expect(f.calls.mock.calls.filter(([name]) => name === "get_commit_checks")).toHaveLength(10);
   expect((await dispatch(11, project)).completion).toContain("reused CI verdict");
   expect((await dispatch(12, project, false)).exit).toBe("stale");
@@ -254,14 +267,34 @@ it("runs the copied CI graph with only its evidence node replaced by a private p
     slug, version: 1, node: { ...copy.nodes[0], slug: adapter, pin: { scope, version, revision, sourceHash } },
   }, actor);
   await publish("export default async function() { throw Error('new revision'); }");
+  const read = () => f.service.desktop({ operation: "workflow_run_preview", actor,
+    args: { slug, version: 2, setupRevision: 0 } });
+  const { writes, result: plan } = await measureSqliteWrites(read);
+  expect(writes).toMatchObject({ commits: 0, walBytes: 0, preparedDmlAttempts: 0 });
+  expect(f.calls).not.toHaveBeenCalled();
+  expect(f.notice).not.toHaveBeenCalled();
+  const prompt = await f.prompts.get("ci-compare");
+  const selected = { key: prompt.name, scope: prompt.scope, version: prompt.version };
+  expect(plan).toMatchObject({ rows: [
+    { node: "evidence", script: { slug: adapter, scope, version, revision, sourceHash }, tools: ["get_pull_request", "get_commit_checks"] },
+    { node: "classify", prompt: selected, selector: "ci-classifier" },
+  ] });
+  expect(JSON.stringify(plan)).not.toContain(prompt.body);
   const result = await f.run(slug, { number: 1, headSha });
   expect(result.exit).toBe("triaged");
+  const { steps } = f.store.runs(actor, result.id);
+  expect(steps?.flatMap(step => step.accounting ?? [])).toContainEqual(expect.objectContaining({
+    requested: expect.objectContaining({ scriptRevision: revision }),
+  }));
+  expect(steps?.flatMap(step => step.prompts ?? []).flatMap(item => item.selections)).toContainEqual(selected);
   expect(f.decision).toHaveBeenCalledWith(expect.objectContaining({
     input: expect.objectContaining({ current: { signatures: [{ job: "custom-20" }] } }),
   }));
   expect(f.history).not.toHaveBeenCalled();
   expect((await f.run(slug, { number: 1, headSha: "stale" })).exit).toBe("stale");
   expect(f.decision).toHaveBeenCalledOnce();
+  vi.spyOn(f.host, "resolveAgentCallerExecutionMode").mockResolvedValue("default");
+  await expect(read()).rejects.toThrow(/full-access/);
 });
 
 it("retains distinct concurrent verdicts in the same private cursor", async () => {

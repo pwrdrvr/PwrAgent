@@ -167,6 +167,19 @@ export class PromptTemplateService {
     return { prompts: [...visible, ...defaults], errors };
   }
 
+  /** A workflow can reference the same prompt in many steps. Build each
+   * lookup index once per inspection and return only the winning identity. */
+  selectionReader() {
+    const indices = new Map<boolean, ReturnType<typeof this.index>>();
+    return async (name: string) => {
+      const trusted = !!factoryPrompt(name);
+      if (!indices.has(trusted)) indices.set(trusted, this.index(this.context, undefined, trusted));
+      const prompt = (await indices.get(trusted)!).find(name);
+      return { key: prompt.name, scope: prompt.scope, version: prompt.version!,
+        ...("mode" in prompt && prompt.mode === "skip" ? { skipped: true } : {}) };
+    };
+  }
+
   async get(name: string, context = this.context, scope?: PromptScope): Promise<Selected> {
     const index = await this.index(context, undefined, !!factoryPrompt(name));
     if (!scope) return index.find(name);

@@ -1,6 +1,7 @@
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import type { ScriptConnectorGrant, ScriptPin } from "./scripts";
+import type { PromptSelection } from "./prompt-template";
 import { isSavedPromptName } from "./saved-prompts";
 import { isTurnRouteSelector } from "./turn-routing";
 import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
@@ -143,10 +144,37 @@ export type WorkflowTaskDetail = {
   todoId?: string;
 };
 
+/** Read-only explanation of a manual launch. No prompts, arguments, credentials or script source. */
+export type WorkflowRunPreview = {
+  rows: {
+    node: string;
+    script?: Required<ScriptPin> & { slug: string; pinned: boolean };
+    tools?: string[];
+    denied?: string[];
+    template?: string;
+    prompt?: PromptSelection & { skipped?: boolean };
+    literal?: boolean;
+    selector?: string;
+    worker?: string;
+    route?: {
+      backend: string;
+      model?: string;
+      effort?: string;
+      source?: string;
+      candidates?: string[];
+      chosen?: number;
+      skipped?: number[];
+    };
+    runtimeModel?: boolean;
+    unavailable?: string[];
+  }[];
+  incomplete: boolean;
+};
+
 export type WorkflowDesktopRequest = {
   operation: "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
-    | "workflow_copy" | "workflow_upsert" | "workflow_patch_node";
+    | "workflow_copy" | "workflow_upsert" | "workflow_patch_node" | "workflow_run_preview";
   actor?: { backend: AppServerBackendKind; threadId: string };
   args: WorkflowValues;
 };
