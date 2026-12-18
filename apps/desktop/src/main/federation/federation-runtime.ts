@@ -2040,7 +2040,7 @@ export class DesktopFederationRuntime {
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
-      ...carrier, endpoint: options.url, pin, identity, ready: undefined,
+      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | 8n,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,

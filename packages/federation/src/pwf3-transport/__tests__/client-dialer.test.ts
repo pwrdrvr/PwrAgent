@@ -54,13 +54,17 @@ it.each([101, 404, 426, 401, 403, 500, 502, 503, -1, -2, -3, -4])("classifies up
     const pin = status === -1 ? identity("host") : host;
     const controller = new AbortController();
     const result = dial({
-      ...shared, identity: viewer, pin, pins: () => [pin], securePairing: false,
+      ...shared, identity: viewer, pin, pins: () => [{ ...pin, scopes: 1n }],
+      requestScopes: 9n, receiveScopes: 8191n, securePairing: false,
       endpoint: "ws://127.0.0.1:" + address.port,
     }, controller.signal);
     if (status === 101) {
       const connection = await result;
       expect(connection?.session.peer).toBe("host");
-      connection?.session.close();
+      try {
+        expect(connection?.session.peerReceiveScopes).toBe(9n);
+        expect(connection?.session.receiveScopes).toBe(1n);
+      } finally { connection?.session.close(); }
       await connection?.closed;
     } else if (status === 404 || status === 426 || status === -2) await expect(result).resolves.toBeUndefined();
     else {
