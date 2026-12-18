@@ -1566,6 +1566,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   };
   const claudeBackend = new ClaudeBackend({
+    onCompactionReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "claude", threadId }),
     routedKeyRevision: (id) => {
       const key = routing?.vault?.readApiKeyRecords().find((record) => record.id === id);
       return key && `${key.updatedAt}:${key.valueSha256Prefix}`;
