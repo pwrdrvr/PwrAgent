@@ -90,18 +90,19 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   // Pin the mounted definition across catalog refreshes while any tab has edits.
   const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
   const [creating, setCreating] = useState<WorkflowDesktopRequest["actor"]>();
+  const locked = !!draftEntry || !!creating;
   const [actorKey, setActorKey] = useState("");
   const [runActor, setRunActor] = useState<WorkflowDesktopRequest["actor"]>();
   const [setupRoute, setSetupRoute] = useState<WorkflowSetupTarget>();
   const applied = useRef<WorkflowSetupTarget | undefined>(undefined);
   useEffect(() => {
-    if (!setupTarget || applied.current === setupTarget || draftEntry) return;
+    if (!setupTarget || applied.current === setupTarget || locked) return;
     applied.current = setupTarget;
     setSetupRoute(setupTarget);
     setActorKey(buildThreadIdentityKey(setupTarget.actor.backend, setupTarget.actor.threadId));
     navigate(value => value + 1);
     open({ action: "use", slug: setupTarget.slug });
-  }, [setupTarget, draftEntry]);
+  }, [setupTarget, locked]);
   const [generation, refresh] = useState(0);
   const inventoryAgents = useMemo(() => (desktopApi.getNavigationQueryPage
     ? (page?.entries ?? []).map(({ row }) => row) : threads).flatMap(t => t.agent && !t.federation
@@ -146,7 +147,6 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const mode = (desktopApi.getNavigationQueryPage ? (page?.entries ?? []).map(({ row }) => row) : threads)
     .find(t => !t.federation && t.id === agent?.actor.threadId && t.source === agent?.actor.backend)?.executionMode;
   const allowed = !!agent && agents.some(option => option.value === agent.value) && (!mode || mode === "full-access");
-  const locked = !!draftEntry || !!creating;
   useEffect(() => {
     void catalogRead.load(request({ operation: "workflow_list", args: {} }), result => {
       setCatalog(result as WorkflowEntry[]);
@@ -171,7 +171,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   };
   if (prKey && !links && !linkError && !error) return <p role="status">Loading pull request runs…</p>;
   return <section className="wf" aria-label="Workflow browser">
-    {setupTarget && draftEntry && applied.current !== setupTarget && <p role="status">Save or discard the current edits to open {setupTarget.slug}.</p>}
+    {setupTarget && locked && applied.current !== setupTarget && <p role="status">Save or discard the current edits to open {setupTarget.slug}.</p>}
     {target && catalog && !entry && <p role="alert">This workflow is unavailable.</p>}
     {prKey && <div className="wf-tools">
       <span title={prKey}>{prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1")} · {workflowCount(links?.length ?? 0, "run")}</span>

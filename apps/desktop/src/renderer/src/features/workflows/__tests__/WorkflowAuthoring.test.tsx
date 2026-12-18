@@ -47,7 +47,9 @@ function author(threads = [agent], desktopApi = {} as DesktopApi) {
   });
   const view = (rows: NavigationThreadSummary[]) => <WorkflowBrowser desktopApi={desktopApi} request={request} threads={rows} />;
   const { rerender } = render(view(threads));
-  return { saved, request, inventory: (rows: NavigationThreadSummary[]) => rerender(view(rows)), deny: () => { denial = true; } };
+  const route = (threadId: string) => rerender(<WorkflowBrowser desktopApi={desktopApi} request={request} threads={threads}
+    setupTarget={{ actor: { backend: "codex", threadId }, slug: "check", version: 1 }} />);
+  return { saved, request, route, inventory: (rows: NavigationThreadSummary[]) => rerender(view(rows)), deny: () => { denial = true; } };
 }
 
 it("creates a branched definition without JSON and reopens the owner's exact routes", async () => {
@@ -310,6 +312,18 @@ it("keeps a new workflow bound to the original Agent as inventory expands or acc
   fireEvent.click(button("Create workflow"));
   await screen.findByRole("button", { name: "Edit graph" });
   expect(saved).toHaveLength(1);
+});
+
+it("defers a Forge setup link during creation and opens the exact winner after publishing as the original Agent", async () => {
+  const { saved, request, route } = await start("Wait");
+  route("route-owner");
+  expect(request.mock.calls.some(([req]) => req.operation === "workflow_setup")).toBe(false);
+  expect.soft(screen.queryByText("Save or discard the current edits to open check.")).toBeTruthy();
+  fireEvent.click(button("Create workflow"));
+  await screen.findByRole("button", { name: "Setup", pressed: true });
+  expect(saved.map(graph => graph.slug)).toEqual(["demo"]);
+  expect(request).toHaveBeenCalledWith({ operation: "workflow_setup", actor: { backend: "codex", threadId: "route-owner" },
+    args: { action: "read", slug: "check", version: 1 } });
 });
 
 it("keeps a required schema property required while replacing the whole name", async () => {
