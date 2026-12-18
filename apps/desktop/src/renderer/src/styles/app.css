@@ -74030,10 +74030,12 @@ select.composer__review-input {
 .federation-status-control__menu-anchor { position: relative; }
 .federation-status-control__menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 2; display: flex; flex-direction: column; width: 260px; padding: 5px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-panel-elevated); box-shadow: var(--shadow-popover); }
 .federation-status-control__menu-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary); font: var(--font-weight-medium) calc(12px + var(--menu-text-offset))/1.3 var(--font-sans, sans-serif); text-align: left; cursor: pointer; }
-.federation-status-control__menu-item:hover:not(:disabled), .federation-status-control__menu-item:focus-visible { background: var(--surface-overlay-hover); }
+.federation-status-control__menu-item:hover:not(:disabled, [aria-disabled="true"]), .federation-status-control__menu-item:focus-visible { background: var(--surface-overlay-hover); }
 /* The focused item is the one Enter takes; the ring keeps it apart from the hovered one. */
 .federation-status-control__menu-item:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
-.federation-status-control__menu-item:disabled { color: var(--text-muted); cursor: default; }
+.federation-status-control__menu-item:is(:disabled, [aria-disabled="true"]) { color: var(--text-muted); cursor: default; }
+.messaging-status-popover__switch[aria-disabled="true"],
+.federation-activity__pin[aria-disabled="true"] { cursor: not-allowed; }
 .federation-status-control__menu-check { color: var(--accent-bright); }
 
 .federation-chips { display: flex; flex-wrap: wrap; gap: 6px; }
