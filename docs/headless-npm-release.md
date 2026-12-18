@@ -44,7 +44,8 @@ before desktop builds/signing begin.
    is insufficient. The old `publish-headless.yml` trust does not authorize the
    new workflow. Follow npm's current UI for replacing/adding trust, verify near
    first use, and retire the obsolete publisher once the validation-only workflow
-   is merged. Do not introduce a token fallback or grant dist-tag management.
+   is merged. Keep this direct-publish setup free of a token fallback or
+   dist-tag management permission.
    npm's [trusted publisher documentation](https://docs.npmjs.com/trusted-publishers/)
    defines identity fields and supported hosted runners. Public registry
    metadata cannot verify the owner's private trust configuration; configuration
@@ -99,6 +100,36 @@ the shared workflow; GitHub still initially marks every desktop release as
 Pre-release. Later GitHub promotion controls desktop/Homebrew/Winget feeds and
 does not perform a second npm publish. Review that timing before authorizing a
 suffix-free tag. Use `-prerelease.N` when stable npm consumers must not advance.
+
+### Public `next` after a stable release
+
+The desired public `next` floor is the version pointed to by public `latest`.
+Advance `next` to that version only when `latest` has strictly greater SemVer
+precedence. An equal-precedence `next` or a newer one, including a prerelease of
+a higher base version, needs no change. Maintenance tags are independent.
+
+The read-only release completion job reports `nextChannelDrift` in its verified
+receipt and job summary when its public registry snapshot shows both published
+versions and an older `next`. This finding records the observed tag values. A
+retry recomputes it from the new verification snapshot. The observation neither
+changes the release's verified channel nor authorizes a tag update.
+
+The protected `npm-pwragent` identity is configured by the checklist for direct
+publish. npm's separate **Allow npm dist-tag** permission (`manageDistTags`)
+is disabled by default and covers all the package's tags. OIDC tag management
+requires a supporting npm CLI (11.21.0+ in npm 11 or 12.2.0+ in npm 12).
+See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
+The CLI's tag write has no documented compare-and-set for the observed values.
+
+Live backfill requires separate npm maintainer authorization. Coordinate a
+window with all package publishers and tag writers, confirm current `latest`
+and `next` directly with npm before making any change, and verify the result
+from npm afterward. Defer the update if the reads disagree, may still reflect
+an in-flight publication, or another writer can race it. A retained receipt
+or old release version is insufficient evidence for the target. A backfill
+changes only `next` on an existing published version and keeps the existing
+tarball and provenance. Automation needs a separately authorized tag-writing
+capability and a way to prevent stale or concurrent writes from lowering `next`.
 
 ## Execution and security boundaries
 

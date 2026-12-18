@@ -118,6 +118,69 @@ function verifier(documents, startedAt = 0) {
   } };
 }
 
+function withChannels(latest, next) {
+  const document = published();
+  document.versions[latest] ??= {};
+  document.versions[next] ??= {};
+  document["dist-tags"] = { latest, next };
+  return document;
+}
+
+test("reports stale public next from the same verified registry snapshot", async () => {
+  const harness = verifier([withChannels("1.6.27", "1.6.0-prerelease.6")]);
+  const result = await verifyRelease(input(), receipt(), harness.deps);
+  assert.deepEqual(harness.reads, [30 * minute]);
+  assert.equal(result.status, "verified-existing");
+  assert.deepEqual(result.nextChannelDrift, { latest: "1.6.27", next: "1.6.0-prerelease.6" });
+});
+
+test("reports drift only when public latest has strictly greater SemVer precedence", async () => {
+  // This ordered sequence is the oracle. Build suffixes do not affect its ranks.
+  const ascending = ["1.6.0-alpha.9", "1.6.0-alpha.10", "1.6.0-alpha.10.a", "1.6.0-alpha.9007199254740992",
+    "1.6.0-alpha.9007199254740993", "1.6.0-alpha.beta", "1.6.0-beta", "1.6.0-rc.1", "1.6.0", "1.6.27",
+    "1.7.0-prerelease.1", "2.0.0-alpha.1"];
+  for (const [latestRank, version] of ascending.entries()) {
+    for (const [nextRank, next] of ascending.entries()) {
+      const latest = `${version}+release.build`;
+      const harness = verifier([withChannels(latest, next)]);
+      const result = await verifyRelease(input(), receipt(), harness.deps);
+      assert.deepEqual(result.nextChannelDrift, latestRank > nextRank ? { latest, next } : undefined, `${latest} vs ${next}`);
+    }
+  }
+});
+
+test("maintenance recovery reports global drift without using the maintenance version as the target", async () => {
+  const branch = "releases/1.3";
+  const request = { ...input(), source: { ...source, branch } };
+  const document = withChannels("1.6.27", "1.6.0-prerelease.6");
+  document["dist-tags"]["release-1.3"] = "1.3.7";
+  const submission = await publishRelease(request, { now: () => 0,
+    readRegistry: async () => ({ document }), publish: async () => assert.fail("must not republish on recovery") });
+  assert.equal(submission.distTag, "release-1.3");
+  const recovered = await verifyRelease(request, submission, verifier([document]).deps);
+  assert.equal(recovered.distTag, "release-1.3");
+  assert.deepEqual(recovered.nextChannelDrift, { latest: "1.6.27", next: "1.6.0-prerelease.6" });
+
+  const fresh = withChannels("1.6.27", "1.7.0-alpha.1");
+  fresh["dist-tags"]["release-1.3"] = "1.3.7";
+  const rechecked = await verifyRelease(request, submission, verifier([fresh]).deps);
+  assert.equal(rechecked.distTag, "release-1.3");
+  assert.equal(rechecked.nextChannelDrift, undefined);
+});
+
+test("omits drift if next is missing, unresolved or invalid, or publication is unverified", async () => {
+  const missing = published();
+  const unresolved = published();
+  unresolved["dist-tags"].next = "1.6.0-prerelease.6";
+  const invalid = withChannels("1.6.27", "1.6.0-prerelease.06");
+  const unverified = withChannels("1.6.27", "1.6.0-prerelease.6");
+  delete unverified.versions["1.3.7"];
+  for (const document of [missing, unresolved, invalid, unverified]) {
+    const result = await verifyRelease(input(), receipt(), verifier([document]).deps);
+    assert.equal(result.nextChannelDrift, undefined);
+  }
+});
+
 test("the first read is gated by submission time and all retained deadlines", async () => {
   for (const status of ["accepted", "publish-uncertain", "verification-required"]) {
     for (const elapsed of [0, 1, 29, 30, 31, 90]) {

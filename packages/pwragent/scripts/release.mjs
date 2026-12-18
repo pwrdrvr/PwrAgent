@@ -31,19 +31,47 @@ export function releaseMetadata(pkg, { tag, desktopVersion } = {}) {
   return { version: pkg.version, distTag };
 }
 
-function compareVersions(a, b) {
-  const parse = (value) => {
-    const match = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc|prerelease)\.(\d+))?$/.exec(value);
-    assert.ok(match, `Unsupported registry version ${value}; review the release policy`);
-    return [Number(match[1]), Number(match[2]), Number(match[3]),
-      match[4] ? ["alpha", "beta", "prerelease", "rc"].indexOf(match[4]) : 4, Number(match[5] || 0)];
-  };
-  const left = parse(a);
-  const right = parse(b);
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) return left[i] - right[i];
+function parseSemVer(version) {
+  if (typeof version !== "string") return undefined;
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+  if (!match) return undefined;
+  const prerelease = match[4]?.split(".") ?? [];
+  if (prerelease.some((id) => /^0\d+$/.test(id))) return undefined;
+  return { core: match.slice(1, 4).map(BigInt), prerelease };
+}
+
+function compareSemVer(left, right) {
+  for (let i = 0; i < left.core.length; i++) {
+    if (left.core[i] !== right.core[i]) return left.core[i] > right.core[i] ? 1 : -1;
   }
-  return 0;
+  const a = left.prerelease;
+  const b = right.prerelease;
+  if (!a.length || !b.length) return b.length - a.length;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    const aNumeric = /^\d+$/.test(a[i]);
+    const bNumeric = /^\d+$/.test(b[i]);
+    if (aNumeric && bNumeric) return BigInt(a[i]) > BigInt(b[i]) ? 1 : -1;
+    if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+    return a[i] > b[i] ? 1 : -1;
+  }
+  return a.length - b.length;
+}
+
+function compareVersions(a, b) {
+  const left = parseSemVer(a);
+  const right = parseSemVer(b);
+  assert.ok(left && right, `Unsupported registry version ${left ? b : a}; review the release policy`);
+  return compareSemVer(left, right);
+}
+
+export function observeNextChannelDrift(document) {
+  const { latest, next } = document["dist-tags"];
+  const stable = parseSemVer(latest);
+  const preview = parseSemVer(next);
+  if (stable && preview && Object.hasOwn(document.versions, next) && compareSemVer(stable, preview) > 0) {
+    return { latest, next };
+  }
 }
 
 export function checkRegistry(metadata, document, expected, { verification = false } = {}) {

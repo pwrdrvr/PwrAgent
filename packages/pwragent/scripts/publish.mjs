@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentReleaseSource, requiresReadOnlyRecovery } from "./release-context.mjs";
-import { checkRegistry, readPublicRegistrySnapshot, releaseMetadata } from "./release.mjs";
+import { checkRegistry, observeNextChannelDrift, readPublicRegistrySnapshot, releaseMetadata } from "./release.mjs";
 
 function validateArtifact(input) {
   const { pkg, desktopVersion, source, packed, bytes, manifest, expectedIntegrity, npmVersion } = input;
@@ -102,7 +102,9 @@ export async function verifyRelease(input, receipt, { readRegistry, previousVeri
     const { document, retryAfterMs = 0 } = await readRegistry();
     const result = checkRegistry(metadata, document, { ...expected, distTag: receipt.distTag }, { verification: true });
     if (result.status === "verified-existing") {
-      return { ...base, distTag: result.distTag, status: "verified-existing", publicationStatus: receipt.status, verifiedAt: now() };
+      const nextChannelDrift = observeNextChannelDrift(document);
+      return { ...base, distTag: result.distTag, status: "verified-existing", publicationStatus: receipt.status, verifiedAt: now(),
+        ...(nextChannelDrift && { nextChannelDrift }) };
     }
     nextCheckAt = now() + Math.max(pendingVerificationDelay, retryAfterMs + 1000);
   }
@@ -138,6 +140,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       previousVerification: previous?.status === "verification-pending" ? previous : undefined });
     writeFileSync(verificationPath, JSON.stringify(receipt, null, 2) + "\n");
     console.log(JSON.stringify(receipt));
+    if (receipt.nextChannelDrift) {
+      const { latest, next } = receipt.nextChannelDrift;
+      console.log(`::notice::Public npm next (${next}) was observed behind latest (${latest}). See docs/headless-npm-release.md for operator backfill.`);
+    }
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `status=${receipt.status}\n`);
   } else {
     const receipt = await publishRelease(input, {

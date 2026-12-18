@@ -532,6 +532,9 @@ The suffix-free npm version reaches `latest` during the shared workflow,
 before GitHub promotion. Suffixed versions use `next`; older maintenance trains
 use guarded per-train channels when necessary. See the
 [npm channel contract](headless-npm-release.md#version-preparation-and-npm-channels).
+The verified npm receipt reports when public `next` trails public `latest`.
+See [public `next` backfill](headless-npm-release.md#public-next-after-a-stable-release)
+for the separate npm operator procedure.
 
 If the automated release-notes job fails or GitHub temporarily rejects the
 release edit, use this manual fallback after confirming the notes file contains
