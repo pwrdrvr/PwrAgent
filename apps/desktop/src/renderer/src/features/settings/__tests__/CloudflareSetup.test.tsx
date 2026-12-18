@@ -913,6 +913,43 @@ describe("Cloudflare partial-operation recovery", () => {
   });
 });
 
+it("reconnects and opens the token template for the provisioned scope instead of a stale draft", async () => {
+  const scope = { accountId: "a".repeat(32), zoneId: "b".repeat(32) };
+  let current: CloudflareSetupStatus = { ...connected, connected: false, browserAuthorization: true,
+    draft: { accountId: "c".repeat(32), zoneId: "d".repeat(32) } };
+  const call = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    switch (request.action) {
+      case "authorize-account": return current = { ...connected, ...scope, suggestedHostname: "lab.example.com" };
+      case "plan-gateway": return { ...current, gatewayPlan: { hostname: request.hostname, emails: request.emails,
+        reviewKey: "review", teamDomain: "team.cloudflareaccess.com", resources: [] } };
+      case "provision": return current = { ...current, hostname: request.hostname, gate: "oauth", phase: "Published",
+        emails: request.emails, admissionVerified: true };
+      case "disconnect": return current = { ...current, connected: false };
+      default: return current;
+    }
+  });
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  await statusApplied(call);
+  fireEvent.click(screen.getByText("Set up PwrAgent Connect"));
+  const dialog = within(await screen.findByRole("dialog"));
+  const click = async (name: string) => {
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name })); });
+  };
+  await click("Sign in with Cloudflare");
+  fireEvent.change(dialog.getByLabelText("Who can sign in"), { target: { value: "me@example.com" } });
+  await click("Review changes");
+  await click("Create in Cloudflare");
+  await click("Continue to pairing");
+  await click("Done");
+  await act(async () => { fireEvent.click(screen.getByText("Disconnect account")); });
+  await act(async () => { fireEvent.click(screen.getByText("Create user token")); });
+  expect(call).toHaveBeenCalledWith({ action: "token-link", ...scope });
+  fireEvent.change(screen.getByLabelText("Cloudflare setup API token"), { target: { value: "synthetic" } });
+  await act(async () => { fireEvent.click(screen.getByText("Connect Cloudflare")); });
+  expect(call).toHaveBeenCalledWith({ action: "connect", ...scope, token: "synthetic", gate: "oauth" });
+});
+
 it("checks the review before saving listener changes in a stale Settings window", async () => {
   const write = vi.fn(async () => true);
   const current = { ...connected, suggestedHostname: "lab.example.com" };

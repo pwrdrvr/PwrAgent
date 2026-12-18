@@ -122,8 +122,8 @@ export function CloudflareSetup(props: Props) {
   const share = useRef<HTMLDetailsElement>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [token, setToken] = useState("");
-  const [accountId, setAccountId] = useState("");
-  const [zoneId, setZoneId] = useState("");
+  const [draftAccountId, setAccountId] = useState("");
+  const [draftZoneId, setZoneId] = useState("");
   const [hostname, setHostname] = useState("");
   const [emailsText, setEmailsText] = useState("");
   const [allowlistText, setAllowlistText] = useState("");
@@ -182,6 +182,10 @@ export function CloudflareSetup(props: Props) {
   const emails = parseEmails(emailsText);
   const disabled = Boolean(listenerBusy) || Boolean(busy) || !api?.configureFederationCloudflare;
   const created = Boolean(status?.hostname);
+  // Guided discovery can select a different scope from the manual draft.
+  // Locked fields and all token actions must use the saved gateway together.
+  const accountId = created ? status?.accountId ?? "" : draftAccountId;
+  const zoneId = created ? status?.zoneId ?? "" : draftZoneId;
   const published = status?.phase === "Published";
   const dnsCheckAfter = status?.dnsCheckAfter;
   const gatewayEnabled = status?.gatewayEnabled !== false;
