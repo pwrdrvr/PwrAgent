@@ -134,10 +134,12 @@ function fixture() {
   return { run, terminal, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
 }
 
-it("shares a recent baseline across ten PRs on five SHAs, including cached decisions, while rechecking the head", async () => {
+it("shares the baseline and decision across distinct and repeated heads while rechecking each PR", async () => {
   const f = fixture();
-  for (let i = 0; i < 10; i++) {
-    const sha = String(i % 5).repeat(40);
+  // Exercise a miss, a different head and a repeated head through the real
+  // workflow workers. Exercise the full batch in the evidence adapter below.
+  const heads = ["0".repeat(40), "1".repeat(40), "0".repeat(40)];
+  for (const [i, sha] of heads.entries()) {
     f.settings.sha = sha;
     const measured = await measureSqliteWrites(() => f.run("pr-ci-failure", { number: i + 1, headSha: sha }));
     expect(measured.result).toMatchObject({ exit: "also_on_base", completion: expect.stringContaining("risk low") });
@@ -146,7 +148,9 @@ it("shares a recent baseline across ten PRs on five SHAs, including cached decis
   }
   expect(f.history.mock.calls).toEqual([["main"]]);
   expect(f.decision).toHaveBeenCalledOnce();
-  expect(f.notice).toHaveBeenCalledTimes(10);
+  expect(f.notice).toHaveBeenCalledTimes(heads.length);
+  expect(f.calls.mock.calls.filter(([name]) => name === "get_pull_request").map(([, args]) => args.number))
+    .toEqual([1, 2, 3]);
   expect(await f.run("pr-ci-failure", { number: 2, headSha })).toMatchObject({ exit: "stale" });
   f.settings.baseline = "";
   f.settings.provider = "gitlab";
@@ -191,6 +195,20 @@ it("shares CI evidence only after each caller passes the live catalog checks", a
   allowed = true;
   await expect(read()).resolves.toEqual({ runs: [] });
   expect(forge).toHaveBeenCalledOnce();
+});
+
+it("shares only the baseline listing across ten PRs with five different heads", async () => {
+  const f = fixture();
+  const signal = new AbortController().signal;
+  const heads = Array.from({ length: 10 }, (_, i) => String(i % 5).repeat(40));
+  for (const [i, sha] of heads.entries()) {
+    f.settings.sha = sha;
+    const evidence = await f.scripts.workflow(actor, "pr-ci-evidence", { number: i + 1, headSha: sha }, signal);
+    expect(evidence).toMatchObject({ active: true, baseline: { sampled: 1 } });
+  }
+  expect(f.history.mock.calls).toEqual([["main"]]);
+  const listings = f.calls.mock.calls.filter(([name]) => name === "list_ci_runs");
+  expect(listings.flatMap(([, args]) => args.headSha ? [args.headSha] : [])).toEqual(heads);
 });
 
 it("coalesces concurrent baseline reads per repository, expires evidence and evicts failed operations", async () => {
