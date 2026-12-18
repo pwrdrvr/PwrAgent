@@ -257,20 +257,19 @@ export class GithubMcpAccountStatusCache {
     return next;
   }
 
+  /**
+   * Moves whenever an answer is recorded or dropped. A caller that saw the
+   * same version before and after its read knows no newer answer overtook it.
+   */
+  version(connectionId: string): number {
+    return this.generation(connectionId);
+  }
+
   cached(connectionId: string, key: string): GithubMcpAccountCheck | undefined {
     const entry = this.entries.get(connectionId);
     if (!entry || entry.key !== key) return undefined;
     const elapsed = this.now() - entry.at;
     return elapsed >= 0 && elapsed < this.ttlMs ? entry.check : undefined;
-  }
-
-  /**
-   * The last answer recorded for this configuration, however old. Only for
-   * telling whether a re-read changed anything; the row uses `cached`.
-   */
-  lastKnown(connectionId: string, key: string): GithubMcpAccountCheck | undefined {
-    const entry = this.entries.get(connectionId);
-    return entry && entry.key === key ? entry.check : undefined;
   }
 
   async read(
