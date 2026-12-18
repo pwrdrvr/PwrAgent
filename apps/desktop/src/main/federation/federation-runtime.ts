@@ -1985,9 +1985,16 @@ export class DesktopFederationRuntime {
   private migrationFailed = false;
   private carrierStartupFailed = false;
 
-  private nativeThreadManagePeer(peer: string) {
-    return getDesktopSettingsService().readFederationConfig().nativeThreadManagePeers?.includes(peer) === true
-      && this.peerRole(peer) === "full";
+  private nativeManageList?: readonly string[];
+  private nativeManageSet = new Set<string>();
+
+  private nativeManagePeers(config = getDesktopSettingsService().readFederationConfig()) {
+    // The config store replaces domain snapshots when settings change.
+    if (config.nativeThreadManagePeers !== this.nativeManageList) {
+      this.nativeManageList = config.nativeThreadManagePeers;
+      this.nativeManageSet = new Set(this.nativeManageList);
+    }
+    return this.nativeManageSet;
   }
 
   private protocolMode() {
@@ -2026,7 +2033,7 @@ export class DesktopFederationRuntime {
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
     const { gatewayInstanceId: id, gatewayPublicKeyPem: pem } = options;
-    const pin = gatewayPin(id, pem, this.nativeThreadManagePeer(id) ? gatewayOffer | 8n : gatewayOffer);
+    const pin = gatewayPin(id, pem, this.nativeManagePeers().has(id) && this.peerRole(id) === "full" ? gatewayOffer | 8n : gatewayOffer);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
@@ -3597,6 +3604,10 @@ export class DesktopFederationRuntime {
     storedById?: ReadonlyMap<FederationInstanceId, FederationPeerSummary>,
   ): FederationPeerRole {
     const stored = storedById ? storedById.get(peerId) : this.safeGetStoredPeer(peerId);
+    return this.effectivePeerRole(peerId, stored);
+  }
+
+  private effectivePeerRole(peerId: string, stored: FederationPeerSummary | undefined): FederationPeerRole {
     if (stored?.permissionRole === "contained") return "contained";
     if (
       !this.router?.getConnection(peerId)
@@ -4751,8 +4762,7 @@ export class DesktopFederationRuntime {
     };
   }
 
-  receiverPermissions() {
-    const config = getDesktopSettingsService().readFederationConfig();
+  receiverPermissions(config = getDesktopSettingsService().readFederationConfig()) {
     return {
       remoteShells: config.allowRemoteShells !== false,
       portForwarding: config.allowPortForwarding === true,
@@ -6378,7 +6388,9 @@ export class DesktopFederationRuntime {
           () => {
             // Reserve even revoked or invalid local identities against SAS shadowing.
             const pins = new Map<string, ReturnType<typeof gatewayPin> | undefined>();
-            const permissions = this.receiverPermissions();
+            const config = getDesktopSettingsService().readFederationConfig();
+            const permissions = this.receiverPermissions(config);
+            const manage = this.nativeManagePeers(config);
             for (const peer of this.store().listPeerRecords({ includeRevoked: true })) {
               if (!peer.pinnedPublicKeyPem && peer.revokedAt === undefined && peer.status !== "revoked") continue;
               pins.set(peer.id, undefined);
@@ -6386,7 +6398,7 @@ export class DesktopFederationRuntime {
                 || peer.status === "rejected" || peer.status === "disabled" || peer.id === localInstanceId) continue;
               try {
                 pins.set(peer.id, trustedPeerPin(peer.id, peer.pinnedPublicKeyPem, peer.permissionRole,
-                  peer.capabilities, permissions, this.nativeThreadManagePeer(peer.id)));
+                  peer.capabilities, permissions, manage.has(peer.id) && this.effectivePeerRole(peer.id, peer) === "full"));
               } catch {
                 // An unusable legacy key must never fall through to another pin.
               }
@@ -6440,7 +6452,7 @@ export class DesktopFederationRuntime {
                 return advertised.filter(cap => !granted || granted.has(cap));
               },
             },
-            allowThreadManage: peer => this.nativeThreadManagePeer(peer),
+            allowThreadManage: peer => this.nativeManagePeers().has(peer),
             domain: reviewedTodoOwner(localInstanceId, createPwf3ReceiptStore,
               id => getThreadTodoService().get(id), request => localThreadTodoOperations.runAction(request)),
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),

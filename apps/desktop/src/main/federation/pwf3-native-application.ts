@@ -5,7 +5,7 @@ import { NativeSubscriptionClient, type SubscriptionView } from "@pwragent/feder
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
-import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
@@ -67,7 +67,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (session && !session.signal.aborted) return session;
   }
 
-  function access(session: Session, path: readonly string[], target: string) {
+  function access(session: Session, path: readonly string[], target: string, reviewed = false) {
     const from = session.peer;
     const source = path[0];
     const state = sessions.get(session);
@@ -83,8 +83,15 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (!caps) return;
     const onward = target === local ? undefined : next(target);
     if (target !== local && (!onward?.peer || path.includes(onward.peer) || path.length >= 8)) return;
-    const nativeManage = (session.receiveScopes & 8n) && host.allowThreadManage?.(source) ? 8n : 0n;
-    const grants = session.receiveScopes & (host.nativeScopes?.(source, target, caps) ?? (scopes(caps) | nativeManage));
+    let mask = host.nativeScopes?.(source, target, caps) ?? scopes(caps);
+    if (reviewed && host.allowThreadManage) {
+      const manage = Pwf3GrantScope.SCOPE_THREAD_MANAGE;
+      if (!(session.receiveScopes & manage) || (host.nativeScopes && !(mask & manage))
+        || !host.allowThreadManage(from)
+        || (source !== from && !host.allowThreadManage(source))) return;
+      mask |= manage;
+    }
+    const grants = session.receiveScopes & mask;
     return { source, grants, caps, onward, role: transit ? PeerRole.client : session.peerRole };
   }
 
@@ -183,13 +190,14 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           authenticate(link, route, call) {
             const path = route?.path ?? [link.peer!];
             const target = route?.target ?? local;
-            const current = access(link, path, target);
+            const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
+            const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
             const { source, grants, role, onward } = current;
             const required = call.method === "command.receipt" ? grants & (route?.effectiveScopeMask ?? grants)
               : call.operation.requiredGrantScopes;
             authorized = () => {
-              const live = access(link, path, target);
+              const live = access(link, path, target, reviewed);
               return !!live && live.onward === onward && !(required & ~live.grants);
             };
             // Device IDs are key-bound by enrollment. Only a verified transit
