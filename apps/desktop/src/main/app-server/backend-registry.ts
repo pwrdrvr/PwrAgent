@@ -114,6 +114,7 @@ import {
 import {
   findAdvertisedAcpCompactCommand,
   formatAcpCompactCommandPrompt,
+  isAcpCompactPromptBlocks,
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
@@ -18322,6 +18323,8 @@ export class DesktopBackendRegistry {
           input,
           messageOrigin,
           origin,
+          ...(compact && params.backend === "claude" && params.delivery === "now"
+            ? { interruptTurnId: params.expectedTurnId } : {}),
           ...(settings ? {
             executionMode: settings.executionMode,
             collaborationMode: settings.collaborationMode,
@@ -18412,6 +18415,15 @@ export class DesktopBackendRegistry {
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
             text,
+          }).catch((error: unknown) => {
+            // A rejected manual replacement leaves the original turn running
+            // without a monitor transition or terminal to wake deferred steers.
+            if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+              && isAcpCompactPromptBlocks(promptPayload.promptContent,
+                this.acpBackend.getSession(acpBackend, params.threadId)?.availableCommands)) {
+              this.threadTurnQueue.scheduleThreadDrain(params);
+            }
+            throw error;
           });
         },
       ),

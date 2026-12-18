@@ -558,10 +558,11 @@ describe("queued-steer and compaction dispatch races", () => {
     ]);
   }
 
-  it.each(["queued", "composer", "steered compact", "refused compact", "late monitor"] as const)("waits for Antigravity compaction (%s)", async (source) => {
+  it.each(["queued", "composer", "steered compact", "refused compact", "manual rejection", "late monitor"] as const)("waits for Antigravity compaction (%s)", async (source) => {
     const sessions = [sessionFixture(ANTIGRAVITY, { availableCommands: COMPACT_COMMANDS })];
     const startedPrompts: string[] = [];
     const steeredPrompts: string[] = [];
+    const handoff = Promise.withResolvers<void>();
     let compacting = source === "queued" || source === "composer";
     const fixture = createKimiAcpRegistry({
       acpBackendId: ANTIGRAVITY,
@@ -575,6 +576,15 @@ describe("queued-steer and compaction dispatch races", () => {
         return { sessionId: SESSION_ID, turnId: params.turnId ?? `turn-${startedPrompts.length}` };
       }),
       steerSession: vi.fn(async (params: { text: string }) => {
+        if (source === "manual rejection" && params.text === "/compact") {
+          compacting = true;
+          try {
+            await handoff.promise;
+            throw new Error("Replacement refused");
+          } finally {
+            compacting = false;
+          }
+        }
         steeredPrompts.push(params.text);
         return { delivery: "currentTurn" as const };
       }),
@@ -588,6 +598,25 @@ describe("queued-steer and compaction dispatch races", () => {
     const first = await registry.startTurn({
       ...target, input: [{ type: "text", text: compacting ? "/compact" : "Work" }],
     });
+    if (source === "manual rejection") {
+      const manual = registry.steerTurn({
+        ...target, expectedTurnId: first.turnId, requestId: "manual-compact",
+        input: [{ type: "text", text: "/compact" }],
+      });
+      await waitForCondition(() => compacting);
+      try {
+        await expectDeferredComposerSteer(registry, ANTIGRAVITY, first.turnId);
+        expect(steeredPrompts).toEqual([]);
+      } finally {
+        handoff.resolve();
+        await expect(manual).rejects.toThrow("Replacement refused");
+      }
+      // No monitor event or turn terminal follows a manual rejection.
+      await drainQueueTicks();
+      expect(steeredPrompts).toEqual(["Composer follow-up"]);
+      expect(startedPrompts).toEqual(["Work"]);
+      return;
+    }
     if (!compacting) {
       // The monitor can claim the turn while ACP input preparation yields.
       let steering = source !== "late monitor";
@@ -747,7 +776,7 @@ describe("queued-steer and compaction dispatch races", () => {
     expect(steeredPrompts).toEqual([]);
   });
 
-  it.each(["composer", "queued"])("restores one %s steer when Claude starts compacting during input preparation", async (source) => {
+  it.each(["composer", "interrupt", "queued"])("restores one %s steer when Claude starts compacting during input preparation", async (source) => {
     const { registry, claudeBackend } = stubClaudeRegistry();
     const target = { backend: "claude" as const, threadId: SESSION_ID };
     const turnId = "running";
@@ -766,8 +795,11 @@ describe("queued-steer and compaction dispatch races", () => {
       backend: "claude",
       notification: { method: "turn/started", params: { threadId: SESSION_ID, turnId, turn: { id: turnId } } },
     });
-    if (source === "composer") {
-      const request = { ...target, input, expectedTurnId: turnId, requestId: "late" };
+    if (source !== "queued") {
+      const request = {
+        ...target, input, expectedTurnId: turnId, requestId: "late",
+        ...(source === "interrupt" ? { delivery: "now" as const } : {}),
+      };
       const receipt = await registry.steerTurn(request);
       expect(receipt.disposition).toBe("queued");
       expect(await registry.steerTurn(request)).toEqual(receipt);
@@ -787,6 +819,8 @@ describe("queued-steer and compaction dispatch races", () => {
     await drainQueueTicks();
     expect(steer).toHaveBeenCalledTimes(2);
     expect(steer.mock.calls[1][0]).toMatchObject({ input, expectedTurnId: turnId });
+    if (source === "interrupt") expect(steer.mock.calls[1][0]).toHaveProperty("delivery", "now");
+    else expect(steer.mock.calls[1][0]).not.toHaveProperty("delivery", "now");
   });
 
   async function codexSteerFixture() {

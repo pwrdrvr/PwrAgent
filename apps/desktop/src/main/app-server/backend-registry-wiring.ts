@@ -2163,6 +2163,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             expectedTurnId: active.turnId,
             requestId: delivery.id,
             input: delivery.input,
+            ...(delivery.backend === "claude" && delivery.interruptTurnId === active.turnId
+              ? { delivery: "now" as const } : {}),
           }, delivery.messageOrigin);
           return { backend: result.backend, threadId: result.threadId, turnId: result.turnId };
         } catch (error) {

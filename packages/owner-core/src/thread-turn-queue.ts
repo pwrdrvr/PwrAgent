@@ -38,6 +38,8 @@ export type ThreadTurnQueueEntry = {
   turnInputSource?: TurnInputSource;
   messageOrigin?: AppServerThreadMessageOrigin;
   delivery?: "queued-steer";
+  /** Interrupt priority applies only if this same turn resumes after compaction. */
+  interruptTurnId?: string;
   /** An operator edit leaves attribution intact but retires the sender's edit rights. */
   operatorEdited?: true;
   agentMessages?: QueuedAgentMessage[];
@@ -358,7 +360,7 @@ const RECENT_TERMINAL_TURN_LIMIT = 1_000;
 
 function sameAcceptance(left: ThreadTurnQueueEntry, right: ThreadTurnQueueEntry): boolean {
   const fields = [
-    "backend", "threadId", "origin", "turnInputSource", "messageOrigin", "delivery", "input",
+    "backend", "threadId", "origin", "turnInputSource", "messageOrigin", "delivery", "interruptTurnId", "input",
     "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode",
     "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode", "clientUserMessageId",
     "reviewFix", "automationRunId", "automationName",
@@ -430,6 +432,7 @@ export function isSteerableAgentTraffic(origin: AppServerThreadMessageOrigin | u
 /** Whether this queued entry may share a delivery with its neighbors. */
 function isCombinableEntry(entry: ThreadTurnQueueEntry): boolean {
   return entry.delivery === "queued-steer"
+    && entry.interruptTurnId === undefined
     && entry.agentMessages === undefined
     && !entry.restartContinuation
     && !entry.projectHold
