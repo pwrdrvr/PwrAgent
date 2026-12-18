@@ -123,8 +123,9 @@ export const route = refine(row({
 const uploadPurpose = one("threadFile", "turnInput", "filePush", "messagingAttachment");
 const downloadPurpose = one("filePull", "transcriptMedia", "preview");
 const resourceMetadata = { digest, length: u64, name: id, mediaType: text(256, 1) };
+const resourceIdentity = { transferId: id, ...resourceMetadata, owner: peer, lifetime: u64 };
 export const resourceRef = row({
-  transferId: id, ...resourceMetadata, owner: peer, lifetime: u64,
+  ...resourceIdentity,
   purpose: union(uploadPurpose, downloadPurpose),
 });
 export type ResourceRef = Infer<typeof resourceRef>;
@@ -678,6 +679,8 @@ function buildCommands() {
     "handoff.send": manage(threadKey, row({ destination: peer, resources })),
     "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
     "messaging.deliver": deliver(destination, row(message)),
+    "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
+      row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) })),
     "messaging.upload": deliver(destination, ref),
     "factory.step": build(project, factory),
     "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),

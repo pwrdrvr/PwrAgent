@@ -236,6 +236,7 @@ const commandBindings = {
   "handoff.send": ["handoffSend", "thread_handoff"],
   "handoff.import": ["handoffImport", "thread_handoff"],
   "messaging.deliver": ["messagingDeliver", "messaging_route"],
+  "file.push": ["filePush", "file_push"],
   "messaging.upload": ["messagingUpload", "messaging_files"],
   "factory.step": ["factoryStep", "factory_federation_v2"],
   "factory.pr": ["factoryPr", "factory_federation_v2"],
@@ -890,6 +891,8 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     override async dispatch(request: Dispatch, context: OwnerContext) {
       check(options, context, request);
       if (!writes[commandBindings[request.tag][0]]) unsupported();
+      if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
+        || request.typedInput.ref.purpose !== "filePush")) deny();
       if (request.tag === "turn.steer" && request.typedInput.fallback !== "none" && !options.writes?.turnSteer) unsupported();
       if ((request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer")
         && request.typedInput.resources?.length && !options.input && !options.writes?.[commandBindings[request.tag][0]]) unsupported();

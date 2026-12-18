@@ -1,11 +1,14 @@
 import { pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, Hash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { pushFederationFile } from "../federation/federation-file-push";
+import { desktopFilePush } from "../federation/pwf3-desktop-resource-adapter";
+import type { Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { bindApplication } from "../federation/pwf3-application";
 import type { DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
 import {
@@ -31,7 +34,7 @@ async function endpoint(local: string, next: string) {
       publicKeyPem: pem,
     }),
   }, local, originRoot, [], pin => pin)!;
-  const grants = ["turn_input_blobs", "file_pull", "gateway_relay", "messaging_files"];
+  const grants = ["turn_input_blobs", "file_pull", "gateway_relay", "messaging_files", "file_push"];
   const permissions = { filePull: true, filePush: false };
   const revoked = new Set<string>();
   const replay = vi.fn();
@@ -351,4 +354,42 @@ it("rejects empty images before claiming inbox files and accepts empty ordinary 
   const [prompt, attachment] = await resolve(viewer, target.thread, "Review", [inbox, file]);
   expect(prompt).toMatchObject({ text: expect.stringContaining(hash(data).toString("hex")) });
   expect(attachment).toEqual({ type: "file", name: "empty.txt", mimeType: "text/plain", data: "", sizeBytes: 0 });
+});
+
+it.each([1, 3])("delivers one owner-selected file over %i hop(s) and binds the exact receipt", async hops => {
+  const { owner, resources, links } = await topology(hops);
+  const transfers = desktopTransfers(resources, "owner");
+  const viewer = { authenticatedOrigin: "viewer" };
+  const directory = join(realpathSync(owner.originRoot), "downloads");
+  const onCompleted = vi.fn();
+  const deliver = desktopFilePush(owner.app.resources, () => links.at(-1)!.server, { directory: () => directory, onCompleted });
+  const stage = () => transfers.filePush("item.bin", data);
+  await expect(stage()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  owner.permissions.filePush = true;
+  await expect(transfers.filePush("../outside", data)).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+  const ref = await stage();
+  await expect(deliver({ authenticatedOrigin: "other" }, ref)).rejects.toThrow();
+  await expect(deliver(viewer, { ...ref, digest: new Uint8Array(32) })).rejects.toThrow();
+  await expect(deliver(viewer, await transfers.turnInput(target.thread, "a", "text/plain", data))).rejects.toThrow();
+  const claims = await Promise.allSettled([deliver(viewer, ref), deliver(viewer, ref)]);
+  expect(claims.map(c => c.status)).toEqual(["fulfilled", "rejected"]);
+  await expect(deliver(viewer, ref)).rejects.toThrow();
+  expect(onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", {
+    path: join(directory, "item.bin"), sizeBytes: data.length, sha256: hash(data).toString("hex"),
+  });
+  expect(readFileSync(join(directory, "item.bin"))).toEqual(data);
+  const next = await pushFederationFile({
+    peer: "owner", transfers,
+    async command(request) {
+      if (request.tag !== "file.push") throw new Error("wrong command");
+      const result = await deliver(viewer, request.typedInput.ref);
+      return { ...request, outcome: "completed", result } as unknown as Receipt;
+    },
+  }, data, "item.bin");
+  expect(next.path).toBe(join(directory, "item (1).bin"));
+  const revoked = await stage();
+  owner.permissions.filePush = false;
+  await expect(deliver(viewer, revoked)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(readdirSync(directory).sort()).toEqual(["item (1).bin", "item.bin"]);
+  expect(onCompleted).toHaveBeenCalledTimes(2);
 });

@@ -246,6 +246,7 @@ export const commandHandlers: CommandHandlers = {
   "handoff.send": (s, r, c, w) => s.handoffSend(r.target, r.typedInput, c, w),
   "handoff.import": (s, r, c, w) => s.handoffImport(r.target, r.typedInput, c, w),
   "messaging.deliver": (s, r, c, w) => s.messagingDeliver(r.target, r.typedInput, c, w),
+  "file.push": (s, r, c, w) => s.filePush(r.target, r.typedInput, c, w),
   "messaging.upload": (s, r, c, w) => s.messagingUpload(r.target, r.typedInput, c, w),
   "factory.step": (s, r, c, w) => s.factoryStep(r.target, r.typedInput, c, w),
   "factory.pr": (s, r, c, w) => s.factoryPr(r.target, r.typedInput, c, w),

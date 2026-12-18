@@ -70,6 +70,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
     | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
     | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
+  filePush?(caller: Write, ref: Input<"file.push">["ref"]): Promise<Result<"file.push">>;
   files: {
     listSkills(thread: Thread, caller: Read): Promise<AppServerListSkillsResponse>;
     recent(thread: Thread, caller: Read): List<FileEntry>;
@@ -826,6 +827,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     handoffSend: (t, i, c, w) => confirm(d.handoff.send({ ...local(t), ...i }, { ...c, ...w })),
     handoffImport: async (_, i, c, w) => ({ ...completed, result: await d.handoff.import(i, { ...c, ...w }) }),
     messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
+    async filePush(target, { ref }, c, w) {
+      if (target.owner !== ref.owner || ref.purpose !== "filePush" || !(c.grants & 512n) || !d.filePush) return failed;
+      const result = await d.filePush({ ...c, ...w }, ref);
+      if (BigInt(result.sizeBytes) !== ref.length || result.sha256 !== Buffer.from(ref.digest).toString("hex")) reject(E.ERR_CONFLICT);
+      return { ...completed, result };
+    },
     messagingUpload: (t, i, c, w) => confirm(d.messaging.upload({ ...t, ...i }, { ...c, ...w })),
     async factoryStep(t, i, c, w) {
       if (i.projectKey !== t.projectKey) return failed;

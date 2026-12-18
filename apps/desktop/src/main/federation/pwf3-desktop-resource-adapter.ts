@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
@@ -14,6 +14,7 @@ import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-del
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
+import type { FilePushResult } from "@pwragent/federation/federation-file-push";
 import type { ResourceHost, ResourceRpc } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
@@ -153,7 +154,7 @@ export function desktopTransfers(client: Client, owner: string) {
     signal?.throwIfAborted();
     if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
     if ((request.purpose === "threadFile" || request.purpose === "turnInput") && request.target.kind !== "thread") fail();
-    const name = sanitizeTurnAttachmentName(request.name);
+    const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
     const { ref } = await client.prepare(owner, {
       ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
     }, signal);
@@ -194,6 +195,9 @@ export function desktopTransfers(client: Client, owner: string) {
   return {
     upload,
     download,
+    filePush(name: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal);
+    },
     turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal);
     },
@@ -209,6 +213,54 @@ export function desktopTransfers(client: Client, owner: string) {
         purpose: "transcriptMedia", target: { kind: "thread", thread }, selector: { turnId, itemId: reference.transferId },
       }, signal, reference);
     },
+  };
+}
+
+function pushName(name: string) {
+  if (!name || Buffer.byteLength(name) > 180 || /[\\/:<>"|?*\x00-\x1f\x7f]/.test(name)
+    || /^[. ]|[. ]$/.test(name) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)) fail(E.ERR_INVALID_REQUEST);
+  return name;
+}
+
+// Use the same owner settings and receipt sink as the standalone receiver.
+// Never resolve a path supplied by the sender or replace an existing entry.
+export function desktopFilePush(resources: Pick<ResourceRpc, "deliverFilePush">, ingress: Ingress, options: {
+  directory(): string;
+  onCompleted(viewer: string, result: FilePushResult): void;
+}) {
+  return async ({ authenticatedOrigin: viewer }: { authenticatedOrigin: string }, ref: ResourceRef) => {
+    const session = ingress(viewer) ?? fail();
+    const name = pushName(ref.name);
+    const directory = options.directory();
+    if (!path.isAbsolute(directory)) fail(E.ERR_STORAGE_IO);
+    return resources.deliverFilePush(session, viewer, ref, async (bytes, authorize) => {
+      await mkdir(directory, { recursive: true });
+      const root = await realpath(directory);
+      const staging = await mkdtemp(path.join(root, ".pwragent-transfer-"));
+      try {
+        const source = path.join(staging, "data");
+        await writeFile(source, bytes, { flag: "wx", mode: 0o600 });
+        const ext = path.extname(name);
+        const stem = name.slice(0, name.length - ext.length);
+        for (let i = 0; i < 1000; i++) {
+          const destination = path.join(root, i ? `${stem} (${i})${ext}` : name);
+          if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+          authorize();
+          try {
+            await link(source, destination);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+            throw error;
+          }
+          const result = { path: destination, sizeBytes: bytes.length, sha256: Buffer.from(ref.digest).toString("hex") };
+          options.onCompleted(viewer, result);
+          return result;
+        }
+        fail(E.ERR_STORAGE_IO);
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    });
   };
 }
 

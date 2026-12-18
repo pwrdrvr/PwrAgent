@@ -24,7 +24,7 @@ import { remainingBudget, validPath, type Routing } from "./pwf3-stream-relay";
 
 export const resourceMethods = ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"];
 type Target = { kind: "thread"; thread: ThreadKey } | { kind: "project"; projectKey: string } | { kind: "owner"; owner: string };
-type UploadPurpose = "turnInput" | "messagingAttachment";
+type UploadPurpose = "filePush" | "turnInput" | "messagingAttachment";
 type Download = {
   direction: "download";
   purpose: "filePull" | "preview" | "transcriptMedia";
@@ -409,6 +409,7 @@ export class ResourceRpc {
     const owner = this.host.routing!.local;
     const target = request.target;
     if ((target.kind === "owner" && target.owner !== owner)
+      || (request.purpose === "filePush" && target.kind !== "owner")
       || ((request.purpose === "threadFile" || request.purpose === "turnInput") && target.kind !== "thread")) fail();
     const upload = request.direction === "upload";
     const size = upload ? Number(request.length) : maxBytes;
@@ -422,7 +423,7 @@ export class ResourceRpc {
       const source = upload ? undefined : await (this.host.resources?.download?.(request, caller) ?? readSource(request));
       signal.throwIfAborted();
       check();
-      const grant = request.purpose === "turnInput" || request.purpose === "messagingAttachment"
+      const grant = request.purpose === "filePush" || request.purpose === "turnInput" || request.purpose === "messagingAttachment"
         ? this.stageGrant(session, call.operation.requiredGrantScopes) : undefined;
       const bytes = source?.bytes ?? Buffer.alloc(size);
       if (bytes.length > size) fail(E.ERR_ITEM_TOO_LARGE);
@@ -432,7 +433,7 @@ export class ResourceRpc {
       const ref: ResourceRef = {
         owner, transferId: randomUUID(), purpose: request.purpose, lifetime: BigInt(Date.now() + duration),
         digest: upload ? request.digest : prefix.digest(), length: BigInt(bytes.length),
-        name: sanitizeTurnAttachmentName(upload ? request.name : source!.name),
+        name: request.purpose === "filePush" ? request.name : sanitizeTurnAttachmentName(upload ? request.name : source!.name),
         mediaType: upload ? request.mediaType : source!.mediaType,
       };
       wireRef(ref);
@@ -616,8 +617,26 @@ export class ResourceRpc {
     return { entry, bytes };
   }
 
+  // Pin the reservation through disk staging. Only the original authenticated
+  // session may publish it, and no second invocation can enter while it awaits.
+  async deliverFilePush<T>(session: Session, caller: string, ref: ResourceRef,
+    publish: (bytes: Buffer, authorize: () => void) => Promise<T>) {
+    const entry = this.uploadReceipt(session, caller, { kind: "owner", owner: ref.owner }, "filePush", ref);
+    entry.claim = "verifying";
+    try {
+      const { bytes } = this.verifiedUpload(entry);
+      return await publish(bytes, () => {
+        if (!entry.stage || entry.ref.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
+        entry.stage.authorize();
+      });
+    } finally {
+      entry.claim = "claimed";
+      this.discard(entry, "committed");
+    }
+  }
+
   // No await between checking, taking ownership and dropping the reservation.
-  redeemUpload(session: Session, caller: string, target: Target, purpose: UploadPurpose, ref: ResourceRef) {
+  redeemUpload(session: Session, caller: string, target: Target, purpose: Exclude<UploadPurpose, "filePush">, ref: ResourceRef) {
     try {
       const { entry, bytes } = this.verifiedUpload(this.uploadReceipt(session, caller, target, purpose, ref));
       entry.claim = "claimed";

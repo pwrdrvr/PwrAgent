@@ -101,7 +101,7 @@ it("denies every registered operation without its feature or grants", async () =
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
   expect(Object.keys(queries)).toHaveLength(73);
-  expect(Object.keys(commands)).toHaveLength(156);
+  expect(Object.keys(commands)).toHaveLength(157);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };
@@ -655,4 +655,24 @@ it("preserves reviewed to-do start results and prelaunch refusals across receipt
   expect(await dispatchReviewedTodoStart("owner", client, request)).toEqual(result);
   expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: card.id, seenPrompt: "Start" }));
   expect(action).not.toHaveBeenCalled();
+});
+
+it("binds file.push to blob-write admission and replays the completed delivery without a second claim", async () => {
+  const result = { path: "/downloads/item", sizeBytes: 2, sha256: "00".repeat(32) };
+  const filePush = vi.fn(async () => result);
+  const owner = profile()({}, { filePush } as unknown as DesktopPlatformServices);
+  const request: Dispatch = {
+    tag: "file.push", owner: "owner", target: { owner: "owner" }, requestId: "file", createdAtMs: BigInt(Date.now()),
+    payloadHash: new Uint8Array(32), typedInput: { ref: {
+      transferId: "id", owner: "owner", name: "item", mediaType: "text/plain", purpose: "filePush",
+      digest: new Uint8Array(32), lifetime: BigInt(Date.now() + 5000), length: 2n,
+    } },
+  };
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await expect(owner.dispatch(request, { ...context, grants: 8191n ^ 512n })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(filePush).not.toHaveBeenCalled();
+  const first = await owner.dispatch(request, { ...context, grants: 512n });
+  expect(first).toMatchObject({ outcome: "completed", result });
+  expect(await owner.dispatch(request, context)).toEqual(first);
+  expect(filePush).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ authenticatedOrigin: "viewer", grants: 512n }), request.typedInput.ref);
 });
