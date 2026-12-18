@@ -153,17 +153,23 @@ the unlocked-device-only Keychain. Forgetting the computer clears them.
   A future shared forwarding service could route by opaque recipient handles
   without decrypting records. Reusing one ciphertext across devices would
   need separate authenticated key wrapping and membership rotation.
-* `collection.read` lists threads and an invalidation feed triggers refreshes.
-  `thread.readPage` takes ID, backend and optional earlier cursor. Its result
-  fields are messages, older cursor, send permission and current title.
-  Each message carries ID, role, text and an optional origin kind. The owner's
-  private origin details stay local. On this endpoint
-  only, grant 7 includes `thread.reply` and `thread.receipt`. Grant 3 allows
-  reading only. Both new calls take thread ID, backend and request UUID.
-  Replies also carry creation time in milliseconds and text. The returned
-  fields are receipt state, optional outcome, request UUID and optional
-  queue status. There is no
-  client-selected execution mode, routing envelope or generic backend RPC.
+* The phone negotiates NAVIGATION v2 and THREADS_CORE v1. It requests
+  the summary inventory via `collection.read` and the selected transcript
+  via `thread.history`. Both include an owner cursor. A one-shot exact
+  selection loads the title or the selected thread’s review details.
+  The viewer follows that cursor with `events.subscribe` or `thread.subscribe`.
+  The owner has changed-key notifications, so it sends `SUB_RESET` when
+  a view changes and the phone refreshes the bounded snapshot. A paged
+  dashboard keeps its current rows until the operator chooses to refresh.
+* Grant 3 allows reading. With grant 7 the phone can also issue
+  `command.dispatch` and `command.receipt` for a text-only `turn.start` on
+  an authorized local thread. The owner checks the command hash and binds
+  delivery to the approved device key. Lookup keeps the same durable namespace
+  across upgrades. The phone cannot choose an execution mode, submit resources,
+  impersonate another caller or forward through this session.
+* Upgrade the owner and phone together. The shared endpoint uses the saved
+  device pins and Access identity. An older phone requires an app update.
+  There is no protocol downgrade.
 * The listener caps connections at 32, sessions at 16 and concurrent requests
   at eight. Records are bounded at 65,559 bytes and RPC payloads at 256 KiB.
   The phone bounds queues and socket backlog, times out the handshake after

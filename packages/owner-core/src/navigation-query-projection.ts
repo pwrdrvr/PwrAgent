@@ -41,6 +41,7 @@ import {
 } from "@pwragent/shared/stacks/stack-status";
 import {
   buildThreadIdentityKey,
+  isAppServerBackendKind,
   isNavigationThreadRunning,
   isThreadLinkNavigationQuery,
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
@@ -814,6 +815,19 @@ function snapshotRowOwners(index: NavigationQueryIndex): readonly string[] | und
     if (owners.size > 8) return undefined;
   }
   return [...owners].every((id) => id.length <= 120) ? Object.freeze([...owners].sort()) : undefined;
+}
+
+/** Look up membership on this observation only. An evicted projection must
+ * never redirect a point read to a newer snapshot or to a mounted peer. */
+export function findLocalNavigationThread(index: NavigationQueryIndex, backend: string, threadId: string) {
+  if (!isAppServerBackendKind(backend)) return undefined;
+  const positions = snapshots.get(index)?.acceleration.projection?.localPositionByLegacyKey;
+  const matches = (thread: NavigationThreadSummary) =>
+    !thread.federation && thread.source === backend && thread.id === threadId;
+  if (!positions) return index.threads.findLast(matches);
+  const position = positions.get(buildThreadIdentityKey(backend, threadId));
+  const thread = position === undefined ? undefined : index.threads[position];
+  return thread && matches(thread) ? thread : undefined;
 }
 
 /** Identity only: Attention views must not extend an inventory's retention. */

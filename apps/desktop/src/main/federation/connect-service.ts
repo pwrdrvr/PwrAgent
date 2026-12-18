@@ -42,7 +42,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     || record.gateway.audience !== audience || record.gateway.team !== team)) {
     throw new SetupFailure("The Access application changed. Unlink your phones and pair again.");
   }
-  const current = () => getDesktopFederationRuntime().liteGateway(listenPort);
+  const current = () => getDesktopFederationRuntime().connectGateway(listenPort);
   const gateway = current();
   if (!gateway) throw new Error("Gateway unavailable");
   // Join the running listener's lease. A timer waiting for a listener must
@@ -233,7 +233,7 @@ class ManagedConnect {
       replies: {
         ownerId: () => getDesktopFederationRuntime().localFederationInstanceId(),
         get: (scope, lookup) => getDesktopFederationRuntime().getDurableTurnRequest(scope, lookup),
-        submit: (scope, request) => getDesktopFederationRuntime().submitDurableTurnRequest(scope, request),
+        submit: (scope, request, digest) => getDesktopFederationRuntime().submitDurableTurnRequest(scope, request, undefined, digest),
       },
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);

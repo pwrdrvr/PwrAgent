@@ -1798,12 +1798,13 @@ export class DesktopFederationRuntime {
     callerScope: string,
     request: SubmitDurableTurnRequest,
     target?: FederationRemoteTarget,
+    nativePayloadHash?: string,
   ): Promise<DurableTurnReceipt> {
     if (target) {
       this.assertDurableTurnPeer(target);
       return this.remoteBackend(target).submitTurnRequest({ ...request, callerScope });
     }
-    return this.durableTurnRequestService().submit(durableFederationCallerScope(this.ensureLocalInstanceId(), callerScope), request);
+    return this.durableTurnRequestService().submit(durableFederationCallerScope(this.ensureLocalInstanceId(), callerScope), request, nativePayloadHash);
   }
 
   async getDurableTurnRequest(
@@ -2979,7 +2980,7 @@ export class DesktopFederationRuntime {
     }
   }
 
-  liteGateway(listenPort: number) {
+  connectGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
       || getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) return undefined;
     return this.server;

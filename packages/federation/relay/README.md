@@ -34,14 +34,12 @@ and uses native key storage and owner approval.
    handshake. The owner checks the currently authorized key and signs as the
    selected computer. Route hops are refused.
 4. The session grants at most navigation and transcript reads. It uses
-   profiles 1 and 2 at version 1 and RPC cancellation. The viewer uses
-   `navigation.read` for THREAD_LIST, and subscribes to an invalidation feed.
-   List field 17 carries the backend identifier. The opt-in `thread.readPage`
-   extension accepts fields 1 thread ID, 2 backend and optional 3 prior cursor.
-   Result field 1 contains message tuples of ID, role, text and optional origin
-   kind. Field 2 is the optional older cursor. Field 4 carries the current
-   title. The browser has no send grant. The owner checks local membership before and after
-   the read. It requests ten turns in view-only mode and preserves automatic archive.
+   NAVIGATION v2, THREADS_CORE v1 and RPC cancellation. The viewer uses
+   `collection.read` for the summary inventory and `thread.history`
+   for transcript pages. It subscribes from the returned cursor and refreshes
+   on a reset. The browser has no send grant. The owner checks local membership
+   before and after the read. It requests ten turns in view-only mode and
+   preserves automatic archive.
 5. The viewer renews its grant every minute while a computer is open. Grants
    expire within two minutes or at Access assertion expiry, whichever comes first.
    The owner refreshes on upgrade and every 30 seconds with sessions, coalesces

@@ -47,6 +47,7 @@ async function handshake(grantReduced) {
     new AbortController().signal, changed, () => {}, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
+  expect(init.profiles.get(1)).toBe(2);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, init);
   deliver(encodeServerAccept(server.reply));
@@ -64,10 +65,27 @@ async function handshake(grantReduced) {
 async function connect(grantReduced) {
   const { changed, closed, sent, send, tx, rx, take, opening } = await handshake(grantReduced);
   send(message(1, 11, 2, 7));
-  expect(rx.receive(await take())).toEqual(message(3, 2, 1, 1, null));
-  send(frame(3, 3, 1));
   const viewer = await opening;
+  const target = tuple("thread", "codex");
+  const snapshot = tuple(1, 0);
+  const history = viewer.read("thread.history", tuple(target, 10));
+  expect(rx.receive(await take())[7]).toBe(1);
+  const response = message(2, 2, tuple([], undefined, undefined, snapshot));
+  response.writeUInt32BE(1, 8);
+  send(response);
+  await history;
+  expect(rx.receive(await take())).toEqual(message(3, 2, 1, "thread", target, snapshot));
+  expect(rx.receive(await take())[7]).toBe(6);
+  send(message(3, 3, 1, snapshot));
   return { changed, closed, sent, send, tx, rx, take, close() { viewer.close(); tx.zeroize(); rx.zeroize(); } };
+}
+
+function update(index, size = 1) {
+  const items = [];
+  for (let offset = 0; offset < size; offset += 30000) {
+    items.push(tuple("item", "assistant", "a".repeat(Math.min(30000, size - offset)), "local", offset));
+  }
+  return message(3, 1, 1, index, index + 1, [tuple("turn", items)], undefined, 1);
 }
 
 it.each([
@@ -89,7 +107,7 @@ it("returns feed credit in batches across increasing burst sizes", async () => {
   const peer = await connect();
   try {
     for (const count of [4, 8, 16]) {
-      for (let i = 0; i < count; i++) peer.send(frame(3, 1, 1, 8192));
+      for (let i = 0; i < count; i++) peer.send(update(peer.changed.mock.calls.length + i, 8192));
       peer.send(frame(1, 3, 1));
       for (let i = 0; i < count / 4; i++) expect(peer.rx.receive(await peer.take())[7]).toBe(6);
       expect(peer.rx.receive(await peer.take())[7]).toBe(4);
@@ -103,9 +121,10 @@ it("allows successive subsets and closes on regrant", async () => {
   const peer = await connect(scopes => grants.push(scopes));
   try {
     peer.send(frame(1, 10, 7)); // Repeating the current grant is not a reduction.
+    let seq = 0;
     for (const grant of [5, 1, 0, 1]) {
       peer.send(frame(1, 10, grant));
-      peer.send(frame(3, 1, 1));
+      peer.send(update(seq++));
     }
     await vi.waitFor(() => expect(peer.closed).toHaveBeenCalled());
     expect(peer.changed).toHaveBeenCalledTimes(3);
@@ -132,16 +151,16 @@ it("interoperates with Node through hourly updates in both directions", async ()
 it("retains the partial frame across a count-based update", async () => {
   const peer = await connect();
   try {
-    // SESSION_ROLE + subscription ACK + 61 invalidations + first fragment = 64 records.
-    for (const target of [20, 40, 61]) {
+    // SESSION_ROLE + history + subscription ACK + 60 invalidations + first fragment = 64 records.
+    for (const target of [20, 40, 60]) {
       const start = peer.changed.mock.calls.length;
-      for (let i = start; i < target; i++) peer.send(frame(3, 1, 1));
+      for (let i = start; i < target; i++) peer.send(update(i));
       await vi.waitFor(() => expect(peer.changed).toHaveBeenCalledTimes(target), { interval: 1 });
     }
-    const bytes = frame(3, 1, 1, 65520);
+    const bytes = update(60, 65520);
     peer.send(bytes.subarray(0, 65535));
     peer.send(bytes.subarray(65535));
     expect(peer.rx.receive(await peer.take())[7]).toBe(6);
-    expect(peer.changed).toHaveBeenCalledTimes(62);
+    expect(peer.changed).toHaveBeenCalledTimes(61);
   } finally { peer.close(); }
 });
