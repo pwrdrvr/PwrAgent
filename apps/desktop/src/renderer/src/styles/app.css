@@ -33985,6 +33985,13 @@ button.stack-display__thread,
   margin: 0;
 }
 
+/* The line under the Embedding model picker: a dot and what is in use now. */
+.settings-embeddings__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .settings-managed-embeddings__actions > .settings-field__help {
   margin: 0;
   padding: 0 18px 16px;

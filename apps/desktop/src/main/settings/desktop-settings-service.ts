@@ -1,5 +1,4 @@
 import { eligibleEmbeddingKey, embeddingConfigurationId, resolveEmbeddingSettings } from "../embeddings/embedding-config";
-import { managedEmbeddingAvailable } from "../embeddings/managed-embedding-manifest";
 import { randomBytes } from "node:crypto";
 import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import {
@@ -7039,7 +7038,6 @@ export class DesktopSettingsService {
       embeddings,
       embeddingsKeyPresent,
       embeddingsConfigurationId: settings ? embeddingConfigurationId(settings, key, embeddingsKeyPresent) : undefined,
-      embeddingsManagedAvailable: managedEmbeddingAvailable(),
     };
   }
 

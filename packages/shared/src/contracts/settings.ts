@@ -2179,8 +2179,6 @@ export type DesktopSettingsSnapshot = {
     embeddings?: EmbeddingSettings;
     embeddingsKeyPresent?: boolean;
     embeddingsConfigurationId?: string;
-    /** Whether this owner can download and run the managed local embedding model. */
-    embeddingsManagedAvailable?: boolean;
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
       /** Optional; sent as a bearer token to the local decision server. */

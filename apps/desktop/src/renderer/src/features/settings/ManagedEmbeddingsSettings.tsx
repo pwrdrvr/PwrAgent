@@ -1,18 +1,22 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
 import type { ManagedEmbeddingAction, ManagedEmbeddingStatus } from "@pwragent/shared/managed-embeddings";
 import { ProgressStrip, type ProgressStripStep } from "../../components/ProgressStrip";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { SettingsField, SettingsSection } from "./SettingsLayout";
 
-function formatDownloadSize(bytes: number): string {
+export function formatDownloadSize(bytes: number): string {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-type Phase = ManagedEmbeddingStatus["phase"];
+/** The one managed model the picker offers. */
+export const MANAGED_EMBEDDING_LABEL = "BGE Small · On this Mac";
 
-function busy(status: ManagedEmbeddingStatus | undefined) {
+export function managedEmbeddingBusy(status: ManagedEmbeddingStatus | undefined): boolean {
   return status?.phase === "starting" || status?.phase === "downloading"
     || status?.phase === "cancelling" || status?.phase === "activating";
+}
+
+export function managedEmbeddingTotal(status: ManagedEmbeddingStatus): number {
+  return status.model.bytes + status.runtime.bytes;
 }
 
 const LINES = {
@@ -67,49 +71,25 @@ function stripSteps(stage: Stage, downloaded: boolean, enabling: boolean): Progr
     }));
 }
 
-function chipFor(phase: Phase, selected: boolean): { label?: string; kind: "ok" | "err" | "muted" } {
-  switch (phase) {
-    case "ready": return { label: "Ready", kind: "ok" };
-    case "failed": return { label: selected ? "Stopped" : "Setup failed", kind: "err" };
-    case "downloading": return { label: "Setting up", kind: "muted" };
-    case "starting": return { label: "Starting", kind: "muted" };
-    case "activating": return { label: "Switching", kind: "muted" };
-    case "cancelling": return { label: "Cancelling", kind: "muted" };
-    default: return { label: selected ? "Stopped" : undefined, kind: "muted" };
-  }
-}
+export type ManagedEmbeddings = {
+  /** The owner's status, or undefined where it runs no managed model. */
+  status: ManagedEmbeddingStatus | undefined;
+  /** True when the last enable or cancel got no answer. */
+  actionError: boolean;
+  act: (action: ManagedEmbeddingAction) => Promise<void>;
+};
 
 /**
- * Opt-in setup for the managed local embedding model: what it downloads and
- * what is in use now, explicit consent before any download, the shared
- * download strip while it runs, and Ready only once the owner's probe has
- * answered. The saved provider stays in use until then.
+ * The owner's managed model status: polled quickly while it works and slowly
+ * otherwise. Reading status never starts anything; only `act("enable")`
+ * downloads or starts the model.
  */
-export function ManagedEmbeddingsSettings({
-  desktopApi, selected, inUseLabel, locked, lockedReason, onEnabled, onManual,
-}: {
-  desktopApi?: DesktopApi;
-  selected: boolean;
-  /** The saved provider's name, or undefined when embeddings are off. */
-  inUseLabel: string | undefined;
-  locked: boolean;
-  /** Why the setup buttons are unavailable, printed while they are. */
-  lockedReason?: string;
-  onEnabled: () => void;
-  onManual: () => void;
-}) {
-  const request = desktopApi?.managedEmbeddings;
+export function useManagedEmbeddings(request: DesktopApi["managedEmbeddings"] | undefined): ManagedEmbeddings {
   const [status, setStatus] = useState<ManagedEmbeddingStatus>();
-  const [confirming, setConfirming] = useState(false);
   const [actionError, setActionError] = useState(false);
   const pending = useRef(false);
   const revision = useRef(0);
-  const actionsRef = useRef<HTMLDivElement>(null);
-  const lastFocused = useRef<HTMLElement | null>(null);
-  const idBase = useId();
-  const consentId = `${idBase}-consent`;
-  const lockId = `${idBase}-lock`;
-  const active = busy(status);
+  const active = managedEmbeddingBusy(status);
 
   useEffect(() => {
     if (!request) return;
@@ -124,7 +104,7 @@ export function ManagedEmbeddingsSettings({
       } catch {
         if (!cancelled && stamp === revision.current) setStatus(undefined);
       }
-      if (!cancelled && snapshot) timer = setTimeout(() => void refresh(), busy(snapshot) ? 350 : 3_000);
+      if (!cancelled && snapshot) timer = setTimeout(() => void refresh(), managedEmbeddingBusy(snapshot) ? 350 : 3_000);
     }
     void refresh();
     return () => {
@@ -133,9 +113,50 @@ export function ManagedEmbeddingsSettings({
     };
   }, [request, active]);
 
-  useEffect(() => {
-    if (status?.phase === "ready" && status.selected && !selected) onEnabled();
-  }, [onEnabled, selected, status?.phase, status?.selected]);
+  const act = useCallback(async (action: ManagedEmbeddingAction) => {
+    if (!request || pending.current) return;
+    pending.current = true;
+    setActionError(false);
+    const stamp = ++revision.current;
+    try {
+      const updated = await request(action);
+      if (stamp === revision.current) setStatus(updated ?? undefined);
+      if (!updated) setActionError(true);
+    } catch {
+      setActionError(true);
+    } finally {
+      pending.current = false;
+    }
+  }, [request]);
+
+  return { status, actionError, act };
+}
+
+/**
+ * What choosing the managed model leads to, in the one place under the
+ * Embedding model picker: the download consent, then progress with Cancel,
+ * a failure with Try again, and afterwards Ready or Stopped with Start. The
+ * saved provider stays in use until the owner's probe has answered.
+ */
+export function ManagedEmbeddingPanel({
+  managed, inUseLabel, locked, lockedReason, onDismiss,
+}: {
+  managed: ManagedEmbeddings;
+  /** The saved provider's name, or undefined when embeddings are off. */
+  inUseLabel: string | undefined;
+  locked: boolean;
+  /** Why the actions are unavailable, printed while they are. */
+  lockedReason?: string;
+  /** Leaves the consent and returns the picker to the saved choice. */
+  onDismiss: () => void;
+}) {
+  const { status, actionError, act } = managed;
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const lastFocused = useRef<HTMLElement | null>(null);
+  const idBase = useId();
+  const consentId = `${idBase}-consent`;
+  const keepsId = `${idBase}-keeps`;
+  const lockId = `${idBase}-lock`;
 
   // Every phase swaps the buttons under the keyboard. When the focused button
   // leaves or is disabled and focus falls to the page, focus moves to the
@@ -155,6 +176,7 @@ export function ManagedEmbeddingsSettings({
     else if (focused !== container) container.focus();
   });
 
+  if (!status) return null;
   const trackFocus = (event: FocusEvent<HTMLDivElement>) => {
     lastFocused.current = event.target;
   };
@@ -163,51 +185,14 @@ export function ManagedEmbeddingsSettings({
     if (next instanceof Node && !event.currentTarget.contains(next)) lastFocused.current = null;
   };
 
-  async function act(action: ManagedEmbeddingAction) {
-    if (!request || pending.current) return;
-    pending.current = true;
-    setActionError(false);
-    const stamp = ++revision.current;
-    try {
-      const updated = await request(action);
-      if (stamp === revision.current) setStatus(updated ?? undefined);
-      // The consent stays up until the owner answers, so the setup row never
-      // flashes back between the click and the first busy phase.
-      if (updated) setConfirming(false);
-      else setActionError(true);
-    } catch {
-      setActionError(true);
-    } finally {
-      pending.current = false;
-    }
-  }
-
-  if (!status) return null;
-  const total = status.model.bytes + status.runtime.bytes;
+  const total = managedEmbeddingTotal(status);
   const totalText = formatDownloadSize(total);
-  const chip = chipFor(status.phase, status.selected);
   const stage = stageOf(status, total);
   const enabling = !status.selected || status.phase === "activating";
   const failedSelected = status.phase === "failed" && status.selected;
-  const stoppedSelected = status.selected && (status.phase === "idle" || failedSelected);
   const lockDescribed = locked && lockedReason !== undefined;
   const lockProps = lockDescribed ? { "aria-describedby": lockId } : {};
-
-  const inUse = status.selected
-    ? status.phase === "ready"
-      ? { value: "This model", sub: "Answered a test input on this Mac." }
-      : {
-          value: active ? "This model, starting" : "This model, stopped",
-          sub: "Embedding requests fail until it runs again.",
-        }
-    : {
-        value: inUseLabel ?? "Off",
-        sub: active
-          ? `${inUseLabel === undefined ? "Embeddings stay off" : "It stays in use"} until this model answers a test input.`
-            + " Cancel or a failure leaves it as it is."
-          : "Setup switches to this model only after it answers a test input on this Mac.",
-      };
-
+  const keeps = inUseLabel === undefined ? "Embeddings stay off" : `${inUseLabel} stays in use`;
   const percent = stage === "downloading"
     ? Math.min(99, Math.floor((status.downloadedBytes / total) * 100))
     : undefined;
@@ -233,8 +218,7 @@ export function ManagedEmbeddingsSettings({
       <p className="progress-strip__message">
         {status.selected
           ? "Embedding requests fail until the server answers."
-          : `${inUseLabel === undefined ? "Embeddings stay off" : `${inUseLabel} stays in use`} until this finishes.`
-            + " Saving a change below cancels setup."}
+          : `${keeps} until this model answers a test input.`}
       </p>
       {status.phase === "downloading" || status.phase === "starting" ? (
         <div className="settings-inline-actions">
@@ -254,121 +238,88 @@ export function ManagedEmbeddingsSettings({
     >
       <p className="progress-strip__message">
         {failedSelected
-          ? "Embedding requests fail until it runs again."
+          ? `Embedding requests fail until it runs again. Starting downloads only missing files, up to ${totalText}.`
           : `${inUseLabel === undefined ? "Embeddings are still off" : `${inUseLabel} is still in use`}.`
-            + " Files that passed their check are kept."}
+            + ` Files that passed their check are kept; trying again downloads only what is missing, up to ${totalText}.`}
       </p>
       <div className="settings-inline-actions">
         <button className="button button--primary" type="button" disabled={locked} {...lockProps}
           onClick={() => void act("enable")}>
           {failedSelected ? "Start local model" : "Try again"}
         </button>
-        {failedSelected ? (
-          <button className="button button--ghost" type="button" disabled={locked} {...lockProps} onClick={onManual}>
-            Use a manual server
-          </button>
-        ) : null}
       </div>
     </ProgressStrip>
-  ) : confirming ? (
+  ) : !status.selected ? (
     <ProgressStrip
       tone="notice"
       eyebrow={`Download ${totalText} and enable?`}
-      line={"PwrAgent downloads both files once, checks them against pinned hashes, and starts a private server"
-        + " on this Mac. It switches embeddings to this model only after the server answers a test input."
-        + (inUseLabel === undefined ? " Embeddings stay off until then." : ` ${inUseLabel} stays in use until then.`)}
+      line={`${formatDownloadSize(status.model.bytes)} model + ${formatDownloadSize(status.runtime.bytes)} runtime,`
+        + " checked against pinned hashes, then run by a private server on this Mac. No API key or API charges."}
       lineId={consentId}
       reservedLines={[]}
       testId="managed-embeddings-consent"
     >
+      <p className="progress-strip__message" id={keepsId}>
+        {`${keeps} until this model answers a test input.`}
+      </p>
       <div className="settings-inline-actions">
         <button className="button button--primary" type="button" disabled={locked}
-          aria-describedby={lockDescribed ? `${consentId} ${lockId}` : consentId}
+          aria-describedby={[consentId, keepsId, lockDescribed ? lockId : undefined].filter(Boolean).join(" ")}
           onClick={() => void act("enable")}>
           Download and enable
         </button>
-        <button className="button button--ghost" type="button" onClick={() => setConfirming(false)}>Cancel</button>
+        <button className="button button--ghost" type="button" onClick={onDismiss}>Cancel</button>
       </div>
     </ProgressStrip>
-  ) : null;
+  ) : status.phase === "ready" ? (
+    <ProgressStrip
+      tone="ok"
+      eyebrow="Ready"
+      line={`${status.model.name} answered a test input. Text goes only to its private server on this Mac.`}
+      reservedLines={[]}
+      testId="managed-embeddings-ready"
+    />
+  ) : (
+    <ProgressStrip
+      tone="notice"
+      eyebrow="Stopped"
+      line={`Embedding requests fail until it runs again. Starting downloads only missing files, up to ${totalText}.`}
+      reservedLines={[]}
+      testId="managed-embeddings-stopped"
+    >
+      <div className="settings-inline-actions">
+        <button className="button button--primary" type="button" disabled={locked} {...lockProps}
+          onClick={() => void act("enable")}>
+          Start local model
+        </button>
+      </div>
+    </ProgressStrip>
+  );
 
-  const showLock = lockDescribed && !active;
-  const idleActions = !active && !confirming && status.phase !== "failed";
+  const showLock = lockDescribed && !stage && status.phase !== "ready";
 
   return (
-    <SettingsSection
-      title="Managed local model"
-      sectionId="embeddings-managed-local"
-      searchRequires="embeddings-managed"
-      chip={chip.label}
-      chipKind={chip.kind}
-      description="PwrAgent downloads a pinned encoder and runs it on this Mac. Embedding text goes only to its private local server."
+    <div
+      aria-label="Local model setup"
+      className="settings-managed-embeddings__actions"
+      onBlur={releaseFocus}
+      onFocus={trackFocus}
+      ref={actionsRef}
+      role="group"
+      tabIndex={-1}
     >
-      <div className="settings-fields">
-        <SettingsField layout="value" label="Model download"
-          sub={status.model.name + " · Up to " + status.model.context + " tokens per input"}
-          control={<span>{formatDownloadSize(status.model.bytes)}</span>}
-        />
-        <SettingsField layout="value" label="Runtime download" sub={status.runtime.name + " for Apple Silicon"}
-          control={<span>{formatDownloadSize(status.runtime.bytes)}</span>}
-        />
-        <SettingsField layout="value" label="Total download" sub="Checked against pinned hashes before it runs."
-          control={<span>{totalText}</span>}
-        />
-        <SettingsField layout="value" label="In use now" sub={inUse.sub} control={<span>{inUse.value}</span>} />
-      </div>
-      <div
-        aria-label="Local model setup"
-        className="settings-managed-embeddings__actions"
-        onBlur={releaseFocus}
-        onFocus={trackFocus}
-        ref={actionsRef}
-        role="group"
-        tabIndex={-1}
-      >
-        {strip || showLock || actionError ? (
-          <div className="settings-managed-embeddings__strip">
-            {strip}
-            {actionError ? (
-              <p className="settings-row__error" role="alert">Local setup is unavailable. Try again.</p>
-            ) : null}
-            {showLock ? (
-              <p className="settings-lock" id={lockId}>
-                <span aria-hidden="true" className="settings-lock__mark">Locked</span>
-                <span>{lockedReason}</span>
-              </p>
-            ) : null}
-          </div>
+      <div className="settings-managed-embeddings__strip">
+        {strip}
+        {actionError ? (
+          <p className="settings-row__error" role="alert">Local setup is unavailable. Try again.</p>
         ) : null}
-        {idleActions ? (
-          <div className="settings-button-row">
-            {stoppedSelected ? (
-              <button className="button button--primary" type="button" disabled={locked} {...lockProps}
-                onClick={() => void act("enable")}>
-                Start local model
-              </button>
-            ) : !status.selected ? (
-              <button className="button button--primary" type="button" disabled={locked} {...lockProps}
-                onClick={() => setConfirming(true)}>
-                Set up local embeddings
-              </button>
-            ) : null}
-            {status.selected ? (
-              <button className="button button--ghost" type="button" disabled={locked} {...lockProps} onClick={onManual}>
-                Use a manual server
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-        {idleActions && status.selected ? (
-          <p className="settings-field__help">
-            {stoppedSelected
-              ? `Starts the saved local model. It downloads only files that are missing, up to ${totalText}.`
-              : "Switches the Provider below to Local with your own server address. Nothing changes until you save."
-                + " The hosted providers are under Provider too."}
+        {showLock ? (
+          <p className="settings-lock" id={lockId}>
+            <span aria-hidden="true" className="settings-lock__mark">Locked</span>
+            <span>{lockedReason}</span>
           </p>
         ) : null}
       </div>
-    </SettingsSection>
+    </div>
   );
 }

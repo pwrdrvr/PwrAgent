@@ -12,7 +12,6 @@ export type SettingsSearchRequirement =
   | "embeddings-endpoint"
   | "embeddings-key"
   | "embeddings-local"
-  | "embeddings-managed"
   | "embeddings-provider"
   | "linear-connection";
 
