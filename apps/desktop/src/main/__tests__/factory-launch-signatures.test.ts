@@ -45,6 +45,7 @@ it("uses the trusted delivery ref and holds on unsigned commits or candidate-sup
     const projectKey = "directory:" + cwd;
     const thread: NavigationThreadSummary = {
       id: "work", source: "codex", projectKey, title: "Fixture", titleSource: "explicit", threadStatus: "idle", updatedAt: 1,
+      inbox: { inInbox: false },
       linkedDirectories: [{ id: "dir", path: cwd, worktreePath: cwd, gitBranch: "feature", label: "Fixture", kind: "worktree" }],
       gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0, baseBranch: "other",
         baseTipCommit: headOid, baseAheadCommitCount: 0, baseBehindCommitCount: 0 },
