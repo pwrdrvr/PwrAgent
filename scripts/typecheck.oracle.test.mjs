@@ -3,11 +3,13 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpat
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { afterEach, expect, it } from "vitest";
 
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const directories = [];
 const env = { ...process.env, GOMAXPROCS: "2" };
+const splitTests = ["backends", "integrations", "threads", "other", "tools"].map((name) => `tests-${name}`);
 
 function put(root, path, value) {
   const filename = join(root, path);
@@ -30,7 +32,7 @@ function fixture({ nativeCompiler = true } = {}) {
   put(root, "package.json", {});
   put(root, "apps/desktop/package.json", {});
   put(root, "apps/desktop/empty.ts", "export {};\n");
-  for (const name of ["production", "tests", "renderer"]) {
+  for (const name of ["production", "tests", ...splitTests, "renderer"]) {
     put(root, `apps/desktop/tsconfig.${name}.json`, {
       files: ["empty.ts"], compilerOptions: { noEmit: true, types: [] },
     });
@@ -120,6 +122,23 @@ it.each(["--watch", "-w", "--WATCH"])("desktop %s selects the same files as the 
   expect(JSON.parse(wrapped.stdout).files).toEqual(JSON.parse(oracle.stdout).files);
 });
 
+it("partitions every desktop test root once apart from shared declarations and setup", () => {
+  function project(name) {
+    const config = join(repository, `apps/desktop/tsconfig.${name}.json`);
+    const parsed = ts.getParsedCommandLineOfConfigFile(config, {}, ts.sys);
+    expect(parsed.errors).toEqual([]);
+    return parsed;
+  }
+  const full = project("tests");
+  const parts = splitTests.map(project);
+  const roots = parts.flatMap((part) => part.fileNames);
+  const unique = new Set(roots);
+  expect(full.fileNames.filter((file) => !unique.has(file))).toEqual([]);
+  const tests = roots.filter((file) => !file.endsWith(".d.ts") && !file.includes("/src/test-setup/"));
+  expect(new Set(tests).size).toBe(tests.length);
+  expect(new Set([full, ...parts].map((part) => part.options.tsBuildInfoFile)).size).toBe(parts.length + 1);
+});
+
 it.each([
   { gib: 16, checkers: "2", limit: "4608MiB", override: false },
   { gib: 32, checkers: "4", limit: null, override: false },
@@ -146,11 +165,12 @@ it.each([
   const flags = override ? ["--checkers", "1"] : [];
   const build = run(root, ...args, "--dry", ...flags);
   expect(build.status, build.stderr).toBe(0);
-  const ordinaryStage = { checkers: override ? "1" : "4", limit: override ? "3GiB" : null };
+  const stage = { checkers, limit: !override && gib < 32 ? "3584MiB" : limit };
+  const tests = gib < 32 ? splitTests : ["tests"];
   expect(build.stdout.trim().split("\n").map((line) => JSON.parse(line))).toEqual([
-    { config: "tsconfig.typecheck.json", ...ordinaryStage },
-    { config: "apps/desktop/tsconfig.tests.json", checkers, limit },
-    { config: "apps/desktop/tsconfig.renderer.json", ...ordinaryStage },
+    { config: "tsconfig.typecheck.json", ...stage },
+    ...tests.map((name) => ({ config: `apps/desktop/tsconfig.${name}.json`, ...stage })),
+    { config: "apps/desktop/tsconfig.renderer.json", ...stage },
   ]);
 
   const watch = run(root, ...args, "--desktop", "--watch", ...flags);

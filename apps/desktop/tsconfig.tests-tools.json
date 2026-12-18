@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.tests.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
+    "tsBuildInfoFile": "node_modules/.cache/pwragent-typecheck/tests-tools.tsbuildinfo"
+  },
+  "include": [
+    "playwright.config.ts",
+    "e2e/**/*.ts",
+    "renderer-layout/**/*.ts",
+    "renderer-layout/**/*.tsx",
+    "scripts/**/*.ts",
+    "src/**/*.d.ts",
+    "src/main/shell/ipc/clipboard.ts",
+    "src/main/shell/ipc/integrated-terminal.ts",
+    "src/main/shell/testing/replay-runtime.ts"
+  ]
+}

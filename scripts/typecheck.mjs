@@ -29,26 +29,23 @@ const localBudget = resolveLocalCpuBudget({ cwd: repositoryRoot });
 const budgetLimit = localBudget ? Math.min(4, localBudget.units) : 4;
 const compilerEnv = { ...process.env, GOMAXPROCS: process.env.GOMAXPROCS ?? String(budgetLimit) };
 const lowMemory = totalmem() < 32 * 1024 ** 3;
-const defaultCheckers = String(budgetLimit);
 const desktopCheckers = String(Math.min(lowMemory ? 2 : 4, budgetLimit));
-const desktopTestEnv = lowMemory
-  ? { ...compilerEnv, GOMEMLIMIT: compilerEnv.GOMEMLIMIT ?? "4608MiB" }
+const desktopEnv = lowMemory
+  ? { ...compilerEnv, GOMEMLIMIT: compilerEnv.GOMEMLIMIT ?? (desktopWatch ? "4608MiB" : "3584MiB") }
   : compilerEnv;
 let projects;
 if (scope === "--package") {
-  projects = [{ config: "tsconfig.json", checkers: defaultCheckers, env: compilerEnv }];
+  projects = [{ config: "tsconfig.json", checkers: String(budgetLimit), env: compilerEnv }];
 } else if (desktopWatch) {
-  projects = [{ config: "apps/desktop/tsconfig.json", checkers: desktopCheckers, env: desktopTestEnv }];
+  projects = [{ config: "apps/desktop/tsconfig.json", checkers: desktopCheckers, env: desktopEnv }];
 } else {
+  const splitTests = ["tests-backends", "tests-integrations", "tests-threads", "tests-other", "tests-tools"];
+  const tests = enabledOption("--clean") ? ["tests", ...splitTests] : lowMemory ? splitTests : ["tests"];
   projects = [
-    {
-      config: scope === "--desktop" ? "apps/desktop/tsconfig.production.json" : "tsconfig.typecheck.json",
-      checkers: defaultCheckers,
-      env: compilerEnv,
-    },
-    { config: "apps/desktop/tsconfig.tests.json", checkers: desktopCheckers, env: desktopTestEnv },
-    { config: "apps/desktop/tsconfig.renderer.json", checkers: defaultCheckers, env: compilerEnv },
-  ];
+    scope === "--desktop" ? "apps/desktop/tsconfig.production.json" : "tsconfig.typecheck.json",
+    ...tests.map((name) => `apps/desktop/tsconfig.${name}.json`),
+    "apps/desktop/tsconfig.renderer.json",
+  ].map((config) => ({ config, checkers: desktopCheckers, env: desktopEnv }));
 }
 
 const cwd = scope === "--package" ? process.cwd() : repositoryRoot;
