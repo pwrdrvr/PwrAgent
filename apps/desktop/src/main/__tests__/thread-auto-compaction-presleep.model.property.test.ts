@@ -94,24 +94,16 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
   let tierCalls = 0;
   const startCalls: { at: number; reason?: string }[] = [];
 
-  const rules = (): readonly DesktopAutoCompactionRule[] => {
-    if (backend === "claude") {
-      return [{
-        provider: "claude",
-        model: "*",
-        enabled: ruleEnabled,
-        idleBeforeCacheExpiry: true,
-        idleMinTokens: 150_000,
-      }];
-    }
-    return ruleEnabled
-      ? []
-      : [{
-          provider: backend,
-          model: backend === "codex" ? "gpt-6*" : "gemini-*",
-          enabled: false,
-        }];
-  };
+  // These scenarios exercise the two independent proactive opt-ins.
+  const rules = (): readonly DesktopAutoCompactionRule[] => [{
+    provider: backend,
+    model: backend === "codex" ? "gpt-6*" : backend === "claude" ? "*" : "gemini-*",
+    enabled: ruleEnabled,
+    contextWindowTokens: backend === "codex" ? 250_000 : backend === "claude" ? 200_000 : 512_000,
+    preSleepMinTokens: 150_000,
+    idleBeforeCacheExpiry: backend !== "codex",
+    idleMinTokens: 150_000,
+  }];
 
   const makeMonitor = () => new ThreadAutoCompactionMonitor({
     onEvent: (cb) => {
@@ -185,7 +177,7 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
   try {
     let sawThresholdExceed = false;
     const thresholdTrigger = backend === "codex"
-      ? 217_600
+      ? 200_000
       : backend === "claude"
         ? 160_000
         : 409_600;
