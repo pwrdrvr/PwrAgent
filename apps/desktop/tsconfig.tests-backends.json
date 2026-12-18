@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.tests.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
+    "tsBuildInfoFile": "node_modules/.cache/pwragent-typecheck/tests-backends.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.d.ts",
+    "src/test-setup/**/*",
+    "src/main/__tests__/acp-*.ts",
+    "src/main/__tests__/antigravity-*.ts",
+    "src/main/__tests__/app-server-*.ts",
+    "src/main/__tests__/backend-*.ts",
+    "src/main/__tests__/claude-*.ts",
+    "src/main/__tests__/codex-*.ts",
+    "src/main/__tests__/grok-*.ts",
+    "src/main/__tests__/mcp-*.ts",
+    "src/main/__tests__/opencode-*.ts",
+    "src/main/__tests__/provider-*.ts",
+    "src/main/__tests__/subagent-*.ts",
+    "src/main/__tests__/token-*.ts"
+  ]
+}

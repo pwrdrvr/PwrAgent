@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.tests.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
+    "tsBuildInfoFile": "node_modules/.cache/pwragent-typecheck/tests-threads.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.d.ts",
+    "src/test-setup/**/*",
+    "src/main/__tests__/agent-*.ts",
+    "src/main/__tests__/archive-*.ts",
+    "src/main/__tests__/attention-*.ts",
+    "src/main/__tests__/automation-*.ts",
+    "src/main/__tests__/git-*.ts",
+    "src/main/__tests__/navigation-*.ts",
+    "src/main/__tests__/overlay-*.ts",
+    "src/main/__tests__/pr-*.ts",
+    "src/main/__tests__/pull-request-*.ts",
+    "src/main/__tests__/queue-*.ts",
+    "src/main/__tests__/research-*.ts",
+    "src/main/__tests__/resource-*.ts",
+    "src/main/__tests__/startup-*.ts",
+    "src/main/__tests__/thread-*.ts",
+    "src/main/__tests__/workspace-*.ts",
+    "src/main/__tests__/worktree-*.ts"
+  ]
+}
