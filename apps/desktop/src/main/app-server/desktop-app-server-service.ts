@@ -59,7 +59,7 @@ import type {
   PublishReviewArtifactResponse,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
-import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr } from "../factory-launch-ingress";
+import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
@@ -9161,6 +9161,12 @@ class DesktopAppServerService {
     return new ForgePrToolService({
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
       clients: { github: this.githubPrToolClient, gitlab: this.gitlabPrToolClient },
+      prepareCreate: context ? (repository, head) => prepareFactoryLaunchCreate(
+        () => getExistingDesktopConfigStore()?.read("factory"),
+        { repository, head, backend: context.backend, threadId: context.threadId },
+        (project) => this.resolveCanonicalRepositoryKeyForProject(project),
+        (projects) => this.readLocalOnlyFactoryItems(projects),
+      ) : undefined,
       defaultMergeMethod: () => getDesktopSettingsService().resolveDefaultMergeMethod(),
       assertCanMerge: (repository, number) => {
         const marker = repository.provider === "gitlab" ? "-/merge_requests" : "pull";

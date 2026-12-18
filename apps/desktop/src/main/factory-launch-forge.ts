@@ -3,6 +3,7 @@ import type { FactoryLaunchTarget } from "./factory-launch-git";
 import type { ThreadGitRunner } from "./app-server/thread-git-actions";
 import type { ForgeCiClient } from "./pr-status/forge-ci-client";
 import { createGithubPullRequest } from "./pr-status/github-pr-tool-client";
+import { ForgeReadError } from "./pr-status/forge-tool-contract";
 
 type Request = ForgeCiClient["requestGithub"];
 type Ref = { ref?: string; sha?: string; repo?: { full_name?: string } };
@@ -26,7 +27,7 @@ function confirmedPull(target: FactoryLaunchTarget, pull: Pull) {
   return { prUrl: url, prNumber: pull.number, prTitle: pull.title };
 }
 
-export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request) {
+export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request, closed?: Set<number>) {
   const head = encodeURIComponent(`${target.origin.owner}:${target.branch}`);
   const rows = await request({ ...target.origin, provider: "github" }, {
     path: `${route(target)}?state=all&head=${head}&per_page=100`,
@@ -34,7 +35,14 @@ export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request
   if (!Array.isArray(rows) || rows.length >= 100) throw new Error("Could not confirm PR history for this branch.");
   let found;
   for (const row of rows as Pull[]) {
-    if (row?.state === "closed" && row.head?.ref === target.branch && row.head.sha && row.head.sha !== target.headOid) continue;
+    if (row?.state === "closed" && row.head?.ref === target.branch && row.head.sha && row.head.sha !== target.headOid) {
+      const repo = `${target.origin.owner}/${target.origin.repo}`.toLowerCase();
+      if (row.number && Number.isSafeInteger(row.number) && row.number > 0
+        && row.head.repo?.full_name?.toLowerCase() === repo && row.base?.repo?.full_name?.toLowerCase() === repo) {
+        closed?.add(row.number);
+      }
+      continue;
+    }
     if (found) throw new Error("Several PRs match this branch. Reconcile them in Factory.");
     found = confirmedPull(target, row);
   }
@@ -48,7 +56,15 @@ export async function createFactoryLaunchPull(
   prepareDispatch: () => Promise<void>,
 ) {
   const created = await createGithubPullRequest(request, { ...target.origin, provider: "github" },
-    { ...description, head: target.branch, base: target.baseBranch, draft: false }, { prepareDispatch });
+    { ...description, head: target.branch, base: target.baseBranch, draft: false }, {
+      prepareDispatch: async () => {
+        try {
+          await prepareDispatch();
+        } catch (error) {
+          throw new ForgeReadError("cancelled", error instanceof Error ? error.message : "PR Late authorization changed.");
+        }
+      },
+    });
   return confirmedPull(target, created as Pull);
 }
 

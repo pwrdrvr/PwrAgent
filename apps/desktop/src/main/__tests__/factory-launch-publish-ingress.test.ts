@@ -5,6 +5,7 @@ import {
   resetAppServerServiceForTests,
 } from "../app-server/desktop-app-server-service";
 import * as settings from "../settings/desktop-settings-singleton";
+import { prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -37,7 +38,7 @@ function owner(mode: "live" | "observe", workflowId = "pr-late", excluded = fals
     readLocalOnlyFactoryItems: async () => [item],
     resolveCanonicalRepositoryKeyForProject: async () => "github.com/sample/project",
     forgePrToolScope: async () => ({ branch: "topic", directories: [item.worktreePath] }),
-    forgePrToolService: () => ({ execute, prepare, resolveRepository: () => repository }),
+    forgePrToolService: () => ({ execute, prepare, resolveRepository: (args: { repository: typeof repository }) => args.repository }),
   });
   return { execute, prepare, resolveProject };
 }
@@ -65,6 +66,31 @@ it("preserves ordinary create_pull_request for a project in observation mode", a
   const { execute } = owner("observe");
   await appServerService.runForgePrToolForAgent("create_pull_request", { repository, head: "topic" }, context);
   expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("qualifies a fork's branch by the source project, independent of destination", async () => {
+  const { execute } = owner("live");
+  const action = (destination: string, head: string) => appServerService.runForgePrToolForAgent(
+    "create_pull_request", { repository: { ...repository, owner: destination }, head }, { ...context, threadId: "other" });
+  await action("sample", "unrelated:topic");
+  await expect(action("upstream", "sample:topic")).rejects.toThrow("PR Late");
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("cancels a previously allowed PR at dispatch when PR Late has since been enabled", async () => {
+  let mode: "live" | "observe" = "observe";
+  const guard = await prepareFactoryLaunchCreate(() => ({
+    tracking: { [projectKey]: true },
+    workflowLibrary: { snippets: [], workflows: [], assignments: { [projectKey]: {
+      workflowId: "pr-late",
+      automation: {
+        mode, paused: false, excludedThreadRefs: [], repairAuthority: "ask", mergeAuthority: "observe", spendUsd: 0, models: {},
+      },
+    } } },
+  }), { ...context, repository, head: "topic" }, async () => "github.com/sample/project", async () => []);
+  expect(guard).not.toThrow();
+  mode = "live";
+  expect(guard).toThrow("enrollment changed");
 });
 
 it.each([

@@ -456,6 +456,19 @@ describe("GitHub attachments", () => {
     await expect(validateForgeAttachments([{ path: image }], { ...options, privateRoots: [root] })).rejects.toMatchObject({ code: "forbidden" });
   });
 
+  it.each([false, true])("rechecks enrollment inside final GitHub admission with attachments=%s", async (upload) => {
+    const runGh = vi.fn<GhRunner>(async () => ({ stdout: "https://github.com/fixture/project/pull/44\n", stderr: "", exitCode: 0 }));
+    const { client, calls } = harness(() => json(pull(44)), runGh);
+    const scope = ctx({ directories: [root] });
+    const prepareCreate = async () => () => { throw new ForgeReadError("cancelled", "PR Late was enabled"); };
+    await expect(client.execute("create_pull_request", {
+      title: "Test", base: "main",
+      attachments: upload ? [{ path: path.join(root, "shots", "after.png") }] : undefined,
+    }, { ...scope, prepareCreate })).rejects.toMatchObject({ code: "cancelled" });
+    expect(runGh).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+
   it("uploads through gh with a body file and reads the new pull request back", async () => {
     const image = path.join(root, "shots", "after.png");
     let bodyText = "";

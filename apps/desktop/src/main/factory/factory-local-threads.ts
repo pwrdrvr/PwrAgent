@@ -56,6 +56,7 @@ import { isAcceptableBranchName } from "../app-server/thread-git-action-rules";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
 import { localDeliveryGit, readLocalDeliveryGitSummary } from "./factory-local-delivery";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
+import { ForgeReadError } from "../pr-status/forge-tool-contract";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
 
 const SKILL_SCAN_TIMEOUT_MS = 3_000;
@@ -1115,6 +1116,13 @@ export async function openFactoryLocalPullRequest(
     {
       method: "POST",
       path: `repos/${encodeURIComponent(origin.owner)}/${encodeURIComponent(origin.repo)}/pulls`,
+      beforeDispatch: () => {
+        try {
+          ports.beforePublish?.();
+        } catch (error) {
+          throw new ForgeReadError("cancelled", error instanceof Error ? error.message : "Factory enrollment changed.");
+        }
+      },
       body: {
         title: prTitle,
         head: branch,

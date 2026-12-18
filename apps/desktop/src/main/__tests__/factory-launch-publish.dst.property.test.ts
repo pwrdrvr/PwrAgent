@@ -2,6 +2,9 @@ import fc from "fast-check";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
 import { createFactoryLaunchPublisher } from "../factory-launch-publish";
+import { readFactoryLaunchRemote } from "../factory-launch-git";
+import { createFactoryLaunchPull } from "../factory-launch-forge";
+import { origin } from "./helpers/factory-publish-fixture";
 import { factoryLaunchDescription } from "../factory-launch-forge";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { checkpoint, recordingForge } from "./helpers/factory-publish-fixture";
@@ -9,6 +12,14 @@ import { checkpoint, recordingForge } from "./helpers/factory-publish-fixture";
 // Keep the same exclusive-create semantics and schedule every owner-facing await.
 // Named Git regressions exercise the real filesystem, signed work and remote.
 const files = vi.hoisted(() => new Map<string, string>());
+vi.mock("proper-lockfile", () => ({
+  lock: async (path: string) => {
+    const key = path + ".lock";
+    if (files.has(key)) throw Object.assign(new Error("busy"), { code: "ELOCKED" });
+    files.set(key, "held");
+    return async () => { files.delete(key); };
+  },
+}));
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   return {
@@ -29,8 +40,7 @@ vi.mock("node:fs/promises", async (original) => {
 
 beforeEach(() => files.clear());
 
-function simulation(schedule = async (_label: string) => {}) {
-  const input = checkpoint();
+function simulation(schedule = async (_label: string) => {}, input = checkpoint()) {
   const { state, ports } = recordingForge(input, "/profile");
   const model = { remote: "", base: input.baseOid, pushes: 0, starts: 0, revoked: false, dirty: false };
   const git: ThreadGitRunner = async (_, args) => {
@@ -115,6 +125,66 @@ it("an ambiguous response and missing PR never authorize a second POST", async (
   expect(await publisher().advance({ ...input, resume: true })).toMatchObject({ status: "blocked" });
   expect(state.posts).toHaveLength(1);
   expect(state.publications).toHaveLength(0);
+});
+
+it("two simultaneous recoveries of one acknowledged claim deliver one handoff", async () => {
+  const { publisher, input, state } = simulation();
+  state.afterPost = async () => { throw new Error("response lost"); };
+  expect((await publisher().advance(input)).status).toBe("running");
+  const resume = () => publisher().advance({ ...input, resume: true });
+  const results = await Promise.all([resume(), resume()]);
+  expect(state.attachments).toHaveLength(1);
+  expect(state.publications).toHaveLength(1);
+  expect(results.some((result) => result.status === "completed")).toBe(true);
+  expect(results.some((result) => result.status === "blocked")).toBe(false);
+});
+
+it("resumes an interrupted handoff after attachment without repeating that write", async () => {
+  const { publisher, ports, state, input } = simulation();
+  const observe = ports.observePublication;
+  ports.observePublication = async () => { throw new Error("owner stopped"); };
+  expect((await publisher().advance(input)).status).toBe("running");
+  ports.observePublication = observe;
+  expect((await publisher().advance({ ...input, resume: true })).status).toBe("completed");
+  expect(state.attachments).toHaveLength(1);
+  expect(state.publications).toHaveLength(1);
+  expect(state.posts).toHaveLength(1);
+});
+
+it("retires a delivered attempt only after its own PR closes on a previous commit", async () => {
+  const first = simulation();
+  expect((await first.publisher().advance(first.input)).status).toBe("completed");
+  const next = simulation(undefined, checkpoint("/project", "c".repeat(40)));
+  next.input.claimId = "another";
+  next.state.pull.number = 8;
+  next.state.pull.html_url = "https://github.com/test/demo/pull/8";
+  next.state.rows.push({ ...first.state.pull, state: "closed", number: 20 });
+  expect((await next.publisher().advance(next.input)).status).toBe("blocked");
+  next.state.rows.push({ ...first.state.pull, state: "closed" });
+  expect((await next.publisher().advance(next.input)).status).toBe("completed");
+  expect(next.state.posts).toHaveLength(1);
+});
+
+it("maps a local dispatch denial to cancellation before it can trip the host cooldown", async () => {
+  const { ports, input } = simulation();
+  await expect(createFactoryLaunchPull({ ...input, origin, remote: "delivery" }, ports.requestGithub,
+    { title: "Test", body: "" }, async () => { throw new Error("lease changed"); }))
+    .rejects.toMatchObject({ code: "cancelled", message: "lease changed" });
+});
+
+it("resolves both SSH aliases and rejects an alias that redirects only pushes", async () => {
+  const input = checkpoint();
+  const target = { ...input, origin, remote: "delivery",
+    resolveSsh: async (host: string) => host === "other" ? "different.example" : "github.com" };
+  let push = "work";
+  const git: ThreadGitRunner = async (_, args) => {
+    if (args[0] === "remote") return (args.includes("--push") ? push : "fetch") + ":test/demo.git";
+    if (args[0] === "ls-remote") return input.baseOid + "\trefs/heads/main";
+    return "# branch.oid " + input.headOid + "\n# branch.head topic";
+  };
+  await expect(readFactoryLaunchRemote(target, git)).resolves.toBeNull();
+  push = "other";
+  await expect(readFactoryLaunchRemote(target, git)).rejects.toThrow("destination");
 });
 
 it("fills the repository template only when the required evidence can be supplied", async () => {

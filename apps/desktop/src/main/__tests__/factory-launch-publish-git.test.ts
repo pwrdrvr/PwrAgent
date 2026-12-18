@@ -4,6 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
+import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import { initializeDesktopBackendRegistry, disposeDesktopBackendRegistry } from "../app-server/backend-registry";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { ThreadInspectionTools } from "../app-server/thread-inspection-tools";
+import { CodexAppServerClient } from "../codex-app-server/desktop-client";
+import { setDesktopOverlayStoreForTests, resetDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
+import * as appState from "../state/app-state";
 import { createFactoryLaunchPublisher } from "../factory-launch-publish";
 import { pushFactoryLaunchHead, readFactoryLaunchRemote, refreshFactoryLaunchBase } from "../factory-launch-git";
 import { checkpoint, origin, recordingForge, url } from "./helpers/factory-publish-fixture";
@@ -69,21 +76,27 @@ it("publishes a signed branch once, recovering lost push and create responses fr
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("publish-");
   const db = StateDb.open(dbPath);
-  onTestFinished(() => {
+  const store = new SqliteOverlayStore(db);
+  vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+    codexClient: new CodexAppServerClient({ directoryResolver: async () => [] }),
+    overlayStore: store, messagingStore: null, useMachineAcpDiscovery: false, useMachineClaudeDiscovery: false,
+  }));
+  vi.spyOn(ThreadInspectionTools.prototype, "readThreadInspectionSummaryForMutation").mockResolvedValue({
+    threadId: input.threadId, backend: input.backend, title: "Controlled coding thread", linkedDirectories: [],
+  });
+  onTestFinished(async () => {
+    await appServerService.close();
+    await disposeDesktopBackendRegistry();
+    resetDesktopOverlayStoreForTests();
+    vi.restoreAllMocks();
     db.close();
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
   });
-  const store = new SqliteOverlayStore(db);
-  ports.attach = async ({ backend, threadId }, prUrl) => {
-    state.attachments.push(prUrl);
-    await store.addThreadPullRequestReference({
-      backend, threadId, pr: {
-        provider: "github.com", org: "test", repo: "demo", number: 7, url: prUrl,
-        state: "pending", checkState: "pending", lifecycleState: "open", reviewState: "ready_for_review", mergeState: "unknown",
-      },
-    });
-  };
+  ports.attach = appServerService.factoryLaunchPublicationPorts().attach;
   const losePush: ThreadGitRunner = async (...args) => {
     const result = await git(...args);
     if (args[1][0] === "push") throw new Error("push response lost");
@@ -95,8 +108,9 @@ it("publishes a signed branch once, recovering lost push and create responses fr
   input.resume = true;
   state.afterPost = async () => { throw new Error("create response lost"); };
   expect(await advance()).toMatchObject({ status: "running" });
-  const { writes, result } = await measureSqliteWrites(advance);
-  expect(result).toMatchObject({ status: "completed", evidence: { headOid: input.headOid } });
+  const { writes, result } = await measureSqliteWrites(() => Promise.all([advance(), advance()]));
+  expect(result.find((outcome) => outcome.status === "completed")).toMatchObject({ evidence: { headOid: input.headOid } });
+  expect(result.some((outcome) => outcome.status === "blocked")).toBe(false);
   expect((await measureSqliteWrites(advance)).writes.commits).toBe(0);
   expect(writes.walSampleErrors).toBe(0);
   expectSqliteWriteBudget({
@@ -108,7 +122,7 @@ it("publishes a signed branch once, recovering lost push and create responses fr
   expect(state.posts).toEqual([expect.objectContaining({
     draft: false, base: "main", head: "topic", body: expect.stringContaining("pnpm test"),
   })]);
-  expect(state.attachments).toEqual([url]);
+  expect(store.readThreadPullRequestUrls(input)).toEqual([url]);
   expect(state.publications).toEqual([expect.objectContaining({
     reviewedHeadOid: input.headOid, baseOid: input.baseOid, prNumber: 7, repository: "test/demo",
   })]);
@@ -126,6 +140,11 @@ it("refreshes the intended remote, invalidates a moved base, and only rewrites o
   run("switch", "main");
   target.baseOid = commit("topic.txt", "first\nsecond\nthird\nchanged\n");
   run("push", "delivery", "main");
+  run("switch", "topic");
+  run("branch", "unrelated", "topic");
+  await expect(refreshFactoryLaunchBase(target, git, async () => { run("switch", "unrelated"); }))
+    .rejects.toThrow("worktree changed");
+  expect(run("rev-parse", "unrelated").trim()).toBe(target.headOid);
   run("switch", "topic");
   const refreshed = await refreshFactoryLaunchBase(target, git);
   expect(refreshed.headOid).not.toBe(target.headOid);

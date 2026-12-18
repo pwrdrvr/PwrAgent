@@ -502,6 +502,24 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(attachPullRequest).not.toHaveBeenCalled();
   });
 
+  it("cancels a legacy PR when enrollment changes during forge admission", async () => {
+    let live = false;
+    const attachPullRequest = vi.fn();
+    await expect(openFactoryLocalPullRequest({
+      git: async (_, args) => args[0] === "symbolic-ref" ? "feature" : args[0] === "rev-parse" ? HEAD_A : "",
+      beforePublish: () => { if (live) throw new Error("PR Late"); },
+      requestGithub: async (_, request) => {
+        live = true;
+        request.beforeDispatch?.();
+        return { number: 9 };
+      },
+      attachPullRequest,
+      resolveWorktree: async () => ({ cwd: "/fixture", origin: { host: "github.com", owner: "example", repo: "fixture" },
+        title: "Fixture", baseBranch: "main", badges: [], rebaseRequired: true }),
+    }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toMatchObject({ code: "cancelled" });
+    expect(attachPullRequest).not.toHaveBeenCalled();
+  });
+
   it("validates branchName before git switch -c in openFactoryLocalPullRequest and appends badge checklist", async () => {
     const gitCalls: string[][] = [];
     const fakeGit = vi.fn(async (_cwd: string, args: string[]) => {

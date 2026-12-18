@@ -5,14 +5,44 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import { isFactoryProjectTracked, type FactoryTrackingConfigSlice } from "./factory/factory-local-authority";
-import type { ForgeRepository } from "./pr-status/forge-tool-contract";
+import { ForgeReadError, type ForgeRepository } from "./pr-status/forge-tool-contract";
 
 type Config = FactoryTrackingConfigSlice & { workflowLibrary?: FactoryWorkflowLibrarySnapshot };
+type CreateTarget = { repository: ForgeRepository; head?: string; backend: string; threadId: string };
+type CanonicalKey = (project: string) => Promise<string | undefined>;
+type LocalItems = (projects: string[]) => Promise<FactoryLocalItem[]>;
 
 function enrolled(config: Config | undefined, key: string) {
   const assignment = config?.workflowLibrary?.assignments[key];
   return assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.automation?.mode === "live"
     && isFactoryProjectTracked(key, config) ? assignment.automation : undefined;
+}
+
+function enrollmentSnapshot(config: Config | undefined) {
+  return JSON.stringify(Object.keys(config?.workflowLibrary?.assignments ?? {}).flatMap((key) => {
+    const live = enrolled(config, key);
+    return live ? [[key, live.excludedThreadRefs]] : [];
+  }));
+}
+
+export async function prepareFactoryLaunchCreate(
+  read: () => Config | undefined,
+  target: CreateTarget,
+  canonicalKey: CanonicalKey,
+  items: LocalItems,
+) {
+  try {
+    const config = read();
+    const expected = enrollmentSnapshot(config);
+    await guardFactoryLaunchCreatePullRequest(config, target, canonicalKey, items);
+    return () => {
+      if (enrollmentSnapshot(read()) !== expected) {
+        throw new ForgeReadError("cancelled", "PR Late enrollment changed. Refresh the workflow before publishing.");
+      }
+    };
+  } catch (error) {
+    throw new ForgeReadError("cancelled", error instanceof Error ? error.message : "Cannot confirm PR Late enrollment.");
+  }
 }
 
 export function guardFactoryLaunchLocalPr(
@@ -28,13 +58,15 @@ export function guardFactoryLaunchLocalPr(
 // both before offering an approval and when dispatching a previously approved write.
 export async function guardFactoryLaunchCreatePullRequest(
   config: Config | undefined,
-  target: { repository: ForgeRepository; head?: string; backend: string; threadId: string },
-  canonicalKey: (project: string) => Promise<string | undefined>,
-  items: (projects: string[]) => Promise<FactoryLocalItem[]>,
+  target: CreateTarget,
+  canonicalKey: CanonicalKey,
+  items: LocalItems,
 ) {
   const { repository, head } = target;
   if (repository.provider !== "github") return;
-  const key = normalizeCanonicalRepositoryKey(`${repository.host}/${repository.owner}/${repository.repo}`);
+  const qualifier = head?.match(/^([^:]+):/);
+  const source = qualifier?.[1] ?? repository.owner;
+  const key = normalizeCanonicalRepositoryKey(`${repository.host}/${source}/${repository.repo}`);
   const projects: string[] = [];
   for (const project of Object.keys(config?.workflowLibrary?.assignments ?? {})) {
     if (!enrolled(config, project)) continue;

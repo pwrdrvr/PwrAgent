@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { lock } from "proper-lockfile";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "./factory-automatic-scheduler";
@@ -105,15 +106,61 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
       throw error;
     }
   };
-  const reserve = async (effect: string) => {
+  const reserve = async (effect: string, value = identity) => {
     await mkdir(root, { recursive: true, mode: 0o700 });
     try {
-      await writeFile(path(effect), identity, { flag: "wx", mode: 0o600, flush: true });
+      await writeFile(path(effect), value, { flag: "wx", mode: 0o600, flush: true });
     } catch {
       throw new Error("Publication already started or its receipt is unavailable. Reconcile the branch before retrying.");
     }
   };
-  return { identity, prior, reserve };
+  // A completed PR is evidence for a new generation only if the same forge
+  // lookup positively identified that PR as closed on an older head. Never
+  // erase an uncertain write to free the branch for another publisher.
+  const generation = async (closed: Set<number>) => {
+    let suffix = "";
+    for (;;) {
+      const delivered = await prior("delivered" + suffix);
+      const [owner, number] = delivered?.split(":") ?? [];
+      if (!number || !closed.delete(Number(number))) return suffix;
+      if (!owner || owner !== await prior("create" + suffix)) throw new Error("Cannot verify the previous publication.");
+      suffix = "-after-" + number;
+    }
+  };
+  const deliver = async (suffix: string, number: number, attach: () => Promise<void>, observe: () => Promise<unknown>) => {
+    const value = identity + ":" + number;
+    let compromised = false;
+    // The create receipt exists before submission. Its heartbeat lock covers
+    // the check and both downstream calls across owners, including restarts.
+    const release = await lock(path("create" + suffix), {
+      retries: 0, stale: 60_000, onCompromised: () => { compromised = true; },
+    }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ELOCKED") throw new PendingPublication("Another owner is delivering this PR.");
+      throw error;
+    });
+    const check = () => {
+      if (compromised) throw new PendingPublication("Rechecking publication ownership.");
+    };
+    try {
+      const delivered = await prior("delivered" + suffix);
+      if (delivered === value) return;
+      const attached = await prior("attached" + suffix);
+      if (delivered || (attached && attached !== value)) throw new Error("The recorded PR identity changed.");
+      if (!attached) {
+        check();
+        await attach();
+        check();
+        await reserve("attached" + suffix, value);
+      }
+      check();
+      await observe();
+      check();
+      await reserve("delivered" + suffix, value);
+    } finally {
+      await release().catch(() => undefined);
+    }
+  };
+  return { identity, prior, reserve, generation, deliver };
 }
 
 async function publishFactoryLaunch(
@@ -136,19 +183,18 @@ async function publishFactoryLaunch(
   const lookup = () => findFactoryLaunchPull(target, ports.requestGithub);
   const remote = () => readFactoryLaunchRemote(target, git);
   const head = await remote();
-  let pull = await lookup();
+  const closed = new Set<number>();
+  let pull = await findFactoryLaunchPull(target, ports.requestGithub, closed);
+  const suffix = await receipts.generation(closed);
   const pushKey = `push-${input.headOid}`;
   const pushOwner = await receipts.prior(pushKey);
   if (pushOwner !== undefined && pushOwner !== receipts.identity) {
     throw new Error("A different publication owns this push. Reconcile its claim before opening a PR.");
   }
-  const prior = await receipts.prior("create");
+  const prior = await receipts.prior("create" + suffix);
   if (pull) {
     if (!input.resume || head !== input.headOid || prior !== receipts.identity) {
       throw new Error("This branch already has a PR. Reconcile it before any further publication.");
-    }
-    if (await receipts.prior("delivered") === receipts.identity) {
-      return completed(input, `Ready PR #${pull.prNumber} • ${pull.prUrl}`);
     }
   } else {
     if (prior !== undefined) throw new Error("A previous PR request is unconfirmed. Check the forge before retrying.");
@@ -174,21 +220,21 @@ async function publishFactoryLaunch(
       await authorize();
       if (await remote() !== input.headOid) throw new Error("The remote no longer contains the verified commit.");
       await target.authorize();
-      await receipts.reserve("create");
+      await receipts.reserve("create" + suffix);
       dispatched = true;
     }).catch((error: unknown) => {
       if (!dispatched) throw error;
       throw new PendingPublication("Confirming the PR result with GitHub.");
     });
   }
+  const publication = {
+    ...pull, projectKey: input.ownerProjectKey, repository: `${target.origin.owner}/${target.origin.repo}`,
+    threadRef: input.item.threadRef, threadBackend: input.backend, threadId: input.threadId,
+    headOid: input.headOid, baseOid: input.baseOid, reviewedHeadOid: review.reviewedHeadOid,
+  };
   try {
-    await ports.attach(input, pull.prUrl);
-    await ports.observePublication({
-      ...pull, projectKey: input.ownerProjectKey, repository: `${target.origin.owner}/${target.origin.repo}`,
-      threadRef: input.item.threadRef, threadBackend: input.backend, threadId: input.threadId,
-      headOid: input.headOid, baseOid: input.baseOid, reviewedHeadOid: review.reviewedHeadOid,
-    });
-    await receipts.reserve("delivered");
+    await receipts.deliver(suffix, pull.prNumber,
+      () => ports.attach(input, publication.prUrl), () => ports.observePublication(publication));
   } catch (error) {
     if (prior !== undefined) throw error;
     throw new PendingPublication(`Confirming the handoff for ${pull.prUrl}.`);

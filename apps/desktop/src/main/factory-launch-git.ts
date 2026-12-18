@@ -1,6 +1,6 @@
 import { isAcceptableBranchName } from "./app-server/thread-git-action-rules";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
-import { parseGitHubRemote, type GitHubRepoRef } from "./pr-status/git-remote";
+import { createScopedSshResolver, resolveGitHubFetchUrl, type GitHubRepoRef } from "./pr-status/git-remote";
 
 interface LaunchHead {
   worktreePath: string;
@@ -12,6 +12,7 @@ interface LaunchHead {
 
 export type FactoryLaunchTarget = LaunchHead & {
   origin: GitHubRepoRef;
+  resolveSsh?: Parameters<typeof resolveGitHubFetchUrl>[1];
   baseBranch: string;
   baseOid: string;
 };
@@ -59,9 +60,10 @@ async function checkRemote(input: FactoryLaunchTarget, git: ThreadGitRunner) {
   if (!isAcceptableBranchName(input.baseBranch) || input.baseBranch === input.branch || !oid.test(input.baseOid)) {
     throw new Error("Select a work branch with a confirmed delivery base.");
   }
+  const resolve = createScopedSshResolver(input.resolveSsh);
   for (const flags of [[], ["--push"]]) {
     const urls = (await git(input.worktreePath, ["remote", "get-url", ...flags, "--all", input.remote])).trim().split("\n");
-    const repo = urls.length === 1 && parseGitHubRemote(urls[0]!);
+    const repo = urls.length === 1 && await resolveGitHubFetchUrl(urls[0]!, resolve);
     if (!repo || repo.host !== input.origin.host || repo.owner.toLowerCase() !== input.origin.owner.toLowerCase()
       || repo.repo.toLowerCase() !== input.origin.repo.toLowerCase()) {
       throw new Error("The delivery remote or its push destination changed. Confirm the project remote.");
@@ -133,6 +135,7 @@ export async function refreshFactoryLaunchBase(
   }
   await input.authorize();
   await beforeRebase?.();
+  await cleanHead(input, git);
   try {
     await git(cwd, [
       "-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--gpg-sign", baseOid,
