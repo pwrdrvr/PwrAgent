@@ -12,8 +12,8 @@ export type AcpLaunchDescriptor = {
   installPath?: string;
   /** Automatic managed selections may fall forward. Explicit managed paths are exact. */
   managedAntigravityFallback?: boolean;
-  /** A scoped front may strip its worker flag only after verifying this version. */
-  antigravityPlainVersion?: string;
+  /** Only a workspace-scoped front may drop the worker flag after checking the executable. */
+  antigravityWorkspaceScoped?: boolean;
 };
 
 export function acpAgentLaunchIdentity(agent: {

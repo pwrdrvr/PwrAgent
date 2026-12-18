@@ -96,7 +96,7 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
   const agents = createAcpAgentStoreMock([]);
   const base = createKimiAgentRecord(backend);
   agents.upsertInstalledAgent({
-    ...base, registryId: "antigravity", name: "Antigravity", version: plain ? "1.5.20" : "1.5.16",
+    ...base, registryId: "antigravity", name: "Antigravity", version: plain ? "1.6.0" : "1.5.16",
     launchDescriptor: {
       ...base.launchDescriptor!, registryId: "antigravity",
       command: ANTIGRAVITY_ACP_STRATEGY.spawn.command, args: [...ANTIGRAVITY_ACP_STRATEGY.spawn.args],
@@ -142,7 +142,7 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
       const environment = (agent.launchDescriptor?.env[ENV_VAR] ?? "none") as Environment;
       expect(agent.launchDescriptor?.args, `worker fallback for ${access} front with environment ${environment}`)
         .toContain("--process-per-session");
-      const scopedFront = Boolean(agent.launchDescriptor?.antigravityPlainVersion);
+      const scopedFront = Boolean(agent.launchDescriptor?.antigravityWorkspaceScoped);
       let workspace: Workspace | undefined;
       const front: Front = { group: `${access}/${environment}`, closed: false, loaded: new Set() };
       fronts.push(front);

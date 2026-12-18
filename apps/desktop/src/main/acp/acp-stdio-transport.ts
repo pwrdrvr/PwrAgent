@@ -39,6 +39,7 @@ import {
   holdAntigravityExecutable,
   resolveAntigravityCommandPath,
   spawnWithAntigravityRuntimeHold,
+  supportsAntigravityWorkspacePool,
 } from "./antigravity-runtime-retention.js";
 import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "../token-miser/token-miser-hook-bridge.js";
 import {
@@ -708,7 +709,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       }
       this.assertOpen();
     }
-    if (descriptor.antigravityPlainVersion && await this.launchVerifiedPlainAntigravity(descriptor, antigravityEnv, cwd)) {
+    if (descriptor.antigravityWorkspaceScoped && await this.launchVerifiedPlainAntigravity(descriptor, antigravityEnv, cwd)) {
       return;
     }
     if (process.platform !== "win32") {
@@ -735,7 +736,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private async launchVerifiedPlainAntigravity(
     descriptor: AcpLaunchDescriptor, env: NodeJS.ProcessEnv, cwd: string,
   ): Promise<boolean> {
-    const { command, managedAntigravityFallback, antigravityPlainVersion } = descriptor;
+    const { command, managedAntigravityFallback } = descriptor;
     const lookup = { env, cwd: descriptor.cwd };
     const hold = await holdAntigravityExecutable(command, lookup, managedAntigravityFallback);
     try {
@@ -754,7 +755,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           cwd: directory, env: launchEnv, timeout: 2000, maxBuffer: 4096, windowsHide: true,
         })).stdout);
       const version = await readVersion(executable, cwd, { ...env, ...MANAGED_ANTIGRAVITY_ENV }).catch(() => undefined);
-      if (version?.trim() !== antigravityPlainVersion) return false;
+      if (!supportsAntigravityWorkspacePool(version?.trim())) return false;
       await spawnWithAntigravityRuntimeHold(
         executable, lookup, (resolved, managed) => {
           // Check the file again at spawn so a concurrent replacement keeps

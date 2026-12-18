@@ -96,7 +96,7 @@ import { discoverLocalAcpAgentRecords } from "../acp/acp-instance-discovery";
 import { resolveE2eAcpDiscoveryOptions } from "../acp/acp-e2e-discovery";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import { isManagedAntigravityCommand, MANAGED_ANTIGRAVITY_ENV } from "../acp/antigravity-managed-runtime";
-import { resolveAntigravityCommandPath } from "../acp/antigravity-runtime-retention";
+import { resolveAntigravityCommandPath, supportsAntigravityWorkspacePool } from "../acp/antigravity-runtime-retention";
 import type { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import {
   assertProviderDiscoveryPermit,
@@ -570,10 +570,9 @@ type AcpNewSessionLease = AcpClientLease & {
   releaseUnused?: () => Promise<void>;
 };
 
-// These builds passed the plain ACP workspace and HTTP MCP wire probes.
 function antigravityWorkspaceFrontCwd(agent: AcpInstalledAgentRecord, cwd?: string): string | undefined {
   return agent.backendId === "acp:antigravity"
-    && (agent.version === "1.5.19" || agent.version === "1.5.20") && cwd && path.isAbsolute(cwd)
+    && supportsAntigravityWorkspacePool(agent.version) && cwd && path.isAbsolute(cwd)
     ? path.resolve(cwd)
     : undefined;
 }
@@ -5539,7 +5538,7 @@ export class AcpBackendAdapter {
     const antigravity = agent.backendId === "acp:antigravity";
     const launchDescriptor = workspaceCwd ? {
       ...agent.launchDescriptor,
-      antigravityPlainVersion: agent.version,
+      antigravityWorkspaceScoped: true,
     } : agent.launchDescriptor;
     const grok = agent.backendId === "acp:grok";
     const opencodeOutpost = agent.backendId === "acp:opencode" && this.options.runtimePolicy !== undefined;

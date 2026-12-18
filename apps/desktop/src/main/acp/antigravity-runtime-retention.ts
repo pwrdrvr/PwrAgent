@@ -3,6 +3,7 @@ import { constants, renameSync, rmSync, writeFileSync } from "node:fs";
 import { access, lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
+import { compareAntigravityVersions } from "../../shared/antigravity-setup.js";
 import { getMainLogger } from "../log.js";
 import { isProcessIdAlive, type OwnedChildProcess } from "../process-tree.js";
 import { isValidProfileName, resolveBootstrapProfileDir, resolvePwragentRoot } from "../profile.js";
@@ -29,6 +30,11 @@ export function managedAntigravityRoot(): string {
 
 export function isAntigravityVersion(value: string): boolean {
   return value.length <= 32 && value === value.trim() && VERSION_PATTERN.test(value);
+}
+
+/** Check both the installed record and the executable resolved at launch. */
+export function supportsAntigravityWorkspacePool(version: string | undefined): boolean {
+  return version !== undefined && isAntigravityVersion(version) && compareAntigravityVersions(version, "1.5.20") > 0;
 }
 
 function antigravityReleaseVersion(name: string): string | undefined {

@@ -81,9 +81,14 @@ function createBundledToolsDirectory(): string {
 
 describe("AcpStdioJsonRpcTransport", () => {
   it.each([
-    { version: "1.5.20", replaced: false, plain: true },
-    { version: "1.5.21", replaced: false, plain: false },
-    { version: "1.5.20", replaced: true, plain: false },
+    { version: "1.5.19", replaced: false, plain: false },
+    { version: "1.5.20", replaced: false, plain: false },
+    { version: "1.5.21", replaced: false, plain: true },
+    { version: "1.6.0", replaced: false, plain: true },
+    { version: "1.10.0", replaced: false, plain: true },
+    { version: "2.0.1", replaced: false, plain: true },
+    { version: "unknown", replaced: false, plain: false },
+    { version: "1.6.0", replaced: true, plain: false },
   ])("checks the resolved Antigravity $version before launch (replaced: $replaced)", async ({ version, replaced, plain }) => {
     const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-version-"));
     const executable = path.join(owner, process.platform === "win32" ? "agy.exe" : "agy");
@@ -97,7 +102,7 @@ describe("AcpStdioJsonRpcTransport", () => {
       launchDescriptor: createDescriptor({
         backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
         command: "." + path.sep + path.basename(executable), cwd: owner,
-        args: ["acp", "--process-per-session"], antigravityPlainVersion: "1.5.20",
+        args: ["acp", "--process-per-session"], antigravityWorkspaceScoped: true,
       }),
       readAntigravityVersion,
       spawn,
@@ -119,19 +124,19 @@ describe("AcpStdioJsonRpcTransport", () => {
     const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-disappears-"));
     vi.stubEnv("PWRAGENT_HOME", owner);
     const managed = path.join(owner, "agents", "antigravity");
-    const old = path.join(managed, "versions", `1.5.20-${"a".repeat(128)}`, "agy");
-    const active = path.join(managed, "versions", `1.5.21-${"b".repeat(128)}`, "agy");
+    const old = path.join(managed, "versions", `1.6.0-${"a".repeat(128)}`, "agy");
+    const active = path.join(managed, "versions", `1.6.1-${"b".repeat(128)}`, "agy");
     const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
     const transport = new AcpStdioJsonRpcTransport({
       launchDescriptor: createDescriptor({
         backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
         command: old, cwd: owner, managedAntigravityFallback: true,
-        args: ["acp", "--process-per-session"], antigravityPlainVersion: "1.5.20",
+        args: ["acp", "--process-per-session"], antigravityWorkspaceScoped: true,
       }),
       readAntigravityVersion: async (executable) => {
         expect(executable).toBe(realpathSync(old));
         rmSync(old);
-        return "1.5.20";
+        return "1.6.0";
       },
       spawn,
     });
