@@ -7,7 +7,7 @@ import type {
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { finalTurnOutputText } from "@pwragent/shared/turn-output";
-import { workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
+import { WorkflowReadFailed, workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
 import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
 import { getMainLogger } from "../log";
 import { workflowScriptJournal, type ScriptJournal } from "./workflow-script-journal";
@@ -282,7 +282,8 @@ export class WorkflowTasks {
       if (error instanceof UnconfirmedTurn) {
         const won = finish("unknown");
         if (won && error.mayBeRunning && entry.turn) this.interrupt(entry.turn);
-      } else finish("failed");
+      } else if (error instanceof WorkflowReadFailed) finish("failed", { readFailedAt: error.failedAt });
+      else finish("failed");
     });
     return active;
   }
@@ -334,6 +335,7 @@ export class WorkflowTasks {
     if (entry.status === "cancelled") throw new WorkflowTaskCancelled("cancelled");
     if (entry.status !== "completed" || !entry.result) {
       if (entry.status === "timeout") throw new WorkflowTaskTimeout("timeout");
+      if (entry.status === "failed" && entry.readFailedAt !== undefined) throw new WorkflowReadFailed(entry.readFailedAt);
       throw new Error(entry.status === "unknown" ? "interrupted" : "step_failed");
     }
     const payload = workflowObject(this.store.read(entry.result));
@@ -353,6 +355,7 @@ export class WorkflowTasks {
         taskId, actor, status: "dispatching", kind: child ? "child" : "action", seq: step.seq,
         runId: origin.runId, stepId: workflowStepId(step, origin.slug),
         version: step.version, iteration: origin.iteration, itemIndex: origin.itemIndex,
+        ...(step.attempt && { attempt: step.attempt }),
         deadline: step.deadline, detached: child && node.waitForCompletion === false, project: forge?.project,
         ...(child && (node.target || factoryAgent(node.selection?.worker)) ? { assigned: true } : {}),
       };

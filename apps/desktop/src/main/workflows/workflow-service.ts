@@ -1,3 +1,5 @@
+import type { WorkflowEventDelivery } from "@pwragent/shared/workflow-event-catalog";
+import { WorkflowEventWaits } from "./workflow-event-waits";
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
 import { previewWorkflowRun } from "./workflow-run-preview";
 import { effectiveSetup } from "@pwragent/shared/workflow-setup";
@@ -101,6 +103,15 @@ export async function withConflictWorkerSlot<T>(
 }
 
 export class WorkflowService {
+  private readonly subscriptions = new WorkflowEventWaits();
+
+  eventWaits(actor: WorkflowActor, event: WorkflowEventDelivery) {
+    return this.subscriptions.deliver(actor, event, async () => {
+      await this.authorize(actor);
+      return !this.stopped && (this.scheduling?.eventsEnabled?.() ?? true);
+    });
+  }
+
   private readonly feedback = new ForgeFeedback();
   private stopped = false;
   private previewTail?: { started: boolean; result: Promise<DreamingResult> };
@@ -252,7 +263,7 @@ export class WorkflowService {
         // overlap cannot bypass its cooldown or launch a second run.
         const rule = saved.triggers?.find(candidate => candidate.enabled && workflowEventKey(candidate) === selector
           && (candidate.kind !== "inbound_message" || message?.text.startsWith(candidate.prefix ?? "")));
-        if (!rule) continue;
+        if (!rule || rule.kind === "event") continue;
         const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
         const actor = { backend, threadId, turnId: randomUUID() };
         await this.authorize(actor);
@@ -665,6 +676,7 @@ export class WorkflowService {
       completion: run => eventReceipt(run, this.store),
       now: Date.now,
       sleep: (ms, signal) => sleep(ms, undefined, { signal }),
+      subscribe: (event, receive) => this.subscriptions.subscribe(actor, event, receive),
       gate: async (node, signal) => {
         await this.authorize(actor);
         signal.throwIfAborted();
@@ -696,7 +708,7 @@ export class WorkflowService {
         };
         switch (node.type) {
           case "script": {
-            if (inbound) {
+            if (inbound || origin.capabilityFree) {
               workflowCheck(this.pinsAvailable && node.pin && !node.inference, "message script pin");
               return this.scripts.workflow(actor, node.slug, args, signal, node.pin, undefined, undefined, undefined, undefined, true);
             }

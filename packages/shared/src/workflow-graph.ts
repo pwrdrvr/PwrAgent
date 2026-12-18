@@ -15,6 +15,14 @@ export const workflowRetryTools: readonly string[] = [
 export const workflowModelPin = {
   scope: "builtin", revision: "93330359208e22c78e1da9435fea2d4000728dab9577e5b410c9815e779bf1b0",
 } as const;
+// Only a definitive provider failure may request another read. An exception
+// from dispatch, authorization, persistence or transport has no such meaning.
+export class WorkflowReadFailed extends Error {
+  constructor(readonly failedAt: number) {
+    super("Workflow read failed");
+  }
+}
+
 export type WorkflowRetry = {
   maxAttempts: number;
   backoff: "static" | "linear" | "exponential";

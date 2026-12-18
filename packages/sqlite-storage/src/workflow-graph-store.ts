@@ -79,6 +79,8 @@ type ScriptInference = Pick<ScriptRunRecord, "agentPromptCount" | "decisionCallC
 export type WorkflowEntry = WorkflowTaskDetail & {
   actor: WorkflowActor;
   kind: "child" | "action" | "handoff";
+  attempt?: number;
+  readFailedAt?: number;
   detached: boolean;
   assigned?: true;
   seq: number;
@@ -100,6 +102,11 @@ export type WorkflowEntry = WorkflowTaskDetail & {
   };
   project?: string;
 };
+
+// Preserve the identity of every pre-policy action and first admission.
+function journalKey(run: string, step: string, iteration: number | undefined, item: number, attempt = 1) {
+  return JSON.stringify(attempt === 1 ? [run, step, iteration, item] : [run, step, iteration, item, attempt]);
+}
 
 type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
 
@@ -131,7 +138,7 @@ export class WorkflowGraphStore implements WorkflowStore {
       AND (state NOT IN ('dispatching', 'running') OR (state = 'running' AND json_extract(metadata, '$.detached') = 1))`);
     const stepId = workflowStepId(step, run.frames[0]!.slug);
     for (let i = 0; i < count; i++) {
-      if (!get.get(scope(run.actor), JSON.stringify([run.id, stepId, step.iteration, i]))) return false;
+      if (!get.get(scope(run.actor), journalKey(run.id, stepId, step.iteration, i, step.attempt))) return false;
     }
     return count > 0;
   }
@@ -141,7 +148,7 @@ export class WorkflowGraphStore implements WorkflowStore {
   claimTask(entry: WorkflowEntry) {
     const db = this.state.raw;
     const { actor, runId, stepId, iteration, itemIndex, taskId } = entry;
-    const key = JSON.stringify([runId, stepId, iteration, itemIndex]);
+    const key = journalKey(runId, stepId, iteration, itemIndex, entry.attempt);
     return db.transaction(() => {
       const row = db.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND identity = ?")
         .get(scope(actor), key) as { metadata: string } | undefined;
@@ -389,6 +396,12 @@ export class WorkflowGraphStore implements WorkflowStore {
     }
   }
 
+  consumedEvent(run: WorkflowRun, digest: string) {
+    return !!this.state.raw.prepare(`SELECT 1 FROM workflow_event_claims
+      WHERE scope = ? AND slug = ? AND source = 'wait' AND fingerprint = ?`)
+      .get(scope(run.actor), run.id, digest);
+  }
+
   save(run: WorkflowRun, ...steps: WorkflowStep[]) {
     const db = this.state.raw;
     const revision = run.revision + 1;
@@ -430,6 +443,11 @@ export class WorkflowGraphStore implements WorkflowStore {
         }
         const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
         for (const step of completed) {
+          // The checkpoint CAS and dedup claim must commit or roll back together.
+          if (step.eventDigest && step.status === "succeeded") {
+            db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
+              VALUES (?, ?, 'wait', ?, ?)`).run(scope(run.actor), run.id, step.eventDigest, Date.now());
+          }
           if (step.journaled && (!active || step.status === "succeeded")) this.retireResults(run.id, retired, step.seq);
           for (const index of step.accounting?.keys() ?? []) this.recordReceipt(run, step, index);
         }
@@ -438,7 +456,7 @@ export class WorkflowGraphStore implements WorkflowStore {
         if (completed.length) {
           const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);
           for (const step of completed) {
-            saveStep.run(run.id, step.seq, steps.length ? step.status : run.status, JSON.stringify(step));
+            saveStep.run(run.id, step.seq, steps.length || step.retryAt !== undefined ? step.status : run.status, JSON.stringify(step));
           }
         } else if (!active) {
           db.prepare(`UPDATE workflow_graph_steps SET status = ? WHERE run = ? AND status IN ('running', 'approval', 'waiting')`)

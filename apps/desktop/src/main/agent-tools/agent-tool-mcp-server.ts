@@ -2,6 +2,7 @@ import { scriptDeclared, scriptOperationAllowed, scriptOperationSupported, type 
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { FORGE_PR_TOOL_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { describeScriptSdk } from "../scripts/script-sdk";
+import { WorkflowReadFailed, workflowRetryTools } from "@pwragent/shared/workflow-graph";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { scriptDecisionSchema, validateScriptArguments } from "../scripts/script-tool-schema";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
@@ -1229,6 +1230,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
           throw new ScriptToolError("CAPABILITY_DENIED");
         }
+        if (!policy && workflowRetryTools.includes(name)) throw new WorkflowReadFailed(Date.now());
         throw new Error("Script tool failed: " + name);
       }
       return response.structuredContent ?? response.content;
