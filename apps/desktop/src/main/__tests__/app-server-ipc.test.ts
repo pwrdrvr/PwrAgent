@@ -15386,6 +15386,50 @@ describe("app server ipc", () => {
     ] });
   });
 
+  it("collects secondary merge waits in linear work as attachments change", async () => {
+    const { appServerService, service, restore } = await renamedRepositoryService();
+    const thread = { backend: "codex" as const, threadId: "poll-secondary" };
+    const key = "codex:poll-secondary";
+    const prs = Array.from({ length: 32 }, (_, i) => githubPr({
+      org: "fixture", repo: "secondary", number: i + 1, state: "pending", explicitlyAttached: true,
+      url: `https://github.com/fixture/secondary/pull/${i + 1}`,
+    }));
+    let visits = 0;
+    const poll = async (attached: PrSummary[], wanted: PrSummary[]) => {
+      service.threadDependencyCoordinator = { active: () => wanted.map((pr) => ({
+        ...thread, status: "waiting", evidence: [{
+          condition: { ...thread, when: "merge_build", prUrl: pr.url }, state: "waiting", prUrl: pr.url,
+        }],
+      })) };
+      service.setThreadPrAttachment(key, {
+        backend: thread.backend, primaryRepoKey: "github.com/fixture/primary",
+        prs: new Proxy(attached, {
+          get(rows, prop, receiver) {
+            if (typeof prop === "string" && /^\d+$/.test(prop)) visits++;
+            return Reflect.get(rows, prop, receiver);
+          },
+        }),
+      });
+      visits = 0;
+      const targets = await appServerService["collectPrPollTargetsWithWatches"]();
+      const actual = targets.filter((target) => target.threadKeys.includes(key)).map((target) => target.pr.url);
+      const wantedUrls = new Set(wanted.map((pr) => pr.url));
+      const expected = attached.filter((pr) => pr.explicitlyAttached && wantedUrls.has(pr.url)).map((pr) => pr.url);
+      expect(actual.sort()).toEqual(expected.sort());
+      expect(visits).toBeLessThanOrEqual(3 * attached.length);
+    };
+    try {
+      await poll(prs, prs);
+      await poll(prs.slice(1), prs);
+      await poll([{ ...prs[0]!, explicitlyAttached: undefined }], prs);
+      await poll(prs, [prs[0]!, prs[0]!]);
+      await poll(prs, []);
+    } finally {
+      service.setThreadPrAttachment(key, undefined);
+      restore();
+    }
+  });
+
   async function checkMergeBuildWatch(input: {
     explicit?: boolean;
     workspace: "missing" | "moved";
@@ -15433,6 +15477,10 @@ describe("app server ipc", () => {
             continuation: "Report the secondary build result.", coalesceWindowMs: 0,
           });
           expect(await coordinator.armMergeBuild(thread, open)).toBe("ineligible");
+          // Navigation still has the primary PR from before the explicit attach.
+          service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+            backend: thread.backend, primaryRepoKey: "github.com/fixture/other", prs: [other],
+          });
           await create(merged.url);
           expect(latest()?.evidence[0]).toMatchObject({ prUrl: merged.url, reason: "Waiting for PR merge" });
           expect(await appServerService["collectPrPollTargetsWithWatches"]()).toContainEqual(expect.objectContaining({ prKey: key }));

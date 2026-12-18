@@ -3843,7 +3843,10 @@ class DesktopAppServerService {
       if ((observed.conclusiveSampleOrder ?? 0) > repository.sampleOrder) pollingRepoKey = observed.key;
     }
     this.setThreadPrAttachment(threadKey, {
-      backend: params.backend, prs: this.canonicalizePrs(overlay.prs), ...latest,
+      backend: params.backend, ...latest,
+      // An explicit attach can precede navigation's next inventory. Publish
+      // the owner read unless an attachment event overtook it during lookup.
+      prs: latest && (latest !== before || !includeExplicitGithub) ? latest.prs : this.canonicalizePrs(overlay.prs),
       primaryRepoKey: pollingRepoKey,
     });
     return { overlay, primaryRepoKey, prs: prs.filter((pr) =>
@@ -12417,7 +12420,7 @@ class DesktopAppServerService {
    * and excludes detached PRs even though lookup history retains them for
    * non-UI bookkeeping.
    */
-  private collectPrPollTargets(): PrPollTarget[] {
+  private collectPrPollTargets(mergeWaits?: Map<string, Set<string>>): PrPollTarget[] {
     const byKey = new Map<string, PrPollTarget>();
     this.prPollBackendByKey.clear();
 
@@ -12426,10 +12429,15 @@ class DesktopAppServerService {
       if (this.settledNavigationThreadKeys.has(threadKey)) continue;
       // A paused project's PRs are not polled; their chips keep the last
       // status. Another project's thread on the same PR still polls it.
-      if (!projectAllowsForgePolling(this.threadKeyForgeAutomation(threadKey))) continue;
-      for (const pr of attachment.prs.filter((candidate) =>
-        this.matchesPrimaryRepository(candidate, attachment.primaryRepoKey)
-      )) {
+      const project = this.threadKeyForgeAutomation(threadKey);
+      if (!projectAllowsForgePolling(project)) continue;
+      const wanted = mergeWaits?.get(threadKey);
+      const identity = wanted && parseThreadIdentityKey(threadKey);
+      const eligible = identity && projectAllowsPrWatches(project)
+        && getDesktopBackendRegistry().getThreadInfo(identity)?.archived !== true;
+      for (const pr of attachment.prs) {
+        const secondary = !this.matchesPrimaryRepository(pr, attachment.primaryRepoKey);
+        if (secondary && !(eligible && wanted?.has(pr.url) && isExplicitGithubAttachment(pr))) continue;
         const prKey = getPrStatusKey(pr);
         const status = this.prStatusRegistry.get(prKey);
         const latest = status?.pr ?? pr;
@@ -12437,7 +12445,9 @@ class DesktopAppServerService {
         this.prPollBackendByKey.set(prKey, attachment.backend);
         const existing = byKey.get(prKey);
         if (existing) {
-          if (!existing.threadKeys.includes(threadKey)) {
+          if (secondary) existing.durableWatch = true;
+          // Each thread's attachments are contiguous, including duplicates.
+          if (existing.threadKeys.at(-1) !== threadKey) {
             existing.threadKeys.push(threadKey);
           }
           continue;
@@ -12452,6 +12462,7 @@ class DesktopAppServerService {
         byKey.set(prKey, {
           prKey,
           pr: latest,
+          ...(secondary ? { durableWatch: true } : {}),
           threadKeys: [threadKey],
           ...(fetchedAt > 0 ? { fetchedAt } : {}),
         });
@@ -12472,44 +12483,34 @@ class DesktopAppServerService {
 
   // Secondary attachments have no primary checkout poller. Only subscribe
   // while an explicit wait on that very thread still needs the PR to merge.
-  private secondaryMergeBuildTargets(): PrPollTarget[] {
-    const targets: PrPollTarget[] = [];
+  private secondaryMergeBuildUrls(): Map<string, Set<string>> {
+    const wanted = new Map<string, Set<string>>();
     for (const dependency of this.threadDependencyCoordinator?.active() ?? []) {
-      if (dependency.automatic || dependency.status !== "waiting"
-        || !projectAllowsPrWatches(this.threadForgeAutomation(dependency))) continue;
+      if (dependency.automatic || dependency.status !== "waiting") continue;
+      let allowed: boolean | undefined;
       for (const { condition, state, prUrl } of dependency.evidence) {
         if (condition.when !== "merge_build" || !condition.prUrl || state !== "waiting" || !prUrl) continue;
+        allowed ??= projectAllowsPrWatches(this.threadForgeAutomation(dependency));
+        if (!allowed) break;
         const threadKey = buildThreadIdentityKey(condition.backend, condition.threadId);
-        const attachment = this.attachedPrsByThreadKey.get(threadKey);
-        if (!attachment || this.settledNavigationThreadKeys.has(threadKey)
-          || getDesktopBackendRegistry().getThreadInfo(condition)?.archived === true) continue;
-        const project = this.threadKeyForgeAutomation(threadKey);
-        if (!projectAllowsForgePolling(project) || !projectAllowsPrWatches(project)) continue;
-        const pr = attachment.prs.find((candidate) => candidate.url === prUrl && isExplicitGithubAttachment(candidate));
-        if (!pr || this.matchesPrimaryRepository(pr, attachment.primaryRepoKey)) continue;
-        const prKey = getPrStatusKey(pr);
-        const known = this.prStatusRegistry.get(prKey);
-        if (isTerminalPullRequest(known?.pr ?? pr)) continue;
-        this.prPollBackendByKey.set(prKey, condition.backend);
-        targets.push({ prKey, pr: known?.pr ?? pr, fetchedAt: known?.fetchedAt, threadKeys: [threadKey],
-          durableWatch: true, subscriptionTier: "cold" });
+        let urls = wanted.get(threadKey);
+        if (!urls) {
+          urls = new Set();
+          wanted.set(threadKey, urls);
+        }
+        urls.add(prUrl);
       }
     }
-    return targets;
+    return wanted;
   }
 
   private async collectPrPollTargetsWithWatches(): Promise<PrPollTarget[]> {
     const watches = this.backgroundPrPollingEnabled
       ? await this.getOverlayStore().listAllActiveThreadPrStatusWatches() : [];
     if (this.prPollingShuttingDown) return [];
-    const targets = this.collectPrPollTargets();
+    const targets = this.collectPrPollTargets(this.backgroundPrPollingEnabled ? this.secondaryMergeBuildUrls() : undefined);
     if (!this.backgroundPrPollingEnabled) return targets;
     const byKey = new Map(targets.map((target) => [target.prKey, target]));
-    for (const target of this.secondaryMergeBuildTargets()) {
-      const existing = byKey.get(target.prKey);
-      if (existing) existing.durableWatch = true;
-      else byKey.set(target.prKey, target);
-    }
     for (const watch of watches) {
       if (getDesktopBackendRegistry().getThreadInfo(watch)?.archived === true) continue;
       const project = this.threadForgeAutomation(watch);
