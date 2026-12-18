@@ -63,26 +63,48 @@ async function pair(resources?: ResourceHost["resources"]) {
   return { prepare, stage, take, sender: a.rpc, receiver: b.rpc, server, client, policy, viewer };
 }
 
-it("releases committed upload capacity on abort and rejects surplus concurrent reservations", async () => {
-  const { sender, stage, prepare } = await pair();
+it("keeps a committed slot until redemption despite a late abort under capacity pressure", async () => {
+  const { sender, stage, prepare, take } = await pair();
   const ref = await stage();
   const results = await Promise.allSettled(Array.from({ length: 8 }, prepare));
   expect(results.filter(r => r.status === "rejected")).toEqual([
     expect.objectContaining({ reason: expect.objectContaining({ code: E.ERR_OVERLOADED_BUSY }) }),
   ]);
-  expect((await sender.abort(ref)).state).toBe("aborted");
+  expect((await sender.abort(ref)).state).toBe("committed");
+  await expect(prepare()).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
+  expect(take(ref)).toEqual(bytes);
   await expect(prepare()).resolves.toBeDefined();
 });
 
-it("models one successful claim at most across every three-step claim/abort history", async () => {
+it("preserves exactly one claim across every three-step late abort and claim history", async () => {
   const { stage, take, sender } = await pair();
   for (let history = 0; history < 8; history++) {
     const ref = await stage();
+    let claimed = false;
     for (let step = 0; step < 3; step++) {
-      if (history & (1 << step)) await sender.abort(ref);
-      else if (step === 0) expect(take(ref)).toEqual(bytes);
-      else expect(() => take(ref)).toThrow(expect.objectContaining({ code: expect.any(Number) }));
+      if (history & (1 << step)) {
+        expect(await sender.abort(ref)).toEqual({ state: "committed", verifiedOffset: ref.length });
+      } else if (claimed) {
+        expect(() => take(ref)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+      } else {
+        expect(take(ref)).toEqual(bytes);
+        claimed = true;
+      }
     }
+    expect(await sender.commit(ref)).toEqual(ref);
+    if (!claimed) expect(take(ref)).toEqual(bytes);
+    expect(() => take(ref)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+  }
+});
+
+it("discards an uncommitted stage after explicit abort or a bad barrier digest", async () => {
+  const { prepare, sender } = await pair();
+  for (const fault of ["abort", "digest"]) {
+    const ref = await prepare();
+    if (fault === "abort") await sender.abort(ref);
+    else await expect(sender.upload(ref, Buffer.alloc(bytes.length))).rejects.toThrow();
+    expect(await sender.status(ref)).toEqual({ state: "aborted", verifiedOffset: 0n });
+    await expect(sender.upload(ref, bytes)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   }
 });
 

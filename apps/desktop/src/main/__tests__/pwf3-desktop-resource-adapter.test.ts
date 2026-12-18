@@ -253,3 +253,46 @@ it("allows only one concurrent mixed claim across the asynchronous inbox reread"
   await expect(resolve(viewer, target.thread, "Review", [file])).rejects.toThrow();
   await expect(resolve(viewer, target.thread, "Review", [upload])).rejects.toThrow();
 });
+
+it.each([
+  ["turnInput", 1], ["turnInput", 3], ["messagingAttachment", 1], ["messagingAttachment", 3],
+] as const)("resumes %s over %i hop(s) and recovers a lost commit reply", async (purpose, hops) => {
+  const { owner, resources, links } = await topology(hops);
+  owner.permissions.filePush = true;
+  const bytes = Buffer.alloc(300000, 42);
+  const { ref } = await resources.prepare("owner", {
+    direction: "upload", purpose, target, name: "data", mediaType: "application/octet-stream",
+    digest: hash(bytes), length: BigInt(bytes.length), requestedLifetime: 60000n,
+  });
+  links[0].sent.mockImplementationOnce(Session.prototype.sendStream).mockRejectedValueOnce(new Error("write interrupted"));
+  await expect(resources.upload(ref, bytes)).rejects.toThrow();
+  const { verifiedOffset } = await resources.status(ref);
+  expect(verifiedOffset).toBeGreaterThan(0n);
+  expect(verifiedOffset).toBeLessThan(ref.length);
+  const start = Number(verifiedOffset);
+  const wrong = Buffer.from(bytes);
+  wrong[0]++;
+  await expect(resources.upload(ref, wrong, start)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  await resources.upload(ref, bytes, start);
+  expect(Buffer.from(links[0].sent.mock.calls.at(-2)![0].payload).readBigUInt64BE()).toBe(verifiedOffset);
+  await resources.commit(ref);
+  // Model cleanup after a lost commit reply. Only the recovered ref goes to the consumer.
+  await resources.abort(ref);
+  expect(await resources.status(ref)).toEqual({ state: "committed", verifiedOffset: ref.length });
+  const recovered = await resources.commit(ref);
+  expect(owner.app.resources.redeemUpload(links.at(-1)!.server, "viewer", target, purpose, recovered)).toEqual(bytes);
+});
+
+it("rejects empty images before claiming inbox files and accepts empty ordinary files", async () => {
+  const { owner, resources, links } = await topology(1);
+  const client = desktopTransfers(resources, "owner");
+  const resolve = desktopTurnInput(owner.app.resources, () => links[0].server);
+  const inbox = await client.threadFile(target.thread, "notes.txt", data);
+  const image = await client.turnInput(target.thread, "empty.png", " IMAGE/PNG ", Buffer.alloc(0));
+  await expect(resolve(viewer, target.thread, "Review", [inbox, image])).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+  expect((await resources.status(image)).state).toBe("aborted");
+  const file = await client.turnInput(target.thread, "empty.txt", "text/plain", Buffer.alloc(0));
+  const [prompt, attachment] = await resolve(viewer, target.thread, "Review", [inbox, file]);
+  expect(prompt).toMatchObject({ text: expect.stringContaining(hash(data).toString("hex")) });
+  expect(attachment).toEqual({ type: "file", name: "empty.txt", mimeType: "text/plain", data: "", sizeBytes: 0 });
+});

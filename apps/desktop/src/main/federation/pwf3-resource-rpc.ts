@@ -14,6 +14,7 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, resourceRef, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createInboxDirectory, THREAD_FILE_MIME, verifiedThreadFilePrompt } from "../app-server/thread-file-delivery";
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
@@ -487,7 +488,8 @@ export class ResourceRpc {
     if (call.method === "resource.status") return status;
     if (call.method === "resource.abort") {
       if (entry.publishing) await entry.publishing.catch(() => {});
-      if (status.state !== "committed" || entry.stage) this.discard(entry, "aborted");
+      // A sender cleaning up after a lost commit reply must still be able to recover it.
+      if (status.state !== "committed") this.discard(entry, "aborted");
       return status;
     }
     if (status.state === "aborted") fail(E.ERR_CONFLICT);
@@ -520,11 +522,18 @@ export class ResourceRpc {
       entry.barrier = barrier;
     };
     const binding = this.blobs.bind(session, open.streamId, call.operation.requiredGrantScopes, true, {
-      check, start, length: ref.length, progress,
-      ended: error => {
-        entry.stream = undefined;
-        if (error && entry.stage) this.discard(entry, "aborted");
+      start, length: ref.length, progress,
+      check: () => {
+        try {
+          check();
+        } catch (error) {
+          if (entry.stage) this.discard(entry, "aborted");
+          throw error;
+        }
       },
+      // Lane 5 interruption ends the binding only. Retain the verified prefix
+      // until resume, explicit resource.abort, grant loss or timeout.
+      ended: () => { entry.stream = undefined; },
       consume: upload ? async (frame, next) => {
         if (frame.frameType === 2) {
           const chunk = frame.payload.subarray(8);
@@ -532,6 +541,7 @@ export class ResourceRpc {
           prefix.append(chunk);
         } else if (!prefix.digest().equals(ref.digest)) {
           status.verifiedOffset = 0n;
+          if (entry.stage) this.discard(entry, "aborted");
           fail(E.ERR_CONFLICT);
         }
         progress(next, frame.frameType === 4);
@@ -638,7 +648,8 @@ export class ResourceRpc {
         if ((remaining -= Number(ref.length)) < 0) fail(E.ERR_ITEM_TOO_LARGE);
         if (ref.purpose === "turnInput") {
           const mimeType = ref.mediaType.trim().toLowerCase();
-          if (!mimeType || mimeType === THREAD_FILE_MIME) fail(E.ERR_INVALID_REQUEST);
+          if (!mimeType || mimeType === THREAD_FILE_MIME
+            || (ref.length === 0n && MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType))) fail(E.ERR_INVALID_REQUEST);
           uploads.push(ref);
           continue;
         }
