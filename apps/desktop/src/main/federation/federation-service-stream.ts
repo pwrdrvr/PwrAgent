@@ -81,8 +81,11 @@ export class ServiceStreamBudget {
     this.refilling = true;
     queueMicrotask(() => {
       this.refilling = false;
-      for (const endpoint of [...this.waiting]) {
-        if (this.used >= this.limit) break;
+      // A grant can requeue a partially served stream at the tail. Limit
+      // this round without copying the whole set for one returned credit.
+      let remaining = this.waiting.size;
+      for (const endpoint of this.waiting) {
+        if (this.used >= this.limit || remaining-- === 0) break;
         this.waiting.delete(endpoint);
         this.serving = endpoint;
         try { endpoint.grant(); } finally { this.serving = undefined; }

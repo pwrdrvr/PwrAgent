@@ -141,6 +141,9 @@ export class FederationOutboundQueue {
   }
 
   private async drain(): Promise<void> {
+    // Keep a live cursor across capacity waits. New sends append in FIFO
+    // order and cancellation removes entries before the cursor reaches them.
+    const entries = this.queue.values();
     try {
       while (!this.closed && this.queue.size > 0) {
         if (this.socket.readyState !== WEBSOCKET_OPEN) {
@@ -151,7 +154,7 @@ export class FederationOutboundQueue {
           await this.waitForCapacity();
           continue;
         }
-        const entry = this.queue.values().next().value as QueueEntry | undefined;
+        const entry = entries.next().value;
         if (!entry) break;
         this.removeEntry(entry);
         let finalized: FederationProtocolEnvelope | undefined = entry.envelope;
