@@ -403,8 +403,21 @@ function claudeSessionReadsSee(env: NodeJS.ProcessEnv | undefined): boolean {
   return configDir(env?.CLAUDE_CONFIG_DIR) === configDir(process.env.CLAUDE_CONFIG_DIR);
 }
 
-/** True only when Claude has no file for the session in any project folder. */
-async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionReads): Promise<boolean> {
+/**
+ * True only when Claude has no file for the session in any project folder.
+ * A search of every folder grows with each project Claude has seen (about
+ * 9 ms per thousand), so look in the folder that wrote the session first;
+ * it is nearly always there.
+ */
+async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionReads, dir?: string): Promise<boolean> {
+  if (dir) {
+    try {
+      if (await reader.getSessionInfo(sdkSessionId, { dir }) !== undefined) return false;
+    } catch (error) {
+      if (error instanceof ClaudeSessionReaderError) throw error;
+      // One unreadable folder says nothing about the others.
+    }
+  }
   try {
     return await reader.getSessionInfo(sdkSessionId) === undefined;
   } catch (error) {
@@ -5099,7 +5112,9 @@ export class ClaudeBackend {
       if (session.ephemeral || !target || this.sessions.has(threadId) || this.closing) return false;
       if (this.recovering.has(threadId)) continue;
       const revision = this.options.providerEnvRevision?.();
-      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader));
+      // A fork's source was written in its own thread's folder, not this one.
+      const dir = session.sdkSessionId ? session.sdkSessionDir ?? session.cwd : undefined;
+      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader, dir));
       if (this.recovering.has(threadId) || revision !== this.options.providerEnvRevision?.()) continue;
       if (!gone || this.sessions.has(threadId) || this.closing) return false;
       const current = await this.store.read(threadId);

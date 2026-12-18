@@ -4621,9 +4621,14 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
     : undefined;
   const missingWorkspaceTurnActive = Boolean(props.activeTurnId);
   const owner = selectedThread?.federation?.ref.target ?? props.activeFederationTarget ?? readRendererFederationTarget();
+  // The composer shows while the check runs, so a reply can reach a session
+  // Claude deleted. Pausing the check during a turn starts a new one when
+  // the turn settles, and a turn that failed on the gone session shows the card.
   const claudeRecovery = useClaudeSessionRecovery(
-    threadView && !adoptedComposer && selectedThread?.source === "claude" && owner?.scope !== "remote"
-      && !archivedThread && !missingWorkspace && !selectedThread.lock ? selectedThread.id : undefined,
+    threadView && !adoptedComposer && !missingWorkspaceTurnActive && selectedThread?.source === "claude"
+      && owner?.scope !== "remote" && !archivedThread && !missingWorkspace && !selectedThread.lock
+      ? selectedThread.id
+      : undefined,
     props.desktopApi,
   );
   const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace ?? claudeRecovery) && !missingWorkspaceTurnActive;
