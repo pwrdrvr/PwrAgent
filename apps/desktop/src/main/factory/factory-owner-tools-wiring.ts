@@ -44,6 +44,7 @@ import type { FactoryAutopilotRuntime } from "./factory-autopilot-runtime";
 import {
   createFactoryConditionalMergeCoordinator,
   type ConditionalMergeCoordinator,
+  type ConditionalMergeCoordinatorPorts,
 } from "./factory-conditional-merge-coordinator";
 import type { EvaluateFactoryReviewCoverage } from "./factory-review-coverage-runtime";
 
@@ -57,6 +58,7 @@ export interface WireOwnerFactoryToolsOptions {
   federationRuntime: DesktopFederationRuntime;
   decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
   factoryAutopilot?: FactoryAutopilotRuntime;
+  readPublicationAuthority?: ConditionalMergeCoordinatorPorts["readPublicationAuthority"];
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
@@ -381,6 +383,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
 
   const conditionalMerge = factoryAutopilot
     ? createFactoryConditionalMergeCoordinator(factoryAutopilot.engine, {
+        readPublicationAuthority: options.readPublicationAuthority,
         readPolicy: async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy,
         readGuards: (run) => evaluateProjectAutopilotGuards({
           projectKey: run.projectKey,

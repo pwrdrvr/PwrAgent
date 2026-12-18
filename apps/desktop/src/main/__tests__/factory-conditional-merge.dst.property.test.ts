@@ -1,3 +1,4 @@
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { FactoryAutopilotEngine, type FactoryAutopilotStore } from "@pwragent/owner-core/factory-autopilot-engine";
@@ -217,8 +218,8 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
                 mergeableState: st.mergeableState,
                 independentReviewCoversHead: st.independentReviewCoversHead,
                 openReviewBlockers: st.openReviewBlockers,
+                ...mergeEvidence(st.headOid, BASE_SHA),
                 liveReviewRunning: st.liveReviewRunning,
-                changedFiles: ["src/example.ts"],
                 assessmentImpact: "limited",
                 riskBand: "low",
               };
@@ -556,7 +557,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: false,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -649,7 +650,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
               mergeableState: "clean",
               independentReviewCoversHead: true,
               openReviewBlockers: 0,
-              changedFiles: ["src/example.ts"],
+              ...mergeEvidence(HEAD_A, BASE_SHA),
               assessmentImpact: "limited",
               riskBand: "low",
             };
@@ -664,7 +665,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["src/example.ts"],
+            ...mergeEvidence(HEAD_A, BASE_SHA),
             assessmentImpact: "limited",
             riskBand: "low",
           };
@@ -748,7 +749,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["src/example.ts"],
+            ...mergeEvidence(HEAD_A, BASE_SHA),
             assessmentImpact: "limited",
             riskBand: "low",
           };
@@ -909,7 +910,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
               passGates.push(resolve);
             });
           }
-          // Only pass 18 (after post-loop follow-up continuation) sees checksState === "passed".
+          // First pass 18 (after post-loop follow-up continuation) sees checksState === "passed".
           return {
             turnOutcome: "completed",
             lifecycle: "open",
@@ -920,7 +921,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["src/example.ts"],
+            ...mergeEvidence(HEAD_A, BASE_SHA),
             assessmentImpact: "limited",
             riskBand: "low",
           };
@@ -967,7 +968,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
       }
 
       await initialEval;
-      expect(obsPass).toBe(TOTAL_PENDING_PASSES + 1);
+      expect(obsPass).toBe(TOTAL_PENDING_PASSES + 2); // Green observation plus final revalidation.
       expect(mergeCalls).toBe(1);
       expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("merged");
     } finally {
@@ -1002,7 +1003,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1107,7 +1108,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1203,7 +1204,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1293,7 +1294,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: false,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1343,4 +1344,36 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
       clock.restore();
     }
   });
+});
+
+it("rechecks a revoked hold after the durable merge claim and coalesces duplicate wakes", async () => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  let held = false;
+  let merges = 0;
+  let reads = 0;
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: async () => ({ handsOff: false, mergeHeld: held, forgeAutomationPaused: false }),
+    readLiveObservation: async () => {
+      reads++;
+      return {
+        ...mergeEvidence(HEAD_A, BASE_SHA), lifecycle: "open", draft: false, headOid: HEAD_A,
+        checksHeadOid: HEAD_A, checksState: "passed", mergeableState: "clean",
+        independentReviewCoversHead: true, openReviewBlockers: 0, riskBand: "low", assessmentImpact: "limited",
+      };
+    },
+    onTransition: ({ run }) => { if (run.conditionalMergeGate?.status === "merging") held = true; },
+    mergePullRequest: async () => { merges++; return { merged: true, summary: "merged" }; },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const { run } = await coordinator.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
+    method: "squash", threadBackend: "codex", threadId: "t", threadRef: "fixture",
+    instructions: "", requestedSkills: [], policy,
+  });
+  await Promise.all(Array.from({ length: 32 }, () => coordinator.evaluateGate(PROJECT_KEY, run.id, "completed")));
+  expect(held).toBe(true);
+  expect(merges).toBe(0);
+  expect(reads).toBeLessThanOrEqual(3);
 });

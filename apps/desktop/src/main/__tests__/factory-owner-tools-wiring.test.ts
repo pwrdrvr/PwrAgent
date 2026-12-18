@@ -1,3 +1,4 @@
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import { rm } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
@@ -207,10 +208,9 @@ describe("SqliteFactoryAutopilotStore restart hydration on non-active runs", () 
         mergeableState: "clean",
         independentReviewCoversHead: true,
         openReviewBlockers: 0,
-        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        ...mergeEvidence(HEAD_B, BASE_SHA),
         assessmentImpact: "limited",
         riskBand: "low",
-        filledHumanSeats: 0,
       }),
       mergePullRequest: async ({ headOid }) => {
         merged.push(headOid);

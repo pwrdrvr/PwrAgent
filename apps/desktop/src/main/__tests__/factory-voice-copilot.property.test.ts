@@ -1,3 +1,4 @@
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import { EventEmitter } from "node:events";
 import type { WebContents } from "electron";
 import fc from "fast-check";
@@ -709,10 +710,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
           reviewDecision: undefined as "approved" | "changes_requested" | "review_required" | undefined,
           independentReviewCoversHead: false,
           openReviewBlockers: 0,
-          changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+          ...mergeEvidence(HEAD_B, BASE_SHA),
           assessmentImpact: "limited" as "limited" | "disruptive" | "severe" | "unknown",
           riskBand: "low" as const,
-          filledHumanSeats: 0,
         };
 
         const mergeCalls: string[] = [];
@@ -776,7 +776,7 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
               checksState: step.ci,
               independentReviewCoversHead: step.coversHead,
               openReviewBlockers: step.openBlockers,
-              changedFiles: step.alwaysHuman ? ["AGENTS.md"] : ["apps/desktop/src/main/factory/voice.ts"],
+              changedFiles: step.alwaysHuman ? ["AGENTS.md"] : ["docs/example.md"],
               assessmentImpact: step.severe ? "severe" : "limited",
             };
             await coordinator.observePrEvent({ prNumber: 42 });
@@ -831,10 +831,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
       mergeableState: "clean" as const,
       independentReviewCoversHead: true,
       openReviewBlockers: 0,
-      changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+      ...mergeEvidence(HEAD_B, BASE_SHA),
       assessmentImpact: "limited" as const,
       riskBand: "low" as const,
-      filledHumanSeats: 0,
     };
     const clearGuards = { handsOff: false, mergeHeld: false, forgeAutomationPaused: false };
 
@@ -889,10 +888,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
       mergeableState: "clean" as const,
       independentReviewCoversHead: false,
       openReviewBlockers: 0,
-      changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+      ...mergeEvidence(HEAD_B, BASE_SHA),
       assessmentImpact: "limited" as const,
       riskBand: "low" as const,
-      filledHumanSeats: 0,
     };
     const merged: string[] = [];
     const build = () => createFactoryConditionalMergeCoordinator(engine, {
@@ -973,10 +971,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
             mergeableState: "clean" as const,
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+            ...mergeEvidence(HEAD_B, BASE_SHA),
             assessmentImpact: "limited" as const,
             riskBand: "low" as const,
-            filledHumanSeats: 0,
           };
         }
         return {
@@ -988,10 +985,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
           mergeableState: "clean" as const,
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+          ...mergeEvidence(HEAD_B, BASE_SHA),
           assessmentImpact: "limited" as const,
           riskBand: "low" as const,
-          filledHumanSeats: 0,
         };
       },
       mergePullRequest: async ({ headOid }) => {
@@ -1071,10 +1067,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
         mergeableState: "clean",
         independentReviewCoversHead: true,
         openReviewBlockers: 0,
-        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        ...mergeEvidence(HEAD_B, BASE_SHA),
         assessmentImpact: "limited",
         riskBand: "low",
-        filledHumanSeats: 0,
       },
       policy,
       guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
@@ -1168,10 +1163,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
         mergeableState: "clean",
         independentReviewCoversHead: true,
         openReviewBlockers: 0,
-        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        ...mergeEvidence(HEAD_B, BASE_SHA),
         assessmentImpact: "limited",
         riskBand: "low",
-        filledHumanSeats: 0,
       }),
       mergePullRequest: async ({ headOid }) => {
         merged.push(headOid);

@@ -270,6 +270,7 @@ export type FactoryRunEvent =
   }
   | {
     kind: "conditional_merge_updated";
+    expectedGate?: Pick<FactoryConditionalMergeGate, "id" | "status"> | null;
     gate: FactoryConditionalMergeGate;
     at: number;
   }
@@ -2072,6 +2073,10 @@ export function reduceFactoryRun(
     }
 
     case "conditional_merge_updated": {
+      if (event.expectedGate !== undefined && (event.expectedGate?.id !== current.conditionalMergeGate?.id
+        || event.expectedGate?.status !== current.conditionalMergeGate?.status)) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
       next.conditionalMergeGate = structuredClone(event.gate);
       if (event.gate.status === "merged") {
         next.prLifecycle = "merged";

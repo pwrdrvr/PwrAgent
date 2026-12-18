@@ -1,3 +1,4 @@
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { randomUUID } from "node:crypto";
 import type {
   FactoryAutopilotEngine,
@@ -5,6 +6,7 @@ import type {
   FactoryAutopilotTransitionResult,
 } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
+  conditionalHumanSeats,
   evaluateConditionalMergeGate,
   type ConditionalMergeObservation,
   type ConditionalMergeViolationKind,
@@ -17,8 +19,9 @@ import type {
 } from "@pwragent/shared/factory-autopilot";
 
 export interface ConditionalMergeCoordinatorPorts {
+  readPublicationAuthority?: (gate: FactoryConditionalMergeGate) => Promise<"observe" | "auto_low" | "blocked">;
   readPolicy(projectKey: string): Promise<FactoryPolicy>;
-  readGuards(run: FactoryRun): Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
+  readGuards(run: FactoryRun, observation: ConditionalMergeObservation): Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
   readLiveObservation(
     gate: FactoryConditionalMergeGate,
@@ -38,6 +41,9 @@ export interface ConditionalMergeCoordinatorPorts {
     prUrl: string;
     headOid: string;
     method: FactoryMergeMethod;
+    gate: FactoryConditionalMergeGate;
+    baseOid: string;
+    assertCurrent: () => void;
   }): Promise<{ merged: boolean; queued?: boolean; summary: string }>;
   raiseDecisionTodo(params: {
     gate: FactoryConditionalMergeGate;
@@ -72,6 +78,21 @@ export interface ArmConditionalMergeInput {
   policy?: FactoryPolicy;
 }
 
+export interface FactoryMergePublication {
+  projectKey: string;
+  repository: string;
+  prNumber: number;
+  prUrl: string;
+  prTitle?: string;
+  headOid: string;
+  baseOid: string;
+  reviewedHeadOid?: string;
+  threadRef: string;
+  threadBackend: string;
+  threadId: string;
+  threadInstanceId?: string;
+}
+
 export interface ConditionalMergeTurnEvent {
   instanceId?: string;
   backend: string;
@@ -82,6 +103,7 @@ export interface ConditionalMergeTurnEvent {
 }
 
 export interface ConditionalMergeCoordinator {
+  observePublication(input: FactoryMergePublication): Promise<FactoryConditionalMergeGate | undefined>;
   armGate(input: ArmConditionalMergeInput): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }>;
   observeTurnEvent(event: ConditionalMergeTurnEvent): Promise<void>;
   observePrEvent(params: {
@@ -215,11 +237,15 @@ export function createFactoryConditionalMergeCoordinator(
     at: number,
   ): Promise<FactoryRun | undefined> {
     const previousGate = engine.readRun(projectKey, runId)?.conditionalMergeGate;
+    if (gate.status === "merging" && (previousGate?.id !== gate.id || !ACTIVE_STATUSES.has(previousGate.status))) return undefined;
+    if (gate.status === "waiting_review_and_ci" && previousGate && !ACTIVE_STATUSES.has(previousGate.status)) return undefined;
     const transition = engine.applyEvent(projectKey, runId, {
       kind: "conditional_merge_updated",
+      expectedGate: previousGate ? { id: previousGate.id, status: previousGate.status } : null,
       gate,
       at,
     });
+    if (!transition.changed) return undefined;
     if (previousGate && previousGate.id !== gate.id) {
       untrackRun(previousGate, runId);
     }
@@ -317,6 +343,59 @@ export function createFactoryConditionalMergeCoordinator(
     return armPromise;
   }
 
+  async function observePublication(input: FactoryMergePublication): Promise<FactoryConditionalMergeGate | undefined> {
+    const { projectKey, repository, prNumber, prUrl, headOid, baseOid } = input;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !Number.isSafeInteger(prNumber) || prNumber < 1
+      || prUrl.toLowerCase() !== `https://github.com/${repository}/pull/${prNumber}`.toLowerCase()) {
+      throw new Error("Publication identity does not match its GitHub URL.");
+    }
+    // A replay must never replace a manual gate or reset an uncertain merge.
+    const find = () => engine.listRunsByPrNumber(prNumber, 100)
+      .find((run) => run.projectKey === projectKey && run.repository.toLowerCase() === repository.toLowerCase());
+    let run = find();
+    if (!run) {
+      const policy = await ports.readPolicy(projectKey).catch(() => defaultFactoryPolicy({
+        ref: "unavailable", commitOid: baseOid, found: false,
+      }));
+      run = find() ?? engine.attachOrUpdateManualPr({
+        projectKey, repository, repositoryId: repository, prNumber, url: prUrl,
+        headOid, baseOid, policy, title: input.prTitle || `Pull request #${prNumber}`,
+      }).run;
+    }
+    if (run.conditionalMergeGate) {
+      if (!run.conditionalMergeGate.publication) return run.conditionalMergeGate;
+      return evaluateGate(projectKey, run.id);
+    }
+    const at = now();
+    const gate: FactoryConditionalMergeGate = {
+      id: randomUUID(), projectKey, repository, prNumber, prUrl,
+      threadRef: input.threadRef, threadId: input.threadId, threadBackend: input.threadBackend,
+      threadInstanceId: input.threadInstanceId, publication: true,
+      initialHeadOid: headOid, baseOid, targetHeadOid: headOid, reviewedHeadOid: input.reviewedHeadOid,
+      method: "squash", requestedSkills: [], instructions: "",
+      status: "waiting_review_and_ci", armedAt: at, updatedAt: at, turnCompletedAt: at,
+      recommendation: "hold", reason: "Checking the published commit and repository requirements.",
+    };
+    await saveGate(projectKey, run.id, gate, at);
+    return evaluateGate(projectKey, run.id);
+  }
+
+  async function inspect(run: FactoryRun, gate: FactoryConditionalMergeGate, outcome?: ConditionalMergeObservation["turnOutcome"]) {
+    const observation = { ...await ports.readLiveObservation(gate, run, outcome) };
+    if (outcome !== undefined) observation.turnOutcome = outcome;
+    const policy = await ports.readPolicy(run.projectKey);
+    if (gate.publication) observation.publicationAuthority = await ports.readPublicationAuthority?.(gate) ?? "observe";
+    const guards = await ports.readGuards(run, observation);
+    const evaluation = evaluateConditionalMergeGate({ gate, observation, policy, guards });
+    const evidence = {
+      assessment: observation.assessment,
+      baseOid: observation.baseOid,
+      riskBand: observation.riskBand,
+      ...conditionalHumanSeats(observation, policy),
+    };
+    return { observation, evidence, evaluation };
+  }
+
   async function evaluateGate(
     projectKey: string,
     runId: string,
@@ -349,27 +428,30 @@ export function createFactoryConditionalMergeCoordinator(
           break;
         }
 
-        const [policy, guards, liveObservation] = await Promise.all([
-          ports.readPolicy(projectKey),
-          ports.readGuards(latestRun),
-          ports.readLiveObservation(latestGate, latestRun, activeOverride),
-        ]);
-        // Re-check gate ownership after awaits: a re-arm or external cancel can supersede this gate.
-        const currentGate = readCurrentGate(projectKey, runId, gate.id);
-        if (!currentGate || !ACTIVE_STATUSES.has(currentGate.status)) {
+        const inspected = await inspect(latestRun, latestGate, activeOverride).catch((error) => {
+          ports.onError?.("Conditional merge verification failed", { gateId: gate.id, error: String(error) });
+          return undefined;
+        });
+        const saved = readCurrentGate(projectKey, runId, gate.id);
+        if (!saved || !ACTIVE_STATUSES.has(saved.status)) {
           lastResult = engine.readRun(projectKey, runId)?.conditionalMergeGate;
           break;
         }
-        const observation: ConditionalMergeObservation = {
-          ...liveObservation,
-          ...(activeOverride !== undefined ? { turnOutcome: activeOverride } : {}),
+        const currentGate: FactoryConditionalMergeGate = {
+          ...saved, assessment: undefined, riskBand: undefined, filledHumanSeats: undefined,
+          requiredHumanSeats: undefined, recommendation: "hold", ...inspected?.evidence,
         };
-        const evaluation = evaluateConditionalMergeGate({
-          gate: currentGate,
-          observation,
-          policy,
-          guards,
-        });
+        let evaluation = inspected?.evaluation ?? {
+          outcome: "wait" as const,
+          nextStatus: activeOverride === "completed" ? "waiting_review_and_ci" as const : saved.status as "waiting_turn" | "waiting_review_and_ci",
+          reason: "Unable to verify current policy, authority or PR evidence. Check project settings and retry.",
+        };
+        if (gate.publication && evaluation.outcome === "abort" && evaluation.violationKind !== "pr_closed") {
+          evaluation = {
+            outcome: "wait", nextStatus: "waiting_review_and_ci", targetHeadOid: evaluation.targetHeadOid,
+            reason: evaluation.reason,
+          };
+        }
         const at = now();
 
         if (evaluation.outcome === "noop") {
@@ -389,20 +471,19 @@ export function createFactoryConditionalMergeCoordinator(
           const nextGate: FactoryConditionalMergeGate = {
             ...currentGate,
             status: evaluation.nextStatus,
+            recommendation: evaluation.recommendation ?? "hold",
             ...(evaluation.targetHeadOid ? { targetHeadOid: evaluation.targetHeadOid } : {}),
             ...(activeOverride === "completed" && !currentGate.turnCompletedAt ? { turnCompletedAt: at } : {}),
             reason: evaluation.reason,
             updatedAt: at,
           };
-          const changed = nextGate.status !== currentGate.status
-            || nextGate.targetHeadOid !== currentGate.targetHeadOid
-            || nextGate.turnCompletedAt !== currentGate.turnCompletedAt
-            || nextGate.reason !== currentGate.reason;
+          const changed = JSON.stringify({ ...nextGate, updatedAt: saved.updatedAt }) !== JSON.stringify(saved);
           if (changed) {
             await saveGate(projectKey, runId, nextGate, at);
           }
           if (
-            evaluation.needsIndependentReview
+            !gate.publication
+            && evaluation.needsIndependentReview
             && evaluation.targetHeadOid
             && ports.triggerIndependentReview
             && readCurrentGate(projectKey, runId, gate.id)
@@ -450,7 +531,7 @@ export function createFactoryConditionalMergeCoordinator(
             break;
           }
           const abortedGate: FactoryConditionalMergeGate = {
-            ...postTodoGate,
+            ...currentGate,
             status: "aborted",
             ...(evaluation.targetHeadOid ? { targetHeadOid: evaluation.targetHeadOid } : {}),
             ...(decisionTodoId ? { decisionTodoId } : {}),
@@ -465,12 +546,14 @@ export function createFactoryConditionalMergeCoordinator(
           const mergingGate: FactoryConditionalMergeGate = {
             ...currentGate,
             status: "merging",
+            recommendation: "merge",
             targetHeadOid: evaluation.headOid,
             ...(activeOverride === "completed" && !currentGate.turnCompletedAt ? { turnCompletedAt: at } : {}),
             reason: `Merging ${evaluation.headOid.slice(0, 7)} after follow-up, independent review, and green CI.`,
             updatedAt: at,
           };
-          await saveGate(projectKey, runId, mergingGate, at);
+          const claimed = await saveGate(projectKey, runId, mergingGate, at);
+          if (!claimed) break;
           // Re-check gate ownership after saveGate's onTransition await before invoking irreversible merge.
           const preMergeGate = readCurrentGate(projectKey, runId, gate.id);
           if (!preMergeGate || preMergeGate.status !== "merging") {
@@ -479,7 +562,21 @@ export function createFactoryConditionalMergeCoordinator(
           }
 
           try {
+            const fresh = await inspect(claimed, { ...mergingGate, status: "waiting_review_and_ci" }, "completed");
+            if (fresh.evaluation.outcome !== "merge" || fresh.evaluation.headOid !== evaluation.headOid
+              || !fresh.observation.baseOid || fresh.observation.baseOid !== mergingGate.baseOid) {
+              throw new Error("reason" in fresh.evaluation ? fresh.evaluation.reason : "Head or base changed before merge.");
+            }
+            const assertCurrent = () => {
+              if (readCurrentGate(projectKey, runId, gate.id)?.status !== "merging") {
+                throw new Error("Conditional merge was cancelled or superseded.");
+              }
+            };
+            assertCurrent();
             const result = await ports.mergePullRequest({
+              gate: mergingGate,
+              baseOid: fresh.observation.baseOid,
+              assertCurrent,
               projectKey,
               repository: currentGate.repository,
               prNumber: evaluation.prNumber,
@@ -526,6 +623,7 @@ export function createFactoryConditionalMergeCoordinator(
             }
             const abortedGate: FactoryConditionalMergeGate = {
               ...mergingGate,
+              recommendation: "hold",
               status: "aborted",
               ...(raised.todoId ? { decisionTodoId: raised.todoId } : {}),
               reason: result.summary || "Forge refused the conditional merge.",
@@ -553,6 +651,7 @@ export function createFactoryConditionalMergeCoordinator(
             }
             const abortedGate: FactoryConditionalMergeGate = {
               ...mergingGate,
+              recommendation: "hold",
               status: "aborted",
               ...(raised.todoId ? { decisionTodoId: raised.todoId } : {}),
               reason: message,
@@ -695,6 +794,7 @@ export function createFactoryConditionalMergeCoordinator(
 
   return {
     armGate,
+    observePublication,
     observeTurnEvent,
     observePrEvent,
     observeReviewSettled,
