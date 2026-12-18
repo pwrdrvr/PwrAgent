@@ -106,6 +106,8 @@ export interface FactoryProjectAutomation {
   spendUsd: number;
   /** Guaranteed per-invocation maximum. Absent when the cost is unknown. */
   jevMaxUsd?: number;
+  /** Operator-attested upper bound per coding turn, including retries. */
+  turnMaxUsd?: number;
   models: Partial<Record<FactoryProjectModelRole, string>>;
 }
 
@@ -122,6 +124,7 @@ export type FactoryProjectSetupRequest =
     projectKey: string;
     action: "preview" | "save";
     expectedRevision: string;
+    reattestCosts?: boolean;
     assignment: FactoryProjectWorkflowAssignment;
     tracked: boolean;
   };
