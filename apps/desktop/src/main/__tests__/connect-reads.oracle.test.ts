@@ -1,6 +1,3 @@
-// The desktop-main project owns the native SQLite test harness. Include
-// receipt persistence alongside the phone retry and upgrade oracles.
-import "@pwragent/sqlite-storage/__tests__/pwf3-command-receipt-store.test";
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";

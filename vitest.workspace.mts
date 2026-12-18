@@ -275,6 +275,7 @@ export default defineConfig({
             "scripts/**/*.test.mjs",
             ".agents/skills/codex-rollout-forensics/tests/**/*.test.mjs",
             "apps/desktop/scripts/**/*.test.mjs",
+            "packages/sqlite-storage/src/**/__tests__/**/*.test.ts",
             "apps/desktop/src/main/__tests__/**/*.test.ts",
             "apps/desktop/src/main/agent-tools/__tests__/**/*.test.ts",
             "apps/desktop/src/main/factory/__tests__/**/*.test.ts",
