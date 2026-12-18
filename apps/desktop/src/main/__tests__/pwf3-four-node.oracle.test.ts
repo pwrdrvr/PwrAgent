@@ -514,6 +514,12 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
       });
       const read = await backend<{ replay: { lastAssistantMessage?: string } }>(viewer, owner, "readThread", ref);
       expect(read.replay.lastAssistantMessage, suffix).toBe("Fixture result");
+      if (phase === "restarted") {
+        const matches = await backend<{ results: Array<{ threadId: string }> }>(viewer, owner, "searchThreadContent", {
+          searchId: suffix, request: { query: "Fixture result", limit: 100 },
+        });
+        expect(matches.results.map(row => row.threadId), suffix).toContain(threadId);
+      }
       const detail = await backend<{ thread?: { id: string } }>(viewer, owner, "getNavigationSelectedDetail", { protocol: 2, ref });
       expect(detail.thread?.id, suffix).toBe(threadId);
       const projects = await backend<{ directories: Array<{ path: string; key: string }> }>(viewer, owner, "getProjectPage", {});
@@ -583,6 +589,8 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
   };
   submission.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(ids.A, submission)).digest("hex");
   const receipt = await backend<DurableTurnReceipt>("D", "A", "submitTurnRequest", submission);
+  expect(receipt.nativePayloadHash).toMatch(/^[a-f0-9]{64}$/);
+  expect(receipt.payloadHash).toBe(submission.clientRequest.payloadHash);
   const receiptKey = { id: receipt.id, threadId: durableThreadId, backend: "codex" };
   await wait(async () => {
     await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({ state: "completed" });
@@ -620,7 +628,7 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
     for (const direct of Object.values(snapshot.direct)) expect(direct).toMatchObject({ checkout: 2, barrier: true });
   }
   await expect(backend("D", "A", "submitTurnRequest", submission)).resolves.toMatchObject({
-    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt,
+    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt, nativePayloadHash: receipt.nativePayloadHash,
   });
   const quiet = await Promise.all(names.map(async name => (await state(name)).directoryFrames));
   await exerciseTurns("restarted");

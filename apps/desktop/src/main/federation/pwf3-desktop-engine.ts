@@ -1,11 +1,16 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import {
+  DURABLE_TURN_REQUEST_RETENTION_MS, DurableTurnRequestError, durableFederationCallerScope,
+  type DurableSteerReceipt, type DurableTurnReceipt,
+} from "@pwragent/shared/contracts/durable-turn-requests";
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type Lookup, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, type Dispatch, type Lookup, type Receipt, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -26,6 +31,7 @@ import {
   createDesktopResourceAdapter, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
+import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { nativeScopes } from "./pwf3-production-policy";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
 
@@ -157,6 +163,31 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const turn = desktopTurnInput({ redeemTurn: (...args) => app.resources.redeemTurn(...args) }, ingress);
   const inbox = desktopThreadFileInput({ threadPrompt: (...args) => app.resources.threadPrompt(...args) }, ingress);
   const attachment = desktopMessagingAttachment({ redeemUpload: (...args) => app.resources.redeemUpload(...args) }, ingress);
+  // Only a successful owner lookup can establish a command feed. Index
+  // it by the receipt store's caller-specific key, never requestId alone.
+  const commands = new Map<string, { session: Session; feed: Feed; changed(): void }>();
+  function observe(store: CommandReceiptStore): CommandReceiptStore {
+    return {
+      transaction: run => store.transaction(run),
+      read: key => store.read(key),
+      readLegacy: (...args) => store.readLegacy(...args),
+      writeLegacy: (...args) => store.writeLegacy(...args),
+      snapshot: (...args) => store.snapshot(...args),
+      advance: (...args) => store.advance(...args),
+      pruneExpired: now => store.pruneExpired(now),
+      write(id, record) {
+        store.write(id, record);
+        // The enclosing SQLite transaction is synchronous. Re-read only
+        // committed progress and re-check authorization before publishing.
+        const watch = commands.get(id);
+        if (watch) queueMicrotask(() => {
+          if (commands.get(id) !== watch) return;
+          try { watch.changed(); }
+          catch { watch.feed.close(); }
+        });
+      },
+    };
+  }
   function dispatcher() {
     const ports = platformServices(host, (caller, thread, text, refs) =>
       refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
@@ -167,7 +198,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     });
     return createDesktopDomainDispatcher({
       ...ports, ...createDesktopPlatformHandlers(ports), owner, capabilities,
-      store: desktop.store ?? createPwf3CommandReceiptStore(),
+      store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       authorize(context, request) {
         if (!enabled.has(request.tag)) unsupported();
         if (request.tag === "todo.action" && "typedInput" in request && !request.typedInput.start) unsupported();
@@ -195,7 +226,31 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     domain: {
       read: (...args) => get().read(...args),
       dispatch: (...args) => get().dispatch(...args),
-      receipt: (...args) => get().receipt(...args),
+      receipt(request, context) {
+        const receipt = get().receipt(request, context);
+        const { authenticatedOrigin: viewer, callerNamespace } = context;
+        const session = ingress(viewer);
+        if (!session || session.signal.aborted) return receipt;
+        const id = JSON.stringify([owner, durableFederationCallerScope(viewer, callerNamespace), request.requestId]);
+        const prior = commands.get(id);
+        if (prior?.session === session) return receipt;
+        prior?.feed.close();
+        if (commands.size >= 128) commands.values().next().value!.feed.close();
+        const scope = structuredClone(request);
+        const source = publisher.command(viewer, scope, session.signal, () => {
+          if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
+          const mask = nativeScopes(viewer, owner, capabilities(viewer), host.permissions());
+          return get().receipt(scope, { ...context, grants: context.grants & mask & session.receiveScopes });
+        });
+        function close() {
+          session?.signal.removeEventListener("abort", close);
+          if (commands.get(id)?.feed.close === close) commands.delete(id);
+          source.close();
+        }
+        session.signal.addEventListener("abort", close, { once: true });
+        commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+        return receipt;
+      },
     },
     historySearch, resources: createDesktopResourceAdapter(access),
     nativeScopes: (viewer, target, caps) => nativeScopes(viewer, target, caps, host.permissions()),
@@ -253,6 +308,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     dispose() {
       unsubscribe();
+      for (const watch of commands.values()) watch.feed.close();
       publisher.dispose();
       links.clear();
       feeds.clear();
@@ -270,6 +326,22 @@ function desktopClient(app: Application, peer: string) {
   const transfers = desktopTransfers(app.resources, peer);
   return {
     peer, domain, history, navigation, transfers, subscriptions: app.subscriptions,
+    subscribeCommand(scope: Lookup, changed: (receipt: Receipt) => void, failed: (error: unknown) => void) {
+      if (scope.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return app.subscriptions.create<Receipt, Receipt>({
+        owner: peer, topic: "command", scope, failed,
+        async read(signal) {
+          const current = app.domain(peer);
+          if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const state = unwrap(await current.receipt(scope, 5000, signal));
+          return { cursor: state.snapshot, state };
+        },
+        apply(state, batch) {
+          for (const receipt of batch.events) changed(receipt);
+          return batch.events.at(-1) ?? state;
+        },
+      });
+    },
     subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void) {
       return app.subscriptions.create<null, HistoryWindow["turns"][number]>({
         owner: peer, topic: "thread", scope: thread, failed,
@@ -388,6 +460,80 @@ function admission(client: Client, requestId: string = randomUUID()) {
   return { owner: client.peer, requestId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
 }
 
+type Durable = Input<"submitTurnRequest"> | Input<"submitSteerRequest">;
+type RequestKey = Input<"getTurnRequest">;
+type TurnReceipt = Extract<Receipt, { tag: "turn.start" | "turn.steer" }>;
+
+function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
+  return { tag, requestId: key.id, target: identity(key), owner: client.peer,
+    ...(key.callerScope !== undefined && { callerScope: key.callerScope }) };
+}
+
+async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["tag"]) {
+  const result = await client.domain.receipt(durableLookup(client, key, tag), 5000, AbortSignal.timeout(5000));
+  if (!result.ok && result.error.code === E.ERR_RESOURCE_NOT_FOUND) return null;
+  const receipt = unwrap(result);
+  if (receipt.tag !== tag) throw new CommandError(E.ERR_CONFLICT);
+  return receipt;
+}
+
+function durableReceipt(receipt: TurnReceipt, hash?: string): DurableTurnReceipt | DurableSteerReceipt {
+  const { backend, threadId } = receipt.target;
+  if (!isAppServerBackendKind(backend) || !receipt.queueEntryId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+  const digest = Buffer.from(receipt.payloadHash).toString("hex");
+  const base: DurableTurnReceipt = {
+    version: 1, id: receipt.requestId, ownerInstanceId: receipt.owner, backend, threadId,
+    payloadHash: hash ?? digest, nativePayloadHash: digest, queueEntryId: receipt.queueEntryId,
+    acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
+    expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
+  };
+  const turnId = receipt.result?.turnId;
+  if (receipt.tag === "turn.steer") {
+    return { ...base, operation: "steerTurn", result: turnId ? {
+      ok: true, disposition: "steered", requestId: base.id, backend, threadId, turnId,
+    } : undefined };
+  }
+  if (turnId) base.result = { backend, threadId, turnId, queueStatus: "started", queueEntryId: base.queueEntryId };
+  return base;
+}
+
+// Keep the caller's canonical digest separate from the owner's typed CBOR
+// digest. Only a receipt lookup can recover a submission predating cutover.
+async function submitDurable(client: Client, submission: Durable, steer: boolean) {
+  const { request, clientRequest, callerScope } = submission;
+  const { id, version, createdAt, payloadHash } = clientRequest;
+  if (version !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+    || !Number.isSafeInteger(createdAt) || createdAt > Date.now() + 300000) throw new DurableTurnRequestError("request_invalid");
+  if (createdAt + DURABLE_TURN_REQUEST_RETENTION_MS <= Date.now()) throw new DurableTurnRequestError("request_expired");
+  const allowed = steer ? ["backend", "threadId", "input", "expectedTurnId"] : ["backend", "threadId", "input"];
+  const [item] = request.input;
+  if (Object.entries(request).some(([key, value]) => value !== undefined && !allowed.includes(key))
+    || request.input.length !== 1 || item?.type !== "text" || Object.keys(item).some(key => key !== "type" && key !== "text")
+    || steer !== ("expectedTurnId" in request)) unsupported();
+  const canonical = "expectedTurnId" in request
+    ? canonicalDurableSteerRequest(client.peer, { clientRequest, request })
+    : canonicalDurableTurnRequest(client.peer, { clientRequest, request });
+  if (Buffer.byteLength(canonical) > 65536) throw new DurableTurnRequestError("request_too_large");
+  if (createHash("sha256").update(canonical).digest("hex") !== payloadHash) throw new DurableTurnRequestError("request_hash_mismatch");
+  const key = { ...admission(client, id), createdAtMs: BigInt(createdAt), target: identity(request),
+    ...(callerScope !== undefined && { callerScope }) };
+  const command: Dispatch = "expectedTurnId" in request
+    ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
+    : { ...key, tag: "turn.start", typedInput: { input: item.text, queuePolicy: "queue" } };
+  try {
+    const result = await client.command(command);
+    if (result.tag !== command.tag) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return durableReceipt(result, payloadHash);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === E.ERR_CONFLICT)) throw error;
+    const previous = await readReceipt(client, { ...request, id, callerScope }, command.tag);
+    if (!previous || Buffer.from(previous.payloadHash).toString("hex") !== payloadHash) {
+      throw new DurableTurnRequestError("request_conflict");
+    }
+    return durableReceipt(previous);
+  }
+}
+
 async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal) {
   const entries: AppServerThreadEntry[] = [];
   const messages: AppServerThreadMessage[] = [];
@@ -404,8 +550,10 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
       entries.push(entry);
     }
     if (typeof content === "string") {
-      if (entry.type === "message") entry.text += content;
-      else if (entry.type === "activity") entry.summary += content;
+      if (entry.type === "message") {
+        entry.text += content;
+        entry.parts?.push({ type: "text", text: content });
+      } else if (entry.type === "activity") entry.summary += content;
     } else {
       if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(content.mediaType)) unsupported();
       const { bytes } = await client.transfers.transcriptMedia(thread, turnId, content, signal);
@@ -433,6 +581,60 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   private readonly localId: Args[3];
+
+  override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
+    const client = this.native();
+    if (!client || args[0].consumer !== "main-sidebar" || args[0].query.kind !== "lens") return super.getNavigationQueryPage(...args);
+    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).page({ ...args[0], pageSize: args[0].pageSize ?? 100 });
+  }
+
+  override async getNavigationSelectedDetail(...args: Parameters<Backend["getNavigationSelectedDetail"]>) {
+    const client = this.native();
+    if (!client) return super.getNavigationSelectedDetail(...args);
+    const [request, options] = args;
+    if (request.includeWorkspaceConfiguration || request.collection) return super.getNavigationSelectedDetail(...args);
+    const navigation = new Pwf3DesktopNavigation(client.navigation, client.peer, options);
+    try {
+      return await navigation.selected(request);
+    } catch (error) {
+      // Archived identities are absent from the active inventory. Only
+      // the owner's read-only link lookup can establish this distinction.
+      if (request.lookup || !(error instanceof Error && "code" in error
+        && error.code === E.ERR_SCOPE_DENIED)) throw error;
+      const detail = await navigation.selected({ protocol: 2, ref: request.ref, lookup: "thread-link" });
+      if (detail.identity !== "archived") throw error;
+      return { ...detail, lookup: undefined };
+    }
+  }
+
+  override async getNavigationQueueProjection(...args: Parameters<Backend["getNavigationQueueProjection"]>) {
+    const client = this.native();
+    if (!client) return super.getNavigationQueueProjection(...args);
+    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).queue(args[0]);
+  }
+
+  override async setThreadJobMonitorCreation(request: Input<"setThreadJobMonitorCreation">) {
+    const client = this.native();
+    if (!client) return super.setThreadJobMonitorCreation(request);
+    const { backend = "codex", threadId, enabled } = request;
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.jobMonitor", target: { backend, threadId }, typedInput: { enabled },
+    });
+    if (receipt.outcome !== "completed") throw new Error("Job monitor setting was not confirmed.");
+    return { threadId, enabled };
+  }
+
+  override async setThreadTokenMiser(request: Input<"setThreadTokenMiser">) {
+    const client = this.native();
+    if (!client) return super.setThreadTokenMiser(request);
+    const { backend = "codex", threadId, enabled } = request;
+    if (enabled === null) unsupported();
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.tokenMiser", target: { backend, threadId }, typedInput: { enabled },
+    });
+    if (receipt.outcome !== "completed") throw new Error("Token Miser setting was not confirmed.");
+    return { backend, threadId, tokenMiserEnabled: enabled };
+  }
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
     const client = this.native();
@@ -507,6 +709,41 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
   }
 
+  override async submitTurnRequest(request: Input<"submitTurnRequest">) {
+    const client = this.native();
+    if (!client) return super.submitTurnRequest(request);
+    const result = await submitDurable(client, request, false);
+    if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async getTurnRequest(request: RequestKey) {
+    const client = this.native();
+    if (!client) return super.getTurnRequest(request);
+    const receipt = await readReceipt(client, request, "turn.start");
+    const result = receipt && durableReceipt(receipt);
+    if (result && "operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async submitSteerRequest(request: Input<"submitSteerRequest">) {
+    const client = this.native();
+    if (!client) return super.submitSteerRequest(request);
+    const result = await submitDurable(client, request, true);
+    if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async getSteerRequest(request: RequestKey) {
+    const client = this.native();
+    if (!client) return super.getSteerRequest(request);
+    const receipt = await readReceipt(client, request, "turn.steer");
+    if (!receipt) return null;
+    const result = durableReceipt(receipt);
+    if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
   override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
     const client = this.native();
     if (!client) return super.startTurn(request);
@@ -579,6 +816,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const remaining = () => Math.max(1, deadline - Date.now());
     const task = new AbortController();
     const signal = AbortSignal.any([task.signal, AbortSignal.timeout(remaining()), ...(options?.signal ? [options.signal] : [])]);
+    this.searches.get(searchId)?.abort();
     this.searches.set(searchId, task);
     let truncated = false;
     const found = new Set<string>();
@@ -610,7 +848,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         const schema = collections[Id.THREAD_LIST];
         const page = unwrap(await client.navigation.read({
           collection_id: Id.THREAD_LIST, page_limit: 200,
-          scope_params: encodeValue(schema.scope, { kind: "lens", projection: "summary", selector: { lensId: "inventory" } }),
+          scope_params: encodeValue(schema.scope, { kind: "lens", projection: "full", selector: { lensId: "inventory" } }),
         }, remaining(), signal));
         if (page.kind !== "Page") unsupported();
         truncated = !!page.next_cursor;
@@ -627,7 +865,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         searchedScopes: ["provider_content"], unavailableScopes: [],
       };
     } finally {
-      this.searches.delete(searchId);
+      if (this.searches.get(searchId) === task) this.searches.delete(searchId);
     }
   }
 }

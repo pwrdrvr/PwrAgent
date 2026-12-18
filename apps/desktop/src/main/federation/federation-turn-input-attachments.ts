@@ -764,7 +764,10 @@ export async function prepareDesktopTurnInput(
     if (resources.length >= 8) throw new Error("Attach at most eight files.");
     const staged = await stageTransferableInput(item, { privateStorageRoots });
     if (!staged) throw new Error("This turn input cannot be represented by PWF3.");
-    const file = await normalizeFederationImageFile(staged, true);
+    const file = staged.type === "localFile" && staged.mimeType === THREAD_FILE_MIME
+      ? staged : await normalizeFederationImageFile(staged, true);
+    const info = await stat(file.path);
+    if (!info.isFile() || info.size > remaining) throw new Error("Invalid or oversized turn attachment.");
     const name = sanitizeTurnAttachmentName(file.name, path.basename(file.path));
     const bytes = await readFile(file.path, { signal });
     if ((remaining -= bytes.length) < 0) throw new Error("Turn attachments exceed 128 MiB.");

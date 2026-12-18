@@ -11,6 +11,7 @@ import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/p
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { bindDesktopEngine, DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
@@ -50,10 +51,12 @@ async function network(routed: boolean) {
     ];
     const permissions = { filePull: true, filePush: false, portForwarding: false, remoteShells: false };
     const routes = new Map<string, string>();
+    type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
+    const listeners = new Set<Listener>();
     const desktop = {
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
-        renameThread, submitTurn, onEvent: () => () => {},
+        renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         getActiveTurnForThread: () => ({ turnId: "active" }),
         resolveThread: async () => ({ id: "t", source: "codex", linkedDirectories: [{ path: root }] }),
         readThread: async () => ({
@@ -79,7 +82,7 @@ async function network(routed: boolean) {
       services: () => ({} as ReturnType<Host["services"]>), pty: () => undefined, output: legacy,
     });
     close.push(() => engine.dispose());
-    return { identity, engine, carrier, routes, permissions };
+    return { identity, engine, carrier, routes, permissions, listeners };
   }
 
   type Node = ReturnType<typeof node>;
@@ -168,13 +171,29 @@ it.each([false, true])("keeps reads, receipts and binary transfers native (gatew
   const destination = { platform: "original", channelId: "r", bindingId: "a" };
   await expect(client.sendAttachment(destination, bytes, "application/octet-stream", signal)).rejects.toThrow();
   await expect(client.transfers.upload({ purpose: "filePush", target, name: "x", mediaType: "text/plain" }, bytes)).rejects.toThrow();
-  const refs = [
-    await client.transfers.turnInput(thread, "turn.txt", "text/plain", bytes),
-    await client.transfers.threadFile(thread, "inbox.txt", bytes),
-  ];
-  const turn = await client.command({ ...command, tag: "turn.start", requestId: "submit",
-    typedInput: { input: "review", resources: refs, queuePolicy: "queue" } });
-  expect(turn).toMatchObject({ state: "dispatched", result: { turnId: "next" } });
+  const turn = await backend.startTurn({
+    ...thread, queueEntryId: "submit", input: [
+      { type: "text", text: "review" },
+      { type: "localFile", name: "turn.txt", path: file, mimeType: "text/plain", sizeBytes: bytes.length },
+      { type: "localFile", name: "inbox.txt", path: file, mimeType: THREAD_FILE_MIME, sizeBytes: bytes.length },
+    ],
+  });
+  expect(turn).toMatchObject({ queueStatus: "started", turnId: "next" });
+  const progress = vi.fn();
+  const commandFeed = client.subscribeCommand({ ...lookup, tag: "turn.start", requestId: "submit" }, progress, failed);
+  await commandFeed.resume();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(commandFeed.current?.state).toMatchObject({ state: "dispatched" });
+  for (const listener of owner.listeners) {
+    await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+      threadId: thread.threadId, origin: "manual", queueEntryId: turn.queueEntryId!, status: "terminal",
+      turnId: "next", terminalStatus: "turn/completed",
+    } } });
+  }
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(failed).not.toHaveBeenCalled();
+  expect(progress).toHaveBeenCalledWith(expect.objectContaining({ outcome: "completed" }));
+  commandFeed.suspend();
   expect(submitTurn).toHaveBeenCalledOnce();
   const [prompt, attachment] = submitTurn.mock.calls[0]![0].input;
   expect(readFileSync(JSON.parse(prompt!.text.split("\n").at(-1)!).path)).toEqual(bytes);
@@ -193,9 +212,13 @@ it.each([false, true])("keeps reads, receipts and binary transfers native (gatew
   expect(telemetry.emissions["backend.readThread"]).toBeUndefined();
   expect(telemetry.emissions.blob_chunk).toBeUndefined();
 
-  const narrow = last.server.receiveScopes & ~(Pwf3GrantScope.SCOPE_BLOB_READ | Pwf3GrantScope.SCOPE_BLOB_WRITE);
+  const narrow = last.server.receiveScopes & ~(Pwf3GrantScope.SCOPE_BLOB_READ | Pwf3GrantScope.SCOPE_BLOB_WRITE
+    | Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE);
   last.pin.scopes = narrow;
   last.server.refresh();
+  await expect(backend.renameThread({ ...thread, name: "denied" })).rejects.toThrow();
+  expect(renameThread).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
   await expect(client.transfers.threadFile(thread, "lost", bytes)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   await expect(client.transfers.download({ purpose: "filePull", target, selector: { path: file } })).rejects.toThrow();
 });

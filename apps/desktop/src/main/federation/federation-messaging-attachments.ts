@@ -114,8 +114,9 @@ export class FederationMessagingAttachmentExports {
         method: MESSAGING_ORIGINALS_METHOD, params: { kind: "request", request, receiptId }, timeoutMs: RECEIPT_MS,
       });
       if (!response.ok) return response;
-      const attachment = receipt.native && "attachments" in response.data && response.data.attachments.length === 1
-        ? response.data.attachments[0] : receipt.attachment;
+      const remote = "attachments" in response.data && response.data.attachments.length === 1
+        ? response.data.attachments[0] : undefined;
+      const attachment = receipt.native && validAttachment(remote, this.now()) ? metadata(remote) : receipt.attachment;
       const file = receipt.file;
       // Only our receiver's completed receipt selects a LOCAL path. Ignore
       // all owner-supplied paths, including a forged FilePushResult.
@@ -123,9 +124,8 @@ export class FederationMessagingAttachmentExports {
         || !attachment || !file || !validAttachment(attachment, this.now())
         || attachment.attachmentId !== request.args.attachmentId
         || file.sizeBytes !== attachment.sizeBytes || file.sha256 !== attachment.sha256
-        || !("attachments" in response.data) || response.data.attachments.length !== 1
-        || !validAttachment(response.data.attachments[0], this.now())
-        || JSON.stringify(metadata(response.data.attachments[0])) !== JSON.stringify(attachment)) return unavailable();
+        || !validAttachment(remote, this.now())
+        || JSON.stringify(metadata(remote)) !== JSON.stringify(attachment)) return unavailable();
       const data = await verifiedOriginalAttachmentBytes(file.path, attachment);
       const retained = await this.store.retain({ data, name: attachment.name, mimeType: attachment.mimeType,
         scope: { backend: request.context.backend, threadId: request.context.threadId, instanceId: peer },
