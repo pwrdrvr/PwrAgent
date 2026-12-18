@@ -54,7 +54,8 @@ export const splitMcpResult = (...sizes) => {
   return {
     ...legacy, version: 5, baseSha: null, antigravityNative: false,
     results: legacy.results.map(catalog), thirdParty: catalog(legacy.thirdParty),
-    toolUse: legacy.toolUse.map((row) => ({ ...row, title: { ...noTitle } })),
+    toolUse: [...legacy.toolUse, toolUseRow({ provider: "codex:custom-default" })]
+      .map((row) => ({ ...row, title: { ...noTitle } })),
   };
 };
 
@@ -164,3 +165,13 @@ export const hydrationResult = ({
     },
   ],
 });
+
+export const openCodeRoutes = ["acp:opencode:kimi-k3", "acp:opencode:deepseek-v4.1-flash-fast"];
+export const openCodeMcpResult = (...sizes) => {
+  const { results, toolUse, thirdParty, ...metadata } = splitMcpResult(...sizes);
+  return {
+    ...metadata, version: 6,
+    results: [...results, ...openCodeRoutes.map((provider) => ({ ...structuredClone(thirdParty), provider }))],
+    toolUse: [...toolUse.slice(0, 3), ...openCodeRoutes.map((provider) => ({ ...toolUseRow({ provider }), title: { ...noTitle } }))],
+  };
+};

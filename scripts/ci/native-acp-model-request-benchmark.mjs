@@ -236,7 +236,7 @@ try {
   if (wireArtifactPath) {
     const { PWRAGENT_MODEL_BENCH_BASE_SHA: sha, GITHUB_BASE_REF: ref } = process.env;
     const testedBase = sha && ref ? { sha, ref } : undefined;
-    await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider: `acp:${provider}`, requests: measurements, testedBase }) + "\n");
+    await appendFile(wireArtifactPath, JSON.stringify({ version: 2, provider: `acp:${provider}`, requests: measurements, testedBase }) + "\n");
   }
   const siblingPrompt = "Reply OK. Sibling workspace.";
   const siblingStart = requests.length;

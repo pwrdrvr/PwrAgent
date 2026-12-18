@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import report from "./model-request-report.cjs";
-import { hydrationResult, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
+import { hydrationResult, legacyMcpResult, mainSha, mcpResult, openCodeMcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
 
 function stripDetails(markdown) {
   return markdown.replace(/<details>[\s\S]*?<\/details>/g, "");
@@ -339,7 +339,7 @@ it("never prints identical rounded endpoints for distinct byte ceiling changes",
 it("renders identical canonical comments regardless of provider or scenario order in any artifact", () => {
   const wireProviders = ["codex", "claude", "acp:antigravity", "acp:qwen"];
   const makeWire = () => wireProviders.map((provider) => ({
-    version: 1,
+    version: 2,
     provider,
     requests: Array(10).fill({
       bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_000, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
@@ -348,8 +348,8 @@ it("renders identical canonical comments regardless of provider or scenario orde
   const canonical = report.renderComment({
     current: { ...splitResult(100, 200), baseSha: mainSha },
     baseline: splitResult(100, 200),
-    currentMcp: { ...splitMcpResult(100, 200), baseSha: mainSha },
-    baselineMcp: splitMcpResult(100, 200),
+    currentMcp: { ...openCodeMcpResult(100, 200), baseSha: mainSha },
+    baselineMcp: openCodeMcpResult(100, 200),
     currentWire: makeWire(),
     currentHydration: hydrationResult({ baseSha: mainSha }),
     baselineHydration: hydrationResult({ baseSha: null }),
@@ -368,8 +368,8 @@ it("renders identical canonical comments regardless of provider or scenario orde
     (revDef, revBaseDef, revMcp, revBaseMcp, revWire, revHyd, revBaseHyd) => {
       const current = { ...splitResult(100, 200), baseSha: mainSha };
       const baseline = splitResult(100, 200);
-      const currentMcp = { ...splitMcpResult(100, 200), baseSha: mainSha };
-      const baselineMcp = splitMcpResult(100, 200);
+      const currentMcp = { ...openCodeMcpResult(100, 200), baseSha: mainSha };
+      const baselineMcp = openCodeMcpResult(100, 200);
       const currentWire = makeWire();
       const currentHydration = hydrationResult({ baseSha: mainSha });
       const baselineHydration = hydrationResult({ baseSha: null });
@@ -446,8 +446,8 @@ it("compares federation hydration scenarios against their own baselines regardle
       const comment = report.renderComment({
         current: { ...splitResult(100, 200), baseSha: mainSha },
         baseline: splitResult(100, 200),
-        currentMcp: { ...splitMcpResult(100, 200), baseSha: mainSha },
-        baselineMcp: splitMcpResult(100, 200),
+        currentMcp: { ...openCodeMcpResult(100, 200), baseSha: mainSha },
+        baselineMcp: openCodeMcpResult(100, 200),
         currentHydration,
         baselineHydration,
         source,
