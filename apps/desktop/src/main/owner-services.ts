@@ -4,7 +4,9 @@ import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from 
 import { managedEmbeddingAvailable, MANAGED_EMBEDDING_REVISION } from "./embeddings/managed-embedding-manifest";
 import { createManagedEmbeddingOwner } from "./embeddings/managed-embedding-owner";
 import { startManagedEmbeddingProcess } from "./embeddings/managed-embedding-process";
-import { resolveActiveProfileDir } from "./profile";
+import { resolveActiveProfileDir, resolvePwragentRoot } from "./profile";
+import { resolveScratchProjectsRoots } from "./app-server/scratch-projects";
+import { tmpdir } from "node:os";
 import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
@@ -635,8 +637,17 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(
     settings, isRunning, undefined, managedEmbeddings?.connection,
   );
-  registry.setEmbeddingAgentTool(() => embeddingAgentTool(mcpEmbeddings, async (caller) =>
-    Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
+  registry.setEmbeddingAgentTool(() => embeddingAgentTool(
+    mcpEmbeddings,
+    async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
+    async (caller) => ({
+      allowedRoots: [
+        ...await registry.resolveThreadFileAccessRoots(caller.backend, caller.threadId),
+        ...resolveScratchProjectsRoots(),
+        tmpdir(),
+      ],
+      privateStorageRoots: [...registry.getLocalFilePrivateStorageRoots(), resolvePwragentRoot()],
+    }),
   ));
   const service = initializeDesktopAppServerService();
   ownerSubscriptions.add(installGithubMergeStackTransport({
