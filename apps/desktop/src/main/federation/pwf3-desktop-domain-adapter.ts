@@ -302,7 +302,7 @@ export type DesktopDomainOptions = Policy & {
   }>;
   projects?: Pick<RemoteProjectService, "handle">;
   tcp?: {
-    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove">;
+    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease">;
     threads(viewer: string): Iterable<ThreadKey>;
     // Point lookup against the same live visibility index as threads().
     hasThread(viewer: string, thread: ThreadKey): boolean;
@@ -666,7 +666,10 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     if (!lease || lease.viewer !== viewer || serviceId !== input.serviceId || serviceId !== lease.serviceId
       || lease.port !== input.port || input.expiresAtMs !== lease.expiresAtMs || lease.expiresAtMs <= BigInt(Date.now())) return;
     // A viewer that lost access can still close its streams and release the lease.
-    if (cleanup || tcp.hasThread(viewer, lease.thread)) return lease;
+    if (cleanup) return lease;
+    if (!tcp.hasThread(viewer, lease.thread)) return;
+    if (services.ownsLease(viewer, input.lease, serviceId, input.port)) return lease;
+    leases.delete(input.lease);
   }
   reads.tcpServices = async (selector, context) => {
     const items = [];

@@ -388,3 +388,39 @@ it.each(["λβ", "λδ"])("compares streamed text with the full terminal output 
   expect(live.types()).toEqual([SUB_ACK, answer === "λβ" ? EVENT_BATCH : SUB_RESET]);
   publisher.dispose();
 });
+
+it("ignores a delayed delta without changing the live cursor or current turn offsets", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const send = (turnId: string, delta: string) => publisher.agent("a", { backend, notification: {
+    method: "item/agentMessage/delta", params: { threadId, itemId: "i", turnId, delta },
+  } });
+  for (const id of ["previous", "current"]) {
+    publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turn: { id } } } });
+  }
+  send("current", "λ");
+  const before = feed.cursor();
+  const live = await watch("a", "thread", thread, before);
+  send("previous", "late");
+  expect(feed.cursor()).toEqual(before);
+  send("current", "next");
+  expect(live.batches()).toMatchObject([{ events: [{ turnId: "current", items: [{ offset: 2, content: "next" }] }] }]);
+  publisher.dispose();
+});
+
+it("refreshes only the affected exact row when setting and clearing a parent", () => {
+  const { publisher, signal } = fixture();
+  const row = (viewer: string, threadId: string) => publisher.collection(viewer, {
+    collectionId: Id.THREAD_LIST, scope: { kind: "exact", projection: "compact", selector: { ...thread, threadId } },
+  }, signal, todoPage);
+  const { backend, threadId } = thread;
+  const child = row("a", threadId);
+  const unrelated = row("a", "other");
+  const peer = row("b", threadId);
+  publisher.agent("a", { backend, notification: { method: "thread/parent/set", params: { threadId, parentThreadId: "p" } } });
+  expect(child.cursor().seq).toBe(1n);
+  publisher.agent("a", { backend, notification: { method: "thread/parent/cleared", params: { threadId } } });
+  expect([child.cursor().seq, unrelated.cursor().seq, peer.cursor().seq]).toEqual([2n, 0n, 0n]);
+  publisher.dispose();
+});

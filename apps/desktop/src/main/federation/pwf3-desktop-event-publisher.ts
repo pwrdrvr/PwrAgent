@@ -167,6 +167,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         }
         case "item/agentMessage/delta": {
           const { itemId, delta, turnId = active } = notification.params;
+          if (active && turnId && turnId !== active) return;
           if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
           // History keeps the first segment at an offset. An empty segment
           // would shadow the next real text at that same byte position.
@@ -250,6 +251,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       case "thread/todoDetails/changed":
         return notify(threadKey("todo", t));
       case "navigation/thread/seen":
+      case "thread/parent/set":
+      case "thread/parent/cleared":
       case "thread/turnQueue/updated":
       case "thread/turnQueue/reordered":
         return notify(threadKey("row", t));

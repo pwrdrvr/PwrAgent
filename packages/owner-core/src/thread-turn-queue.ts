@@ -1720,6 +1720,7 @@ export class ThreadTurnQueue {
   async releaseEntryWithDisposition(
     entryId: string,
     expected?: Omit<ThreadTurnQueueEntry, "id" | "createdAt" | "delivery">,
+    assertCurrent?: ThreadTurnQueueEditGuard,
   ): Promise<ThreadTurnQueueReleaseResult> {
     const found = this.findQueuedEntry(entryId);
     if (!found) {
@@ -1742,6 +1743,8 @@ export class ThreadTurnQueue {
     // behind it may be, and its Retry must not release theirs.
     if (!this.heldQueues.has(found.key) || !found.entry.manualReleaseRequired) {
       if (this.options.providerConcurrency?.waitStateForEntry(entryId)) {
+        // startNow claims the waiting slot synchronously, before its first await.
+        assertCurrent?.(found.entry);
         return await this.startNow(entryId);
       }
       return { disposition: "not_held", entryId };
@@ -1760,7 +1763,16 @@ export class ThreadTurnQueue {
       return { disposition: "busy", entryId };
     }
 
-    await this.withDispatchSuspended(found.entry, async () => await this.clearQueueHold(found.key, found.entry));
+    const released = await this.withDispatchSuspended(found.entry, async () => {
+      // A local edit can replace the row while this release waits for the FIFO.
+      const entries = this.queuedEntries.get(found.key)?.entries ?? [];
+      const head = entries[nextWaitingIndex(entries)];
+      if (head?.id !== entryId || !head.manualReleaseRequired || !this.heldQueues.has(found.key)) return false;
+      assertCurrent?.(head);
+      await this.clearQueueHold(found.key, head);
+      return true;
+    });
+    if (!released) return { disposition: "busy", entryId };
     const result = await this.startNext(found.key);
     if (result === "started") {
       const admitted = this.recentlyAdmittedEntries.get(entryId);

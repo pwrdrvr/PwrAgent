@@ -18,6 +18,7 @@ import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispat
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { local, page, revision, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
+import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
@@ -184,6 +185,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     project: TodoChange<"todo.project">;
     access: TodoChange<"todo.access">;
     action: TodoChange<"todo.action">;
+    reviewedStart: ReviewedTodoWorkflow;
     plan: TodoChange<"todo.plan">;
     disarm: TodoChange<"todo.disarm">;
     deploy: TodoChange<"todo.deploy">;
@@ -331,6 +333,9 @@ function boundedBody(value: string) {
 
 function operatorText({ method, params }: ListOperatorRequestsResponse["serverRequests"][number]["notification"]) {
   const lines = params.prompt ? [params.prompt] : [];
+  if (method === "mcpServer/elicitation/request" && typeof params.message === "string" && params.message !== params.prompt) {
+    lines.push(params.message);
+  }
   if (method === "item/tool/requestUserInput" && Array.isArray(params.questions)) {
     for (const question of params.questions) {
       if (typeof question?.question !== "string") continue;
@@ -610,7 +615,10 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     }),
     queueRelease: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
-      return (await registry.releaseQueuedTurnWithDisposition(i.queueEntryId)).disposition === "started" ? completed : failed;
+      const result = await registry.releaseQueuedTurnWithDisposition(i.queueEntryId, undefined, entry => {
+        if (!same(t, entry) || !queued(t, i)) throw new StaleQueueEdit();
+      });
+      return result.disposition === "started" ? completed : failed;
     }),
     queueReorder: (t, i) => editQueue(t, async () => {
       const move = destination(t, i);
@@ -766,7 +774,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     todoCheck: (scope, i, c, w) => confirm(todos.check({ scope, ...i }, { ...c, ...w })),
     todoProject: (scope, i, c, w) => confirm(todos.project({ scope, ...i }, { ...c, ...w })),
     todoAccess: (scope, i, c, w) => confirm(todos.access({ scope, ...i }, { ...c, ...w })),
-    todoAction: (scope, i, c, w) => confirm(todos.action({ scope, ...i }, { ...c, ...w })),
+    todoAction: (scope, i, c, w) => i.start
+      ? runReviewedTodoStart(scope, i, todos.reviewedStart)
+      : confirm(todos.action({ scope, ...i }, { ...c, ...w })),
     todoPlan: (scope, i, c, w) => confirm(todos.plan({ scope, ...i }, { ...c, ...w })),
     todoDisarm: (scope, i, c, w) => confirm(todos.disarm({ scope, ...i }, { ...c, ...w })),
     todoDeploy: (scope, i, c, w) => confirm(todos.deploy({ scope, ...i }, { ...c, ...w })),

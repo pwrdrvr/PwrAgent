@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
-import { commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
+import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
+import { CommandError, commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -11,6 +11,9 @@ import { commands, queries, PeerRole, type Dispatch, type DomainRead } from "@pw
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import type { RunThreadTodoActionRequest, ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { DomainCommandRpc } from "../federation/pwf3-domain-command-rpc";
+import { dispatchReviewedTodoStart } from "../federation/pwf3-todo-start";
 import { FederationServices } from "../federation/federation-services";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 import { createDesktopDomainAdapter, createDesktopDomainDispatcher, type DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
@@ -374,7 +377,7 @@ it("rejects use of a different caller's TCP lease before invoking the stream ser
     tcp: {
       threads: () => [target], hasThread: () => true,
       services: {
-        list: async () => [{ serviceId: "s", port: 8080 }], lease: async () => ({ leaseId: "lease" }),
+        list: async () => [{ serviceId: "s", port: 8080 }], lease: async () => ({ leaseId: "lease" }), ownsLease: () => true,
       } as unknown as NonNullable<DesktopDomainOptions["tcp"]>["services"],
     },
     writes: { tcpOpen },
@@ -463,7 +466,7 @@ it("rejects a TCP removal if the viewer released its lease during discovery", as
         await onList();
         return [{ serviceId: "s", port: 8080 }];
       },
-      lease: async () => ({ leaseId: "l" }), release: vi.fn(), remove,
+      lease: async () => ({ leaseId: "l" }), ownsLease: () => true, release: vi.fn(), remove,
     },
   } } as unknown as DesktopPlatformServices;
   const owner = profile()({}, deps);
@@ -587,4 +590,69 @@ it("rejects new TCP streams after the viewer loses thread visibility", async () 
   owner.visible.clear();
   expect((await owner.open(input)).outcome).toBe("failed");
   expect(owner.tcpOpen).not.toHaveBeenCalled();
+});
+
+it("rejects removal after disconnect even when the same viewer acquires a replacement lease", async () => {
+  const owner = tcpOwner();
+  const service = await owner.advertise(8080);
+  const stale = await owner.lease(service);
+  const staleStream = await owner.lease(service);
+  owner.services.disconnect("viewer");
+  const fresh = await owner.lease(service);
+  expect((await owner.remove(stale)).outcome).toBe("failed");
+  expect((await owner.open(staleStream)).outcome).toBe("failed");
+  expect(owner.tcpOpen).not.toHaveBeenCalled();
+  expect(owner.services.leaseHolders(service.serviceId)).toEqual(["viewer"]);
+  expect((await owner.remove(fresh)).outcome).toBe("completed");
+});
+
+it("rechecks the owner lease after a disconnect during TCP service lookup", async () => {
+  const owner = tcpOwner();
+  const service = await owner.advertise(8080);
+  const lease = await owner.lease(service);
+  owner.threadExists.mockImplementationOnce(async () => {
+    owner.services.disconnect("viewer");
+    return true;
+  });
+  expect((await owner.remove(lease)).outcome).toBe("failed");
+  expect(await owner.services.list({ backend: "codex", threadId: target.threadId })).toEqual([service]);
+});
+
+it("preserves reviewed to-do start results and prelaunch refusals across receipt replay", async () => {
+  const card: ThreadTodo = { id: "card", backend: "codex", threadId: "parent", title: "Run", kind: "handoff",
+    status: "open", action: { type: "start_thread", prompt: "Start" }, createdAt: 1, updatedAt: 2 };
+  const startedThread = { backend: "codex", threadId: "child" } as const;
+  const run = vi.fn(async (_request: RunThreadTodoActionRequest) => ({ todo: {
+    ...card, updatedAt: 3, status: "done" as const, startedThread, result: "Started",
+  } }));
+  const action = vi.fn(async () => true);
+  const services = { todos: { action, reviewedStart: { get: () => card, run } } } as unknown as DesktopPlatformServices;
+  const open = profile();
+  let owner = open({}, services);
+  const client: Pick<DomainCommandRpc, "dispatch" | "receipt"> = {
+    async dispatch(command) {
+      try {
+        return { ok: true, value: await owner.dispatch(command, context) };
+      } catch (error) {
+        if (error instanceof CommandError) return failure(error.code);
+        throw error;
+      }
+    },
+    async receipt(request) { return { ok: true, value: owner.receipt(request, context) }; },
+  };
+  const request: RunThreadTodoActionRequest = {
+    id: card.id, reviewedCard: card,
+    seenPrompt: "Start", seenExecutionMode: "inherit", cyberAccessProgram: "daybreakBlue",
+    modelSettings: { backend: "codex", model: "sol" },
+  };
+  await expect(dispatchReviewedTodoStart("owner", client, { ...request, seenPrompt: "stale" }))
+    .rejects.toThrow("proposal changed");
+  expect(run).not.toHaveBeenCalled();
+  owner = open({}, services);
+  const result = await dispatchReviewedTodoStart("owner", client, request);
+  expect(result).toMatchObject({ startedThread, result: "Started", updatedAt: 3 });
+  owner = open({}, services);
+  expect(await dispatchReviewedTodoStart("owner", client, request)).toEqual(result);
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: card.id, seenPrompt: "Start" }));
+  expect(action).not.toHaveBeenCalled();
 });

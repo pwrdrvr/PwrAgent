@@ -2,7 +2,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { commands, PeerRole, queries } from "@pwragent/shared/contracts/pwf3-registry";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createOverlayStoreMock, discoverCodexBackendForTest, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 
 const thread = { backend: "codex", threadId: "one" } as const;
@@ -249,4 +249,52 @@ it.each(["pause", "reorder", "anchor"] as const)("rejects a stale %s after a loc
   const updated = registry.getQueuedTurnsForThread(thread);
   expect(updated[operation === "pause" ? 0 : 1]?.queueEntryId).toBe("a");
   if (operation === "pause") expect(updated[0]?.paused).toBeFalsy();
+});
+
+it("keeps the reviewed hold when input changes before the FIFO release callback", async () => {
+  const codexClient = new MockBackendClient({});
+  const registry = createDesktopBackendRegistry({
+    codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+  });
+  onTestFinished(() => registry.close());
+  await discoverCodexBackendForTest(registry);
+  const threadId = thread.threadId;
+  await registry.publishLocalEvent({ backend: thread.backend, notification: {
+    method: "turn/started", params: { threadId, turnId: "active", turn: { id: "active" } },
+  } });
+  const queueEntryId = "held";
+  await registry.submitTurn({ ...thread, queueEntryId, input: [{ type: "text", text: "reviewed" }] });
+  await registry.publishLocalEvent({ backend: thread.backend, notification: {
+    method: "turn/failed", params: { threadId, turnId: "active",
+      turn: { id: "active", status: "failed", error: { message: "Review before retry" } } },
+  } });
+  expect(registry.getQueuedTurnsForThread(thread)).toMatchObject([{ manualReleaseRequired: true, displayText: "reviewed" }]);
+  const checked = Promise.withResolvers<void>();
+  const edited = new Uint8Array(16).fill(1);
+  const { writes } = handlers({ registry, turns: { queueRevision() {
+    checked.resolve();
+    return registry.getQueuedTurnsForThread(thread)[0]?.displayText === "reviewed" ? version : edited;
+  } } });
+  const release = (expectedRevision: Uint8Array) => writes.queueRelease(thread, { queueEntryId, expectedRevision }, caller, work);
+  const stale = release(version);
+  await checked.promise;
+  registry.updateQueuedTurnInput(queueEntryId, [{ type: "text", text: "different" }]);
+  expect(await stale).toEqual(refused);
+  expect(codexClient.startTurnCallCount).toBe(0);
+  expect(registry.getQueuedTurnsForThread(thread)).toMatchObject([{ manualReleaseRequired: true, displayText: "different" }]);
+  expect(await release(edited)).toMatchObject({ outcome: "completed" });
+  expect(codexClient.startTurnCallCount).toBe(1);
+});
+
+it("projects the workflow elicitation message within the operator body budget", async () => {
+  const message = "Approve deployment? " + "界".repeat(16000);
+  const serverRequests = [{ backend: thread.backend, createdAt: 1, notification: {
+    method: "mcpServer/elicitation/request", params: {
+      threadId: thread.threadId, requestId: "workflow-1", mode: "form", serverName: "PwrAgent Workflow", message,
+    },
+  } }];
+  const { reads } = handlers({ operator: { requests: () => ({ serverRequests, questions: [] }) } });
+  const { items } = await reads.operatorRequests({ thread, filter: "pending" }, caller);
+  expect(items[0]?.text).toMatch(/^Approve deployment\? 界+$/);
+  expect(Buffer.byteLength(items[0]!.text)).toBeLessThanOrEqual(32768);
 });

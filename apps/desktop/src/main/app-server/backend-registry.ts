@@ -14510,6 +14510,7 @@ export class DesktopBackendRegistry {
   async releaseQueuedTurnWithDisposition(
     entryId: string,
     expected?: Omit<ThreadTurnQueueEntry, "id" | "createdAt" | "delivery">,
+    assertCurrent?: ThreadTurnQueueEditGuard,
   ): Promise<ReleaseQueuedTurnResponse> {
     const acceptance = expected ? {
       ...expected,
@@ -14533,7 +14534,7 @@ export class DesktopBackendRegistry {
         return { queueEntryId: entryId, disposition: "busy" };
       }
     }
-    const result = await this.threadTurnQueue.releaseEntryWithDisposition(entryId, acceptance);
+    const result = await this.threadTurnQueue.releaseEntryWithDisposition(entryId, acceptance, assertCurrent);
     return {
       queueEntryId: entryId,
       disposition: result.disposition,
