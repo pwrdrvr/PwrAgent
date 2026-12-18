@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import { ProviderConcurrencyScheduler } from "@pwragent/owner-core/provider-concurrency-scheduler";
 import { StaleWorkflowCheckpoint, type WorkflowRun, type WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { WorkflowGraphStore, type WorkflowEntry } from "@pwragent/sqlite-storage/workflow-graph-store";
@@ -13,6 +14,8 @@ import { ScriptFileStore } from "../scripts/script-file-store";
 import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { workflowScriptJournal } from "../workflows/workflow-script-journal";
 import { WorkflowService } from "../workflows/workflow-service";
@@ -37,23 +40,28 @@ it.each(["model", "nested"])("reopens twice with one recorded %s failure and one
     if (failure === "nested") throw Error("private nested error");
     return { number: 7 };
   });
-  const prompt = vi.fn(async () => {
+  const models = ["first", "second"].map(id => ({
+    id, supportsReasoning: true, reasoningEfforts: ["low"], defaultReasoningEffort: "low",
+  }));
+  const selection = { model: { kind: "group", members: models.map(({ id }) => ({ backend: "codex", model: id })) } };
+  const prompt = vi.fn(async ({ model }: { model: string }) => {
     if (failure === "model") throw Error("private provider error");
+    if (model === "first") return { status: "unavailable", reason: "configured_helper_model_unavailable" };
     return { status: "ok", object: { text: "private answer" } };
   });
-  const route = { original: { backend: "codex" }, effective: { backend: "codex" }, matchedRuleIds: ["rule"],
-    matchedRules: [{ id: "rule", version: 1 }], changed: false, auditReason: "unchanged", diagnostics: [] };
   const host = {
-    turnRouting: {
-      groupSelection: () => ({}),
-      admitSelection: async ({ report }: { report: (value: typeof route) => void }) => { report(route); return route; },
-    },
+    onProviderConcurrencyAdmitted: () => () => {},
     getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
     resolveThreadFileAccessRoots: async () => [tempDir], callScriptTool: nested, generateStructuredObject: prompt,
   } as unknown as DesktopBackendRegistry;
 
   function open(crash: boolean) {
     const db = StateDb.open(dbPath);
+    const scheduler = new ProviderConcurrencyScheduler();
+    Object.assign(host, {
+      turnRouting: new TurnRoutingService(new TurnRoutingStore(db), undefined, async () => ({ models }), () => true),
+      getProviderConcurrencyScheduler: () => scheduler,
+    });
     const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
     const scripts = new ScriptService(host, registry);
     const terminal = Promise.withResolvers<WorkflowRun>();
@@ -83,7 +91,7 @@ it.each(["model", "nested"])("reopens twice with one recorded %s failure and one
     owner.registry.upsert({ slug: "parent", capabilities: { tools: ["get_forge_status"], scripts: true, agentPrompt: true },
       source: `export default async function(ctx) {
         const result = await ctx.step.swarmScript("private label", { slug: "inner", revision: "${child.revision}" }).catch(e => e.code);
-        const answer = await ctx.step.rawLlm("review", { prompt: "private prompt" }).catch(e => e.code);
+        const answer = await ctx.step.rawLlm("review", { prompt: "private prompt", selection: ${JSON.stringify(selection)} }).catch(e => e.code);
         if ("${failure}" === "model" ? result.number === 7 && answer === "CALL_FAILED"
           : result === "CALL_FAILED" && answer === "private answer") return "accepted";
         throw Error("wrong replay");
@@ -101,14 +109,18 @@ it.each(["model", "nested"])("reopens twice with one recorded %s failure and one
     // Simulate process loss before parent history insertion. A reconstructed
     // record must carry exactly the counters and receipts of a live guest.
     const runs = (slug: string) => owner.scripts.handle("script_runs", { slug }, { ...actor, transport: "mcp" });
-    const [live] = await runs("parent") as { runId: string }[];
+    const [live] = await runs("parent") as import("@pwragent/shared/scripts").ScriptRunRecord[];
     const steps = [
       { kind: "swarmScript", labelDigest: labelDigest("private label"), outcome: failure === "nested" ? "failed" : "completed" },
       { kind: "rawLlm", labelDigest: labelDigest("review"), outcome: failure === "model" ? "failed" : "completed" },
     ];
     expect(live).toMatchObject({ steps });
     expect(JSON.stringify(live)).not.toContain("private label");
-    expect(live).toMatchObject({ toolCallCount: 1, agentPromptCount: 1, prompts: [expect.anything()], routes: [route] });
+    const final = failure === "model"
+      ? { chosenIndex: 0, stopped: "unconfirmed", failures: [{ index: 0, reason: "unconfirmed" }] }
+      : { chosenIndex: 1, failures: [{ index: 0, reason: "model_unavailable" }] };
+    expect(live).toMatchObject({ toolCallCount: 1, agentPromptCount: 1, prompts: [expect.anything()] });
+    expect(live?.routes?.at(-1)?.trace).toMatchObject(final);
     owner.db.raw.prepare("DELETE FROM script_runs WHERE json_extract(metadata, '$.runId') = ?").run(live!.runId);
     for (const crash of [true, false]) {
       loseGuestResult(owner.db, original.id);
@@ -119,7 +131,7 @@ it.each(["model", "nested"])("reopens twice with one recorded %s failure and one
       expect(await owner.terminal).toMatchObject({ id: original.id, status: "succeeded", count: 1 });
       expect(guest).toHaveBeenCalledOnce();
       expect(nested).toHaveBeenCalledOnce();
-      expect(prompt).toHaveBeenCalledOnce();
+      expect(prompt.mock.calls.map(([request]) => request.model)).toEqual(failure === "model" ? ["first"] : ["first", "second"]);
     }
     const parents = await runs("parent") as { runId: string }[];
     const recovered = steps.map(step => ({ ...step, replayed: true }));
@@ -131,11 +143,15 @@ it.each(["model", "nested"])("reopens twice with one recorded %s failure and one
     expect(detail).toMatchObject({ steps: [{ accounting: [{ scriptSteps: recovered }] }] });
     expect(JSON.stringify(detail)).not.toContain("private label");
     expect(history.steps![0]!.prompts).toHaveLength(1);
-    expect(history.steps![0]!.routes).toHaveLength(1);
+    const routes = history.steps![0]!.routes!;
+    expect(routes.at(-1)?.trace).toMatchObject(final);
+    expect(new Set(routes.map(route => route.trace!.dispatchId)).size).toBe(1);
     expect(owner.db.raw.prepare("SELECT id FROM automation_savings WHERE run_id = ?").all(original.id)).toHaveLength(1);
     expect(JSON.stringify(owner.db.raw.prepare("SELECT * FROM workflow_action_journal").all())).not.toContain("private");
     if (failure === "model") {
       expectSqliteWriteBudget({ scenario: "workflow-script-steps", note: "Pinned nested success and paid failure before lost graph checkpoint", writes });
+    } else {
+      expectSqliteWriteBudget({ scenario: "workflow-script-fallback", note: "Pinned nested failure and one accepted group helper after refusal", writes });
     }
   } finally {
     owner.close();

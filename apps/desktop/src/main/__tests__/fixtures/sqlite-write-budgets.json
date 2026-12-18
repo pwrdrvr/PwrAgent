@@ -1,9 +1,10 @@
 {
+  "workflow-script-fallback": {"commits": 17, "note": "Pinned nested failure and one accepted group helper after refusal", "observedWalBytes": 284280, "rowsChanged": 18, "statements": 22},
   "workflow-script-retire": {"commits": 12, "note": "Checkpoint script result and retire its raw handoff payload", "observedWalBytes": 218360, "rowsChanged": 20, "statements": 21},
   "workflow-script-cancel": {"commits": 10, "note": "Cancel admitted task and retire abandoned script label", "observedWalBytes": 193640, "rowsChanged": 15, "statements": 15},
   "workflow-script-mixed": {"commits": 13, "note": "Complete task, revoke replay proof and commit guest KV", "observedWalBytes": 234840, "rowsChanged": 22, "statements": 23},
   "workflow-script-task": {"commits": 7, "note": "Claim graph script and admit its exact handoff turn", "observedWalBytes": 135960, "rowsChanged": 10, "statements": 10},
-  "workflow-script-steps": {"commits": 13, "note": "Pinned nested success and paid failure before lost graph checkpoint", "observedWalBytes": 206000, "rowsChanged": 14, "statements": 16},
+  "workflow-script-steps": {"commits": 15, "note": "Pinned nested success and paid failure before lost graph checkpoint", "observedWalBytes": 243080, "rowsChanged": 16, "statements": 20},
   "workflow-wait-fork": {"commits": 1, "note": "Fork an expired wait with one inherited event claim", "observedWalBytes": 32960, "rowsChanged": 5, "statements": 5},
   "workflow-extraction": {"commits": 8, "note": "Run the pinned helper and validate its extracted array", "observedWalBytes": 144200, "rowsChanged": 14, "statements": 15},
   "workflow-disarm-read": {"commits": 1, "note": "Cancel a retrying read before the next admission", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
