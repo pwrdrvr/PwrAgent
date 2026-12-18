@@ -177,6 +177,7 @@
     "Connection test",
     "Dimensions",
     "Document prefix",
+    "In use now",
     "Let agents request embeddings",
     "Local setup",
     "Managed local model",
@@ -185,6 +186,7 @@
     "Ollama",
     "Query prefix",
     "Runtime download",
+    "Total download",
     "llama.cpp"
   ],
   "models/grok": [

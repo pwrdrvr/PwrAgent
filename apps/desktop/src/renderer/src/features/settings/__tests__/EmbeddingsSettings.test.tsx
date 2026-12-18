@@ -433,26 +433,153 @@ describe("Embeddings nav entry", () => {
 });
 
 describe("managed local model settings", () => {
-  it("discloses both pinned downloads before an explicit activation", async () => {
-    const status = {
-      model: { name: "BGE Small English v1.5", bytes: 67_582_560, context: 512 },
-      runtime: { name: "llama.cpp b13435", bytes: 17_775_148 },
-      selected: false, phase: "idle" as const, downloadedBytes: 0,
-    };
-    let current: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus = status;
-    const setup = vi.fn(async (action: string) => {
-      if (action === "enable") current = { ...status, phase: "downloading", downloadedBytes: 100 };
+  type ManagedStatus = import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus;
+  const IDLE: ManagedStatus = {
+    model: { name: "BGE Small English v1.5", bytes: 67_582_560, context: 512 },
+    runtime: { name: "llama.cpp b13435", bytes: 17_775_148 },
+    selected: false, phase: "idle", downloadedBytes: 0,
+  };
+  const TOTAL = IDLE.model.bytes + IDLE.runtime.bytes;
+  const OPENAI_SAVED: EmbeddingSettings = { provider: "openai", model: "text-embedding-3-small", dimensions: 1536 };
+  const MANAGED_SAVED: EmbeddingSettings = { ...LOCAL_SAVED, managedLocal: true };
+
+  /** An owner that answers each action from `next`, and `status` with the last answer. */
+  function owner(initial: ManagedStatus, next: Partial<Record<"enable" | "cancel", ManagedStatus>> = {}) {
+    let current = initial;
+    const request = vi.fn(async (action: string) => {
+      if (action === "enable" && next.enable) current = next.enable;
+      if (action === "cancel" && next.cancel) current = next.cancel;
       return current;
     });
-    renderScreen(undefined, {}, { managedEmbeddings: setup });
-    expect(await screen.findByText("67.6 MB")).toBeVisible();
-    expect(screen.getByText("17.8 MB")).toBeVisible();
-    expect(setup.mock.calls.map(([action]) => action)).toEqual(["status"]);
-    fireEvent.click(screen.getByRole("button", { name: "Set up local embeddings" }));
-    expect(screen.getByText(/Downloads up to 85.4 MB/)).toBeVisible();
-    expect(setup.mock.calls.map(([action]) => action)).toEqual(["status"]);
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Download and enable" })));
-    expect(setup.mock.calls.filter(([action]) => action === "enable")).toHaveLength(1);
-    expect(screen.getByRole("progressbar", { name: "Local embedding download" })).toBeVisible();
+    return {
+      request,
+      actions: () => request.mock.calls.map(([action]) => action).filter((action) => action !== "status"),
+      set: async (status: ManagedStatus) => {
+        current = status;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+      },
+    };
+  }
+
+  function inUseValue(): string {
+    const label = screen.getByText("In use now");
+    const field = label.closest(".settings-field");
+    return field?.querySelector(".settings-field__control")?.textContent
+      ?? field?.textContent?.replace(/^In use now/, "") ?? "";
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows each download and their total in one unit before any download", async () => {
+    const setup = owner(IDLE);
+    renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
+    expect(await screen.findByText("64 MB")).toBeVisible();
+    expect(screen.getByText("17 MB")).toBeVisible();
+    expect(screen.getByText("81 MB")).toBeVisible();
+    expect(screen.getByText("Total download")).toBeVisible();
+    expect(screen.getByText("Setup switches to this model only after it answers a test input on this Mac."))
+      .toBeVisible();
+    expect(inUseValue()).toContain("OpenAI");
+    expect(setup.actions()).toEqual([]);
+  });
+
+  it("asks before downloading, names the provider that stays in use, and keeps focus on the next action", async () => {
+    const setup = owner(IDLE, { enable: { ...IDLE, phase: "downloading", downloadedBytes: 40 * 1024 * 1024 } });
+    renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
+    const start = await screen.findByRole("button", { name: "Set up local embeddings" });
+    start.focus();
+    fireEvent.click(start);
+    expect(setup.actions()).toEqual([]);
+    expect(screen.getByText("Download 81 MB and enable?")).toBeVisible();
+    const confirm = screen.getByRole("button", { name: "Download and enable" });
+    expect(confirm).toHaveAccessibleDescription(/OpenAI stays in use until then\./);
+    expect(confirm).toHaveFocus();
+
+    await act(async () => fireEvent.click(confirm));
+    expect(setup.actions()).toEqual(["enable"]);
+    expect(screen.getByRole("progressbar", { name: "Download 49%" })).toBeVisible();
+    expect(screen.getByText("40 MB of 81 MB")).toBeVisible();
+    expect(screen.getByText("OpenAI stays in use until this finishes. Saving a change below cancels setup."))
+      .toBeVisible();
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+  });
+
+  it("leaves the consent without downloading when it is cancelled", async () => {
+    const setup = owner(IDLE);
+    renderScreen(undefined, {}, { managedEmbeddings: setup.request });
+    fireEvent.click(await screen.findByRole("button", { name: "Set up local embeddings" }));
+    expect(screen.getByRole("button", { name: "Download and enable" }))
+      .toHaveAccessibleDescription(/Embeddings stay off until then\./);
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    fireEvent.click(cancel);
+    expect(screen.queryByText("Download 81 MB and enable?")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Set up local embeddings" })).toHaveFocus();
+    expect(setup.actions()).toEqual([]);
+  });
+
+  it("offers no Cancel while the setting is being written, and holds focus in the setup group", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const setup = owner({ ...IDLE, phase: "starting", downloadedBytes: TOTAL });
+    renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
+    const cancel = await screen.findByRole("button", { name: "Cancel" });
+    cancel.focus();
+    await setup.set({ ...IDLE, phase: "activating", downloadedBytes: TOTAL });
+    expect(screen.getByText("Saving the local model as your embeddings provider.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Local model setup" })).toHaveFocus();
+  });
+
+  it("says why setup is unavailable while Embeddings has unsaved edits", async () => {
+    const setup = owner(IDLE);
+    renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
+    const start = await screen.findByRole("button", { name: "Set up local embeddings" });
+    expect(start).toBeEnabled();
+    chooseProvider("Off");
+    expect(start).toBeDisabled();
+    expect(start).toHaveAccessibleDescription("Save or discard your Embeddings changes first.");
+  });
+
+  it("starts a saved, stopped model without a second consent", async () => {
+    const setup = owner({ ...IDLE, selected: true }, { enable: { ...IDLE, selected: true, phase: "starting" } });
+    renderScreen(MANAGED_SAVED, {}, { managedEmbeddings: setup.request });
+    const start = await screen.findByRole("button", { name: "Start local model" });
+    expect(inUseValue()).toContain("This model, stopped");
+    expect(screen.getByText("Starts the saved local model. It downloads only files that are missing, up to 81 MB."))
+      .toBeVisible();
+    await act(async () => fireEvent.click(start));
+    expect(setup.actions()).toEqual(["enable"]);
+    expect(screen.queryByText(/and enable\?/)).not.toBeInTheDocument();
+  });
+
+  it("reports Ready only for a selected, answering model and points to the manual and hosted paths", async () => {
+    const setup = owner({ ...IDLE, selected: true, phase: "ready", downloadedBytes: TOTAL });
+    renderScreen(MANAGED_SAVED, {}, { managedEmbeddings: setup.request });
+    expect(await screen.findByText("Ready")).toBeVisible();
+    expect(inUseValue()).toContain("This model");
+    expect(screen.getByText("Answered a test input on this Mac.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Use a manual server" })).toBeEnabled();
+    expect(screen.getByText(/The hosted providers are under Provider too\./)).toBeVisible();
+  });
+
+  it("keeps the saved provider after a failed setup and retries without a second consent", async () => {
+    const setup = owner(
+      { ...IDLE, phase: "failed", error: "Local embedding setup failed. Retry the download or start." },
+      { enable: { ...IDLE, phase: "downloading", downloadedBytes: 0 } },
+    );
+    renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
+    // The card chip and the strip eyebrow both say so.
+    expect(await screen.findAllByText("Setup failed")).toHaveLength(2);
+    expect(screen.getByText("OpenAI is still in use. Files that passed their check are kept.")).toBeVisible();
+    const retry = screen.getByRole("button", { name: "Try again" });
+    retry.focus();
+    await act(async () => fireEvent.click(retry));
+    expect(setup.actions()).toEqual(["enable"]);
+    expect(screen.getByText("Looking for verified files already on this Mac.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
   });
 });

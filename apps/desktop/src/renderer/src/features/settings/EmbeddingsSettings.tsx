@@ -408,7 +408,12 @@ export function EmbeddingsScreen(props: {
         help="Turns text into vectors for PwrAgent features that ask for them and, when you allow it, for agents. This returns embeddings only. It does not index or search anything."
       />
       <ManagedEmbeddingsSettings desktopApi={desktopApi} selected={saved?.managedLocal === true}
-        locked={disabled || draft.dirty} onEnabled={refreshManagedSelection} onManual={switchToManual} />
+        inUseLabel={savedProvider === "off"
+          ? undefined
+          : savedProvider === "local" ? "Your local server" : embeddingProviderLabel(savedProvider)}
+        locked={disabled || draft.dirty}
+        lockedReason={draft.dirty ? "Save or discard your Embeddings changes first." : undefined}
+        onEnabled={refreshManagedSelection} onManual={switchToManual} />
       <SettingsSection
         title="Provider"
         sectionId="embeddings-provider"

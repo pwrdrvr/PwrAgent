@@ -33958,6 +33958,38 @@ button.stack-display__thread,
   padding: 12px 18px 16px;
 }
 
+/* Managed local embeddings: the consent, progress and failure strip, the
+   lock reason, then the setup buttons. The group takes focus only while a
+   phase offers no button, so the keyboard keeps its place. */
+.settings-managed-embeddings__actions:focus {
+  outline: none;
+}
+
+.settings-managed-embeddings__actions:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.settings-managed-embeddings__strip {
+  display: grid;
+  gap: 8px;
+  padding: 12px 18px 16px;
+}
+
+.settings-managed-embeddings__strip .progress-strip {
+  max-width: none;
+}
+
+.settings-managed-embeddings__strip > .settings-row__error {
+  margin: 0;
+}
+
+.settings-managed-embeddings__actions > .settings-field__help {
+  margin: 0;
+  padding: 0 18px 16px;
+}
+
 /* `ReleaseNotesLink` wearing `.button` — the only surface where it does.
    It stands beside "Open changelog", which does the neighboring job, and
    all this rule adds is room for the trailing popout glyph. */
