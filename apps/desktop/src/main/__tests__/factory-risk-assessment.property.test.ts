@@ -1,5 +1,7 @@
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
+import { createManualPrRun } from "@pwragent/owner-core/factory-autopilot-engine";
+import { deriveFactoryEvidence, type FactoryEvidenceInput } from "@pwragent/owner-core/factory-evidence";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import { fetchGithubPrLiveSnapshot, type GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
@@ -29,11 +31,28 @@ function live(headOid = head, baseOid = base, previousPath?: string): GithubPrLi
   };
 }
 
+function checkEvidence(override: Partial<FactoryEvidenceInput> = {}) {
+  return deriveFactoryEvidence({
+    repositoryId: "repo", pullRequest: {
+      number: 1, url: "https://github.com/owner/repo/pull/1", title: "Document installation",
+      firstParty: true, lifecycle: "open", draft: false,
+    },
+    revision: { headOid: head, baseOid: base }, requiredChecks: [],
+    checks: [{ kind: "test", name: "Build", headOid: head, status: "current", source: "github" }],
+    checkContextsComplete: true, checksTruncated: false, checkRollup: "SUCCESS", reviews: [], reviewCoverage: "complete",
+    ...override,
+  });
+}
+
 function input(snapshot = live()): FactoryRiskInput {
   return {
     projectKey: "project", repository: "owner/repo", prNumber: 1, prUrl: "https://github.com/owner/repo/pull/1",
     caller: { backend: "codex", threadId: "test" }, threadRef: "pwragent://thread/test?backend=codex",
     policy: defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: snapshot.baseOid!, found: true }),
+    evidence: checkEvidence({
+      revision: { headOid: snapshot.headOid!, baseOid: snapshot.baseOid! },
+      checks: [{ kind: "test", name: "Build", headOid: snapshot.headOid, status: "current", source: "github" }],
+    }),
     live: snapshot, ready: true, settledReviews: [], reviewedHeadOid: snapshot.headOid,
   };
 }
@@ -150,19 +169,183 @@ it("never accepts partial, unknown, low-confidence or mismatched model answers",
   }
 });
 
+it("selects the live target tip for open PRs even when the recorded base lags", async () => {
+  const tip = "c".repeat(40);
+  const read = (target?: string) => fetchGithubPrLiveSnapshot({
+    repository: "owner/repo", prNumber: 1,
+    requestGithub: async (_, request) => {
+      const query = (request.body as { query: string }).query;
+      return { data: { repository: { pullRequest: {
+        state: "OPEN", isDraft: false, headRefOid: head, baseRefOid: base,
+        ...(/baseRef\s*\{\s*target\s*\{\s*oid/.test(query) ? { baseRef: { target: { oid: target } } } : {}),
+      } } } };
+    },
+  });
+  expect((await read(tip))?.baseOid).toBe(tip);
+  expect((await read())?.baseOid).toBeUndefined();
+});
+
+it("holds a failed verifier even with green CI and omits unverified screenshots", async () => {
+  const request = input();
+  const run = createManualPrRun({
+    ...request, title: "Update", url: request.prUrl, repositoryId: "repo", headOid: head, baseOid: base, now: 1,
+  });
+  const invoke = vi.fn(async () => answer);
+  const assess = createFactoryRiskAssessor({ ...ports(), invokeFactoryAssessment: invoke });
+  run.verification = {
+    headOid: head, checksState: "passed", verifierPassed: false, verifiedAt: 1,
+    artifacts: [{ kind: "screenshot", label: "failed screenshot" }],
+  };
+  const result = await assess({ ...request, run });
+  expect(result.assessment.status).toBe("hold");
+  expect(result.assessment.tests).not.toContain("screenshot — failed screenshot");
+  expect(invoke).not.toHaveBeenCalled();
+  delete run.verification.verifierPassed;
+  expect((await assess({ ...request, run })).decision?.change.visualProof).not.toBe(true);
+  run.verification.verifierPassed = true;
+  expect((await assess({ ...request, run })).decision?.change.visualProof).toBe(true);
+});
+
+it("distinguishes no selected required checks from pending or truncated check evidence", async () => {
+  const invoke = vi.fn(async () => answer);
+  const assess = createFactoryRiskAssessor({ ...ports(), invokeFactoryAssessment: invoke });
+  for (const evidence of [undefined, checkEvidence({ checksTruncated: true }), checkEvidence({ workflowsPending: true })]) {
+    expect((await assess({ ...input(), evidence })).assessment.status).toBe("hold");
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  expect((await assess(input())).assessment.status).toBe("assessed");
+});
+
+it("never upgrades head-only tests or reviews to integration proof", async () => {
+  const invoke = vi.fn<FactoryRiskPorts["invokeFactoryAssessment"]>(async () => answer);
+  await createFactoryRiskAssessor({ ...ports(), invokeFactoryAssessment: invoke })(input());
+  const packet = invoke.mock.calls[0]![2];
+  const items = packet.evidence as { kind: string; headSha: string; baseSha?: string; observation: string }[];
+  expect(items.filter((item) => item.kind === "integration")).toEqual([
+    expect.objectContaining({ headSha: head, baseSha: base, observation: expect.stringContaining("absent") }),
+  ]);
+  expect(items.filter((item) => item.kind !== "integration")).toHaveLength(3);
+  for (const item of items.filter((row) => row.kind !== "integration")) {
+    expect(item.headSha).toBe(head);
+    expect(item.baseSha).toBeUndefined();
+  }
+});
+
+it("does not reuse another account's answer for the same packet and plan", async () => {
+  let account = "first";
+  const invoke = vi.fn(async () => answer);
+  const assess = createFactoryRiskAssessor({
+    ...ports(), invokeFactoryAssessment: invoke,
+    resolveDecisionAuthority: async () => ({
+      provider: "jev", model, planDigest: "plan", expectedApiKeyId: account, prepareDispatch: async () => () => {},
+    }),
+  });
+  expect((await assess(input())).assessment.status).toBe("assessed");
+  account = "second";
+  invoke.mockRejectedValueOnce(new Error("offline"));
+  expect((await assess(input())).assessment.status).toBe("hold");
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("settles a provider overrun exactly once before holding the decision", async () => {
+  const settle = vi.fn(async (_actualUsd: number) => {});
+  const assess = createFactoryRiskAssessor({
+    ...ports(),
+    resolveDecisionAuthority: async () => ({
+      provider: "jev", model, maxUsd: 0.02, prepareDispatch: async () => () => {}, settle,
+    }),
+    invokeFactoryAssessment: async () => ({
+      ...answer, usage: { priceStatus: "estimated", estimatedCostUsd: 0.03 },
+    }),
+  });
+  for (const result of await Promise.all([assess(input()), assess(input())])) {
+    expect(result.assessment).toMatchObject({ status: "hold", spendUsd: 0.03, reason: expect.stringContaining("exceeded") });
+  }
+  expect(settle).toHaveBeenCalledExactlyOnceWith(0.03);
+});
+
+it("holds after restart without redispatching a previously claimed assessment", async () => {
+  const claims = new Set<string>();
+  const wire = vi.fn(async () => answer);
+  const restart = () => createFactoryRiskAssessor({
+    ...ports(),
+    resolveDecisionAuthority: async (_project, _thread, claimId) => {
+      let duplicate = false;
+      return {
+        provider: "jev", model, planDigest: "plan",
+        previouslyClaimed: () => duplicate,
+        prepareDispatch: async () => {
+          duplicate = claims.has(claimId);
+          if (duplicate) throw new Error("Factory charge already claimed");
+          claims.add(claimId);
+          return () => {};
+        },
+      };
+    },
+    invokeFactoryAssessment: async (_caller, authority) => {
+      try {
+        (await authority.prepareDispatch())();
+      } catch {
+        throw new Error("Decision dispatch failed");
+      }
+      return await wire();
+    },
+  });
+  expect((await restart()(input())).assessment.status).toBe("assessed");
+  expect((await restart()(input())).assessment).toMatchObject({
+    status: "hold", reason: expect.stringMatching(/prior decision.*human review/i),
+  });
+  expect(wire).toHaveBeenCalledTimes(1);
+});
+
+it("counts attached live PR media as visual proof for UI changes", async () => {
+  const snapshot = live();
+  snapshot.body = "https://github.com/user-attachments/assets/fixture";
+  snapshot.changedFiles = ["src/Panel.tsx"];
+  snapshot.patchFiles![0]!.path = "src/Panel.tsx";
+  const result = await createFactoryRiskAssessor({ ...ports(), readLivePrSnapshot: async () => snapshot })(input(snapshot));
+  expect(result.decision?.change.visualProof).toBe(true);
+  expect(result.decision?.risk.findings.find((f) => f.category === "verification")?.points).toBe(1);
+});
+
+it("explains migration rollback risk for a rename without inflating the diff", async () => {
+  const result = await createFactoryRiskAssessor(ports())(input(live(head, base, "migrations/old.sql")));
+  expect(result.decision?.risk.sensitive).toEqual([{ path: "migrations/old.sql", kind: "migration" }]);
+  expect(result.decision?.risk.findings.find((f) => f.category === "rollback")?.points).toBe(3);
+  expect(result.decision?.change).toMatchObject({ changedFiles: 1, additions: 1, deletions: 0 });
+});
+
+it("holds a base advance while the provider is returning its answer", async () => {
+  let current = live();
+  const assess = createFactoryRiskAssessor({
+    ...ports(), readLivePrSnapshot: async () => current,
+    invokeFactoryAssessment: async () => {
+      current = live(head, "d".repeat(40));
+      return answer;
+    },
+  });
+  expect((await assess(input())).assessment.status).toBe("hold");
+});
+
 it("fences both asynchronous deliveries against head and base movement", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), async (scheduler, moveBase) => {
     let current = live();
     let calls = 0;
+    let delivered = false;
+    const acceptedReads: boolean[] = [];
     const assess = createFactoryRiskAssessor({
       resolveDecisionAuthority: () => scheduler.schedule(ports().resolveDecisionAuthority("p", "t", "c"), "authority"),
       readLivePrSnapshot: async () => {
-        await scheduler.schedule(Promise.resolve(), "forge");
+        const postflight = delivered;
+        await scheduler.schedule(Promise.resolve(), postflight ? "delivery" : "preflight");
+        if (postflight) acceptedReads.push(current.headOid === head && current.baseOid === base);
         return current;
       },
       invokeFactoryAssessment: async () => {
         calls++;
-        return await scheduler.schedule(Promise.resolve(answer), "decision");
+        const response = await scheduler.schedule(Promise.resolve(answer), "decision");
+        delivered = true;
+        return response;
       },
     });
     const first = assess(input());
@@ -175,11 +358,12 @@ it("fences both asynchronous deliveries against head and base movement", async (
     await drainSchedulerUntil(scheduler, () => done);
     const [one, two] = await results;
     expect(calls).toBeLessThanOrEqual(1);
+    // A successful result needs its own delivery read that observed the original pair.
+    expect([one, two].filter((result) => result.assessment.status === "assessed")).toHaveLength(acceptedReads.filter(Boolean).length);
     for (const result of [one, two]) {
       if (result.assessment.status === "hold") expect(result.assessment.band).toBeUndefined();
       else expect(result.assessment).toMatchObject({ headOid: head, baseOid: base });
     }
-    expect((await createFactoryRiskAssessor({ ...ports(), readLivePrSnapshot: async () => current })(input())).assessment.status).toBe("hold");
   }), { numRuns: dstRunCount(10) });
 });
 
@@ -194,7 +378,7 @@ it("reads all GitHub file pages and rejects mismatched patches or counts", async
       requests++;
       if (!request.graphql) return request.path.endsWith("page=1") ? fixture.slice(0, 100) : fixture.slice(100);
       return { data: { repository: { pullRequest: {
-        state: "OPEN", isDraft: false, headRefOid: head, baseRefOid: base,
+        state: "OPEN", isDraft: false, headRefOid: head, baseRefOid: base, baseRef: { target: { oid: base } },
         files: { nodes: fixture.slice(0, 100).map((file) => ({ path: file.filename })), pageInfo: { hasNextPage: true } },
         changedFiles: 101, additions: 101, deletions: 0,
       } } } };

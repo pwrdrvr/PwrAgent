@@ -318,20 +318,27 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     if (!expectedApiKeyId) return { hold: "Bind the selected decision provider to the authorized account." };
     const { planDigest } = automation;
     let settle: ((actualUsd: number) => Promise<void>) | undefined;
+    let previouslyClaimed = false;
     return {
       ...route,
       expectedApiKeyId,
       planDigest,
       reserved: () => Boolean(settle),
+      previouslyClaimed: () => previouslyClaimed,
       prepareDispatch: async () => {
         // The Decisions service checks the actual wire model before admission.
         const current = await readRiskAutomation(projectKey, threadRef);
         if (!current || current.planDigest !== planDigest || current.models?.decision !== route.model
           || !(current.spendUsd > 0) || current.spendUsd < route.maxUsd
           || route.provider === "jev" && current.jevMaxUsd !== route.maxUsd) throw new Error("Decision authority changed.");
-        settle = await reserveSpend({
-          projectKey, threadRef, planDigest, kind: "decision", claimId: `${claimId}:${planDigest}`, maxUsd: route.maxUsd,
-        });
+        try {
+          settle = await reserveSpend({
+            projectKey, threadRef, planDigest, kind: "decision", claimId: `${claimId}:${planDigest}`, maxUsd: route.maxUsd,
+          });
+        } catch (error) {
+          previouslyClaimed = error instanceof Error && error.message === "Factory charge already claimed";
+          throw error;
+        }
         return () => {};
       },
       settle: async (actualUsd) => {
@@ -464,17 +471,18 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 refresh: true,
               }).catch(() => undefined)
             : undefined;
-          let prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
-          if (!prRow && projection?.selected?.kind !== "observed" && projection?.repository.id && repo) {
+          // Inventory rollups can be green while a queued workflow has no check runs yet.
+          if (projection?.repository.id && repo) {
             projection = await service.readFactoryProject({
               projectKey: gate.projectKey,
               repository: repo,
               refresh: true,
               selection: { repositoryId: projection.repository.id, number: gate.prNumber },
-            }).catch(() => projection);
-            prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+            }).catch(() => undefined);
           }
-          const selectedEvidence = projection?.selected?.kind === "observed" ? projection.selected.evidence : undefined;
+          const prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+          const selectedEvidence = projection?.selected?.kind === "observed"
+            && projection.selected.evidence.pullRequest.number === gate.prNumber ? projection.selected.evidence : undefined;
           const selectedHead = selectedEvidence?.revision?.headOid?.toLowerCase();
           const prRowHead = prRow?.revision?.headOid?.toLowerCase();
           const mapEvidenceCi = (
@@ -488,7 +496,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           let checksState: "passed" | "failed" | "pending" | "absent" | "conflict" | undefined;
           let checksHeadOid: string | undefined;
           if (selectedEvidence && selectedHead && (!headOid || selectedHead === headOid)) {
-            checksState = mapEvidenceCi(selectedEvidence.ci);
+            checksState = selectedEvidence.ci === "inconclusive" && selectedEvidence.completeHeadRollup && live?.checksPassedAtHead
+              ? "passed" : mapEvidenceCi(selectedEvidence.ci);
             checksHeadOid = selectedHead;
           } else if (prRow?.activity?.checks && prRowHead) {
             checksState = prRow.activity.checks;
@@ -542,13 +551,15 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             waitForModel: true,
             evaluateReviewCoverage: gate.publication ? undefined : evaluateReviewCoverage,
           });
+          const reviewedHeadOid = gate.publication && baseOid && gate.publishedBaseOid === baseOid
+            ? gate.reviewedHeadOid : undefined;
           const exactReview = coverageResolution.settledReviews.some((review) =>
             review.status === "handled" && review.openFindings === 0 && review.headCommit === headOid,
           ) || (run.review.settled && run.review.lastReviewedHeadOid === headOid);
           const coversHead = Boolean(headOid) && !liveReviewRunning && !reviews.some((review) =>
             review.couldNotRun && review.context?.headCommit?.toLowerCase() === headOid && review.status === "open",
           ) && (gate.publication
-            ? gate.reviewedHeadOid === headOid || exactReview
+            ? reviewedHeadOid === headOid || exactReview
             : coverageResolution.coversCurrentHead);
           const openBlockers = coverageResolution.openBlockers
             + Math.max(run.review.pendingComments?.length ?? 0, live?.reviewComments.length ?? 0);
@@ -570,7 +581,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             threadRef: gate.threadRef, caller: { backend: gate.threadBackend, threadId: gate.threadId },
             policy: (await factoryAutopilot.readPolicy(gate.projectKey)).policy,
             live, run, evidence: selectedEvidence,
-            reviewedHeadOid: "reviewedHeadOid" in gate && typeof gate.reviewedHeadOid === "string" ? gate.reviewedHeadOid : undefined,
+            reviewedHeadOid,
             reviewCoverage: coverageResolution.coverage,
             coverageAnchorReviewId: coverageResolution.coverageAnchorReviewId,
             settledReviews: coverageResolution.settledReviews,

@@ -7,6 +7,7 @@ import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-revi
 import { OPENAI_DECISION_BOUNDS } from "@pwragent/shared/openai-decisions";
 import { matchAlwaysHumanPaths } from "@pwragent/owner-core/factory-policy";
 import { FACTORY_PR_PRESET, factoryEvidenceProblem, type FactoryDecisionAuthority } from "../openai-decisions/factory-pr-assessment";
+import { hasVisualProof } from "./factory-evidence-collector";
 import { mapFactoryPrAssessmentToJevOverrides, readFactoryDecisionAnswers, type GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
 
 type Caller = { backend: string; threadId: string };
@@ -16,6 +17,7 @@ type Authority = FactoryDecisionAuthority & {
   maxUsd?: number;
   reason?: string;
   reserved?: () => boolean;
+  previouslyClaimed?: () => boolean;
   settle?: (actualUsd: number) => Promise<void>;
 };
 
@@ -84,6 +86,9 @@ async function ask(
   try {
     raw = await ports.invokeFactoryAssessment(caller, authority, packet);
   } catch {
+    if (authority.previouslyClaimed?.()) {
+      return { reason: "This assessment was already claimed. Inspect the prior decision and use human review." };
+    }
     return { reason: "The decision provider or spend reservation failed. Check the provider and spending authority." };
   }
   if (!raw || typeof raw !== "object") return { reason: "The decision provider returned no result." };
@@ -91,15 +96,16 @@ async function ask(
   const cost = usage?.estimatedCostUsd;
   const spendUsd = usage?.priceStatus === "estimated" && typeof cost === "number" && Number.isFinite(cost) && cost >= 0
     ? cost : undefined;
-  if (spendUsd !== undefined && authority.maxUsd !== undefined && spendUsd > authority.maxUsd) {
-    return { spendUsd, reason: "Reported spend exceeded the authorized maximum. Check the decision plan." };
-  }
+  // Persist the actual cost even when it exceeds the reservation, so later admissions see the overrun.
   if (spendUsd !== undefined && authority.settle) {
     try {
       await authority.settle(spendUsd);
     } catch {
       return { spendUsd, reason: "Could not settle decision spend. Check the reservation." };
     }
+  }
+  if (spendUsd !== undefined && authority.maxUsd !== undefined && spendUsd > authority.maxUsd) {
+    return { spendUsd, reason: "Reported spend exceeded the authorized maximum. Check the decision plan." };
   }
   if (raw.name !== FACTORY_PR_PRESET || raw.version !== 1 || raw.provider !== authority.provider || raw.model !== authority.model) {
     return { spendUsd, reason: "The decision did not confirm the configured provider, model and preset." };
@@ -125,16 +131,22 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
       ? files.flatMap((file) => file.previousPath ? [file.previousPath, file.path] : [file.path])
       : live?.changedFiles ?? [];
     const protectedPaths = [...new Set([...changedFiles.filter(isProtectedFactoryPath), ...matchAlwaysHumanPaths(changedFiles, policy)])];
-    const tests = live?.checksPassedAtHead
-      ? [{ kind: "integration", reference: `${prUrl}/checks`, observation: "GitHub checks passed on this head." }] : [];
+    const tests: { kind: string; reference: string; observation: string; baseSha?: string }[] = [];
+    if (live?.checksPassedAtHead) tests.push({
+      kind: "test", reference: `${prUrl}/checks`, observation: "GitHub checks passed on this head.",
+    });
     for (const receipt of evidence?.receipts ?? []) {
       if (receipt.kind !== "test" && receipt.kind !== "integration") continue;
-      if ((receipt.headOid && receipt.headOid.toLowerCase() !== headSha)
-        || (receipt.baseOid && receipt.baseOid.toLowerCase() !== baseSha)) continue;
-      tests.push({ kind: receipt.kind, reference: receipt.reference ?? receipt.name, observation: `${receipt.name} — ${receipt.status}` });
+      if (receipt.headOid?.toLowerCase() !== headSha || (receipt.baseOid && receipt.baseOid.toLowerCase() !== baseSha)
+        || (receipt.kind === "integration" && !receipt.baseOid)) continue;
+      tests.push({
+        kind: receipt.kind, reference: receipt.reference ?? receipt.name, observation: `${receipt.name} — ${receipt.status}`,
+        ...(receipt.baseOid ? { baseSha: receipt.baseOid } : {}),
+      });
     }
-    if (run?.verification?.headOid === headSha && run.verification.checksState === "passed" && run.baseOid === baseSha) {
-      for (const item of run.verification.artifacts) {
+    const verification = run?.verification?.headOid === headSha ? run.verification : undefined;
+    if (verification?.verifierPassed && verification.checksState === "passed" && run?.baseOid === baseSha) {
+      for (const item of verification.artifacts) {
         tests.push({ kind: item.kind === "screenshot" || item.kind === "video" ? "ux" : "test",
           reference: item.reference ?? item.label, observation: `${item.kind} — ${item.label}` });
       }
@@ -151,18 +163,24 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     if (!live?.patchFiles || !files.length || live.changedFilesTruncated || files.length !== live.fileCount
       || live.additions === undefined || live.deletions === undefined) return hold("Fetch the complete change, including rename origins, counts and diff.");
     if (!live.title?.trim()) return hold("Provide the intended outcome on the pull request.");
-    if (evidence && (evidence.pullRequest.number !== prNumber || evidence.revisionState !== "current"
+    if (verification?.verifierPassed === false) return hold("Factory verification failed for the current head.");
+    if (!evidence || evidence.pullRequest.number !== prNumber || evidence.revisionState !== "current"
       || evidence.revision?.headOid.toLowerCase() !== headSha || evidence.revision?.baseOid.toLowerCase() !== baseSha
-      || evidence.ci !== "passed" && evidence.ci !== "inconclusive")) return hold("Refresh stale or incomplete check evidence.");
-    if (evidence?.receipts.some((item) => (item.kind === "test" || item.kind === "integration") && item.required
+      || (evidence.ci !== "passed" && !(evidence.ci === "inconclusive" && evidence.completeHeadRollup))) {
+      return hold("Refresh stale or incomplete check evidence.");
+    }
+    if (evidence.receipts.some((item) => (item.kind === "test" || item.kind === "integration") && item.required
       && (item.status !== "current" || item.headOid?.toLowerCase() !== headSha
-        || item.baseOid !== undefined && item.baseOid.toLowerCase() !== baseSha))) return hold("Refresh required test and integration evidence.");
+        || (item.kind === "integration" && !item.baseOid)
+        || (item.baseOid !== undefined && item.baseOid.toLowerCase() !== baseSha)))) {
+      return hold("Refresh required test and integration evidence.");
+    }
     if (!live.checksPassedAtHead || !reviews.length || !input.ready) return hold("Wait for current green checks and settled independent review.");
     const changeText = JSON.stringify({ additions: live.additions, deletions: live.deletions, files: live.patchFiles });
     snapshot.diffSha256 = digest(changeText);
     const packet = {
       pullRequest: prUrl, headSha, baseSha, outcome: intent, change: changeText,
-      evidence: [...tests, ...reviews].map((item) => ({ ...item, headSha, baseSha })),
+      evidence: [...tests, ...reviews].map((item) => ({ ...item, headSha })),
     };
     const serialized = JSON.stringify(packet);
     if (Buffer.byteLength(serialized) > OPENAI_DECISION_BOUNDS.inputJsonMaxBytes || packet.evidence.length > 64
@@ -184,7 +202,7 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     snapshot.provider = authority.provider;
     snapshot.model = authority.model;
     snapshot.routeReason = authority.reason;
-    const key = JSON.stringify([projectKey, claimId, authority.provider, authority.model, authority.planDigest]);
+    const key = JSON.stringify([projectKey, claimId, authority.provider, authority.model, authority.planDigest, authority.expectedApiKeyId]);
     let pending = decisions.get(key);
     if (!pending) {
       if (!await current()) return hold("The head, base, checks or intent changed before assessment. Refresh the pull request.");
@@ -211,7 +229,7 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     }
     const change = {
       files, additions: live.additions, deletions: live.deletions, changedFiles: files.length, truncated: false,
-      visualProof: tests.some((item) => item.kind === "ux"),
+      visualProof: hasVisualProof(live.body) || tests.some((item) => item.kind === "ux"),
     };
     const overrides = mapFactoryPrAssessmentToJevOverrides({ answers });
     const risk = landingRisk(change, { revisionState: "current", ci: "passed" }, true, overrides);

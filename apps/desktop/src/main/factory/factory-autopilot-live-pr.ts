@@ -28,6 +28,7 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
       mergeCommit { oid }
       baseRefOid
+      baseRef { target { oid } }
       mergeable
       mergeStateStatus
       reviewDecision
@@ -227,7 +228,10 @@ export async function fetchGithubPrLiveSnapshot(params: {
   const commits = (pr.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string } } }> } | null)?.nodes;
   const commit = commits?.length === 1 ? commits[0]?.commit : undefined;
   const checksPassedAtHead = Boolean(headOid && commit?.oid === headOid && commit.statusCheckRollup?.state === "SUCCESS");
-  const baseOid = typeof pr.baseRefOid === "string" && pr.baseRefOid ? pr.baseRefOid : undefined;
+  // The recorded baseRefOid can lag a moving target branch on an open PR.
+  const target = (pr.baseRef as { target?: { oid?: unknown } } | null)?.target?.oid;
+  const base = lifecycle === "open" ? target : pr.baseRefOid;
+  const baseOid = typeof base === "string" && base ? base : undefined;
   const mergeableState = normalizeGithubMergeableState(
     typeof pr.mergeable === "string" ? pr.mergeable : undefined,
     typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus : undefined,

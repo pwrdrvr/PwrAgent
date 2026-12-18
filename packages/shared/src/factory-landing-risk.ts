@@ -159,9 +159,10 @@ export function landingRisk(
   rollupPassed = false,
   jevOverrides?: LandingRiskJevOverrides,
 ): LandingRisk {
-  const sensitive = change.files.flatMap((file) => {
-    const kind = sensitiveKind(file.path);
-    return kind ? [{ path: file.path, kind }] : [];
+  const paths = new Set(change.files.flatMap((file) => file.previousPath ? [file.previousPath, file.path] : [file.path]));
+  const sensitive = [...paths].flatMap((path) => {
+    const kind = sensitiveKind(path);
+    return kind ? [{ path, kind }] : [];
   });
   const changedFiles = typeof change.changedFiles === "number" && Number.isFinite(change.changedFiles)
     ? change.changedFiles
@@ -203,7 +204,7 @@ export function landingRisk(
     rollbackReason = "Not every changed file was read.";
   }
 
-  const ui = change.files.some((file) => changesUi(file.path));
+  const ui = [...paths].some(changesUi);
   let verification: RiskPoints | undefined;
   let verificationReason = "Read evidence to assess checks at the current head.";
   if (evidence) {

@@ -301,7 +301,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     });
   });
 
-  it("wires federated events, run.review verdicts, off-page PR checks, decision assessment with gate backend, and holds on incomplete live rules", async () => {
+  it.each(["off-page", "pre-publication"])("checks selected evidence with %s review and the gate backend", async (mode) => {
     const { dbPath, tempDir } = createTempStateDb("pwragent-wiring-");
     const db = StateDb.open(dbPath);
     cleanups.push(async () => {
@@ -352,8 +352,11 @@ describe("wireOwnerFactoryTools production wiring", () => {
       repository: { host: "github.com", id: "repo-offpage", owner: "northwind-labs", name: "Aster" },
       authority: { source: "local_owner_github", observedAt: clock },
       inventory: "observed",
-      // PR #42 intentionally omitted from first inventory page to test off-page selection fallback!
-      pullRequests: [],
+      // An inventory SUCCESS can hide a queued workflow without check runs.
+      pullRequests: mode === "off-page" ? [] : [{
+        number: 42, title: "PR 42", url: `https://github.com/${REPO}/pull/42`, lifecycle: "open", draft: false,
+        firstParty: true, revision: { headOid: HEAD_B, baseOid: BASE_SHA }, activity: { checks: "passed" },
+      }],
       truncated: true,
       ...(req.selection?.number === 42
         ? {
@@ -371,11 +374,16 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 },
                 revision: { headOid: HEAD_B, baseOid: BASE_SHA },
                 revisionState: "current",
-                ci: selectedCi,
+                ...(mode === "pre-publication" && selectedCi === "passed"
+                  ? { ci: "inconclusive" as const, completeHeadRollup: true as const }
+                  : { ci: selectedCi }),
                 review: "absent",
                 reviewCoverage: "complete",
                 candidate: { kind: "none" },
-                receipts: [],
+                receipts: [
+                  { kind: "test", name: "Build", source: "github", status: selectedCi === "pending" ? "pending" : "current", headOid: HEAD_B },
+                  { kind: "integration", name: "Merge candidate", source: "github", status: "absent", headOid: HEAD_B, baseOid: BASE_SHA },
+                ],
                 digest: "d1",
               },
             },
@@ -520,13 +528,22 @@ describe("wireOwnerFactoryTools production wiring", () => {
       baseOid: BASE_SHA,
       policy,
     });
-    engine.applyEvent(PROJECT_KEY, armed.run.id, {
-      kind: "review_completed",
-      reviewId: "rev-autopilot-1",
-      headOid: HEAD_B,
-      findings: [],
-      at: ++clock,
-    });
+    if (mode === "pre-publication") {
+      const gate = { ...engine.readRun(PROJECT_KEY, armed.run.id)!.conditionalMergeGate!, reviewedHeadOid: HEAD_B };
+      engine.applyEvent(PROJECT_KEY, armed.run.id, { kind: "conditional_merge_updated", gate, at: ++clock });
+      readFactoryProject.mockClear();
+      await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
+      expect(readFactoryProject).toHaveBeenCalledWith(expect.objectContaining({ selection: { repositoryId: "repo-offpage", number: 42 } }));
+      expect(invokeFactoryAssessment).not.toHaveBeenCalled();
+    } else {
+      engine.applyEvent(PROJECT_KEY, armed.run.id, {
+        kind: "review_completed",
+        reviewId: "rev-autopilot-1",
+        headOid: HEAD_B,
+        findings: [],
+        at: ++clock,
+      });
+    }
     selectedCi = "passed";
 
     await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
@@ -540,7 +557,8 @@ describe("wireOwnerFactoryTools production wiring", () => {
         headSha: HEAD_B, baseSha: BASE_SHA,
         change: expect.stringContaining("+Updated documentation"),
         evidence: expect.arrayContaining([
-          expect.objectContaining({ kind: "integration" }),
+          expect.objectContaining({ kind: "test", observation: expect.stringContaining("Build") }),
+          expect.objectContaining({ kind: "integration", observation: expect.stringContaining("absent") }),
           expect.objectContaining({ kind: "review" }),
         ]),
       }),
