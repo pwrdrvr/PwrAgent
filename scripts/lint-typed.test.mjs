@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { checkTypedSuppressions, typedLintFiles, typedSuppressionLines } from "./lint-typed.mjs";
@@ -77,6 +77,20 @@ afterEach(() => {
 });
 
 describe("native typed lint correctness", () => {
+  it("keeps the desktop source project roots equal to the typed lint targets", () => {
+    const root = resolve("apps/desktop/src");
+    const expected = typedLintFiles()
+      .filter((file) => file.replaceAll("\\", "/").startsWith("apps/desktop/src/"))
+      .map((file) => resolve(file));
+    const compiler = resolve("node_modules/typescript-native/bin/tsc");
+    const result = spawnSync(process.execPath, [compiler, "--project", root, "--showConfig"], {
+      encoding: "utf8",
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const actual = JSON.parse(result.stdout).files.map((file) => resolve(root, file));
+    expect(actual.sort()).toEqual(expected.sort());
+  });
+
   it.each([
     "// eslint-disable-next-line @typescript-eslint/unbound-method -- unsafe",
     "// oxlint-disable-line typescript/unbound-method",
