@@ -41,6 +41,8 @@ export interface FactoryLaunchInput {
   planDigest: string;
   /** Reconcile a prior admission by claimId. Never repeat an uncertain effect. */
   resume: boolean;
+  /** Read only the original claim receipt. The current range no longer authorizes any effect. */
+  reconcileOnly?: boolean;
   /** Check immediately before every effect. Rejects if this observation is stale. */
   authorize: () => Promise<void>;
   authorizeReserved?: (reservation: FactoryLaunchReservation) => Promise<void>;
@@ -52,6 +54,8 @@ export type FactoryLaunchResult =
   | {
     status: "completed";
     evidence: FactoryWorkflowCompletedStep;
+    prNumber?: number;
+    prUrl?: string;
     /** A signed review repair may itself repeat the investigation on its final head. */
     investigation?: FactoryWorkflowCompletedStep;
     detail?: string;
