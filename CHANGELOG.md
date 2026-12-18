@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.30 - 2026-12-18
+- Federation - Route remote thread reads, turns, and attachments through the native connection. Follow turn receipts and recover interrupted turns after a restart. Improve how notifications, Factory activity, and checkout updates resume after reconnecting.
+- PwrAgent Connect - Fix Cloudflare browser sign-in in packaged builds and take iPhone pairing repair directly to the QR code when the gateway is ready.
+- PwrAgent Tools and MCP - Add a native IPC option in Settings and support relaying PwrAgent tools to Codex over private IPC.
+- Threads - Keep the composer visible while Claude checks its session. Show when an attached pull request no longer matches the current branch.
+- Outpost - Stable releases now bring npm `next` up to `latest` when it falls behind, while preserving a newer prerelease on `next`.
+
 ## v1.6.29 - 2026-12-18
 - PwrAgent Connect - Pair computers using an address and one-time code. Guided Cloudflare authorization helps set up or repair iPhone pairing. The iPhone app now uses the native Federation connection for thread reads and replies.
 - Forge Workflows - Configure workflows per project and recover interrupted tasks. Continue After can follow explicitly attached pull requests in linked GitHub repositories.
