@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.28 - 2026-12-18
+
+- Federation - Browse remote thread history, search connected computers from the composer, send thread attachments, and save remote Markdown previews locally. Improve reliability when connections drop during commands or searches.
+- iPhone - See watched threads and attached reviews together across paired computers, and star threads to keep them in the Watched filter.
+- Agent Workflows - Configure and inspect versioned workflows in Automations. Reuse Forge workflows to handle events such as merge conflicts, with configurable prompts and verification before pushing. Expose typed script tools to the Agents you authorize.
+- Outpost - Review to-dos drafted by contained Outposts, then choose the destination computer, provider, and model before dispatching them.
+- Models and Composer - See available model options when starting or handing off a thread. Queue guidance through compaction for Codex, Claude, and Antigravity, and recover pending messages after restart. Early compaction now requires opting in.
+- Embeddings - Configure a text embedding provider on the owner so authorized Agents and scripts can use it through the owner's settings.
+- MCP and Messaging - Improve connection status and reconnect feedback. Strengthen webhook checks for Feishu and Mattermost, and bound inbound attachment downloads.
+
 ## v1.6.27 - 2026-12-17
 
 - Federation - Move existing Cloudflare Access, mutual TLS, and SSH connections to protocol v3. Browse remote collections, use terminals, forward TCP services, and transfer files through compatible gateways.
