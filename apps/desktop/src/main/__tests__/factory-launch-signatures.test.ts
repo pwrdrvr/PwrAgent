@@ -58,6 +58,11 @@ it("uses the trusted delivery ref and holds on unsigned commits or candidate-sup
     expect(items[0]?.git).toMatchObject({ baseTipCommit: baseOid, baseAheadCommitCount: 1, baseBehindCommitCount: 0 });
     expect(items[0]?.disposition.nextStep?.step.id).toBe("investigate");
     expect(await factoryLaunchChecks.inspect(target)).toEqual([["test"], ["lint"], ["typecheck"], ["lint:boundaries"], ["build"]]);
+    const moved = await git("commit-tree", "HEAD^{tree}", "-p", baseOid, "-m", "New base", "-S");
+    await git("update-ref", "refs/remotes/origin/main", moved, baseOid);
+    await expect(factoryLaunchChecks.inspect(target)).rejects.toThrow("base changed");
+    expect(await git("rev-parse", "HEAD")).toBe(headOid);
+    await git("update-ref", "refs/remotes/origin/main", baseOid, moved);
     await git("config", "gpg.ssh.allowedSignersFile", path.join(cwd, "check.js"));
     await expect(factoryLaunchChecks.inspect(target)).rejects.toThrow("outside");
     await git("config", "gpg.ssh.allowedSignersFile", trusted);

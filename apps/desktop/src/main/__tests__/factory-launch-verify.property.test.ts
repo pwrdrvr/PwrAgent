@@ -156,3 +156,17 @@ it("does not send inspection stderr into the scheduler or SQLite on failure", as
   expect(JSON.stringify(result)).not.toContain("private fixture");
   expect(await readFile(file, "utf8")).toContain("private fixture stderr");
 });
+
+it("propagates cancellation to a running check and never accepts its late success", async () => {
+  const { input, open, checks } = await fixture();
+  const controller = new AbortController();
+  const signals: Array<AbortSignal | undefined> = [];
+  checks.run = async (_cwd, _args, signal) => {
+    signals.push(signal);
+    controller.abort();
+    return { exitCode: 0, stdout: "late", stderr: "" };
+  };
+  await expect(open().verifyRecovery({ ...input, reviewedHeadOid: input.headOid, signal: controller.signal }))
+    .rejects.toThrow(/cancelled/);
+  expect(signals).toEqual([controller.signal]);
+});

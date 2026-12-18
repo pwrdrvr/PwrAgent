@@ -646,6 +646,14 @@ async function readLaunchBase(
   const git = ports.git ?? localDeliveryGit;
   if (!isGitObjectId(head)) return {};
   try {
+    if (ports.readLaunchBase) {
+      const observed = await ports.readLaunchBase(cwd, projectKey, baseBranch, head);
+      if (!observed || !isGitObjectId(observed.baseTipCommit)
+        || !Number.isSafeInteger(observed.baseAheadCommitCount) || observed.baseAheadCommitCount < 0
+        || !Number.isSafeInteger(observed.baseBehindCommitCount) || observed.baseBehindCommitCount < 0) return {};
+      const { baseTipCommit, baseAheadCommitCount, baseBehindCommitCount } = observed;
+      return { baseTipCommit, baseAheadCommitCount, baseBehindCommitCount, isBehindBase: baseBehindCommitCount > 0 };
+    }
     const remote = ports.readDeliveryRemoteName ? await ports.readDeliveryRemoteName(cwd, projectKey)
       : (await readFactoryDeliveryRemote(cwd))?.remoteName ?? "origin";
     if (!remote) return {};

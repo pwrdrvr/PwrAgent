@@ -1,10 +1,11 @@
-import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { OwnedCommandCleanupError, runOwnedTextCommand } from "../owned-text-command";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
+import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
 import { localDeliveryGit } from "./factory-local-delivery";
 
@@ -192,18 +193,29 @@ export function windowsPnpmInvocation(
   throw new FactoryCheckError("Install pnpm or Corepack on the owner before verifying.");
 }
 
-const execute = promisify(execFile);
-async function run(cwd: string, args: string[]): Promise<FactoryCheckOutput> {
+async function run(cwd: string, args: string[], signal?: AbortSignal): Promise<FactoryCheckOutput> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:GIT_|NODE_OPTIONS$|MBT_RUNS$)/i.test(key)));
   try {
     const invocation = process.platform === "win32"
       ? windowsPnpmInvocation(process.env.PATH ?? "", args, (file) => statSync(file, { throwIfNoEntry: false })?.isFile() === true)
       : { command: "pnpm", args };
-    const output = await execute(invocation.command, invocation.args, {
-      cwd, env, timeout: 30 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true, shell: false,
-    });
-    return { exitCode: 0, ...output };
+    const launch = { ...invocation, env };
+    const job = process.platform === "win32" ? wrapCommandInWindowsJob({
+      ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
+    }) : undefined;
+    try {
+      const output = await runOwnedTextCommand({
+        jobName: "Factory Verify", launch: job ?? launch, windowsJob: job,
+        cwd, signal, timeout: 30 * 60_000, maxBuffer: 16 * 1024 * 1024,
+      });
+      return { exitCode: 0, ...output };
+    } finally {
+      job?.cleanup();
+    }
   } catch (error) {
+    if (error instanceof OwnedCommandCleanupError) {
+      throw new FactoryCheckError("Cannot confirm verification process cleanup. Preserve the worktree.", { cause: error });
+    }
     const failure = error as { code?: number; stdout?: string; stderr?: string; message: string };
     return {
       exitCode: typeof failure.code === "number" && failure.code !== 0 ? failure.code : -1,

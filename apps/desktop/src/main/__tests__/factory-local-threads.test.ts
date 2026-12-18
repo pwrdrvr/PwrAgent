@@ -638,3 +638,29 @@ it("reads PR Late base and counts from the delivery ref despite a different edit
   expect(items[0]?.git).toMatchObject({ baseTipCommit: HEAD_B, baseBehindCommitCount: 3, baseAheadCommitCount: 4 });
   expect(git).toHaveBeenCalledTimes(2);
 });
+
+it("replans after a base-only change using the shared owner observation without Git fanout", async () => {
+  const thread = makeThread({ ahead: 1 });
+  const git = vi.fn(async () => { throw new Error("Redundant Git read"); });
+  const ports: FactoryLocalItemsPorts = {
+    listThreads: () => [thread], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [], readWorkflowRun: () => undefined, readDeliveryBaseBranch: () => "main",
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId: "pr-late" } } }),
+    readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Fixture", readHeadOid: () => HEAD_A,
+    git, readLaunchBase: async () => ({ baseTipCommit: BASE_COMMIT, baseAheadCommitCount: 1, baseBehindCommitCount: 0 }),
+  };
+  const read = async () => (await collectFactoryLocalItems(ports, [PROJECT_KEY]))[0]!;
+  const { policyKey } = await read();
+  ports.readWorkflowRun = () => ({
+    workflowId: "pr-late", threadId: thread.id, backend: "codex", updatedAt: NOW, resumedGates: [],
+    done: [{ stepId: "investigate", at: NOW, headOid: HEAD_A, baseOid: BASE_COMMIT, policyKey }],
+  });
+  expect((await read()).disposition.nextStep?.step.id).toBe("review");
+  ports.readLaunchBase = async () => ({ baseTipCommit: HEAD_B, baseAheadCommitCount: 1, baseBehindCommitCount: 1 });
+  const stale = await read();
+  expect(stale.headOid).toBe(HEAD_A);
+  expect(stale.disposition.nextStep).toMatchObject({ step: { id: "investigate" }, stale: true });
+  ports.readLaunchBase = async () => undefined;
+  expect((await read()).disposition.nextStep?.status).toBe("blocked");
+  expect(git).not.toHaveBeenCalled();
+});

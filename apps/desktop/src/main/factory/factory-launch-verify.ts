@@ -119,6 +119,10 @@ function completion(input: Verification, body: RecordBody, signature: string, ar
   };
 }
 
+function checkCancellation(input: FactoryCheckTarget) {
+  if (input.signal?.aborted) throw new FactoryCheckError("Verification was cancelled.");
+}
+
 /** Each subprocess requires current authority. Re-read the Git and check
  * inputs after every exit, including the last one, before issuing a proof. */
 export async function runFactoryChecks(
@@ -126,20 +130,24 @@ export async function runFactoryChecks(
   checks: FactoryCheckPorts,
   record: (entry: CheckLog) => void,
 ) {
+  checkCancellation(input);
   const commands = await checks.inspect(input);
   if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
   for (const args of commands) {
     await input.authorize();
-    const output = await checks.run(input.worktreePath, args);
+    checkCancellation(input);
+    const output = await checks.run(input.worktreePath, args, input.signal);
     const command = ["pnpm", ...args].join(" ");
     record({
       command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),
       stdout: output.stdout.slice(-32768), stderr: output.stderr.slice(-32768),
     });
+    checkCancellation(input);
     if (output.exitCode !== 0) throw new FactoryCheckError(command + " failed (exit " + output.exitCode + ").");
     if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new FactoryCheckError("Verification policy changed.");
   }
   await input.authorize();
+  checkCancellation(input);
   return commands;
 }
 
@@ -149,7 +157,10 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
 
   async function verify(input: Verification, existing?: FactoryWorkflowCompletedStep) {
     try {
-      return await verifyClaim(input, existing);
+      checkCancellation(input);
+      const result = await verifyClaim(input, existing);
+      checkCancellation(input);
+      return result;
     } catch (error) {
       if (error instanceof FactoryCheckError) throw error;
       // Subprocess and filesystem messages may contain arbitrary output.
@@ -162,6 +173,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       throw new FactoryCheckError("Missing verification identity or the checked head changed.");
     }
     await input.authorize();
+    checkCancellation(input);
     const recover = Boolean(existing || input.resume);
     if (!recover) await mkdir(dir, { recursive: true, mode: 0o700 });
     if (insideDirectory(await realpath(input.worktreePath), await realpath(dir))) {
