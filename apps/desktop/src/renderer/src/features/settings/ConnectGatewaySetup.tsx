@@ -120,7 +120,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
   };
   const review = async () => {
     const next = await run({
-      action: "plan-gateway", hostname, emails: emails.split(/[\s,;]+/).filter(Boolean),
+      action: "plan-gateway", hostname: status.hostname ?? hostname, emails: emails.split(/[\s,;]+/).filter(Boolean),
     }, "Checking domain and Access settings…");
     if (next?.gatewayPlan) {
       setPlan(next.gatewayPlan);
@@ -133,7 +133,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
     setProgress(undefined);
     const next = await run({
       action: "provision", hostname: plan.hostname, listenPort: props.listenPort, gate: "oauth", emails: plan.emails,
-      reviewedTeamDomain: plan.teamDomain,
+      reviewedTeamDomain: plan.teamDomain, reviewKey: plan.reviewKey,
     }, "Creating gateway…");
     if (next?.phase === "Published" && !next.dnsCheckAfter && next.gatewayEnabled !== false) {
       await run({ action: "validate" }, "Checking HTTPS and WebSocket admission…");
@@ -167,7 +167,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
     {step === 2 && !expired && button(saved ? "Resume in Cloudflare" : "Create in Cloudflare", apply, true, disabled)}
     {step === 3 && !busy && !expired && !disabled && !waiting && (verified ? button("Continue to pairing", () => setStep(4), true)
       : published ? button("Check again", () => void run({ action: "validate" }, "Checking admission…"), true)
-        : button("Resume setup", apply, true, disabled))}
+        : button("Review changes", review, true, disabled))}
     {step === 4 && button("Done", props.onClose)}
     {step === 4 && button("Add a computer", props.onComputer, false, !verified)}
     {step === 4 && button("Pair iPhone", props.onPair, true, !verified)}

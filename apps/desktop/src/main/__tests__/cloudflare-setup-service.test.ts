@@ -235,12 +235,38 @@ describe("gateway authorization", () => {
     expect(h.state()?.teamDomain).toBe("team.cloudflareaccess.com");
   });
 
+  it.each(["new partial", "changed emails", "replaced record"])("rejects a stale gateway review before writing (%s)", async change => {
+    const h = harness("oauth");
+    await h.connect();
+    const hostname = "federation.example.com";
+    const partial = async () => {
+      h.fail("POST", /dns_records$/, 403);
+      await expect(h.provision()).rejects.toThrow();
+    };
+    if (change !== "new partial") await partial();
+    const plan = await h.service.planGateway(hostname, ["different@example.com"]);
+    if (change === "new partial") await partial();
+    if (change === "changed emails") await h.service.setEmails(["changed@example.com"]);
+    if (change === "replaced record") h.state()!.name = "replacement";
+    h.listenOn(47831);
+    const start = h.calls.length;
+    await expect(h.service.provision(hostname, 47831, "oauth", plan.emails, undefined, plan.teamDomain, plan.reviewKey))
+      .rejects.toThrow(/review/i);
+    expect(h.calls.slice(start).every(call => call.method === "GET")).toBe(true);
+    expect(h.state()?.listenPort).toBe(47830);
+    expect(h.state()?.dnsId).toBeUndefined();
+    h.listenOn(47830);
+    const fresh = await h.service.planGateway(hostname, plan.emails);
+    await h.service.provision(hostname, 47830, "oauth", fresh.emails, undefined, fresh.teamDomain, fresh.reviewKey);
+    expect(h.state()?.dnsId).toBeDefined();
+  });
+
   it("rechecks the reviewed team before creating any resource for a new gateway", async () => {
     const h = harness("oauth");
     await h.connect();
     const plan = await h.service.planGateway("federation.example.com", ["operator@example.com"]);
     h.resources.set(`/accounts/${zone.account.id}/access/organizations`, { auth_domain: "other.cloudflareaccess.com" });
-    await expect(h.service.provision(plan.hostname, 47830, "oauth", plan.emails, undefined, plan.teamDomain))
+    await expect(h.service.provision(plan.hostname, 47830, "oauth", plan.emails, undefined, plan.teamDomain, plan.reviewKey))
       .rejects.toThrow(/team domain changed/);
     expect(h.calls.every(call => call.method === "GET")).toBe(true);
   });

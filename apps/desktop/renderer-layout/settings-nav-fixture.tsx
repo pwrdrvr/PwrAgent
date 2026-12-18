@@ -151,7 +151,7 @@ const desktopApi: DesktopApi = {
     const connected = { ...base, connected: true, zoneName: "example.test" };
     if (request.action === "plan-gateway") return {
       ...connected,
-      gatewayPlan: { hostname: request.hostname, emails: request.emails, teamDomain: "team.example.test",
+      gatewayPlan: { hostname: request.hostname, emails: request.emails, teamDomain: "team.example.test", reviewKey: "review",
         resources: ["Service token", "Access application", "Access policies", "Tunnel", "Proxied CNAME"] },
     };
     if (request.action === "gateway-progress") return { ...connected, gatewayProgress: window.connectProgress };

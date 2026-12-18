@@ -884,6 +884,30 @@ describe("Cloudflare partial-operation recovery", () => {
   });
 });
 
+it("checks the review before saving listener changes in a stale Settings window", async () => {
+  const write = vi.fn(async () => true);
+  const current = { ...connected, suggestedHostname: "lab.example.com" };
+  const call = vi.fn(async (request: CloudflareSetupRequest) => {
+    if (request.action === "plan-gateway") return { ...current, gatewayPlan: {
+      hostname: request.hostname, emails: request.emails, teamDomain: "team.cloudflareaccess.com",
+      reviewKey: "stale", resources: [],
+    } };
+    if (request.action === "check-gateway-review" || request.action === "provision") throw new Error("Review expired");
+    return current;
+  });
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={write} onSettingsChanged={async () => {}} />);
+  await statusApplied(call);
+  fireEvent.click(screen.getByText("Set up PwrAgent Connect"));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.change(dialog.getByLabelText("Who can sign in"), { target: { value: "me@example.com" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Review changes" }));
+  fireEvent.click(await dialog.findByText("Create in Cloudflare"));
+  await dialog.findByText(/Review expired/);
+  expect(write).not.toHaveBeenCalled();
+  expect(call.mock.calls.some(([request]) => request.action === "provision")).toBe(false);
+});
+
 it("reviews a browser-authorized domain without writes and gates pairing on live admission, including retry", async () => {
   const events: CloudflareSetupRequest[] = [];
   let checked = 0;
@@ -898,7 +922,7 @@ it("reviews a browser-authorized domain without writes and gates pairing on live
         return current = { ...connected, suggestedHostname: name };
       case "plan-gateway":
         return { ...current, gatewayPlan: { hostname: request.hostname, emails: request.emails,
-          teamDomain: "team.cloudflareaccess.com", resources: ["A tunnel"] } };
+          teamDomain: "team.cloudflareaccess.com", reviewKey: "review", resources: ["A tunnel"] } };
       case "provision":
         return current = { ...current, gate: "oauth", hostname: request.hostname, phase: "Published", emails: request.emails,
           dnsCheckAfter: Date.now() + 120_000 };
@@ -955,7 +979,8 @@ it("reviews a browser-authorized domain without writes and gates pairing on live
   await click("Pair iPhone");
   expect(pair).toHaveBeenCalledOnce();
   expect(events.filter(request => request.action === "provision")).toEqual([
-    { action: "provision", gate: "oauth", emails: ["me@example.com"], hostname: name, listenPort: 47830, reviewedTeamDomain: "team.cloudflareaccess.com" },
+    { action: "provision", gate: "oauth", emails: ["me@example.com"], hostname: name, listenPort: 47830,
+      reviewedTeamDomain: "team.cloudflareaccess.com", reviewKey: "review" },
   ]);
 });
 
@@ -993,7 +1018,7 @@ it("resumes a saved gateway after restart and keeps pairing locked when the poli
       case "connect": return current = { ...current, connected: true };
       case "plan-gateway":
         return { ...current, gatewayPlan: { hostname: request.hostname, emails: request.emails,
-          teamDomain: "team.cloudflareaccess.com", resources: ["Reuse the saved tunnel"] } };
+          teamDomain: "team.cloudflareaccess.com", reviewKey: "review", resources: ["Reuse the saved tunnel"] } };
       case "provision":
         current = { ...current, checks: [{ label: "Policy audit", passed: false, detail: "Unexpected policy" }] };
         throw new Error("Policy audit failed");
@@ -1014,6 +1039,8 @@ it("resumes a saved gateway after restart and keeps pairing locked when the poli
   await dialog.findByText("Unexpected policy");
   expect(dialog.getByText("Remove what was created…")).toBeEnabled();
   expect(dialog.queryByText("Continue to pairing")).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Review changes" }));
+  expect(await dialog.findByText("Reuse the saved tunnel")).toBeInTheDocument();
 });
 
 it("visits only the next page of matches when paging through a filtered domain list", () => {

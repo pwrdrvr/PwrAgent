@@ -80,6 +80,7 @@ export type CloudflareSetupRequest =
   | { action: "authorize-account" | "cancel-authorization" }
   | { action: "select-zone"; key: string }
   | { action: "plan-gateway"; hostname: string; emails: string[] }
+  | { action: "check-gateway-review"; hostname: string; emails: string[]; reviewKey: string }
   | { action: "gateway-progress" }
   | { action: "install-link" }
   | { action: "open-link"; link: CloudflareSetupLink }
@@ -100,6 +101,8 @@ export type CloudflareSetupRequest =
       gate?: CloudflareFederationGate;
       /** Guided setup must still be targeting the issuer shown during review. */
       reviewedTeamDomain?: string;
+      /** Opaque snapshot of the scope, allowlist and resources shown by guided setup. */
+      reviewKey?: string;
       /** Required for the `oauth` gate: who may sign in. */
       emails?: string[];
     }
@@ -162,7 +165,7 @@ export type CloudflareSetupStatus = {
     invite?: { url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
   };
   connected: boolean;
-  gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; resources: string[] };
+  gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; reviewKey: string; resources: string[] };
   gatewayProgress?: string[];
   /** Earliest hostname check (Unix milliseconds), only while a new DNS record propagates. */
   dnsCheckAfter?: number;

@@ -283,6 +283,12 @@ export function CloudflareSetup(props: Props) {
       if (request.action === "provision") {
         const port = Number(listenPort);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Enter a valid federation listener port above.");
+        if (request.reviewedTeamDomain !== undefined) {
+          if (!request.reviewKey || !request.emails) throw new Error("Review the gateway again before creating it.");
+          await api.configureFederationCloudflare({
+            action: "check-gateway-review", hostname: request.hostname, emails: request.emails, reviewKey: request.reviewKey,
+          });
+        }
         const mode: DesktopFederationMode = props.mode === "client" || props.mode === "dual" ? "dual" : "gateway";
         const saved = await onWriteConfig({ federation: { mode, listenHost, listenPort: port } });
         if (!saved) throw new Error("The gateway listener could not be enabled.");

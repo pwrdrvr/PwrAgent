@@ -210,6 +210,9 @@ export function registerCloudflareSetupIpc(): void {
         case "select-zone":
           await setup.selectZone(request.key);
           break;
+        case "check-gateway-review":
+          await setup.checkGatewayReview(request.hostname, request.emails, request.reviewKey);
+          return setup.status();
         case "plan-gateway": {
           const gatewayPlan = await setup.planGateway(request.hostname, request.emails);
           return { ...await describe(), gatewayPlan };
@@ -237,7 +240,7 @@ export function registerCloudflareSetupIpc(): void {
           // instead of racing the asynchronous settings-change subscription.
           await getDesktopFederationRuntime().restart();
           await setup.provision(request.hostname, request.listenPort, request.gate, request.emails,
-            step => { gatewayProgress.push(step); }, request.reviewedTeamDomain);
+            step => { gatewayProgress.push(step); }, request.reviewedTeamDomain, request.reviewKey);
           // The setup record now holds everything the draft did.
           await saveCloudflareSetupDraft({});
           break;

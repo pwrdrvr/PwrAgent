@@ -1,4 +1,4 @@
-import { randomBytes, X509Certificate } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import type {
   CloudflareSecurityCheck,
   CloudflareSetupStatus,
@@ -175,6 +175,24 @@ type ActiveZone = {
   status: string;
   account: { id: string; name?: string };
 };
+
+// Compare what the operator reviewed without sending resource IDs or
+// credential material to the wizard. A partial setup can advance in another
+// window even if its hostname and Access team stay the same.
+function gatewayReviewKey(
+  scope: { accountId: string; zoneId: string },
+  hostname: string,
+  emails: string[],
+  state?: CloudflareSetupState,
+) {
+  return createHash("sha256").update(JSON.stringify([
+    scope.accountId, scope.zoneId, hostname, emails.toSorted(),
+    state && [
+      state.name, state.verifier.id, state.applicationId, state.identityPolicyId, state.policyId,
+      state.tunnelId, state.dnsId, cloudflareEmails(state.emails).sort(),
+    ],
+  ])).digest("hex");
+}
 
 export class CloudflareSetupService {
   private pending?: { api: CloudflareApi; gate: CloudflareGate; zones: Map<string, ActiveZone> };
@@ -461,6 +479,7 @@ export class CloudflareSetupService {
     if (!await this.deps.connectorInstalled()) throw new Error("Install cloudflared and check again.");
     return {
       hostname, emails: allowed, teamDomain,
+      reviewKey: gatewayReviewKey(scope, hostname, allowed, state),
       resources: [
         (state ? "Reuse" : "Create") + " the service token for gateway checks",
         (state?.applicationId ? "Reuse" : "Create") + " the Access application for the entire hostname",
@@ -472,6 +491,18 @@ export class CloudflareSetupService {
     };
   }
 
+  // Check before the renderer changes the listener, and again in provision
+  // under the IPC operation lock. Neither check needs a Cloudflare request.
+  async checkGatewayReview(hostname: string, emails: string[], reviewKey: string) {
+    const state = await this.deps.load();
+    if (!this.scope || state?.dnsId || (state && (state.gate !== "oauth" || state.hostname !== hostname
+      || state.accountId !== this.scope.accountId || state.zoneId !== this.scope.zoneId))
+      || reviewKey !== gatewayReviewKey(this.scope, hostname, cloudflareEmails(emails), state)) {
+      throw new Error("The gateway or sign-in list changed. Review the changes again before creating it.");
+    }
+    return state;
+  }
+
   async provision(
     hostname: string,
     listenPort: number,
@@ -479,14 +510,22 @@ export class CloudflareSetupService {
     emails?: string[],
     progress?: (step: string) => void,
     reviewedTeamDomain?: string,
+    reviewKey?: string,
   ): Promise<void> {
     const api = this.apiClient();
     if (!this.scope) throw new Error("Connect Cloudflare first.");
     hostname = cloudflareHostname(hostname, this.scope.zoneName);
     this.deps.verifyListener(listenPort);
     if (!await this.deps.connectorInstalled()) throw new Error("Install cloudflared before creating the endpoint.");
-    this.invalidateChecks();
-    let state = await this.deps.load();
+    let state: CloudflareSetupState | undefined;
+    if (reviewedTeamDomain !== undefined || reviewKey !== undefined) {
+      if (gate !== "oauth" || !reviewedTeamDomain || !reviewKey || !emails) {
+        throw new Error("Review the gateway again before creating it.");
+      }
+      state = await this.checkGatewayReview(hostname, emails, reviewKey);
+    } else {
+      state = await this.deps.load();
+    }
     if (state && (state.accountId !== this.scope.accountId || state.zoneId !== this.scope.zoneId)) {
       throw new Error("The gateway account changed. Reconnect Cloudflare.");
     }
@@ -498,6 +537,7 @@ export class CloudflareSetupService {
     if (state && cloudflareSetupGate(state) !== gate) {
       throw new Error("This profile's endpoint already uses a different admission gate. Disconnect and recreate it to change gates.");
     }
+    this.invalidateChecks();
     // A saved issuer is a trust decision. Never switch teams on resume.
     let issuer: string | undefined;
     if (gate === "oauth" && !state?.dnsId) {
