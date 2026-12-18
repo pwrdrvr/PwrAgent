@@ -653,7 +653,8 @@ export class WorkflowEngine {
   }
 
   private async waitForEvent(run: WorkflowRun, node: Extract<WorkflowNode, { type: "wait" }>, step: WorkflowStep) {
-    workflowCheck(node.event && this.ports.subscribe && this.store.consumedEvent, "event delivery unavailable");
+    workflowCheck(node.event && this.ports.subscribe && typeof this.store.consumedEvent === "function",
+      "event delivery unavailable");
     const stop = new AbortController();
     const signal = AbortSignal.any([this.controller.signal, stop.signal]);
     let resolve!: () => void;
