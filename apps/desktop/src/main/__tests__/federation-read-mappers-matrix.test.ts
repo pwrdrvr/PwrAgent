@@ -746,7 +746,6 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
           threadId: "child-1",
           instanceId: "local-owner",
           instanceLabel: "Owner",
-          parent: { backend: "codex", threadId: "th-1", instanceId: "local-owner" },
         },
         localInstanceId: "local-owner",
         mount,
@@ -765,9 +764,6 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
           titleSource: "fallback",
           linkedDirectories: [],
           inbox: { inInbox: false },
-          parentThreadId: "th-1",
-          parentThreadBackend: "codex",
-          parentThreadInstanceId: "local-owner",
         },
       });
 
