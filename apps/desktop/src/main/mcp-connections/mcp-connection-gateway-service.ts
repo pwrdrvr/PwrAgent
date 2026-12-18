@@ -232,6 +232,7 @@ import {
 } from "./agent-mcp-import";
 import {
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+  MCP_CONNECTION_PROBE_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
   MCP_SKILLS_INDEX_MAX_PAGES,
   MCP_SKILLS_INDEX_TIMEOUT_MS,
@@ -3113,7 +3114,7 @@ export class McpConnectionGatewayService {
       }
       const skillCount = await this.countMcpSkills(session.client, discovery);
       const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
-      const access = await this.readConnectionAccess(connection, session.client, definitions, discovery, readAccess);
+      const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
       const inventory: ListMcpConnectionToolsResponse = {
         connectionId: connection.id,
         tools,
@@ -3150,7 +3151,7 @@ export class McpConnectionGatewayService {
     connection: McpConnectionRecord,
     client: Client,
     tools: readonly Tool[],
-    discovery: McpDiscovery,
+    listingDeadlineAt: number,
     readAccess: boolean,
   ): Promise<ListMcpConnectionToolsResponse["access"]> {
     const tool = findMcpAccessReportTool(tools);
@@ -3165,7 +3166,9 @@ export class McpConnectionGatewayService {
       const result = await client.callTool(
         { name: tool.name, arguments: {} },
         undefined,
-        { timeout: discovery.remaining(), signal: discovery.signal },
+        // Keep any unused listing time, but give the report at least one
+        // Settings probe window. The listing signal expires too early for that.
+        { timeout: Math.max(MCP_CONNECTION_PROBE_TIMEOUT_MS, listingDeadlineAt - Date.now()) },
       );
       return parseMcpAccessReport(tool.name, result);
     } catch (error) {

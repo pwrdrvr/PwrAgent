@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   findMcpAccessReportTool,
   mayReadMcpAccessUnasked,
@@ -65,6 +65,28 @@ describe("parseMcpAccessReport", () => {
         });
       },
     ));
+  });
+
+  it("keeps first-seen permission order without rescanning every earlier grant", () => {
+    const distinct = Array.from({ length: 64 }, (_, index) => `grant-${index}`);
+    const permissions = [...distinct, " grant-1 ", "grant-0"];
+    const workspaces = [{ workspace: "a", permissions }];
+    // Each new name misses, so includes visits the entire prefix on a miss.
+    let scanned = 0;
+    const includes = Array.prototype.includes;
+    const spy = vi.spyOn(Array.prototype, "includes").mockImplementation(function (this: unknown[], value, fromIndex) {
+      const found = includes.call(this, value, fromIndex);
+      if (!found && typeof value === "string" && value.startsWith("grant-")) scanned += this.length;
+      return found;
+    });
+    let access;
+    try {
+      access = parseMcpAccessReport(report.name, { structuredContent: { workspaces } });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(access).toMatchObject({ state: "reported", workspaces: [{ permissions: distinct }] });
+    expect(scanned).toBeLessThanOrEqual(permissions.length);
   });
 
   it("reads a null optional field as absent", () => {
