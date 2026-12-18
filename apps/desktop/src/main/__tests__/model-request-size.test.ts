@@ -1452,6 +1452,7 @@ async function captureModelRequests(
     }
     const overlayStore = new SqliteOverlayStore(db);
     const acpSessionLifecycle: string[] = [];
+    const aliasesBySession = new Map<string, string>();
     const acpTransports: AcpStdioJsonRpcTransport[] = [];
     registry = createDesktopBackendRegistry({
       ...(isCustomCodex(scenario) || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
@@ -1472,6 +1473,17 @@ async function captureModelRequests(
               acpSessionLifecycle.push(method);
             }
             const result = await request(method, params, timeoutMs);
+            if (scopedAntigravity && transport.antigravityPlain
+              && (method === "session/new" || method === "session/load" || method === "session/resume")) {
+              // A new session gets its protocol ID in the reply. A load names
+              // the existing ID in the request, even when the alias rotates.
+              const id = method === "session/new" ? (result as { sessionId: string }).sessionId : params?.sessionId;
+              const servers = params?.mcpServers as Array<{ name: string }>;
+              const aliases = servers.map(({ name }) => name).filter((name) => name.startsWith("pwragent-s-"));
+              expect(aliases).toHaveLength(1);
+              expect(id).toBeTypeOf("string");
+              aliasesBySession.set(String(id), aliases[0]!);
+            }
             if (provider === antigravity && workspaceIsolation
               && process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION && method === "initialize") {
               await request("authenticate", { methodId: "gemini-api-key" });
@@ -1544,12 +1556,25 @@ async function captureModelRequests(
         }));
         const requests = endpoint.requests.slice(offset);
         offset = endpoint.requests.length;
+        if (scopedAntigravity) {
+          const backend = registry.constructionPorts().acpBackend;
+          const aliases = new Set<string>();
+          for (const { text, threadId } of turns) {
+            const session = backend.getSession(antigravity, threadId)!;
+            const expected = aliasesBySession.get(session.agentSessionId ?? session.sessionId);
+            const actual = antigravityLazyServer(firstProjectRequest(requests, text));
+            expect(actual, `${text} uses its session's ACP registration`).toBe(expected);
+            aliases.add(actual);
+          }
+          expect(aliases.size).toBe(turns.length);
+        }
         captures.push({ metrics: turnMetrics(requests, turns[0]!.text), requests });
         if (phase === "first" && provider === antigravity) {
           await registry.whenThreadTitleGenerationSettledForTests();
           expect(acpTransports).toHaveLength(frontCount);
           for (const transport of acpTransports) expect(transport.antigravityPlain).toBe(Boolean(scopedAntigravity));
           await Promise.all(acpTransports.map((transport) => transport.close()));
+          aliasesBySession.clear();
         }
       }
       if (provider === antigravity) {
@@ -2212,7 +2237,6 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         });
         for (const [index, capture] of captures.entries()) {
           const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
-          const aliases = new Set<string>();
           for (const [workspace, cwd] of Object.entries(workspaces)) {
             const phase = phases[index]!;
             const first = firstProjectRequest(capture.requests, workspacePrompt(workspace, phase));
@@ -2226,14 +2250,8 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
               expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(ownsWorkspace);
               expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(ownsWorkspace);
             }
-            if (provider === antigravity) {
-              if (process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION) {
-                const alias = antigravityLazyServer(first);
-                expect(aliases.has(alias), `${workspace} ${phase} has a private MCP registration`).toBe(false);
-                aliases.add(alias);
-              } else {
-                expect(modelToolDefinitions(first)).toContain('"name":"mcp_pwragent_call_pwragent_tool"');
-              }
+            if (provider === antigravity && !pinnedVersion) {
+              expect(modelToolDefinitions(first)).toContain('"name":"mcp_pwragent_call_pwragent_tool"');
             }
             const configuredCodex = (provider === "codex" || isCustomCodex(provider)) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);

@@ -360,6 +360,15 @@ received the `read_tool_guide` result. The ACP permission request reported
 `ToolName` and `Arguments`. PwrAgent maps these fields to its existing MCP
 permission checks and rejects a peer alias or conflicting inputs.
 
+A cold 1.6.0 reload replayed the original `tool_search` as a completed
+`tool_call` before the `session/load` reply. Both argument fields still
+named the old alias even though the load supplied a fresh alias. There
+was no replay flag on that frame. PwrAgent uses the historical alias for
+display only. Live permissions still require the current registration,
+and the native lazy dispatcher never receives an allow-always grant.
+The wire check compares each model catalog with the alias sent for that
+protocol session on creation or reload, including after compaction.
+
 CI pins 1.6.0 for the scoped wire check and retains the 1.5.16 worker
 benchmark. The process-pool model also varies setup variables
 and access, checks the process budget after each action, and exercises

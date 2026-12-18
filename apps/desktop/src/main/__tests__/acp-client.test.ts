@@ -2844,6 +2844,46 @@ describe("AcpAgentClient", () => {
     }), { numRuns: 10 });
   });
 
+  it.each(["pwragent", "external"])("never grants the native lazy dispatcher for %s", async (server) => {
+    const transport = Object.assign(new FakeAcpAgentTransport(), { antigravityPlain: true });
+    const cwd = path.resolve("/repo");
+    const onRequest = vi.fn((request: AppServerPendingRequestNotification) => {
+      const actions = buildPendingRequestActions(request);
+      const grant = actions.find((action) => action.decision === "accept_for_session");
+      const once = actions.find((action) => action.decision === "accept")!;
+      return buildPendingRequestResponse(request, grant ?? once);
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", antigravityWorkspaceCwd: cwd, store, transport, onRequest,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", type: "http", url: "http://127.0.0.1:1/mcp/session", headers: [] }],
+        releaseSessionRegistration: vi.fn(),
+      }),
+    });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd, executionMode: "default" });
+      const configs = transport.requests.find(({ method }) => method === "session/new")?.params?.mcpServers as Array<{ name: string }>;
+      const serverName = server === "pwragent" ? configs[0]!.name : server;
+      for (const [index, toolName] of ["write_file", "write_file", "move_file"].entries()) {
+        const rawInput = { ServerName: serverName, ToolName: toolName, Arguments: { path: "notes" } };
+        const outcome = await transport.emitRequest("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: String(index), kind: "execute", name: "call_mcp_tool", args: rawInput, rawInput },
+          options: [
+            { optionId: "once", name: "Allow", kind: "allow_once" },
+            { optionId: "dispatcher", name: "Always allow", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        }, index + 1);
+        expect(outcome).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
+      }
+      expect(onRequest).toHaveBeenCalledTimes(server === "pwragent" ? 2 : 3);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("keeps Antigravity's own allow-always choice instead of a thread grant", async () => {
     const transport = new FakeAcpAgentTransport();
     const onRequest = vi.fn((request: AppServerPendingRequestNotification) => {
@@ -4781,6 +4821,53 @@ describe("AcpAgentClient", () => {
       store.getSession("acp:kimi", "session-1")?.availableCommands,
     );
     expect(store.getSession("acp:kimi", "session-1")?.updatedAt).toBe(1000);
+  });
+
+  it("replays a lazy Antigravity tool from a retired alias without granting it live access", async () => {
+    const cwd = path.resolve("/repo");
+    const sessionId = "session-1";
+    const args = { limit: 1, query: "read_tool_guide" };
+    const rawInput = { ServerName: "pwragent-s-0123456789abcdef", ToolName: "tool_search", Arguments: args };
+    const call = {
+      toolCallId: "search", name: "call_mcp_tool", kind: "execute", title: "MCP Tool tool_search",
+      args: rawInput, rawInput, status: "pending",
+    };
+    const transport = Object.assign(new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    }), { antigravityPlain: true });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+      if (method === "session/load") {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate: "tool_call", ...call, status: "completed" });
+      }
+      return await request(method, params);
+    });
+    const approves = vi.fn(async () => true);
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", antigravityWorkspaceCwd: cwd, store, transport,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", type: "http", url: "http://127.0.0.1:1/mcp/new", headers: [] }],
+        releaseSessionRegistration: vi.fn(), hostApprovesToolCall: approves,
+      }),
+    });
+    try {
+      await client.initialize();
+      store.upsertSession({
+        backendId: "acp:antigravity", sessionId, title: "Reload", cwd, antigravityPrimaryCwd: cwd,
+        createdAt: 1, updatedAt: 1, executionMode: "default", status: "idle", hasConversationHistory: true,
+      });
+      const replay = await client.loadSession(store.getSession("acp:antigravity", sessionId)!);
+      const activity = replay.entries.find((entry) => entry.type === "activity");
+      expect(activity?.details[0]?.command).toMatchObject({
+        rawCommand: "tool_search", displayCommand: `tool_search\n${JSON.stringify(args, null, 2)}`,
+      });
+      await expect(transport.emitRequest("session/request_permission", {
+        sessionId, toolCall: call, options: [{ optionId: "once", name: "Allow", kind: "allow_once" }],
+      }, 1)).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+      expect(approves).not.toHaveBeenCalled();
+    } finally {
+      await client.dispose();
+    }
   });
 
   it("loads ACP transcript replay from provider session/load without storing it in the DB", async () => {

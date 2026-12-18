@@ -380,6 +380,13 @@ function flattenAntigravityMcpCall(
   return { ...call, kind: "other", name, title: `Run ${name}`, rawInput: input.Arguments, args: input.Arguments };
 }
 
+// session/load replays completed lazy calls with the alias from the original
+// turn. Use it only for display, never to establish a live registration.
+function antigravityReplayAlias(call: Record<string, unknown>): string | undefined {
+  const server = asRecord(call.rawInput)?.ServerName;
+  return typeof server === "string" && /^pwragent-s-[0-9a-f]{16}$/u.test(server) ? server : undefined;
+}
+
 function canonicalAntigravityMcpCall(call: Record<string, unknown>, alias?: string): Record<string, unknown> {
   if (!alias) return call;
   const prefix = `mcp_${alias}_`;
@@ -4327,11 +4334,6 @@ export class AcpAgentClient {
       return;
     }
     const optionUpdateKind = readUpdateKind(update);
-    if (optionUpdateKind === "tool_call" || optionUpdateKind === "tool_call_update") {
-      const alias = this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias;
-      if (this.options.backendId === "acp:antigravity") update = flattenAntigravityMcpCall(update, alias) ?? update;
-      update = canonicalAntigravityMcpCall(update, alias);
-    }
     if (
       optionUpdateKind === "config_option_update"
       || optionUpdateKind === "model_changed"
@@ -4386,6 +4388,14 @@ export class AcpAgentClient {
     const isExplicitSessionReplay = isAcpSessionReplayUpdate(update);
     const fromSessionLoad = loadState !== undefined || isExplicitSessionReplay;
     const updateKind = readUpdateKind(update);
+    if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+      const lazy = this.options.backendId === "acp:antigravity" && update.name === "call_mcp_tool";
+      const alias = lazy && fromSessionLoad
+        ? antigravityReplayAlias(update)
+        : this.sessionMcpServers.get(sessionId)?.alias;
+      if (lazy) update = flattenAntigravityMcpCall(update, alias) ?? update;
+      update = canonicalAntigravityMcpCall(update, alias);
+    }
     if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad, loadState)) return;
     const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
     if (!fromSessionLoad && (
@@ -4897,7 +4907,8 @@ export class AcpAgentClient {
       servers: servers?.alias && !registeredAlias ? undefined : servers,
     });
     let permissionOptions = readPermissionOptions(params.options, this.dialect);
-    if (mcpInspection?.isWrapper) {
+    const lazyDispatcher = this.options.backendId === "acp:antigravity" && wireCall.name === "call_mcp_tool";
+    if (lazyDispatcher || mcpInspection?.isWrapper) {
       // Never send native `allow_always` back to the backend for a wrapper
       // dispatcher (`call_pwragent_tool`, `call_mcp_tool`, Grok `use_tool`),
       // because the backend would permanently approve unrelated wrapped calls.
