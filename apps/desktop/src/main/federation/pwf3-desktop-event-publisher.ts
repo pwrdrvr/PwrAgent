@@ -31,7 +31,7 @@ type Page<K extends Collection> = Infer<ReturnType<typeof collectionResponse<Inf
 type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
-type ChangeTarget =
+export type ChangeTarget =
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
   | { topic: "factory"; scope: { owner: string; projectKey: string } }
   | { topic: "checkout"; scope: { owner: string; resourceId: string } };
@@ -69,7 +69,8 @@ function key(viewer: string, target: Target) {
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
 export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents }: Options) {
-  type Feed = { close(): void; emit(value: unknown): void };
+  type Capture = { lifetime: AbortSignal; users: number; opened: boolean; cursor(): ReplayCursor };
+  type Feed = { capture?: Capture; deny(): void; close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
   let disposed = false;
 
@@ -120,6 +121,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           && (event === undefined || !visible || visible(event));
       },
       follow(after, abort, ack, deliver, expired) {
+        const capture = feed.capture;
+        if (capture && !abort.aborted) {
+          capture.users++;
+          abort.addEventListener("abort", () => { capture.users--; }, { once: true });
+        }
         return source.follow(after, abort, ack, deliver, expired);
       },
     });
@@ -132,9 +138,14 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       signal.removeEventListener("abort", close);
       if (unindex) unindex();
       feeds.delete(id);
+      if (feed.capture) {
+        const group = captures.get(viewer);
+        group?.delete(id);
+        if (!group?.size) captures.delete(viewer);
+      }
       unregister(reason);
     }
-    const feed: Feed = { close, emit(value) {
+    const feed: Feed = { close, deny: () => detach(E.ERR_SCOPE_DENIED), emit(value) {
       if (feeds.get(id) !== feed) return;
       try {
         if (!authorized(viewer, target)) return detach(E.ERR_SCOPE_DENIED);
@@ -278,6 +289,61 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     }, visible);
   }
 
+  // Keep idle logs across the gap between Lane 2 and SUB_OPEN. A read or
+  // active follower pins its exact viewer/scope until it releases the log.
+  const captures = new Map<string, Map<string, Feed>>();
+  async function capture<T>(viewer: string, target: ChangeTarget, lifetime: AbortSignal,
+    signal: AbortSignal, read: () => Promise<T>) {
+    signal.throwIfAborted();
+    lifetime.throwIfAborted();
+    if (target.scope.owner !== owner) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const id = key(viewer, target);
+    let feed = feeds.get(id);
+    if (!authorized(viewer, target)) {
+      feed?.deny();
+      throw new CommandError(E.ERR_SCOPE_DENIED);
+    }
+    if (feed?.capture && feed.capture.lifetime !== lifetime) {
+      feed.close();
+      feed = undefined;
+    }
+    const group = captures.get(viewer) ?? new Map<string, Feed>();
+    if (!feed) {
+      if (group.size >= 32) {
+        const idle = [...group.values()].find(entry => !entry.capture?.users);
+        if (!idle) throw new CommandError(E.ERR_OVERLOADED_BUSY);
+        idle.close();
+      }
+      const log = changes(viewer, target, lifetime);
+      feed = feeds.get(id)!;
+      feed.capture = { lifetime, users: 0, opened: false, cursor: log.cursor };
+      captures.set(viewer, group);
+    }
+    const handle = feed.capture;
+    if (!handle) throw new CommandError(E.ERR_CONFLICT);
+    group.delete(id);
+    group.set(id, feed);
+    handle.users++;
+    const snapshot = handle.cursor();
+    try {
+      const typedState = await read();
+      signal.throwIfAborted();
+      lifetime.throwIfAborted();
+      if (!authorized(viewer, target)) {
+        feed.deny();
+        throw new CommandError(E.ERR_SCOPE_DENIED);
+      }
+      const after = handle.cursor();
+      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || snapshot.seq !== after.seq) {
+        throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      }
+      handle.opened = true;
+      return { typedState, snapshot };
+    } finally {
+      if (!--handle.users && !handle.opened) feed.close();
+    }
+  }
+
   function operatorChanged(viewer: string | undefined, kind: SubscriptionChange["operator"]["kind"], thread?: ThreadKey) {
     publish(viewer, "operator", { owner, kind, ...(thread && { thread }) });
   }
@@ -404,6 +470,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     },
     collectionChanged(viewer: string, request: CollectionScope<Collection>) {
       feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
+    },
+    capture,
+    visible(viewer: string, target: ChangeTarget) {
+      return target.scope.owner === owner && authorized(viewer, target);
     },
     operator(viewer: string, signal: AbortSignal) {
       return changes(viewer, { topic: "operator", scope: { owner } }, signal);

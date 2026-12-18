@@ -10,6 +10,7 @@ import { PeerRole, validatePwf3StreamItem, type Receipt, type ReplayCursor } fro
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { OperatorRequestService } from "../operator-requests/operator-request-service";
 import type { OwnerQueueEvents } from "../owner-queue-services";
+import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 
 const { SUB_OPEN, SUB_RESET, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
@@ -823,3 +824,60 @@ it.each([undefined, 0, 7])("encodes empty and segmented transcript batches with 
   }
   publisher.dispose();
 });
+
+it.each(["operator", "notifications", "factory", "checkout"] as const)(
+  "pairs %s state only with a stable, registered viewer cursor", async topic => {
+    const { publisher, watch, authorized, signal } = fixture();
+    const link = new AbortController();
+    const caller = { authenticatedOrigin: "a", grants: 8191n, role: PeerRole.client, signal };
+    const owner = "owner";
+    const scope = { owner, ...(topic === "factory" && { projectKey: "p" }), ...(topic === "checkout" && { resourceId: "r" }) };
+    const change = (viewer: string) => {
+      switch (topic) {
+        case "operator": return publisher.operatorChanged(viewer, "requests");
+        case "notifications": return publisher.notificationsChanged(viewer);
+        case "factory": return publisher.factoryChanged(viewer, "p", "items");
+        case "checkout": return publisher.checkoutChanged(viewer, "r", "status");
+      }
+    };
+    const pending = vi.fn(async () => {});
+    const state = topic === "factory" ? { items: [], policies: [], prStates: [] }
+      : topic === "checkout" ? { resource: { id: "r", name: "CPU" }, allocations: [] } : { items: [] };
+    const { reads } = createDesktopPlatformHandlers({ snapshots: {
+      publisher, lifetime: () => link.signal, [topic]: async () => { await pending(); return state; },
+    } } as unknown as DesktopPlatformServices);
+    function read() {
+      switch (topic) {
+        case "operator": return reads.operatorState({ owner }, caller);
+        case "notifications": return reads.notificationsState({ owner }, caller);
+        case "factory": return reads.factoryState({ owner, projectKey: "p" }, caller);
+        case "checkout": return reads.checkoutState({ owner, resourceId: "r" }, caller);
+      }
+    }
+    const first = await read();
+    expect(first.typedState).toEqual(state);
+    expect(first.snapshot.seq).toBe(0n);
+    change("a");
+    const open = (resume: ReplayCursor) => watch("a", topic, scope, resume);
+    const live = await open(first.snapshot);
+    expect(live.types()).toEqual([SUB_ACK, EVENT_BATCH]);
+    pending.mockImplementationOnce(async () => change("b"));
+    expect((await read()).snapshot.seq).toBe(1n);
+    pending.mockImplementationOnce(async () => change("a"));
+    await expect(read()).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    for (let i = 0; i < 65; i++) change("a");
+    expect((await open(first.snapshot)).types()).toEqual([SUB_RESET]);
+    const recovered = await read();
+    expect(recovered.snapshot.seq).toBe(67n);
+    const fresh = await open(recovered.snapshot);
+    expect(fresh.types()).toEqual([SUB_ACK]);
+    pending.mockImplementationOnce(async () => { authorized.mockReturnValue(false); });
+    await expect(read()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    expect(fresh.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+    authorized.mockReturnValue(true);
+    const next = await read();
+    expect(next.snapshot.epoch).not.toEqual(first.snapshot.epoch);
+    link.abort();
+    expect((await open(next.snapshot)).types()).toEqual([SUB_RESET]);
+    publisher.dispose();
+  });

@@ -447,6 +447,12 @@ function buildQueries() {
     "todo.review": query(3, 1n)(workScope, list(review)),
     "todo.environment": query(3, 1n)(threadKey, state),
     "todo.autoFix": query(3, 1n)(threadKey, policy),
+    "operator.state": sensitive(ownerTarget, atomic(row({ items: array(notification, 200) }))),
+    "notifications.state": sensitive(ownerTarget, atomic(row({ items: array(notification, 200) }))),
+    "factory.state": production(factoryScope, atomic(row({
+      items: array(factory, 200), prStates: array(pr, 200), policies: array(policy, 200),
+    }))),
+    "checkout.state": query(12, 1024n)(checkoutScope, atomic(row({ resource: named, allocations: array(allocation, 200) }))),
     "operator.requests": sensitive(row({ thread: threadKey, filter: one("all", "pending", "dismissed"), ...page }), list(notification)),
     "notifications.snapshot": sensitive(threadPage, list(notification)),
     "research.snapshot": research(run, atomic(state)),
@@ -956,10 +962,10 @@ function buildRegistry() {
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
   subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);
-  const operator = queries["operator.requests"];
-  const notifications = queries["notifications.snapshot"];
-  const factoryRead = queries["factory.items"];
-  const checkout = queries["checkout.status"];
+  const operator = queries["operator.state"];
+  const notifications = queries["notifications.state"];
+  const factoryRead = queries["factory.state"];
+  const checkout = queries["checkout.state"];
   subscribe("operator", operator.profileId, operator.mask, ownerTarget, subscriptionChanges.operator,
     (scope, event) => event.owner === scope.owner);
   subscribe("notifications", notifications.profileId, notifications.mask, ownerTarget, subscriptionChanges.notifications,

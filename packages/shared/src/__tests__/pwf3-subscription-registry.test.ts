@@ -48,3 +48,18 @@ it.each(changeVectors)("binds every $topic event to the requested scope", ({ top
     expect(parse).toThrow(SchemaError);
   }
 });
+
+it.each(changeVectors)("uses the exact $topic subscription scope and grants for atomic reads", ({ topic, scope }) => {
+  const tag = topic + ".state";
+  const read = getPwf3Operation("domain.read", tag)!;
+  const { profileId, requiredGrantScopes } = getPwf3Operation(method, topic)!;
+  expect(read).toMatchObject({ lane: 2, profileId, requiredGrantScopes });
+  const request = encodeValue(read.requestSchema, { tag, selector: scope });
+  expect(request).toEqual(new Map<number, DetCbor>([[1, tag], [2, new Map(Object.values(scope).map((v, i) => [i + 1, v]))]]));
+  expect(() => encodeValue(read.requestSchema, { tag, selector: { ...scope, cursor: new Uint8Array() } })).toThrow();
+  const result = read.resolve(request).responseSchema;
+  const typedState = topic === "factory" ? { items: [], prStates: [], policies: [] }
+    : topic === "checkout" ? { resource: { id: "r", name: "CPU" }, allocations: [] } : { items: [] };
+  expect(() => encodeValue(result, { typedState })).toThrow();
+  expect(encodeValue(result, { typedState, snapshot: { epoch: 7n, seq: 9n } })).toBeInstanceOf(Map);
+});

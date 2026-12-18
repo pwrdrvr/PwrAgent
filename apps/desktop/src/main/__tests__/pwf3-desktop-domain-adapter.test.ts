@@ -100,7 +100,7 @@ it("rejects unavailable operations before admission and rechecks revocation afte
 it("denies every registered operation without its feature or grants", async () => {
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
-  expect(Object.keys(queries)).toHaveLength(69);
+  expect(Object.keys(queries)).toHaveLength(73);
   expect(Object.keys(commands)).toHaveLength(156);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });

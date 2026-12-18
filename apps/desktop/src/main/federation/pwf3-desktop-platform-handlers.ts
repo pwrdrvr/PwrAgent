@@ -19,6 +19,7 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { local, page, revision, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
+import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
@@ -52,6 +53,16 @@ type Lifecycle = QueryResult<"admin.update">;
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
+  // State ports return only local, viewer-authorized rows. The connection
+  // lifetime outlives individual RPCs, and ends all of its replay producers.
+  snapshots?: {
+    publisher: Pick<ReturnType<typeof createDesktopEventPublisher>, "capture" | "visible">;
+    lifetime(viewer: string): AbortSignal | undefined;
+    operator(caller: Read): Promise<QueryResult<"operator.state">["typedState"]>;
+    notifications(caller: Read): Promise<QueryResult<"notifications.state">["typedState"]>;
+    factory(projectKey: string, caller: Read): Promise<QueryResult<"factory.state">["typedState"]>;
+    checkout(resourceId: string, caller: Read): Promise<QueryResult<"checkout.state">["typedState"]>;
+  };
   overlay: Pick<DesktopOwnerStorage, "getThreadOverlayState" | "readThreadToolAccounting">;
   registry: DesktopServices["registry"] & Pick<DesktopBackendRegistry,
     "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
@@ -386,7 +397,33 @@ function historyReader(d: DesktopPlatformServices): PlatformReads["toolsHistory"
 
 function readsFor(d: DesktopPlatformServices): PlatformReads {
   const { registry, files, usage, git, messaging, host, research, factory, todos } = d;
+  function capture<T>(target: ChangeTarget,
+    c: Read, load: (ports: NonNullable<DesktopPlatformServices["snapshots"]>) => Promise<T>) {
+    const ports = d.snapshots ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+    const viewer = c.authenticatedOrigin;
+    const lifetime = ports.lifetime(viewer) ?? reject(E.ERR_PEER_DISCONNECTED);
+    return ports.publisher.capture(viewer, target, lifetime, c.signal, () => load(ports));
+  }
+  function inbox(topic: "operator" | "notifications", scope: { owner: string }, c: Read) {
+    return capture({ topic, scope }, c, async ports => {
+      const { items } = await ports[topic](c);
+      return { items: items.filter(({ thread }) =>
+        ports.publisher.visible(c.authenticatedOrigin, { topic, scope, thread })) };
+    });
+  }
   return {
+    operatorState: (s, c) => inbox("operator", s, c),
+    notificationsState: (s, c) => inbox("notifications", s, c),
+    factoryState: (scope, c) => capture({ topic: "factory", scope }, c, async ports => {
+      const state = await ports.factory(scope.projectKey, c);
+      if (state.items.some(item => item.projectKey !== scope.projectKey)) reject();
+      return state;
+    }),
+    checkoutState: (scope, c) => capture({ topic: "checkout", scope }, c, async ports => {
+      const state = await ports.checkout(scope.resourceId, c);
+      if (state.resource.id !== scope.resourceId) reject();
+      return state;
+    }),
     async directoryBrowse(s, c) {
       const viewer = c.authenticatedOrigin;
       const result = await d.projects.handle(viewer, "browse", { action: "browse", location: await location(d, viewer, s.path) });
