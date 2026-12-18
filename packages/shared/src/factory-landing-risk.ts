@@ -1,3 +1,4 @@
+import { OPENAI_DECISIONS_MODEL } from "./openai-decisions";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot } from "./factory-projection";
 
 /**
@@ -11,6 +12,67 @@ export const RISK_CATEGORIES = ["impact", "verification", "rollback", "alignment
 export type RiskCategory = (typeof RISK_CATEGORIES)[number];
 export type RiskPoints = 1 | 2 | 3;
 export type RiskBand = "low" | "medium" | "high";
+
+export interface FactoryRiskAssessment {
+  status: "assessed" | "hold";
+  headOid: string;
+  baseOid: string;
+  band?: RiskBand;
+  reason: string;
+  protectedPaths: string[];
+  files: { path: string; previousPath?: string; additions: number; deletions: number }[];
+  additions?: number;
+  deletions?: number;
+  diffSha256?: string;
+  intent?: string;
+  tests: string[];
+  reviews: string[];
+  provider?: string;
+  model?: string;
+  fallback?: string;
+  routeReason?: string;
+  reservedUsd?: number;
+  spendUsd?: number;
+  spendStatus?: "estimated" | "unavailable";
+}
+
+export interface FactoryRiskAutomation {
+  models?: { decision?: string };
+  spendUsd: number;
+  jevMaxUsd?: number;
+}
+
+export type FactoryDecisionRoute = {
+  provider: "jev" | "openai";
+  model: string;
+  maxUsd: number;
+  reason: string;
+  fallback?: string;
+} | { hold: string };
+
+/** Owner supplies only current, verified plan bounds. No coding model or implicit fallback. */
+export function selectFactoryDecisionRoute(input: FactoryRiskAutomation & {
+  jevModel?: string;
+  openaiReady: boolean;
+}): FactoryDecisionRoute {
+  if (!Number.isFinite(input.spendUsd) || input.spendUsd <= 0) return { hold: "Decision spending is disabled." };
+  const model = input.models?.decision;
+  if (!model) return { hold: "Select an explicit decision model in Factory setup." };
+  if (model === OPENAI_DECISIONS_MODEL) {
+    if (!input.openaiReady) return { hold: "OpenAI Decisions is unavailable." };
+    // Fixed Factory preset and at most 256 KiB JSON. Even one token per byte plus
+    // 32 KiB overhead at the doubled cache-write rate fits below eight cents.
+    const maxUsd = 0.08;
+    if (maxUsd > input.spendUsd) return { hold: "Insufficient decision budget." };
+    return { provider: "openai", model, maxUsd, reason: "Configured OpenAI Decisions model." };
+  }
+  if (!model.startsWith("jev-") || model !== input.jevModel) return { hold: "The selected Jev model is unavailable or changed." };
+  const maxUsd = input.jevMaxUsd;
+  if (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0 || maxUsd > input.spendUsd) {
+    return { hold: "Confirm a Jev cost guarantee within the authorized budget." };
+  }
+  return { provider: "jev", model, maxUsd, reason: "Configured Jev model with an operator-confirmed cost bound." };
+}
 
 export const RISK_WEIGHTS: Record<RiskCategory, number> = {
   alignment: 1, impact: 2, verification: 2, rollback: 1.5, errorDetection: 1,
