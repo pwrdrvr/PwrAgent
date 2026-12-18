@@ -4,10 +4,32 @@ import { factoryLaunchSpend } from "../factory/factory-launch-spend";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const projectKey = "directory:/workspace/orchard";
 const call = { projectKey, threadRef: "t1", planDigest: "provider-a", claimId: "review", maxUsd: 0.7, kind: "review" as const };
+
+it("checks a broken guarantee without scanning the project's historical charges", async () => {
+  const db = openInMemoryStateDb();
+  const prepare = db.raw.prepare.bind(db.raw);
+  const plans: string[] = [];
+  const spy = vi.spyOn(db.raw, "prepare").mockImplementation(sql => {
+    if (sql.startsWith("SELECT") && sql.includes("actual > reserved")) {
+      const rows = prepare("EXPLAIN QUERY PLAN " + sql).all(projectKey, call.planDigest) as { detail: string }[];
+      plans.push(...rows.map(row => row.detail));
+    }
+    return prepare(sql);
+  });
+  try {
+    const ledger = factoryLaunchSpend(new SqliteFactoryLaunchSpendStore(db),
+      async () => ({ spendUsd: 1, planDigest: call.planDigest }));
+    await ledger.reserveSpend(call);
+    expect(plans).toEqual([expect.stringMatching(/SEARCH .*factory_launch_overrun.*project=.*plan=/)]);
+  } finally {
+    spy.mockRestore();
+    db.close();
+  }
+});
 
 it("counts even zero marginal cost turns, fallbacks and decisions across reopen", async () => {
   const { dbPath, tempDir } = createTempStateDb("launch-allowance-");

@@ -23,7 +23,8 @@ export class SqliteFactoryLaunchSpendStore {
     const { project, day, claim, plan, thread, kind, reserved, limit } = input;
     this.write(() => {
       if (this.read(project, claim)) throw new Error("Factory charge already claimed");
-      const excess = this.state.raw.prepare("SELECT 1 FROM factory_launch_spend WHERE project = ? AND plan = ? AND actual > reserved LIMIT 1")
+      // Looking up by project alone scans every past charge before the first overrun.
+      const excess = this.state.raw.prepare("SELECT 1 FROM factory_launch_spend INDEXED BY factory_launch_overrun WHERE project = ? AND plan = ? AND actual > reserved LIMIT 1")
         .get(project, plan);
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
