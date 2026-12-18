@@ -1,0 +1,1145 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import {
+  DURABLE_TURN_REQUEST_RETENTION_MS, DurableTurnRequestError, durableFederationCallerScope,
+  type DurableSteerReceipt, type DurableTurnReceipt,
+} from "@pwragent/shared/contracts/durable-turn-requests";
+import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { collections, type Dispatch, type Lookup, type Receipt, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import type { AppServerThreadEntry, AppServerThreadMessage, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
+import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
+import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
+import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
+import { FederationRemoteBackendClient } from "./federation-backend-bridge";
+import { federationReadThreadDedupKey } from "./federation-thread-read";
+import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
+import { bindApplication } from "./pwf3-application";
+import { createDesktopDomainDispatcher, type DesktopServices } from "./pwf3-desktop-domain-adapter";
+import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
+import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
+import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
+import {
+  createDesktopResourceAdapter, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
+  desktopTransfers, desktopTurnInput,
+} from "./pwf3-desktop-resource-adapter";
+import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
+import { nativeScopes } from "./pwf3-production-policy";
+import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
+
+type Binding = Parameters<typeof bindApplication>;
+type Host = Binding[2];
+type Application = ReturnType<typeof bindApplication>;
+type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
+
+interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"> {
+  registry: DesktopBackendRegistry;
+  overlay: DesktopPlatformServices["overlay"];
+  reviewedStart: ReviewedTodoWorkflow;
+  store?: CommandReceiptStore;
+  inbox?: string;
+  turnViewers: import("./turn-input-viewers").TurnInputViewers;
+  preview: import("./federation-file-pull").FederationFilePullReader;
+  receiveAttachment(viewer: string, destination: Destination, bytes: Buffer): Promise<boolean>;
+}
+
+type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "resources" | "routing" | "permissions"> & {
+  routing: NonNullable<Host["routing"]>;
+  permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
+  desktop: Services;
+};
+
+function unsupported(): never {
+  throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+}
+
+function unwrap<T>(result: Pwf3IpcResult<T>) {
+  if (!result.ok) throw Object.assign(new Error("PWF3 request failed (" + result.error.code + ")"), result.error);
+  return result.value;
+}
+
+// No adapter may acquire a receipt for a platform operation before its
+// desktop authority exists. In particular, a full peer is not a host admin.
+const enabled = new Set<string>([
+  "thread.backends", "thread.admission", "turn.active", "tools.history", "output.inspect",
+  "turn.start", "turn.queue", "turn.steer", "turn.interrupt", "thread.rename", "thread.seen",
+  "thread.snooze", "thread.settle", "thread.lock", "thread.tokenMiser", "thread.jobMonitor",
+  "model.recents", "model.record", "directory.roots", "directory.browse", "directory.pin",
+  "mcp.servers", "mcp.describe", "mcp.threadConnections", "factory.projects", "messaging.platforms",
+  "messaging.upload", "todo.action",
+]);
+
+export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
+  const { desktop, routing } = host;
+  const { registry } = desktop;
+  const owner = routing.local;
+  const links = new Map<string, { session: Session; upstream: boolean }>();
+  const ingress = (viewer: string) => {
+    const hop = links.has(viewer) ? viewer : routing.next(viewer);
+    return hop ? links.get(hop)?.session : undefined;
+  };
+  function capabilities(viewer: string): FederationCapability[] {
+    const link = ingress(viewer);
+    const via = link?.peer;
+    if (!via || !link || link.signal.aborted || !host.full(viewer) || !host.full(via)
+      || routing.revoked(viewer) || routing.revoked(via)) return [];
+    return (via === viewer ? host.capabilities(via, !!links.get(via)?.upstream) : routing.source(viewer, via)) ?? [];
+  }
+  const visible = (viewer: string, thread: ThreadKey) =>
+    isAppServerBackendKind(thread.backend) && !!thread.threadId && capabilities(viewer).includes("thread_detail");
+  const access = {
+    registry, inbox: desktop.inbox,
+    canRead: (viewer: string, thread: ThreadKey) => visible(viewer, thread)
+      && host.permissions().filePull === true && capabilities(viewer).includes("file_pull"),
+  };
+
+  // Bound idle journal metadata. An evicted thread gets a fresh epoch so
+  // a still-retained page or gap token can never alias the replacement.
+  const cursors = new Map<string, ReplayCursor>();
+  const key = (backend: string, id: string) => JSON.stringify([backend, id]);
+  const epoch = () => randomBytes(8).readBigUInt64BE();
+  const cursor = ({ backend, threadId }: ThreadKey) => {
+    const id = key(backend, threadId);
+    const value = cursors.get(id) ?? { epoch: epoch(), seq: 0n };
+    cursors.delete(id);
+    if (cursors.size >= 512) cursors.delete(cursors.keys().next().value!);
+    cursors.set(id, value);
+    return value;
+  };
+  const projections = createDesktopHistoryAdapter({ registry, cursor, visible, media: desktopHistoryMedia(owner, access) });
+  // Install a viewer-specific producer before the read. Keep the history
+  // index's invalidation cursor separate from the subscription replay log.
+  type Feed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
+  type Producer = Feed & { users: number };
+  type Producers = { all: Map<string, Producer>; idle: Set<string> };
+  const feeds = new Map<string, Producers>();
+  // Only idle replay logs enter the eviction queue. Captures and subscribers
+  // pin the producer until the read settles or the subscription ends.
+  function retain(group: Producers, id: string, producer: Producer) {
+    group.idle.delete(id);
+    producer.users++;
+    return () => {
+      if (--producer.users || group.all.get(id) !== producer) return;
+      group.idle.add(id);
+      if (group.idle.size > 4) {
+        const oldest = group.idle.values().next().value!;
+        group.idle.delete(oldest);
+        group.all.get(oldest)?.close();
+      }
+    };
+  }
+  const sessions = new Map<string, Session>();
+  const historySearch: NonNullable<Host["historySearch"]> = viewer => {
+    const source = projections(viewer);
+    if (!source) return;
+    return {
+      async *index(request, signal) {
+        if (request.scope.kind === "thread") return yield* source.index(request, signal);
+        // Desktop project results count threads, not matching items. The
+        // stream projection stops pulling at the requested distinct limit.
+        const seen = new Set<string>();
+        for await (const hit of source.index({ ...request, limit: Number.MAX_SAFE_INTEGER }, signal)) {
+          const id = key(hit.thread.backend, hit.thread.threadId);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          yield hit;
+          if (seen.size === request.limit) return;
+        }
+      },
+      async capture(thread, signal) {
+        const link = ingress(viewer);
+        if (!link || !visible(viewer, thread)) return;
+        if (sessions.get(viewer) !== link) {
+          for (const old of feeds.get(viewer)?.all.values() ?? []) old.close();
+          feeds.delete(viewer);
+          sessions.set(viewer, link);
+          link.signal.addEventListener("abort", () => {
+            if (sessions.get(viewer) === link) {
+              sessions.delete(viewer);
+              feeds.delete(viewer);
+            }
+          }, { once: true });
+        }
+        const id = key(thread.backend, thread.threadId);
+        const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
+        feeds.set(viewer, group);
+        const feed = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal), users: 0 };
+        group.all.set(id, feed);
+        const release = retain(group, id, feed);
+        try {
+          const snapshot = feed.cursor();
+          const result = await source.capture(thread, signal);
+          if (link.signal.aborted || group.all.get(id) !== feed || !result) return;
+          const current = feed.cursor();
+          if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          return { ...result, snapshot };
+        } finally {
+          release();
+        }
+      },
+    };
+  };
+  const turn = desktopTurnInput({ redeemTurn: (...args) => app.resources.redeemTurn(...args) }, ingress);
+  const inbox = desktopThreadFileInput({ threadPrompt: (...args) => app.resources.threadPrompt(...args) }, ingress);
+  const attachment = desktopMessagingAttachment({ redeemUpload: (...args) => app.resources.redeemUpload(...args) }, ingress);
+  // Only a successful owner lookup can establish a command feed. Index
+  // it by the receipt store's caller-specific key, never requestId alone.
+  const commands = new Map<string, { session: Session; feed: Feed; changed(): void }>();
+  function observe(store: CommandReceiptStore): CommandReceiptStore {
+    // Drain each commit before the next queue event can advance the
+    // durable cursor. Publishing from write() exposes uncommitted data,
+    // while a microtask can skip an entire intermediate receipt.
+    let pending: Set<string> | undefined;
+    return {
+      transaction(run) {
+        if (pending) return store.transaction(run);
+        const changed = new Set<string>();
+        pending = changed;
+        let result;
+        try { result = store.transaction(run); }
+        finally { pending = undefined; }
+        for (const id of changed) {
+          const watch = commands.get(id);
+          if (!watch) continue;
+          try { watch.changed(); }
+          catch { watch.feed.close(); }
+        }
+        return result;
+      },
+      read: key => store.read(key),
+      readLegacy: (...args) => store.readLegacy(...args),
+      writeLegacy: (...args) => store.writeLegacy(...args),
+      snapshot: (...args) => store.snapshot(...args),
+      advance: (...args) => store.advance(...args),
+      pruneExpired: now => store.pruneExpired(now),
+      write(id, record) {
+        store.write(id, record);
+        if (commands.has(id)) pending?.add(id);
+      },
+    };
+  }
+  function dispatcher() {
+    const ports = platformServices(host, (caller, thread, text, refs) =>
+      refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
+    async ({ ref, ...destination }, caller) => {
+      if (!host.permissions().filePush) return false;
+      const bytes = attachment(caller, destination, ref);
+      return desktop.receiveAttachment(caller.authenticatedOrigin, destination, bytes);
+    });
+    return createDesktopDomainDispatcher({
+      ...ports, ...createDesktopPlatformHandlers(ports), owner, capabilities,
+      store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
+      authorize(context, request) {
+        if (!enabled.has(request.tag)) unsupported();
+        if (request.tag === "todo.action" && "typedInput" in request && !request.typedInput.start) unsupported();
+        const viewer = context.authenticatedOrigin;
+        const target = "selector" in request ? request.selector : request.target;
+        if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
+        if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
+          || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
+        if ("target" in request && (request.tag.startsWith("turn.") || request.tag === "thread.rename"
+          || request.tag === "thread.lock" || request.tag === "thread.tokenMiser")) {
+          if (!("threadId" in target) || typeof target.threadId !== "string"
+            || !("backend" in target) || typeof target.backend !== "string") return false;
+          const origin = app.origins.get(target.backend, target.threadId);
+          if (!origin || (origin !== viewer && origin !== ingress(viewer)?.peer)
+            || !capabilities(viewer).includes("turn_control")) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+        }
+        return host.full(viewer) && !routing.revoked(viewer);
+      },
+    });
+  }
+  let domain: ReturnType<typeof dispatcher> | undefined;
+  const get = () => domain ??= dispatcher();
+  const resources = createDesktopResourceAdapter(access);
+  const app: Application = bindApplication(policy, carrier, {
+    ...host,
+    domain: {
+      read: (...args) => get().read(...args),
+      async dispatch(request, context) {
+        const receipt = await get().dispatch(request, context);
+        if (receipt.tag === "turn.start" || receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
+          const { backend, threadId } = receipt.target;
+          const turnId = receipt.result && "turnId" in receipt.result && receipt.result.turnId;
+          if (isAppServerBackendKind(backend)) {
+            const viewer = context.authenticatedOrigin;
+            if (turnId && receipt.state === "dispatched") {
+              desktop.turnViewers.accepted(viewer, { backend, threadId }, { kind: "turn", turnId });
+            } else if (receipt.state === "accepted" && receipt.queueEntryId) {
+              desktop.turnViewers.accepted(viewer, { backend, threadId }, { kind: "queued", queueEntryId: receipt.queueEntryId });
+            }
+          }
+        }
+        return receipt;
+      },
+      receipt(request, context) {
+        const receipt = get().receipt(request, context);
+        const { authenticatedOrigin: viewer, callerNamespace } = context;
+        const session = ingress(viewer);
+        if (!session || session.signal.aborted) return receipt;
+        const id = JSON.stringify([owner, durableFederationCallerScope(viewer, callerNamespace), request.requestId]);
+        const prior = commands.get(id);
+        if (prior?.session === session) return receipt;
+        prior?.feed.close();
+        if (commands.size >= 128) commands.values().next().value!.feed.close();
+        const scope = structuredClone(request);
+        const source = publisher.command(viewer, scope, session.signal, () => {
+          if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
+          const mask = nativeScopes(viewer, owner, capabilities(viewer), host.permissions());
+          return get().receipt(scope, { ...context, grants: context.grants & mask & session.receiveScopes });
+        });
+        function close() {
+          session?.signal.removeEventListener("abort", close);
+          if (commands.get(id)?.feed.close === close) commands.delete(id);
+          source.close();
+        }
+        session.signal.addEventListener("abort", close, { once: true });
+        commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+        return receipt;
+      },
+    },
+    historySearch,
+    resources: {
+      ...resources,
+      async download(request, viewer) {
+        if (request.purpose !== "preview") return resources.download!(request, viewer);
+        const { target, selector } = request;
+        if (target.kind !== "thread" || !("path" in selector) || !access.canRead(viewer, target.thread)) {
+          throw new CommandError(E.ERR_SCOPE_DENIED);
+        }
+        const result = await desktop.preview.readPreview({ thread: target.thread, path: selector.path });
+        if (!access.canRead(viewer, target.thread)) throw new CommandError(E.ERR_SCOPE_DENIED);
+        return { bytes: result.bytes, name: basename(result.path), mediaType: "text/plain" };
+      },
+    },
+    nativeScopes: (viewer, target, caps) => nativeScopes(viewer, target, caps, host.permissions()),
+  });
+
+  // The carrier owns the authenticated sessions. Track both attachment
+  // paths, and never let the old connection's close erase its replacement.
+  function track(session: Session, upstream: boolean) {
+    const peer = session.peer;
+    if (!peer || session.signal.aborted || !app.navigation(peer)) return;
+    links.set(peer, { session, upstream });
+    session.signal.addEventListener("abort", () => {
+      if (links.get(peer)?.session === session) links.delete(peer);
+    }, { once: true });
+  }
+  const ready = carrier.ready!.bind(carrier);
+  const adapt = carrier.adaptClient!.bind(carrier);
+  carrier.ready = session => {
+    ready(session);
+    if (!session.peer || links.get(session.peer)?.session !== session) track(session, false);
+  };
+  carrier.adaptClient = (session, callbacks) => {
+    const client = adapt(session, callbacks);
+    track(session, true);
+    return client;
+  };
+  const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
+    if (federationTarget) return;
+    if (notification.method === "thread/turnQueue/updated") {
+      const { threadId, queueEntryId, status, turnId } = notification.params;
+      if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
+        desktop.turnViewers.queueEntryChanged({ backend, threadId, queueEntryId, status, turnId: turnId ?? undefined });
+      }
+    }
+    const params = notification.params;
+    if ("threadId" in params && typeof params.threadId === "string") {
+      const current = cursors.get(key(backend, params.threadId));
+      if (current) current.seq++;
+    }
+  });
+  const publisher = createDesktopEventPublisher({
+    owner, registry,
+    server: {
+      register(viewer, target, source) {
+        const unregister = app.subscriptions.register(viewer, target, {
+          get current() { return source.current; },
+          follow(after, abort, ack, deliver, expired) {
+            const group = feeds.get(viewer);
+            const scope = target.scope;
+            if (group && target.topic === "thread" && scope && typeof scope === "object"
+              && "backend" in scope && typeof scope.backend === "string"
+              && "threadId" in scope && typeof scope.threadId === "string" && !abort.aborted) {
+              const id = key(scope.backend, scope.threadId);
+              const feed = group.all.get(id);
+              if (feed) abort.addEventListener("abort", retain(group, id, feed), { once: true });
+            }
+            source.follow(after, abort, ack, deliver, expired);
+          },
+        });
+        // Publication can independently detach on grant loss or a cursor
+        // gap. Retire the cached handle before resetting followers, so
+        // even a synchronous resubscribe gets a new producer.
+        const scope = target.scope;
+        return reason => {
+          if (scope && typeof scope === "object") {
+            if (target.topic === "thread" && "backend" in scope && typeof scope.backend === "string"
+              && "threadId" in scope && typeof scope.threadId === "string") {
+              const id = key(scope.backend, scope.threadId);
+              const group = feeds.get(viewer);
+              group?.idle.delete(id);
+              group?.all.delete(id);
+            }
+            if (target.topic === "command" && "requestId" in scope && typeof scope.requestId === "string") {
+              const namespace = "callerScope" in scope && typeof scope.callerScope === "string" ? scope.callerScope : undefined;
+              const id = JSON.stringify([owner, durableFederationCallerScope(viewer, namespace), scope.requestId]);
+              commands.get(id)?.feed.close();
+            }
+          }
+          unregister(reason);
+        };
+      },
+    },
+    authorized(viewer, target) {
+      const caps = capabilities(viewer);
+      switch (target.topic) {
+        case "thread": return visible(viewer, target.scope);
+        case "collection": return caps.includes("thread_navigation");
+        case "research": return caps.includes("thread_research");
+        case "command": return target.scope.owner === owner && caps.length > 0;
+        case "operator":
+        case "notifications":
+        case "factory":
+        case "checkout":
+        case "terminal": return false;
+      }
+    },
+  });
+  // Different desktop windows obtain different backend objects. Coalesce
+  // only outstanding reads on this engine and authenticated route.
+  const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
+  const pending = new Map<string, { link: Session; read: ReturnType<Backend["readThread"]> }>();
+  return {
+    ...app, publisher,
+    refreshNative() {
+      pending.clear();
+      app.refreshNative();
+    },
+    client(peer: string) {
+      // Test transport identity before authorization. A denied native call
+      // must never become an envelope request on the same route.
+      if (!app.navigation(peer) && !app.reader(peer)) return;
+      return desktopClient(app, peer, digests, async (request, load) => {
+        const link = ingress(peer);
+        if (!link || link.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+        const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
+        const prior = pending.get(id);
+        if (prior?.link === link) return prior.read;
+        if (pending.size >= 32) return load();
+        const entry = { link, read: load() };
+        pending.set(id, entry);
+        try { return await entry.read; }
+        finally {
+          if (pending.get(id) === entry) pending.delete(id);
+        }
+      });
+    },
+    dispose() {
+      pending.clear();
+      unsubscribe();
+      for (const watch of commands.values()) watch.feed.close();
+      publisher.dispose();
+      links.clear();
+      feeds.clear();
+      sessions.clear();
+      app.dispose();
+    },
+  };
+}
+
+type ThreadRead = ReturnType<Backend["readThread"]>;
+type ShareRead = (request: Input<"readThread">, load: () => ThreadRead) => ThreadRead;
+
+function desktopClient(app: Application, peer: string, digests: SubmissionDigests, shareRead: ShareRead) {
+  const domain = app.domain(peer);
+  const history = app.history(peer);
+  const navigation = app.navigation(peer) ?? app.reader(peer);
+  if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
+  const transfers = desktopTransfers(app.resources, peer);
+  return {
+    peer, domain, history, navigation, transfers, shareRead, digests, resources: app.resources, subscriptions: app.subscriptions,
+    subscribeCommand(scope: Lookup, changed: (receipt: Receipt) => void, failed: (error: unknown) => void) {
+      if (scope.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return app.subscriptions.create<Receipt, Receipt>({
+        owner: peer, topic: "command", scope, failed,
+        async read(signal) {
+          const current = app.domain(peer);
+          if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const state = unwrap(await current.receipt(scope, 5000, signal));
+          return { cursor: state.snapshot, state };
+        },
+        apply(state, batch) {
+          for (const receipt of batch.events) changed(receipt);
+          return batch.events.at(-1) ?? state;
+        },
+      });
+    },
+    subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void) {
+      return app.subscriptions.create<null, HistoryWindow["turns"][number]>({
+        owner: peer, topic: "thread", scope: thread, failed,
+        async read(signal) {
+          const current = app.history(peer);
+          if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
+          return { cursor: page.snapshot, state: null };
+        },
+        apply(_state, batch) {
+          for (const turn of batch.events) changed(turn);
+          return null;
+        },
+      });
+    },
+    async sendAttachment(target: Destination, data: Uint8Array, mediaType: string, signal: AbortSignal) {
+      const ref = await transfers.messagingAttachment(target, "original", mediaType, data, signal);
+      const result = await this.command({
+        owner: peer, tag: "messaging.upload", requestId: randomUUID(), target,
+        typedInput: { ref }, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+      }, signal);
+      if (result.outcome !== "completed") throw new Error("Attachment delivery was not confirmed.");
+    },
+    async command(request: Dispatch, signal = AbortSignal.timeout(60000)) {
+      if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
+      const payloadHash = await commandHash(request, encodeCbor);
+      const result = await domain.dispatch({ ...request, payloadHash }, 60000, signal);
+      if (result.ok) return result.value;
+      if (result.error.retryable && !signal.aborted) {
+        const { owner, tag, target, requestId, callerScope } = request;
+        const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
+        const found = await app.domain(peer)?.receipt(identity, 5000, signal);
+        if (found?.ok && Buffer.from(payloadHash).equals(found.value.payloadHash)) return found.value;
+      }
+      throw Object.assign(new Error("PWF3 command failed (" + result.error.code + ")"), result.error, { requestId: request.requestId });
+    },
+  };
+}
+
+function platformServices(host: DesktopHost, input: DesktopServices["input"],
+  upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
+  const { desktop } = host;
+  const registry = desktop.registry;
+  const pty = () => host.pty() ?? unsupported();
+  return {
+    ...desktop, input,
+    async inventory(_viewer, signal) {
+      const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
+      return { index, snapshot: { epoch: BigInt(Date.now()), seq: 0n } };
+    },
+    tcp: { services: host.services(), threads: unsupported, hasThread: unsupported },
+    pty: {
+      service: {
+        resize: (...args) => pty().resize(...args),
+        close: (...args) => pty().close(...args),
+        snapshot: (...args) => pty().snapshot(...args),
+      },
+      owns: () => false, sessions: unsupported, state: unsupported, open: unsupported, detach: unsupported, reattach: unsupported,
+    },
+    files: { listSkills: unsupported, recent: unsupported, browse: unsupported, record: unsupported,
+      size: unsupported },
+    usage: { activity: unsupported, pricing: unsupported, analysis: unsupported },
+    mcp: { listConnections: unsupported, resolve: unsupported, reload: unsupported },
+    workspace: { launchpad: unsupported, remove: unsupported, archive: unsupported, seen: unsupported,
+      settle: unsupported, ensure: unsupported, attach: unsupported, detach: unsupported,
+      materialize: unsupported, manage: unsupported, available: unsupported },
+    placement: { releaseAttention: unsupported, archive: unsupported, restore: unsupported,
+      undoArchive: unsupported, react: unsupported, pin: unsupported, undo: unsupported,
+      reorderThreads: unsupported, reorderDirectories: unsupported, mount: unsupported, parent: unsupported,
+      order: unsupported, collapse: unsupported },
+    turns: { queueRevision: unsupported, latestTurnId: unsupported, messageId: unsupported, restart: unsupported,
+      recover: unsupported, review: unsupported, reviewPr: unsupported, extendedReview: unsupported,
+      messagingReview: unsupported, control: unsupported, dismissFailed: unsupported, compact: unsupported,
+      schedule: unsupported, cancel: unsupported, run: unsupported, execution: unsupported,
+      queueExecution: unsupported, cancelExecution: unsupported, option: unsupported, agent: unsupported,
+      decide: unsupported, guardian: unsupported, continueEnvironment: unsupported,
+      acknowledgeEnvironment: unsupported, dependency: unsupported },
+    git: { pulls: unsupported, preflight: unsupported, heldWakes: unsupported, drift: unsupported,
+      plan: unsupported, commits: unsupported, diff: unsupported, lock: unsupported, detach: unsupported,
+      autoDispatch: unsupported, cancelDispatch: unsupported, dispatch: unsupported, watch: unsupported,
+      automation: unsupported, resolveWake: unsupported, squashMerge: unsupported, expectBranch: unsupported,
+      retainDrift: unsupported, switchBranch: unsupported, draft: unsupported, commitPush: unsupported,
+      handoff: unsupported, newWorktree: unsupported, recreate: unsupported, moveMain: unsupported,
+      remove: unsupported },
+    streams: { open: unsupported, close: unsupported },
+    todos: { reviews: unsupported, environment: unsupported, autoFix: unsupported, write: unsupported,
+      review: unsupported, resolve: unsupported, batch: unsupported, check: unsupported, project: unsupported,
+      access: unsupported, action: unsupported, reviewedStart: desktop.reviewedStart, plan: unsupported,
+      disarm: unsupported, deploy: unsupported, acknowledge: unsupported },
+    operator: { requests: unsupported, reply: unsupported },
+    notifications: { snapshot: unsupported, seen: unsupported, dismiss: unsupported, manage: unsupported },
+    handoff: { prepare: unsupported, send: unsupported, import: unsupported },
+    messaging: { supportsPdf: unsupported, destinations: unsupported, binding: unsupported, deliver: unsupported,
+      upload },
+    factory: { items: unsupported, pulls: unsupported, policies: unsupported, step: unsupported,
+      openPr: unsupported, continuation: unsupported, autopilot: unsupported, refinery: unsupported },
+    research: { snapshot: unsupported, changes: unsupported, events: unsupported, search: unsupported,
+      item: unsupported, harnessStatus: unsupported, harnessCheck: unsupported, swarms: unsupported,
+      work: unsupported, prepare: unsupported, withdraw: unsupported, update: unsupported, start: unsupported,
+      reconcile: unsupported },
+    checkout: { discover: unsupported, status: unsupported, request: unsupported, extend: unsupported,
+      release: unsupported, cancel: unsupported, delegate: unsupported },
+    host: { capture: unsupported, shutdown: unsupported, update: unsupported, policy: unsupported,
+      peers: unsupported, probe: unsupported, launch: unsupported, trust: unsupported, icon: unsupported,
+      name: unsupported, intake: unsupported, peerPolicy: unsupported, membership: unsupported },
+  };
+}
+
+type Client = ReturnType<typeof desktopClient>;
+type Backend = FederationRemoteBackendClient;
+type Args = ConstructorParameters<typeof FederationRemoteBackendClient>;
+type Input<K extends keyof Backend> = Backend[K] extends (request: infer R, ...args: never[]) => unknown ? R : never;
+const identity = ({ backend, threadId }: ThreadKey) => ({ backend, threadId });
+
+// Choose the operation before dispatch. An explicit false, null, or
+// recovery payload is part of the request, even when it looks like a default.
+function representable(request: object, ...fields: string[]) {
+  return Object.entries(request).every(([name, value]) => value === undefined
+    || name === "backend" || name === "threadId" || fields.includes(name));
+}
+
+function nativeDurable({ request }: Durable, steer: boolean) {
+  const [item] = request.input;
+  return representable(request, "input", "expectedTurnId") && steer === ("expectedTurnId" in request)
+    && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
+}
+
+function admission(client: Client, requestId: string = randomUUID()) {
+  return { owner: client.peer, requestId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+}
+
+type Durable = Input<"submitTurnRequest"> | Input<"submitSteerRequest">;
+type RequestKey = ThreadKey & Pick<Input<"getTurnRequest">, "id" | "callerScope">;
+type TurnReceipt = Extract<Receipt, { tag: "turn.start" | "turn.steer" }>;
+
+function digest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+// Native receipts contain only the CBOR digest. Keep the caller's digest
+// beside it, never the text, resource handles or local paths. The owner
+// remains authoritative for grants, expiry and every recovered outcome.
+class SubmissionDigests {
+  private readonly pending = new Map<string, { hash: string; result: Promise<Receipt> }>();
+  private nextSweep = 0;
+
+  constructor(private readonly root: string) {}
+
+  key(request: Lookup | Dispatch) {
+    const { owner, tag, target, requestId } = request;
+    return digest([owner, tag, target, requestId, request.callerScope]);
+  }
+
+  async read(id: string) {
+    const day = 86400000;
+    const today = Math.floor(Date.now() / day);
+    for (let n = today; n >= today - DURABLE_TURN_REQUEST_RETENTION_MS / day; n--) {
+      try {
+        const data = await readFile(join(this.root, String(n), id), "utf8");
+        const record = JSON.parse(data) as { hash: string; native: string; expires: number };
+        if (!/^[a-f0-9]{64}$/.test(record.hash) || !/^[a-f0-9]{64}$/.test(record.native)) throw new CommandError(E.ERR_CONFLICT);
+        if (record.expires > Date.now()) return record;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+
+  async save(id: string, hash: string, command: Dispatch) {
+    const day = 86400000;
+    const today = Math.floor(Date.now() / day);
+    const folder = join(this.root, String(today));
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    if (this.nextSweep <= today) {
+      this.nextSweep = today + 1;
+      for (const name of await readdir(this.root)) {
+        if (/^\d+$/.test(name) && Number(name) < today - DURABLE_TURN_REQUEST_RETENTION_MS / day) {
+          await rm(join(this.root, name), { recursive: true, force: true });
+        }
+      }
+    }
+    const native = Buffer.from(await commandHash(command, encodeCbor)).toString("hex");
+    const expires = Number(command.createdAtMs) + DURABLE_TURN_REQUEST_RETENTION_MS;
+    const temp = join(folder, randomUUID());
+    await writeFile(temp, JSON.stringify({ hash, native, expires }), { mode: 0o600, flag: "wx" });
+    await rename(temp, join(folder, id));
+  }
+
+  async run(id: string, hash: string, submit: () => Promise<Receipt>) {
+    const active = this.pending.get(id);
+    if (active) {
+      if (active.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
+      return active.result;
+    }
+    const result = submit();
+    this.pending.set(id, { hash, result });
+    try { return await result; }
+    finally { this.pending.delete(id); }
+  }
+}
+
+function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
+  return { tag, requestId: key.id, target: identity(key), owner: client.peer,
+    ...(key.callerScope !== undefined && { callerScope: key.callerScope }) };
+}
+
+async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["tag"]) {
+  const result = await client.domain.receipt(durableLookup(client, key, tag), 5000, AbortSignal.timeout(5000));
+  if (!result.ok && result.error.code === E.ERR_RESOURCE_NOT_FOUND) return null;
+  const receipt = unwrap(result);
+  if (receipt.tag !== tag) throw new CommandError(E.ERR_CONFLICT);
+  return receipt;
+}
+
+async function recoverDurable(client: Client, request: RequestKey, tag: TurnReceipt["tag"]) {
+  const saved = await client.digests.read(client.digests.key(durableLookup(client, request, tag)));
+  // The full owner service admits richer submissions and owns their lookup.
+  if (!saved) return undefined;
+  const receipt = await readReceipt(client, request, tag);
+  if (!receipt) return null;
+  const actual = Buffer.from(receipt.payloadHash).toString("hex");
+  // Pre-cutover rows carry the original JSON hash in the receipt itself.
+  if (actual !== saved.native && actual !== saved.hash) throw new DurableTurnRequestError("request_conflict");
+  return durableReceipt(receipt, saved.hash);
+}
+
+function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt | DurableSteerReceipt {
+  const { backend, threadId } = receipt.target;
+  if (!isAppServerBackendKind(backend) || !receipt.queueEntryId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+  const digest = Buffer.from(receipt.payloadHash).toString("hex");
+  const base: DurableTurnReceipt = {
+    version: 1, id: receipt.requestId, ownerInstanceId: receipt.owner, backend, threadId,
+    payloadHash: hash, nativePayloadHash: digest, queueEntryId: receipt.queueEntryId,
+    acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
+    expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
+  };
+  const turnId = receipt.result?.turnId;
+  if (receipt.tag === "turn.steer") {
+    return { ...base, operation: "steerTurn", result: turnId ? {
+      ok: true, disposition: "steered", requestId: base.id, backend, threadId, turnId,
+    } : undefined };
+  }
+  if (turnId) base.result = { backend, threadId, turnId, queueStatus: "started", queueEntryId: base.queueEntryId };
+  return base;
+}
+
+// Keep the caller's canonical digest separate from the owner's typed CBOR
+// digest. Only a receipt lookup can recover a submission predating cutover.
+async function submitDurable(client: Client, submission: Durable) {
+  const { request, clientRequest, callerScope } = submission;
+  const { id, version, createdAt, payloadHash } = clientRequest;
+  if (version !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+    || !Number.isSafeInteger(createdAt) || createdAt > Date.now() + 300000) throw new DurableTurnRequestError("request_invalid");
+  if (createdAt + DURABLE_TURN_REQUEST_RETENTION_MS <= Date.now()) throw new DurableTurnRequestError("request_expired");
+  const [item] = request.input;
+  if (item?.type !== "text") unsupported();
+  const canonical = "expectedTurnId" in request
+    ? canonicalDurableSteerRequest(client.peer, { clientRequest, request })
+    : canonicalDurableTurnRequest(client.peer, { clientRequest, request });
+  if (Buffer.byteLength(canonical) > 65536) throw new DurableTurnRequestError("request_too_large");
+  if (createHash("sha256").update(canonical).digest("hex") !== payloadHash) throw new DurableTurnRequestError("request_hash_mismatch");
+  const key = { ...admission(client, id), createdAtMs: BigInt(createdAt), target: identity(request),
+    ...(callerScope !== undefined && { callerScope }) };
+  const command: Dispatch = "expectedTurnId" in request
+    ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
+    : { ...key, tag: "turn.start", typedInput: { input: item.text, queuePolicy: "queue" } };
+  try {
+    const record = client.digests.key(command);
+    const result = await client.digests.run(record, payloadHash, async () => {
+      const saved = await client.digests.read(record);
+      if (saved && saved.hash !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+      if (!saved) await client.digests.save(record, payloadHash, command);
+      return client.command(command);
+    });
+    if (result.tag !== command.tag) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return durableReceipt(result, payloadHash);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === E.ERR_CONFLICT)) throw error;
+    const previous = await readReceipt(client, { ...request, id, callerScope }, command.tag);
+    if (!previous || Buffer.from(previous.payloadHash).toString("hex") !== payloadHash) {
+      throw new DurableTurnRequestError("request_conflict");
+    }
+    return durableReceipt(previous, payloadHash);
+  }
+}
+
+async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal) {
+  const entries: AppServerThreadEntry[] = [];
+  const messages: AppServerThreadMessage[] = [];
+  const turn = { id: turnId };
+  for (const { itemId, role, content } of items) {
+    let entry = entries.at(-1);
+    if (!entry || entry.id !== itemId) {
+      if (role === "user" || role === "assistant") {
+        entry = { type: "message", id: itemId, role, text: "", turn };
+        messages.push(entry);
+      } else {
+        entry = { type: "activity", id: itemId, turn, summary: "", details: [] };
+      }
+      entries.push(entry);
+    }
+    if (typeof content === "string") {
+      if (entry.type === "message") {
+        entry.text += content;
+        entry.parts?.push({ type: "text", text: content });
+      } else if (entry.type === "activity") entry.summary += content;
+    } else {
+      if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(content.mediaType)) unsupported();
+      const { bytes } = await client.transfers.transcriptMedia(thread, turnId, content, signal);
+      const image = { type: "image" as const, url: "data:" + content.mediaType + ";base64," + Buffer.from(bytes).toString("base64") };
+      if (entry.type === "message") {
+        entry.parts ??= entry.text ? [{ type: "text", text: entry.text }] : [];
+        entry.parts.push(image);
+      } else if (entry.type === "activity") {
+        entry.details.push({ id: content.transferId, kind: "read", label: content.name, images: [image] });
+      }
+    }
+  }
+  return { entries, messages };
+}
+
+// Select on every call. A backend can outlive the connection it was created
+// on, including a successful migration from the standalone listener.
+export class DesktopRemoteBackend extends FederationRemoteBackendClient {
+  private readonly searches = new Map<string, AbortController | null>();
+
+  constructor(private readonly native: () => Client | undefined,
+    private readonly roots: () => readonly string[], ...args: Args) {
+    super(...args);
+    this.localId = args[3];
+  }
+
+  private readonly localId: Args[3];
+
+  override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
+    const client = this.native();
+    if (!client || args[0].consumer !== "main-sidebar" || args[0].query.kind !== "lens") return super.getNavigationQueryPage(...args);
+    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).page({ ...args[0], pageSize: args[0].pageSize ?? 100 });
+  }
+
+  override async getNavigationSelectedDetail(...args: Parameters<Backend["getNavigationSelectedDetail"]>) {
+    const client = this.native();
+    if (!client) return super.getNavigationSelectedDetail(...args);
+    const [request, options] = args;
+    if (request.includeWorkspaceConfiguration || request.collection) return super.getNavigationSelectedDetail(...args);
+    const navigation = new Pwf3DesktopNavigation(client.navigation, client.peer, options);
+    try {
+      return await navigation.selected(request);
+    } catch (error) {
+      // Archived identities are absent from the active inventory. Only
+      // the owner's read-only link lookup can establish this distinction.
+      if (request.lookup || !(error instanceof Error && "code" in error
+        && error.code === E.ERR_SCOPE_DENIED)) throw error;
+      const detail = await navigation.selected({ protocol: 2, ref: request.ref, lookup: "thread-link" });
+      if (detail.identity !== "archived") throw error;
+      return { ...detail, lookup: undefined };
+    }
+  }
+
+  override async getNavigationQueueProjection(...args: Parameters<Backend["getNavigationQueueProjection"]>) {
+    const client = this.native();
+    if (!client) return super.getNavigationQueueProjection(...args);
+    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).queue(args[0]);
+  }
+
+  override async setThreadJobMonitorCreation(request: Input<"setThreadJobMonitorCreation">) {
+    const client = this.native();
+    if (!client) return super.setThreadJobMonitorCreation(request);
+    const { backend = "codex", threadId, enabled } = request;
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.jobMonitor", target: { backend, threadId }, typedInput: { enabled },
+    });
+    if (receipt.outcome !== "completed") throw new Error("Job monitor setting was not confirmed.");
+    return { threadId, enabled };
+  }
+
+  override async setThreadTokenMiser(request: Input<"setThreadTokenMiser">) {
+    const client = this.native();
+    if (!client || request.enabled === null) return super.setThreadTokenMiser(request);
+    const { backend = "codex", threadId, enabled } = request;
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.tokenMiser", target: { backend, threadId }, typedInput: { enabled },
+    });
+    if (receipt.outcome !== "completed") throw new Error("Token Miser setting was not confirmed.");
+    return { backend, threadId, tokenMiserEnabled: enabled };
+  }
+
+  override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
+    const client = this.native();
+    if (!client || !representable(request, "limit", "before", "federationTarget")) return super.readThread(request);
+    return client.shareRead(request, () => this.readNativeThread(client, request));
+  }
+
+  private async readNativeThread(client: Client, request: Input<"readThread">): ThreadRead {
+    const backend = request.backend ?? "codex";
+    const thread = { threadId: request.threadId, backend };
+    const signal = AbortSignal.timeout(30000);
+    const page = unwrap(await client.history.read({
+      thread, limit: Math.max(1, Math.min(200, request.limit ?? 20)),
+      ...(request.before && { beforeTurnId: request.before }),
+    }, 30000, signal));
+    const entries: AppServerThreadEntry[] = [];
+    const messages: AppServerThreadMessage[] = [];
+    for (const turn of page.turns) {
+      const { turnId, items, gapAfterOffset } = turn;
+      if (gapAfterOffset !== undefined) {
+        let cursor = page.gapCursor;
+        if (!cursor || !gapAfterOffset || gapAfterOffset >= items.length) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        const suffix = items.splice(gapAfterOffset);
+        const seen = new Set<string>();
+        while (cursor) {
+          const token = Buffer.from(cursor).toString("hex");
+          if (seen.has(token) || seen.size >= 256) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          seen.add(token);
+          const more: HistoryWindow = unwrap(await client.history.read({ thread, limit: 1, gapCursor: cursor }, 30000, signal));
+          const inside = more.turns[0];
+          if (more.snapshot.epoch !== page.snapshot.epoch || more.snapshot.seq !== page.snapshot.seq
+            || inside?.turnId !== turnId || !inside.items.length) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          items.push(...inside.items);
+          cursor = more.gapCursor;
+        }
+        items.push(...suffix);
+      }
+      // Non-message origins include summaries and individual tool details.
+      // Only the owner replay has the full entries and parent relationships.
+      if (items.some(item => item.origin !== "message")) return super.readThread(request);
+      const part = await transcript(client, thread, turnId, items, signal);
+      entries.push(...part.entries);
+      messages.push(...part.messages);
+    }
+    return {
+      ...thread, fetchedAt: Date.now(),
+      replay: {
+        entries, messages,
+        lastUserMessage: messages.findLast(m => m.role === "user")?.text,
+        lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
+        pagination: { supportsPagination: true, hasPreviousPage: !!page.earlierTurnId, previousCursor: page.earlierTurnId },
+      },
+    };
+  }
+
+  override async readTurnAssistantReply(request: Input<"readTurnAssistantReply">) {
+    const client = this.native();
+    if (!client) return super.readTurnAssistantReply(request);
+    const signal = AbortSignal.timeout(30000);
+    const thread = identity(request);
+    const items = unwrap(await client.history.readTurnAssistantReply({
+      thread, turnId: request.turnId, text: request.text, itemId: request.itemId,
+    }, 30000, signal));
+    if (!items) return { message: null };
+    if (items.some(item => item.origin !== "message")) return super.readTurnAssistantReply(request);
+    const result = await transcript(client, thread, request.turnId, items, signal);
+    return { message: result.messages[0] ?? null };
+  }
+
+  override async resolveActiveTurn(request: Input<"resolveActiveTurn">) {
+    const client = this.native();
+    if (!client) return super.resolveActiveTurn(request);
+    const result = unwrap(await client.domain.read({ tag: "turn.active", selector: identity(request) }, 5000, AbortSignal.timeout(5000)));
+    return { ...request, ...result };
+  }
+
+  private async submitInput(client: Client, request: ThreadKey & { input: AppServerTurnInputItem[] },
+    requestId: string | undefined, expectedTurnId?: string) {
+    const signal = AbortSignal.timeout(60000);
+    const sender = this.localId?.();
+    const staged = await prepareDesktopTurnInput(request.input.map(item =>
+      sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
+    const target = identity(request);
+    const base = { ...admission(client, requestId), target };
+    const command: Dispatch = expectedTurnId === undefined
+      ? { ...base, tag: "turn.start", typedInput: { input: staged.input, queuePolicy: "queue" } }
+      : { ...base, tag: "turn.steer", typedInput: { input: staged.input, expectedTurnId, fallback: "none" } };
+    if (!staged.fingerprints.length) return client.command(command, signal);
+    const upload = async () => {
+      command.typedInput.resources = await staged.upload(client.resources, client.peer, target);
+    };
+    if (!requestId) {
+      await upload();
+      return client.command(command, signal);
+    }
+    // The wire hash includes random transfer identities. Recover a verified
+    // receipt by stable content before preparing any replacement transfers.
+    const record = client.digests.key(command);
+    const hash = digest([command.typedInput, staged.fingerprints]);
+    return client.digests.run(record, hash, async () => {
+      const saved = await client.digests.read(record);
+      if (saved) {
+        if (saved.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
+        const prior = await readReceipt(client, { ...target, id: requestId }, command.tag);
+        if (prior) {
+          if (saved.native !== Buffer.from(prior.payloadHash).toString("hex")) throw new CommandError(E.ERR_CONFLICT);
+          return prior;
+        }
+      }
+      await upload();
+      await client.digests.save(record, hash, command);
+      return client.command(command, signal);
+    });
+  }
+
+  override async submitTurnRequest(request: Input<"submitTurnRequest">) {
+    const client = this.native();
+    if (!client || !nativeDurable(request, false)) return super.submitTurnRequest(request);
+    const result = await submitDurable(client, request);
+    if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async getTurnRequest(request: Input<"getTurnRequest">) {
+    const client = this.native();
+    const result = client && await recoverDurable(client, request, "turn.start");
+    if (result === undefined) return super.getTurnRequest(request);
+    if (!result) return null;
+    if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async submitSteerRequest(request: Input<"submitSteerRequest">) {
+    const client = this.native();
+    if (!client || !nativeDurable(request, true)) return super.submitSteerRequest(request);
+    const result = await submitDurable(client, request);
+    if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async getSteerRequest(request: Input<"getSteerRequest">) {
+    const client = this.native();
+    const result = client && await recoverDurable(client, request, "turn.steer");
+    if (result === undefined) return super.getSteerRequest(request);
+    if (!result) return null;
+    if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result;
+  }
+
+  override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
+    const client = this.native();
+    if (!client || !representable(request, "input", "queueEntryId", "federationTarget")) return super.startTurn(request);
+    const result = await this.submitInput(client, request, request.queueEntryId);
+    if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
+      || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
+    return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",
+      queueStatus: result.result ? "started" : "queued", queueEntryId: result.queueEntryId };
+  }
+
+  override async steerTurn(request: Input<"steerTurn">): ReturnType<Backend["steerTurn"]> {
+    const client = this.native();
+    if (!client || !representable(request, "input", "expectedTurnId", "requestId", "federationTarget")) {
+      return super.steerTurn(request);
+    }
+    const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId);
+    if (result.tag !== "turn.steer" || !result.result?.turnId) throw new Error("Steer was not confirmed.");
+    return { backend: request.backend, threadId: request.threadId, turnId: result.result.turnId };
+  }
+
+  override async interruptTurn(request: Input<"interruptTurn">) {
+    const client = this.native();
+    if (!client) return super.interruptTurn(request);
+    const result = await client.command({
+      ...admission(client), tag: "turn.interrupt", target: identity(request), typedInput: { expectedTurnId: request.turnId },
+    });
+    if (result.outcome !== "completed") throw new Error("Interrupt was not confirmed.");
+    return { backend: request.backend, threadId: request.threadId, turnId: request.turnId };
+  }
+
+  override async renameThread(request: Input<"renameThread">) {
+    const client = this.native();
+    if (!client || request.expectedName !== undefined) return super.renameThread(request);
+    const result = await client.command({
+      ...admission(client), tag: "thread.rename", target: identity(request), typedInput: { title: request.name },
+    });
+    if (result.outcome !== "completed") throw new Error("Rename was not confirmed.");
+    return { backend: request.backend, threadId: request.threadId, renamedAt: Number(result.updatedAtMs) };
+  }
+
+  override async cancelThreadContentSearch(request: Input<"cancelThreadContentSearch">) {
+    const controller = this.searches.get(request.searchId);
+    if (controller) controller.abort();
+    else if (controller === null || !this.native()) await super.cancelThreadContentSearch(request);
+  }
+
+  override async searchThreadContent(...args: Parameters<Backend["searchThreadContent"]>): Promise<ThreadSearchResponse> {
+    const client = this.native();
+    if (!client) return super.searchThreadContent(...args);
+    const [{ request, searchId }, options] = args;
+    const query = request.query?.trim() ?? "";
+    const filters = request.filters ?? {};
+    // Project selectors have no backend field. Filtering truncated hits
+    // on the viewer would hide eligible results from the owner.
+    if ((filters.projectKeys?.length && filters.backend && filters.backend !== "all")
+      || !query || request.contentMode === "metadata" || request.semanticMode === "required"
+      || filters.models?.length || filters.directoryIds?.length || filters.directoryPaths?.length || filters.dateRange) {
+      this.searches.get(searchId)?.abort();
+      this.searches.set(searchId, null);
+      try { return await super.searchThreadContent(...args); }
+      finally { if (this.searches.get(searchId) === null) this.searches.delete(searchId); }
+    }
+    const limit = normalizeThreadSearchLimit(request.limit);
+    const results: ThreadSearchResponse["results"] = [];
+    const deadline = options?.deadlineAt ?? Date.now() + 30000;
+    const remaining = () => Math.max(1, deadline - Date.now());
+    const task = new AbortController();
+    const signal = AbortSignal.any([task.signal, AbortSignal.timeout(remaining()), ...(options?.signal ? [options.signal] : [])]);
+    this.searches.get(searchId)?.abort();
+    this.searches.set(searchId, task);
+    let truncated = false;
+    const found = new Set<string>();
+    const search = async (scope: import("../app-server/pwf3-search-projection").SearchRequest["scope"], title?: string) => {
+      const count = unwrap(await client.history.callStream({ scope, query, limit }, remaining(), signal, hit => {
+        const { backend, threadId } = hit.thread;
+        const identityKey = JSON.stringify([backend, threadId]);
+        if (!isAppServerBackendKind(backend) || found.has(identityKey)
+          || (filters.backend && filters.backend !== "all" && filters.backend !== backend)) return;
+        if (results.length >= limit) { truncated = true; return; }
+        found.add(identityKey);
+        results.push({
+          backend, threadId, identityKey, title: title ?? threadId, source: backend, linkedDirectories: [],
+          confidence: "high", score: 1, matchReasons: [{ kind: "provider_content_match" }],
+          snippets: [{ scope: "provider_content", text: hit.excerpt, turnId: hit.turnId }],
+        });
+      }));
+      truncated ||= count.count === limit;
+    };
+    try {
+      if (filters.projectKeys?.length) {
+        for (const projectKey of filters.projectKeys) {
+          await search({ kind: "project", projectKey });
+          if (results.length >= limit) { truncated = true; break; }
+        }
+      } else {
+        // An owner-wide search has no single native selector. Use only
+        // viewer-visible identities, bounded by one inventory page.
+        const schema = collections[Id.THREAD_LIST];
+        const page = unwrap(await client.navigation.read({
+          collection_id: Id.THREAD_LIST, page_limit: 200,
+          scope_params: encodeValue(schema.scope, { kind: "lens", projection: "full", selector: { lensId: "inventory" } }),
+        }, remaining(), signal));
+        if (page.kind !== "Page") unsupported();
+        truncated = !!page.next_cursor;
+        for (const item of page.items) {
+          const { backend, threadId, title } = decodeValue(schema.item, item);
+          if (filters.backend && filters.backend !== "all" && filters.backend !== backend) continue;
+          await search({ kind: "thread", thread: { backend, threadId } }, title);
+          if (results.length >= limit) { truncated = true; break; }
+        }
+      }
+      return {
+        backend: filters.backend ?? "all", fetchedAt: Date.now(), query, filters, results, truncated,
+        contentMode: request.contentMode ?? "available", semanticMode: "disabled",
+        searchedScopes: ["provider_content"], unavailableScopes: [],
+      };
+    } finally {
+      if (this.searches.get(searchId) === task) this.searches.delete(searchId);
+    }
+  }
+}

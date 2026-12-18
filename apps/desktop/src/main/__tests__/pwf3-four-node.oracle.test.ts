@@ -39,6 +39,22 @@ let guard: string;
 beforeAll(async () => {
   bundle = realpathSync(mkdtempSync(join(tmpdir(), "pwf3-bundle-")));
   guard = await buildOwnerFixture(bundle, "headless", `
+    import { DesktopBackendRegistry } from "../app-server/backend-registry";
+    import { createHash } from "node:crypto";
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    // Compare bytes at the owner admission boundary. Native transfers no
+    // longer create a legacy federation-turn-inputs directory.
+    const submit = DesktopBackendRegistry.prototype.submitTurn;
+    DesktopBackendRegistry.prototype.submitTurn = function(request, ...args) {
+      for (const item of request.input) {
+        if (item.type === "file") {
+          const digest = createHash("sha256").update(Buffer.from(item.data, "base64")).digest("hex");
+          writeFileSync(join(process.env.PWRAGENT_TEST_DATA, "received-" + request.threadId), digest);
+        }
+      }
+      return submit.call(this, request, ...args);
+    };
     export { getAppOverlayStore } from "../state/app-state";
     export { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
     export { readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
@@ -255,9 +271,14 @@ topologyTest("projects thread features across every directed PWF3 route", async 
     });
     await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
       input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
-    const queueEntryId = `queue-${threadId}`;
-    await expect(remote("startTurn", { ...ref, queueEntryId, input: [{ type: "text", text: "queued fixture" }] }))
-      .resolves.toMatchObject({ queueStatus: "queued", queueEntryId });
+    // Native commands use the caller ID for idempotence. The durable
+    // receipt assigns the queue identity used by projections and replay.
+    const queued = { ...ref, queueEntryId: `queue-${threadId}`, input: [{ type: "text", text: "queued fixture" }] };
+    const admission = await remote<{ queueEntryId: string; queueStatus: string }>("startTurn", queued);
+    expect(admission.queueStatus).toBe("queued");
+    const { queueEntryId } = admission;
+    expect(queueEntryId).toBeTruthy();
+    await expect(remote("startTurn", queued)).resolves.toMatchObject({ queueStatus: "queued", queueEntryId });
     await expect(remote("getNavigationQueueProjection", { protocol: 2, ref }))
       .resolves.toMatchObject({ entries: [expect.objectContaining({ queueEntryId })] });
     await nativeCollection(Pwf3CollectionId.THREAD_QUEUE, 1);
@@ -320,7 +341,7 @@ topologyTest("projects thread features across every directed PWF3 route", async 
 }, 45_000);
 
 topologyTest("relays binary traffic on every PWF3 route and retains terminals across reconnects", async () => {
-  const { ids, work, pwrHome, call, backend, counters, assertHops, state, converges, directoryRead } = await pairTopology("auto");
+  const { ids, work, root, call, backend, counters, assertHops, state, converges, directoryRead } = await pairTopology("auto");
 
   async function exerciseBinary(viewer: Name, owner: Name) {
     const id = ids[owner];
@@ -401,8 +422,8 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const { turnId } = await backend<{ turnId: string }>(viewer, owner, "startTurn", { ...ref,
       input: [{ type: "text", text: "Fixture attachment" }, { type: "localFile", path: source, name }] });
     expect(turnId).toBeTruthy();
-    const staged = readFileSync(join(pwrHome(owner), "profiles/t/state/federation-turn-inputs", ids[viewer], transfer.sha256, name));
-    expect(staged.equals(bytes)).toBe(true);
+    const delivered = readFileSync(join(root, owner, "fixture", "received-" + threadId), "utf8");
+    expect(delivered).toBe(transfer.sha256);
     const audit = await call<{ events: unknown[] }>(owner, "audit");
     expect(audit.events).toContainEqual(expect.objectContaining({ peerId: ids[viewer], sessionId }));
     if (before) await assertHops(before, ["2/relay.pty/plain", "4/1/relay", "4/2/relay",
@@ -493,6 +514,12 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
       });
       const read = await backend<{ replay: { lastAssistantMessage?: string } }>(viewer, owner, "readThread", ref);
       expect(read.replay.lastAssistantMessage, suffix).toBe("Fixture result");
+      if (phase === "restarted") {
+        const matches = await backend<{ results: Array<{ threadId: string }> }>(viewer, owner, "searchThreadContent", {
+          searchId: suffix, request: { query: "Fixture result", limit: 100 },
+        });
+        expect(matches.results.map(row => row.threadId), suffix).toContain(threadId);
+      }
       const detail = await backend<{ thread?: { id: string } }>(viewer, owner, "getNavigationSelectedDetail", { protocol: 2, ref });
       expect(detail.thread?.id, suffix).toBe(threadId);
       const projects = await backend<{ directories: Array<{ path: string; key: string }> }>(viewer, owner, "getProjectPage", {});
@@ -562,6 +589,8 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
   };
   submission.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(ids.A, submission)).digest("hex");
   const receipt = await backend<DurableTurnReceipt>("D", "A", "submitTurnRequest", submission);
+  expect(receipt.nativePayloadHash).toMatch(/^[a-f0-9]{64}$/);
+  expect(receipt.payloadHash).toBe(submission.clientRequest.payloadHash);
   const receiptKey = { id: receipt.id, threadId: durableThreadId, backend: "codex" };
   await wait(async () => {
     await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({ state: "completed" });
@@ -598,8 +627,11 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
     expect(snapshot.migrations).toEqual([]);
     for (const direct of Object.values(snapshot.direct)) expect(direct).toMatchObject({ checkout: 2, barrier: true });
   }
+  await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({
+    payloadHash: receipt.payloadHash, nativePayloadHash: receipt.nativePayloadHash,
+  });
   await expect(backend("D", "A", "submitTurnRequest", submission)).resolves.toMatchObject({
-    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt,
+    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt, nativePayloadHash: receipt.nativePayloadHash,
   });
   const quiet = await Promise.all(names.map(async name => (await state(name)).directoryFrames));
   await exerciseTurns("restarted");

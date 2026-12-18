@@ -1,5 +1,4 @@
-import { dispatchReviewedTodoStart, reviewedTodoOwner } from "./pwf3-todo-start";
-import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
+import { dispatchReviewedTodoStart } from "./pwf3-todo-start";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import type { RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
@@ -7,8 +6,8 @@ import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { bindApplication } from "./pwf3-application";
+import { Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { bindDesktopEngine, DesktopRemoteBackend } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayOffer, gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
@@ -174,7 +173,7 @@ import type {
   AnalyzeUsageActivityRequest,
   AnalyzeUsageActivityResponse,
 } from "@pwragent/shared/contracts/usage-activity";
-import { FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
+import { pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
@@ -1560,6 +1559,7 @@ function eventClassAllowedByCapabilities(
 export class DesktopFederationRuntime {
   private readonly messagingAttachmentExports = new FederationMessagingAttachmentExports({
     directory: path.join(resolveActiveProfileDir(), "state", "messaging-attachment-exports"),
+    native: peer => this.application?.client(peer),
     receiveAllowed: () => this.receiverPermissions().filePush,
     sendAllowed: () => this.receiverPermissions().filePull === true,
     rpc: (instanceId) => this.rpcFor({ scope: "remote", instanceId }),
@@ -1976,7 +1976,7 @@ export class DesktopFederationRuntime {
   }
 
   private productionCarrier?: CarrierConfig;
-  private application?: ReturnType<typeof bindApplication>;
+  private application?: ReturnType<typeof bindDesktopEngine>;
   private gatewayCapabilities?: FederationCapability[];
   private gatewayCheckoutV2 = false;
   private readonly legacyLinks = new Map<string, FederationGatewayConnection>();
@@ -2035,14 +2035,22 @@ export class DesktopFederationRuntime {
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
     const { gatewayInstanceId: id, gatewayPublicKeyPem: pem } = options;
-    const pin = gatewayPin(id, pem, this.nativeManagePeers().has(id) && this.peerRole(id) === "full" ? gatewayOffer | 8n : gatewayOffer);
+    // A migrated full gateway already has a negotiated desktop capability
+    // set. Carry only those operations into the reverse native direction.
+    const full = this.peerRole(id) === "full";
+    const migrated = full && this.gatewayCapabilities
+      ? trustedPeerPin(id, pem, "full", this.gatewayCapabilities, this.receiverPermissions()).scopes : 0n;
+    const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
+      | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
+    const manage = full && this.nativeManagePeers().has(id) ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n;
+    const pin = gatewayPin(id, pem, gatewayOffer | manage | (migrated & operations));
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
-      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | 8n,
+      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | operations,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
@@ -4344,7 +4352,9 @@ export class DesktopFederationRuntime {
   }
 
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {
-    return new FederationRemoteBackendClient(
+    return new DesktopRemoteBackend(
+      () => this.application?.client(target.instanceId),
+      () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
       this.rpcFor(target),
       async (response) =>
         await this.hydrateThreadMessageOrigins(
@@ -4822,6 +4832,8 @@ export class DesktopFederationRuntime {
     const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
     if (!peer?.capabilities.includes("file_pull")) throw new Error("The owning machine does not support file pull. Update PwrAgent on that machine.");
     if (peer.receiverPermissions?.filePull !== true) throw new Error("File pull is disabled on the owning machine. Enable Allow file pull in its Federation settings.");
+    const native = this.application?.client(target.instanceId);
+    if (native) return await pullDesktopMarkdown(native.transfers, request);
     return await this.rpcFor(target).request<ReadMarkdownFileResponse>({
       method: FILE_PULL_MARKDOWN_METHOD,
       params: { path: request.path, thread: request.thread },
@@ -6454,7 +6466,7 @@ export class DesktopFederationRuntime {
               return true;
             },
           };
-          this.application = bindApplication(this.pwf3Policy, carrier, {
+          this.application = bindDesktopEngine(this.pwf3Policy, carrier, {
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),
@@ -6479,8 +6491,29 @@ export class DesktopFederationRuntime {
               },
             },
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
-            domain: reviewedTodoOwner(localInstanceId, createPwf3ReceiptStore,
-              id => getThreadTodoService().get(id), request => localThreadTodoOperations.runAction(request)),
+            desktop: {
+              registry: getDesktopBackendRegistry(),
+              turnViewers: this.turnViewers,
+              preview: filePullReader,
+              overlay: {
+                getThreadOverlayState: (...args) => getDesktopOverlayStore().getThreadOverlayState(...args),
+                readThreadToolAccounting: (...args) => getDesktopOverlayStore().readThreadToolAccounting(...args),
+              },
+              navigation: { markLocalThreadSeen, setLocalDirectoryPin, setLocalThreadSnooze, setLocalThreadSettled },
+              admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
+              recents: { listModelSettingsRecents, recordModelSettingsRecent },
+              messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
+              factoryProjects: async () => {
+                if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
+                return await this.factoryPeerHandler.listPeerProjects({ includeUntracked: true });
+              },
+              projects: { handle: async (...args) => {
+                if (!this.remoteProjectService) throw new Error("Remote projects unavailable");
+                return await this.remoteProjectService.handle(...args);
+              } },
+              reviewedStart: { get: id => getThreadTodoService().get(id), run: request => localThreadTodoOperations.runAction(request) },
+              receiveAttachment: (...args) => this.messagingAttachmentExports.receiveAttachment(...args),
+            },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
             resourceCheckoutProtocol: (id, upstream) => {
               if (upstream) return this.gatewayCheckoutV2 ? 2 : undefined;
