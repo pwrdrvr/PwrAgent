@@ -30,6 +30,8 @@ export type EmbeddingSettings = {
   queryPrefix?: string;
   documentPrefix?: string;
   configVersion?: string;
+  /** The owner supplies the endpoint and pinned model for this local selection. */
+  managedLocal?: boolean;
   /** Owner-controlled profile setting for the agent tool only. */
   mcpAccess?: "off" | "local" | "openai";
 };

@@ -285,6 +285,7 @@ const getDesktopSettingsServiceMock = vi.fn(() => ({
   refreshStartupDiscovery: refreshStartupDiscoveryMock,
   resolveCodexCommand: resolveCodexCommandMock,
   resolveMcpGatewayEnabled: resolveMcpGatewayEnabledMock,
+  readModelsConfig: vi.fn(() => ({})),
   onOutpostModelProxySecretsChanged: vi.fn(() => () => undefined),
 }));
 const profileFocusRequestWatcherStopMock = vi.fn();
@@ -1076,6 +1077,7 @@ describe("bootstrapApp", async () => {
     const originalStarts = legacyOwnerBoot.events.flatMap((name) => starts[name.replace(/\s+/g, "")] ?? []);
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
     expect(events.filter((name) => name.startsWith("config."))).toEqual([
+      ...(hostName === "desktop" && process.platform === "darwin" && process.arch === "arm64" ? ["config.subscribe"] : []),
       "config.subscribe",
       "config.subscribe",
       "config.subscribeCodexModelProviders",
