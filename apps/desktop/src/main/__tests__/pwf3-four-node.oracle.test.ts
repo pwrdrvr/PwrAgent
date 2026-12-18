@@ -455,7 +455,13 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     }
     expect(graceOutput).toContain("after-reconnect");
   });
+  const beforeClose = await counters();
   await pty("close", { sessionId: graceSession });
+  const afterClose = await counters();
+  for (const method of ["domain.read", "command.dispatch"]) {
+    const key = ids.B + "/2/" + method + "/plain";
+    expect((afterClose[0][key] ?? 0) - (beforeClose[0][key] ?? 0), method).toBeGreaterThan(0);
+  }
   expect((await state("A")).migrations.sort()).toEqual([ids.B, ids.C].sort());
 
   const usage = () => call<{ heap: number; listeners: number; abort: number }>("B", "usage");

@@ -75,6 +75,12 @@ async function network(routed: boolean, queued = false) {
         listMcpConnections: async () => ({ connections: [] }),
         listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
       },
+      overlay: { readThreadPricing: async () => ({ lines: [
+        { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
+      ] }) },
+      checkoutCatalog: (viewer: string, offset: number) => ({
+        version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU" } }],
+      }),
       questions: {
         list: () => ({ questions: [{ ...thread, messageId: "q", createdAt: 10, questions: [{ title: "Continue?" }] }] }),
         listPending: () => [],
@@ -89,7 +95,8 @@ async function network(routed: boolean, queued = false) {
       projects: {
         handle: async (_viewer: string, action: string) => action === "listRoots"
           ? { action, roots: [root] }
-          : { action, folders: ["src", "test"], truncated: false },
+          : action === "register" ? { action, project: { directoryKey: "persisted" } }
+            : { action, folders: ["src", "test"], truncated: false },
       },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
@@ -168,6 +175,16 @@ async function network(routed: boolean, queued = false) {
   return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
 
+it("uses the 1.6.x project RPC on a standalone connection", async () => {
+  const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "legacy", sendEnvelope: vi.fn() });
+  const response = { action: "listRoots", roots: ["/repo"] };
+  const sent = vi.spyOn(rpc, "request").mockResolvedValue(response);
+  const backend = new DesktopRemoteBackend(() => undefined, () => [], rpc);
+  await expect(backend.remoteProject({ action: "listRoots" })).resolves.toEqual(response);
+  expect(sent).toHaveBeenCalledOnce();
+  expect(sent).toHaveBeenCalledWith(expect.objectContaining({ params: { action: "listRoots" } }));
+});
+
 it.each([false, true])("routes desktop project reads without a compatibility RPC (gateway %s)", async routed => {
   const { backend, root, owner, methods, legacy } = await network(routed);
   await expect(backend.remoteProject({ action: "listRoots" })).resolves.toEqual({ action: "listRoots", roots: [root] });
@@ -175,6 +192,10 @@ it.each([false, true])("routes desktop project reads without a compatibility RPC
     action: "browse", folders: ["src", "test"],
   });
   expect(methods.filter(method => method === "domain.read")).toHaveLength(routed ? 4 : 2);
+  await expect(backend.remoteProject({ action: "register", location: { root, segments: ["src"] } })).resolves.toEqual({
+    action: "register", project: { directoryKey: "persisted", directoryLabel: "src",
+      directoryPath: join(root, "src").replaceAll("\\", "/") },
+  });
   owner.caps.splice(owner.caps.indexOf("remote_project_management_v1"), 1);
   await expect(backend.remoteProject({ action: "listRoots" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(legacy).not.toHaveBeenCalled();
@@ -209,6 +230,10 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
     .resolves.toEqual({ items: [{ id: "s", name: "alpha" }] });
   await expect(backend.readDesktop({ tag: "factory.projects", selector: {} }))
     .resolves.toEqual({ items: [{ id: "pr", name: "Example" }] });
+  await expect(backend.readDesktop({ tag: "checkout.discovery", selector: {} }))
+    .resolves.toEqual({ items: [{ id: "viewer0", name: "CPU" }, { id: "viewer1", name: "CPU" }] });
+  await expect(backend.readDesktop({ tag: "usage.pricing", selector: thread }))
+    .resolves.toEqual({ inputTokens: 10n, outputTokens: 12n, costMicros: 14n });
   await expect(backend.readDesktop({ tag: "messaging.platforms", selector: {} }))
     .resolves.toMatchObject({ items: [{ id: "slack", status: "connected" }] });
   await expect(backend.readDesktop({ tag: "admin.load", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
@@ -231,6 +256,42 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
   const { emissions, innerMethods } = snapshotPwf3Telemetry();
   expect(innerMethods).toEqual({});
   for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
+});
+
+it.each([false, true])("replays only authorized owner topic changes (gateway %s)", async routed => {
+  const { owner, gateway, client, last, legacy } = await network(routed);
+  owner.caps.push("agent_notifications", "operator_requests", "factory_federation_v2");
+  gateway?.caps.push("factory_federation_v2");
+  const { publisher } = owner.engine;
+  const changes = vi.fn();
+  const failed = vi.fn();
+  const signal = last.server.signal;
+  const feeds = [
+    publisher.operator("viewer", signal), publisher.notifications("viewer", signal),
+    publisher.factory("viewer", "project", signal), publisher.checkout("viewer", "cpu", signal),
+  ];
+  const interests = [{ topic: "operator" }, { topic: "notifications" },
+    { topic: "factory", projectKey: "project" }, { topic: "checkout", resourceId: "cpu" }] as const;
+  const subscriptions = interests.map((interest, i) =>
+    client.subscribeChanges(interest, async () => feeds[i].cursor(), changes, failed));
+  await Promise.all(subscriptions.map(sub => sub.resume()));
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  publisher.operatorChanged(undefined, "seen", thread);
+  publisher.notificationsChanged(undefined, thread);
+  publisher.factoryChanged(undefined, "other", "policies");
+  publisher.factoryChanged(undefined, "project", "items");
+  publisher.checkoutChanged(undefined, "cpu", "discovery");
+  await flush();
+  expect(changes.mock.calls.map(([event]) => event.kind).sort()).toEqual(["discovery", "items", "seen", "updated"]);
+  expect(failed).not.toHaveBeenCalled();
+  owner.caps.splice(owner.caps.indexOf("agent_notifications"), 1);
+  publisher.notificationsChanged(undefined, thread);
+  await flush();
+  expect(changes).toHaveBeenCalledTimes(4);
+  for (const sub of subscriptions) sub.suspend();
+  for (const feed of feeds) feed.close();
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("keeps reads, receipts and binary transfers native (gateway %s)", async routed => {
@@ -315,6 +376,8 @@ it.each([false, true])("keeps reads, receipts and binary transfers native (gatew
   expect(legacy).not.toHaveBeenCalled();
   const telemetry = snapshotPwf3Telemetry();
   expect(telemetry.innerMethods).toEqual({});
+  expect(telemetry.sentBytes.lane5).toBeGreaterThan(bytes.length);
+  expect(telemetry.receivedBytes.lane5).toBeGreaterThan(bytes.length);
   expect(telemetry.emissions["federation.envelope"]).toBeUndefined();
   expect(telemetry.emissions["backend.readThread"]).toBeUndefined();
   expect(telemetry.emissions.blob_chunk).toBeUndefined();

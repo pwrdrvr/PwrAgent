@@ -3,10 +3,13 @@ import { basename, isAbsolute, join, posix, relative, sep, win32 } from "node:pa
 import { lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { checkHostFilePathSafety, resolveCanonicalPwragentRoots } from "../host-path-safety";
+import type { FederationPtyExitParams, FederationRemotePtyOperations } from "./federation-pty-service";
+import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { FederationServices } from "./federation-services";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
   DURABLE_TURN_REQUEST_RETENTION_MS, DurableTurnRequestError, durableFederationCallerScope,
@@ -15,7 +18,7 @@ import {
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -49,7 +52,8 @@ type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
 
 interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"> {
   registry: DesktopBackendRegistry;
-  overlay: DesktopPlatformServices["overlay"];
+  overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing">;
+  checkoutCatalog(viewer: string, offset: number): unknown;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
@@ -93,6 +97,8 @@ const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.model", "mcp.configure", "environment.run", "environment.set", "environment.stop",
   "todo.review", "todo.autoFix", "operator.requests", "notifications.snapshot", "research.listMathosSwarms",
   "admin.workspace", "admin.applications", "admin.load",
+  "checkout.discovery", "usage.activity", "usage.pricing",
+  "pty.list", "pty.state", "pty.snapshot", "pty.resize", "pty.close",
   "tcp.services", "tcp.lease", "tcp.renew", "tcp.release", "tcp.remove",
 ]);
 
@@ -245,8 +251,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       },
     };
   }
+  const terminals = terminalLeases(host, ingress, () => publisher);
   function dispatcher() {
-    const ports = platformServices(host, (caller, thread, text, refs) =>
+    const ports = platformServices(host, terminals.ports, (caller, thread, text, refs) =>
       refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
     async ({ ref, ...destination }, caller) => {
       if (!host.permissions().filePush) return false;
@@ -259,6 +266,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       authorize(context, request) {
         if (!enabled.has(request.tag) || (request.tag === "todo.review" && !("selector" in request))) unsupported();
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag === "operator.requests" && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
@@ -440,7 +448,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             && caps.includes("thread_detail") && (!target.thread || visible(viewer, target.thread));
         case "factory":
         case "checkout": return caps.includes("factory_federation_v2");
-        case "terminal": return false;
+        case "terminal": return caps.includes("remote_pty") && host.permissions().remoteShells
+          && terminals.ports.owns(viewer, target.scope.sessionId, target.scope.lease);
       }
     },
   });
@@ -450,6 +459,39 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const pending = new Map<string, { link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
     ...app, publisher,
+    async openRaw(...args: Parameters<Application["openRaw"]>) {
+      const [peer, request, via = peer] = args;
+      const session = links.get(via)?.session;
+      const result = await app.openRaw(...args);
+      if (session && result.snapshot && result.status !== "restored" && result.status !== "exited") {
+        terminals.attach(peer, session, request.pwf3StreamId!, result.sessionId, result.snapshot);
+      }
+      return result;
+    },
+    terminalExited(peer: string, sessionId: string, side: "owner" | "viewer", exitCode: number | null = null) {
+      if (side === "owner") terminals.exit(peer, { sessionId, exitCode });
+      app.terminalExited(peer, sessionId, side);
+    },
+    remotePty(peer: string, legacy: () => FederationRemotePtyOperations) {
+      return app.remotePty(peer, () => {
+        const control = legacy();
+        const close = control.close.bind(control);
+        control.close = async request => {
+          const client = this.client(peer);
+          if (!client || request.retainHistory) return close(request);
+          const { sessionId } = request;
+          const { items } = await client.read({ tag: "pty.list", selector: {} });
+          const terminal = items.find(item => item.sessionId === sessionId);
+          // Archived sessions have no attached stream or native lease.
+          if (!terminal) return close(request);
+          const result = await client.command({
+            ...admission(client), tag: "pty.close", target: { sessionId }, typedInput: { lease: terminal.lease },
+          });
+          if (result.outcome !== "completed") throw new Error("Terminal close was not confirmed.");
+        };
+        return control;
+      });
+    },
     refreshNative() {
       pending.clear();
       app.refreshNative();
@@ -475,6 +517,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     dispose() {
       pending.clear();
+      terminals.dispose();
       unsubscribe();
       for (const watch of commands.values()) watch.feed.close();
       publisher.dispose();
@@ -488,6 +531,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
 type ShareRead = (request: Input<"readThread">, load: () => ThreadRead) => ThreadRead;
+
+type ChangeInterest = {
+  [K in keyof SubscriptionChange]: { topic: K } & (K extends "factory" ? { projectKey: string }
+    : K extends "checkout" ? { resourceId: string } : object)
+}[keyof SubscriptionChange];
 
 function desktopClient(app: Application, peer: string, digests: SubmissionDigests, shareRead: ShareRead) {
   const domain = app.domain(peer);
@@ -506,6 +554,40 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
     async receipt(lookup: Lookup, signal = AbortSignal.timeout(5000)) {
       if (lookup.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       return unwrap(await domain.receipt(lookup, 5000, signal));
+    },
+    // The owner snapshot supplies the cursor. Never synthesize one from
+    // wall time or a separate read of a live event stream.
+    subscribeChanges<I extends ChangeInterest>(interest: I, read: (signal: AbortSignal) => Promise<ReplayCursor>,
+      changed: (marker: SubscriptionChange[I["topic"]]) => void, failed: (error: unknown) => void) {
+      const { topic } = interest;
+      const scope = topic === "factory" ? { owner: peer, projectKey: interest.projectKey }
+        : topic === "checkout" ? { owner: peer, resourceId: interest.resourceId } : { owner: peer };
+      return app.subscriptions.create<null, SubscriptionChange[I["topic"]]>({
+        owner: peer, topic, scope, failed,
+        async read(signal) {
+          return { cursor: await read(signal), state: null };
+        },
+        apply(_state, batch) {
+          for (const marker of batch.events) changed(marker);
+          return null;
+        },
+      });
+    },
+    subscribeTerminal(scope: { sessionId: string; lease: string },
+      changed: (state: TerminalState) => void, failed: (error: unknown) => void) {
+      return app.subscriptions.create<TerminalState, TerminalState>({
+        owner: peer, topic: "terminal", scope, failed,
+        async read(signal) {
+          const current = app.domain(peer);
+          if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const result = unwrap(await current.read({ tag: "pty.state", selector: scope }, 5000, signal));
+          return { cursor: result.snapshot, state: result.typedState };
+        },
+        apply(state, batch) {
+          for (const event of batch.events) changed(event);
+          return batch.events.at(-1) ?? state;
+        },
+      });
     },
     subscribeCommand(scope: Lookup, changed: (receipt: Receipt) => void, failed: (error: unknown) => void) {
       if (scope.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -558,6 +640,82 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
         if (found?.ok && Buffer.from(payloadHash).equals(found.value.payloadHash)) return found.value;
       }
       throw Object.assign(new Error("PWF3 command failed (" + result.error.code + ")"), result.error, { requestId: request.requestId });
+    },
+  };
+}
+
+type TerminalState = QueryResult<"pty.state">["typedState"];
+type Terminal = QueryResult<"pty.list">["items"][number];
+type Publisher = ReturnType<typeof createDesktopEventPublisher>;
+
+// Only openRaw can authenticate both ends of a Lane 4 binding. A reattach
+// retires the old lease even when the owner reuses the history session id.
+function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | undefined, publisher: () => Publisher) {
+  type Binding = {
+    viewer: string;
+    session: Session;
+    stream: number;
+    item: Terminal;
+    feed?: ReturnType<Publisher["terminal"]>;
+    retire: () => void;
+  };
+  const attached = new Map<string, Binding>();
+  const service = () => host.pty() ?? unsupported();
+  function lookup(viewer: string, id: string) {
+    const entry = attached.get(id);
+    if (entry?.viewer === viewer && entry.session === ingress(viewer) && !entry.session.signal.aborted) return entry;
+  }
+  const ports: DesktopPlatformServices["pty"] = {
+    service: {
+      resize(viewer, request) {
+        service().resize(viewer, request);
+        const entry = lookup(viewer, request.sessionId);
+        if (entry) Object.assign(entry.item, { columns: request.cols, rows: request.rows });
+      },
+      close: (viewer, request) => service().close(viewer, request),
+      snapshot: (viewer, request) => service().snapshot(viewer, request),
+    },
+    owns(viewer, id, lease, stream) {
+      const entry = lookup(viewer, id);
+      return entry?.item.lease === lease && (stream === undefined || entry.stream === stream);
+    },
+    *sessions(viewer) {
+      for (const [id, entry] of attached) if (lookup(viewer, id)) yield { ...entry.item };
+    },
+    state(viewer, sessionId, lease) {
+      const entry = lookup(viewer, sessionId);
+      if (!entry || entry.item.lease !== lease) throw new CommandError(E.ERR_SCOPE_DENIED);
+      const feed = entry.feed ??= publisher().terminal(viewer, { sessionId, lease }, entry.session.signal);
+      return { typedState: { sessionId, state: "attached" }, snapshot: feed.cursor() };
+    },
+    open: unsupported, reattach: unsupported, detach: unsupported,
+  };
+  return {
+    ports,
+    attach(viewer: string, session: Session, stream: number, sessionId: string, snapshot: { cols: number; rows: number; seq: number }) {
+      const signal = session.streamSignal(64n, stream);
+      if (signal.aborted || ingress(viewer) !== session) return;
+      attached.get(sessionId)?.retire();
+      const entry: Binding = {
+        viewer, session, stream,
+        item: { sessionId, lease: randomUUID(), columns: snapshot.cols, rows: snapshot.rows, outputSeq: BigInt(snapshot.seq) },
+        retire() {
+          signal.removeEventListener("abort", entry.retire);
+          if (attached.get(sessionId) === entry) attached.delete(sessionId);
+          entry.feed?.close();
+        },
+      };
+      attached.set(sessionId, entry);
+      signal.addEventListener("abort", entry.retire, { once: true });
+    },
+    exit(viewer: string, event: FederationPtyExitParams) {
+      const entry = attached.get(event.sessionId);
+      if (entry?.viewer !== viewer) return;
+      try { publisher().exit(viewer, entry.item.lease, event); }
+      finally { entry.retire(); }
+    },
+    dispose() {
+      for (const entry of attached.values()) entry.retire();
     },
   };
 }
@@ -666,12 +824,11 @@ function desktopFiles({ registry, backend }: Services): DesktopPlatformServices[
   };
 }
 
-function platformServices(host: DesktopHost,
+function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"],
   input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
   const { desktop } = host;
   const registry = desktop.registry;
-  const pty = () => host.pty() ?? unsupported();
   const services = host.services();
   return {
     ...desktop, input,
@@ -684,16 +841,25 @@ function platformServices(host: DesktopHost,
       threads: () => services instanceof DesktopThreadServices ? services.threads() : unsupported(),
       hasThread: (_, thread) => services instanceof DesktopThreadServices && services.hasThread(thread),
     },
-    pty: {
-      service: {
-        resize: (...args) => pty().resize(...args),
-        close: (...args) => pty().close(...args),
-        snapshot: (...args) => pty().snapshot(...args),
-      },
-      owns: () => false, sessions: unsupported, state: unsupported, open: unsupported, detach: unsupported, reattach: unsupported,
-    },
+    pty,
     files: desktopFiles(desktop),
-    usage: { activity: unsupported, pricing: unsupported, analysis: unsupported },
+    usage: {
+      async activity(thread) {
+        return (await desktop.overlay.readThreadPricing(thread)).lines;
+      },
+      async pricing(thread) {
+        const { lines } = await desktop.overlay.readThreadPricing(thread);
+        const totals = { inputTokens: 0, outputTokens: 0, totalCostMicros: 0 };
+        for (const line of lines) {
+          totals.inputTokens += line.inputTokens;
+          totals.outputTokens += line.outputTokens;
+          totals.totalCostMicros += line.totalCostMicros;
+        }
+        if (!Object.values(totals).every(Number.isSafeInteger)) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        return totals;
+      },
+      analysis: unsupported,
+    },
     mcp: { listConnections: async () => (await desktop.backend.listMcpConnections()).connections, resolve: unsupported, reload: unsupported },
     workspace: { launchpad: unsupported, remove: unsupported, archive: unsupported, seen: unsupported,
       settle: unsupported, ensure: unsupported, attach: unsupported, detach: unsupported,
@@ -772,7 +938,29 @@ function platformServices(host: DesktopHost,
       },
       work: unsupported, prepare: unsupported, withdraw: unsupported, update: unsupported, start: unsupported,
       reconcile: unsupported },
-    checkout: { discover: unsupported, status: unsupported, request: unsupported, extend: unsupported,
+    checkout: {
+      async discover({ authenticatedOrigin, signal, callerNamespace }) {
+        // The catalog without a subject belongs only to the peer operator.
+        if (callerNamespace !== undefined) throw new CommandError(E.ERR_SCOPE_DENIED);
+        const rows: { resourceId: string; displayName: string }[] = [];
+        let generation: string | undefined;
+        do {
+          signal.throwIfAborted();
+          const page = await desktop.checkoutCatalog(authenticatedOrigin, rows.length);
+          if (!page || typeof page !== "object" || !("version" in page) || page.version !== 1
+            || !("views" in page) || !Array.isArray(page.views) || !("more" in page) || typeof page.more !== "boolean"
+            || !("generation" in page) || typeof page.generation !== "string"
+            || (generation !== undefined && generation !== page.generation)
+            || (page.more && !page.views.length)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          generation = page.generation;
+          for (const { resource } of page.views) {
+            rows.push({ resourceId: resource.resourceId, displayName: resource.displayName });
+          }
+          if (!page.more) return rows;
+        } while (rows.length < 200);
+        throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+      },
+      status: unsupported, request: unsupported, extend: unsupported,
       release: unsupported, cancel: unsupported, delegate: unsupported },
     host: { capture: unsupported, shutdown: unsupported, update: unsupported, policy: unsupported,
       peers: unsupported, probe: unsupported, launch: unsupported, trust: unsupported, icon: unsupported,
@@ -1025,17 +1213,30 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async remoteProject(request: Input<"remoteProject">): ReturnType<Backend["remoteProject"]> {
     const client = this.native();
-    if (!client || (request.action !== "listRoots" && request.action !== "browse")) return super.remoteProject(request);
+    if (!client || request.action === "clone" || request.action === "cancelClone") return super.remoteProject(request);
     const parsed = parseRemoteProjectRequest(request.action, request);
     if (parsed.action === "listRoots") {
       const roots = await projectNames(cursor => client.read({ tag: "directory.roots", selector: { ...(cursor && { cursor }) } }));
       return { action: parsed.action, roots };
     }
-    if (parsed.action !== "browse") return unsupported();
+    if (parsed.action !== "browse" && parsed.action !== "register") return unsupported();
     const { root, segments } = parsed.location;
     // The owner's root determines the path syntax, including on Windows
     // owners viewed from a POSIX desktop.
-    const path = (root.startsWith("/") ? posix : win32).join(root, ...segments);
+    const ownerPath = root.startsWith("/") ? posix : win32;
+    const path = ownerPath.join(root, ...segments);
+    if (parsed.action === "register") {
+      const directoryLabel = ownerPath.basename(path);
+      const receipt = await client.command({
+        ...admission(client), tag: "directory.register", target: { owner: client.peer }, typedInput: { path, name: directoryLabel },
+      });
+      if (receipt.tag !== "directory.register" || receipt.outcome !== "completed" || !receipt.result) {
+        throw new Error("Project registration was not confirmed.");
+      }
+      return { action: parsed.action, project: {
+        directoryKey: receipt.result.dirId, directoryPath: canonicalizeNavigationPath(path), directoryLabel,
+      } };
+    }
     const folders = await projectNames(cursor => client.read({ tag: "directory.browse", selector: { path, ...(cursor && { cursor }) } }));
     const filter = parsed.filter?.toLowerCase();
     return { action: parsed.action, folders: filter ? folders.filter(name => name.toLowerCase().includes(filter)) : folders,

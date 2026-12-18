@@ -4239,6 +4239,9 @@ export class DesktopFederationRuntime {
   }
 
   publishOperatorRequestsChanged(params: { reason: "requests" | "questions" | "seen"; backend?: AppServerBackendKind; threadId?: string }): void {
+    // Thread-scoped question changes also reach the registry publisher.
+    const thread = params.backend && params.threadId ? { backend: params.backend, threadId: params.threadId } : undefined;
+    if (params.reason !== "questions" || !thread) this.application?.publisher.operatorChanged(undefined, params.reason, thread);
     this.forwardLocalBackendEvent({ backend: params.backend ?? "codex",
       notification: { method: "thread/operatorRequests/changed", params } });
     this.forwardLocalBackendEvent({ backend: params.backend ?? "codex",
@@ -6499,11 +6502,18 @@ export class DesktopFederationRuntime {
               questions: localOperatorQuestionOperations,
               notices: manageLocalAgentNotifications,
               research: localResearchOperations,
+              checkoutCatalog: (source, offset) => {
+                if (!this.resourceCheckoutHandler || !this.resourceCheckoutPeerConnected(source)) {
+                  throw new FederationRoleDeniedError("Checkout access requires a connected member.");
+                }
+                return this.resourceCheckoutHandler(source, { operation: "catalog", offset });
+              },
               turnViewers: this.turnViewers,
               preview: filePullReader,
               overlay: {
                 getThreadOverlayState: (...args) => getDesktopOverlayStore().getThreadOverlayState(...args),
                 readThreadToolAccounting: (...args) => getDesktopOverlayStore().readThreadToolAccounting(...args),
+                readThreadPricing: (...args) => getDesktopOverlayStore().readThreadPricing(...args),
               },
               navigation: { markLocalThreadSeen, setLocalDirectoryPin, setLocalThreadSnooze, setLocalThreadSettled },
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
@@ -7961,7 +7971,8 @@ export class DesktopFederationRuntime {
   ): boolean {
     if (method === FEDERATION_PTY_EXIT_METHOD && params && typeof params === "object"
       && "sessionId" in params && typeof params.sessionId === "string") {
-      this.application?.terminalExited(peerId, params.sessionId, "owner");
+      this.application?.terminalExited(peerId, params.sessionId, "owner",
+        "exitCode" in params && typeof params.exitCode === "number" ? params.exitCode : null);
     }
     try {
       this.sendEnvelopeToTarget(peerId, {
