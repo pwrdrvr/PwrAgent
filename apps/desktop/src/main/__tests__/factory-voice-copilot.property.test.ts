@@ -1205,7 +1205,7 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
 });
 
 describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () => {
-  it("builds verified evidence packet and invokes factory_pr_review_v1; refuses when no decision provider is ready", async () => {
+  it.each(["independent", "published", "base moved", "missing files"])("checks revision and evidence contracts (%s)", async (source) => {
     const invokeFactoryAssessment = vi.fn(async () => ({
       name: "factory_pr_review_v1", version: 1, provider: "openai", model: "gpt-6-luna",
       answers: [
@@ -1217,16 +1217,23 @@ describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () =
 
     const path = "apps/desktop/src/main/factory/voice.ts";
     let hasProvider = false;
+    const projection = makeProjection({ prNumber: 42, headSha: HEAD_A, baseSha: BASE_SHA });
+    if (source === "missing files") delete projection.selected;
     const handler = createFactoryAgentToolsHandler({
       listProjects: async () => [SAMPLE_PROJECT],
-      readProject: async () => makeProjection({ prNumber: 42, headSha: HEAD_A, baseSha: BASE_SHA }),
-      readLivePrSnapshot: async () => ({
+      readProject: async () => projection,
+      listAutopilotRuns: () => source === "independent" || source === "missing files" ? [] : [{
+        prNumber: 42, review: { settled: false }, conditionalMergeGate: {
+          publication: true, reviewedHeadOid: HEAD_A, publishedBaseOid: source === "published" ? BASE_SHA : HEAD_B,
+        },
+      } as FactoryRun],
+      readLivePrSnapshot: async () => source === "missing files" ? Promise.reject(new Error("offline")) : ({
         title: "Refactor voice routing (#42)", lifecycle: "open", draft: false, headOid: HEAD_A, baseOid: BASE_SHA,
         mergeableState: "clean", checksPassedAtHead: true, humanApprovals: [], reviewComments: [],
         changedFiles: [path], fileCount: 1, additions: 1, deletions: 1,
         patchFiles: [{ path, status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-old\n+new" }],
       }),
-      readThreadReviewsForPr: () => [{
+      readThreadReviewsForPr: () => source !== "independent" ? [] : [{
         id: "voice-review", title: "Independent review", sourceKey: "review:voice", threadId: "voice-reviewer",
         backend: "codex", status: "handled", items: [], createdAt: 1, updatedAt: 2,
         context: { workspacePath: "/example/aster", headCommit: HEAD_A },
@@ -1246,6 +1253,19 @@ describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () =
       mergePullRequest: async () => ({ merged: true, summary: "merged" }),
     });
 
+    if (source === "missing files" || source === "base moved") {
+      hasProvider = true;
+      const result = await handler({
+        operation: source === "missing files" ? "read_factory_pr_evidence" : "assess_factory_pr",
+        context: { caller: { backend: "codex", threadId: "voice-manager" } },
+        args: { prNumber: 42 },
+      });
+      expect(result).toMatchObject({ ok: true, data: source === "missing files"
+        ? { change: { files: [], changedFiles: 0, truncated: true } }
+        : { held: true, riskAssessment: { status: "hold" } } });
+      expect(invokeFactoryAssessment).not.toHaveBeenCalled();
+      return;
+    }
     const unavailable = await handler({
       operation: "assess_factory_pr",
       context: { caller: { backend: "codex", threadId: "voice-manager" } },
@@ -1276,6 +1296,7 @@ describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () =
     if (assessed.ok) {
       expect(assessed.data).toMatchObject({
         preset: "factory_pr_review_v1",
+        landingRisk: { bandRange: ["low", "low"] },
         riskAssessment: { status: "assessed", band: "medium", headOid: HEAD_A, baseOid: BASE_SHA },
         prNumber: 42,
         headSha: HEAD_A,

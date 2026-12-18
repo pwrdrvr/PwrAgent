@@ -152,7 +152,9 @@ it.each(["publish", "stop"])("runs the saved project policy through signed linke
       for (const entry of history(threadId).done) expect(entry).toMatchObject({ headOid: head, baseOid: base });
     }
     // Six admitted provider attempts, each with an unsettled 50-cent test reservation.
-    expect(await runtime.authority.readRiskAutomation(projectKey, setup.refs[0]!)).toMatchObject({ spendUsd: 7 });
+    expect(await runtime.authority.readRiskAutomation(projectKey, setup.refs[0]!)).toMatchObject({
+      dailySpendUsd: 10, spendUsd: 7,
+    });
   } finally {
     runtime?.dispose();
     setup?.dispose();

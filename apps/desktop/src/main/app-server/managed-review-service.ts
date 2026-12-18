@@ -1221,7 +1221,10 @@ export class ManagedReviewService {
         await authorizeFactoryStart(launch, reservation);
         const thread = { backend: params.backend, threadId: params.threadId };
         const reviews = this.host().threadTodoHandler?.reviews?.list(thread, "all") ?? [];
-        if (isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: launch.headOid, title: null } }, reviews)) {
+        // Factory pins baseBranch to the requested delivery tip. The merge
+        // base (baseCommit) can stay unchanged when that tip advances.
+        const sameBase = reviews.filter((review) => review.context?.baseBranch === launch.baseOid);
+        if (isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: launch.headOid, title: null } }, sameBase)) {
           throw new Error(ALREADY_REVIEWED_REFUSAL);
         }
         const refused = this.context.stores.reviews.claimAgentReview({

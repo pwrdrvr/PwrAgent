@@ -462,7 +462,10 @@ describe("wireOwnerFactoryTools production wiring", () => {
           startReview: remoteStartReview,
         }),
       } as never,
-      readRiskAutomation: async () => ({ spendUsd: 1, models: { decision: "gpt-6-luna" }, planDigest: "plan" }),
+      readRiskAutomation: async () => ({
+        spendUsd: settle.mock.calls.length ? 0.0799 : 0.08, dailySpendUsd: 0.08,
+        models: { decision: "gpt-6-luna" }, planDigest: "plan",
+      }),
       reserveSpend,
       decisionHandler: { invokeFactoryAssessment } as never,
       factoryAutopilot: {
@@ -551,6 +554,10 @@ describe("wireOwnerFactoryTools production wiring", () => {
 
     await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
 
+    // The last affordable decision remains valid after settlement and on replay.
+    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.assessment?.status).toBe("assessed");
+    await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
+    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.assessment?.status).toBe("assessed");
     // Decision model called ONCE with gate's real backend ("claude", not hardcoded "codex")!
     expect(invokeFactoryAssessment).toHaveBeenCalledTimes(1);
     expect(invokeFactoryAssessment).toHaveBeenCalledWith(

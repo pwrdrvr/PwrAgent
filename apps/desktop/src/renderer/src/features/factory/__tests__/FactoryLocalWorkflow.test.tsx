@@ -367,7 +367,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.getAllByText(/Base changed/)).toHaveLength(2);
   });
 
-  it("allows the synthetic clean Commit pause only on its idle owning machine", () => {
+  it.each([false, true])("allows the current clean Commit pause on its idle owner with stale next step=%s", (stale) => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";
     item.git.baseTipCommit = "b".repeat(40);
@@ -376,7 +376,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
       phase: "pre_pr", status: "done", step: { id: "commit", kind: "commit", label: "Commit", gate: "pause" },
     };
     item.disposition.nextStep = {
-      phase: "pre_pr", status: "current", step: { id: "investigate", kind: "prompt", label: "Investigate", gate: "auto" },
+      phase: "pre_pr", status: "current", stale, step: { id: "investigate", kind: "prompt", label: "Investigate", gate: "auto" },
     };
     const advance = vi.fn();
     const drawer = () => <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
@@ -386,6 +386,10 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: /Continue to Investigate/ }));
     expect(advance.mock.calls).toEqual([[{ stepId: "commit", override: "continue_gate",
       approval: { headOid: HEAD, baseOid: item.git.baseTipCommit, policyKey: item.policyKey } }]]);
+    item.disposition.pausedAfter.stale = true;
+    view.rerender(drawer());
+    expect(screen.queryByText(/Continue to Investigate/)).toBeNull();
+    item.disposition.pausedAfter.stale = false;
     item.peer = { instanceId: "other", instanceLabel: "Other" };
     view.rerender(drawer());
     expect(screen.queryByText(/Continue to Investigate/)).toBeNull();

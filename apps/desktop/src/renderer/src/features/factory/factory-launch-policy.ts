@@ -124,7 +124,7 @@ export function launchApproval(item: FactoryLocalItem) {
     || item.git.dirtyFiles !== 0 || item.git.untrackedFiles !== 0 || !(Number(item.git.baseAheadCommitCount) > 0)
     || item.git.rebaseInProgress || item.git.conflictedFiles?.length
     || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
-    || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now || !next || next.stale
+    || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now || !next
     || (next.status !== "current" && next.status !== "blocked")) return;
 
   const approval = { headOid, baseOid, policyKey };
@@ -142,6 +142,7 @@ export function launchApproval(item: FactoryLocalItem) {
     };
   }
 
+  if (next.stale) return;
   const stepId = next.step.id;
   const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
   if (retry && next.step.kind === "verify") {

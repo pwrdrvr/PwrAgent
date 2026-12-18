@@ -67,9 +67,11 @@ export function FactoryLaunchSteps({ steps, onChange, projectKey, snippets, disa
               )}
               {step.kind === "review" && (
                 <label>Independent review with auto-fix
-                  <Select value={String(step.fixRounds ?? 2)} disabled={disabled}
-                    options={[1, 2, 3].map((n) => ({ value: String(n), label: n === 1 ? "1 repair round" : n + " repair rounds" }))}
-                    onChange={(value) => update(index, { fixRounds: Number(value) })} />
+                  <Select value={step.resolveFindings === false ? "off" : String(step.fixRounds ?? 2)} disabled={disabled}
+                    options={[{ value: "off", label: "No automatic repairs" },
+                      ...[1, 2, 3].map((n) => ({ value: String(n), label: n === 1 ? "1 repair round" : n + " repair rounds" }))]}
+                    onChange={(value) => update(index, value === "off" ? { resolveFindings: false }
+                      : { resolveFindings: true, fixRounds: Number(value) })} />
                 </label>
               )}
               {step.kind !== "open_pr" && (

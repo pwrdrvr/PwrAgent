@@ -34,7 +34,7 @@ export function factoryLaunchAuthority(ports: Ports) {
     async readRiskAutomation(this: void, projectKey: string, threadRef: string) {
       const automation = await readAutomation(projectKey, threadRef);
       if (!automation) return;
-      return { ...automation, spendUsd: ledger.remaining(projectKey, automation.spendUsd) };
+      return { ...automation, dailySpendUsd: automation.spendUsd, spendUsd: ledger.remaining(projectKey, automation.spendUsd) };
     },
     async readPublicationAuthority(this: void, gate: FactoryConditionalMergeGate): Promise<"observe" | "auto_low" | "blocked"> {
       if (!gate.publication || !ports.leaseHeld() || !isAppServerBackendKind(gate.threadBackend)

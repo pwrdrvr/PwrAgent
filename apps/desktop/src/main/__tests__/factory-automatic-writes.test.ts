@@ -62,6 +62,47 @@ it("claims one running turn across two WAL connections, replay and a restart wit
   }
 });
 
+it("retires a superseded verifier once at a new Commit gate, including duplicate wakes", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-verifier-pause-");
+  const db = StateDb.open(dbPath);
+  try {
+    const { ports, setup, git, item, identity, projectKey, errors } = automaticFixture();
+    ports.store = new SqliteFactoryWorkflowRunStore(db);
+    setup.workflow.steps.find((step) => step.id === "commit")!.gate = "pause";
+    const complete = ports.owner.advance;
+    ports.owner.advance = async (input) => input.step.kind === "verify" ? { status: "running" } : complete(input);
+    const owner = createFactoryAutomaticScheduler(ports);
+    await owner.approve({ ...identity, projectKey, stepId: "commit", override: "continue_gate",
+      approval: { headOid: item().headOid!, baseOid: git.baseTipCommit!, policyKey: item().policyKey! } });
+    await owner.drain();
+    expect(item().run?.running?.stepId).toBe("verify");
+    git.baseTipCommit = "f".repeat(40);
+    const { writes } = await measureSqliteWrites(async () => {
+      owner.request();
+      await owner.drain();
+      owner.request();
+      await owner.drain();
+    });
+    owner.dispose();
+    expect(errors).toEqual([]);
+    expect(item().run?.running).toBeUndefined();
+    expect(item().disposition.pausedAfter?.step.id).toBe("commit");
+    expect(writes.walSampleErrors).toBe(0);
+    expectSqliteWriteBudget({
+      scenario: "factory-launch-verifier-pause",
+      note: "Retire a verifier after the base changes at a scoped Commit pause. A repeated wake is read-only.",
+      writes,
+    });
+  } finally {
+    db.close();
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("reserves Commit before Git, carries a concurrent hold through settlement and rejects another initiator", async () => {
   const previous = process.env[SQLITE_WRITE_METRICS_ENV];
   process.env[SQLITE_WRITE_METRICS_ENV] = "1";

@@ -64,7 +64,8 @@ export interface WireOwnerFactoryToolsOptions {
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
-  readRiskAutomation?: (projectKey: string, threadRef: string) => Promise<(FactoryRiskAutomation & { planDigest: string }) | undefined>;
+  readRiskAutomation?: (projectKey: string, threadRef: string) =>
+    Promise<(FactoryRiskAutomation & { planDigest: string; dailySpendUsd: number }) | undefined>;
   reserveSpend?: (request: {
     projectKey: string; threadRef: string; claimId: string; planDigest: string; maxUsd: number; kind: "decision";
   }) => Promise<(actualUsd: number) => Promise<void>>;
@@ -308,6 +309,9 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     const ready = readyDecisionProviders(await readDecisionProvidersReadiness(settings));
     const route = selectFactoryDecisionRoute({
       ...automation,
+      // Revalidate the enrolled route against the authorized limit. Only a
+      // new invocation needs room for another reservation in today's balance.
+      spendUsd: automation.dailySpendUsd,
       jevModel: ready.includes("jev") ? resolveDecisionModelSettings(settings.resolveDecisionModelSettings()).jevModel : undefined,
       openaiReady: ready.includes("openai"),
     });
@@ -323,6 +327,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       ...route,
       expectedApiKeyId,
       planDigest,
+      remainingUsd: automation.spendUsd,
       reserved: () => Boolean(settle),
       previouslyClaimed: () => previouslyClaimed,
       prepareDispatch: async () => {

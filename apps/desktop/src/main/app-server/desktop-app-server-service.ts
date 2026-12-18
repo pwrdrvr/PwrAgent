@@ -214,6 +214,7 @@ import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   type FactoryAdvanceLocalStepRequestPayload,
   factoryOpenPrAuthority,
+  resolveFactoryProjectAutomation,
   resolveEffectiveProjectWorkflow,
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryProjectSetupRequest,
@@ -16138,10 +16139,26 @@ class DesktopAppServerService {
     return () => { if (this.launchRecovery === engine) this.launchRecovery = undefined; };
   }
 
-  private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
+  private recoveryAssignment(owner: ForgeDelivery["context"]["owner"]) {
     const project = this.threadForgeDirectoryKey(owner);
-    const assignment = project && getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
-    return assignment && (assignment.workflowId === "pr-late" || "automation" in assignment) ? project : undefined;
+    if (!project) return;
+    const assignment = getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
+    if (assignment && (assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID || "automation" in assignment)) {
+      return { project, assignment };
+    }
+  }
+
+  private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
+    return this.recoveryAssignment(owner)?.project;
+  }
+
+  private recoveryHold(owner: ForgeDelivery["context"]["owner"]) {
+    const selected = this.recoveryAssignment(owner);
+    if (!selected) return;
+    const policy = resolveFactoryProjectAutomation(selected.assignment);
+    if (policy.mode !== "live") return "PR Late recovery held in observe mode.";
+    if (policy.paused) return "PR Late recovery held while automation is paused.";
+    if (policy.excludedThreadRefs.includes(buildThreadUrl(owner))) return "PR Late recovery held for an excluded thread.";
   }
 
   private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {
@@ -16152,7 +16169,10 @@ class DesktopAppServerService {
     if (!projectKey && !receipt) return;
     return async (canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => {
       if (receipt) return "PR Late already claimed this head.";
-      if (!recovery || !projectKey) return;
+      if (!projectKey) return;
+      const hold = this.recoveryHold(owner);
+      if (hold) return hold;
+      if (!recovery) return;
       const event = {
         backend: owner.backend, threadId: owner.threadId, projectKey, threadRef: buildThreadUrl(owner), pr, claimWorkspace,
         canAdmit: async () => await canAdmit() && this.recoveryProject(owner) === projectKey
@@ -16209,7 +16229,7 @@ class DesktopAppServerService {
           projectAllowsAutoFixKind(this.threadForgeAutomation(identity), kind),
         handsOff: (identity, pr) => {
           const match = this.prHandsOff(identity, pr);
-          return match ? describeHandsOffMatch(match) : undefined;
+          return match ? describeHandsOffMatch(match) : this.recoveryHold(identity);
         },
         providerAutomationBlockedReason: forgeProviderBlock,
         refreshPendingPrs: async (pending) =>

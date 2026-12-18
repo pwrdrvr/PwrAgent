@@ -244,7 +244,8 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
             return <li key={step.id}>
               <strong>{step.label}</strong> · {row?.automatic ? "Automatic" : "Held"} · {row?.reason || "No owner decision"}
               {step.kind === "prompt" && <details><summary>Saved prompt</summary>{step.text ?? step.snippetId}</details>}
-              {step.kind === "review" && <p>Auto-fix · {step.fixRounds} rounds</p>}
+              {step.kind === "review" && <p>{step.resolveFindings === false
+                ? "No automatic repairs" : `Auto-fix · ${step.fixRounds} rounds`}</p>}
             </li>;
           })}</ol>
         </>

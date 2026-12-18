@@ -671,10 +671,14 @@ export class WorkflowEngine {
     const unsubscribe = this.ports.subscribe(node.event, event => {
       if (settled || signal.aborted || event.eventName !== node.event || !event.fingerprint
         || !workflowEventWhere(event.payload, node.filter ?? {})) return;
+      const digest = createHash("sha256").update(JSON.stringify([event.eventName, event.fingerprint])).digest("hex");
+      if (this.store.consumedEvent!(run, digest)) return;
+      if (this.ports.now() >= step.deadline) {
+        settled = true;
+        reject(new Error("timeout"));
+        return;
+      }
       try {
-        const digest = createHash("sha256").update(JSON.stringify([event.eventName, event.fingerprint])).digest("hex");
-        if (this.store.consumedEvent!(run, digest)) return;
-        if (this.ports.now() >= step.deadline) throw new Error("timeout");
         // Commit before acknowledging the delivery, including the one-use
         // fingerprint. No payload or header is copied into the step receipt.
         settled = true;
@@ -683,8 +687,13 @@ export class WorkflowEngine {
         this.finish(run, { port: "ok", value: { eventName: event.eventName, payload: event.payload } });
         resolve();
       } catch (error) {
-        settled = true;
-        reject(error);
+        // finish restores the frames on rollback. Keep the original wait
+        // and deadline available for redelivery unless another owner won.
+        delete step.eventDigest;
+        run.status = "waiting";
+        if (error instanceof StaleWorkflowCheckpoint) reject(error);
+        else settled = false;
+        throw error;
       }
     });
     try {

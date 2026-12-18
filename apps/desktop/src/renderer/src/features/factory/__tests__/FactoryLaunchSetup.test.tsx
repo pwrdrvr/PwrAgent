@@ -49,6 +49,7 @@ it("reads through partial peers, binds the preview and reopens with the owner's 
   fireEvent.click(screen.getByText("Track project"));
   fireEvent.click(screen.getByText("Pause automation"));
   fireEvent.click(screen.getByText("Exclude thread"));
+  chooseSelectOption(screen.getByLabelText("Independent review with auto-fix"), "No automatic repairs");
   fireEvent.change(screen.getByLabelText("Investigation prompt"), { target: { value: "Check the branch" } });
   fireEvent.click(screen.getByText("Add prompt before review"));
   fireEvent.change(screen.getByLabelText("Additional check prompt"), { target: { value: "Check again" } });
@@ -70,10 +71,12 @@ it("reads through partial peers, binds the preview and reopens with the owner's 
     } },
   });
   expect(current.workflow.steps.map((step) => step.kind)).toEqual(["commit", "prompt", "prompt", "review", "rebase", "verify", "open_pr"]);
+  expect(current.workflow.steps.find((step) => step.kind === "review")?.resolveFindings).toBe(false);
   view.unmount();
   mount(setup);
   fireEvent.click(await screen.findByText("Edit PR Late"));
   expect(screen.getByLabelText("Investigation prompt")).toHaveValue("Check the branch");
+  expect(screen.getByLabelText("Independent review with auto-fix")).toHaveAttribute("data-value", "off");
   expect(screen.getByLabelText("Additional check prompt")).toHaveValue("Check again");
   expect(screen.getByText("Remove exclusion")).toBeInTheDocument();
   expect(screen.getByText("Resume automation")).toBeInTheDocument();

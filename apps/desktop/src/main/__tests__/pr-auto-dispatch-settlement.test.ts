@@ -2,6 +2,7 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { measureSqliteWrites, readSqliteWriteMetrics, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import type { ForgeRoutingSummary } from "@pwragent/shared/forge-routing";
 import { DEFAULT_PROJECT_FORGE_AUTOMATION } from "@pwragent/shared/project-forge-automation";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import * as settings from "../settings/desktop-settings-singleton";
 import { parseDesktopSettingsToml } from "../settings/desktop-config";
@@ -596,6 +597,32 @@ classifier = "none"
     db.close();
     removeTempStateDbDir(tempDir);
   }
+});
+
+it.each(["observe", "paused", "excluded", "busy"])("distinguishes a PR Late policy hold from a busy owner (%s)", async kind => {
+  const { service, pr, identity, coordinator, store } = await autoFixFixture();
+  const project = "directory:/project";
+  const automation = {
+    mode: kind === "observe" ? "observe" : "live", paused: kind === "paused",
+    excludedThreadRefs: kind === "excluded" ? [buildThreadUrl(identity)] : [], repairAuthority: "auto_push",
+  };
+  const assignment = { workflowId: "pr-late", automation };
+  vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
+    read: () => ({ workflowLibrary: { assignments: { [project]: assignment } } }),
+  } as unknown as ReturnType<typeof settings.getDesktopConfigStore>);
+  service["threadForgeDirectoryKey"] = () => project;
+  const handle = vi.fn(async () => undefined);
+  service["launchRecovery"] = { receipt: vi.fn(), observe: vi.fn(), handle };
+  const route = service["recoveryRoute"](identity, pr)!;
+  const result = await route(async () => true, async () => true);
+  if (kind === "busy") expect(result).toBeUndefined();
+  else {
+    expect(result).toMatch(/held/i);
+    expect(coordinator["options"].handsOff?.(identity, pr)).toBe(result);
+    await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+    expect(await store.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
+  }
+  expect(handle).toHaveBeenCalledTimes(kind === "busy" ? 1 : 0);
 });
 
 it("a skipped PR Late attachment cannot veto an ordinary elected winner", async () => {

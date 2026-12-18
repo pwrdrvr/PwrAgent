@@ -21,8 +21,11 @@ it("runs the saved gates in order, and only once across duplicate observations a
   expect(ids(events)).toEqual(sequence);
 });
 
-it("resumes the original repair on a new signed head without re-initiating review", async () => {
-  const { ports, events, checkout, errors, item } = automaticFixture();
+it.each([false, true])("resumes the original repair on a new signed head before applying Commit pause=%s", async (pause) => {
+  const { ports, events, checkout, errors, item, setup, identity, projectKey } = automaticFixture();
+  if (pause) setup.workflow.steps.find((step) => step.id === "commit")!.gate = "pause";
+  const proceed = () => ({ ...identity, projectKey, stepId: "commit", override: "continue_gate" as const,
+    approval: { headOid: item().headOid!, baseOid: item().git.baseTipCommit!, policyKey: item().policyKey! } });
   const complete = ports.owner.advance;
   ports.owner.advance = async (input) => {
     if (input.step.kind !== "review") return complete(input);
@@ -37,7 +40,8 @@ it("resumes the original repair on a new signed head without re-initiating revie
     return { ...proof, investigation: { ...proof.evidence, stepId: "investigate" } };
   };
   const before = createFactoryAutomaticScheduler(ports);
-  before.request();
+  if (pause) await before.approve(proceed());
+  else before.request();
   await before.drain();
   before.dispose();
   expect(item().run?.running?.turnId).toBe("repair");
@@ -45,6 +49,13 @@ it("resumes the original repair on a new signed head without re-initiating revie
   const after = createFactoryAutomaticScheduler(ports);
   after.request();
   await after.drain();
+  if (pause) {
+    expect(item().run?.running).toBeUndefined();
+    expect(item().run?.done.map((step) => step.stepId)).toEqual(["investigate", "review"]);
+    expect(item().disposition.pausedAfter?.step.id).toBe("commit");
+    await after.approve(proceed());
+    await after.drain();
+  }
   expect(errors).toEqual([]);
   expect(ids(events.filter((input) => !input.resume))).toEqual(sequence);
   expect(item().run?.done.every((receipt) => receipt.headOid === checkout.headOid)).toBe(true);
@@ -231,8 +242,11 @@ it("admits an explicitly attested zero turn cost and holds unknown or invalid bo
   }
 });
 
-it("an interrupted verification cannot strand a new base or certify it with the old receipt", async () => {
-  const { ports, events, item, git } = automaticFixture();
+it.each([false, true])("an interrupted verification cannot strand a new base or certify it with the old receipt (pause=%s)", async (pause) => {
+  const { ports, events, item, git, setup, projectKey, identity } = automaticFixture();
+  if (pause) setup.workflow.steps.find((step) => step.id === "commit")!.gate = "pause";
+  const proceed = () => ({ ...identity, projectKey, stepId: "commit", override: "continue_gate" as const,
+    approval: { headOid: item().headOid!, baseOid: item().git.baseTipCommit!, policyKey: item().policyKey! } });
   const firstBase = git.baseTipCommit;
   const complete = ports.owner.advance;
   ports.owner.advance = async (input) => {
@@ -242,7 +256,8 @@ it("an interrupted verification cannot strand a new base or certify it with the 
     return { status: "running" };
   };
   const first = createFactoryAutomaticScheduler(ports);
-  first.request();
+  if (pause) await first.approve(proceed());
+  else first.request();
   await first.drain();
   first.dispose();
   expect(item().run?.running?.stepId).toBe("verify");
@@ -250,6 +265,12 @@ it("an interrupted verification cannot strand a new base or certify it with the 
   const second = createFactoryAutomaticScheduler(ports);
   second.request();
   await second.drain();
+  if (pause) {
+    expect(item().run?.running).toBeUndefined();
+    expect(ids(events)).toEqual(sequence.slice(0, -1));
+    await second.approve(proceed());
+    await second.drain();
+  }
   expect(ids(events)).toEqual([...sequence.slice(0, -1), ...sequence]);
   expect(item().run?.done.every((receipt) => receipt.baseOid === git.baseTipCommit)).toBe(true);
 });

@@ -210,6 +210,29 @@ it("executes the pinned helper without tools, validates extraction and preserves
   } finally { f.close(); }
 });
 
+it.each(["consumedEvent", "save"])("rejects a failed %s and lets the same signed event retry the wait", async (method) => {
+  const f = fixture();
+  try {
+    f.owner.service.start(scheduling);
+    f.owner.store.publish(graph({ type: "wait", when: "event", event: "webhook" }));
+    await f.owner.start();
+    const { id } = await f.owner.parked;
+    const send = await signedWait(f.owner.service);
+    if (method === "consumedEvent") {
+      vi.spyOn(f.owner.store, "consumedEvent").mockImplementationOnce(() => { throw new Error("storage unavailable"); });
+    } else {
+      // Abort after the wait's dedup claim has been inserted in the same transaction.
+      f.owner.db.raw.exec(`CREATE TEMP TRIGGER fail_wait BEFORE INSERT ON workflow_graph_steps
+        WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(ABORT, 'transaction failed'); END`);
+    }
+    expect(await send("a")).toBe(503);
+    if (method === "save") f.owner.db.raw.exec("DROP TRIGGER fail_wait");
+    expect(f.owner.store.load(actor, id).status).toBe("waiting");
+    expect(await send("a")).toBe(202);
+    expect(await f.owner.terminal).toMatchObject({ id, status: "succeeded", count: 1 });
+  } finally { f.close(); }
+});
+
 it("a signed delivery is consumed only once across expiry, failed-step retry and reopen", async () => {
   const clock = createSimulatedClock();
   const f = fixture();

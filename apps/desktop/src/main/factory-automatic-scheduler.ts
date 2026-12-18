@@ -104,7 +104,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
       || paused.step.id !== approval?.stepId || (paused.step.kind !== "commit" && !run?.done.some((receipt) =>
         receipt.stepId === paused.step.id && receipt.policyKey === item.policyKey
         && receipt.headOid === item.headOid && receipt.baseOid === git.baseTipCommit))) return;
-  } else if (paused || disposition.pillKind === "paused") return;
+  } else if (!run?.running && (paused || disposition.pillKind === "paused")) return;
   const pending = run?.running?.claim;
   if (run?.running && (!pending || run.workflowId !== item.workflowId)) return;
   // An interrupted verifier is read-only. An entirely new range needs its
@@ -114,12 +114,14 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     && pending.projectKey === item.projectKey && pending.worktreePath === item.worktreePath
     && pending.branch === item.branch
     && disposition.nextStep?.step.id === "investigate";
-  const claim = superseded ? undefined : pending;
-  if (claim && run?.running?.stepId === "verify" && (claim.policyKey !== item.policyKey
+  // A new pause blocks fresh work, but Continue needs the prior claim
+  // settled first. Retire an obsolete verifier without starting a new one.
+  const claim = superseded && !paused ? undefined : pending;
+  if (!superseded && claim && run?.running?.stepId === "verify" && (claim.policyKey !== item.policyKey
     || claim.baseOid !== git.baseTipCommit || claim.headOid !== item.headOid || claim.baseBranch !== item.baseBranch)) return;
   const current = claim ? item.plan.find((entry) => entry.step.id === run?.running?.stepId)
     : gate ? paused : disposition.nextStep;
-  const reconcileOnly = Boolean(claim && (claim.policyKey !== item.policyKey || claim.baseBranch !== item.baseBranch
+  const reconcileOnly = Boolean(claim && (superseded || claim.policyKey !== item.policyKey || claim.baseBranch !== item.baseBranch
     || (current?.step.kind !== "rebase" && claim.baseOid !== git.baseTipCommit)
     || (current?.step.kind === "open_pr" && claim.headOid !== item.headOid)));
   // A removed custom prompt still needs a receipt lookup. Never dispatch its old text.
@@ -312,7 +314,9 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         claimId: claim.claimId, resume: Boolean(previous),
         authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
       };
-      const result = await owner.advance(input);
+      const result = selection.reconcileOnly && step.kind === "verify"
+        ? { status: "blocked" as const, reason: "The verified range changed." }
+        : await owner.advance(input);
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
       if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
       if (selection.reconcileOnly) {

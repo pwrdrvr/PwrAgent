@@ -15,6 +15,7 @@ type Answers = NonNullable<ReturnType<typeof readFactoryDecisionAnswers>>;
 type Authority = FactoryDecisionAuthority & {
   planDigest?: string;
   maxUsd?: number;
+  remainingUsd?: number;
   reason?: string;
   reserved?: () => boolean;
   previouslyClaimed?: () => boolean;
@@ -202,12 +203,17 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     snapshot.provider = authority.provider;
     snapshot.model = authority.model;
     snapshot.routeReason = authority.reason;
-    const key = JSON.stringify([projectKey, claimId, authority.provider, authority.model, authority.planDigest, authority.expectedApiKeyId]);
+    const key = JSON.stringify([projectKey, claimId, authority.provider, authority.model, authority.planDigest,
+      authority.expectedApiKeyId, authority.maxUsd]);
     let pending = decisions.get(key);
     if (!pending) {
       if (!await current()) return hold("The head, base, checks or intent changed before assessment. Refresh the pull request.");
       pending = decisions.get(key);
       if (!pending) {
+        if (authority.remainingUsd !== undefined && (!Number.isFinite(authority.remainingUsd)
+          || authority.remainingUsd <= 0 || authority.remainingUsd < (authority.maxUsd ?? 0))) {
+          return hold("Insufficient decision budget.");
+        }
         if (decisions.size >= 200) decisions.delete(decisions.keys().next().value!);
         pending = ask(ports, input.caller, authority, packet).then((verdict) => ({
           ...verdict, reservedUsd: authority.reserved?.() ? authority.maxUsd : undefined,
@@ -224,7 +230,8 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     if (!await current()) return hold("The head, base, checks or intent changed during assessment. Refresh the pull request.");
     const verified = await ports.resolveDecisionAuthority(projectKey, threadRef, claimId).catch(() => undefined);
     if (!verified || "hold" in verified || verified.planDigest !== authority.planDigest || verified.model !== authority.model
-      || verified.provider !== authority.provider || verified.expectedApiKeyId !== authority.expectedApiKeyId) {
+      || verified.provider !== authority.provider || verified.expectedApiKeyId !== authority.expectedApiKeyId
+      || verified.maxUsd !== authority.maxUsd) {
       return hold("Decision authority changed during assessment. Verify the current plan.");
     }
     const change = {

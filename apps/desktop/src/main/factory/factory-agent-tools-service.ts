@@ -1329,7 +1329,12 @@ export function createFactoryAgentToolsHandler(
               files: liveSnapshot.patchFiles?.map(({ patch: _patch, ...file }) => file)
                 ?? liveSnapshot.changedFiles.map((path) => ({ path })),
             }
-          : { ...selected?.change, truncated: true },
+          : {
+              ...selected?.change,
+              files: selected?.change?.files ?? [],
+              changedFiles: selected?.change?.changedFiles ?? 0,
+              truncated: true,
+            },
         alwaysHumanMatches: built.alwaysHumanMatches,
         sensitivePaths: built.sensitivePaths,
         reviews: {
@@ -1405,7 +1410,8 @@ export function createFactoryAgentToolsHandler(
     const selected = built.projection.selected?.kind === "observed" ? built.projection.selected : undefined;
     const prUrl = built.pr?.url ?? `https://github.com/${built.repository}/pull/${prNumber}`;
     const gate = built.run?.conditionalMergeGate;
-    const reviewedHeadOid = gate && "reviewedHeadOid" in gate && typeof gate.reviewedHeadOid === "string" ? gate.reviewedHeadOid : undefined;
+    const reviewedHeadOid = gate?.publication && built.liveSnapshot?.baseOid
+      && gate.publishedBaseOid === built.liveSnapshot.baseOid ? gate.reviewedHeadOid : undefined;
     const { assessment, changedFiles, decision } = await assessRisk({
       projectKey: project.key, repository: built.repository, prNumber, prUrl, caller,
       threadRef: buildThreadUrl({ backend: caller.backend, threadId: caller.threadId }),
@@ -1442,7 +1448,7 @@ export function createFactoryAgentToolsHandler(
         assessment: answers,
         riskAssessment: assessment,
         landingRisk: {
-          bandRange: [assessment.band, assessment.band],
+          bandRange: risk.range.bands,
           scoreRange: [risk.range.low, risk.range.high],
           findings: risk.findings,
           sensitive: risk.sensitive,

@@ -164,6 +164,9 @@ async function finishReview(
     if (round >= limit || input.step.resolveFindings === false) {
       return blocked(`Review ${review.id} stopped after ${round}/${limit} repairs. Resolve ${open.length} open findings starting with ${open[0]!.id}.`);
     }
+    if (input.item.disposition?.pausedAfter) {
+      return blocked(`Review ${review.id} stopped at a new workflow pause with ${open.length} open findings.`);
+    }
     return dispatch(ports, journal, input, "repair", round + 1, review);
   }
   if (review.status !== "handled" || (review.items.length && (!proof || input.headOid === initial.headOid

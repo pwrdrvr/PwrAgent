@@ -146,6 +146,23 @@ it("pins the managed review and routes at most two fresh repair turns to the act
   expect(review.items[0]!.status).toBe("open");
 });
 
+it("reconciles a signed repair at a new Commit pause without starting another paid round", async () => {
+  const { input, owner, resume, ports } = fixture();
+  await owner().advance(input);
+  await resume();
+  input.headOid = fixed;
+  input.item.disposition = {
+    lane: "needs_you", reasonRank: 2, pillKind: "paused", pill: "Paused", auto: false, reasonLine: "Paused after Commit",
+    pausedAfter: { phase: "pre_pr", status: "done", step: { id: "commit", kind: "commit", label: "Commit", gate: "pause" } },
+  };
+  ports.readTurn = async () => ({ status: "completed", text: report(fixed, {
+    commits: [fixed], regressions: [{ name: "sort", red: "unstable order", green: "stable" }], verified: [],
+  }) });
+  expect(await resume()).toMatchObject({ status: "blocked", reason: expect.stringContaining("pause") });
+  expect(ports.startTurn).toHaveBeenCalledOnce();
+  expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
+});
+
 it("rechecks actual settlement and all signed fixes through the verified head before publication", async () => {
   const { input, owner, resume, ports, review } = fixture();
   await owner().advance(input);

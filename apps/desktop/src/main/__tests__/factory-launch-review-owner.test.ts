@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { FACTORY_PR_LATE_SKILLS } from "@pwragent/shared/factory-workflow";
+import { FACTORY_PR_LATE_SKILLS, normalizeFactoryPrLateSteps } from "@pwragent/shared/factory-workflow";
 import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { setDesktopOverlayStoreForTests, resetDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
@@ -204,6 +204,37 @@ async function ownerFixture(investigate = false) {
   }
   return { close, completeChild, registry, owner, input, codexClient, reviews, overlayStore, cwd, git, tempDir, spend, reservations };
 }
+
+it("honors a saved review opt-out before admitting any repair", async () => {
+  const { registry, owner, input, completeChild, close, spend } = await ownerFixture();
+  try {
+    const repair = vi.spyOn(registry, "submitFactoryLaunchTurn");
+    input.step = normalizeFactoryPrLateSteps([{ ...input.step, resolveFindings: false, fixRounds: 2 }])
+      .find((step) => step.kind === "review")!;
+    expect(await owner().advance(input)).toMatchObject({ status: "running" });
+    await completeChild(true);
+    expect(await owner().advance({ ...input, resume: true })).toMatchObject({ status: "blocked" });
+    expect(repair).not.toHaveBeenCalled();
+    expect(spend.reserveSpend).toHaveBeenCalledOnce();
+  } finally { await close(); }
+});
+
+it.each([false, true])("only a review against the requested base covers the same head (moved=%s)", async (moved) => {
+  const { registry, reviews, owner, input, cwd, codexClient, close } = await ownerFixture();
+  try {
+    registry.setPwrAgentThreadTodoHandler({
+      add: vi.fn(), update: vi.fn(), list: vi.fn(), resolve: vi.fn(),
+      reviews: { record: vi.fn(), update: vi.fn(), list: (identity, status) => reviews.list({ ...identity, status }) },
+    });
+    reviews.record(thread, {
+      sourceKey: "prior", title: "Earlier review", items: [],
+      context: { workspacePath: cwd, headCommit: input.headOid, baseCommit: input.baseOid,
+        baseBranch: moved ? "a".repeat(40) : input.baseOid },
+    });
+    expect(await owner().advance(input)).toMatchObject({ status: moved ? "running" : "blocked" });
+    expect(codexClient.startTurnCallCount).toBe(moved ? 1 : 0);
+  } finally { await close(); }
+});
 
 it("rejects an inconclusive managed verdict instead of converting it to a clean review", async () => {
   const { owner, input, completeChild, close, overlayStore } = await ownerFixture();

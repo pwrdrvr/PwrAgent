@@ -112,6 +112,25 @@ it.each(["jev", "openai"] as const)("enforces the attested %s account before dis
   expect(String(fetcher.mock.calls[0]?.[1]?.body)).toContain("+Install");
 });
 
+it("reuses a paid answer with an exhausted balance but refuses a different packet", async () => {
+  let remainingUsd = 0.02;
+  const invokeFactoryAssessment = vi.fn(async () => {
+    remainingUsd = 0;
+    return answer;
+  });
+  const assess = createFactoryRiskAssessor({
+    ...ports(), invokeFactoryAssessment,
+    resolveDecisionAuthority: async () => ({
+      provider: "jev", model, maxUsd: 0.02, remainingUsd, prepareDispatch: async () => () => {},
+    }),
+  });
+  expect((await assess(input())).assessment.status).toBe("assessed");
+  expect((await assess(input())).assessment.status).toBe("assessed");
+  const changed = { ...input(), outcome: "Document a second change" };
+  expect((await assess(changed)).assessment).toMatchObject({ status: "hold", reason: "Insufficient decision budget." });
+  expect(invokeFactoryAssessment).toHaveBeenCalledOnce();
+});
+
 it("does not silently reroute missing, expensive, unbounded or disabled decisions", () => {
   const route = { jevModel: model, models: { decision: model }, spendUsd: 2, openaiReady: true, jevMaxUsd: 0 };
   expect(selectFactoryDecisionRoute(route)).toMatchObject({ provider: "jev", maxUsd: 0 });

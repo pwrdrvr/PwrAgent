@@ -651,8 +651,9 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
           step.text = custom.text;
         }
       }
-      if (step.kind === "review" && Number.isInteger(custom.fixRounds)) {
-        step.fixRounds = Math.min(3, Math.max(1, custom.fixRounds!));
+      if (step.kind === "review") {
+        if (custom.resolveFindings === false) step.resolveFindings = false;
+        if (Number.isInteger(custom.fixRounds)) step.fixRounds = Math.min(3, Math.max(1, custom.fixRounds!));
       }
       if (step.kind === "open_pr" && factoryOpenPrAuthority(custom) === "auto_ready") step.gate = "auto";
     }
@@ -1028,16 +1029,30 @@ function findDoneRecord(
   return run?.done.find((entry) => entry.stepId === stepId);
 }
 
-function hasResumedGate(
+function pendingWorkflowPause(
+  plan: readonly FactoryPlannedStep[],
+  nextStep: FactoryPlannedStep,
   run: FactoryWorkflowRun | undefined,
-  stepId: string,
   headOid: string | undefined,
-  scope?: FactoryPlannedStep["pauseScope"],
-): boolean {
+): FactoryPlannedStep | undefined {
   const head = normalizedOid(headOid);
-  if (!head || !run) return false;
-  return run.resumedGates.some((entry) => entry.stepId === stepId && normalizedOid(entry.headOid) === head
-    && (scope ? entry.policyKey === scope.policyKey && entry.baseOid === scope.baseOid : !entry.policyKey));
+  let lastDone: FactoryPlannedStep | undefined;
+  let resumed: Map<string, FactoryWorkflowResumedGate> | undefined;
+  for (const entry of plan) {
+    if (entry === nextStep) break;
+    if (entry.status !== "done") continue;
+    lastDone = entry;
+    // A signed repair can complete investigation and review together on a
+    // new head. Neither receipt is consent to skip an earlier PR Late gate.
+    if (!entry.pauseScope) continue;
+    resumed ??= new Map(run?.resumedGates.map((gate) => [gate.stepId, gate]));
+    const gate = resumed.get(entry.step.id);
+    if (!head || !gate || normalizedOid(gate.headOid) !== head || gate.policyKey !== entry.pauseScope.policyKey
+      || gate.baseOid !== entry.pauseScope.baseOid) return entry;
+  }
+  // Other workflows pause only after the most recent completed step.
+  if (lastDone?.step.gate === "pause" && !lastDone.pauseScope && !(head && run?.resumedGates.some((gate) =>
+    gate.stepId === lastDone.step.id && normalizedOid(gate.headOid) === head && !gate.policyKey))) return lastDone;
 }
 
 /**
@@ -1571,31 +1586,18 @@ export function disposeLocalThread(params: {
   const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
   const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
 
-  // 3. Check if the last done step before `nextStep` has a `pause` gate unresumed for this head.
-  const nextIndex = plan.indexOf(nextStep);
-  let lastDoneBefore: FactoryPlannedStep | undefined;
-  for (let i = nextIndex - 1; i >= 0; i--) {
-    if (plan[i]!.status === "done") {
-      lastDoneBefore = plan[i];
-      break;
-    }
-  }
-  if (
-    isSemiAuto
-    && !isHeld
-    && lastDoneBefore
-    && lastDoneBefore.step.gate === "pause"
-    && !hasResumedGate(run, lastDoneBefore.step.id, headOid, lastDoneBefore.pauseScope)
-  ) {
+  // 3. Require consent for the current range before starting another step.
+  const pausedAfter = isSemiAuto && !isHeld ? pendingWorkflowPause(plan, nextStep, run, headOid) : undefined;
+  if (pausedAfter) {
     return {
       lane: "needs_you",
       reasonRank: 2,
       pill: "Paused",
       pillKind: "paused",
-      reasonLine: `Paused after ${lastDoneBefore.step.label} · next: ${nextStep.step.label}`,
+      reasonLine: `Paused after ${pausedAfter.step.label} · next: ${nextStep.step.label}`,
       auto: false,
       nextStep,
-      pausedAfter: lastDoneBefore,
+      pausedAfter,
     };
   }
 
