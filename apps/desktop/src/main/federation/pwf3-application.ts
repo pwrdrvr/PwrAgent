@@ -736,7 +736,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       };
     },
     update(peer: string, peers: FederationPeerSummary[]) {
-      native.refresh();
       const session = byPeer.get(peer);
       if (!session) return;
       const { directory } = get(session);

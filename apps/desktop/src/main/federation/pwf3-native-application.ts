@@ -156,6 +156,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
         session.abortReply(frame.streamId, E.ERR_SCOPE_DENIED);
       }
     };
+    const releaseIfUnsent = session.trackReply(frame.streamId, () => checks.delete(check));
     checks.add(check);
     try {
       if (!supportsHistorySearch(method)) {
@@ -229,7 +230,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
         },
       });
     } finally {
-      checks.delete(check);
+      releaseIfUnsent();
     }
   }
 

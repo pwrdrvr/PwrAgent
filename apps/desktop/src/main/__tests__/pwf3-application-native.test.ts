@@ -8,11 +8,13 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
-import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_PROTOCOL_VERSION, type FederationCapability, type FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import { historySegments } from "../app-server/pwf3-history-projection";
 import type { SearchIndex } from "../app-server/pwf3-search-projection";
+import { replacementPages } from "../federation/federation-replacement-pages";
+import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { bindApplication } from "../federation/pwf3-application";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
@@ -86,16 +88,22 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
   }
   type Node = ReturnType<typeof node>;
   async function link(left: Node, right: Node) {
-    const port = (remote: () => Session) => ({
+    let hold = false;
+    let release: (() => void) | undefined;
+    const port = (remote: () => Session, owner: boolean) => ({
       pause() {}, resume() {}, close() {},
       write(data: Buffer, done: () => void) {
         bytes += data.length;
-        queueMicrotask(() => { remote().receive(data); done(); });
+        queueMicrotask(() => {
+          remote().receive(data);
+          if (owner && hold) release = done;
+          else done();
+        });
       },
     });
     function connect(here: Node, there: Node, remote: () => Session, dial = false) {
       here.routes.set(there.identity.id, there.identity.id);
-      return new Session(port(remote), {
+      return new Session(port(remote, !dial), {
         ...here.carrier, identity: here.identity, pins: () => [there.identity], scopes: 8191n, receiveScopes: 8191n,
         async handle(frame, abort, session) {
           if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
@@ -106,7 +114,15 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     const b: Session = connect(right, left, () => a);
     const a: Session = connect(left, right, () => b, true);
     await tick();
-    return { client: a, server: b };
+    return {
+      client: a, server: b,
+      block() { hold = true; },
+      unblock() {
+        hold = false;
+        expect(release).toBeDefined();
+        release!();
+      },
+    };
   }
   const viewer = node(viewerId);
   const owner = node("owner");
@@ -122,7 +138,7 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     await link(viewer, other);
     return other.app;
   }
-  return { app: viewer.app, unrelated, owner, gateway, inbound: last.server, first, capture, historySearch, methods, turnActive, turnQueue,
+  return { app: viewer.app, unrelated, owner, gateway, inbound: last.server, last, first, capture, historySearch, methods, turnActive, turnQueue,
     bytes: () => bytes, turns };
 }
 
@@ -309,8 +325,34 @@ it.each([false, true])("retains only the authenticated device namespace (routed 
   expect(methods).not.toContain("federation.envelope");
 });
 
+function singleGatewayDirectory(owner: Awaited<ReturnType<typeof network>>["owner"]) {
+  const gateway = { peerId: "gateway", capabilities: ["gateway_relay"] };
+  const runtime = Object.assign(new DesktopFederationRuntime(), {
+    application: owner.app, localInstanceId: "owner", gatewayInstanceId: "gateway",
+    remotePeerRoutes: owner.routes,
+    router: {
+      getConnection: (id: string) => id === "gateway" ? gateway : undefined,
+      listConnections: () => [gateway],
+    },
+    safeListStoredPeersMap: () => new Map(),
+    scheduleOutpostModelProxyReconcileIfConfigured() {},
+    publishPeerStatus() {}, disconnectRelayedPeer() {},
+  }) as unknown as { applyPeerDirectory(envelope: FederationProtocolEnvelope, source: string): boolean };
+  return (present: boolean, capabilities: FederationCapability[] = ["thread_navigation", "thread_detail", "federated_search"]) => {
+    const peers = present ? [{ id: "viewer", label: "Viewer", status: "connected", capabilities }] : [];
+    const [params] = replacementPages(peers);
+    runtime.applyPeerDirectory({
+      id: "directory", kind: "notification", method: "federation.peerDirectoryPage", params,
+      sourceInstanceId: "gateway", targetInstanceId: "owner", protocolVersion: FEDERATION_PROTOCOL_VERSION, createdAt: Date.now(),
+    }, "gateway");
+    expect(owner.routes.get("viewer")).toBe(present ? "gateway" : undefined);
+  };
+}
+
 it("retires a viewer's gap cursors when its reverse path is withdrawn and restored", async () => {
   const { app, owner, turns, methods } = await network(true);
+  const advertise = singleGatewayDirectory(owner);
+  advertise(true);
   turns[1].items = historySegments(Array.from({ length: 514 }, (_, i) => ({
     role: "assistant", origin: "owner", content: "go", itemId: String(i), offset: 0,
   })));
@@ -319,11 +361,94 @@ it("retires a viewer's gap cursors when its reverse path is withdrawn and restor
   if (!page.ok || !page.value.gapCursor) throw new Error("Missing history gap");
   const request = { thread, limit: 1, gapCursor: page.value.gapCursor };
   expect(await history.read(request, 3000, signal)).toMatchObject({ ok: true });
-  owner.routes.delete("viewer");
-  owner.app.refreshNative();
-  owner.routes.set("viewer", "gateway");
+  advertise(false);
+  advertise(true);
   expect(await history.read(request, 3000, signal)).toMatchObject({ error: { code: E.ERR_CURSOR_EXPIRED } });
   expect(methods).not.toContain("federation.envelope");
+});
+
+it("rechecks idle searches once per route or capability change even without a broadcast recipient", async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const { app, owner } = await network(true, async function* (_, abort) {
+    started.resolve(abort);
+    await new Promise<void>(resolve => abort.addEventListener("abort", () => resolve(), { once: true }));
+    abort.throwIfAborted();
+    yield hit;
+  });
+  const advertise = singleGatewayDirectory(owner);
+  advertise(true);
+  const refresh = vi.spyOn(owner.app, "refreshNative");
+  const pending = app.history("owner")!.callStream(query, 3000, signal, vi.fn());
+  const producer = await started.promise;
+  advertise(true);
+  expect(refresh).not.toHaveBeenCalled();
+  advertise(true, ["thread_navigation", "thread_detail"]);
+  expect(refresh).toHaveBeenCalledOnce();
+  advertise(false);
+  expect(refresh).toHaveBeenCalledTimes(2);
+  expect(producer.aborted).toBe(true);
+  advertise(true);
+  expect(await pending).toMatchObject(denied);
+});
+
+it.each(["history", "domain"])("withdraws a queued %s terminal reply behind an unrelated write", async kind => {
+  const { app, owner, gateway, last, capture, turnActive } = await network(true);
+  last.block();
+  // Deliver the first result, but hold its transport completion. Later
+  // responses are still cancellable in the owner mux.
+  const direct = gateway!.app.domain("owner")!;
+  expect(await direct.read(active, 3000, signal)).toMatchObject({ ok: true });
+  const pending = kind === "history" ? app.history("owner")!.read({ thread, limit: 1 }, 3000, signal)
+    : app.domain("owner")!.read(active, 3000, signal);
+  await tick();
+  expect(capture.mock.calls.length + turnActive.mock.calls.length).toBe(2);
+  owner.routes.delete("viewer");
+  owner.app.refreshNative();
+  last.unblock();
+  expect(await pending).toMatchObject(denied);
+  expect(await direct.read(active, 3000, signal)).toMatchObject({ ok: true });
+});
+
+it("removes reply guards after both a successful write and cancellation in the mux", async () => {
+  const { app, owner, gateway, last, turnActive } = await network(true);
+  const retire = vi.spyOn(last.server, "abortReply");
+  const domain = app.domain("owner")!;
+  expect(await domain.read(active, 3000, signal)).toMatchObject({ ok: true });
+  await tick();
+  last.block();
+  expect(await gateway!.app.domain("owner")!.read(active, 3000, signal)).toMatchObject({ ok: true });
+  const cancel = new AbortController();
+  const pending = domain.read(active, 3000, cancel.signal);
+  await tick();
+  expect(turnActive).toHaveBeenCalledTimes(3);
+  cancel.abort();
+  expect(await pending).toMatchObject({ error: { code: E.ERR_CANCELLED } });
+  await tick();
+  owner.routes.delete("viewer");
+  owner.app.refreshNative();
+  expect(retire).not.toHaveBeenCalled();
+  last.unblock();
+});
+
+it("releases the queued reply guard once when closing the owner also cancels the write", async () => {
+  const { app, gateway, last, capture } = await network(true);
+  last.block();
+  expect(await gateway!.app.domain("owner")!.read(active, 3000, signal)).toMatchObject({ ok: true });
+  const released = vi.fn();
+  const track = last.server.trackReply.bind(last.server);
+  vi.spyOn(last.server, "trackReply").mockImplementation((id, release) => track(id, () => {
+    released();
+    release();
+  }));
+  const pending = app.history("owner")!.read({ thread, limit: 1 }, 3000, signal);
+  await tick();
+  expect(capture).toHaveBeenCalledOnce();
+  expect(released).not.toHaveBeenCalled();
+  last.server.close();
+  last.client.close();
+  last.unblock();
+  await pending;
+  expect(released).toHaveBeenCalledOnce();
 });
 
 it.each([false, true])("preserves a retryable disconnect after dispatch acceptance (routed %s)", async routed => {
