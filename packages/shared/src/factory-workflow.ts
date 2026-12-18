@@ -209,12 +209,30 @@ export interface FactoryWorkflowCompletedStep {
   verification?: FactoryVerificationEvidence;
   badge?: string;
   at: number;
+  turnId?: string;
+  reviewId?: string;
+  model?: string;
+  fallback?: string;
+  spendUsd?: number;
+  detail?: string;
 }
 
 export interface FactoryWorkflowRunningStep {
   stepId: string;
   startedAt: number;
   turnId?: string;
+  /** Only the claiming owner adapter can reconcile this effect, even on restart. */
+  claim?: {
+    claimId: string;
+    projectKey: string;
+    worktreePath: string;
+    branch: string;
+    baseBranch: string;
+    headOid: string;
+    baseOid: string;
+    policyKey: string;
+    approved?: boolean;
+  };
 }
 
 export interface FactoryWorkflowResumedGate {
@@ -435,6 +453,8 @@ export interface FactoryAdvanceLocalStepRequestPayload {
   backend: AppServerBackendKind;
   threadId: string;
   stepId: string;
+  /** One local operator decision, bound to the displayed publication evidence. */
+  approval?: { headOid: string; baseOid: string; policyKey: string };
   override?: FactoryAdvanceLocalStepOverrideKind;
   commitMessage?: string;
   branchName?: string;
