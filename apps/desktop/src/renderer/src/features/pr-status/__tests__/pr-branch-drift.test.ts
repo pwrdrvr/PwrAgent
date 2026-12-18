@@ -6,6 +6,7 @@ import {
   prBranchBehindLabel,
   readPrBranchDrift,
 } from "../pr-branch-drift";
+import { resolveThreadPrBranchDrifts } from "../thread-pr-branch-drift";
 
 function pr(number: number, overrides: Partial<PrSummary> = {}): PrSummary {
   return {
@@ -25,6 +26,21 @@ function pr(number: number, overrides: Partial<PrSummary> = {}): PrSummary {
 const anyRepository = () => true;
 
 describe("findBranchDriftPr", () => {
+  it("accepts an independently measured PR head after the thread changes branch", () => {
+    const attached = pr(5605, {
+      headRefName: "feat/managed-local-embeddings",
+      baseRefName: "main",
+      baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    });
+    expect(findBranchDriftPr({
+      prs: [attached],
+      branch: "feat/embedding-providers",
+      baseBranch: "main",
+      isThreadRepository: anyRepository,
+      measuredPrHeads: ["b".repeat(40)],
+    })).toBe(attached);
+  });
+
   it("finds the open PR whose head is the thread's branch", () => {
     const other = pr(1);
     const onBranch = pr(2, { headRefName: "feat/drift" });
@@ -78,6 +94,84 @@ describe("findBranchDriftPr", () => {
     // An unknown side cannot disagree.
     expect(find(undefined, [intoRelease])).toBe(intoRelease);
     expect(find("main", [pr(9, { headRefName: "feat/drift" })])?.number).toBe(9);
+  });
+});
+
+describe("resolveThreadPrBranchDrifts", () => {
+  it("resolves attachments beyond the compact thread PR preview", () => {
+    const preview = pr(1, { baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40) });
+    const later = pr(2, { baseRefName: "main", baseSha: "a".repeat(40), headSha: "c".repeat(40) });
+    const thread = {
+      id: "thread-1", source: "codex" as const, title: "Work", titleSource: "explicit" as const,
+      linkedDirectories: [], inbox: { inInbox: false }, prs: [preview],
+      gitWorkingState: {
+        dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+        prBaseDrifts: [
+          { baseSha: "a".repeat(40), headSha: "b".repeat(40), behind: 2, ahead: 1 },
+          { baseSha: "a".repeat(40), headSha: "c".repeat(40), behind: 7, ahead: 1 },
+        ],
+      },
+    };
+    expect(resolveThreadPrBranchDrifts(thread).has("github.com/acme/orbit#2")).toBe(false);
+    expect(resolveThreadPrBranchDrifts(thread, [preview, later]).get("github.com/acme/orbit#2")?.behind).toBe(7);
+  });
+
+  it("shows #5605 behind main even when the thread has moved to another branch", () => {
+    const attached = pr(5605, {
+      headRefName: "feat/managed-local-embeddings",
+      baseRefName: "main",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+    });
+    const drifts = resolveThreadPrBranchDrifts({
+      id: "thread-1",
+      source: "codex",
+      title: "Embedding providers",
+      titleSource: "explicit",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+      gitBranch: "feat/embedding-providers",
+      prs: [attached],
+      gitWorkingState: {
+        dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+        baseBranch: "main", baseBehindCommitCount: 3, baseAheadCommitCount: 6,
+        prBaseDrifts: [{ baseSha: "a".repeat(40), headSha: "b".repeat(40), behind: 22, ahead: 8 }],
+      },
+    });
+    expect(drifts.get("github.com/acme/orbit#5605")).toMatchObject({
+      baseBranch: "main", behind: 22, ahead: 8,
+    });
+  });
+
+  it("uses each PR's observed commit pair after branch switches and status updates", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 100 }),
+      fc.integer({ min: 0, max: 100 }),
+      fc.boolean(),
+      (behind, ahead, stale) => {
+        const attached = pr(5605, {
+          headRefName: "feat/managed-local-embeddings", baseRefName: "main",
+          baseSha: "a".repeat(40), headSha: "b".repeat(40),
+        });
+        const unrelated = pr(5606, {
+          headRefName: "feat/other", baseRefName: "release",
+          baseSha: "c".repeat(40), headSha: "d".repeat(40),
+        });
+        const drifts = resolveThreadPrBranchDrifts({
+          id: "thread-1", source: "codex", title: "Embedding providers", titleSource: "explicit",
+          linkedDirectories: [], inbox: { inInbox: false }, gitBranch: "feat/embedding-providers",
+          prs: [attached, unrelated],
+          gitWorkingState: {
+            dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+            prBaseDrifts: [{ baseSha: "a".repeat(40), headSha: stale ? "e".repeat(40) : "b".repeat(40),
+              behind, ahead }],
+          },
+        });
+        expect(drifts.get("github.com/acme/orbit#5605")?.behind).toBe(stale ? undefined : behind);
+        expect(drifts.get("github.com/acme/orbit#5605")?.ahead).toBe(stale ? undefined : ahead);
+        expect(drifts.has("github.com/acme/orbit#5606")).toBe(false);
+      },
+    ), { numRuns: 5 });
   });
 });
 

@@ -17265,7 +17265,7 @@ describe("app server ipc", () => {
       prRepositoryAliases: { learn: (requestedUrl: string | undefined, returned: Pick<PrSummary, "url"> | undefined) => boolean };
       getWorktreePrHints: (worktreePath: string) => {
         acceptedPushedCommitShas: string[];
-        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; repositoryKey: string }>;
+        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; headSha?: string; repositoryKey: string }>;
       };
     };
 
@@ -17287,6 +17287,7 @@ describe("app server ipc", () => {
       expect(hints.openPrBaseHints).toEqual([{
         headRefName: "ci/memory-budget-gate",
         baseRefName: "main",
+        headSha: attachedHeadSha,
         repositoryKey: "github.com/tobi/disktree",
       }]);
 

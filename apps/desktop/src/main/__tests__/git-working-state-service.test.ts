@@ -8,6 +8,7 @@ import {
   GitWorkingStateService,
   probeWorktreeWorkingState,
 } from "../app-server/git-working-state-service";
+import { openPrBaseHints } from "../../shared/pull-request-publication";
 import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 
 const execFileAsync = promisify(execFile);
@@ -73,6 +74,130 @@ function respondWorkingState(args: string[]): string | undefined {
 }
 
 describe("probeWorktreeWorkingState", () => {
+  it("compares a PR branch after the checkout switches to a different branch", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      await git(root, "commit", "--allow-empty", "-m", "common");
+      await git(root, "checkout", "-b", "feat/managed-local-embeddings");
+      await git(root, "commit", "--allow-empty", "-m", "PR one");
+      await git(root, "commit", "--allow-empty", "-m", "PR two");
+      const headSha = (await git(root, "rev-parse", "HEAD")).trim();
+      await git(root, "checkout", "main");
+      for (let index = 0; index < 3; index++) {
+        await git(root, "commit", "--allow-empty", "-m", `main ${index}`);
+      }
+      const baseSha = (await git(root, "rev-parse", "HEAD")).trim();
+      await git(root, "checkout", "-b", "feat/embedding-providers");
+      await git(root, "commit", "--allow-empty", "-m", "new work");
+      const state = await probeWorktreeWorkingState(root, {
+        openPrBaseHints: openPrBaseHints([{
+          provider: "github.com", org: "acme", repo: "orbit", number: 5605,
+          url: "https://github.com/acme/orbit/pull/5605", state: "pending", lifecycleState: "open",
+          headRefName: "feat/managed-local-embeddings", baseRefName: "main", baseSha, headSha,
+        }]),
+      });
+      expect(state?.prBaseDrifts).toEqual([{ baseSha, headSha, behind: 3, ahead: 2 }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("compares an attached PR's own head with its provider base and shares the Git work", async () => {
+    const baseSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+    const { runGit, calls } = fakeGit((args) => {
+      if (args.includes("--left-right") && args.includes(`${baseSha}...${headSha}`)) return "22\t8\n";
+      return respondWorkingState(args);
+    });
+    const service = new GitWorkingStateService({ runGit });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/managed-local-embeddings",
+      baseRefName: "main", baseSha, headSha,
+    }];
+    const [first, second] = await Promise.all([
+      service.readWorkingState("/repo/first", { openPrBaseHints }),
+      service.readWorkingState("/repo/second", { openPrBaseHints }),
+    ]);
+    expect(first?.prBaseDrifts).toEqual([{ baseSha, headSha, behind: 22, ahead: 8 }]);
+    expect(second?.prBaseDrifts).toEqual(first?.prBaseDrifts);
+    expect(calls.filter((call) => call.args.includes("--left-right"))).toHaveLength(1);
+  });
+
+  it.each([1, 2, 4])("starts one comparison per distinct PR pair across worktrees (%i PRs)", async (count) => {
+    const { runGit, calls } = fakeGit((args) => {
+      if (args.includes("--left-right")) return "22\t8\n";
+      return respondWorkingState(args);
+    });
+    const service = new GitWorkingStateService({ runGit });
+    const openPrBaseHints = Array.from({ length: count }, (_, index) => ({
+      repositoryKey: "github.com/acme/orbit", headRefName: `feat/change-${index}`,
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: (index + 1).toString(16).repeat(40),
+    }));
+    await Promise.all(["/repo/one", "/repo/two", "/repo/three", "/repo/four"].map((worktreePath) =>
+      service.readWorkingState(worktreePath, { openPrBaseHints })));
+    expect(calls.filter((call) => call.args.includes("--left-right"))).toHaveLength(count);
+  });
+
+  it("starts up to four distinct PR comparisons before waiting for any to finish", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    let started = 0;
+    const runGit = async (_cwd: string, args: string[]): Promise<string> => {
+      if (args.includes("--left-right")) {
+        started++;
+        active++;
+        peak = Math.max(peak, active);
+        await gate;
+        active--;
+        return "22\t8\n";
+      }
+      return respondWorkingState(args) ?? "";
+    };
+    const openPrBaseHints = Array.from({ length: 8 }, (_, index) => ({
+      repositoryKey: "github.com/acme/orbit", headRefName: `feat/change-${index}`,
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: (index + 1).toString(16).repeat(40),
+    }));
+    const probe = probeWorktreeWorkingState("/repo/wt", { runGit, openPrBaseHints });
+    try {
+      for (let attempt = 0; attempt < 20 && started < 4; attempt++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(started).toBe(4);
+      expect(peak).toBe(4);
+    } finally {
+      release();
+      await probe;
+    }
+    expect(started).toBe(8);
+  });
+
+  it("caches a missing PR commit briefly and retries after Git invalidation", async () => {
+    let comparisons = 0;
+    const runGit = async (_cwd: string, args: string[]): Promise<string> => {
+      if (args.includes("--left-right")) {
+        comparisons++;
+        throw new Error("object unavailable");
+      }
+      return respondWorkingState(args) ?? "";
+    };
+    const service = new GitWorkingStateService({ runGit, cacheTtlMs: 0 });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/change",
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    }];
+    await service.readWorkingState("/repo/wt", { openPrBaseHints });
+    await service.readWorkingState("/repo/wt", { openPrBaseHints });
+    expect(comparisons).toBe(1);
+    service.invalidate("/repo/wt");
+    await service.readWorkingState("/repo/wt", { openPrBaseHints });
+    expect(comparisons).toBe(2);
+  });
+
   it("parses dirty, untracked, and unpushed counts and passes --no-optional-locks", async () => {
     const { runGit, calls } = fakeGit(respondWorkingState);
 

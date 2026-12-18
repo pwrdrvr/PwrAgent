@@ -3,7 +3,7 @@ import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-statu
 import { StackNavigationContext, StackNode } from "../stacks/StackBody";
 import { stackHoldLabel, stackRepository } from "../stacks/stack-pr-data";
 import { describeMergeQueueRemoval, mergeQueueNoun } from "@pwragent/shared/pr-merge-queue";
-import { type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { BranchIcon } from "../../icons";
 import { DiffStat } from "../../lib/DiffStat";
 import { formatRunningDurationMs } from "../../lib/format-duration";
@@ -13,6 +13,7 @@ import { readPrBranchDrift, type PrBranchDrift } from "./pr-branch-drift";
 import { describeHandsOffMatch } from "@pwragent/shared/project-forge-automation";
 import { useForgeAutomationOpener, useThreadPrHandsOffMatch } from "../forge-automation/thread-hands-off";
 import { splitPrBranch } from "./pr-branch-split";
+import { resolveThreadPrBranchDrifts } from "./thread-pr-branch-drift";
 import {
   prPhaseLabel,
   prStatusLabel,
@@ -78,7 +79,9 @@ export function PrStatusCardBody(props: PrStatusCardBodyProps) {
   const changes = readPrChanges(pr);
   const timeline = readPrTimeline(pr, now);
   const branch = splitPrBranch(pr.headRefName);
-  const drift = readBranchDriftRows(props.branchDrift);
+  const drift = readBranchDriftRows(
+    resolveThreadPrBranchDrifts(props.stackThread).get(buildPullRequestStatusKey(pr)) ?? props.branchDrift,
+  );
   // The thread's project, not main's election, decides a hands-off PR.
   const handsOffMatch = useThreadPrHandsOffMatch(props.stackThread, pr);
   const handsOff = handsOffMatch ? describeHandsOffMatch(handsOffMatch) : undefined;

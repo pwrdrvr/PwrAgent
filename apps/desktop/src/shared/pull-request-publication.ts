@@ -7,6 +7,8 @@ import {
 export type OpenPrBaseHint = {
   headRefName: string;
   baseRefName: string;
+  baseSha?: string;
+  headSha?: string;
   /** Canonical lowercase `host/owner/repo` of the PR's destination repository. */
   repositoryKey: string;
 };
@@ -44,9 +46,17 @@ export function openPrBaseHints(prs: PrSummary[]): OpenPrBaseHint[] {
       continue;
     }
     const repositoryKey = `${provider === "ssh.github.com" ? "github.com" : provider}/${org}/${repo}`;
-    const key = `${repositoryKey}\0${headRefName}\0${baseRefName}`;
+    const baseSha = pr.baseSha?.trim().toLowerCase();
+    const headSha = pr.headSha?.trim().toLowerCase();
+    const key = `${repositoryKey}\0${headRefName}\0${baseRefName}\0${baseSha ?? ""}\0${headSha ?? ""}`;
     if (!byKey.has(key)) {
-      byKey.set(key, { headRefName, baseRefName, repositoryKey });
+      byKey.set(key, {
+        headRefName,
+        baseRefName,
+        repositoryKey,
+        ...(baseSha ? { baseSha } : {}),
+        ...(headSha ? { headSha } : {}),
+      });
     }
   }
   return [...byKey.entries()]

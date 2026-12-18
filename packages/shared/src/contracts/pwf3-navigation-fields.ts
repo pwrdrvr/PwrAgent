@@ -32,6 +32,7 @@ const gitWorkingState = row({
   baseBehindCommitCount: opt(u32), baseAheadCommitCount: opt(u32), baseDiffFiles: opt(u32),
   baseDiffAdditions: opt(u32), baseDiffDeletions: opt(u32), isBehindBase: opt(bool),
   upstreamBranch: opt(id), upstreamBehindCommitCount: opt(u32),
+  prBaseDrifts: opt(array(row({ baseSha: id, headSha: id, behind: u32, ahead: u32 }), 64)),
 });
 const homeProject = row({
   directoryKey: path, forgeAutomation: opt(row({
