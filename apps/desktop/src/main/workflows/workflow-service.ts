@@ -649,7 +649,12 @@ export class WorkflowService {
           const allowed = () => node.authority !== "factory" || this.factoryAllowed(actor);
           workflowCheck(allowed(), "Factory authority");
           const answer = await this.host.workflowApproval(actor, node.message, signal);
-          if (answer === "approved") workflowCheck(allowed(), "Factory authority");
+          if (answer === "approved") {
+            // Approvals can outlive the trigger turn and the original owner.
+            await this.authorize(actor);
+            signal.throwIfAborted();
+            workflowCheck(allowed(), "Factory authority");
+          }
           return answer;
         }
         return this.wait(actor, node, signal);

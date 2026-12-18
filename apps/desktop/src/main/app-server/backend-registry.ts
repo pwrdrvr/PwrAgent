@@ -3761,7 +3761,7 @@ export class DesktopBackendRegistry {
         serverName: "PwrAgent Workflow", mode: "form", requestedSchema: { type: "object", properties: {} },
         message, _meta: null,
       },
-    }, signal);
+    }, signal, "workflow");
     const action = readRecord(response)?.action;
     if (action !== "accept" && action !== "decline") throw new Error("Approval unavailable");
     return action === "accept" ? "approved" as const : "rejected" as const;
@@ -26118,6 +26118,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
+    lifetime?: "workflow",
   ): Promise<unknown> {
     if (this.isFactoryBuilderCall(backend, request.params)) {
       return request.method === "item/tool/call"
@@ -26138,7 +26139,7 @@ export class DesktopBackendRegistry {
       return await this.observeNativeVoiceToolCall(
         backend,
         request,
-        this.performServerRequest(backend, request, signal),
+        this.performServerRequest(backend, request, signal, lifetime),
       );
     }
     const key = [backend, request.params.threadId, request.params.turnId, callId]
@@ -26228,6 +26229,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
+    lifetime?: "workflow",
   ): Promise<unknown> {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
@@ -26736,6 +26738,9 @@ export class DesktopBackendRegistry {
     let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
+        // Only the owner can opt in. Provider-supplied names, IDs and metadata
+        // cannot exempt a native elicitation from its turn's lifetime.
+        ...(lifetime === "workflow" && !subAgentRoute && !managedReview ? { workflow: true } : {}),
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
         ...(managedReview ? { owner: {
           backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
@@ -26855,7 +26860,7 @@ export class DesktopBackendRegistry {
     // must not scan every pending request.
     for (const key of this.pendingServerRequests.keysOnThread("codex", threadId).reverse()) {
       const pending = this.pendingServerRequests.get(key);
-      if (!pending) continue;
+      if (!pending || pending.workflow) continue;
       const { notification, owner } = pending;
       // A managed review's routed request belongs to that review.
       if (owner && !pending.subAgent) continue;
