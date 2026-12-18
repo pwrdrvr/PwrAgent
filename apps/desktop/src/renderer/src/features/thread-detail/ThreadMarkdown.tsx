@@ -74,6 +74,7 @@ import {
 } from "../../lib/pull-request-links";
 import { expandTildePath, getHomeDir, tildifyPath } from "../../lib/tildify-path";
 import { useModalDialog } from "../../lib/useModalDialog";
+import { SaveMarkdownCopy } from "./SaveMarkdownCopy";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { SkillChip } from "../composer/SkillChip";
 import {
@@ -167,6 +168,8 @@ type ThreadMarkdownProps = {
     | "readConfigBootstrap"
     | "readHtmlPreviewAssets"
     | "readMarkdownFile"
+    | "saveMarkdownCopy"
+    | "revealSavedMarkdownCopy"
     | "resolveTranscriptFiles"
     | "revealPath"
   >;
@@ -428,6 +431,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
     directoryPaths,
     isRemote,
     inlineFiles,
+    previewReasons,
     editorApplication,
     openLocalFileInEditor,
     openFileLinkContextMenu,
@@ -435,6 +439,8 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
   } = useContext(MarkdownRenderContext)!;
   // Start with the full visible snippet in both states so voice control can
   // address the button by the text on screen.
+  const reason = previewReasons.size && isFilePreviewPath(splitFileLineSuffix(props.text).path) ? previewReasons.get(props.text) : undefined;
+  const description = reason ? `Preview unavailable · ${reason}` : undefined;
   const inlineCopyButton = (
     <TranscriptCopyButton
       as="span"
@@ -444,7 +450,11 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
       dir="ltr"
       label={`${props.text}, copy inline code`}
       text={props.text}
-      tooltip={{ label: "Copy inline code", copiedLabel: "Copied to clipboard" }}
+      description={description}
+      onContextMenu={description ? (event) => openFileLinkContextMenu(
+        event, { path: props.text, label: props.text }, false, description,
+      ) : undefined}
+      tooltip={{ label: description ? `Copy inline code\n${description}` : "Copy inline code", copiedLabel: "Copied to clipboard" }}
     >
       <code className="transcript-message__code" dir="ltr">{props.children}</code>
     </TranscriptCopyButton>
@@ -558,6 +568,7 @@ type MarkdownRenderState = {
   skillsByToken: Map<string, AppServerSkillSummary & { path: string }>;
   sharedSkillNames: ReturnType<typeof findSharedSkillNames>;
   inlineFiles: Map<string, ResolvedTranscriptFile>;
+  previewReasons: Map<string, string>;
   relativeLinkBase?: string;
   viewLocalFile: (target: MarkdownViewerTarget) => void;
   viewTable: (target: TableDocumentTarget) => void;
@@ -567,6 +578,7 @@ type MarkdownRenderState = {
     event: MouseEvent<HTMLElement>,
     target: MarkdownViewerTarget,
     canPreview: boolean,
+    unavailable?: string,
   ) => void;
   openSkillMarkdownInEditor: (skill: SkillActionTarget) => void;
   viewSkillMarkdown: (skill: SkillActionTarget) => void;
@@ -1391,7 +1403,12 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
   const [fileLinkMenuState, setFileLinkMenuState] =
     useState<{ menu?: FileLinkMenuRequest; mounted: boolean }>({ mounted: false });
   const modalReturnFocusRef = useRef<HTMLElement | null>(null);
-  const { files: inlineFiles, register: registerInlineFile } = useTranscriptFiles(props.desktopApi, props.fileViewerContext);
+  const {
+    files: inlineFiles,
+    reasons: previewReasons,
+    register: registerInlineFile,
+    retry: retryInlineFile,
+  } = useTranscriptFiles(props.desktopApi, props.fileViewerContext);
   const editorApplication = useMemo(
     () =>
       props.applications?.editors.find(
@@ -1551,6 +1568,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
       event: MouseEvent<HTMLElement>,
       target: MarkdownViewerTarget,
       canPreview: boolean,
+      unavailable?: string,
     ): void => {
       event.preventDefault();
       event.stopPropagation();
@@ -1560,6 +1578,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
         menu: {
           target,
           canPreview,
+          unavailable,
           x: event.clientX,
           y: event.clientY,
           trigger,
@@ -1652,6 +1671,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     skillsByToken,
     sharedSkillNames,
     inlineFiles,
+    previewReasons,
     relativeLinkBase: props.relativeLinkBase,
     viewLocalFile,
     viewTable: setTableViewerTarget,
@@ -1674,6 +1694,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     skillsByToken,
     sharedSkillNames,
     inlineFiles,
+    previewReasons,
     props.relativeLinkBase,
     viewLocalFile,
     openLocalFileInEditor,
@@ -1756,6 +1777,8 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           desktopApi={props.desktopApi}
           editorApplication={editorApplication}
           menu={fileLinkMenuState.menu}
+          onRetry={retryInlineFile}
+          context={props.fileViewerContext}
           onClose={closeFileLinkMenu}
           onOpenInEditor={openLocalFileInEditor}
           onPreview={previewFileFromMenu}
@@ -1781,6 +1804,8 @@ function MarkdownDocumentModal(props: {
     | "readConfigBootstrap"
     | "readHtmlPreviewAssets"
     | "readMarkdownFile"
+    | "saveMarkdownCopy"
+    | "revealSavedMarkdownCopy"
     | "revealPath"
   >;
   directoryPaths?: readonly string[];
@@ -1839,6 +1864,17 @@ function MarkdownDocumentModal(props: {
                   content={loadState.content}
                   desktopApi={props.desktopApi}
                   kind={previewKind}
+                />
+              ) : null}
+              {loadState.status === "loaded" && previewKind === "markdown" && props.target.path && props.desktopApi?.saveMarkdownCopy ? (
+                <SaveMarkdownCopy
+                  key={props.target.path}
+                  surface="modal"
+                  path={props.target.path}
+                  content={loadState.content}
+                  save={props.desktopApi.saveMarkdownCopy}
+                  reveal={props.desktopApi.revealSavedMarkdownCopy}
+                  platform={props.desktopApi.platform}
                 />
               ) : null}
               {props.editorApplication ? (

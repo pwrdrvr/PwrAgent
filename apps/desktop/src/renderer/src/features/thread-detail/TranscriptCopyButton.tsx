@@ -16,6 +16,8 @@ type TranscriptCopyButtonProps = {
   label: string;
   // Accepts a lazy getter so large command outputs only strip/sanitize on click.
   text: string | (() => string);
+  description?: string;
+  onContextMenu?: React.MouseEventHandler<HTMLElement>;
   tooltip?: { label: string; copiedLabel: string };
 };
 
@@ -125,6 +127,8 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         data-tooltip={tooltip}
         dir={props.dir}
         aria-label={label}
+        aria-description={props.description}
+        onContextMenu={props.onContextMenu}
         title={title}
         onPointerDown={handlePointerDown}
         onPointerUp={clearPointerDown}

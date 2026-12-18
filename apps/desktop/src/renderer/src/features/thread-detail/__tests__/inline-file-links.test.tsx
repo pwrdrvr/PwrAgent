@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { transcriptFileReference } from "@pwragent/shared/transcript-file-reference";
@@ -11,6 +11,7 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
+import { useTranscriptFiles } from "../useTranscriptFiles";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 
 vi.mock("@pwragent/shared/transcript-file-reference", async (importOriginal) => {
@@ -503,6 +504,116 @@ describe("inline file links", () => {
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path });
     expect(readMarkdownFile).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps retry available after rejection and an unrelated successful batch", async () => {
+    vi.useFakeTimers();
+    const reference = "REPORT.md";
+    const file = { reference, path: "/owner/REPORT.md", previewable: true };
+    const resolveTranscriptFiles = vi.fn<NonNullable<DesktopApi["resolveTranscriptFiles"]>>()
+      .mockResolvedValueOnce({ files: [], unavailable: { reason: "offline" } })
+      .mockRejectedValueOnce(new Error("Disconnected"))
+      .mockResolvedValueOnce({ files: [] })
+      .mockResolvedValueOnce({ files: [file] });
+    const { result, unmount } = renderHook(() => useTranscriptFiles({ resolveTranscriptFiles }, {
+      ...context, federationTarget: { scope: "remote", instanceId: "owner" },
+    }));
+    async function flush() {
+      await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+    }
+    try {
+      result.current.register(reference);
+      await flush();
+      expect(result.current.reasons.has(reference)).toBe(true);
+      result.current.retry(reference);
+      await flush();
+      result.current.register("other.md");
+      await flush();
+      expect(result.current.reasons.has(reference)).toBe(true);
+      result.current.retry(reference);
+      await flush();
+      expect(result.current.files.get(reference)).toEqual(file);
+      expect(result.current.reasons.has(reference)).toBe(false);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("explains disabled file pull without treating an unverified name as a file", async () => {
+    const federationTarget = { scope: "remote" as const, instanceId: "owner" };
+    const resolveTranscriptFiles = vi.fn(async (): Promise<ResolveTranscriptFilesResponse> => ({
+      files: [], unavailable: { reason: "disabled" as const, owner: "Linux / docker" },
+    }));
+    const readMarkdownFile = vi.fn();
+    const copyText = vi.fn(async () => undefined);
+    render(<ThreadMarkdown fileViewerContext={{ ...context, federationTarget }}
+      desktopApi={{ resolveTranscriptFiles, readMarkdownFile, copyText }} text="Read `REPORT.md`." />);
+    const button = screen.getByRole("button", { name: "REPORT.md, copy inline code" });
+    await waitFor(() => expect(button).toHaveAttribute("aria-description", expect.stringContaining("Linux / docker")));
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.contextMenu(button);
+    const menu = await screen.findByRole("menu");
+    expect(menu).toHaveTextContent("Allow file pull");
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Copy path", "Try again"]);
+    resolveTranscriptFiles.mockResolvedValueOnce({
+      files: [{ reference: "REPORT.md", path: "/remote/REPORT.md", previewable: true }],
+    });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Try again" }));
+    expect(await screen.findByRole("link", { name: "REPORT.md" })).toBeInTheDocument();
+    expect(readMarkdownFile).not.toHaveBeenCalled();
+  });
+
+  it("dismisses a pending remote Save As without opening the picker after the owner responds", async () => {
+    const federationTarget = { scope: "remote" as const, instanceId: "owner" };
+    const path = "/remote/notes.md";
+    const resolveTranscriptFiles = async () => ({ files: [{ reference: "notes.md", path, previewable: true }] });
+    let finish!: (result: { path: string; content: string }) => void;
+    const readMarkdownFile = () => new Promise<{ path: string; content: string }>((resolve) => { finish = resolve; });
+    const saveMarkdownCopy = vi.fn();
+    render(<ThreadMarkdown fileViewerContext={{ ...context, federationTarget }}
+      desktopApi={{ resolveTranscriptFiles, readMarkdownFile, saveMarkdownCopy }} text="Read `notes.md`." />);
+    fireEvent.contextMenu(await screen.findByRole("link", { name: "notes.md" }));
+    const save = await screen.findByRole("menuitem", { name: "Save As…" });
+    fireEvent.click(save);
+    fireEvent.keyDown(save, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    await act(async () => { finish({ path, content: "# Notes" }); });
+    expect(saveMarkdownCopy).not.toHaveBeenCalled();
+  });
+
+  it("checks owner access for direct Save As and saves the loaded source without another pull", async () => {
+    const federationTarget = { scope: "remote" as const, instanceId: "owner" };
+    const path = "/remote/notes.md";
+    const content = "# Remote notes\r\n";
+    const resolveTranscriptFiles = async () => ({ files: [{ reference: "notes.md", path, previewable: true }] });
+    const readMarkdownFile = vi.fn(async (): Promise<{ path: string; content?: string; error?: string }> => ({ path, content }))
+      .mockResolvedValueOnce({ path, error: "Access revoked" });
+    const saveMarkdownCopy = vi.fn<NonNullable<DesktopApi["saveMarkdownCopy"]>>().mockResolvedValue(false);
+    const revealSavedMarkdownCopy = vi.fn(async () => true);
+    render(<ThreadMarkdown fileViewerContext={{ ...context, federationTarget }}
+      desktopApi={{ resolveTranscriptFiles, readMarkdownFile, saveMarkdownCopy, revealSavedMarkdownCopy, platform: "win32" }}
+      text="Read `notes.md`." />);
+    const link = await screen.findByRole("link", { name: "notes.md" });
+    fireEvent.contextMenu(link);
+    const save = await screen.findByRole("menuitem", { name: "Save As…" });
+    fireEvent.click(save);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Access revoked");
+    expect(saveMarkdownCopy).not.toHaveBeenCalled();
+    expect(readMarkdownFile).toHaveBeenCalledWith({ path, thread: context.thread, federationTarget });
+    fireEvent.click(save);
+    await waitFor(() => expect(saveMarkdownCopy).toHaveBeenCalledWith({ name: "notes.md", content }));
+    fireEvent.click(link);
+    expect(screen.queryByRole("status")).toBeNull();
+    saveMarkdownCopy.mockResolvedValueOnce({ id: "local-copy", name: "my-notes.md" });
+    const headerSave = await screen.findByRole("button", { name: "Save As…: notes.md" });
+    await act(async () => { fireEvent.click(headerSave); });
+    expect(screen.getByRole("status")).toHaveTextContent("Saved my-notes.md");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Reveal in File Explorer" })); });
+    expect(revealSavedMarkdownCopy).toHaveBeenCalledWith("local-copy");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(saveMarkdownCopy).toHaveBeenCalledTimes(2);
+    expect(readMarkdownFile).toHaveBeenCalledTimes(3);
   });
 
   it("sends stat, preview and editor requests to the remote owner", async () => {

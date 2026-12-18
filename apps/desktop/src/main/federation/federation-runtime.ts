@@ -4750,13 +4750,22 @@ export class DesktopFederationRuntime {
 
   async resolveTranscriptFiles(target: FederationRemoteTarget, request: ResolveTranscriptFilesRequest) {
     const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
-    if (!peer?.capabilities.includes("file_pull") || peer.receiverPermissions?.filePull !== true) {
-      throw new Error("File pull is unavailable on the owning machine.");
+    const blocked = (reason: NonNullable<ResolveTranscriptFilesResponse["unavailable"]>["reason"]): ResolveTranscriptFilesResponse =>
+      ({ files: [], unavailable: { reason, owner: peer?.label } });
+    if (!peer || peer.status === "revoked") return blocked("unavailable");
+    if (!peer.capabilities.includes("file_pull")) return blocked("unsupported");
+    if (peer.receiverPermissions?.filePull !== true) {
+      return blocked(peer.receiverPermissions?.filePull === false ? "disabled" : "unavailable");
     }
-    return await this.rpcFor(target).request<ResolveTranscriptFilesResponse>({
-      method: FILE_RESOLVE_TRANSCRIPT_METHOD,
-      params: { references: request.references, thread: request.thread },
-    });
+    try {
+      const { files } = await this.rpcFor(target).request<ResolveTranscriptFilesResponse>({
+        method: FILE_RESOLVE_TRANSCRIPT_METHOD,
+        params: { references: request.references, thread: request.thread },
+      });
+      return { files };
+    } catch {
+      return blocked(peer.status === "connected" ? "unavailable" : "offline");
+    }
   }
 
   async pullMarkdownFile(target: FederationRemoteTarget, request: ReadMarkdownFileRequest) {
