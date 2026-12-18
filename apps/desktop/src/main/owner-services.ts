@@ -473,9 +473,7 @@ function createManagedEmbeddingRuntime(settings: ReturnType<typeof initializeDes
   const directory = path.join(resolveActiveProfileDir(), "models", "managed-embeddings", MANAGED_EMBEDDING_REVISION);
   return createManagedEmbeddingOwner({
     readSelection: () => settings.readModelsConfig().embeddings,
-    enableSelection: async () => {
-      await settings.writeConfigPatchTargeted({ models: { embeddings: { provider: "local", managedLocal: true } } });
-    },
+    enableSelection: (expected) => settings.activateManagedEmbeddings(expected),
     findInstalled: (signal) => readManagedEmbeddingArtifacts(directory, signal),
     install: (signal, progress) => installManagedEmbeddingArtifacts(directory, signal, progress),
     start: startManagedEmbeddingProcess,

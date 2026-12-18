@@ -24,6 +24,7 @@ export function embeddingAgentTool(
         + (fileMode ? " For larger batches, prepare inputsFile with a workspace script and pass a new outputFile. Only metadata returns inline." : "")
       : "Embed explicit text using this owner's OpenAI account. Sends the supplied text to api.openai.com and incurs API charges.",
     deferLoading: true,
+    scriptAvailable: advertisedSpace.locality === "local",
     inputSchema: {
       type: "object",
       properties: {

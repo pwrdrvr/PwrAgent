@@ -3,6 +3,7 @@ import fs from "node:fs";
 import {
   applyDesktopSettingsPatch,
   parseDesktopSettingsToml,
+  type DesktopConfigWriteGuard,
   type DesktopSettingsConfig,
 } from "../desktop-config";
 import type { DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
@@ -111,8 +112,9 @@ export function writeRawConfigPatch(
   configPath: string,
   patch: DesktopSettingsConfigPatch,
   appVersion?: string,
+  guard?: DesktopConfigWriteGuard,
 ): ReturnType<typeof applyDesktopSettingsPatch> {
-  return applyDesktopSettingsPatch(configPath, patch, { appVersion });
+  return applyDesktopSettingsPatch(configPath, patch, { appVersion, guard });
 }
 
 export function requireSavedMessagingSafetyAcknowledgment(configPath: string): void {

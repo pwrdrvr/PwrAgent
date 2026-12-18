@@ -480,6 +480,29 @@ describe("managed local model settings", () => {
     vi.useRealTimers();
   });
 
+  it("recovers from a failed first status read and retains restart controls across a later failure", async () => {
+    vi.useFakeTimers();
+    const setup = owner({ ...IDLE, selected: true });
+    setup.request.mockRejectedValueOnce(new Error("offline"));
+    renderScreen(MANAGED_SAVED, {}, { managedEmbeddings: setup.request });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+    expect(screen.getByRole("button", { name: "Start local model" })).toBeVisible();
+    setup.request.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(screen.getByRole("button", { name: "Start local model" })).toBeVisible();
+    await setup.set({ ...IDLE, selected: true, phase: "ready" });
+    expect(screen.getByText("Ready")).toBeVisible();
+    expect(setup.actions()).toEqual([]);
+  });
+
+  it("does not retry an unsupported owner's null status", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async () => null);
+    renderScreen(undefined, {}, { managedEmbeddings: request });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   it("lists the managed model in the one picker, with its total, beside every other choice", async () => {
     const setup = owner(IDLE);
     renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
@@ -588,7 +611,7 @@ describe("managed local model settings", () => {
     renderScreen(OPENAI_SAVED, {}, { managedEmbeddings: setup.request });
     await chooseManaged();
     expect(screen.getByText("Setup failed")).toBeVisible();
-    expect(screen.getByText(/OpenAI is still in use\. Files that passed their check are kept/)).toBeVisible();
+    expect(screen.getByText(/OpenAI is still in use\. Retrying may download both files again/)).toBeVisible();
     expect(status()).toHaveTextContent("In use · OpenAI");
     const retry = screen.getByRole("button", { name: "Try again" });
     retry.focus();
@@ -604,6 +627,7 @@ describe("managed local model settings", () => {
     renderScreen(MANAGED_SAVED, {}, { managedEmbeddings: setup.request });
     const start = await screen.findByRole("button", { name: "Start local model" });
     expect(picker()).toHaveTextContent(BGE);
+    expect(screen.getByText(/Starting may download both files again/)).toBeVisible();
     expect(status()).toHaveTextContent(`Stopped · ${BGE}`);
     await act(async () => fireEvent.click(start));
     expect(setup.actions()).toEqual(["enable"]);

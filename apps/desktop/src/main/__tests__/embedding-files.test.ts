@@ -56,10 +56,14 @@ describe("embeddings_embed file handoff", () => {
 
   it("embeds repeated documents once per job while retaining every input position", async () => {
     const { tool, embed } = fixture();
-    await writeFile(inputsFile, '"a"\n"b"\n'.repeat(20));
+    const unique = Array.from({ length: 17 }, (_, i) => "x".repeat(i + 1));
+    const items = [...unique, unique[0]!, unique[16]!, unique[2]!, ...unique];
+    await writeFile(inputsFile, items.map(text => JSON.stringify(text)).join("\n"));
     expect(await tool.dispatch({ purpose: "document", inputsFile, outputFile }, caller)).toMatchObject({ ok: true });
-    expect(embed.mock.calls.flatMap(([texts]) => texts)).toEqual(["a", "b"]);
-    expect((await readFile(outputFile, "utf8")).trim().split("\n")).toHaveLength(40);
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(embed.mock.calls.flatMap(([texts]) => texts)).toEqual(unique);
+    const rows = (await readFile(outputFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    expect(rows.map(({ index, vector }) => [index, vector])).toEqual(items.map((text, i) => [i, [text.length, 1]]));
   });
 
   it("extracts referenced PDFs and splits long UTF-8 documents with source positions", async () => {

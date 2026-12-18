@@ -65,7 +65,7 @@ describe("managed local encoder lifecycle", () => {
     f.readiness.resolve(f.server);
     await vi.waitFor(() => expect(f.owner.status()).toMatchObject({ selected: true, phase: "ready" }));
     expect(f.owner.connection()).toBe(f.server);
-    expect(f.enable).toHaveBeenCalledOnce();
+    expect(f.enable).toHaveBeenCalledExactlyOnceWith(manual);
     f.child.abort();
     expect(f.owner.status().phase).toBe("failed");
     expect(f.owner.connection()).toBeUndefined();
@@ -95,6 +95,7 @@ describe("managed local encoder lifecycle", () => {
   it("restarts a saved installation without downloading or rewriting settings", async () => {
     const f = fixture(managed);
     f.owner.reconcile();
+    f.select({ ...managed, mcpAccess: "local" });
     f.readiness.resolve(f.server);
     await vi.waitFor(() => expect(f.owner.connection()).toBe(f.server));
     expect(f.findInstalled).toHaveBeenCalledOnce();
@@ -121,6 +122,40 @@ describe("managed local encoder lifecycle", () => {
       expect(f.owner.connection()).toBe(replacement);
       expect(f.install).not.toHaveBeenCalled();
     } finally {
+      await f.owner.dispose();
+    }
+  });
+
+  it("restores a newly saved managed selection after setup failed with a manual selection", async () => {
+    const f = fixture(manual);
+    try {
+      f.owner.reconcile();
+      f.owner.enable();
+      f.download.reject(new Error("interrupted"));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.owner.status().phase).toBe("failed");
+      f.select(managed);
+      f.readiness.resolve(f.server);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.owner.connection()).toBe(f.server);
+      expect(f.install).toHaveBeenCalledOnce();
+    } finally {
+      await f.owner.dispose();
+    }
+  });
+
+  it("does not undo cancellation when unrelated settings notify the same saved selection", async () => {
+    const f = fixture(managed);
+    try {
+      f.owner.reconcile();
+      f.owner.cancel();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.owner.status().phase).toBe("idle");
+      f.owner.reconcile();
+      expect(f.findInstalled).toHaveBeenCalledOnce();
+      expect(f.owner.status().phase).toBe("idle");
+    } finally {
+      f.readiness.resolve(f.server);
       await f.owner.dispose();
     }
   });

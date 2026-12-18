@@ -94,15 +94,21 @@ export function useManagedEmbeddings(request: DesktopApi["managedEmbeddings"] | 
   useEffect(() => {
     if (!request) return;
     let cancelled = false;
+    let retryDelay = 1_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh() {
       const stamp = ++revision.current;
-      let snapshot: ManagedEmbeddingStatus | null = null;
+      let snapshot: ManagedEmbeddingStatus | null;
       try {
         snapshot = await request!("status");
         if (!cancelled && stamp === revision.current) setStatus(snapshot ?? undefined);
+        retryDelay = 1_000;
       } catch {
-        if (!cancelled && stamp === revision.current) setStatus(undefined);
+        // Only a successful null response indicates an unsupported owner.
+        // Keep the last known controls while the connection recovers.
+        if (!cancelled) timer = setTimeout(() => void refresh(), retryDelay);
+        retryDelay = Math.min(30_000, retryDelay * 2);
+        return;
       }
       if (!cancelled && snapshot) timer = setTimeout(() => void refresh(), managedEmbeddingBusy(snapshot) ? 350 : 3_000);
     }
@@ -238,9 +244,9 @@ export function ManagedEmbeddingPanel({
     >
       <p className="progress-strip__message">
         {failedSelected
-          ? `Embedding requests fail until it runs again. Starting downloads only missing files, up to ${totalText}.`
+          ? `Embedding requests fail until it runs again. Starting may download both files again, up to ${totalText}.`
           : `${inUseLabel === undefined ? "Embeddings are still off" : `${inUseLabel} is still in use`}.`
-            + ` Files that passed their check are kept; trying again downloads only what is missing, up to ${totalText}.`}
+            + ` Retrying may download both files again, up to ${totalText}.`}
       </p>
       <div className="settings-inline-actions">
         <button className="button button--primary" type="button" disabled={locked} {...lockProps}
@@ -283,7 +289,7 @@ export function ManagedEmbeddingPanel({
     <ProgressStrip
       tone="notice"
       eyebrow="Stopped"
-      line={`Embedding requests fail until it runs again. Starting downloads only missing files, up to ${totalText}.`}
+      line={`Embedding requests fail until it runs again. Starting may download both files again, up to ${totalText}.`}
       reservedLines={[]}
       testId="managed-embeddings-stopped"
     >

@@ -95,11 +95,12 @@ def boot(binary, path, pooling, dimensions, context, log, threads):
                 return proc, port, key, time.monotonic() - started
             except (ConnectionError, TimeoutError, http.client.HTTPException, RuntimeError):
                 time.sleep(0.05)
-        log.seek(0)
-        raise RuntimeError(f"startup did not complete: {log.read().decode(errors='replace')[-1800:]}")
     except BaseException:
         stop(proc)
         raise
+    stop(proc)
+    log.seek(0)
+    raise RuntimeError(f"startup did not complete: {log.read().decode(errors='replace')[-1800:]}")
 
 
 def stop(proc):
@@ -138,7 +139,6 @@ def run(binary, name, path, pooling, dimensions, prefix, context, runs, threads)
                         post(port, key, [doc for _, doc in DOCS[offset:offset+4]], dimensions)
                     throughputs.append(12 / (time.monotonic() - start))
                     peaks.append(rss_mib(proc.pid))
-                log.seek(0)
             finally:
                 stop(proc)
             log.seek(0)

@@ -8,7 +8,7 @@ type Server = ManagedEmbeddingConnection & { stop(): Promise<void> };
 
 type Ports = {
   readSelection(): EmbeddingSettings | undefined;
-  enableSelection(): Promise<void>;
+  enableSelection(expected: EmbeddingSettings | undefined): Promise<void>;
   findInstalled(signal: AbortSignal): Promise<InstalledEmbeddingArtifacts | undefined>;
   install(signal: AbortSignal, onProgress: (bytes: number) => void): Promise<InstalledEmbeddingArtifacts>;
   start(files: InstalledEmbeddingArtifacts, signal: AbortSignal): Promise<Server>;
@@ -21,11 +21,13 @@ export function createManagedEmbeddingOwner(ports: Ports) {
   let downloadedBytes = 0;
   let error: string | undefined;
   let disposed = false;
+  let lastManaged = false;
   let resumeSelection = false;
   let completion: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
   const selected = () => ports.readSelection()?.managedLocal === true;
-  const readSelection = () => JSON.stringify(ports.readSelection());
+  // Changes to the MCP grant do not replace an already selected child.
+  const selectionKey = (value?: EmbeddingSettings) => value?.managedLocal ? "managed" : JSON.stringify(value);
 
   function status(): ManagedEmbeddingStatus {
     return {
@@ -51,7 +53,8 @@ export function createManagedEmbeddingOwner(ports: Ports) {
 
   function begin(allowDownload: boolean) {
     if (disposed || operation || (server && !server.closed.aborted)) return;
-    const run = { abort: new AbortController(), selection: readSelection(), activating: false };
+    const expected = ports.readSelection();
+    const run = { abort: new AbortController(), selection: selectionKey(expected), activating: false };
     operation = run;
     downloadedBytes = 0;
     error = undefined;
@@ -73,17 +76,18 @@ export function createManagedEmbeddingOwner(ports: Ports) {
         pendingServer = await ports.start(files, signal);
         signal.throwIfAborted();
         pendingServer.closed.throwIfAborted();
-        if (readSelection() !== run.selection) throw new Error("The embedding setting changed during setup.");
+        if (selectionKey(ports.readSelection()) !== run.selection) throw new Error("The embedding setting changed during setup.");
         if (allowDownload && !selected()) {
           // Stop accepting cancellation during the one configuration commit.
           run.activating = true;
           phase = "activating";
-          await ports.enableSelection();
+          await ports.enableSelection(expected);
         }
         signal.throwIfAborted();
         pendingServer.closed.throwIfAborted();
         if (!selected()) throw new Error("The local embedding setting is no longer selected.");
         const ready = pendingServer;
+        lastManaged = true;
         server = ready;
         pendingServer = undefined;
         phase = "ready";
@@ -115,16 +119,20 @@ export function createManagedEmbeddingOwner(ports: Ports) {
     cancel,
     reconcile: () => {
       if (disposed) return;
-      if (operation && !operation.activating && operation.selection !== readSelection()) {
-        cancel();
-        resumeSelection = true;
+      const managed = selected();
+      const entering = managed && !lastManaged;
+      lastManaged = managed;
+      if (operation && !operation.activating) {
+        if (operation.selection !== selectionKey(ports.readSelection())) cancel();
+        // A switch back can arrive before the previous child has closed.
+        if (entering && operation.abort.signal.aborted) resumeSelection = true;
       }
-      if (!selected()) {
+      if (!managed) {
         stopServer();
         if (!operation) phase = "idle";
         return;
       }
-      if (phase === "idle") begin(false);
+      if (entering && !operation) begin(false);
     },
     dispose: async () => {
       disposed = true;
