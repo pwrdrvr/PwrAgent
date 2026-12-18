@@ -178,15 +178,14 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
 export function windowsPnpmInvocation(
   searchPath: string, args: string[], exists: (file: string) => boolean,
 ): { command: string; args: string[] } {
-  const { isAbsolute, join } = path.win32;
-  const dirs = searchPath.split(";").map((dir) => dir.replace(/^"|"$/g, "")).filter((dir) => isAbsolute(dir));
-  const node = dirs.map((dir) => join(dir, "node.exe")).find(exists);
+  const dirs = searchPath.split(";").map((dir) => dir.replace(/^"|"$/g, "")).filter((dir) => path.win32.isAbsolute(dir));
+  const node = dirs.map((dir) => path.win32.join(dir, "node.exe")).find(exists);
   for (const dir of dirs) {
-    const native = join(dir, "pnpm.exe");
+    const native = path.win32.join(dir, "pnpm.exe");
     if (exists(native)) return { command: native, args };
-    if (!node || !exists(join(dir, "pnpm.cmd"))) continue;
+    if (!node || !exists(path.win32.join(dir, "pnpm.cmd"))) continue;
     for (const entry of ["node_modules/pnpm/bin/pnpm.cjs", "node_modules/corepack/dist/pnpm.js", "../pnpm/bin/pnpm.cjs"]) {
-      const cli = join(dir, entry);
+      const cli = path.win32.join(dir, entry);
       if (exists(cli)) return { command: node, args: [cli, ...args] };
     }
   }
