@@ -102,8 +102,8 @@ function runShellGate(
     let stoppedReason: string | undefined;
     let groupPoll: ReturnType<typeof setInterval> | undefined;
     let forceSettleHandle: ReturnType<typeof setTimeout> | undefined;
-    const appendOutput = (chunk: Buffer): void => {
-      output += chunk.toString("utf8");
+    const appendOutput = (chunk: string): void => {
+      output += chunk;
       if (output.length > outputLimit) {
         output = output.slice(output.length - outputLimit);
         outputTruncated = true;
@@ -163,8 +163,8 @@ function runShellGate(
     timeoutHandle.unref();
     activeStops.add(stopForShutdown);
 
-    child.stdout?.on("data", appendOutput);
-    child.stderr?.on("data", appendOutput);
+    child.stdout?.setEncoding("utf8").on("data", appendOutput);
+    child.stderr?.setEncoding("utf8").on("data", appendOutput);
 
     child.once("error", (error) => {
       if (!child.pid) releaseOwnership();

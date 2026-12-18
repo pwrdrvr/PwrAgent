@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, it, vi } from "vitest";
@@ -20,7 +21,7 @@ const chunks = fc.array(fc.record({
 
 async function replay(arrivals: Chunk[], exitCode: number) {
   const child = Object.assign(new EventEmitter(), {
-    stdout: new EventEmitter(), stderr: new EventEmitter(),
+    stdout: new PassThrough(), stderr: new PassThrough(),
   });
   vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
   const progress: Chunk[] = [];
@@ -38,7 +39,7 @@ async function replay(arrivals: Chunk[], exitCode: number) {
   // The real runtime installs its listeners synchronously. These data events
   // are the independent arrival ledger, not two separately grouped streams.
   for (const arrival of arrivals) {
-    child[arrival.stream].emit("data", Buffer.from(arrival.text));
+    child[arrival.stream].emit("data", arrival.text);
     expect(progress).toEqual(arrivals.slice(0, progress.length));
   }
   child.emit("close", exitCode, null);
