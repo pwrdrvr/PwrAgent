@@ -1,3 +1,4 @@
+import type { WorkflowCatalogRule } from "./workflow-event-catalog";
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import type { ScriptConnectorGrant, ScriptPin } from "./scripts";
@@ -73,11 +74,13 @@ export type WorkflowInbound = {
 };
 
 export type WorkflowEventRule = { enabled: boolean; input: WorkflowValues; cooldownMs?: number } & (
+  | WorkflowCatalogRule
   | (Omit<WorkflowInbound, "text" | "id" | "sourceKey"> & { kind: "inbound_message"; prefix?: string })
   | { kind: "turn_completed"; turnId: string }
 );
 
 export function workflowEventKey(rule: WorkflowEventRule) {
+  if (rule.kind === "event") return JSON.stringify([rule.kind, rule.eventName]);
   return JSON.stringify(rule.kind === "turn_completed" ? [rule.kind, rule.turnId]
     : [rule.kind, rule.platform, rule.connectionId, rule.conversationId, rule.actorId]);
 }
@@ -110,12 +113,16 @@ export type WorkflowPreview = WorkflowSetup & {
   activeVersion?: number;
   latestVersion?: number;
   priorBinding?: boolean;
+  priorTriggers?: WorkflowEventRule[];
+  priorTriggersVersion?: number;
+  eventTest?: { matched: boolean; index?: number; inputs?: string[] };
   priorForge?: WorkflowForgeBinding;
   priorForgeValues?: WorkflowValues;
   /** Uncommitted Git Settings import. Pass its revision back on the first save. */
   legacy?: { revision: string; invalid: string[] };
   availability: {
     tasks?: boolean;
+    events?: boolean;
     inbound_message?: boolean;
     schedule: boolean;
     turn_completed: boolean;
@@ -172,7 +179,7 @@ export type WorkflowRunPreview = {
 };
 
 export type WorkflowDesktopRequest = {
-  operation: "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
+  operation: "workflow_event_endpoint" | "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
     | "workflow_copy" | "workflow_upsert" | "workflow_patch_node" | "workflow_run_preview";
   actor?: { backend: AppServerBackendKind; threadId: string };

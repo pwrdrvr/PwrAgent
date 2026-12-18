@@ -503,7 +503,7 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
       <p>Up to 16 rules, in order. The first match sets inputs and cooldown. An event starts this workflow once per Agent.</p>
       {setup.triggers?.map((rule, i) => <small key={i}>
         {i + 1} · {rule.enabled ? "Enabled" : "Paused"} · {rule.kind === "turn_completed"
-          ? "Local turn " + rule.turnId : [rule.platform, rule.conversationId, rule.actorId, rule.prefix].filter(Boolean).join(" / ")}
+          ? "Local turn " + rule.turnId : rule.kind === "event" ? rule.eventName : [rule.platform, rule.conversationId, rule.actorId, rule.prefix].filter(Boolean).join(" / ")}
         {" · "}{(rule.cooldownMs ?? 0) / 1000} s cooldown
       </small>)}
       <details open={!!events || undefined}>
