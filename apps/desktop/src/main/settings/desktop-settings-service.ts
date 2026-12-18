@@ -1,3 +1,4 @@
+import { eligibleEmbeddingKey, embeddingConfigurationId, resolveEmbeddingSettings } from "../embeddings/embedding-config";
 import { randomBytes } from "node:crypto";
 import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import {
@@ -1176,6 +1177,7 @@ export class DesktopSettingsService {
       legacyTypesafeJevApiKey,
       hasBoundKey("decision_jev", config.models?.decisionModels?.jev?.apiKeyId),
     );
+    const embeddingProjection = await this.readEmbeddingSettingsProjection(config);
     const openaiDecisionsApiKey = effectiveSecretState(
       legacyOpenaiDecisionsApiKey,
       hasBoundKey("openai_decisions", config.models?.openaiDecisions?.apiKeyId),
@@ -2021,6 +2023,7 @@ export class DesktopSettingsService {
           config.models?.providerAutomationPolicies,
           config.models?.providerAutomationDefault,
         ),
+        ...embeddingProjection,
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
         openaiDecisions: {
@@ -3204,6 +3207,14 @@ export class DesktopSettingsService {
     }
     if (patch.network?.proxy) {
       assertNetworkProxyPatch(patch.network.proxy, this.configStore.read("network").proxy);
+    }
+    const embeddingPatch = patch.models?.embeddings;
+    if (embeddingPatch?.apiKeyId) {
+      const resolved = resolveEmbeddingSettings(embeddingPatch);
+      const keys = patch.apiKeys?.keys ?? this.readApiKeyRecords();
+      if (!resolved || !eligibleEmbeddingKey(resolved, keys)) {
+        throw new Error("Choose an embedding API key authorized for the selected provider and endpoint.");
+      }
     }
     const fileStatus = this.configStore.fileStatus();
     if (fileStatus.kind === "invalid") {
@@ -7015,6 +7026,34 @@ export class DesktopSettingsService {
 
   clearApiKeyAuthError(keyId: string): void {
     this.apiKeyAuthErrors.delete(keyId);
+  }
+
+  private async readEmbeddingSettingsProjection(config: ConfigReadResult["config"]) {
+    const embeddings = config.models?.embeddings;
+    const settings = resolveEmbeddingSettings(embeddings);
+    const key = settings ? eligibleEmbeddingKey(settings, config.apiKeys?.keys ?? []) : undefined;
+    const embeddingsKeyPresent = Boolean(settings && key
+      && await this.hasBoundApiKey("embeddings", key.id, settings.endpoint));
+    return {
+      embeddings,
+      embeddingsKeyPresent,
+      embeddingsConfigurationId: settings ? embeddingConfigurationId(settings, key, embeddingsKeyPresent) : undefined,
+    };
+  }
+
+  readEmbeddingConfigurationId(): string | undefined {
+    const settings = resolveEmbeddingSettings(this.readModelsConfig().embeddings);
+    if (!settings) return undefined;
+    const key = eligibleEmbeddingKey(settings, this.readApiKeyRecords());
+    return embeddingConfigurationId(settings, key, key ? this.hasNamedApiKeySecretSync(key.id) : false);
+  }
+
+  hasNamedApiKeySecretSync(keyId: string): boolean {
+    try {
+      return this.options.secretStore.hasSecretSync?.(apiKeySecretName(keyId)) ?? false;
+    } catch {
+      return false;
+    }
   }
 
   /** Resolve a specific named key by id, validating eligibility for `feature` (and optional endpoint origin). */

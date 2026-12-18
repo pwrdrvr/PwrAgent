@@ -5,6 +5,7 @@ import {
   type DecisionModelListing,
   type DecisionProviderId,
 } from "@pwragent/shared/decision-models";
+import { normalizeEmbeddingEndpoint } from "@pwragent/shared/embeddings";
 import {
   type DesktopSettingsSecretState,
   type DesktopSettingsSnapshot,
@@ -42,6 +43,28 @@ export function openAIDecisionsEnabled(snapshot: DesktopSettingsSnapshot): boole
 }
 
 export const AUDIO_TRANSCRIPTION_FOCUS = "audio-transcription";
+
+export const EMBEDDINGS_FOCUS = "embeddings";
+
+/** The Embeddings nav row: off, a hosted provider without a key, a stored
+ *  address the client refuses, or no dot. Valid settings say nothing about
+ *  whether a server answers, so only a hosted provider with a key is green. */
+function embeddingsNav(snapshot: DesktopSettingsSnapshot): {
+  keyReady: boolean;
+  nav: ModelServiceEntry["nav"];
+} {
+  const settings = snapshot.models.embeddings;
+  const provider = settings?.provider ?? "off";
+  if (provider === "off") return { keyReady: true, nav: OFF_NAV };
+  const endpointProblem = normalizeEmbeddingEndpoint(provider, settings?.endpoint)
+    ? undefined
+    : "invalid";
+  if (provider === "local") {
+    return { keyReady: true, nav: endpointProblem ? { dot: "bad", chip: "invalid" } : {} };
+  }
+  const keyReady = snapshot.models.embeddingsKeyPresent === true;
+  return { keyReady, nav: navState(keyReady, endpointProblem) };
+}
 
 /**
  * The kinds of AI provider, in the order the Settings nav and the AI
@@ -191,6 +214,12 @@ export function modelServiceEntries(
       nav: snapshot.models.audioTranscriptionEnabled?.value === false
         ? OFF_NAV
         : navState(transcriptionKeyReady, undefined),
+    },
+    {
+      focus: EMBEDDINGS_FOCUS,
+      name: "Embeddings",
+      kind: "direct-api",
+      ...embeddingsNav(snapshot),
     },
   ];
   // Stable sort into kind order, so a group's rows stay contiguous.

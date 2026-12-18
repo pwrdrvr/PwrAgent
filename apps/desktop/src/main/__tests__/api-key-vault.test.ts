@@ -114,6 +114,56 @@ describe("API key vault (PWR-252)", () => {
     await expect(service.clearSecret(apiKeySecretName(id))).rejects.toThrow(/API Keys/);
   });
 
+  it("keeps embedding credentials in named vault slots and preserves exact prefixes through TOML", async () => {
+    const { service, configPath, secretStore } = createHarness();
+    const rawKey = "sk-proj-embedding-credential-0123456789";
+    const key = await service.createApiKey({
+      provider: "openai",
+      name: "Embeddings fixture",
+      value: rawKey,
+      allowedFeatures: ["embeddings"],
+    });
+    const id = key.key!.id;
+    const queryPrefix = "Instruction: find relevant code.\nQuery: ";
+    const documentPrefix = "doc: ";
+    await service.writeConfigPatchTargeted({
+      models: { embeddings: { provider: "openai", apiKeyId: id, queryPrefix, documentPrefix } },
+    });
+    const snapshot = await service.readSettingsProjection();
+    expect(snapshot.models.embeddings).toMatchObject({ apiKeyId: id, queryPrefix, documentPrefix });
+    expect(snapshot.models.embeddingsKeyPresent).toBe(true);
+    const testedConfiguration = snapshot.models.embeddingsConfigurationId;
+    expect(testedConfiguration).toBeTruthy();
+    expect(service.readEmbeddingConfigurationId()).toBe(testedConfiguration);
+
+    expect(await secretStore.getSecret(apiKeySecretName(id))).toBe(rawKey);
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain(rawKey);
+    expect(JSON.stringify(snapshot)).not.toContain(rawKey);
+    await service.rotateApiKey({ id, value: "sk-proj-another-embedding-credential-1234" });
+    expect(service.readEmbeddingConfigurationId()).not.toBe(testedConfiguration);
+    const rotated = await service.readSettingsProjection();
+    expect(rotated.models.embeddingsConfigurationId).toBe(service.readEmbeddingConfigurationId());
+    await service.deleteApiKey({ id });
+    expect((await service.readSettingsProjection()).models.embeddings?.apiKeyId).toBeUndefined();
+  });
+
+  it("preserves automatic OpenAI dimensions and refuses a key for another provider", async () => {
+    const { service } = createHarness();
+    const openRouter = await service.createApiKey({
+      provider: "openrouter",
+      name: "OpenRouter fixture",
+      value: "sk-or-v1-test-fixture-embedding-credential",
+      allowedFeatures: ["embeddings"],
+    });
+    await expect(service.writeConfigPatchTargeted({ models: { embeddings: {
+      provider: "openai", apiKeyId: openRouter.key!.id,
+    } } })).rejects.toThrow(/embedding API key/i);
+    for (const model of ["text-embedding-3-large", "text-embedding-3-small"]) {
+      await service.writeConfigPatchTargeted({ models: { embeddings: { provider: "openai", model } } });
+      expect((await service.readSettingsProjection()).models.embeddings?.dimensions).toBeUndefined();
+    }
+  });
+
   it("refuses to store keys when secret storage is unavailable and leaves no orphaned TOML metadata", async () => {
     const unavailableStore = new MemoryDesktopSecretStore({
       available: false,

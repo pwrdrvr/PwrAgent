@@ -129,7 +129,7 @@ describe("ApiKeysScreen, AddApiKeyDialog, and ApiKeyPicker (PWR-252)", () => {
   });
 
   it("AddApiKeyDialog auto-detects provider, warns on duplicate paste, detects JWT exp, toggles Clear all / Select all, and tests key", async () => {
-    const createApiKey = vi.fn().mockResolvedValue({
+    const createApiKey = vi.fn<NonNullable<DesktopApi["createApiKey"]>>().mockResolvedValue({
       key: SAMPLE_OPENAI_KEY,
       snapshot: makeSnapshot({ keys: [SAMPLE_OPENAI_KEY] }),
     });
@@ -163,6 +163,7 @@ describe("ApiKeysScreen, AddApiKeyDialog, and ApiKeyPicker (PWR-252)", () => {
     // Auto-binding hints: audio_transcription is already bound -> keeps current key; openai_decisions & research_harness_model are unbound -> auto-select
     expect(screen.getByText(/Available to pick \(keeps current key\)/)).toBeTruthy();
     expect(screen.getAllByText(/Will auto-select \(currently unset\)/).length).toBe(2);
+    expect(screen.getByText("Available to pick in Embeddings")).toBeTruthy();
 
     // Compatible features start checked except opt-in Agent environment ->
     // 1-click Select all -> 1-click Clear all
@@ -192,6 +193,9 @@ describe("ApiKeysScreen, AddApiKeyDialog, and ApiKeyPicker (PWR-252)", () => {
     // Submit saves key
     fireEvent.click(screen.getByRole("button", { name: "Save key" }));
     await waitFor(() => expect(createApiKey).toHaveBeenCalled());
+    const [savedKey] = createApiKey.mock.calls[0]!;
+    expect(savedKey.allowedFeatures).toContain("embeddings");
+    expect(savedKey.bindFeatures ?? []).not.toContainEqual(expect.objectContaining({ feature: "embeddings" }));
     expect(onCreated).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
   });

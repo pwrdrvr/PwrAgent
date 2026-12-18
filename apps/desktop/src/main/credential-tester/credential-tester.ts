@@ -120,6 +120,7 @@ export class CredentialTester {
     SettingsCredentialTestKind,
     SettingsCredentialTestResult
   >();
+  private latestEmbeddingProbe: symbol | undefined;
 
   constructor(dependencies: CredentialTesterDependencies) {
     this.deps = {
@@ -145,12 +146,15 @@ export class CredentialTester {
 
   async test(
     kind: SettingsCredentialTestKind,
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>,
   ): Promise<SettingsCredentialTestResult> {
+    const embeddingProbe = kind === "embeddings" ? Symbol() : undefined;
+    if (embeddingProbe) this.latestEmbeddingProbe = embeddingProbe;
     const startedAt = Date.now();
     let result: SettingsCredentialTestResult;
     log.info("credential test started", { kind });
     try {
-      result = await this.runProbe(kind, startedAt);
+      result = await this.runProbe(kind, startedAt, testEmbeddings);
     } catch (error) {
       result = {
         kind,
@@ -160,7 +164,7 @@ export class CredentialTester {
         errorMessage: clipError(preferChildDiagnostic(error)),
       };
     }
-    this.lastResults.set(kind, result);
+    if (!embeddingProbe || this.latestEmbeddingProbe === embeddingProbe) this.lastResults.set(kind, result);
     const logData = {
       kind,
       status: result.status,
@@ -186,11 +190,13 @@ export class CredentialTester {
   /** For tests only — drop cached results. */
   resetForTests(): void {
     this.lastResults.clear();
+    this.latestEmbeddingProbe = undefined;
   }
 
   private async runProbe(
     kind: SettingsCredentialTestKind,
     startedAt: number,
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>,
   ): Promise<SettingsCredentialTestResult> {
     switch (kind) {
       case "telegram":
@@ -209,6 +215,8 @@ export class CredentialTester {
         return await this.testFeishu(startedAt);
       case "line":
         return await this.testLine(startedAt);
+      case "embeddings":
+        return testEmbeddings ? await testEmbeddings() : unset(kind, startedAt);
       case "decision-local":
         return await this.testDecisionProvider(kind, "local", startedAt);
       case "decision-jev":

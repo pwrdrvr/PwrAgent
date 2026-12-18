@@ -164,10 +164,17 @@ import {
   openAIDecisionsKeyState,
 } from "./OpenAIDecisionsSettings";
 import { ProfileDecisionsSettings } from "./ProfileDecisionsSettings";
+import {
+  EmbeddingsScreen,
+  embeddingProviderLabel,
+  embeddingProviderNeedsKey,
+} from "./EmbeddingsSettings";
+import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import { GuidedSetupButton } from "./guided-setup/GuidedSetupLauncher";
 import { PlusIcon } from "../../icons/PlusIcon";
 import {
   AUDIO_TRANSCRIPTION_FOCUS,
+  EMBEDDINGS_FOCUS,
   modelServicesByKind,
   PROVIDER_KINDS,
   type ModelServiceEntry,
@@ -285,6 +292,8 @@ export function ModelsSettings(props: {
   onSaveDecisionModels?: (settings: DesktopDecisionModelSettings) => Promise<unknown>;
   /** Persist AI Providers → OpenAI Decisions account ids. */
   onSaveOpenAIDecisions?: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
+  /** Persist AI Providers → Embeddings. A config write only; no provider request. */
+  onSaveEmbeddings?: (settings: EmbeddingSettings, onError?: (message: string) => void) => Promise<boolean>;
   onAudioTranscriptionEnabledChange?: (enabled: boolean) => Promise<unknown>;
   onAudioTranscriptionProviderChange?: (provider: DesktopAudioTranscriptionProvider) => Promise<unknown>;
   onAudioTranscriptionApiKeyIdChange?: (apiKeyId: string | null) => Promise<unknown>;
@@ -927,6 +936,18 @@ export function ModelsSettings(props: {
         onSave={async (settings) => await props.onSaveOpenAIDecisions?.(settings)}
         onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
+      />
+    );
+  }
+
+  if (props.focus === EMBEDDINGS_FOCUS) {
+    return (
+      <EmbeddingsScreen
+        snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        onSave={async (settings, onError) => await props.onSaveEmbeddings?.(settings, onError) ?? false}
+        onApplySnapshot={applySnapshot}
       />
     );
   }
@@ -1656,6 +1677,23 @@ function ModelServiceIndexRow(props: {
         chip={chip}
         chipKind={chipKind}
         off={!enabled}
+        onOpen={props.onOpen}
+      />
+    );
+  }
+  if (service.focus === EMBEDDINGS_FOCUS) {
+    const embeddings = props.snapshot.models.embeddings;
+    const provider = embeddings?.provider ?? "off";
+    const off = provider === "off";
+    return (
+      <SettingsIndexRow
+        name={service.name}
+        meta={off ? "Text to vectors" : `${embeddingProviderLabel(provider)} · ${embeddings?.model ?? ""}`}
+        chip={off
+          ? "Off"
+          : embeddingProviderNeedsKey(provider) && !service.keyReady ? "No API key" : embeddingProviderLabel(provider)}
+        chipKind={!off && service.keyReady ? "ok" : "muted"}
+        off={off}
         onOpen={props.onOpen}
       />
     );

@@ -34261,6 +34261,23 @@ button.stack-display__thread,
   overflow-wrap: anywhere;
 }
 
+/* AI Providers > Embeddings: the llama-server command in Local setup. */
+.settings-embeddings__command {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 .network-proxy__preview {
   margin: 0;
   padding: 10px 12px;
