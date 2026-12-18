@@ -187,6 +187,9 @@ overrides:
   "@pwrdrvr/agent-transport": "0.1.9"
   "@babel/core": "7.29.6"
   "@hono/node-server": "2.1.7"
+  # MCP uses EventSourceParserStream on Node 24. Version 4.1.3 fixes
+  # quadratic delimiter searches in CR-only and mixed SSE responses.
+  "@modelcontextprotocol/sdk@1>eventsource-parser": "4.1.3"
   "@types/node": "^24.12.4"
   "axios": "^1.16.0"
   "body-parser@2": "2.4.0"
