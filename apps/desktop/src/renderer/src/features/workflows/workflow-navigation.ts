@@ -1,3 +1,11 @@
 import { createContext } from "react";
+import type { WorkflowDesktopRequest } from "@pwragent/shared/workflow-setup";
 
-export const WorkflowNavigation = createContext<((project?: string, prKey?: string) => void) | undefined>(undefined);
+export type WorkflowSetupTarget = {
+  actor: NonNullable<WorkflowDesktopRequest["actor"]>;
+  slug: string;
+};
+
+export const WorkflowNavigation = createContext<(
+  (project?: string, prKey?: string, setup?: WorkflowSetupTarget) => void
+) | undefined>(undefined);
