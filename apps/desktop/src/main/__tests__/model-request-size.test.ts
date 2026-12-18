@@ -404,26 +404,33 @@ function antigravityResponse(part: GeminiPart) {
 type GatewayCall = { name: string; args: Record<string, unknown>; reasoningContent?: string };
 type ChatReply = string | (GatewayCall & { id: string });
 
-function expectChatHistory(body: RequestBody, previous: ChatReply[]) {
+function expectChatHistory(body: RequestBody, replies: ChatReply[], expectedCount = replies.length) {
   const messages = array(body.messages);
-  const history = messages.filter(({ role }) => role === "assistant");
-  expect(history).toHaveLength(previous.length);
-  for (const [i, reply] of previous.entries()) {
+  let seen = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    expect(message.role, "unpaired tool result").not.toBe("tool");
+    if (message.role !== "assistant") continue;
+    const reply = replies[seen++]!;
+    expect(seen).toBeLessThanOrEqual(expectedCount);
     if (typeof reply === "string") {
-      expect(contentText(history[i])).toBe(reply);
+      expect(contentText(message)).toBe(reply);
       continue;
     }
-    const calls = array(history[i]!.tool_calls);
+    const calls = array(message.tool_calls);
     expect(calls).toHaveLength(1);
     const [call] = calls;
     expect(call?.id).toBe(reply.id);
     expect(call?.function).toMatchObject({ name: reply.name });
     expect(JSON.parse(String(object(call?.function).arguments))).toEqual(reply.args);
-    expect(messages).toContainEqual(expect.objectContaining({ role: "tool", tool_call_id: reply.id }));
+    // This fixture emits one call per response. Consume its result here
+    // so a duplicate or a result from a later round cannot satisfy it.
+    expect(messages[++i], `result for ${reply.id}`).toMatchObject({ role: "tool", tool_call_id: reply.id });
     if (reply.reasoningContent) {
-      expect(history[i]!.reasoning_content, `reasoning_content for ${reply.id}`).toBe(reply.reasoningContent);
+      expect(message.reasoning_content, `reasoning_content for ${reply.id}`).toBe(reply.reasoningContent);
     }
   }
+  expect(seen).toBe(expectedCount);
 }
 
 type ModelReply = { text?: string; codex?: CodexToolCall; claude?: ClaudeToolCall; gemini?: GeminiPart; chat?: GatewayCall };
@@ -1753,7 +1760,7 @@ async function captureModelRequests(
           expect(route).toBe(expectedRoute);
           expect(body).toMatchObject({ model: expectedModel, stream: true });
           if (fixture) {
-            expectChatHistory(body, endpoint.chatReplies.slice(0, checkedReplies++));
+            expectChatHistory(body, endpoint.chatReplies, checkedReplies++);
             continue;
           }
           portableExecTool(body);
@@ -1985,6 +1992,24 @@ for (const [boundary, executable] of [["frozen", codexExecutable], ["refresh", r
   );
 }
 
+function groupToolDeclarations(declared: WireObject[]) {
+  const fixture: WireObject[] = [];
+  const pwragent: WireObject[] = [];
+  const native: WireObject[] = [];
+  for (const tool of declared) {
+    const name = String(tool.function ? object(tool.function).name : tool.name);
+    if (/fixture_(inventory|reviews|support)_lookup_/u.test(name)) {
+      fixture.push(tool);
+    } else if ((tool.type === "namespace" && name === "pwragent")
+      || /^(?:mcp(?:__|_))?pwragent(?:__|_)/u.test(name)) {
+      pwragent.push(tool);
+    } else {
+      native.push(tool);
+    }
+  }
+  return { fixture, pwragent, native };
+}
+
 async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
   const rows = [
     `### ${provider} five-turn wire capture (bytes)`, "",
@@ -1998,12 +2023,7 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
     for (const [request, { body, bytes }] of capture.toolRequests!.entries()) {
       const declared = array(body.tools ?? []).flatMap((tool) =>
         tool.functionDeclarations ? array(tool.functionDeclarations) : [tool]);
-      const name = (tool: WireObject) => String(tool.function ? object(tool.function).name : tool.name);
-      const fixture = declared.filter((tool) => /fixture_(inventory|reviews|support)_lookup_/u.test(name(tool)));
-      const pwragent = declared.filter((tool) =>
-        !fixture.includes(tool) && ((tool.type === "namespace" && tool.name === "pwragent")
-          || /^(?:mcp(?:__|_))?pwragent(?:__|_)/u.test(name(tool))));
-      const native = declared.filter((tool) => !fixture.includes(tool) && !pwragent.includes(tool));
+      const { fixture, pwragent, native } = groupToolDeclarations(declared);
       const tools = toolDefinitionBytes(body);
       const discoveryBytes = tools - jsonBytes(body.tools ?? []);
       const nativeBytes = groupBytes(native);
@@ -2093,6 +2113,48 @@ describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
     const metrics = turnMetrics([titleSample, conversationSample], initialPrompt, instructions);
     expect(metrics.calls).toBe(1);
     expect(metrics.title).toEqual({ bytes: titleSample.bytes, calls: 1 });
+  });
+
+  // The scripted model issues one call at a time. Its result must follow
+  // that call exactly once, even after more prompts enter the history.
+  it.each(["duplicate", "out of order", "orphan"] as const)("rejects %s tool results during replay", (fault) => {
+    const reply = { id: "a", name: "pwragent_tool_search", args: {} };
+    const call = { role: "assistant", tool_calls: [{ id: reply.id, function: { name: reply.name, arguments: "{}" } }] };
+    const result = { role: "tool", tool_call_id: reply.id, content: "result" };
+    expectChatHistory({ messages: [call, result] }, [reply]);
+    const messages = fault === "duplicate" ? [call, result, result]
+      : fault === "out of order" ? [result, call]
+      : [call, result, { ...result, tool_call_id: "unknown" }];
+    expect(() => expectChatHistory({ messages }, [reply])).toThrow();
+  });
+
+  it("visits each serialized message once when pairing tool results", () => {
+    const replies = Array.from({ length: 8 }, (_, i) => ({ id: String(i), name: "pwragent_tool_search", args: {} }));
+    const transcript = replies.flatMap(({ id, name }) => [
+      { role: "assistant", tool_calls: [{ id, function: { name, arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content: "result" },
+    ]);
+    let visits = 0;
+    const messages = new Proxy(transcript, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/u.test(key)) visits++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expectChatHistory({ messages }, replies);
+    expect(visits).toBe(transcript.length);
+  });
+
+  it("classifies mixed declarations in one pass with fixture names taking priority", () => {
+    let reads = 0;
+    const named = (name: string) => ({ get name() { reads++; return name; } });
+    const lookup = named(`mcp__pwragent_reviews__${selectedTool}`);
+    const native = named("bash");
+    const gateway = { function: named("pwragent_search_mcp_tools") };
+    const namespace = { type: "namespace", name: "pwragent" };
+    const groups = groupToolDeclarations([native, lookup, gateway, namespace]);
+    expect(reads).toBe(3);
+    expect(groups).toEqual({ native: [native], fixture: [lookup], pwragent: [gateway, namespace] });
   });
 
   it("charges Chat Completions gateway discovery outputs and preserves reasoning_content continuations", () => {
