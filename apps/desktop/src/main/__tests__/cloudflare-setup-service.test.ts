@@ -33,7 +33,7 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
       const start = (Number(parsed.searchParams.get("page")) - 1) * 50;
       result = [...resources.values()].filter(entry => entry.status === "active").slice(start, start + 50);
     }
-    else if (path === `/zones/${"b".repeat(32)}`) result = { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32) } };
+    else if (path === `/zones/${"b".repeat(32)}`) result = resources.get(path) ?? { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32) } };
     else if (method === "POST") {
       const id = `resource-${resources.size}`;
       result = { id, ...body, ...(path.endsWith("/certificates") ? { expires_on: "2036-01-01" } : {}), ...(path.endsWith("/cfd_tunnel") ? { token: "connector-secret" } : {}),
@@ -113,6 +113,23 @@ describe("gateway authorization", () => {
 
   const zone = { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32), name: "Example" } };
   const token = "synthetic-token".repeat(3);
+
+  it("refuses an inactive zone on reviewed resume before moving the listener or writing resources", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    h.fail("POST", /dns_records$/, 403);
+    await expect(h.provision()).rejects.toThrow();
+    const plan = await h.service.planGateway("federation.example.com", ["operator@example.com"]);
+    h.resources.set(`/zones/${zone.id}`, { ...zone, status: "pending" });
+    const before = structuredClone(h.state());
+    const start = h.calls.length;
+    await expect(h.service.checkGatewayReview(plan.hostname, plan.emails, plan.reviewKey)).rejects.toThrow(/domain must be active/);
+    h.listenOn(47831);
+    await expect(h.service.provision(plan.hostname, 47831, "oauth", plan.emails, undefined, plan.teamDomain, plan.reviewKey))
+      .rejects.toThrow(/domain must be active/);
+    expect(h.calls.slice(start).filter(call => call.method !== "GET")).toEqual([]);
+    expect(h.state()).toEqual(before);
+  });
 
   it("discovers one active zone without IDs and reuses the saved scope on reconnect", async () => {
     const h = harness("oauth");

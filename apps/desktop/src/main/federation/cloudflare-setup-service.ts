@@ -492,7 +492,7 @@ export class CloudflareSetupService {
   }
 
   // Check before the renderer changes the listener, and again in provision
-  // under the IPC operation lock. Neither check needs a Cloudflare request.
+  // under the IPC operation lock. The zone can change after review.
   async checkGatewayReview(hostname: string, emails: string[], reviewKey: string) {
     const state = await this.deps.load();
     if (!this.scope || state?.dnsId || (state && (state.gate !== "oauth" || state.hostname !== hostname
@@ -500,6 +500,7 @@ export class CloudflareSetupService {
       || reviewKey !== gatewayReviewKey(this.scope, hostname, cloudflareEmails(emails), state)) {
       throw new Error("The gateway or sign-in list changed. Review the changes again before creating it.");
     }
+    await this.activeZone(this.apiClient(), this.scope.accountId, this.scope.zoneId, this.scope.zoneName);
     return state;
   }
 
@@ -537,13 +538,15 @@ export class CloudflareSetupService {
     if (state && cloudflareSetupGate(state) !== gate) {
       throw new Error("This profile's endpoint already uses a different admission gate. Disconnect and recreate it to change gates.");
     }
-    this.invalidateChecks();
     // A saved issuer is a trust decision. Never switch teams on resume.
     let issuer: string | undefined;
     if (gate === "oauth" && !state?.dnsId) {
       this.requireGatewayEnabled();
+      // Guided creation already checked the active zone in checkGatewayReview.
+      if (!reviewKey) await this.activeZone(api, this.scope.accountId, this.scope.zoneId, this.scope.zoneName);
       issuer = await this.confirmTeamDomain(this.scope.accountId, state?.teamDomain, reviewedTeamDomain);
     }
+    this.invalidateChecks();
     if (state && state.listenPort !== listenPort) {
       // The listener moved since the tunnel was pointed at it — usually because
       // the first port belonged to another process. Follow it: the ingress below
@@ -554,7 +557,6 @@ export class CloudflareSetupService {
     // Before anything is minted: a name that is already taken must fail with
     // nothing to clean up, not after a validator token exists.
     progress?.("Checking hostname availability");
-    if (!state && gate === "oauth") await this.activeZone(api, this.scope.accountId, this.scope.zoneId, this.scope.zoneName);
     const conflict = await this.hostnameConflict({ ...this.scope, hostname }, state);
     if (conflict) throw new Error(conflict);
     // Checked before the first external call: an empty or malformed allowlist
