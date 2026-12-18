@@ -112,3 +112,11 @@ it("looks up the source Agent even when its worker runs on a different backend",
   expect(run.startTurn.mock.calls[0]?.[0].model).toBeUndefined();
   expect(run.overlay).toHaveBeenCalledWith({ backend: "claude", threadId: "agent" });
 });
+
+it("keeps journaled inline turns available to the next owner without changing ordinary automation", async () => {
+  const run = fixture();
+  const request = { backend: "codex" as const, agentThreadId: "agent", automationRunId: "workflow",
+    input: [{ type: "text" as const, text: "Review" }], persistWorkflowTurn: true as const };
+  await run.owner.startAutomationHeadlessTurn(request);
+  expect(run.startThread.mock.calls[0]![0]?.ephemeral).toBeFalsy();
+});

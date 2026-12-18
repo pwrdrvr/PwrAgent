@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { patchWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import {
   effectiveSetup, type WorkflowDesktopRequest, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
@@ -16,6 +16,7 @@ const stock: WorkflowGraph = {
   slug: "pr-merge-conflict-resolution", id: "stock", version: 1,
   setup: {
     attempts: { type: "integer", default: 3, label: "Maximum repair attempts", min: 0 },
+    requireDatabaseMigrationCheck: { type: "boolean", default: false, label: "Require database migration check" },
     highRiskPathPatterns: { type: "string", default: defaultPaths, label: "High-risk paths", description: "Enter one glob per line." },
     resolveTemplate: { type: "string", default: "resolve", label: "Resolver template" },
     verifySelector: { type: "string", default: "merge-verify", label: "Verification model selector" },
@@ -30,10 +31,17 @@ const button = (name: string) => screen.getByRole("button", { name });
 
 function fixture(options: {
   prior?: boolean | "paused" | "schedule";
+  importedAttempts?: number;
+  invalidPaths?: boolean;
   custom?: { version: number; revision: number; event: "pr-review" | "ci-failure" };
   onOpenAgent?: () => void;
   runs?: boolean;
+  prKey?: string;
   refuseEntry?: boolean;
+  task?: "denied" | "unknown" | "unavailable";
+  prFails?: boolean;
+  nested?: boolean;
+  second?: boolean;
   unavailable?: boolean;
   project?: string;
   onOpenPrompts?: (section: string) => void;
@@ -41,25 +49,30 @@ function fixture(options: {
   const custom = { ...stock, slug: "review-copy", id: "review-copy" };
   const graphs = [stock, custom];
   let retried = false;
+  let rejectPr = options.prFails;
   const schema = stock.setup!;
+  const imported = options.importedAttempts === undefined ? {} : { attempts: options.importedAttempts };
   const bySlug = new Map<string, WorkflowPreview>();
   const initial: WorkflowPreview = {
-    version: 1, revision: 0, schema, values: {}, ...effectiveSetup(schema, {}), valid: true,
+    version: 1, revision: 0, schema, values: imported, ...effectiveSetup(schema, imported), valid: true,
+    ...(options.invalidPaths ? { legacy: { revision: "legacy-one", invalid: ["highRiskPathPatterns"] } } : {}),
     ...(options.prior === "schedule" ? { priorBinding: true, activeVersion: 1 } : options.prior ? {
       priorBinding: options.prior !== "paused", activeVersion: 1,
       priorForgeValues: { attempts: 0, resolveTemplate: "mine" },
       priorForge: { kind: "forge" as const, enabled: options.prior !== "paused", event: "merge-conflict" as const, scope: "only" as const,
         projects: ["/src/Example"], input: { notify: false } },
     } : {}),
-    scope: "agent", availability: { scriptPins: true, forge: true, schedule: true, turn_completed: true }, history: [],
+    scope: "agent", availability: { tasks: options.task !== "unavailable", scriptPins: true, forge: true, schedule: true, turn_completed: true }, history: [],
   };
   const request = vi.fn(async ({ operation, args }: WorkflowDesktopRequest) => {
     const graph = graphs.find(item => item.slug === args.slug && item.version === args.version);
     switch (operation) {
-      case "workflow_list": return [
-        { slug: stock.slug, version: options.prior ? 2 : 1, id: stock.id, builtin: true },
-        ...(options.custom ? [{ slug: custom.slug, version: options.custom.version, id: custom.id }] : []),
-      ];
+      case "workflow_list":
+        if (options.prFails) await Promise.resolve();
+        return [
+          { slug: stock.slug, version: options.prior ? 2 : 1, id: stock.id, builtin: true },
+          ...(options.custom ? [{ slug: custom.slug, version: options.custom.version, id: custom.id }] : []),
+        ];
       case "workflow_get":
         if (options.unavailable) throw new Error("Definition unavailable.");
         if (options.custom && args.slug === custom.slug) return { ...custom, version: args.version };
@@ -72,14 +85,33 @@ function fixture(options: {
       }
       case "workflow_patch_node": {
         if (!graph || graph.slug === stock.slug) throw new Error("Built-in workflow.");
-        const patched = { ...graph, version: graph.version + 1, nodes: [args.node as WorkflowGraph["nodes"][number]] };
+        const patched = patchWorkflowGraph(graph, args);
         graphs.push(patched);
         return patched;
       }
       case "workflow_upsert":
         graphs.push(args.graph as WorkflowGraph);
         return args.graph;
+      case "workflow_pr_runs":
+        if (rejectPr) {
+          rejectPr = false;
+          throw new Error("Lookup failed");
+        }
+        return [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", actor: { backend: "codex", threadId: "agent-1" } }];
       case "workflow_runs":
+        if (!args.runId && options.second && !retried) return { runs: ["run-1", "run-2"].map(id =>
+          ({ slug: stock.slug, version: 1, id, status: "failed", node: "approve", count: 1, micros: 0 })) };
+        if (args.beforeSeq === 101) return {
+          runs: [{ id: "run-1", slug: stock.slug, version: 1, status: "failed", count: 200, micros: 0 }],
+          steps: [{ slug: stock.slug, node: "approve", seq: 1, started: 1, version: 1, recovered: 1,
+            status: "succeeded", port: "approved", inputPreview: '{"approved":false}', outputPreview: "[redacted]",
+            prompts: [{ selections: [{ key: "check", scope: "agent", version: "v3" }], digest: "digest-one", itemIndex: 0 }],
+            routes: [{ original: { backend: "codex" }, effective: { backend: "codex", model: "fallback" },
+              trace: { itemIndex: 0, requested: {}, source: "caller", chosenIndex: 1, phase: "dispatch",
+                worker: { kind: "role", role: "reviewer" }, defaults: {}, skipped: [], hops: [1] },
+              matchedRuleIds: [], matchedRules: [], changed: true, auditReason: "fallback", diagnostics: [] }],
+            accounting: [{ measuredMicros: 20, estimatedMicros: 0, promptCacheSavedMicros: 7, taskStatus: "running", taskId: "task-one" }] }],
+        };
         if (retried && !args.runId) throw new Error("Run list unavailable.");
         if (args.runId === "run-2") return {
           runs: [{ slug: stock.slug, version: 1, id: "run-2", status: "running", node: "approve", count: 1, micros: 0,
@@ -88,11 +120,13 @@ function fixture(options: {
         if (!options.runs) return { runs: [] };
         return {
           runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
-            node: "approve", count: 1, micros: 0, completion: "Merge acknowledged" }],
-          proposal: "Prepare release notes",
+            ...(options.nested ? { rootNode: "approve", node: "child-action",
+              activeChild: { slug: "child", version: 1, node: "child-action" } } : { node: "approve" }), count: 1, micros: 132000, completion: "Merge acknowledged" }],
+          proposal: "Prepare release notes", beforeSeq: 101,
+          spend: { baseline: args.baseline, saved: 450000, measured: 12300, estimated: 21000, promptCacheSavedMicros: 9 },
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
             accounting: [{
-              measuredMicros: 12300, estimatedMicros: 20000,
+              measuredMicros: 12300, estimatedMicros: 20000, promptCacheSavedMicros: 9,
               requested: { template: "merge-verify", selector: "team-verify", backend: "codex", model: "initial",
                 reasoningEffort: "medium", effective: { backend: "claude", model: "routed", reasoningEffort: "high" } },
             }, { measuredMicros: 0, estimatedMicros: 1000 }] }],
@@ -109,19 +143,26 @@ function fixture(options: {
           binding: { kind: "forge", event: options.custom.event, enabled: true, scope: "all", projects: [], input: { notify: false } },
         };
         if (args.action === "read") return { ...setup, version: args.version };
-        const values = { ...setup.priorForgeValues, ...setup.values, ...args.values as object };
+        const values = { ...setup.values, ...setup.priorForgeValues, ...args.values as object };
         for (const [key, value] of Object.entries(values)) if (value === null) delete values[key];
         const next = { ...setup, revision: Number(args.revision), version: Number(args.version), values, ...effectiveSetup(schema, values), binding: args.binding as WorkflowPreview["binding"] };
-        if (args.action === "preview") return next;
+        if (args.action === "preview") return next.effective.requireDatabaseMigrationCheck
+          ? { ...next, availability: { ...next.availability, databaseMigrationCheck: false } } : next;
         const saved = { ...next, revision: setup.revision + 1 };
         bySlug.set(slug, saved);
         return saved;
       }
-      default: throw new Error(operation);
+      default:
+        if (options.task === "denied") throw new Error("private message from owner");
+        if (String(operation).startsWith("workflow_task_")) return {
+          taskId: "task-one", status: options.task ?? (String(operation).endsWith("get") ? "running" : "cancelled"),
+          runId: "run-1", stepId: "approve", iteration: 1, itemIndex: 0, version: 1, deadline: 1000,
+        };
+        throw new Error(operation);
     }
   });
   const threads = [{ source: "codex", id: "agent-1", agent: { name: "Reviewer" } }] as NavigationThreadSummary[];
-  render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} project={options.project}
+  render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} prKey={options.prKey} project={options.project}
     onOpenPrompts={options.onOpenPrompts} onOpenAgent={options.onOpenAgent}
     directories={[{ kind: "directory", label: "Example", path: "/src/Example" },
       { kind: "unlinked", label: "Unlinked" },
@@ -156,6 +197,57 @@ it("previews and enables exactly the typed setup and linked paths the operator r
   fireEvent.click(button("Pause workflow"));
   await screen.findByText("Agent setup · revision 2");
   expect(request.mock.lastCall?.[0].args.binding).toEqual({ ...binding, enabled: false });
+});
+
+it("warns before enabling a required but missing checker and invalidates the warning on edit", async () => {
+  const request = fixture({ project: "/src/Example" });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const check = await screen.findByLabelText("Require database migration check");
+  expect(screen.getByText(/Keep Merge conflicts on in Forge Automation/)).toBeTruthy();
+  expect(check.textContent).toBe("Off");
+  chooseSelectOption(check, "On");
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  const preview = await screen.findByRole("status");
+  expect(preview.textContent).toContain("/src/Example");
+  expect(preview.textContent).toContain("Push blocked");
+  expect(preview.textContent).toContain("checks/database-migration");
+  expect(within(preview).getByText("Require database migration check · On").closest("details")).toBeNull();
+  expect(within(preview).getByText("Maximum repair attempts · 3").closest("details")?.open).toBe(false);
+  expect(button("Enable workflow").matches(":disabled")).toBe(false);
+  expect(request.mock.lastCall?.[0].args.values).toEqual({ requireDatabaseMigrationCheck: true });
+  chooseSelectOption(check, "Off");
+  expect(screen.queryByText(/Push blocked/)).toBeNull();
+  expect(button("Enable workflow").matches(":disabled")).toBe(true);
+});
+
+it("binds the reviewed Git Settings revision after correcting an incompatible import", async () => {
+  const request = fixture({ invalidPaths: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  await screen.findByLabelText("High-risk paths");
+  expect(screen.getByRole("alert").textContent).toContain("Git Settings");
+  fireEvent.click(button("Reset High-risk paths to default"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  await screen.findByRole("status");
+  fireEvent.click(button("Enable workflow"));
+  await screen.findByText("Agent setup · revision 1");
+  expect(request.mock.lastCall?.[0].args).toMatchObject({ action: "bind", legacyRevision: "legacy-one",
+    values: { highRiskPathPatterns: null } });
+});
+
+it("keeps an explicit Off visible even when the current default is Off", async () => {
+  fixture();
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const check = await screen.findByLabelText("Require database migration check");
+  chooseSelectOption(check, "On");
+  chooseSelectOption(check, "Off");
+  chooseSelectOption(screen.getByRole("combobox", { name: "notify" }), "false");
+  fireEvent.click(button("Preview applicability"));
+  const preview = await screen.findByRole("status");
+  expect(within(preview).getByText("Require database migration check · Off").closest("details")).toBeNull();
+  expect(within(preview).getByText("Maximum repair attempts · 3").closest("details")?.open).toBe(false);
 });
 
 it("preselects the project from the Forge shortcut but allows a deliberate change to all projects", async () => {
@@ -249,10 +341,11 @@ it("keeps stock read-only and publishes the copy’s node and route together in 
   fireEvent.click(await screen.findByRole("button", { name: "v1" }));
   await screen.findByText("Node · approve · Changed");
   expect(screen.getByText("Route · approve / approved · Changed")).toBeTruthy();
-  const writes = request.mock.calls.filter(([req]) => req.operation === "workflow_upsert");
+  const writes = request.mock.calls.filter(([req]) => req.operation === "workflow_patch_node");
   expect(writes).toHaveLength(1);
-  expect(writes[0]![0].args.graph).toMatchObject({ id: "mine", slug: "mine", version: 2,
-    nodes: [{ timeoutMs: 4200 }], edges: [{ exit: "done" }, { exit: "stop" }] });
+  expect(writes[0]![0].args).toMatchObject({ slug: "mine", version: 1, changes: [
+    { id: "approve", node: { timeoutMs: 4200 }, edges: [{ exit: "done" }, { exit: "stop" }] },
+  ] });
   expect(stock.nodes[0]!.timeoutMs).toBe(1000);
 });
 
@@ -268,10 +361,21 @@ it("edits a single inspected node only on the new copy", async () => {
     args: { slug: stock.slug + "-copy", version: 1, node: { ...stock.nodes[0], message: "Deploy?\nCheck CI first." } } });
 });
 
+it("labels only effective imported values as coming from Git Settings", async () => {
+  fixture({ importedAttempts: 5 });
+  fireEvent.click(await screen.findByRole("button", { name: "Use template" }));
+  const attempts = await screen.findByLabelText("Maximum repair attempts") as HTMLInputElement;
+  expect(attempts.value).toBe("5");
+  expect(screen.getByText("From Git Settings")).toBeTruthy();
+  fireEvent.change(attempts, { target: { value: "4" } });
+  expect(screen.queryByText("From Git Settings")).toBeNull();
+});
+
 it("shows the active version's choices before an explicit upgrade and preserves a zero override", async () => {
-  const request = fixture({ prior: true });
+  const request = fixture({ prior: true, importedAttempts: 5 });
   fireEvent.click(await screen.findByRole("button", { name: "Move trigger to v2" }));
   expect((await screen.findByLabelText("Maximum repair attempts") as HTMLInputElement).value).toBe("0");
+  expect(screen.queryByText("From Git Settings")).toBeNull();
   expect((screen.getByLabelText("Resolver template") as HTMLInputElement).value).toBe("mine");
   expect(button("Example /src/Example Selected").getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(button("Reset Resolver template to default"));
@@ -288,7 +392,7 @@ it("displays the selected receipt and retries at a failed step only with owner e
   fireEvent.click(await screen.findByRole("button", { name: "Runs" }));
   await screen.findByText("Prepare release notes");
   expect(screen.getByText(/1 node · 2 edges · 1 iteration · 1 step$/)).toBeTruthy();
-  expect(screen.getByText(/approve · 1 step ·/)).toBeTruthy();
+  expect(screen.getByText(/approve · 1 step$/)).toBeTruthy();
   expect(screen.getByText("Merge acknowledged")).toBeTruthy();
   fireEvent.click(button("Retry approve"));
   expect(request).toHaveBeenCalledWith({ operation: "workflow_retry", actor: { backend: "codex", threadId: "agent-1" },
@@ -321,6 +425,19 @@ it("pairs requested and routed models with the cost on the accounted step only",
   expect(summary.textContent).toContain("Template merge-verify · Selector team-verify");
   expect(summary.textContent).toContain("Routed · claude / routed / high");
   expect(screen.getAllByText(/Requested ·/)).toHaveLength(1);
+});
+
+it("separates the measured run cost and cache discount from reservations and modeled savings", async () => {
+  fixture({ runs: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Savings" }));
+  await screen.findByText("Prepare release notes");
+  expect(screen.getByText(/Cost cap usage.*\$0.1320/)).toBeTruthy();
+  expect(screen.queryByText(/Admission estimate.*\$0.1320/)).toBeNull();
+  expect(screen.getByText(/Measured spend.*\$0.0123/)).toBeTruthy();
+  expect(screen.getByText(/Prompt cache.*\$0.000009/)).toBeTruthy();
+  expect(screen.getByText(/Estimated.*\$0.0210/)).toBeTruthy();
+  expect(screen.getByText(/\$0.4500 modeled savings/)).toBeTruthy();
 });
 
 it("keeps a paused Forge upgrade paused with its prior inputs, scope and the new values", async () => {
@@ -357,7 +474,7 @@ it("shows the event retained in a stale scope draft and sends that event after k
   fireEvent.click(button("Refresh"));
   fireEvent.click(await screen.findByRole("button", { name: "Keep edits on revision 2" }));
   expect(screen.getByLabelText("Forge event").textContent).toContain("Pull request review");
-  expect(screen.queryByText(/Enable Auto-fix PR/)).toBeNull();
+  expect(screen.queryByText(/Allow Auto-fix PR/)).toBeNull();
   fireEvent.click(button("Preview applicability"));
   await screen.findByText("Applicability preview");
   expect(request.mock.lastCall?.[0].args.binding).toMatchObject({ event: "pr-review", scope: "except", projects: ["/src/Example"] });
@@ -418,4 +535,86 @@ it("guards prompt and Agent links while another tab owns a draft", async () => {
   fireEvent.click(button("Discard edits"));
   fireEvent.click(button("Open saved prompts"));
   expect(onOpenPrompts).toHaveBeenCalledOnce();
+});
+
+it("opens the PR-selected run, reads earlier receipts and inspects a child without adding its spend again", async () => {
+  const request = fixture({ runs: true, prKey: "github.com/owner/repo#7" });
+  expect((await screen.findByLabelText("Pull request workflow run")).textContent).toContain("run-1");
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  await screen.findByText(/1 recovered failure/);
+  expect(request).toHaveBeenCalledWith({ operation: "workflow_runs", actor: { backend: "codex", threadId: "agent-1" },
+    args: { slug: stock.slug, runId: "run-1", baseline: "regular", beforeSeq: 101 } });
+  expect(screen.getAllByText("check · agent · v3").length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/Prompt cache savings.*[$]0.000007/)).toHaveLength(1);
+  const inspector = within(screen.getByRole("region", { name: "Node inspector" }));
+  fireEvent.click(inspector.getByText(/Step 1 · succeeded/));
+  fireEvent.click(inspector.getByText("Model route · item 1"));
+  expect(inspector.getByText("Why this model")).toBeTruthy();
+  expect(inspector.getByText(/Role reviewer/)).toBeTruthy();
+  fireEvent.click(button("Open task"));
+  await screen.findByText(/Run run-1 · approve v1/);
+  fireEvent.click(button("Cancel task"));
+  await screen.findByText("Task task-one · cancelled");
+  fireEvent.click(button("Later steps"));
+  await screen.findByText("Prepare release notes");
+});
+
+it("keeps the last task status and suppresses owner exceptions on both actions", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "denied" });
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open task" }));
+  await screen.findByText(/Couldn’t read this task/);
+  fireEvent.click(button("Cancel task"));
+  await screen.findByText(/Couldn’t cancel this task/);
+  expect(screen.getByText("Task task-one · running")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("private message from owner");
+});
+
+it("treats unknown task outcomes as terminal and never retries automatically", async () => {
+  const request = fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "unknown" });
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open task" }));
+  await screen.findByText("Task task-one · Unconfirmed outcome");
+  expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
+  expect(request.mock.calls.filter(([call]) => call.operation === "workflow_retry")).toHaveLength(0);
+});
+
+it.each(["picker", "retry"])("clears PR selection after a %s and permits returning to that run", async method => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", second: true });
+  await screen.findByText("Prepare release notes");
+  const pr = () => screen.getByLabelText("Pull request workflow run");
+  if (method === "picker") chooseSelectOption(screen.getByLabelText("Workflow run"), /run-2/);
+  else fireEvent.click(button("Retry approve"));
+  await screen.findByText(/Retry of run-1/);
+  expect(pr().textContent).not.toContain("run-1");
+  chooseSelectOption(pr(), /run-1/);
+  await screen.findByText("Prepare release notes");
+  expect(screen.getByLabelText("Workflow run").textContent).toContain("run-1");
+});
+
+it("does not lose a PR lookup failure when the catalog loads afterward", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", prFails: true });
+  await screen.findByRole("alert");
+  expect(button("Refresh")).toBeTruthy();
+  expect(screen.queryByText("Loading pull request runs…")).toBeNull();
+  fireEvent.click(button("Refresh"));
+  const picker = await screen.findByLabelText("Pull request workflow run");
+  expect(screen.queryByText(/Couldn’t load pull request runs/)).toBeNull();
+  chooseSelectOption(picker, /run-1/);
+  await screen.findByText("Prepare release notes");
+});
+
+it("shows the root call site when the active step belongs to a child graph", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", nested: true });
+  await screen.findByText(/Running sub-workflow/);
+  expect(document.querySelector('[aria-current="step"]')?.textContent).toContain("approve");
+});
+
+it("does not offer task operations on an owner without the registered task contract", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "unavailable" });
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  await screen.findByText(/1 recovered failure/);
+  expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open task" })).toBeNull();
+  expect(screen.getByText("Task task-one · running")).toBeTruthy();
 });

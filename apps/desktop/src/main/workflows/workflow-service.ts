@@ -1,4 +1,7 @@
-import { isTurnRouteSelector } from "@pwragent/shared/turn-routing";
+import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
+import { factoryAgent, isTurnRouteSelector } from "@pwragent/shared/turn-routing";
+import { isPromptValues, type PromptReceipt } from "@pwragent/shared/prompt-template";
+import { checkPromptData, promptReceipt, PromptSkipped } from "../saved-prompts/prompt-template-service";
 import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import { savingsRequest } from "@pwragent/shared/automation-savings";
 import { deliverForge, forgeFingerprint, forgeInput, sameSelection, type ForgeDelivery } from "./forge-delivery";
@@ -7,25 +10,29 @@ import type { WorkflowForgeContext } from "@pwragent/owner-core/workflow-graph-e
 import type { WorkflowDesktopRequest, WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { WorkflowDelivery } from "../storage/desktop-workflow-graph-storage";
 import { computeNextAutomationRunAt } from "../automations/automation-schedule";
-import { checkWorkflowData, configureWorkflow, redactWorkflowData } from "./workflow-setup";
+import { checkWorkflowData, configureWorkflow, connectorNodes, redactWorkflowData } from "./workflow-setup";
 import { AUTOMATION_EVALUATION_RETRY_MS } from "../automations/automation-scheduler";
-import type { MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
+import { DEFAULT_MERGE_CONFLICT_WORKFLOW, type MergeConflictWorkflowSettings } from "@pwragent/shared/contracts/settings";
 import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
 import { withConflictWorktree } from "./merge-conflict-git";
+import { findDatabaseMigrationChecker } from "./database-migration-check";
+import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
 import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
-import { randomUUID } from "node:crypto";
+import { eventInput, messageSource } from "./workflow-events";
+import { workflowEventKey, type WorkflowInbound, type WorkflowSetup } from "@pwragent/shared/workflow-setup";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  StaleWorkflowCheckpoint, WorkflowEngine, workflowSummary, type WorkflowActor, type WorkflowRun,
+  StaleWorkflowCheckpoint, WorkflowEngine, workflowSummary, suppressedScript, type WorkflowActor, type WorkflowRun,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
-  validateWorkflowGraph, workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData,
+  patchWorkflowGraph, validateWorkflowGraph, workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData,
 } from "@pwragent/shared/workflow-graph";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
-import { validateWorkflowRequest, type WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
+import { isWorkflowOperation, validateWorkflowRequest, type WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { readTurnStatus } from "../app-server/backend-registry-notifications";
 import { getMainLogger } from "../log";
@@ -44,7 +51,13 @@ import { eventReceipt } from "./pr-event-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
 const log = getMainLogger("pwragent:workflows");
-type WorkflowScheduling = { available: () => boolean; eventsEnabled?: () => boolean; changed: () => void };
+type WorkflowScheduling = {
+  inboundEnabled?: () => boolean;
+  available: () => boolean;
+  eventsEnabled?: () => boolean;
+  changed: () => void;
+  legacyConflict?: () => MergeConflictWorkflowSettings | undefined;
+};
 type TerminalListener = (event: AgentEvent) => void;
 type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation>;
 
@@ -97,6 +110,8 @@ export class WorkflowService {
     revision: number; reason: "checkpoint_unavailable" | "persistence_failed";
   }>();
 
+  private readonly tasks: WorkflowTasks;
+
   constructor(
     private readonly host: DesktopBackendRegistry,
     private readonly observe: Observe,
@@ -104,7 +119,10 @@ export class WorkflowService {
     private readonly canonicalize: (url: string) => string,
     private readonly store = workflowGraphStorage(builtinWorkflows),
     private readonly scripts = new ScriptService(host),
-  ) {}
+  ) {
+    this.tasks = new WorkflowTasks(store, host, (actor, args) => this.authorize(actor, args),
+      (turn, signal) => this.wait(turn, { type: "wait", when: "turn_completed", turnId: turn.turnId }, signal));
+  }
 
   private unsubscribeEvents?: () => void;
   private scheduling?: WorkflowScheduling;
@@ -119,23 +137,29 @@ export class WorkflowService {
         || readTurnStatus(notification.params.turn) !== "completed") return;
       const { threadId, turnId } = notification.params;
       if (!threadId || !turnId) return;
-      for (const row of this.store.setup.event({ backend, threadId, turnId }, turnId)) {
+      const source = { backend, threadId, turnId };
+      const selector = workflowEventKey({ kind: "turn_completed", enabled: true, input: {}, turnId });
+      void this.dispatchEvents(selector, createHash("sha256").update(selector).digest("hex"), enabled, Date.now, source)
+        .catch(() => log.warn("Workflow event lookup failed"));
+      for (const row of this.store.setup.event(source, turnId)) {
         void this.deliver(row, Date.now, enabled).catch(() => {
           log.warn("Workflow completion binding was not admitted");
         });
       }
     });
     this.host.workflowHandler = this.handle;
+    this.tasks.recover(isProcessAlive);
     const runs = this.store.recover(isProcessAlive, (id, revision, pending) => {
       log.warn("Workflow checkpoint unavailable", { id, revision, pending });
       if (pending) this.pending.set(id, { revision, reason: "checkpoint_unavailable" });
     });
-    for (const run of runs) this.launch(run, this.engine(run.actor, run.forge));
+    for (const run of runs) this.launch(run, this.engine(run.actor, run.forge, run.source === "inbound_message"));
   }
 
   stop() {
     this.stopped = true;
     this.feedback.stop();
+    this.tasks.stop();
     this.unsubscribeEvents?.();
     this.scheduling = undefined;
     if (this.host.workflowHandler === this.handle) this.host.workflowHandler = undefined;
@@ -211,7 +235,45 @@ export class WorkflowService {
     }
   }
 
+  private inboundEnabled() {
+    return !this.stopped && (this.scheduling?.eventsEnabled?.() ?? true) && !!this.scheduling?.inboundEnabled?.();
+  }
+
+  private async dispatchEvents(selector: string, fingerprint: string, enabled: () => boolean,
+    clock: () => number, source?: WorkflowActor, message?: WorkflowInbound) {
+    const rows = this.store.setup.eventCandidates(selector, source);
+    for (const row of rows) {
+      try {
+        if (!enabled()) return;
+        const saved = this.store.read(row.file) as WorkflowSetup;
+        // The first matching rule owns the input and cooldown. A broader
+        // overlap cannot bypass its cooldown or launch a second run.
+        const rule = saved.triggers?.find(candidate => candidate.enabled && workflowEventKey(candidate) === selector
+          && (candidate.kind !== "inbound_message" || message?.text.startsWith(candidate.prefix ?? "")));
+        if (!rule) continue;
+        const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
+        const actor = { backend, threadId, turnId: randomUUID() };
+        await this.authorize(actor);
+        const engine = this.engine(actor, undefined, !!message);
+        const run = this.store.setup.admitEvent(row, selector, rule, fingerprint, clock(), () => {
+          if (!enabled()) return;
+          const graph = this.store.get(row.slug, row.version);
+          return engine.create(graph, eventInput(graph, rule, message), actor, saved.values,
+            { source: rule.kind, setupRevision: row.revision });
+        });
+        if (run) this.launch(run, engine);
+      } catch {
+        log.warn("Workflow event not admitted");
+      }
+    }
+  }
+
   readonly schedules = {
+    inbound: async (event: WorkflowInbound, permitted: () => boolean, clock: () => number = Date.now) => {
+      const source = messageSource(event);
+      if (source) await this.dispatchEvents(source.selector, source.fingerprint,
+        () => this.inboundEnabled() && permitted(), clock, undefined, source.dynamic);
+    },
     next: () => this.stopped ? undefined : this.store.setup.next(),
     evaluate: (now: number, available: () => boolean, clock: () => number = () => now) => {
       const rows = this.store.setup.due(now);
@@ -251,8 +313,26 @@ export class WorkflowService {
 
   async desktop(request: WorkflowDesktopRequest) {
     const { actor, operation, args } = request;
-    workflowCheck(["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
-      "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions",
+    if (operation === "workflow_pr_runs") {
+      workflowCheck(!this.stopped && typeof args.prKey === "string" && args.prKey.length <= 2048, "PR key");
+      // Desktop-only jump list. Never trust graph inputs to establish a PR link.
+      // The full run read separately reauthorizes the selected Agent.
+      const runs = this.store.prRuns(args.prKey);
+      const access = new Map<string, boolean>();
+      for (const { actor } of runs) {
+        const key = JSON.stringify(actor);
+        if (access.has(key)) continue;
+        try {
+          await this.authorize({ ...actor, turnId: randomUUID() });
+          access.set(key, true);
+        } catch {
+          access.set(key, false);
+        }
+      }
+      return runs.filter(row => access.get(JSON.stringify(row.actor)));
+    }
+    workflowCheck(isWorkflowOperation(operation) && ["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
+      "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions", "workflow_task_get", "workflow_task_cancel",
       "workflow_copy", "workflow_upsert", "workflow_patch_node"].includes(operation), "desktop operation");
     const publicRead = ["workflow_list", "workflow_get", "workflow_versions", "workflow_validate"].includes(operation);
     workflowCheck(publicRead || (actor && isAppServerBackendKind(actor.backend)
@@ -261,6 +341,10 @@ export class WorkflowService {
     return this.handle(operation, args, {
       backend: actor?.backend ?? "codex", threadId: actor?.threadId ?? "", transport: "mcp",
     });
+  }
+
+  private get tasksAvailable() {
+    return isWorkflowOperation("workflow_task_get") && isWorkflowOperation("workflow_task_cancel");
   }
 
   private get pinsAvailable() {
@@ -280,7 +364,7 @@ export class WorkflowService {
       case "workflow_versions": return this.store.versions(workflowKey(args.slug));
       case "workflow_get": return redactWorkflowData(this.store.get(workflowKey(args.slug), version));
       case "workflow_validate":
-        validateWorkflowGraph(args.graph);
+        validateWorkflowGraph(args.graph, this.tasksAvailable);
         checkWorkflowData(args.graph);
         return { valid: true };
     }
@@ -288,39 +372,63 @@ export class WorkflowService {
     caller.signal?.throwIfAborted();
     workflowCheck(!this.stopped, "owner stopped");
     switch (operation) {
+      case "workflow_task_get":
+      case "workflow_task_cancel":
+        return this.tasks.inspect(actor, args.taskId, operation === "workflow_task_cancel");
+      case "workflow_task_start":
+        workflowCheck(caller.turnId, "stable caller turn");
+        return this.tasks.start(actor, args, caller.signal, caller.scriptRouting);
       case "workflow_runs": {
         const history = this.store.runs(actor, id, args.slug === undefined ? undefined : workflowKey(args.slug),
-          savingsRequest({ days: 7, baseline: args.baseline ?? "regular" }).baseline);
+          savingsRequest({ days: 7, baseline: args.baseline ?? "regular" }).baseline,
+          args.beforeSeq === undefined ? undefined : workflowNumber(args.beforeSeq, 10_001));
         const summary = history.runs[0];
         if (!id || summary?.exit !== "proposed" || !summary.completion) return history;
         const key = this.store.load(actor, id).frames[0]?.outputs.plan;
         const proposal = key && workflowObject(this.store.read(key)).proposal;
         return typeof proposal === "string" ? { ...history, proposal: redactWorkflowData(proposal.slice(0, 4096)) } : history;
       }
-      case "workflow_setup":
-        return configureWorkflow(this.store, actor, args, {
+      case "workflow_setup": {
+        const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
+        const preview = configureWorkflow(this.store, actor, args, {
+          tasks: this.tasksAvailable,
+          inbound_message: this.inboundEnabled(),
           schedule: this.scheduling?.available() ?? false,
           forge: this.scheduling?.eventsEnabled?.() ?? true,
           turn_completed: !!this.unsubscribeEvents && (this.scheduling?.eventsEnabled?.() ?? true),
           scriptPins: this.pinsAvailable,
-        }, () => this.scheduling?.changed());
+        }, () => this.scheduling?.changed(), this.scheduling?.legacyConflict?.(), graph);
+        if (args.action === "preview" && preview.binding?.kind === "forge" && preview.binding.event === "merge-conflict"
+          && preview.effective.requireDatabaseMigrationCheck === true && graph.nodes.some(node => node.type === "tool" && node.name === "merge_conflict_push")) {
+          preview.availability.databaseMigrationCheck = !!await findDatabaseMigrationChecker();
+        }
+        if (!this.pinsAvailable) return preview;
+        try {
+          const { nodes, incomplete } = connectorNodes(graph, (slug, childVersion) => this.store.get(slug, childVersion));
+          const connectors = await this.scripts.connectors(actor, nodes,
+            async () => (await this.host.readThreadMcpConnections(actor)).connectionIds);
+          if (connectors.length) preview.connectors = connectors;
+          if (incomplete) preview.connectorsUnavailable = true;
+          return preview;
+        } catch {
+          // A setup edit may already be committed. Keep its receipt intact.
+          return { ...preview, connectorsUnavailable: true };
+        }
+      }
       case "workflow_copy": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         checkWorkflowData(graph);
+        validateWorkflowGraph(graph, this.tasksAvailable);
         return this.store.publish({ ...graph, id: workflowKey(args.newId), slug: workflowKey(args.newSlug), version: 1 });
       }
       case "workflow_upsert":
         checkWorkflowData(args.graph);
-        return this.store.publish(validateWorkflowGraph(args.graph));
+        return this.store.publish(validateWorkflowGraph(args.graph, this.tasksAvailable));
       case "workflow_patch_node": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
-        const node = workflowObject(args.node);
-        const index = graph.nodes.findIndex((n) => n.id === node.id);
-        workflowCheck(index >= 0, "patch target");
-        const nodes: unknown[] = [...graph.nodes];
-        nodes[index] = node;
-        checkWorkflowData(node);
-        return this.store.publish(validateWorkflowGraph({ ...graph, version: graph.version + 1, nodes }));
+        const next = patchWorkflowGraph(graph, args, this.tasksAvailable);
+        checkWorkflowData(next);
+        return this.store.publish(next);
       }
       case "workflow_cancel": {
         const run = this.store.load(actor, id);
@@ -333,6 +441,7 @@ export class WorkflowService {
         const run = this.store.load(actor, id);
         const from = args.from === undefined ? "entry" : args.from;
         workflowCheck(from === "entry" || from === "failed_step", "retry starting point");
+        workflowCheck(run.source !== "inbound_message", "message events cannot be replayed manually");
         workflowCheck(run.forge?.event !== "merge-conflict", "unsafe retry. Merge stages require a live Forge incident.");
         const engine = this.engine(actor, run.forge);
         return this.launch(engine.retry(run, actor, from), engine);
@@ -396,29 +505,37 @@ export class WorkflowService {
   async runConflict(input: MergeConflictDispatch, settings: MergeConflictWorkflowSettings, event?: ForgeDelivery) {
     const { backend, threadId } = event?.match.actor ?? input;
     const actor = { backend, threadId, turnId: randomUUID() };
+    let requireDatabaseMigrationCheck = false;
     if (event) {
       const { match } = event;
       const graph = this.store.get(match.slug, match.version);
       if (!graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_"))) {
         const result = await this.dispatchForge(event);
-        return result ? "Merge conflict workflow started · " + result.id : null;
+        return result ? "Merge conflict workflow · " + match.slug + " · " + result.id : null;
       }
-      await this.authorize(actor);
+      requireDatabaseMigrationCheck = conflictControls(graph, match.values).requireDatabaseMigrationCheck;
+      // Legacy model pins belong only to their named resolver. A new copy
+      // starts from the live catalog and its own selectors.
+      if (settings.workflowSlug !== match.slug) settings = DEFAULT_MERGE_CONFLICT_WORKFLOW;
       settings = { ...settings, enabled: true, workflowSlug: match.slug };
       const admit = event.canAdmit;
       input = { ...input, canAdmit: async () => {
         await this.authorize(actor);
-        return await admit() && !this.stopped && sameSelection(this.selected(event), match);
+        if (!await admit() || this.stopped) return false;
+        // PR admission checks the owner, not the bound Agent. That Agent can
+        // lose its project while the owner awaits a lease or workspace check.
+        const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
+        return roots.includes(event.context.project) && !this.stopped && sameSelection(this.selected(event), match);
       } };
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
     const unavailable = new Map<string, string[]>();
-    return withConflictWorktree(input, tree => resolveConflict(this.store, actor, input, tree, settings, {
-      render: async (name, vars) => {
+    return withConflictWorktree({ ...input, requireDatabaseMigrationCheck }, tree => resolveConflict(this.store, actor, input, tree, settings, {
+      render: async (name, vars, record) => {
         const { service } = await this.host.promptTemplateOwner({
           ...actor, transport: "mcp", ...(event ? { scriptProject: event.context.project } : {}),
         }, false);
-        return service.render(name, { vars });
+        return service.render(name, { vars, record });
       },
       ready: () => this.host.isResearchDecisionsReady(),
       model: async tier => {
@@ -519,7 +636,7 @@ export class WorkflowService {
     }
   }
 
-  private engine(actor: WorkflowActor, forge?: WorkflowForgeContext) {
+  private engine(actor: WorkflowActor, forge?: WorkflowForgeContext, inbound = false) {
     return new WorkflowEngine(this.store, {
       completion: run => eventReceipt(run, this.store),
       now: Date.now,
@@ -532,16 +649,33 @@ export class WorkflowService {
           const allowed = () => node.authority !== "factory" || this.factoryAllowed(actor);
           workflowCheck(allowed(), "Factory authority");
           const answer = await this.host.workflowApproval(actor, node.message, signal);
-          if (answer === "approved") workflowCheck(allowed(), "Factory authority");
+          if (answer === "approved") {
+            // Approvals can outlive the trigger turn and the original owner.
+            await this.authorize(actor);
+            signal.throwIfAborted();
+            workflowCheck(allowed(), "Factory authority");
+          }
           return answer;
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal, accepted, step, origin, reportSpend) => {
+      journaled: true,
+      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
+        let latest: PromptReceipt | undefined;
+        const record = (receipt: PromptReceipt) => {
+          latest = receipt;
+          signal.throwIfAborted();
+          if (origin.itemIndex !== undefined) receipt.itemIndex = origin.itemIndex;
+          (step.prompts ??= []).push(receipt);
+        };
         switch (node.type) {
           case "script": {
+            if (inbound) {
+              workflowCheck(this.pinsAvailable && node.pin && !node.inference, "message script pin");
+              return this.scripts.workflow(actor, node.slug, args, signal, node.pin, undefined, undefined, undefined, undefined, true);
+            }
             workflowCheck(!node.pin || this.pinsAvailable, "script revision pinning unavailable");
             let input = args;
             if (node.slug === "dreaming-scan") {
@@ -563,7 +697,8 @@ export class WorkflowService {
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
             const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
-              node.inference === "bounded" ? reportSpend : undefined, forge);
+              node.inference === "bounded" ? reportSpend : undefined, forge, record, reportRoute);
+            if (latest?.skipped) return suppressedScript;
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());
             if (step.slug !== "dreaming") return drafts;
@@ -584,44 +719,82 @@ export class WorkflowService {
             }
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             if (forge && forgeReads.has(node.name)) args = { ...args, repository: forge.repository };
+            if (node.name.startsWith("prompt_template_")) {
+              const output = await this.host.callScriptTool(actor, node.name, args, signal, {
+                scriptProject: forge?.project, capabilities: { tools: [node.name] },
+              });
+              if (node.name === "prompt_template_render") {
+                const { receipt } = output as { receipt: PromptReceipt };
+                record(receipt);
+              }
+              return output;
+            }
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
             const { service } = await this.host.promptTemplateOwner({
               ...actor, transport: "mcp", ...(forge ? { scriptProject: forge.project } : {}),
             }, true);
-            const vars = Object.fromEntries(Object.entries(args).map(([key, value]) =>
-              [key, ["string", "boolean", "number"].includes(typeof value) ? value as string | boolean | number : JSON.stringify(value)]));
-            const prompt = await service.render(node.template, { vars });
-            const assigned = this.host.assignedAgents;
-            if (node.target) {
-              workflowCheck(assigned, "assigned agent service");
-              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined,
-                { origin, accepted });
+            const vars = args;
+            workflowCheck(isPromptValues(vars), "prompt variables");
+            let prompt: string;
+            try {
+              if (node.template !== undefined) {
+                const allowed = this.host.assignedAgents?.store.tools(actor);
+                workflowCheck(!allowed || allowed.includes("prompt_template_render"), "prompt tool grant");
+                prompt = await service.render(node.template, { vars, record });
+              } else {
+                checkPromptData(node.prompt);
+                prompt = node.prompt;
+                record(promptReceipt(prompt));
+              }
+              const assigned = this.host.assignedAgents;
+              const agent = node.target?.agent ?? factoryAgent(node.selection?.worker);
+              if (agent) {
+                workflowCheck(assigned, "assigned agent service");
+                const receipt = latest;
+                return await assigned.dispatch(actor, agent, prompt, vars, "workflow", signal, node.template, undefined,
+                  { origin, accepted, forgeProject: forge?.project, prompt: receipt }, node.selection, reportRoute);
+              }
+            } catch (error) {
+              if (error instanceof PromptSkipped) return { skipped: true };
+              throw error;
             }
+            const assigned = this.host.assignedAgents;
             const cwd = forge?.project ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
-            const automationRunId = randomUUID();
-            const role = isTurnRouteSelector(node.role) ? node.role : undefined;
+            const automationRunId = origin.taskId ?? randomUUID();
+            const role = node.role && isTurnRouteSelector(node.role) ? node.role : undefined;
             const routing = { callerKind: "workflow", role, stepKind: role ?? "agent_turn", selector: node.selector,
               provenance: forge ? "forge" : this.host.currentTurnInputSource?.(actor) ?? "unknown", projectKey: "directory:" + cwd };
-            const selected = node.selector && await this.host.turnRouting?.handoff(routing, node.backend, node);
-            const model = selected || node;
+            const serviceRouting = this.host.turnRouting;
+            const model = await (async () => {
+              if (node.selection) {
+                workflowCheck(serviceRouting, "turn routing unavailable");
+                return serviceRouting.prepareSelection(routing, {
+                  backend: actor.backend, callerKind: routing.callerKind, stepKind: routing.stepKind,
+                  projectKey: routing.projectKey, provenance: routing.provenance,
+                }, node.selection, reportRoute);
+              }
+              workflowCheck(node.backend, "worker backend");
+              return node.selector && await serviceRouting?.handoff(routing, node.backend, node, undefined, reportRoute) || node;
+            })();
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
             const execute = () => this.terminal(automationRunId, signal, forge ? "worker" : "step", async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
                 backend: model.backend, agentBackend: actor.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
-                automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
+                automationRunId, automationName: "Workflow " + (node.role ?? step.node), suppressBindingBroadcast: true,
+                ...(origin.taskId ? { persistWorkflowTurn: true } : {}),
                 routing,
               });
               const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
               const record = () => accepted(target, turn.effectiveModel);
               if (assigned) {
-                assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template, roleSlug: node.role,
+                assigned.store.start({ parent: actor, child: target, workflow: origin, title: node.template ?? "Workflow turn", roleSlug: node.role,
                   model: turn.effectiveModel?.model ?? model.model, agentMode: "isolated",
-                  navigable: model.backend !== "codex" && model.backend !== "claude",
+                  navigable: !!origin.taskId || (model.backend !== "codex" && model.backend !== "claude"),
                   status: "running", startedAt }, record);
               } else {
                 record();
@@ -649,7 +822,7 @@ export class WorkflowService {
               if (child) assigned?.store.finish(child, "completed");
               return output;
             } catch (error) {
-              if (child) {
+              if (child && signal.reason !== "shutdown") {
                 const status = signal.reason === "timeout" ? "timeout" : signal.aborted ? "cancelled" : "failed";
                 assigned?.store.finish(child, status);
               }
@@ -657,7 +830,7 @@ export class WorkflowService {
             }
           }
         }
-      },
+      }),
     });
   }
 
@@ -683,7 +856,7 @@ export class WorkflowService {
               resolve({ prUrl: pr.url, headSha: pr.headSha, baseRefName: pr.baseRefName });
             } else resolve("ok");
           }
-          if (state === "failed") reject(new Error("Prerequisite failed"));
+          if (state === "failed") reject(new WorkflowTurnFailed("Prerequisite failed"));
         } while (dirty && !signal.aborted);
         reading = false;
       };
@@ -693,11 +866,11 @@ export class WorkflowService {
           if (backend !== actor.backend || (notification.method !== "turn/completed"
             && notification.method !== "turn/failed" && notification.method !== "turn/cancelled")
             || notification.params.threadId !== actor.threadId || notification.params.turnId !== node.turnId) return;
-          if (notification.method !== "turn/completed") return reject(new Error("Prerequisite failed"));
+          if (notification.method !== "turn/completed") return reject(new WorkflowTurnFailed("Prerequisite failed"));
           const status = readTurnStatus(notification.params.turn);
           if (status === "completed") return resolve("ok");
           if (status === "interrupted" || status === "cancelled" || status === "failed") {
-            return reject(new Error("Prerequisite failed"));
+            return reject(new WorkflowTurnFailed("Prerequisite failed"));
           }
         } else if (notification.method === "pullRequest/status/updated") {
           const pr = notification.params.pr;
@@ -812,6 +985,11 @@ export class WorkflowService {
     const unsubscribe = this.listenForTerminal(key, observe);
     const stop = () => {
       if (pending.target && !settled) {
+        if (signal.reason === "shutdown" && lifetime === "step") {
+          settled = true;
+          terminal.reject(signal.reason);
+          return;
+        }
         void this.host.interruptTurn(pending.target).catch(() => {
           log.warn("Workflow interrupt failed.");
         });

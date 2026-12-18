@@ -152,6 +152,38 @@ it("mocks only an exact declared connector and never invokes a grant as a tool",
   }
 });
 
+it("gives versioned and revision-pinned legacy fixtures the same denial as execution", async () => {
+  const home = mkdtempSync(path.join(tmpdir(), "script-pin-"));
+  vi.stubEnv("PWRAGENT_HOME", home);
+  const { db, scripts, tool } = fixture();
+  try {
+    const slug = "legacy-connector";
+    const { version, revision } = await scripts.handle("script_upsert", {
+      slug, capabilities: { tools: ["call_mcp_tool", "mcp__selected__issues.get"] },
+      source: `export default async function(ctx) {
+        try {
+          await ctx.tools.call_mcp_tool({ connectionId: "selected", toolName: "issues.get", schemaRevision: "session", arguments: {} });
+          return { code: "called" };
+        } catch (error) { return { code: error.code }; }
+      }`,
+    }, author) as { version: number; revision: string };
+    const mockTools = { call_mcp_tool: { ok: true } };
+    for (const pin of [{ version }, { revision }]) {
+      for (const action of ["script_run", "script_test"] as const) {
+        const args = action === "script_test" ? { slug, ...pin, mockTools } : { slug, ...pin };
+        expect(await scripts.handle(action, args, author))
+          .toMatchObject({ status: "succeeded", result: { code: "CAPABILITY_DENIED" } });
+      }
+    }
+    expect(await scripts.handle("script_test", { slug, mockTools }, author)).toMatchObject({ result: { code: "called" } });
+    expect(tool).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it("isolates an oversized dry-run result from the published revision", async () => {
   const home = mkdtempSync(path.join(tmpdir(), "script-dry-run-"));
   vi.stubEnv("PWRAGENT_HOME", home);

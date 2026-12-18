@@ -110,6 +110,8 @@ export type ThreadUsageLineRecord = {
   cacheWriteInputTokens?: number;
   cachedInputCostMicros: number;
   cachedInputTokens: number;
+  /** The provider supplied the count, including an explicit zero. Older lines may lack this evidence. */
+  cacheReadsReported?: true;
   completedAt?: number;
   createdAt: number;
   currency: string;

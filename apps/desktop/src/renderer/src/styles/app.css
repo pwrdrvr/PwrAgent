@@ -20490,6 +20490,8 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .model-selectors__target {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 7px;
   color: var(--text-primary);
@@ -20500,6 +20502,12 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .model-selectors__footer {
   padding: 10px 18px;
+}
+
+/* An ordered group can grow taller than the Settings sheet. Let the heading
+   scroll away so it cannot cover Selection when focus returns to the field. */
+.model-selectors__preview > .settings-section__header-button {
+  position: static;
 }
 
 .model-selectors__dry-run {
@@ -20574,6 +20582,44 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 12px;
+}
+
+.model-selectors__order {
+  container-type: inline-size;
+  display: grid;
+  grid-column: 1 / -1;
+  min-width: 0;
+  gap: 12px;
+  padding-block: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.model-selectors__member {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.model-selectors__member-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+
+@container (max-width: 400px) {
+  .model-selectors__member {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.model-selectors__result--section summary {
+  padding-block: 8px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
 }
 
 .model-selectors__enabled {
@@ -79403,4 +79449,59 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-mcp-app pre {
   max-height: 12rem;
   overflow: auto;
+}
+
+.prompt-library,
+.prompt-library label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.prompt-library {
+  padding: 16px;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.prompt-library__fields,
+.prompt-library__actions {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.prompt-library__fields label,
+.prompt-library__actions span {
+  flex: 1 1 180px;
+}
+
+.prompt-library__actions {
+  align-items: center;
+}
+
+.prompt-library textarea.settings-input,
+.prompt-library pre {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  font-size: var(--editor-text-size);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  color: var(--text-primary);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.prompt-library pre {
+  max-height: 20rem;
+  overflow: auto;
+  padding: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
 }

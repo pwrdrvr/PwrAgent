@@ -78,11 +78,14 @@ it.each(["auto", "always", "never"] as const)("enforces %s with fresh inspection
   const f = fixture();
   f.settings.verificationPolicy = policy;
   f.verdicts.unshift({ correct: "yes", verification: "run_checks" });
-  await f.run();
+  const receipt = await f.run();
   expect(f.calls[0]).toBe("lowRisk/low-risk-resolver");
   expect(f.calls.includes("testRunner/verify")).toBe(policy !== "never");
   expect(f.tree.inspect).toHaveBeenCalledTimes(policy === "never" ? 1 : 2);
   expect(f.notice).toHaveBeenCalledOnce();
+  expect(f.notice).toHaveBeenCalledWith(expect.any(String), receipt);
+  expect(receipt).toContain("checks " + (policy === "never" ? "skipped" : "passed"));
+  expect(receipt).toMatch(/localWorktreeSynced: false$/);
 });
 
 it("routes the classifier and judge through configured decisions", async () => {
@@ -546,4 +549,14 @@ it("holds the checkout through cancellation until the resolver finishes", async 
   await expect(task).resolves.toBeNull();
   expect(held).toBe(1);
   expect(f.tree.push).not.toHaveBeenCalled();
+});
+
+it("admits two $1 high-risk stops on a $2 copy and refuses the next reservation", async () => {
+  const f = copyFixture();
+  f.match.values = { maxCostUsd: 2, lowRiskMaxFiles: 0, classifier: "none" };
+  f.tree.continueRebase.mockResolvedValueOnce(conflict);
+  await expect(f.runCopy()).rejects.toThrow(/maxCostUsd/);
+  expect(f.calls).toEqual(["highRisk/high-risk-resolver", "highRisk/high-risk-resolver"]);
+  expect(f.tree.push).not.toHaveBeenCalled();
+  expect(f.notice).not.toHaveBeenCalled();
 });

@@ -46,7 +46,7 @@
 /* How savings are counted */
 .savings-explain {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px 24px;
   margin: -8px 0 0;
   padding: 14px 16px;
@@ -64,8 +64,9 @@
   gap: 24px;
   margin: 0;
 }
-.savings-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.savings-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .savings-kpis > div {
+  overflow-wrap: anywhere;
   padding: 12px 16px;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
@@ -77,7 +78,7 @@
   font-weight: 650;
   color: var(--text-primary);
 }
-.savings-kpis > div:first-child dd:first-of-type { color: var(--accent-bright); }
+.savings-kpis > .savings-modeled { border-style: dashed; background: transparent; }
 
 /* Dreaming */
 .savings-dreaming { display: grid; gap: 10px; }
@@ -247,8 +248,13 @@
 @container (max-width: 1040px) {
   .savings-tables { grid-template-columns: minmax(0, 1fr); }
 }
-@container (max-width: 840px) {
+@container (max-width: 620px) {
   .savings-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 360px) {
+  .savings-kpis { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 840px) {
   .savings-explain { grid-template-columns: minmax(0, 1fr); }
   .savings-report, .savings-start { padding: 16px; gap: 16px; }
   .savings-proposals li { grid-template-columns: auto minmax(0, 1fr); }

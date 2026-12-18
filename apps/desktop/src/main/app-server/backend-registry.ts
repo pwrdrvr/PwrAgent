@@ -2213,9 +2213,11 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
-  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject }, preview) => {
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject, source }, preview) => {
     const ref = { backend, threadId };
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    const author = buildThreadIdentityKey(backend, threadId);
+    const identity = { author: (source === "script" ? "Script · " : "MCP · ") + author, agentId: overlay?.agent ? JSON.stringify([resolveActiveProfileName(), author]) : undefined };
     if (scriptProject !== undefined) {
       const roots = await this.resolveThreadFileAccessRoots(backend, threadId);
       if (!scriptProject || !roots.includes(scriptProject)) throw new Error("Prompt project outside worker scope");
@@ -2228,7 +2230,7 @@ export class DesktopBackendRegistry {
           projectPath: scriptProject, repo: { path: scriptProject },
           thread: { id: threadId, title: overlay?.title },
           git: { base: live?.baseBranch },
-        }),
+        }, identity),
       };
     }
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
@@ -2250,7 +2252,7 @@ export class DesktopBackendRegistry {
     }
     return {
       mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
-      service: new PromptTemplateService(resolvePwragentRoot(), context),
+      service: new PromptTemplateService(resolvePwragentRoot(), context, identity),
     };
   };
 
@@ -2723,6 +2725,7 @@ export class DesktopBackendRegistry {
       admitNewThreadModelSettings: (...args: Parameters<typeof this.admitNewThreadModelSettings>) => this.admitNewThreadModelSettings(...args),
       get agentThreadActions() { return current().agentThreadActions; },
       get turnRouting() { return current().turnRouting; },
+      get assignedAgents() { return current().assignedAgents; },
       get appManagementHandler() { return current().appManagementHandler; },
       get currentTurnInputSource() { return current().currentTurnInputSource; },
       get isReviewFixTurn() { return current().isReviewFixTurn; },
@@ -3758,7 +3761,7 @@ export class DesktopBackendRegistry {
         serverName: "PwrAgent Workflow", mode: "form", requestedSchema: { type: "object", properties: {} },
         message, _meta: null,
       },
-    }, signal);
+    }, signal, "workflow");
     const action = readRecord(response)?.action;
     if (action !== "accept" && action !== "decline") throw new Error("Approval unavailable");
     return action === "accept" ? "approved" as const : "rejected" as const;
@@ -3774,7 +3777,7 @@ export class DesktopBackendRegistry {
   }
 
   async callScriptTool(
-    context: { backend: AppServerBackendKind; threadId: string; turnId: string },
+    context: { backend: AppServerBackendKind; threadId: string; turnId: string } & Pick<ScriptPolicy, "scriptRouting">,
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
@@ -3786,8 +3789,11 @@ export class DesktopBackendRegistry {
     return this.agentToolMcpServer.callFromScript(context, name, args, signal, policy, async () => {
       const servers = name === "call_mcp_tool" ? await this.scriptMcpServers(context) : undefined;
       const mode = await this.resolveAgentCallerExecutionMode(context);
-      return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities,
-        this.assignedAgents?.store.tools(context));
+      if (name === "call_mcp_tool" && (!await this.getThreadAgentMetadata(context)
+        || !this.isLiveDynamicToolCall(context.backend, context))) return false;
+      const role = this.assignedAgents?.store.tools(context);
+      if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
+      return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
     });
   }
 
@@ -15432,6 +15438,10 @@ export class DesktopBackendRegistry {
     }
   }
 
+  codexThreadProvider(threadId: string) {
+    return this.codexClient.modelProviderForThread?.(threadId);
+  }
+
   async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0], source: "agent" | "automation") {
     try {
       return await this.startTurn(params, source);
@@ -15460,6 +15470,14 @@ export class DesktopBackendRegistry {
     messageOrigin?: AppServerThreadMessageOrigin;
   }, turnInputSource?: TurnInputSource): Promise<StartTurnResponse> {
     this.assertThreadOwnership();
+    if (params.routing && this.turnRouting?.hasSelection?.(params.routing)) {
+      if (params.backend === "codex") await this.threadModelSettings.observeCodexThreadProvider(params.threadId);
+      const settings = await this.turnRouting.refreshSelection(params.routing, params.backend, params.threadId, {
+        projectKey: this.routingProjectKey(params),
+        providerId: params.backend === "codex" ? this.codexThreadProvider(params.threadId) : undefined,
+      });
+      params = { ...params, ...settings };
+    }
     await this.assertThreadCodexInferenceAvailable(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
     const result = await this.startDirectTurn({ ...params, turnInputSource });
@@ -26100,6 +26118,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
+    lifetime?: "workflow",
   ): Promise<unknown> {
     if (this.isFactoryBuilderCall(backend, request.params)) {
       return request.method === "item/tool/call"
@@ -26120,7 +26139,7 @@ export class DesktopBackendRegistry {
       return await this.observeNativeVoiceToolCall(
         backend,
         request,
-        this.performServerRequest(backend, request, signal),
+        this.performServerRequest(backend, request, signal, lifetime),
       );
     }
     const key = [backend, request.params.threadId, request.params.turnId, callId]
@@ -26210,6 +26229,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
+    lifetime?: "workflow",
   ): Promise<unknown> {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
@@ -26620,9 +26640,14 @@ export class DesktopBackendRegistry {
       return buildHeadlessAutomationRequestCancelResponse(request);
     }
 
-    // Only main offers a project grant. A copy on the way in is not ours.
+    // Project offers and workflow lifetimes are assigned by this owner only.
     if (request.method === "mcpServer/elicitation/request") {
       request = withoutMcpProjectToolApprovalOffer(request);
+      if ("workflowApproval" in request.params) {
+        const params = { ...request.params };
+        delete params.workflowApproval;
+        request = { ...request, params };
+      }
     }
     let projectOffer: McpProjectToolApprovalCardOffer | undefined;
     if (backend === "codex" && isMcpToolApproval(request)) {
@@ -26717,14 +26742,20 @@ export class DesktopBackendRegistry {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
+      const workflow = lifetime === "workflow" && !subAgentRoute && !managedReview;
       const pending: PendingServerRequest = {
+        ...(workflow ? { workflow: true } : {}),
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
         ...(managedReview ? { owner: {
           backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
           ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
         } } : {}),
         backend: routedBackend,
-        notification: routedRequest,
+        // Keep the actor's turn for owner checks, but never claim it is live
+        // when presenting the card on the event stream or a later read.
+        notification: workflow ? {
+          ...routedRequest, params: { ...routedRequest.params, workflowApproval: true, turnId: null },
+        } : routedRequest,
         resolve,
         reject,
       };
@@ -26837,7 +26868,7 @@ export class DesktopBackendRegistry {
     // must not scan every pending request.
     for (const key of this.pendingServerRequests.keysOnThread("codex", threadId).reverse()) {
       const pending = this.pendingServerRequests.get(key);
-      if (!pending) continue;
+      if (!pending || pending.workflow) continue;
       const { notification, owner } = pending;
       // A managed review's routed request belongs to that review.
       if (owner && !pending.subAgent) continue;
@@ -27365,6 +27396,7 @@ export class DesktopBackendRegistry {
       if (
         response.ok
         && "threadId" in response.data
+        && !("assigned" in response.data)
         && typeof response.data.threadId === "string"
         && this.agentCreatedThreadObserver
       ) {

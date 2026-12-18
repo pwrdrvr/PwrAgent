@@ -73,6 +73,10 @@ export class PendingServerRequests extends Map<string, PendingServerRequest> {
   }
 
   private requestKeys(pending: PendingServerRequest): string[] {
+    // A workflow can still be answered after the provider unloads its thread
+    // or completes the turn that triggered it. Keep its card in presentation
+    // order without registering any provider completion or withdrawal keys.
+    if (pending.workflow) return [];
     const { notification, owner } = pending;
     const elicitation = notification.method === "mcpServer/elicitation/request";
     const { requestId, serverName, elicitationId } = notification.params;

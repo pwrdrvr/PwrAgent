@@ -35,6 +35,7 @@ import {
   openAIDecisionSafetyMaterial,
   parseOpenAIDecisionRegistration,
   priceOpenAIDecisionsUsage,
+  decisionCacheSavingsMicros,
   readOpenAIDecisionsUsage,
   type OpenAIDecisionInputSchema,
   type OpenAIDecisionQuestion,
@@ -2383,6 +2384,7 @@ export function buildOpenAIDecisionsUsageLine(params: {
     ...(params.attempt.model ? { model: params.attempt.model } : {}),
     inputTokens,
     cachedInputTokens: cachedTokens,
+    ...(usage && !usage.cacheReadsMissing ? { cacheReadsReported: true } : {}),
     cacheWriteInputTokens: usage?.cacheWriteTokens ?? 0,
     uncachedInputTokens: Math.max(0, inputTokens - cachedTokens),
     outputTokens: usage?.outputTokens ?? 0,
@@ -2406,7 +2408,10 @@ export function buildOpenAIDecisionsUsageLine(params: {
 function usageSummary(usage: OpenAIDecisionsUsage | undefined, price: OpenAIDecisionsPrice) {
   return {
     ...(usage ?? {}),
-    ...(usage && price.status === "priced" ? { regularUncachedTokens: price.regularUncachedTokens } : {}),
+    ...(usage && price.status === "priced" ? {
+      regularUncachedTokens: price.regularUncachedTokens,
+      ...(!usage.cacheReadsMissing ? { promptCacheSavedMicros: decisionCacheSavingsMicros(usage, price) } : {}),
+    } : {}),
     priceStatus: price.status === "priced" ? "estimated" : "unavailable",
     ...(price.status === "priced"
       ? {

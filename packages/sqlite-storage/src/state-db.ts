@@ -1281,6 +1281,7 @@ CREATE TABLE IF NOT EXISTS thread_usage_lines (
   input_tokens               INTEGER NOT NULL,
   cache_write_input_tokens   INTEGER NOT NULL DEFAULT 0,
   cached_input_tokens        INTEGER NOT NULL,
+  cache_reads_reported       INTEGER,
   uncached_input_tokens      INTEGER NOT NULL,
   output_tokens              INTEGER NOT NULL,
   reasoning_output_tokens    INTEGER NOT NULL,
@@ -3372,6 +3373,12 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(RESEARCH_SCHEMA);
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
+    if (!tableColumnExists(db, "workflow_event_claims", "rule_key")) {
+      // Existing claims still deduplicate events but cannot identify the matching filter.
+      db.exec("ALTER TABLE workflow_event_claims ADD COLUMN rule_key BLOB");
+      db.exec("DROP INDEX IF EXISTS workflow_event_recent");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS workflow_event_cooldown ON workflow_event_claims(scope, slug, rule_key, at)");
     db.exec(ASSIGNED_AGENT_SCHEMA);
     if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
       db.exec(TASK_HANDOFF_SCHEMA);
@@ -3384,6 +3391,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
       db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
     }
     db.exec(AUTOMATION_SAVINGS_SCHEMA);
+    if (!tableColumnExists(db, "automation_savings", "cache_saved")) {
+      db.exec("ALTER TABLE automation_savings ADD COLUMN cache_saved INTEGER");
+    }
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.
@@ -3791,6 +3801,10 @@ function ensureThreadUsageRequestPricingColumns(db: BetterSqlite3.Database): voi
   }
 
   const columns: Array<{ name: string; sql: string }> = [
+    {
+      name: "cache_reads_reported",
+      sql: "ALTER TABLE thread_usage_lines ADD COLUMN cache_reads_reported INTEGER",
+    },
     {
       name: "cache_write_input_tokens",
       sql: "ALTER TABLE thread_usage_lines ADD COLUMN cache_write_input_tokens INTEGER NOT NULL DEFAULT 0",
@@ -5019,6 +5033,7 @@ function tableColumnExists(
     | "app_runtime_instances"
     | "assigned_waiters"
     | "task_handoffs"
+    | "automation_savings"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5035,7 +5050,8 @@ function tableColumnExists(
     | "thread_search_fts"
     | "thread_todos"
     | "thread_usage_lines"
-    | "thread_usage_turns",
+    | "thread_usage_turns"
+    | "workflow_event_claims",
   columnName: string,
 ): boolean {
   const rows = readTableInfo(db, tableName);
@@ -5136,6 +5152,7 @@ function readTableInfo(
     | "app_runtime_instances"
     | "assigned_waiters"
     | "task_handoffs"
+    | "automation_savings"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5152,7 +5169,8 @@ function readTableInfo(
     | "thread_search_fts"
     | "thread_todos"
     | "thread_usage_lines"
-    | "thread_usage_turns",
+    | "thread_usage_turns"
+    | "workflow_event_claims",
 ): Array<{ name: string }> {
   switch (tableName) {
     case "thread_todos":
@@ -5163,6 +5181,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(openai_decision_versions)").all() as Array<{
         name: string;
       }>;
+    case "workflow_event_claims":
+      return db.prepare("PRAGMA table_info(workflow_event_claims)").all() as Array<{ name: string }>;
     case "assigned_waiters":
       return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
     case "task_handoffs":
@@ -5171,6 +5191,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(app_runtime_instances)").all() as Array<{
         name: string;
       }>;
+    case "automation_savings":
+      return db.prepare("PRAGMA table_info(automation_savings)").all() as Array<{ name: string }>;
     case "automation_pruned_run_costs":
       return db.prepare("PRAGMA table_info(automation_pruned_run_costs)").all() as Array<{ name: string }>;
     case "automation_runs":

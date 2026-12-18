@@ -124,6 +124,12 @@ repair claim. Sandbox cleanup validates attachment membership before treating
 terminal PRs as completion evidence. Forge project rules resolve the checkout
 on demand. Stored polling identity supplies status ownership and poll targets.
 
+New assigned workers start with Auto-fix off, even when the desktop default
+is on. An isolated worker or a singleton can discover a PR from its checkout
+without becoming a repair candidate. Reusing a singleton preserves its own
+Auto-fix setting. Check that setting separately on existing workers because
+disabling Auto-fix on the caller only removes the caller from the election.
+
 The sidebar's PR disclosure and row menu request the owner's complete list through the paged
 selected-detail collection, with one restart on an expired cursor. The owner
 canonicalizes the overlay attachments before serving those pages. The

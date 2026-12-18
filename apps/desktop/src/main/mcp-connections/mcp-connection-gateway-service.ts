@@ -1,7 +1,7 @@
 import { resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 import { externalLinks as shell } from "../owner-host";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
@@ -6227,6 +6227,12 @@ export class McpConnectionGatewayService {
     const scope = this.gatewaySelectionScope(grant);
     const owner = scope.delegation?.selectionOwner ?? scope;
     const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
+    // Pin the configured target. Selection, approval and session changes
+    // are checked live and don't change which tool the author reviewed.
+    const scriptIdentity = createHash("sha256").update(JSON.stringify([
+      connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
+      connection.stdio, connection.github, connection.headers, connection.oauthClient,
+    ])).digest("hex");
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
     const cursors = new Set<string>();
@@ -6253,6 +6259,7 @@ export class McpConnectionGatewayService {
             serverName: connection.displayName,
             toolName: definition.name,
             schemaRevision: gatewayToolRevision(JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]), generation, definition),
+            scriptSchemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, definition),
             consentRevision: gatewayToolRevision(JSON.stringify([this.consentEpoch, connection.id, consentEpoch]), generation, definition),
             definition,
           });

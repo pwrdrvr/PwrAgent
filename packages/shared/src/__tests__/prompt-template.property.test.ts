@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { parseSavedPromptFile, serializeSavedPromptFile } from "../saved-prompts";
-import { previewPromptTemplate, renderPromptTemplate } from "../prompt-template";
+import { previewPromptTemplate, renderPromptTemplate, selectPrompt } from "../prompt-template";
 
 const read = (text: string) => parseSavedPromptFile({ text, filePath: "test.md", source: "personal" });
 
@@ -74,4 +74,40 @@ it("rejects non-finite numeric substitutions consistently with agent preview", (
 it("reports the source offset for a malformed JSON escape in an inline default", () => {
   expect(() => renderPromptTemplate({ body: 'Edit {{x | default: "\\q"}}' }))
     .toThrow("Malformed prompt token at offset 5");
+});
+
+it("chooses the most specific decisive rule, breaking ties by owner scope", () => {
+  const keys = ["pr.review.open", "pr.review.*", "pr.*", "*"];
+  const scopes = ["agent", "repository", "global"];
+  fc.assert(fc.property(fc.array(fc.constantFrom("render" as const, "fallback" as const, "skip" as const, undefined),
+    { minLength: 12, maxLength: 12 }), modes => {
+    const choices = modes.map((mode, i) => ({ mode, name: keys[Math.floor(i / 3)], scope: scopes[i % 3] }));
+    const expected = choices.find(c => c.mode === "render" || c.mode === "skip");
+    let checks = 0;
+    const winner = selectPrompt("pr.review.open", (name, scope) => {
+      checks++;
+      const choice = choices.find(c => c.name === name && c.scope === scope);
+      return choice?.mode ? choice : undefined;
+    });
+    expect(winner).toEqual(expected);
+    expect(checks).toBe(expected ? choices.indexOf(expected) + 1 : 12);
+  }));
+});
+
+it.each([8, 16, 32])("does one lookup per fragment for %i repeated uses, never rescanning substitutions", count => {
+  let visits = 0;
+  const result = previewPromptTemplate({ body: "{{> facts}}".repeat(count) }, { nested: { value: "{{> facts}}" } }, () => {
+    visits++;
+    return { body: "{{nested.value}}" };
+  });
+  expect(result.text).toBe("{{> facts}}".repeat(count));
+  expect(visits).toBe(count);
+});
+
+it("rejects indirect cycles, explosive empty expansions, excessive depth and inherited values", () => {
+  const input = { body: "{{> a}}" };
+  expect(() => previewPromptTemplate(input, {}, name => ({ body: name === "a" ? "{{> b}}" : "{{> a}}" }))).toThrow("cycle");
+  expect(() => previewPromptTemplate(input, {}, name => ({ body: "{{> " + name + "a}}" }))).toThrow("depth");
+  expect(() => previewPromptTemplate({ body: input.body.repeat(257) }, {}, () => ({ body: "" }))).toThrow("limit");
+  expect(() => renderPromptTemplate({ body: "{{nested.constructor.name}}" }, { nested: {} })).toThrow("Missing");
 });

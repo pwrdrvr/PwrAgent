@@ -76,8 +76,8 @@ export function isSelectorName(value: string): boolean {
 export function checkSelectorRule(rule: TurnRoutingRule): string | undefined {
   if (!rule.match.selector) return "Choose a selector.";
   if (!isSelectorName(rule.match.selector)) return "Use letters, digits and - . _ : / @ in the selector.";
-  if (!Object.keys(rule.set).length) return "Choose a model or a reasoning effort.";
-  if (rule.match.projectKey && Object.keys(rule.set).some(field => field !== "reasoningEffort")) {
+  if (!rule.group && !Object.keys(rule.set).length) return "Choose a model or a reasoning effort.";
+  if (rule.match.projectKey && (rule.group || Object.keys(rule.set).some(field => field !== "reasoningEffort"))) {
     return "Project rules can only lower reasoning effort.";
   }
   if (rule.set.apiKeyId || rule.set.authProfileId) return "Credentials are routed in the routing tools, not here.";
@@ -95,6 +95,8 @@ export type SelectorModelOption = {
   backend: AppServerBackendKind;
   model: string;
   efforts: string[];
+  fast?: boolean;
+  tiers?: string[];
 };
 
 export function modelOptionKey(backend: string, model: string): string {
@@ -112,6 +114,8 @@ export function selectorModelOptions(backends: readonly BackendSummary[] | undef
       label: `${backend.label} · ${model.label || model.id}`,
       backend: backend.kind,
       model: model.id,
+      fast: backend.kind === "codex" && model.supportsFast,
+      tiers: backend.kind === "codex" ? model.serviceTiers ?? backend.launchpadOptions?.serviceTiers : undefined,
       efforts: model.supportsReasoning === false
         ? []
         : [...model.reasoningEfforts ?? backend.launchpadOptions?.reasoningEfforts ?? []],
@@ -124,8 +128,8 @@ export function anyModelEfforts(options: readonly SelectorModelOption[]): string
 }
 
 /** `codex · gpt-5.5 · high`, the way a target reads in a row. */
-export function describeTarget(target: Partial<TurnRouteTarget>): string {
-  return [target.backend, target.model, target.reasoningEffort, target.serviceTier].filter(Boolean).join(" · ");
+export function describeTarget(target: Partial<TurnRouteTarget> & { fastMode?: boolean }): string {
+  return [target.backend, target.model, target.reasoningEffort, target.serviceTier, target.fastMode === undefined ? "" : target.fastMode ? "fast" : "standard"].filter(Boolean).join(" · ");
 }
 
 const matchLabels: Record<string, string> = {

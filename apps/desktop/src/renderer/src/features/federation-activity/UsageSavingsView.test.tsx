@@ -362,7 +362,7 @@ it("keeps a backlog compact until the operator asks for every draft", async () =
 });
 
 it("names Turn cost presets, labels savings as modeled and separates Dreaming's cost", async () => {
-  const desktopApi = api((request) => summary(request, { dreamingCostUsd: 0.006, calibration: { samples: 120, medianUsd: 0.42 } }));
+  const desktopApi = api((request) => summary(request, { promptCacheSavedUsd: 0.000009, dreamingCostUsd: 0.006, calibration: { samples: 120, medianUsd: 0.42 } }));
   view(desktopApi);
   const turnCost = screen.getByRole("group", { name: "Turn cost" });
   expect(within(turnCost).getAllByRole("button").map((button) => button.textContent))
@@ -372,6 +372,9 @@ it("names Turn cost presets, labels savings as modeled and separates Dreaming's 
   await act(async () => { fireEvent.click(within(turnCost).getByRole("button", { name: "Smart" })); });
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Agent" })).toBeEnabled());
   expect(await screen.findByText("10 min per avoided turn")).toBeVisible();
+  expect(screen.getByText("Measured spend", { selector: "dt" }).parentElement).toHaveTextContent("$3.00");
+  expect(screen.getByText("Prompt cache savings").parentElement).toHaveTextContent("$0.000009");
+  expect(screen.getByText("Estimated spend", { selector: "dt" }).parentElement).toHaveTextContent("$0.75");
   expect(screen.getByText("Modeled savings (30d)")).toBeVisible();
   expect(screen.getByText("Includes $0.0060 Dreaming")).toBeVisible();
 
@@ -381,8 +384,8 @@ it("names Turn cost presets, labels savings as modeled and separates Dreaming's 
   expect(toggle).toHaveAttribute("aria-expanded", "true");
   const explain = document.getElementById(toggle.getAttribute("aria-controls")!)!;
   expect(explain).toHaveTextContent("Turn cost · Smart");
-  expect(explain).toHaveTextContent("Routing rules saved $1.50 of the total.");
-  expect(explain).toHaveTextContent("Savings are modeled, not billed");
+  expect(explain).toHaveTextContent("Routing accounts for $1.50 of modeled savings.");
+  expect(explain).toHaveTextContent("Spend already includes that discount");
   expect(explain).toHaveTextContent("priced turns on this profile have a median of $0.42 across 120 turns");
   expect(explain).toHaveTextContent("Dreaming’s own $0.0060 counts as cost, never as savings.");
   expect(within(screen.getByRole("region", { name: "Dreaming" })).getByText("Not scheduled")).toBeVisible();
@@ -393,13 +396,14 @@ it("keeps the partial notice and labels the chart with the daily breakdown", asy
   view(api((request) => summary(request, { partial: true })));
   expect(await screen.findByText("Showing the newest 20,000 entries.")).toBeVisible();
   expect(screen.getByRole("status")).toHaveTextContent("Earlier days in this period may be undercounted.");
+  expect(screen.getByText("Prompt cache savings").parentElement).toHaveTextContent("Unavailable");
   const slider = screen.getByRole("slider", { name: "Modeled savings per day" });
   expect(slider).toHaveAttribute("aria-valuetext",
-    "Dec 15: Modeled savings $30.00, Avoided turns worth $30.50, LLM spend $0.50, Measured spend $0.25");
+    "Dec 15: Modeled savings $30.00, Avoided turns worth $30.50, Measured spend $0.25, Estimated spend $0.25");
   fireEvent.keyDown(slider, { key: "Home" });
   expect(slider).toHaveAttribute("aria-valuenow", "1");
   expect(slider).toHaveAttribute("aria-valuetext",
-    "Nov 16: Modeled savings $1.00, Avoided turns worth $1.50, LLM spend $0.50, Measured spend $0.25");
+    "Nov 16: Modeled savings $1.00, Avoided turns worth $1.50, Measured spend $0.25, Estimated spend $0.25");
   expect(screen.getAllByRole("columnheader", { name: "Per run" })).toHaveLength(2);
 });
 

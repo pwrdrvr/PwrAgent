@@ -718,6 +718,7 @@ import {
 import { renderComposerPdfPreview } from "../pdf/composer-pdf-preview";
 import { getMainLogger } from "../log";
 import { buildMessagingBindingsByThreadKey } from "../messaging/messaging-bindings-snapshot";
+import { getRbacPolicyService } from "../messaging/rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
 import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
 import { ForgePrFetcher, parseForgePrRefFromUrl as parsePrRefFromUrl, type ForgePrRef } from "../pr-status/forge-pr-fetcher";
@@ -4406,8 +4407,8 @@ class DesktopAppServerService {
     if (!this.workflows) throw new Error("Workflow service unavailable");
     const pr = this.prStatusRegistry.get(input.prKey)?.pr;
     const event = pr && this.forgeDelivery(input, pr, "merge-conflict", input.canAdmit);
+    if (!event) throw new Error("The conflict workflow binding changed.");
     const settings = getDesktopSettingsService().resolveMergeConflictWorkflow();
-    if (!event && !settings.enabled) throw new Error("The conflict workflow binding changed.");
     return this.workflows.runConflict(input, settings, event);
   }
 
@@ -4440,6 +4441,8 @@ class DesktopAppServerService {
     this.workflows.start({
       available: () => automations.getSchedulingStatus().state === "active",
       eventsEnabled: () => automations.workflowEventsEnabled(),
+      legacyConflict: () => getDesktopConfigStore().read("git")?.mergeConflictWorkflow,
+      inboundEnabled: () => getRbacPolicyService().isEnforcing(),
       changed: () => automations.setWorkflowSchedules(schedules),
     });
     automations.setWorkflowSchedules(schedules);
@@ -15590,7 +15593,6 @@ class DesktopAppServerService {
   }
 
   private mergeConflictWorkflowEnabled(thread: ForgeDelivery["context"]["owner"]): boolean {
-    if (getDesktopConfigStore().read("git")?.mergeConflictWorkflow?.enabled === true) return true;
     const project = this.workflows && this.workflowProject(thread);
     return Boolean(project && this.lookupWorkflowBinding(thread, "merge-conflict", project));
   }
@@ -15691,7 +15693,7 @@ class DesktopAppServerService {
           if (!delivery) return;
           return async canAdmit => {
             const run = await workflows.dispatchForge({ ...delivery, canAdmit: async () => await canAdmit() && await delivery.canAdmit() });
-            return run ? "CI workflow started · " + run.id : undefined;
+            return run ? "CI workflow · " + delivery.match.slug + " · " + run.id : undefined;
           };
         },
         mergeConflictWorkflow: {

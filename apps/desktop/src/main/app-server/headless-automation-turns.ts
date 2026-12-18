@@ -54,6 +54,7 @@ type HeadlessAutomationTurn = {
   queueEntryId: string;
   startedAt: number;
   suppressBindingBroadcast?: boolean;
+  persistWorkflowTurn?: true;
   mcpConnectionIds?: string[];
   /** Connections the automation's own allowlist granted, not the Agent's selection. */
   mcpGrantedConnectionIds?: string[];
@@ -64,7 +65,7 @@ type HeadlessAutomationTurn = {
   pendingTerminalNotification?: AppServerNotification;
 };
 
-/** Owns ephemeral automation turn admission, lifecycle and per-run MCP grants. */
+/** Owns headless automation turn admission, lifecycle and per-run MCP grants. */
 export class HeadlessAutomationTurns {
   private readonly headlessAutomationTurns = new Map<string, HeadlessAutomationTurn>();
 
@@ -109,6 +110,8 @@ export class HeadlessAutomationTurns {
     mcpAllowlist?: string[];
     toolAllowlist?: string[];
     suppressBindingBroadcast?: boolean;
+    /** The workflow journal must be able to read this exact turn after a restart. */
+    persistWorkflowTurn?: true;
   }): Promise<{
     backend: AppServerBackendKind;
     headlessThreadId: string;
@@ -150,7 +153,10 @@ export class HeadlessAutomationTurns {
     // Execution policy belongs to the Agent. Its model defaults only apply
     // to workers on the same provider.
     const defaults = agentBackend === params.backend ? overlay : undefined;
-    const baseSettings = await this.host().admitNewThreadModelSettings(params.backend, {
+    // An ordered selection is still provisional here. Admit the freshly
+    // resolved member below, never the choice from before the slot wait.
+    const selected = this.routing?.hasSelection?.(params.routing);
+    const baseSettings = selected ? {} : await this.host().admitNewThreadModelSettings(params.backend, {
       model: params.model ?? defaults?.model,
       serviceTier: params.serviceTier ?? defaults?.serviceTier,
       reasoningEffort: params.reasoningEffort ?? defaults?.reasoningEffort,
@@ -171,7 +177,10 @@ export class HeadlessAutomationTurns {
     const request = {
       backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
     };
-    const modelSettings = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
+    const routed = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
+    const modelSettings = selected ? {
+      ...routed, ...await this.host().admitNewThreadModelSettings(params.backend, routed),
+    } : routed;
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,
@@ -195,7 +204,7 @@ export class HeadlessAutomationTurns {
       backend: params.backend,
       cwd,
       executionMode,
-      ephemeral: params.backend === "codex",
+      ephemeral: !params.persistWorkflowTurn && (params.backend === "codex" || params.backend === "claude"),
       inputItemCount: input.length,
       promptLength: submittedPrompt?.length ?? 0,
       sandbox,
@@ -204,13 +213,14 @@ export class HeadlessAutomationTurns {
     try {
       if (!client && (!this.claude || !cwd)) throw new Error("Claude automation requires a workspace.");
       headlessThread = await this.host().withArchiveWorkspaceWrite(cwd ? [cwd] : [], async () => !client
-        ? await this.claude!.startThread({ cwd: cwd!, executionMode, model: modelSettings.model, ephemeral: { title: "Automation" } })
+        ? await this.claude!.startThread({ cwd: cwd!, executionMode, model: modelSettings.model,
+          ephemeral: params.persistWorkflowTurn ? undefined : { title: "Automation" } })
         : await client.startThread({
         ...(cwd ? { cwd } : {}),
         ...modelSettings,
         approvalPolicy,
         approvalsReviewer: modeSettings.approvalsReviewer,
-        ephemeral: params.backend === "codex" ? true : undefined,
+        ephemeral: params.backend === "codex" && !params.persistWorkflowTurn ? true : undefined,
         sandbox,
         ...(mcp?.config ? { config: mcp.config } : {}),
         ...(mcp?.connectionIds.length ? { dynamicTools: new AgentToolRouter(buildMcpGatewayToolDefinitions(this.mcpGatewayTools)).buildDynamicToolSpecs() } : {}),
@@ -239,6 +249,7 @@ export class HeadlessAutomationTurns {
       queueEntryId,
       startedAt: Date.now(),
       suppressBindingBroadcast: params.suppressBindingBroadcast,
+      persistWorkflowTurn: params.persistWorkflowTurn,
       mcpConnectionIds: mcp?.connectionIds,
       mcpGrantedConnectionIds: mcp?.grantedConnectionIds,
       mcpServerAliases: mcp?.serverAliases,
@@ -266,7 +277,7 @@ export class HeadlessAutomationTurns {
       }), cwd);
     } catch (error) {
       this.headlessAutomationTurns.delete(pendingKey);
-      if (!client) this.claude?.releaseEphemeralThread(headlessThread.threadId);
+      if (!client && !params.persistWorkflowTurn) this.claude?.releaseEphemeralThread(headlessThread.threadId);
       for (const registration of mcp?.registrations ?? []) registration.revoke();
       throw error;
     }
@@ -370,7 +381,7 @@ export class HeadlessAutomationTurns {
       ),
     );
     this.headlessAutomationTurns.delete(pendingKey);
-    if (backend === "claude") this.claude?.releaseEphemeralThread(run.executionThreadId);
+    if (backend === "claude" && !run.persistWorkflowTurn) this.claude?.releaseEphemeralThread(run.executionThreadId);
     for (const registration of run.mcpRegistrations ?? []) registration.revoke();
     const status = notification.method === "turn/completed" ? readTurnStatus(notification.params.turn) : undefined;
     const terminalStatus = status === "interrupted" || status === "cancelled" ? "turn/cancelled"

@@ -1,6 +1,6 @@
 import type { AutomationScheduleDefinition } from "./contracts/automations";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
-import type { ScriptPin } from "./scripts";
+import type { ScriptConnectorGrant, ScriptPin } from "./scripts";
 import { isSavedPromptName } from "./saved-prompts";
 import { isTurnRouteSelector } from "./turn-routing";
 import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
@@ -60,7 +60,29 @@ export type WorkflowBinding = { enabled: boolean; input: WorkflowValues } & (
   | { kind: "schedule"; schedule: AutomationScheduleDefinition }
   | { kind: "turn_completed"; turnId: string }
 );
+export type WorkflowInbound = {
+  /** Owner-derived provider identity for deduplication, never a graph argument. */
+  sourceKey?: string;
+  platform: string;
+  connectionId?: string;
+  conversationId: string;
+  actorId: string;
+  text: string;
+  id: string;
+};
+
+export type WorkflowEventRule = { enabled: boolean; input: WorkflowValues; cooldownMs?: number } & (
+  | (Omit<WorkflowInbound, "text" | "id" | "sourceKey"> & { kind: "inbound_message"; prefix?: string })
+  | { kind: "turn_completed"; turnId: string }
+);
+
+export function workflowEventKey(rule: WorkflowEventRule) {
+  return JSON.stringify(rule.kind === "turn_completed" ? [rule.kind, rule.turnId]
+    : [rule.kind, rule.platform, rule.connectionId, rule.conversationId, rule.actorId]);
+}
+
 export type WorkflowSetup = {
+  triggers?: WorkflowEventRule[];
   version: number;
   revision: number;
   values: WorkflowValues;
@@ -68,7 +90,17 @@ export type WorkflowSetup = {
   nextAt?: number;
   delivered?: boolean;
 };
+export type WorkflowConnector = {
+  nodeIds: string[];
+  slug: string;
+  revision: string;
+  version?: number;
+  unavailable?: boolean;
+  grants: (ScriptConnectorGrant & { state: "selected" | "not_selected" | "role_denied" | "unknown" })[];
+};
 export type WorkflowPreview = WorkflowSetup & {
+  connectors?: WorkflowConnector[];
+  connectorsUnavailable?: boolean;
   schema: WorkflowSchema;
   effective: WorkflowValues;
   missing: string[];
@@ -79,11 +111,40 @@ export type WorkflowPreview = WorkflowSetup & {
   priorBinding?: boolean;
   priorForge?: WorkflowForgeBinding;
   priorForgeValues?: WorkflowValues;
-  availability: { schedule: boolean; turn_completed: boolean; scriptPins: boolean; forge?: boolean };
+  /** Uncommitted Git Settings import. Pass its revision back on the first save. */
+  legacy?: { revision: string; invalid: string[] };
+  availability: {
+    tasks?: boolean;
+    inbound_message?: boolean;
+    schedule: boolean;
+    turn_completed: boolean;
+    scriptPins: boolean;
+    forge?: boolean;
+    /** Presence only, when previewing a resolver that requires the owner check. */
+    databaseMigrationCheck?: boolean;
+  };
   history: { revision: number; version: number; at: number; action: string }[];
 };
+export type WorkflowTaskStatus = "dispatching" | "running" | "completed" | "failed" | "timeout"
+  | "cancelled" | "redirected_to_todo" | "unknown";
+export type WorkflowTaskDetail = {
+  taskId: string;
+  status: WorkflowTaskStatus;
+  runId: string;
+  stepId: string;
+  /** One-based visit to this node within the pinned run. */
+  iteration: number;
+  /** Zero-based position in the original input, independent of admission order. */
+  itemIndex: number;
+  version: number;
+  deadline: number;
+  turn?: { backend: AppServerBackendKind; threadId: string; turnId: string };
+  redirectedToTodo?: true;
+  todoId?: string;
+};
+
 export type WorkflowDesktopRequest = {
-  operation: "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
+  operation: "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
     | "workflow_copy" | "workflow_upsert" | "workflow_patch_node";
   actor?: { backend: AppServerBackendKind; threadId: string };
@@ -164,21 +225,33 @@ export type WorkflowRunInfo = {
   slug: string; id: string; version: number; node: string; count: number; micros: number;
   exit?: string; status: string; error?: string; source?: string; setupRevision?: number; retryOf?: string;
   retryFrom?: "entry" | "failed_step";
+  rootNode?: string;
   activeChild?: { slug: string; version: number; node: string };
   failedStepRetry?: boolean;
 };
+export type WorkflowPrRun = Pick<WorkflowRunInfo, "id" | "slug" | "version" | "status">
+  & { actor: NonNullable<WorkflowDesktopRequest["actor"]> };
+
 export type WorkflowReceipt = {
+  beforeSeq?: number;
   proposal?: string;
   runs: WorkflowRunInfo[];
-  spend?: { measured: number; estimated: number; saved: number; baseline: string };
+  spend?: { measured: number; promptCacheSavedMicros?: number; estimated: number; saved: number; baseline: string };
   steps?: {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
+    inputPreview?: string; outputPreview?: string; answerStatus?: "valid" | "invalid";
+    iteration?: number; deadline?: number; replayedFrom?: string;
+    prompts?: import("./prompt-template").PromptReceipt[];
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
+    routes?: import("./turn-routing").TurnRouteDecision[];
     accounting?: {
+      taskId?: string; taskStatus?: string; itemIndex?: number; replayed?: boolean;
       turn?: { threadId: string; turnId: string };
       measuredMicros: number;
+      promptCacheSavedMicros?: number;
       estimatedMicros: number;
       requested?: {
+        scriptRevision?: string;
         template?: string;
         selector?: string;
         backend?: string;

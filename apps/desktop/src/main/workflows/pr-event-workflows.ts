@@ -118,9 +118,11 @@ export function eventReceipt(run: WorkflowRun, store: WorkflowStore): string | u
   if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return;
   const prefix = "PR #" + number;
   if (run.exit === "triaged" || run.exit === "also_on_base") {
-    const { risk, same } = read(frame.outputs.classify);
+    const { risk, same, cached } = read(frame.outputs.classify);
     if ((risk === "low" || risk === "high" || risk === "uncertain") && (same === "yes" || same === "no" || same === "unknown")) {
-      return prefix + " · CI repair risk " + risk + " · recent base failure match " + same + ".";
+      const reused = frame.slug === ci.slug && cached === true;
+      return prefix + " · CI repair risk " + risk + " · recent base failure match " + same
+        + (reused ? " · reused CI verdict, no classifier call." : ".");
     }
   }
   if (run.exit === "screened") {
