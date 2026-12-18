@@ -104,6 +104,8 @@ export interface FactoryProjectAutomation {
   mergeAuthority: "observe" | "auto_low";
   /** Operator-authorized daily ceiling in USD. Zero forbids spending. */
   spendUsd: number;
+  /** Guaranteed per-invocation maximum. Absent when the cost is unknown. */
+  jevMaxUsd?: number;
   models: Partial<Record<FactoryProjectModelRole, string>>;
 }
 
