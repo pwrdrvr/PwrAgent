@@ -6,8 +6,10 @@ import { checkReleasePublicationWorkflow } from "./check-release-publication-wor
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 
 function replace(before, after) {
-  expect(workflow).toContain(before);
-  return workflow.replace(before, after);
+  // Unit setup also uses parallel groups. Only mutate the job under test.
+  const job = workflow.split("\n  publish-release-assets:\n")[1].split(/\n  [\w-]+:\n/)[0];
+  expect(job).toContain(before);
+  return workflow.replace(job, () => job.replace(before, after));
 }
 
 test("publication and optional retention leave cleanup headroom before notes/npm", () => {
@@ -52,7 +54,8 @@ test.each([
   ["          name: release-publish-artifacts\n          compression-level: 0", "          name: release-publish-artifacts\n          compression-level: 6"],
   ["          path: windows-dist\n", "          path: mac-dist\n"],
 ])("rejects broken time-budget/isolation contract %#", (before, after) => {
-  expect(() => checkReleasePublicationWorkflow(replace(before, after))).toThrow();
+  const changed = replace(before, after);
+  expect(() => checkReleasePublicationWorkflow(changed)).toThrow();
 });
 
 test("retention cannot move ahead of staged verification and mutations", () => {
