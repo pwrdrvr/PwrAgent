@@ -15,6 +15,8 @@ export interface DialOptions extends Options {
   createSocket?: () => Duplex;
   securePairing: boolean;
   pin: Pin;
+  /** Outbound request ceiling when the local pin separately limits reverse calls. */
+  requestScopes?: bigint;
   subscribePins(refresh: () => void): () => void;
 }
 
@@ -39,7 +41,8 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
   const { pin } = options;
   let scopes: bigint;
   try {
-    scopes = pinnedScopes(pin, options.pins()) & options.scopes & pin.scopes;
+    const localGrant = pinnedScopes(pin, options.pins());
+    scopes = options.scopes & (options.requestScopes ?? (localGrant & pin.scopes));
   } catch (cause) {
     throw new Error("Unexpected federation auth response (untrusted PWF3 peer)", { cause });
   }

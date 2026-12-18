@@ -409,6 +409,7 @@ export type DesktopSettingsConfig = {
     allowFilePullOutsideThreadDirectories?: boolean;
     filePushDirectory?: string;
     remoteProjectRoots?: string[];
+    nativeThreadManagePeers?: string[];
     remoteProjectManagerIds?: string[];
     publicUrl?: string;
     gatewayUrl?: string;
@@ -3273,6 +3274,7 @@ function normalizeDesktopConfig(
       allowFilePullOutsideThreadDirectories: readBoolean(federation?.allow_file_pull_outside_thread_directories),
       filePushDirectory: readString(federation?.file_push_directory),
       remoteProjectRoots: readStringArray(federation?.remote_project_roots),
+      nativeThreadManagePeers: readStringArray(federation?.native_thread_manage_peers),
       remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
       gatewayUrl: readString(federation?.gateway_url),

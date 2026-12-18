@@ -2091,8 +2091,8 @@ wireOwnerRendererEvents();
     },
     // Clicking a card approves the mode it shows, so these handlers skip the agent access ceiling.
     federation: createFederationAgentToolsHandler({ ...federationAgentToolOptions, operatorApproved: true }),
-    federationWithOrigin: (messageOrigin: AppServerThreadMessageOrigin) => createFederationAgentToolsHandler({
-      ...federationAgentToolOptions, operatorApproved: true, resolveMessageOrigin: () => messageOrigin,
+    federationWithOrigin: (messageOrigin: AppServerThreadMessageOrigin, cyberAccessProgram) => createFederationAgentToolsHandler({
+      ...federationAgentToolOptions, operatorApproved: true, cyberAccessProgram, resolveMessageOrigin: () => messageOrigin,
     }),
   });
   ownerSubscriptions.add(registry.onEvent((event) => {

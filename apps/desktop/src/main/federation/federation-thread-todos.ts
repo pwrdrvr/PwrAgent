@@ -81,6 +81,7 @@ export function registerFederationThreadTodoHandlers(router: FederationRouter, o
   for (const operation of Object.keys(FEDERATION_THREAD_TODO_METHODS) as ThreadTodoOperation[]) {
     router.registerHandler(FEDERATION_THREAD_TODO_METHODS[operation], (envelope) => {
       const request = (envelope.params ?? {}) as { federationTarget?: unknown };
+      if (operation === "runAction" && "cyberAccessProgram" in request) throw new Error("A remote Daybreak start requires a native reviewed start.");
       if (request.federationTarget !== undefined) throw new Error("To-do requests must terminate at their owner.");
       // The method table preserves the request/result pair; dispatch only calls
       // the owner-local operation, never the viewer's routing service.
@@ -188,7 +189,8 @@ export class FederatedThreadTodoService {
         if (this.pendingStarts.get(owner)?.has(run.id)) {
           return { todo: await this.completeStart(owner, run.id) } as ThreadTodoOperationResponse<K>;
         }
-        const { todo, token } = await this.options.remote(target, "viewerStart", { ...run, phase: "claim" });
+        const { cyberAccessProgram: _program, reviewedCard: _review, ...claim } = run;
+        const { todo, token } = await this.options.remote(target, "viewerStart", { ...claim, phase: "claim" });
         if (!token || todo.id !== run.id) throw new Error("The owner could not reserve the reviewed proposal.");
         const receipt = { phase: "complete" as const, id: run.id, token };
         let started: ThreadTodoInstanceStartedThread;

@@ -257,6 +257,40 @@ it("preserves explicit service tiers through the create tool contract", () => {
   expect(normalize(" ")).toMatchObject({ ok: false });
 });
 
+it("materializes only an explicitly approved Daybreak program still offered by the selected model", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
+  const access = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "local", executionMode: "default",
+  }));
+  const runtime = buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+    readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+      backend: "claude", executionMode: "default", providerSettings: { codex: { model: "sample", cyberAccessProgram: "daybreakRed" } },
+    } }),
+    listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+      models: [{ id: "sample", availableAccessPrograms: access }],
+    } }] }),
+    materializeDirectoryLaunchpad,
+  })) as never });
+  const create = (approved: boolean, cyberAccessProgram?: "daybreakBlue") => createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo, operatorApproved: approved, cyberAccessProgram, runtime,
+  })({ operation: "create_instance_thread", context, args: {
+    instanceId: "pwr_local", projectKey: directory.key, backend: "codex", model: "sample",
+  } });
+  expect(await create(false, "daybreakBlue")).toMatchObject({ ok: false });
+  expect(await create(true, "daybreakBlue")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ model: "sample", cyberAccessProgram: "daybreakBlue" }),
+  }), expect.anything());
+  access.daybreakAvailability = "enrollmentRequired";
+  expect(await create(true, "daybreakBlue")).toMatchObject({ ok: false });
+  expect(await create(true)).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(2);
+  expect(materializeDirectoryLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({
+    launchpad: expect.not.objectContaining({ cyberAccessProgram: expect.any(String) }),
+  }), expect.anything());
+});
+
 it("uses the project catalog and replaces saved speed before creating the thread", async () => {
   const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
     threadKeys: [], needsAttentionCount: 0 };

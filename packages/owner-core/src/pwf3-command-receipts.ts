@@ -130,7 +130,8 @@ export class CommandReceipts {
       this.match(request, saved.receipt);
       if (hash && !equal(hash, saved.receipt.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
       const prior = saved.receipt;
-      if (prior.state === "dispatching" && now - prior.updatedAtMs >= staleDispatchMs) {
+      if (prior.state === "dispatching" && now - prior.updatedAtMs >= staleDispatchMs
+        && !(prior.tag === "todo.action" && this.pending.has(saved.workId))) {
         const receipt = this.save({ key, workId: saved.workId }, saved.requiredGrants, {
           ...prior, state: "uncertain", updatedAtMs: now, snapshot: this.store.advance(key),
         });

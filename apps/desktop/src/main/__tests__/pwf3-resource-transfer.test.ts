@@ -298,6 +298,17 @@ it("reports a downstream disconnect while a relay awaits the commit receipt", as
   expect(links[0].client.signal.aborted).toBe(false);
 });
 
+it("requires an explicit native management grant on a full pin for reviewed starts", () => {
+  const pem = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
+  for (const role of ["full", "contained"] as const) for (const approved of [false, true]) {
+    const pin = trustedPeerPin("peer", pem, role, ["thread_todos", "turn_control"], {
+      filePull: false, filePush: false, remoteShells: false,
+    }, approved);
+    expect(pin.scopes & 8n).toBe(role === "full" && approved ? 8n : 0n);
+  }
+  expect(gatewayPin("gateway", pem).scopes & 8n).toBe(0n);
+});
+
 it("only grants blob reads to full, file-pull capable peers when receiver policy permits", () => {
   const pem = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
   for (const role of ["full", "contained"] as const) for (const capable of [true, false]) for (const filePull of [true, false]) {
