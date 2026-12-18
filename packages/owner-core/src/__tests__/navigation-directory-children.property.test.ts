@@ -1,4 +1,5 @@
-import { expect, it } from "vitest";
+import * as subthreads from "@pwragent/shared/subthreads";
+import { expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { createNavigationQuerySnapshot, projectNavigationQuery, replaceNavigationQueryRows, type NavigationQueryIndex } from "../navigation-query-projection";
@@ -220,6 +221,38 @@ it.each([undefined, 123])("preserves sibling positions across inventory refreshe
   for (const [position, { row }] of page.entries.entries()) {
     const selected = project(refreshed, { kind: "exact", identities: [{ backend: row.source, threadId: row.id }] });
     expect(selected.entries[0]?.siblingOrder).toBe(position);
+  }
+});
+
+it("sorts a tray once across selections, activity updates and inventory permutations", async () => {
+  const raw = inventory([0, 0, 0], [-1, 0, 0]);
+  let index = createNavigationQuerySnapshot(raw);
+  const store = new NavigationQueryStore();
+  const read = (query: NavigationQueryRequest["query"]) => store.readPage({
+    scopeKey: "remote-viewer", loadIndex: async () => index,
+    request: { protocol: 2, consumer: "main-sidebar", inventory: "owner", query },
+  });
+  const parent = { backend: "codex" as const, threadId: "thread-0" };
+  const children = () => read({ kind: "children", parent, directoryKey: "directory:/project-0" });
+  const select = async (threadId: string) => (await read({ kind: "exact",
+    identities: [{ backend: "codex", threadId }] })).entries[0]?.siblingOrder;
+  const sort = vi.spyOn(subthreads, "sortSubthreadSummaries");
+  try {
+    expect((await children()).entries.map(({ row }) => row.id)).toEqual(["thread-1", "thread-2"]);
+    expect(await select("thread-2")).toBe(1);
+    index = replaceNavigationQueryRows(index, new Map([[1, { ...index.threads[1]!, threadStatus: "active" }]]),
+      new Set(), 2, new Map());
+    expect(await select("thread-1")).toBe(0);
+    index = createNavigationQuerySnapshot({ ...index, threads: [...index.threads].reverse() }, undefined, undefined, index);
+    expect(await select("thread-2")).toBe(1);
+    expect(sort).toHaveBeenCalledTimes(1);
+    index = replaceNavigationQueryRows(index, new Map([[2, { ...index.threads[2]!, subthreadOrder: ["thread-2"] }]]),
+      new Set(), 3, new Map());
+    expect(await select("thread-2")).toBe(0);
+    expect((await children()).entries.map(({ row }) => row.id)).toEqual(["thread-2", "thread-1"]);
+    expect(sort).toHaveBeenCalledTimes(2);
+  } finally {
+    sort.mockRestore();
   }
 });
 
