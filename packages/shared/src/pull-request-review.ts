@@ -160,9 +160,9 @@ export function reviewWorkspacePullRequests(params: ReviewWorkspaceScope): PrSum
     if (!path) continue;
     for (const key of index.repositoriesByPath.get(normalizeReviewWorkspacePath(path)) ?? []) keys.add(key);
   }
-  // A missing directory row leaves no origin. A unique checkout/repository
-  // name is an advisory hint; the owner verifies the live Git remote on start.
-  if (!originRepository && !linkedRepository && linkedDirectory) {
+  // A missing directory row leaves no origin. Use a unique name only when no
+  // PR explicitly links this checkout; the owner verifies the live Git remote.
+  if (!originRepository && !linkedRepository && keys.size === 0 && linkedDirectory) {
     const name = normalizeReviewWorkspacePath(linkedDirectory.path).split("/").at(-1)?.toLowerCase();
     if (name) {
       const inferred = index.inferredByName.get(name);

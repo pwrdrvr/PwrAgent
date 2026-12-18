@@ -38,6 +38,16 @@ describe("attached PR review workspace hints", () => {
     })).toEqual([renamed]);
   });
 
+  it("keeps an explicit checkout link ahead of a matching repository name", () => {
+    const linked = {
+      ...attachedPr("owner", "bar", 1), linkedDirectoryPaths: ["/projects/foo"],
+    };
+    const sameName = attachedPr("owner", "foo", 2);
+    expect(reviewWorkspacePullRequests({
+      cwd: "/projects/foo", thread: thread([linked, sameName], ["foo"]),
+    })).toEqual([linked]);
+  });
+
   it("does not guess when the repository name is ambiguous or a known origin disagrees", () => {
     fc.assert(fc.property(fc.stringMatching(/^[a-z][a-z0-9-]{0,12}$/), (name) => {
       const prs = [attachedPr("one", name, 1), attachedPr("two", name, 2)];
