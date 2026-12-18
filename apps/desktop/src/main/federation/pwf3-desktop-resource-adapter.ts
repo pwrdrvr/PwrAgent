@@ -1,0 +1,130 @@
+import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import path from "node:path";
+import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import type { ResourceRef, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
+import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
+import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
+import { readTranscriptImageProtocolRequest } from "../transcript-images";
+import type { ResourceHost, ResourceRpc } from "./pwf3-resource-rpc";
+
+type Resources = NonNullable<ResourceHost["resources"]>;
+type Download = Parameters<NonNullable<Resources["download"]>>[0];
+type Upload = Extract<Parameters<ResourceRpc["prepare"]>[1], { direction: "upload" }>;
+type Client = Pick<ResourceRpc, "prepare" | "upload" | "download" | "commit" | "abort">;
+type Access = {
+  registry: Pick<DesktopBackendRegistry, "resolveThread" | "readThreadTurnReplay" | "getThreadTranscriptImageRoots">;
+  // In addition to the per-hop scope, capability and receiver checks in ResourceRpc.
+  canRead(viewer: string, thread: ThreadKey, purpose: Download["purpose"]): boolean;
+  inbox?: string;
+};
+
+function fail(code: E = E.ERR_SCOPE_DENIED): never {
+  throw Object.assign(new Error("Desktop resource unavailable"), { code });
+}
+
+export function createDesktopResourceAdapter(options: Access): Resources {
+  const { registry } = options;
+  return {
+    inbox: options.inbox ?? threadInboxRoot(),
+    async download({ purpose, target, selector }, caller) {
+      if (target.kind !== "thread" || !isAppServerBackendKind(target.thread.backend)) fail();
+      const key = { backend: target.thread.backend, threadId: target.thread.threadId };
+      const check = () => {
+        if (!options.canRead(caller, key, purpose)) fail();
+      };
+      check();
+      if (purpose === "transcriptMedia") {
+        if (!("turnId" in selector)) fail();
+        const turn = await registry.readThreadTurnReplay({ ...key, turnId: selector.turnId });
+        const entry = turn?.entries.find(item => item.id === selector.itemId && item.turn?.id === selector.turnId);
+        if (entry?.type !== "message") fail(E.ERR_RESOURCE_NOT_FOUND);
+        const images = entry.parts?.filter(part => part.type === "image");
+        if (images?.length !== 1) fail(E.ERR_RESOURCE_NOT_FOUND);
+        const additionalAllowedRoots = await registry.getThreadTranscriptImageRoots(key);
+        check();
+        const image = await readTranscriptImageProtocolRequest(images[0]!.url, { additionalAllowedRoots });
+        check();
+        return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64") };
+      }
+      if (!("path" in selector) || !path.isAbsolute(selector.path)) fail();
+      const thread = await registry.resolveThread(key);
+      if (!thread || thread.id !== key.threadId || thread.source !== key.backend) fail();
+      const roots = thread.linkedDirectories.flatMap(dir => [dir.worktreePath, dir.path])
+        .filter((root): root is string => !!root && path.isAbsolute(root));
+      if (!roots.length || !checkHostFilePathSafety(selector.path, { approvedRoots: roots }).ok) fail();
+      const source = await resolveReadableLocalFilePath(selector.path, { allowedRoots: roots });
+      if (!source.ok || !checkHostFilePathSafety(source.path, {
+        approvedRoots: roots, canonicalPwragentRoots: await resolveCanonicalPwragentRoots(),
+      }).ok) fail();
+      check();
+      const { bytes } = await readSafeRegularFileBounded(source.path, { maxBytes });
+      if (await realpath(selector.path) !== source.path) fail();
+      check();
+      return { bytes, name: path.basename(source.path), mediaType: "application/octet-stream" };
+    },
+  };
+}
+
+function hash(bytes: Uint8Array) {
+  return createHash("sha256").update(bytes).digest();
+}
+
+async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Array, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (BigInt(bytes.length) !== ref.length || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
+  const committed = await client.commit(ref, signal);
+  if (committed.transferId !== ref.transferId || committed.owner !== ref.owner || committed.purpose !== ref.purpose
+    || committed.length !== ref.length || committed.name !== ref.name || committed.mediaType !== ref.mediaType
+    || committed.lifetime !== ref.lifetime || !Buffer.from(committed.digest).equals(ref.digest)) fail(E.ERR_CONFLICT);
+  return committed;
+}
+
+// ResourceRpc selects the direct or routed session. Neither path serializes
+// the bytes as a string or accepts a filename as an inbox destination.
+export function desktopTransfers(client: Client, owner: string) {
+  async function upload(request: Pick<Upload, "purpose" | "target" | "name" | "mediaType">,
+    bytes: Uint8Array, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
+    if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
+    const name = sanitizeTurnAttachmentName(request.name);
+    const { ref } = await client.prepare(owner, {
+      ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
+    }, signal);
+    try {
+      if (ref.owner !== owner || ref.purpose !== request.purpose || ref.name !== name || ref.mediaType !== request.mediaType) {
+        fail(E.ERR_CONFLICT);
+      }
+      await client.upload(ref, bytes, 0, signal);
+      return await verifiedCommit(client, ref, bytes, signal);
+    } catch (error) {
+      await client.abort(ref).catch(() => {});
+      throw error;
+    }
+  }
+
+  return {
+    upload,
+    threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal);
+    },
+    async download(request: Omit<Download, "direction">, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      const { ref } = await client.prepare(owner, { ...request, direction: "download" }, signal);
+      try {
+        if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)) fail(E.ERR_CONFLICT);
+        const bytes = await client.download(ref, undefined, signal);
+        await verifiedCommit(client, ref, bytes, signal);
+        return { ref, bytes };
+      } catch (error) {
+        await client.abort(ref).catch(() => {});
+        throw error;
+      }
+    },
+  };
+}
