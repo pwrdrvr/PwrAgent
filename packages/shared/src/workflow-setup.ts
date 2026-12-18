@@ -276,6 +276,7 @@ export type WorkflowReceipt = {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
     inputPreview?: string; outputPreview?: string; answerStatus?: "valid" | "invalid";
     iteration?: number; deadline?: number; replayedFrom?: string;
+    attempt?: number; retryOfSeq?: number; retryAt?: number;
     prompts?: import("./prompt-template").PromptReceipt[];
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
     routes?: import("./turn-routing").TurnRouteDecision[];

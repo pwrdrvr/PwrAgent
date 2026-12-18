@@ -5,12 +5,28 @@ import { validateSetupSchema, type WorkflowPin, type WorkflowSchema } from "./wo
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import { isAppServerBackendKind } from "./contracts/navigation";
 
+import { validWorkflowEventPath, workflowEventCatalog } from "./workflow-event-catalog";
+import { assertWorkflowSchema, validateWorkflowValue, type WorkflowJsonSchema } from "./workflow-json-schema";
+
+export { assertWorkflowSchema, validateWorkflowValue, type WorkflowJsonSchema };
+export const workflowRetryTools: readonly string[] = [
+  "get_pull_request", "get_commit_checks", "get_forge_status", "list_ci_runs", "get_ci_run",
+];
+export const workflowModelPin = {
+  scope: "builtin", revision: "93330359208e22c78e1da9435fea2d4000728dab9577e5b410c9815e779bf1b0",
+} as const;
+export type WorkflowRetry = {
+  maxAttempts: number;
+  backoff: "static" | "linear" | "exponential";
+  delayMs: number;
+};
+
 export type WorkflowData = Record<string, unknown>;
 export type WorkflowAction =
-  | { type: "script"; slug: string; pin?: WorkflowPin; inference?: "bounded"; args?: WorkflowData }
+  | { type: "script"; slug: string; pin?: WorkflowPin; inference?: "bounded"; answerJsonSchema?: WorkflowJsonSchema; args?: WorkflowData }
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
-  | ({ type: "agent_turn"; waitForCompletion?: boolean; costUsd: number; answerSchema?: WorkflowTypes;
+  | ({ type: "agent_turn"; waitForCompletion?: boolean; costUsd: number; answerSchema?: WorkflowTypes; answerJsonSchema?: WorkflowJsonSchema;
       setupBindings?: { template?: string; selector?: string } } & (
       | { template: string; vars?: WorkflowData; prompt?: never }
       | { prompt: string; template?: never; vars?: never }
@@ -20,11 +36,13 @@ export type WorkflowAction =
       | { selection?: never; target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string; selector?: string; serviceTier?: string }
     ));
 
-export type WorkflowNode = { id: string; alias?: string; timeoutMs: number } & (
+export type WorkflowNode = { id: string; alias?: string; timeoutMs: number; retry?: WorkflowRetry } & (
   | WorkflowAction
+  | { type: "validate"; path: string; schema: WorkflowJsonSchema }
   | { type: "match"; path: string; op: "eq" | "ne" | "gt" | "lt" | "gte" | "lte"; value: string | boolean | number | null }
   | { type: "foreach"; items: string; concurrency: number; failure: "collect" | "fail"; action: WorkflowAction }
-  | { type: "wait"; when: "ci_passed" | "ci_failed" | "pr_merged" | "turn_completed" | "timer";
+  | { type: "wait"; when: "ci_passed" | "ci_failed" | "pr_merged" | "turn_completed" | "timer" | "event";
+      event?: string; filter?: WorkflowData;
       delayMs?: number; turnId?: string; prUrl?: string; headSha?: string; baseRefName?: string; workspaceHead?: boolean }
   | { type: "approval"; message: string; authority?: "factory" }
   | { type: "sub_workflow"; slug: string; version: number; args?: WorkflowData }
@@ -85,16 +103,27 @@ function path(value: unknown) {
 
 function ports(raw: unknown, actionOnly = false): string[] {
   const n = workflowObject(raw);
-  const fields = (...names: string[]) => workflowObject(n, [...(actionOnly ? [] : ["id", "timeoutMs", "alias"]),
-    "type", ...(n.type === "agent_turn" ? ["answerSchema", "setupBindings"] : []), ...names]);
+  const fields = (...names: string[]) => workflowObject(n, [...(actionOnly ? [] : ["id", "timeoutMs", "alias", "retry"]),
+    "type", ...(n.type === "agent_turn" ? ["answerSchema", "answerJsonSchema", "setupBindings"] : []), ...names]);
   if (!actionOnly) {
     workflowKey(n.id);
     workflowNumber(n.timeoutMs, 604_800_000);
+    if (n.retry !== undefined) {
+      workflowCheck(n.type === "tool" && workflowRetryTools.includes(n.name as string), "retry requires a read-only tool");
+      const r = workflowObject(n.retry, ["maxAttempts", "backoff", "delayMs"]);
+      workflowCheck(workflowNumber(r.maxAttempts, 10) >= 2, "attempt limit");
+      workflowNumber(r.delayMs, 3_600_000);
+      workflowCheck(["static", "linear", "exponential"].includes(r.backoff as string), "backoff");
+    }
   }
   if (n.args !== undefined) workflowObject(n.args);
   switch (n.type) {
     case "script":
-      fields("slug", "args", "pin", "inference");
+      fields("slug", "args", "pin", "inference", "answerJsonSchema");
+      if (n.answerJsonSchema !== undefined) {
+        workflowCheck(n.inference === "bounded", "answer requires bounded inference");
+        assertWorkflowSchema(n.answerJsonSchema);
+      }
       if (n.pin !== undefined) {
         const pin = workflowObject(n.pin, ["revision", "sourceHash", "version", "scope"]);
         if (pin.version !== undefined) workflowNumber(pin.version);
@@ -148,6 +177,10 @@ function ports(raw: unknown, actionOnly = false): string[] {
         workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
         for (const field of [n.model, n.reasoningEffort, n.role]) label(field);
       }
+      if (n.answerJsonSchema !== undefined) {
+        workflowCheck(n.waitForCompletion !== false && n.answerSchema === undefined, "expected one completed answer schema");
+        assertWorkflowSchema(n.answerJsonSchema);
+      }
       if (n.answerSchema !== undefined) {
         workflowCheck(n.waitForCompletion !== false, "answer requires completion");
         const schema = workflowObject(n.answerSchema);
@@ -164,6 +197,11 @@ function ports(raw: unknown, actionOnly = false): string[] {
     default:
       workflowCheck(!actionOnly, "foreach action");
       switch (n.type) {
+        case "validate":
+          fields("path", "schema");
+          path(n.path);
+          assertWorkflowSchema(n.schema);
+          break;
         case "match":
           fields("path", "op", "value");
           path(n.path);
@@ -179,7 +217,23 @@ function ports(raw: unknown, actionOnly = false): string[] {
           ports(n.action, true);
           return n.failure === "collect" ? ["ok", "partial"] : ["ok"];
         case "wait":
-          if (n.when === "timer") {
+          if (n.when === "event") {
+            fields("when", "event", "filter");
+            const event = workflowEventCatalog.find(e => e.name === n.event);
+            workflowCheck(event, "event name");
+            if (n.filter !== undefined) {
+              const filter = workflowObject(n.filter);
+              workflowCheck(Object.keys(filter).length <= 32, "filter size");
+              for (const [key, value] of Object.entries(filter)) {
+                const [root, nested] = key.split(".");
+                const field = Object.hasOwn(event.fields, root) && event.fields[root];
+                workflowCheck(validWorkflowEventPath(key) && (n.event === "webhook"
+                  || (nested ? field === "object" || field === "array" : field === typeof value)), "filter path or type");
+                workflowCheck(value === null || typeof value === "boolean" || Number.isFinite(value)
+                  || (typeof value === "string" && value.length <= 1024), "filter value");
+              }
+            }
+          } else if (n.when === "timer") {
             fields("when", "delayMs");
             workflowNumber(n.delayMs, Number(n.timeoutMs) - 1);
           } else if (n.when === "turn_completed") {
@@ -245,6 +299,19 @@ export function workflowAnswer(value: unknown, schema: WorkflowTypes) {
     workflowTypedValue(answer[key], type);
   }
   return { ...envelope, answer };
+}
+
+export function workflowJsonAnswer(value: unknown, schema: WorkflowJsonSchema) {
+  const envelope = workflowObject(value);
+  workflowCheck(typeof envelope.text === "string" && envelope.text.length <= 131072, "answer text");
+  const answer: unknown = JSON.parse(envelope.text);
+  checkJson(answer);
+  validateWorkflowValue(answer, schema);
+  return { ...envelope, answer };
+}
+
+export function workflowWaitsForEvent(graph: WorkflowGraph) {
+  return graph.nodes.some(node => node.type === "wait" && node.when === "event");
 }
 
 function checkJson(value: unknown, depth = 0) {
@@ -327,7 +394,7 @@ export function validateWorkflowGraph(value: unknown, tasksAvailable = true): Wo
   }
   for (const node of g.nodes as WorkflowNode[]) {
     consumer = node.id;
-    if (node.type === "match") reference(node.path, false);
+    if (node.type === "match" || node.type === "validate") reference(node.path, false);
     if (node.type === "foreach") reference(node.items, false);
     const action = node.type === "foreach" ? node.action : node;
     if (action.type === "agent_turn") {
@@ -344,7 +411,15 @@ export function validateWorkflowGraph(value: unknown, tasksAvailable = true): Wo
       bindings(action.vars, node.type === "foreach");
     }
     else if ("args" in action) bindings(action.args, node.type === "foreach");
-    else if (action.type === "wait") bindings(action, false);
+    else if (action.type === "wait" && action.when !== "event") bindings(action, false);
+  }
+  if (workflowWaitsForEvent(value as WorkflowGraph)) {
+    for (const node of g.nodes as WorkflowNode[]) {
+      workflowCheck(node.type === "match" || node.type === "validate"
+        || (node.type === "wait" && (node.when === "event" || node.when === "timer"))
+        || (node.type === "script" && node.pin && !node.inference && !node.slug.startsWith("dreaming-")
+          && node.slug !== "workflow-preflight"), "event waits require capability-free steps");
+    }
   }
   const entry = g.nodes[0].id;
   const next = new Map<string, string[]>();
