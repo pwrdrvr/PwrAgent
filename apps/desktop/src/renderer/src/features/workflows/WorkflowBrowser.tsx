@@ -11,6 +11,7 @@ import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SetupForm, TriggerForm } from "./WorkflowForms";
 import { WorkflowRunPlan } from "./WorkflowRunPlan";
+import { ScriptStepHistory } from "../scripts/ScriptStepHistory";
 import { WorkflowInspector, workflowCount } from "./WorkflowInspector";
 import { WorkflowCatalog, WorkflowCopy, stockEvent, type WorkflowEntry, type WorkflowTarget } from "./WorkflowCatalog";
 import { WorkflowStepDetails, WorkflowTask, stepMode, type TaskRequest } from "./WorkflowStepDetails";
@@ -43,6 +44,7 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
     {charge.itemIndex !== undefined && <small>Item {charge.itemIndex + 1}</small>}
     {requested?.scriptRevision && <small>Script revision {requested.scriptRevision}</small>}
     {charge.taskId && <WorkflowTask charge={charge} request={request} />}
+    <ScriptStepHistory steps={charge.scriptSteps} />
     {source && <small>{source}</small>}
     {model && <small>Requested · {model}</small>}
     {routed && <small>Routed · {[routed.backend, routed.model, routed.reasoningEffort].filter(Boolean).join(" / ")}

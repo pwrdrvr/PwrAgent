@@ -183,7 +183,8 @@ it("restores a priced decision to missing history without another spend admissio
   const first = await invoke();
   expect(first).toMatchObject({ decisionCallCount: 1, decisionSpend: { measuredMicros: 250, tokens: 13 } });
   const admissions = report.mock.calls.length;
-  expect(await invoke()).toEqual(first);
+  expect(first.steps).toEqual([{ kind: "decision", labelDigest: expect.stringMatching(/^[a-f0-9]{64}$/), outcome: "completed" }]);
+  expect(await invoke()).toEqual({ ...first, steps: [{ ...first.steps![0], replayed: true }] });
   expect(decision).toHaveBeenCalledOnce();
   expect(report).toHaveBeenCalledTimes(admissions);
 });

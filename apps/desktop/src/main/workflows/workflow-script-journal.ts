@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson } from "@pwragent/shared/openai-decisions";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { ScriptData, ScriptRunRecord } from "@pwragent/shared/scripts";
+import type { ScriptData, ScriptRunRecord, ScriptStepReceipt } from "@pwragent/shared/scripts";
 import type { WorkflowAccounting, WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
 import type { ScriptError } from "../scripts/script-bridge";
@@ -44,6 +44,9 @@ export function workflowScriptJournal(
   // inference, so its terminal snapshot replaces the admission estimate.
   function restore(target: ScriptRunRecord) {
     record = target;
+    // Rebuild the view in guest order. The stored claims decide whether
+    // each call was replayed, even for a failure caught inside the guest.
+    delete receipt.scriptSteps;
     if (!recovering) return;
     let paid = parent.script?.admission;
     for (const entry of store.scriptClaims(parent)) {
@@ -128,8 +131,9 @@ export function workflowScriptJournal(
     verify() {
       if (unsafe || outstanding.size || (recovering && !entered)) uncertain();
     },
-    claim(label: string, kind: string, config: unknown, paid: boolean) {
+    claim(label: string, kind: string, config: unknown, paid: boolean, step: ScriptStepReceipt) {
       signal.throwIfAborted();
+      (receipt.scriptSteps ??= []).push(step);
       if (!invocation || unsafe) uncertain();
       const fingerprint = digest([kind, label, config]);
       const key = "script:" + digest([invocation, label]);
@@ -159,6 +163,8 @@ export function workflowScriptJournal(
           return uncertain();
         }
         if (outcome?.ok !== (entry.status === "completed")) uncertain();
+        step.replayed = true;
+        step.outcome = entry.status;
         if (!outcome.ok) throw new StepError(outcome.code);
         return { replay: true as const, value: outcome.value };
       }

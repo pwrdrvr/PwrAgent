@@ -127,6 +127,7 @@ function fixture(options: {
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
             accounting: [{
               measuredMicros: 12300, estimatedMicros: 20000, promptCacheSavedMicros: 9,
+              scriptSteps: [{ kind: "agentTask", labelDigest: "b".repeat(64), outcome: "failed", replayed: true }],
               requested: { template: "merge-verify", selector: "team-verify", backend: "codex", model: "initial",
                 reasoningEffort: "medium", effective: { backend: "claude", model: "routed", reasoningEffort: "high" } },
             }, { measuredMicros: 0, estimatedMicros: 1000 }] }],
@@ -424,6 +425,8 @@ it("pairs requested and routed models with the cost on the accounted step only",
   expect(summary.textContent).toContain("Requested · codex / initial / medium");
   expect(summary.textContent).toContain("Template merge-verify · Selector team-verify");
   expect(summary.textContent).toContain("Routed · claude / routed / high");
+  expect(summary.textContent).toContain("agentTask · Failed · Replayed");
+  expect(summary.textContent).toContain("b".repeat(64));
   expect(screen.getAllByText(/Requested ·/)).toHaveLength(1);
 });
 

@@ -51,7 +51,16 @@ export type ScriptManifest = {
 
 export type ScriptDefinition = { manifest: ScriptManifest; source: string };
 
+/** The label is guest data. Persist only its SHA-256 digest and a closed outcome. */
+export type ScriptStepReceipt = {
+  kind: keyof ScriptSteps;
+  labelDigest: string;
+  outcome: "completed" | "failed" | "unconfirmed";
+  replayed?: true;
+};
+
 export type ScriptRunRecord = {
+  steps?: ScriptStepReceipt[];
   routes?: TurnRouteDecision[];
   prompts?: import("./prompt-template").PromptReceipt[];
   runId: string;

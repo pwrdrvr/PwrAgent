@@ -1,13 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { permitsScriptTool, type ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import { parseOpenAIDecisionInputSchema, validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
-import type { ScriptCapabilities, ScriptData, ScriptRunRecord } from "@pwragent/shared/scripts";
+import type { ScriptCapabilities, ScriptData, ScriptRunRecord, ScriptStepReceipt, ScriptSteps } from "@pwragent/shared/scripts";
 import type { ScriptJournal } from "../workflows/workflow-script-journal";
 import type { GuestOperation, ScriptOperation } from "./script-bridge";
 import { callError } from "./script-dispatch";
 import { StepError } from "./script-step-error";
 
 type Dispatch = (op: ScriptOperation, args: unknown) => unknown;
+
+const kinds = {
+  rawLlm: true, decision: true, agentTask: true, swarmScript: true, status: true, cancel: true,
+} satisfies Record<keyof ScriptSteps, true>;
+
+function isKind(kind: unknown): kind is keyof ScriptSteps {
+  return typeof kind === "string" && Object.hasOwn(kinds, kind);
+}
 
 function check(valid: unknown): asserts valid {
   if (!valid) throw new StepError("VALIDATION_ERROR");
@@ -128,7 +136,7 @@ export function scriptSteps(
       return dispatch(op, payload);
     }
     const { kind, label, config } = object(payload);
-    check(typeof kind === "string" && typeof label === "string" && label.trim() === label
+    check(isKind(kind) && typeof label === "string" && label.trim() === label
       && label.length && label.length <= 128 && !/[\p{Cc}]/u.test(label));
     const spec = object(config);
     if (labels.has(label)) throw new StepError("STEP_CONFLICT");
@@ -139,7 +147,11 @@ export function scriptSteps(
       reserved = true;
     }
     // Claim synchronously, before any selection, dispatch or Promise.all sibling.
-    const claim = journal?.claim(label, kind, config, paid);
+    const step: ScriptStepReceipt = {
+      kind, labelDigest: createHash("sha256").update(label).digest("hex"), outcome: "unconfirmed",
+    };
+    (record.steps ??= []).push(step);
+    const claim = journal?.claim(label, kind, config, paid, step);
     if (claim?.replay) return claim.value;
     let value: unknown;
     let tools = 0;
@@ -155,11 +167,13 @@ export function scriptSteps(
       const code = error instanceof StepError ? error.code : callError(error);
       if (code === "UNKNOWN_OPERATION") throw error;
       claim?.finish({ ok: false, code }, tools);
+      step.outcome = "failed";
       throw new StepError(code);
     }
     signal.throwIfAborted();
     // A storage failure after dispatch is not a recorded effect failure.
     claim?.finish({ ok: true, value }, tools);
+    step.outcome = "completed";
     return value;
   };
 }

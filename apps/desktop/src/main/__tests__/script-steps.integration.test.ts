@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -19,12 +20,27 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const actor = { backend: "codex" as const, threadId: "owner", turnId: "turn" };
+const labelDigest = (label: string) => createHash("sha256").update(label).digest("hex");
 
-it("reconstructs a pinned guest twice from its labeled success and caught failure with one effect and one bill each", async () => {
+function loseGuestResult(db: StateDb, id: string) {
+  // Recreate a cut after label commit but before the outer action returned.
+  const lost = db.raw.prepare(`UPDATE workflow_action_journal SET state = 'running',
+    metadata = json_set(json_remove(metadata, '$.result'), '$.status', 'running')
+    WHERE run = ? AND json_extract(metadata, '$.stepId') = 'run' AND state = 'completed'`).run(id);
+  expect(lost.changes).toBe(1);
+}
+
+it.each(["model", "nested"])("reopens twice with one recorded %s failure and one success", async failure => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("script-step-");
-  const nested = vi.fn(async () => ({ number: 7 }));
-  const prompt = vi.fn(async () => { throw Error("private provider error"); });
+  const nested = vi.fn(async () => {
+    if (failure === "nested") throw Error("private nested error");
+    return { number: 7 };
+  });
+  const prompt = vi.fn(async () => {
+    if (failure === "model") throw Error("private provider error");
+    return { status: "ok", object: { text: "private answer" } };
+  });
   const route = { original: { backend: "codex" }, effective: { backend: "codex" }, matchedRuleIds: ["rule"],
     matchedRules: [{ id: "rule", version: 1 }], changed: false, auditReason: "unchanged", diagnostics: [] };
   const host = {
@@ -66,9 +82,10 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
     const child = owner.registry.get("inner");
     owner.registry.upsert({ slug: "parent", capabilities: { tools: ["get_forge_status"], scripts: true, agentPrompt: true },
       source: `export default async function(ctx) {
-        const result = await ctx.step.swarmScript("inspect", { slug: "inner", revision: "${child.revision}" });
-        try { await ctx.step.rawLlm("review", { prompt: "private prompt" }); }
-        catch (e) { if (e.code === "CALL_FAILED" && result.number === 7) return "accepted"; }
+        const result = await ctx.step.swarmScript("private label", { slug: "inner", revision: "${child.revision}" }).catch(e => e.code);
+        const answer = await ctx.step.rawLlm("review", { prompt: "private prompt" }).catch(e => e.code);
+        if ("${failure}" === "model" ? result.number === 7 && answer === "CALL_FAILED"
+          : result === "CALL_FAILED" && answer === "private answer") return "accepted";
         throw Error("wrong replay");
       }` });
     const pin = { revision: owner.registry.get("parent").revision };
@@ -85,14 +102,16 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
     // record must carry exactly the counters and receipts of a live guest.
     const runs = (slug: string) => owner.scripts.handle("script_runs", { slug }, { ...actor, transport: "mcp" });
     const [live] = await runs("parent") as { runId: string }[];
+    const steps = [
+      { kind: "swarmScript", labelDigest: labelDigest("private label"), outcome: failure === "nested" ? "failed" : "completed" },
+      { kind: "rawLlm", labelDigest: labelDigest("review"), outcome: failure === "model" ? "failed" : "completed" },
+    ];
+    expect(live).toMatchObject({ steps });
+    expect(JSON.stringify(live)).not.toContain("private label");
     expect(live).toMatchObject({ toolCallCount: 1, agentPromptCount: 1, prompts: [expect.anything()], routes: [route] });
     owner.db.raw.prepare("DELETE FROM script_runs WHERE json_extract(metadata, '$.runId') = ?").run(live!.runId);
     for (const crash of [true, false]) {
-      // Lose just the outer result, as if the process died between the final
-      // labeled call and the guest returning to the workflow owner.
-      owner.db.raw.prepare(`UPDATE workflow_action_journal SET state = 'running',
-        metadata = json_set(json_remove(metadata, '$.result'), '$.status', 'running')
-        WHERE run = ? AND json_extract(metadata, '$.stepId') = 'run'`).run(original.id);
+      loseGuestResult(owner.db, original.id);
       owner.close();
       owner = open(crash);
       const guest = vi.spyOn(owner.scripts, "workflow");
@@ -103,15 +122,21 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
       expect(prompt).toHaveBeenCalledOnce();
     }
     const parents = await runs("parent") as { runId: string }[];
-    expect(parents).toEqual([{ ...live, durationMs: expect.any(Number) }]);
+    const recovered = steps.map(step => ({ ...step, replayed: true }));
+    expect(parents).toEqual([{ ...live, durationMs: expect.any(Number), steps: recovered }]);
     expect(await runs("inner")).toMatchObject([{ parentRunId: parents[0]!.runId, revision: child.revision }]);
     const history = owner.store.runs(actor, original.id);
-    expect(history.steps![0]!.accounting).toMatchObject([{ estimatedMicros: 100000 }]);
+    expect(history.steps![0]!.accounting).toMatchObject([{ estimatedMicros: 100000, scriptSteps: recovered }]);
+    const detail = await owner.service.handle("workflow_runs", { runId: original.id }, { ...actor, transport: "mcp" });
+    expect(detail).toMatchObject({ steps: [{ accounting: [{ scriptSteps: recovered }] }] });
+    expect(JSON.stringify(detail)).not.toContain("private label");
     expect(history.steps![0]!.prompts).toHaveLength(1);
     expect(history.steps![0]!.routes).toHaveLength(1);
     expect(owner.db.raw.prepare("SELECT id FROM automation_savings WHERE run_id = ?").all(original.id)).toHaveLength(1);
     expect(JSON.stringify(owner.db.raw.prepare("SELECT * FROM workflow_action_journal").all())).not.toContain("private");
-    expectSqliteWriteBudget({ scenario: "workflow-script-steps", note: "Pinned nested success and paid failure before lost graph checkpoint", writes });
+    if (failure === "model") {
+      expectSqliteWriteBudget({ scenario: "workflow-script-steps", note: "Pinned nested success and paid failure before lost graph checkpoint", writes });
+    }
   } finally {
     owner.close();
     removeTempStateDbDir(tempDir);
@@ -119,7 +144,7 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
   }
 });
 
-it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keeps task ownership across %s", async scenario => {
+it.each(["reattach", "after-label", "failed-label", "mixed", "cancel", "retire"] as const)("keeps task ownership across %s", async scenario => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("script-step-task-");
   const turn = { ...actor, threadId: "worker", turnId: "answer" };
@@ -131,11 +156,17 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
   let answerFile: string | undefined;
   let runId: string | undefined;
 
-  function open(ready: boolean) {
+  const replayLabel = scenario === "after-label" || scenario === "failed-label";
+  const workerStatus = scenario === "failed-label" ? "failed" : "completed";
+  function open(ready: boolean, crash = false) {
     const db = StateDb.open(dbPath);
     const terminal = Promise.withResolvers<WorkflowRun>();
     class Store extends WorkflowGraphStore {
       override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+        if (crash && ["failed", "succeeded"].includes(run.status)) {
+          terminal.resolve(structuredClone(run));
+          throw new StaleWorkflowCheckpoint("Lost owner before checkpoint");
+        }
         super.save(run, ...steps);
         runId = run.id;
         if (["failed", "succeeded", "cancelled"].includes(run.status)) terminal.resolve(run);
@@ -146,7 +177,7 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
           answerFile = path.join(tempDir, "graphs", args[2].result);
           late.resolve();
         }
-        if (next.scriptTask && next.status === "completed") labeled.resolve();
+        if (next.scriptTask && next.status === workerStatus) labeled.resolve();
         return next;
       }
       override recover() { return super.recover(() => false); }
@@ -162,7 +193,7 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
       getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
       resolveThreadFileAccessRoots: async () => [tempDir], onEvent: () => () => {}, interruptTurn: vi.fn(async () => {}),
       readThread: async () => ({ replay: { entries: [{
-        type: "message", role: "assistant", turn: { id: "answer", status: "completed" }, text: '{"ok":true}',
+        type: "message", role: "assistant", turn: { id: "answer", status: workerStatus }, text: '{"ok":true}',
       }] } }),
       callScriptTool: async (...args: Parameters<DesktopBackendRegistry["callScriptTool"]>) => {
         const [who, name, params, signal, policy] = args;
@@ -179,7 +210,7 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
     const server = new AgentToolMcpServer({
       resolveCatalogs: () => catalogs, resolveCallContext: () => actor, authorizeToolCall: () => null,
     });
-    return { service, store, registry, db, terminal: terminal.promise, async close() {
+    return { service, store, registry, db, workflow, terminal: terminal.promise, async close() {
       service.stop();
       await Promise.allSettled(workflow.mock.results.map(result => result.value));
       db.close();
@@ -191,7 +222,11 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
     owner.registry.upsert({ slug: "task", capabilities: { tools: ["workflow_task_start"], kv: scenario === "mixed" },
       source: `export default async function(ctx) {
         const result = await ctx.step.agentTask("answer", { task: "Check", timeoutMs: 20000,
-          outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } });
+          outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } }).catch(e => e.code);
+        if ("${workerStatus}" === "failed") {
+          if (result !== "TASK_FAILED") throw Error("wrong failure");
+          return "accepted";
+        }
         if (!result.ok) throw Error("missing structured answer");
         ${scenario === "mixed" ? 'await ctx.kv.set("ok", result.ok);' : ""}
         return result;
@@ -212,11 +247,20 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
     const handle = () => owner.db.raw.prepare(`SELECT task, json_extract(metadata, '$.deadline') AS deadline
       FROM workflow_action_journal WHERE json_extract(metadata, '$.kind') = 'handoff'`).get() as { task: string; deadline: number };
     const initial = handle();
-    if (scenario === "after-label") {
+    if (replayLabel) {
       // Stop after the result commits and before the guest can reply.
       expect(await Promise.race([labeled.promise, owner.terminal])).toBeUndefined();
-    }
-    if (scenario !== "mixed" && scenario !== "retire") {
+      for (const crash of [true, false]) {
+        await owner.close();
+        owner = open(true, crash);
+        owner.service.start();
+        const recovered = await owner.terminal;
+        expect(recovered).toMatchObject({ id: runId, status: "succeeded" });
+        expect(owner.workflow).toHaveBeenCalledOnce();
+        expect(handoff).toHaveBeenCalledOnce();
+        if (crash) loseGuestResult(owner.db, recovered.id);
+      }
+    } else if (scenario !== "mixed" && scenario !== "retire") {
       await owner.close();
       owner = open(true);
       owner.service.start();
@@ -242,7 +286,9 @@ it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keep
     expect(requests).toEqual(["workflow_task_start", "handoff_task"]);
     expect(handoff).toHaveBeenCalledOnce();
     expect(owner.store.runs(actor, run.id).steps![0]!.accounting).toMatchObject([
-      { turn, taskId: initial.task, taskStatus: "completed" },
+      { turn, taskId: initial.task, taskStatus: workerStatus, scriptSteps: [{
+        kind: "agentTask", labelDigest: labelDigest("answer"), outcome: workerStatus, ...(replayLabel && { replayed: true }),
+      }] },
     ]);
     expect(owner.store.savings().workflowReceipts(run.id)).toHaveLength(1);
     if (scenario === "mixed") {

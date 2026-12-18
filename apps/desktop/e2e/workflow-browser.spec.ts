@@ -126,6 +126,7 @@ for (const theme of ["dark", "light"] as const) {
       await expect(initial.getByText("Input · setup.crates = 7", { exact: true })).toBeVisible();
       const report = browser.locator(".wf-step").filter({ hasText: "orchard-inspection / report" });
       await report.locator(":scope > summary").press("Enter");
+      await expect(report.getByRole("group", { name: "Script steps" })).toContainText("swarmScript · Completed");
       const openPin = report.getByRole("button", { name: "Open in workbench" });
       await openPin.click();
       const workbench = page.getByRole("dialog", { name: "Scripts", exact: true });

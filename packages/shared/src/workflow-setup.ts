@@ -281,6 +281,7 @@ export type WorkflowReceipt = {
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
     routes?: import("./turn-routing").TurnRouteDecision[];
     accounting?: {
+      scriptSteps?: import("./scripts").ScriptStepReceipt[];
       taskId?: string; taskStatus?: string; itemIndex?: number; replayed?: boolean;
       turn?: { threadId: string; turnId: string };
       measuredMicros: number;

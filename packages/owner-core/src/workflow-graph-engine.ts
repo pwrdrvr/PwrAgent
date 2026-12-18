@@ -44,6 +44,7 @@ export type WorkflowStep = {
   iteration?: number;
   journaled?: true;
   accounting?: {
+    scriptSteps?: import("@pwragent/shared/scripts").ScriptStepReceipt[];
     itemIndex?: number;
     taskId?: string;
     taskStatus?: WorkflowTaskStatus;
