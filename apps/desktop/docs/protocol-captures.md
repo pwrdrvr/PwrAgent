@@ -324,26 +324,53 @@ layout used two agy processes, took 1 ms per warm load, and took 88–123 ms
 per cold start through load. The unscoped process took 1 ms warm and
 86–89 ms cold and mixed both workspaces' markers.
 
-PwrAgent uses plain processes for the verified 1.5.19 and 1.5.20 builds
-when the managed HTTP gateway is available, keyed by primary directory,
-access mode and setup environment. A leased process only accepts its one
-workspace. Sessions with additional roots, a pending workspace handoff, an
-unconfirmed primary directory, or an unverified runtime use workers.
-Before removing the worker flag, the transport checks `--version` on the
-resolved executable and checks its file identity at spawn. A version
-mismatch keeps worker mode and uses the process's own MCP advertisement.
+PwrAgent uses workspace-scoped plain processes for numeric Antigravity
+releases strictly newer than 1.5.20 when the managed HTTP gateway is
+available. The installed version and the resolved executable's `--version`
+must each clear that cutoff. They can differ after a managed update. The
+transport rechecks file identity at spawn before removing the worker flag.
+An unknown or older version, a changed executable, additional roots, a
+pending handoff or an unconfirmed primary directory keeps worker mode.
 Archive restore uses a worker before the session rejoins its workspace.
+Plain processes are keyed by primary directory, access mode and setup
+environment. A leased process only accepts its one workspace.
 The dialect selects HTTP MCP even when plain agy omits the capability.
 PwrAgent binds an explicit alias to each live HTTP registration. The
 permission handler resolves the reported name against that session's
 registration before granting approval. The loopback MCP endpoint returns
 404 for a retired registration.
 
-The 1.5.16 benchmark still checks the production worker fallback. The
-1.5.20 wire check uses the same fixtures and checks three workspace fronts
-for four threads, including same-workspace reuse. It covers reload,
-compaction, HTTP tool dispatch, secondary-root fallback, workspace handoff,
-and archive restore. The process-pool model also varies setup variables
+The December 18, 2026 macOS arm64 loopback probe used the signed 1.6.0
+executable from build `1.6.0-6289397793030144`. Four threads shared three
+plain processes (two threads in orchard, one in garden, one scratch).
+Live process samples showed three plain PIDs and no worker children before
+and after the forced restart, with new PIDs on reload. The first request,
+reload and post-compaction requests carried only the expected rules,
+skills, persona and MCP registration. Adding garden to one orchard thread
+sent it through a worker with both roots and left its peer isolated.
+Handoff showed only garden rules and restore returned the peer to orchard.
+During these transfers the sample peaked at nine processes, including
+worker fronts and children. The 1.5.16 worker control reached five (one
+front and four children). Neither probe left processes running.
+
+1.6.0 lists lazy tools under the session alias in `<mcp_servers>` and
+declares a native `call_mcp_tool`. The probe invoked `tool_search` and
+received the `read_tool_guide` result. The ACP permission request reported
+`kind: "execute"` with matching `args` and `rawInput` containing `ServerName`,
+`ToolName` and `Arguments`. PwrAgent maps these fields to its existing MCP
+permission checks and rejects a peer alias or conflicting inputs.
+
+A cold 1.6.0 reload replayed the original `tool_search` as a completed
+`tool_call` before the `session/load` reply. Both argument fields still
+named the old alias even though the load supplied a fresh alias. There
+was no replay flag on that frame. PwrAgent uses the historical alias for
+display only. Live permissions still require the current registration,
+and the native lazy dispatcher never receives an allow-always grant.
+The wire check compares each model catalog with the alias sent for that
+protocol session on creation or reload, including after compaction.
+
+CI pins 1.6.0 for the scoped wire check and retains the 1.5.16 worker
+benchmark. The process-pool model also varies setup variables
 and access, checks the process budget after each action, and exercises
 idle release. Raw frames, model bodies, the probe, and timing samples are
 under the ignored

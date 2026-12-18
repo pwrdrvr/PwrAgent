@@ -95,7 +95,7 @@ async function runModelBenchmark() {
       {
         PWRAGENT_MODEL_BENCH_CODEX: env.PWRAGENT_MODEL_BENCH_CODEX,
         PWRAGENT_MODEL_BENCH_AGY: `${modelRuntimeDir}/agy-plain`,
-        PWRAGENT_MODEL_BENCH_AGY_VERSION: "1.5.20",
+        PWRAGENT_MODEL_BENCH_AGY_VERSION: "1.6.0",
       },
     ],
     ["Native ACP benchmark (Qwen)", "node", ["scripts/ci/native-acp-model-request-benchmark.mjs", `${modelRuntimeDir}/node_modules/.bin/qwen`]],
