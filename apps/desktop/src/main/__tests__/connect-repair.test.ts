@@ -12,6 +12,8 @@ const abortAt: (ConnectRepairStep | "never")[] = ["never", "sign-in", "read"];
 type World = {
   published: boolean; missing: ConnectVerificationField[]; connected: boolean; browser: boolean;
   reauthorize: boolean; audit: (typeof audits)[number]; linked: boolean; abort: (typeof abortAt)[number];
+  /** The held authorization has expired: Cloudflare refuses the first read with it. */
+  expired: boolean;
 };
 
 function* worlds(): Generator<World> {
@@ -22,7 +24,8 @@ function* worlds(): Generator<World> {
           for (const reauthorize of [true, false])
             for (const audit of audits)
               for (const linked of [true, false])
-                for (const abort of abortAt) yield { published, missing, connected, browser, reauthorize, audit, linked, abort };
+                for (const abort of abortAt)
+                  for (const expired of [false, true]) yield { published, missing, connected, browser, reauthorize, audit, linked, abort, expired };
 }
 
 async function simulate(world: World) {
@@ -32,6 +35,7 @@ async function simulate(world: World) {
   let missing = [...world.missing];
   let read: AccessTeamDomainReadFailure | undefined;
   let connected = world.connected;
+  let rejected = world.connected && world.expired;
   let outcome: Awaited<ReturnType<typeof repairConnect>> | "aborted";
   try {
     outcome = await repairConnect({
@@ -42,11 +46,18 @@ async function simulate(world: World) {
         if (world.abort === "sign-in") controller.abort();
         signal.throwIfAborted();
         connected = true;
+        rejected = false;
       },
       verification: async () => world.published ? { missing: [...missing], ...(read && { teamDomainRead: read }) } : undefined,
       audit: async () => {
         calls.push("audit");
         if (!connected) throw new Error("audit without an account");
+        // Like the setup service: a refused authorization is dropped, so the account reads as signed out.
+        if (rejected) {
+          connected = false;
+          rejected = false;
+          throw new Error("Cloudflare authorization expired or was refused. Connect your account again.");
+        }
         if (world.abort === "read") controller.abort();
         if (world.audit === "saves") missing = [];
         else {
@@ -71,31 +82,38 @@ it("reaches Connect only with every Access value saved, signs in only when it mu
     const label = JSON.stringify(world);
     const needsValues = world.published && world.missing.length > 0;
     const needsSignIn = needsValues && (world.reauthorize || !world.connected);
-    const signsIn = needsSignIn && world.browser;
-    const reads = needsValues && (!needsSignIn || world.browser) && !(signsIn && world.abort === "sign-in");
-    const saved = !needsValues || (reads && world.audit === "saves");
-    const aborted = (signsIn && world.abort === "sign-in") || (reads && world.abort === "read");
+    // A held authorization Cloudflare no longer accepts is found only by the read.
+    const expiredRead = needsValues && !needsSignIn && world.expired;
+    const signsIn = (needsSignIn || expiredRead) && world.browser;
+    const reads = needsValues && (!needsSignIn || world.browser) && !(needsSignIn && signsIn && world.abort === "sign-in");
+    const rereads = expiredRead && world.browser && world.abort !== "sign-in";
+    const authorized = !expiredRead || rereads;
+    const saved = !needsValues || (reads && authorized && world.audit === "saves");
+    const aborted = (signsIn && world.abort === "sign-in") || (reads && authorized && world.abort === "read");
 
     // Oracle: the browser opens only when values are missing and no usable authorization is held.
     expect(calls.includes("authorize"), label).toBe(signsIn);
-    expect(calls.includes("audit"), label).toBe(reads);
+    expect(calls.filter(call => call === "audit").length, label).toBe(reads ? rereads ? 2 : 1 : 0);
     // Connect is never asked to start while phones still lack a value, nor after a cancel.
     const connects = calls.filter(call => call.startsWith("connect-"));
     expect(connects, label).toEqual(saved && !aborted ? [world.linked ? "connect-retry" : "connect-gateway"] : []);
     if (aborted) expect(outcome, label).toBe("aborted");
-    else if (needsSignIn && !world.browser) expect(outcome, label).toBe("account-token");
+    else if ((needsSignIn || expiredRead) && !world.browser) expect(outcome, label).toBe("account-token");
     else if (!saved) expect(outcome, label).toBe(world.audit === "silent" ? "missing" : world.audit);
     else expect(outcome, label).toBeUndefined();
-    // Steps are reported in order, each once, and only for work that ran.
+    // Steps are reported in order, and only for work that ran; an expired
+    // authorization signs in again between two reads.
     const order: ConnectRepairStep[] = ["sign-in", "read", "check"];
-    expect(steps, label).toEqual(order.filter(step => step === "sign-in" ? signsIn : step === "read" ? reads : connects.length > 0));
+    const expected = order.filter(step => step === "sign-in" ? signsIn && !expiredRead : step === "read" ? reads : connects.length > 0);
+    if (expiredRead && signsIn) expected.splice(1, 0, "sign-in", ...rereads ? ["read" as const] : []);
+    expect(steps, label).toEqual(expected);
   }
 });
 
 it("re-reads with the existing authorization instead of opening the browser", async () => {
   const { calls, outcome } = await simulate({
     published: true, missing: ["team-domain"], connected: true, browser: true,
-    reauthorize: false, audit: "saves", linked: true, abort: "never",
+    reauthorize: false, audit: "saves", linked: true, abort: "never", expired: false,
   });
   expect(calls).toEqual(["audit", "connect-retry"]);
   expect(outcome).toBeUndefined();
@@ -104,7 +122,19 @@ it("re-reads with the existing authorization instead of opening the browser", as
 it("leaves a gateway that is not a published sign-in gateway to Connect, which names its own repair", async () => {
   const { calls } = await simulate({
     published: false, missing: ["audience"], connected: false, browser: false,
-    reauthorize: false, audit: "refused", linked: false, abort: "never",
+    reauthorize: false, audit: "refused", linked: false, abort: "never", expired: false,
   });
   expect(calls).toEqual(["connect-gateway"]);
+});
+
+// Caught in review: an account authorization held past its lifetime made the
+// read fail, and the one click ended in a connection error instead of a sign-in.
+it("signs in again when Cloudflare refuses the held authorization, then reads and checks Connect", async () => {
+  const { calls, steps, outcome } = await simulate({
+    published: true, missing: ["team-domain"], connected: true, browser: true,
+    reauthorize: false, audit: "saves", linked: false, abort: "never", expired: true,
+  });
+  expect(calls).toEqual(["audit", "authorize", "audit", "connect-gateway"]);
+  expect(steps).toEqual(["read", "sign-in", "read", "check"]);
+  expect(outcome).toBeUndefined();
 });

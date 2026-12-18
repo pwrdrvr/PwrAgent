@@ -89,6 +89,12 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   const [step, setStep] = useState<Step>();
   const [stopped, setStopped] = useState<Stop>();
   const [reached, setReached] = useState<ReadonlySet<Step>>(new Set());
+  // The gateway pane re-reads the saved values on its own timer; until it
+  // does, `repair` still reports what this repair just saved.
+  const [repaired, setRepaired] = useState(false);
+  useEffect(() => {
+    if (!repair) setRepaired(false);
+  }, [repair]);
   const interval = status?.invite ? 1200 : 5000;
   const generation = useRef(0);
   const polling = status?.linked || status?.state === "starting";
@@ -146,12 +152,15 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       setReached(new Set());
       setStep(undefined);
       setStopped(undefined);
+      setRepaired(false);
     }
     try {
       const result = await configure(request);
       if (request.action === "connect-repair") {
         reach(result.connectRepair?.reached);
         setStopped(result.connectRepair?.stopped);
+        // A cancel also ends without a stop; only a running Connect proves the values were saved.
+        setRepaired(!result.connectRepair?.stopped && result.connect?.state === "online");
       }
       if (pairAfterCheck && result.connect?.state === "online") {
         const pairing = await configure({ action: "connect-pair" });
@@ -190,7 +199,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     if (qrNonce) qr.current?.focus();
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
-  const showRepair = enabled && (repair || readiness === "verification-metadata" || !!stopped || repairing);
+  const showRepair = enabled && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);
   if (!enabled && !status?.linked) {
     if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.

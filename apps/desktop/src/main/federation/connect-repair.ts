@@ -21,25 +21,42 @@ export type ConnectRepairPort = {
 /**
  * Take a sign-in gateway that lacks the Access values phones are checked
  * against to a running Connect: sign in only when no account authorization is
- * held (or the operator asked to replace one), read the values back, then
- * check Connect. Connect never starts while a value is still missing; the
- * returned reason says why the repair stopped, naming no value.
+ * held (or the operator asked to replace one, or Cloudflare refuses the one
+ * held), read the values back, then check Connect. Connect never starts
+ * while a value is still missing; the returned reason says why the repair
+ * stopped, naming no value.
  */
 export async function repairConnect(
   port: ConnectRepairPort,
   options: { reauthorize?: boolean; signal: AbortSignal },
 ): Promise<ConnectRepairStop | undefined> {
   const { signal } = options;
+  let signedIn = false;
+  const signIn = async () => {
+    if (!port.browserAuthorization) return false;
+    port.step("sign-in");
+    await port.authorize(signal);
+    signedIn = true;
+    return true;
+  };
   const before = await port.verification();
   if (before?.missing.length) {
     if (options.reauthorize || !await port.accountConnected()) {
-      if (!port.browserAuthorization) return "account-token";
-      port.step("sign-in");
-      await port.authorize(signal);
+      if (!await signIn()) return "account-token";
     }
     signal.throwIfAborted();
     port.step("read");
-    await port.audit();
+    try {
+      await port.audit();
+    } catch (error) {
+      // Cloudflare refused a held authorization, which the setup then drops:
+      // sign in again once and repeat the read. Any other failure stands.
+      if (signedIn || signal.aborted || await port.accountConnected()) throw error;
+      if (!await signIn()) return "account-token";
+      signal.throwIfAborted();
+      port.step("read");
+      await port.audit();
+    }
     signal.throwIfAborted();
     const after = await port.verification();
     if (after?.missing.length) return after.teamDomainRead ?? "missing";

@@ -92,6 +92,28 @@ it("repairs an older sign-in gateway in one click, showing each step, then shows
     .toEqual(["connect-gateway", "connect-repair", "connect-pair"]);
 });
 
+// Caught in review: the gateway pane re-reads the saved values on its own
+// timer, so for up to five seconds it still says they are missing; the repair
+// view must not sit beside the pairing code it just produced.
+it("hides the repair once it succeeds, before the gateway pane re-reads the saved values", async () => {
+  const online: CloudflareSetupStatus = { ...off, connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [] } };
+  let current = off;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") current = online;
+    if (request.action === "connect-pair") current = { ...online, connect: { ...online.connect!, invite: {
+      nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example",
+    } } };
+    return current;
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled repair />);
+  const repair = await screen.findByRole("button", { name: "Repair and pair iPhone" });
+  await waitFor(() => expect(repair).toBeEnabled());
+  fireEvent.click(repair);
+  await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Repair and pair iPhone" })).toBeNull();
+});
+
 it("cancels the repair's browser sign-in from its step", async () => {
   const signingIn = Promise.withResolvers<CloudflareSetupStatus>();
   const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
