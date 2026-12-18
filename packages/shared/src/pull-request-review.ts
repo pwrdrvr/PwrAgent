@@ -88,7 +88,58 @@ type ReviewWorkspaceScope = {
   cwd?: string;
   directory?: { gitStatus?: { originRepository?: string } };
   thread?: NavigationThreadSummary;
+  index?: ReviewWorkspacePullRequestIndex;
 };
+
+export type ReviewWorkspacePullRequestIndex = {
+  byRepository: Map<string, PrSummary[]>;
+  linkedByCwd: Map<string, NavigationThreadSummary["linkedDirectories"][number]>;
+  repositoriesByPath: Map<string, Set<string>>;
+  inferredByName: Map<string, string>;
+  order: Map<PrSummary, number>;
+};
+
+/** Build once for a review picker that lists every linked workspace. */
+export function indexReviewWorkspacePullRequests(
+  thread: NavigationThreadSummary | undefined,
+): ReviewWorkspacePullRequestIndex {
+  const byRepository = new Map<string, PrSummary[]>();
+  const repositoriesByPath = new Map<string, Set<string>>();
+  const repositoriesByName = new Map<string, Set<string>>();
+  const linkedByCwd = new Map<string, NavigationThreadSummary["linkedDirectories"][number]>();
+  const nameCounts = new Map<string, number>();
+  const order = new Map<PrSummary, number>();
+  for (const [position, pr] of (thread?.prs ?? []).entries()) {
+    const key = pullRequestRepositoryKey(pr);
+    if (!key) continue;
+    order.set(pr, position);
+    const repositoryPrs = byRepository.get(key) ?? [];
+    repositoryPrs.push(pr);
+    byRepository.set(key, repositoryPrs);
+    const name = key.split("/").at(-1)!;
+    const named = repositoriesByName.get(name) ?? new Set<string>();
+    named.add(key);
+    repositoriesByName.set(name, named);
+    for (const path of pr.linkedDirectoryPaths ?? []) {
+      const normalized = normalizeReviewWorkspacePath(path);
+      const scoped = repositoriesByPath.get(normalized) ?? new Set<string>();
+      scoped.add(key);
+      repositoriesByPath.set(normalized, scoped);
+    }
+  }
+  for (const directory of thread?.linkedDirectories ?? []) {
+    const cwd = normalizeReviewWorkspacePath(directory.worktreePath ?? directory.path);
+    linkedByCwd.set(cwd, directory);
+    const name = normalizeReviewWorkspacePath(directory.path).split("/").at(-1)?.toLowerCase();
+    if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const inferredByName = new Map<string, string>();
+  for (const [name, count] of nameCounts) {
+    const matching = repositoriesByName.get(name);
+    if (count === 1 && matching?.size === 1) inferredByName.set(name, [...matching][0]!);
+  }
+  return { byRepository, linkedByCwd, repositoriesByPath, inferredByName, order };
+}
 
 /**
  * The thread's attached PRs that belong to one review workspace's repository.
@@ -96,16 +147,33 @@ type ReviewWorkspaceScope = {
  * directory's repository identity counts as much as a directory's origin.
  */
 export function reviewWorkspacePullRequests(params: ReviewWorkspaceScope): PrSummary[] {
-  const linkedDirectory = findReviewLinkedDirectory(params.thread, params.cwd);
-  return attachedPullRequestsForWorkspace({
-    cwd: params.cwd,
-    prs: params.thread?.prs ?? [],
-    repository: params.directory?.gitStatus?.originRepository,
-    repositories: linkedDirectory?.repositoryKey
-      ? [linkedDirectory.repositoryKey]
-      : [],
-    repositoryPath: linkedDirectory?.path,
-  });
+  if (!params.cwd) return [];
+  const index = params.index ?? indexReviewWorkspacePullRequests(params.thread);
+  const cwd = normalizeReviewWorkspacePath(params.cwd);
+  const linkedDirectory = index.linkedByCwd.get(cwd);
+  const originRepository = params.directory?.gitStatus?.originRepository;
+  const linkedRepository = linkedDirectory?.repositoryKey;
+  const keys = new Set<string>();
+  if (originRepository) keys.add(originRepository.trim().toLowerCase());
+  if (linkedRepository) keys.add(linkedRepository.trim().toLowerCase());
+  for (const path of [cwd, linkedDirectory?.path]) {
+    if (!path) continue;
+    for (const key of index.repositoriesByPath.get(normalizeReviewWorkspacePath(path)) ?? []) keys.add(key);
+  }
+  // A missing directory row leaves no origin. A unique checkout/repository
+  // name is an advisory hint; the owner verifies the live Git remote on start.
+  if (!originRepository && !linkedRepository && linkedDirectory) {
+    const name = normalizeReviewWorkspacePath(linkedDirectory.path).split("/").at(-1)?.toLowerCase();
+    if (name) {
+      const inferred = index.inferredByName.get(name);
+      if (inferred) keys.add(inferred);
+    }
+  }
+  const found = new Set<PrSummary>();
+  for (const key of keys) {
+    for (const pr of index.byRepository.get(key) ?? []) found.add(pr);
+  }
+  return [...found].sort((a, b) => index.order.get(a)! - index.order.get(b)!);
 }
 
 /**
