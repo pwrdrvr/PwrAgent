@@ -69,6 +69,6 @@ it("reports what an audit did for iPhone pairing, staying quiet when nothing was
   expect(phoneVerificationMessage(both, [])).toBe(
     "Saved the Access application audience and Access team domain from Cloudflare. "
     + "Choose Use protected gateway under PwrAgent Connect; nothing needs to be re-paired.");
-  expect(phoneVerificationMessage(both, ["team-domain"])).toMatch(/^Cloudflare did not return the Access team domain to this token/);
+  expect(phoneVerificationMessage(both, ["team-domain"])).toMatch(/^Cloudflare did not return the Access team domain, so/);
   expect(phoneVerificationMessage([], ["audience"])).toContain("iPhone pairing stays unavailable");
 });

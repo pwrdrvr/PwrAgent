@@ -93,3 +93,19 @@ it("shows build-mismatch evidence beside a working link without blocking pairing
   expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Open Cloudflare Access" })).not.toBeInTheDocument();
 });
+
+it("sends a link repaired by unlinking nowhere else, and names Retry Connect for a linked refresh", async () => {
+  let connect: CloudflareSetupStatus["connect"] = {
+    linked: true, state: "failed", hostname: "gateway.example.com", devices: [], readiness: { kind: "legacy-link" },
+  };
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...off, connect }));
+  const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  await screen.findByRole("button", { name: "Retry Connect" });
+  expect(screen.queryByRole("button", { name: "Open Cloudflare Access" })).not.toBeInTheDocument();
+  unmount();
+  connect = { ...connect, readiness: { kind: "verification-metadata", missing: ["team-domain"] } };
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const steps = await screen.findByRole("list", { name: "Refresh iPhone sign-in values" });
+  expect(steps).toHaveTextContent("Choose Retry Connect here.");
+  expect(screen.getByRole("button", { name: "Open Cloudflare Access" })).toBeInTheDocument();
+});

@@ -50,6 +50,7 @@ export function connectSessionShowsMismatch(session: Pick<Session, "peer" | "pee
   return session.peer !== undefined && session.peerRole === undefined
     && session.closeCode === WireErrorCode.ERR_PROTOCOL_VIOLATION;
 }
+
 async function protectedGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
   if (record && !record.gateway) throw unready({ kind: "legacy-link" });
   const version = getCloudflareSetupStorageVersion();
@@ -115,7 +116,8 @@ class ManagedConnect {
 
   get status(): Status {
     const record = this.registration;
-    const state: Status = this.mismatch === undefined ? this.state
+    // A setup failure is never explained as a build mismatch.
+    const state: Status = this.mismatch === undefined || this.state.readiness ? this.state
       : { ...this.state, compatibility: { observedAt: this.mismatch, detail: connectCompatibilityDetail } };
     if (!record) return state;
     const status = { ...state, hostname: record.hostname, devices: record.devices };
@@ -160,6 +162,7 @@ class ManagedConnect {
     this.cancel();
     await this.work;
     this.stop();
+    this.mismatch = undefined;
     this.state = { linked: false, state: "off" };
   }
 
@@ -207,6 +210,7 @@ class ManagedConnect {
         this.claim();
         await saveConnectRegistration(undefined);
         this.stop();
+        this.mismatch = undefined;
         this.state = { linked: false, state: "off", detail: record?.gateway
           ? "Phone access removed. Your gateway is unchanged."
           : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
@@ -264,7 +268,13 @@ class ManagedConnect {
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     const attached = target.gateway.attachPhone(record.hostname, {
-      identity, origin: "null", signal, handle: reads.handle,
+      identity, origin: "null", signal,
+      // Requests arrive only after the session role exchange, so a phone
+      // making one is running a compatible build.
+      handle: (...args) => {
+        this.mismatch = undefined;
+        return reads.handle(...args);
+      },
       closed: session => {
         reads.closed(session);
         if (connectSessionShowsMismatch(session)) this.mismatch = Date.now();

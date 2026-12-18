@@ -71,6 +71,8 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
   // Only a computer with no gateway starts from scratch; every other state
   // repairs the saved one.
   const cloudflareLabel = !readiness || readiness === "no-gateway" ? "Set up Cloudflare Access" : "Open Cloudflare Access";
+  // These are repaired by unlinking here, not under Cloudflare Access.
+  const repairsInCloudflare = !!readiness && readiness !== "access-changed" && readiness !== "legacy-link";
   return <SettingsSection sectionId="connect" eyebrow="Remote access" title="PwrAgent Connect"
     chip={status && states[status.state]}
     chipKind={status?.state === "online" ? "ok" : status?.state === "failed" ? "warn" : "muted"}>
@@ -107,7 +109,7 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
         </>}
         <div className="settings-button-row">
           {status.state === "failed" && button("Retry Connect", { action: "connect-retry" }, true)}
-          {status.readiness && focusSection && <button type="button" className="button button--secondary"
+          {repairsInCloudflare && focusSection && <button type="button" className="button button--secondary"
             onClick={() => focusSection("cloudflare")}>Open Cloudflare Access</button>}
           {status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {invite && button("Cancel pairing", { action: "connect-dismiss" })}
@@ -127,7 +129,7 @@ export function ConnectSetup({ api }: { api?: DesktopApi }) {
       {readiness === "verification-metadata" && <ol className="cloudflare-setup__steps" aria-label="Refresh iPhone sign-in values">
         <li>Under Cloudflare Access, connect the account API token in step 2. It stays in memory only.</li>
         <li>Run Audit Cloudflare settings in step 5 and check that it saved the values.</li>
-        <li>Choose Use protected gateway here. Pair iPhone appears once Connect is online.</li>
+        <li>Choose {status?.linked ? "Retry Connect" : "Use protected gateway"} here. Pair iPhone appears once Connect is online.</li>
       </ol>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert">{error}</p>}

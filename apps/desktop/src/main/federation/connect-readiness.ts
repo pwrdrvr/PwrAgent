@@ -101,8 +101,8 @@ export function phoneVerificationMessage(before: readonly ConnectVerificationFie
   if (!after) return undefined;
   const names = (fields: readonly ConnectVerificationField[]) => fields.map(field => fieldNames[field]).join(" and ");
   if (after.length) {
-    return `Cloudflare did not return the ${names(after)} to this token, so iPhone pairing stays unavailable. `
-      + "The gateway and computer federation are unaffected. Run the audit again with a token that can read them.";
+    return `Cloudflare did not return the ${names(after)}, so iPhone pairing stays unavailable. `
+      + "The gateway and computer federation are unaffected. Run the audit again; if this repeats, check that the token can read Access organizations and applications.";
   }
   return before.length
     ? `Saved the ${names(before)} from Cloudflare. Choose Use protected gateway under PwrAgent Connect; nothing needs to be re-paired.`

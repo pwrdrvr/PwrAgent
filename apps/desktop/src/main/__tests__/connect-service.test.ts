@@ -410,4 +410,16 @@ it("notes a likely build mismatch only for a paired phone that broke the session
   expect(service.status.compatibility).toBeDefined();
   closed({ peer: "device-a", peerRole: Pwf3PeerRole.client, closeCode: violation });
   expect(service.status.compatibility).toBeUndefined();
+  // A request arrives only after the role exchange: a matching build is now
+  // connected, and the note goes before that session ever closes.
+  closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
+  expect(service.status.compatibility).toBeDefined();
+  const handle = attach.mock.calls[0][1].handle as (...args: unknown[]) => Promise<void>;
+  await handle({ streamId: 1, lane: 1, frameType: 0, flags: 0 }, new AbortController().signal, {}).catch(() => {});
+  expect(service.status.compatibility).toBeUndefined();
+  // Unlinking discards the evidence along with the link.
+  closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
+  await service.run({ action: "connect-unlink" });
+  expect(service.status).toMatchObject({ linked: false, state: "off" });
+  expect(service.status.compatibility).toBeUndefined();
 });
