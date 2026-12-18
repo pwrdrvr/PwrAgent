@@ -1,4 +1,4 @@
-import { fields, openViewer, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { fields, inventory, openViewer, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -557,7 +557,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       if (signal.aborted || stopped || owner.busy || !owner.viewer) return;
       owner.busy = true;
       try {
-        const page = await owner.viewer.read("navigation.read", tuple(1, null, cursor, 50));
+        const page = await owner.viewer.read("collection.read", inventory(cursor));
         if (signal.aborted || stopped) return;
         const rows = page.get(6);
         check(Array.isArray(rows));
@@ -847,11 +847,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         await saveLocal(host);
         if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
       }
-      const result = await viewer.read(submit ? "thread.reply" : "thread.receipt",
-        tuple(item.thread.id, item.thread.backend, item.id, submit ? item.created : undefined, submit ? item.text : undefined));
+      const target = tuple(item.thread.id, item.thread.backend);
+      const session = viewer;
+      const params = submit ? await turnDispatch(host.id, target, item.id, item.created, item.text)
+        : tuple("turn.start", host.id, item.id, target);
+      if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
+      const result = await session.read(submit ? "command.dispatch" : "command.receipt", params);
       if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
-      check(result.get(3) === item.id);
-      const state = result.get(1), outcome = result.get(2);
+      check(result.get(1) === item.id);
+      const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
         if (drafts.get(draftKey(item.thread))) return showPending(outcome);
         setDraft(draftKey(item.thread), item.text);
@@ -860,7 +864,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         await finish(item, "Turn " + outcome + ". Check the thread before resending.");
       } else if (state === "dispatched" || state === "completed") {
         await finish(item, state === "completed" ? "Completed" : "Sent");
-      } else if (state === "accepted" && result.get(4) === "queued") {
+      } else if (state === "accepted" && result.has(8)) {
         receipt.replaceChildren(element("span", "Queued on computer"), button("Check delivery", () => void checkDelivery()));
       } else showPending();
     } catch {
@@ -906,11 +910,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
     const top = content.scrollTop, height = content.scrollHeight;
     try {
-      const page = await viewer.read("thread.readPage", tuple(thread.id, thread.backend, cursor));
+      const page = await viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, cursor));
       if (signal.aborted || revision !== version) return;
-      const rows = page.get(1);
-      check(Array.isArray(rows));
-      if (page.has(4)) title.textContent = thread.title = String(page.get(4) || "Untitled thread");
+      const rows = transcriptItems(page.get(1));
+      if (page.has(5)) title.textContent = thread.title = String(page.get(5) || "Untitled thread");
       const incoming = rows.map(item => {
         const row = fields(item);
         const role = String(row.get(2));
@@ -938,7 +941,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         more = button("Earlier messages", () => void load(next));
         content.prepend(more);
       }
-      footer.hidden = page.get(3) !== true || (viewer.scopes & 7) !== 7;
+      footer.hidden = page.get(6) !== true || (viewer.scopes & 7) !== 7;
       if (!cursor) latest.hidden = true;
       if (!cursor && !dirty) stale = false;
       send.disabled = stale || !!pending;

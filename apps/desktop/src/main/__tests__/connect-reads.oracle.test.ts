@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { allowedPins, startConnectHost } from "@pwragent/federation/pwf3-transport/connect-host";
 import { dial } from "@pwragent/federation/pwf3-transport/client-dialer";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
 import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
@@ -11,7 +12,7 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { durableFederationCallerScope, type DurableTurnReceipt, type SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
-import type { AppServerThreadMessageOriginKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerReadThreadRequest, AppServerThreadMessageOriginKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { ConnectReads } from "../federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { StateDb } from "../state/state-db";
@@ -30,6 +31,15 @@ const local = {
     url: "https://gitlab.example.org/group/repo/-/merge_requests/42",
     state: "passing", checksAllSkipped: true, changedFiles: 0, headSha: "abc", linkedDirectoryPaths: ["/private/checkout"] }],
 } as NavigationThreadSummary;
+const inventory = tuple(Id.THREAD_LIST, tuple("lens", "compact", tuple("inventory")), undefined, 50);
+const target = tuple("a", "codex");
+function dispatchParams(thread: string, backend: string, id: string, created: number, text: string) {
+  const key = tuple(thread, backend), input = tuple(text, undefined, "queue");
+  const hash = createHash("sha256").update(encodeCbor(tuple("turn.start", owner.id,
+    undefined, undefined, undefined, key, input))).digest();
+  return tuple("turn.start", owner.id, id, created, hash, key, input);
+}
+const lookup = (id: string) => tuple("turn.start", owner.id, id, target);
 const foreign = { ...local, id: "b", federation: {} } as NavigationThreadSummary;
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
@@ -90,7 +100,7 @@ it("grants only local ownership and read scopes even to a native viewer requesti
   const f = await fixture(read);
   try {
     expect(f.peer.session.scopes).toBe(3n);
-    const rows = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1)).get(6);
+    const rows = record(body((await f.call("collection.read", inventory)).payload).get(1)).get(6);
     expect(rows).toHaveLength(1);
     if (!Array.isArray(rows)) throw new Error("Missing dashboard");
     const row = record(rows[0]);
@@ -111,7 +121,7 @@ it("grants only local ownership and read scopes even to a native viewer requesti
     }
     for (const id of ["a", "b", "c"]) {
       for (const backend of ["codex", "claude"]) {
-        const result = await f.call("thread.readPage", tuple(id, backend, "cursor"));
+        const result = await f.call("thread.history", tuple(tuple(id, backend), 10, "cursor"));
         if (id === local.id && backend === local.source) expect(result.frameType).toBe(2);
         else expect(code(result)).toBe(E.ERR_SCOPE_DENIED);
       }
@@ -127,19 +137,22 @@ it("grants only local ownership and read scopes even to a native viewer requesti
 it("refreshes only the open backend and thread, then resumes all list updates on return", async () => {
   const f = await fixture(async () => empty);
   try {
+    const page = record(body((await f.call("thread.history", tuple(target, 10))).payload).get(1));
     const subscribed = f.nextEvent();
-    f.peer.session.send({ lane: 3, streamId: 0, frameType: 2, flags: 0, payload: fields(1, Id.THREAD_LIST, null) });
+    f.peer.session.send({ lane: 3, streamId: 0, frameType: 2, flags: 0, payload: fields(1, "thread", target, page.get(4)!) });
     expect((await subscribed).frameType).toBe(3);
-    await f.call("thread.readPage", tuple("a", "codex"));
     const update = f.nextEvent();
     f.invalidate([]);
     f.invalidate([JSON.stringify(["claude", "a"]), JSON.stringify(["codex", "b"])]);
     f.invalidate([JSON.stringify(["codex", "a"])]);
-    expect(Number(body((await update).payload).get(3))).toBe(4);
-    await f.call("navigation.read", tuple(Id.THREAD_LIST, null));
-    const list = f.nextEvent();
+    expect(body((await update).payload).get(3)).toBe(E.ERR_CURSOR_EXPIRED);
+    const list = record(body((await f.call("collection.read", inventory)).payload).get(1));
+    // Invalidate after the read, before opening the subscription.
     f.invalidate([]);
-    expect(Number(body((await list).payload).get(3))).toBe(5);
+    const reset = f.nextEvent();
+    f.peer.session.send({ lane: 3, streamId: 0, frameType: 2, flags: 0,
+      payload: fields(2, "collection", inventory, list.get(3)!) });
+    expect(body((await reset).payload).get(3)).toBe(E.ERR_CURSOR_EXPIRED);
   } finally { f.close(); }
 });
 
@@ -149,9 +162,9 @@ it("projects only the origin kind of each message and the current title", async 
     origin: { kind, dependencyId: "owner-private" } }));
   const f = await fixture(async () => ({ replay: { ...empty.replay, messages } }));
   try {
-    const page = record(body((await f.call("thread.readPage", tuple("a", "codex"))).payload).get(1));
-    expect(page.get(1)).toEqual(kinds.map(kind => tuple(kind, "user", "Instruction", kind)));
-    expect(page.get(4)).toBe("Local");
+    const page = record(body((await f.call("thread.history", tuple(target, 10))).payload).get(1));
+    expect(page.get(1)).toEqual(kinds.map(kind => tuple(kind, [tuple(kind, "user", "Instruction", kind, 0)])));
+    expect(page.get(5)).toBe("Local");
   } finally { f.close(); }
 });
 
@@ -176,17 +189,18 @@ it("recovers a pre-cutover receipt and deduplicates the same reply after reconne
     const current = ledger();
     const f = await fixture(async () => empty, {
       ownerId: () => owner.id,
-      submit: (scope, value) => current.submit(durableFederationCallerScope(owner.id, scope), value),
+      submit: (scope, value, digest) => current.submit(durableFederationCallerScope(owner.id, scope), value, digest),
       get: (scope, lookup) => current.get(durableFederationCallerScope(owner.id, scope), lookup),
     }, true);
     try {
-      const receipt = await f.call("thread.receipt", tuple("a", "codex", id));
-      const retry = await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello"));
+      const receipt = await f.call("command.receipt", lookup(id));
+      const retry = await f.call("command.dispatch", dispatchParams("a", "codex", id, createdAt, "Hello"));
       expect({
-        receipt: record(body(receipt.payload).get(1)).get(1),
-        retry: record(body(retry.payload).get(1)).get(1),
+        receipt: record(body(receipt.payload).get(1)).get(4),
+        retry: record(body(retry.payload).get(1)).get(4),
         dispatches: dispatch.mock.calls.length,
       }).toEqual({ receipt: "dispatched", retry: "dispatched", dispatches: 1 });
+      expect(record(body(receipt.payload).get(1)).get(3)).toEqual(Buffer.from(submission.clientRequest.payloadHash, "hex"));
     } finally { f.close(); }
   } finally {
     db.close();
@@ -194,9 +208,70 @@ it("recovers a pre-cutover receipt and deduplicates the same reply after reconne
   }
 });
 
+it("retains the native payload digest on lookup through a fresh service", async () => {
+  const { dbPath, tempDir } = createTempStateDb("connect-hash-");
+  const db = StateDb.open(dbPath);
+  const ledger = () => new DurableTurnRequestService({
+    storage: new SqliteDurableTurnRequestStore(db), ownerInstanceId: owner.id, authorize: async () => {},
+    dispatch: async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }),
+  });
+  const f = await fixture(async () => empty, {
+    ownerId: () => owner.id,
+    submit: (scope, value, digest) => ledger().submit(durableFederationCallerScope(owner.id, scope), value, digest),
+    get: (scope, value) => ledger().get(durableFederationCallerScope(owner.id, scope), value),
+  }, true);
+  try {
+    const id = randomUUID();
+    const params = dispatchParams("a", "codex", id, Date.now(), "Preserve the command");
+    const sent = await f.call("command.dispatch", params);
+    await f.call("collection.read", inventory);
+    f.invalidate([]);
+    const recovered = await f.call("command.receipt", lookup(id));
+    expect(record(body(recovered.payload).get(1)).get(13)).toEqual(record(body(sent.payload).get(1)).get(13));
+    for (const frame of [sent, recovered]) {
+      expect(record(body(frame.payload).get(1)).get(3)).toEqual(params.get(5));
+    }
+  } finally {
+    f.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("round trips long provider continuations through a bounded thread history anchor", async () => {
+  const previousCursor = "a".repeat(1024);
+  const read = vi.fn(async (request: AppServerReadThreadRequest) => request.before ? empty : {
+    replay: { ...empty.replay, pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor } },
+  });
+  const f = await fixture(read);
+  try {
+    const page = await f.call("thread.history", tuple(target, 10));
+    expect(page.frameType).toBe(2);
+    const anchor = record(body(page.payload).get(1)).get(2);
+    expect(anchor).toBeTruthy();
+    expect((await f.call("thread.history", tuple(target, 10, anchor))).frameType).toBe(2);
+    expect(read.mock.calls[1][0].before).toBe(previousCursor);
+    await f.call("collection.read", inventory);
+    expect(code(await f.call("thread.history", tuple(target, 10, anchor)))).toBe(E.ERR_CURSOR_EXPIRED);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally { f.close(); }
+});
+
+it("keeps an oversized UTF-8 title from disabling inventory and history", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const title = "a".repeat(1023) + "📱";
+    f.replace({ threads: [{ ...local, title }] });
+    const list = await f.call("collection.read", inventory);
+    const history = await f.call("thread.history", tuple(target, 10));
+    expect([list.frameType, history.frameType]).toEqual([2, 2]);
+    expect(record(body(history.payload).get(1)).get(5)).toBe(title.slice(0, 1023));
+  } finally { f.close(); }
+});
+
 it("projects a confirmed queue entry only after the owner's queue result, on submit and lookup", async () => {
   const id = randomUUID();
-  const base = { version: 1, id, payloadHash: "hash", ownerInstanceId: owner.id, backend: "codex",
+  const base = { version: 1, id, payloadHash: "ab".repeat(32), ownerInstanceId: owner.id, backend: "codex",
     threadId: "a", queueEntryId: id, acceptedAt: 1, updatedAt: 1, expiresAt: 2 } as const;
   let receipt: DurableTurnReceipt = { ...base, state: "accepted" };
   const f = await fixture(async () => empty, { ownerId: () => owner.id,
@@ -206,10 +281,10 @@ it("projects a confirmed queue entry only after the owner's queue result, on sub
       ["dispatched", false], ["uncertain", false]] as const) {
       receipt = { ...base, state, result: queued
         ? { backend: "codex", threadId: "a", turnId: "", queueStatus: "queued" } : undefined };
-      for (const method of ["thread.reply", "thread.receipt"]) {
-        const params = method === "thread.reply" ? tuple("a", "codex", id, Date.now(), "Hello") : tuple("a", "codex", id);
+      for (const method of ["command.dispatch", "command.receipt"]) {
+        const params = method === "command.dispatch" ? dispatchParams("a", "codex", id, Date.now(), "Hello") : lookup(id);
         const result = record(body((await f.call(method, params)).payload).get(1));
-        expect(result).toEqual(tuple(state, undefined, id, queued ? "queued" : undefined));
+        expect([result.get(1), result.get(4), result.get(8)]).toEqual([id, state, queued ? id : undefined]);
       }
     }
   } finally { f.close(); }
@@ -225,20 +300,22 @@ it.each([false, true])("only permits exact text turns from a locally approved se
       for (const backend of ["codex", "other"]) {
         for (const text of ["Hello", "", "x".repeat(16385)]) {
           const before = submit.mock.calls.length;
-          const response = await f.call("thread.reply", tuple(localThread, backend, id, createdAt, text));
+          const response = await f.call("command.dispatch", dispatchParams(localThread, backend, id, createdAt, text));
           const allowed = send && localThread === "a" && backend === "codex" && text === "Hello";
           expect(submit.mock.calls.length - before).toBe(Number(allowed));
           if (!send) expect(code(response)).toBe(E.ERR_SCOPE_DENIED);
         }
       }
     }
-    await f.call("thread.reply", tuple("a", "codex", id, createdAt, "Hello", "extra"));
+    for (const [field, value] of [[2, "other"], [5, new Uint8Array(32)], [8, "other"]] as const) {
+      await f.call("command.dispatch", dispatchParams("a", "codex", id, createdAt, "Hello").set(field, value));
+    }
     expect(submit).toHaveBeenCalledTimes(Number(send));
     if (send) expect(submit).toHaveBeenCalledWith("phone:device-" + key, {
       clientRequest: { id, createdAt, version: 1, payloadHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
       request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
-    });
-    await f.call("thread.receipt", tuple("a", "codex", id));
+    }, expect.stringMatching(/^[0-9a-f]{64}$/));
+    await f.call("command.receipt", lookup(id));
     expect(get).toHaveBeenCalledTimes(Number(send));
     for (const method of ["thread.interrupt", "pty.open", "workspace.transfer", "federation.envelope"]) {
       expect(code(await f.call(method, tuple("a", "codex")))).toBe(E.ERR_SCOPE_DENIED);
@@ -257,7 +334,7 @@ it.each(["deadline", "ownership", "revocation"])("fences an in-flight read acros
     return empty;
   });
   try {
-    const reply = f.call("thread.readPage", tuple("a", "codex"), mode === "deadline" ? 150 : 2000);
+    const reply = f.call("thread.history", tuple(target, 10), mode === "deadline" ? 150 : 2000);
     await started.promise;
     if (mode === "deadline") expect(code(await reply)).toBe(E.ERR_DEADLINE_EXCEEDED);
     if (mode === "ownership") {
@@ -269,7 +346,7 @@ it.each(["deadline", "ownership", "revocation"])("fences an in-flight read acros
       f.revoke();
       await f.peer.closed;
       expect(code(await reply)).toBe(E.ERR_PEER_DISCONNECTED);
-      await expect(f.call("thread.readPage", tuple("a", "codex"))).rejects.toBeDefined();
+      await expect(f.call("thread.history", tuple(target, 10))).rejects.toBeDefined();
     }
   } finally {
     release.resolve();
@@ -294,8 +371,8 @@ it("refuses an oversized transcript page and continues serving bounded pages", a
     replay: { ...empty.replay, messages: [{ id: "m", role: "user", text: "x".repeat(262145) }] },
   });
   try {
-    expect(code(await f.call("thread.readPage", tuple("a", "codex")))).toBe(E.ERR_ITEM_TOO_LARGE);
-    expect((await f.call("thread.readPage", tuple("a", "codex", "earlier"))).frameType).toBe(2);
+    expect(code(await f.call("thread.history", tuple(target, 10)))).toBe(E.ERR_ITEM_TOO_LARGE);
+    expect((await f.call("thread.history", tuple(target, 10, "earlier"))).frameType).toBe(2);
   } finally { f.close(); }
 });
 
@@ -309,7 +386,7 @@ it("keeps the entire local inventory readable at UTF-16 presentation boundaries"
         checkoutProject: { key: "key", label: input(100) },
         prs: [{ ...local.prs![0]!, title: input(160) }] };
       f.replace({ threads: [local, other] });
-      const page = await f.call("navigation.read", tuple(Id.THREAD_LIST, null));
+      const page = await f.call("collection.read", inventory);
       expect(page.frameType).toBe(2);
       const rows = record(body(page.payload).get(1)).get(6);
       if (!Array.isArray(rows)) throw new Error("Missing inventory");
@@ -318,7 +395,7 @@ it("keeps the entire local inventory readable at UTF-16 presentation boundaries"
       if (!Array.isArray(reviews)) throw new Error("Missing reviews");
       expect([row.get(20), row.get(23), row.get(26), record(reviews[0]).get(5)])
         .toEqual([expected(100), expected(160), expected(120), expected(160)]);
-      expect((await f.call("thread.readPage", tuple("a", "codex"))).frameType).toBe(2);
+      expect((await f.call("thread.history", tuple(target, 10))).frameType).toBe(2);
     }
   } finally { f.close(); }
 });
@@ -329,7 +406,7 @@ it("publishes coverage changes on empty pages and binds them to the revision", a
     const versions = new Set<string>();
     for (const state of ["checking", "degraded", "complete"]) {
       f.replace({ threads: [foreign], coverage: { state } });
-      const page = record(body((await f.call("navigation.read", tuple(Id.THREAD_LIST, null))).payload).get(1));
+      const page = record(body((await f.call("collection.read", inventory)).payload).get(1));
       expect(page.get(6)).toEqual([]);
       expect(page.get(10)).toEqual(tuple(state));
       versions.add(String(page.get(2)));

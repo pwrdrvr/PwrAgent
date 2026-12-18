@@ -17,7 +17,7 @@ after loss of the outpost disk.
 
 ## PwrAgent Connect
 
-[Connect for iPhone](../apps/ios/README.md) attaches `/v3/fed/lite` to
+[Connect for iPhone](../apps/ios/README.md) uses `/v3/fed/ws` on
 the owner's existing Federation gateway after testing Access enforcement.
 The phone signs in with Managed OAuth before opening its WebSocket. The
 gateway independently verifies the Access JWT on every upgrade. The signed

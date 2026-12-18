@@ -1,6 +1,6 @@
 import { check } from "../src/pwf3/cbor-values";
 import { connectAuthor } from "../src/connect";
-import { deviceId, fields, openViewer, ReadError, tuple, type Machine } from "./viewer";
+import { deviceId, fields, inventory, transcriptItems, openViewer, ReadError, tuple, type Machine } from "./viewer";
 
 const byId = (id: string) => document.getElementById(id)!;
 const button = (id: string) => byId(id) as HTMLButtonElement;
@@ -137,12 +137,12 @@ function displayHost(host: Machine) {
     status.textContent = "Reading from " + host.label + "…";
     try {
       const page = thread
-        ? await viewer.read("thread.readPage", tuple(thread.id, thread.backend, next))
-        : await viewer.read("navigation.read", tuple(1, null, next, 50));
+        ? await viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, next))
+        : await viewer.read("collection.read", inventory(next));
       if (generation !== display) return;
-      const rows = page.get(thread ? 1 : 6);
+      const rows = thread ? transcriptItems(page.get(1)) : page.get(6);
       check(Array.isArray(rows));
-      if (thread && page.has(4)) title.textContent = thread.title = String(page.get(4) || "Untitled thread");
+      if (thread && page.has(5)) title.textContent = thread.title = String(page.get(5) || "Untitled thread");
       const fragment = new DocumentFragment();
       for (const item of rows) {
         const row = fields(item);

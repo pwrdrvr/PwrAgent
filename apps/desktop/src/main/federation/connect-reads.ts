@@ -7,10 +7,10 @@ import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
-import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
-import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
+import { ConnectFeed } from "./connect-feed";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -39,7 +39,7 @@ interface Inventory {
 interface Owner {
   replies?: {
     ownerId(): string;
-    submit(scope: string, submission: SubmitDurableTurnRequest): Promise<DurableTurnReceipt>;
+    submit(scope: string, submission: SubmitDurableTurnRequest, digest: string): Promise<DurableTurnReceipt>;
     get(scope: string, lookup: GetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
   };
   index(signal: AbortSignal): Promise<Inventory>;
@@ -73,6 +73,14 @@ function boundedText(text: string, limit: number) {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
 }
 
+function wireTitle(value: string) {
+  const title = value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+  if (Buffer.byteLength(title) <= 1024) return title;
+  const buffer = new Uint8Array(1024);
+  const { read } = new TextEncoder().encodeInto(title, buffer);
+  return title.slice(0, read);
+}
+
 function project(index: Inventory, seq: bigint) {
   const now = index.evaluatedAt ?? Date.now();
   const members = new Map<string, NavigationThreadSummary>();
@@ -81,7 +89,7 @@ function project(index: Inventory, seq: bigint) {
     if (thread.federation) continue;
     members.set(JSON.stringify([thread.source, thread.id]), thread);
     // Keep the PWF3 thread list field numbers. Field 17 disambiguates ACP backends.
-    const row = tuple(thread.id, thread.parentThreadId, undefined, thread.title, undefined,
+    const row = tuple(thread.id, thread.parentThreadId, undefined, wireTitle(thread.title), undefined,
       thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3, undefined, thread.updatedAt);
     row.set(17, thread.source);
     const state = attention(thread, index, now);
@@ -120,8 +128,7 @@ export class ConnectReads {
   private readonly projections = new WeakMap<object, ReturnType<typeof project>>();
   private readonly collections = createCollectionService();
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate viewer requests"); });
-  private readonly feeds = new Map<Session, EventStream>();
-  private readonly watching = new WeakMap<Session, string>();
+  private readonly feeds = new Map<Session, ConnectFeed>();
   private sequence = 1n;
   private busy = 0;
 
@@ -141,10 +148,10 @@ export class ConnectReads {
   invalidate(changed?: ReadonlySet<string>) {
     this.sequence++;
     for (const [session, events] of this.feeds) {
-      const thread = this.watching.get(session);
+      const thread = events.thread;
       if (thread && changed && !changed.has(thread)) continue;
       session.refresh();
-      events.publish(1, this.sequence, []);
+      events.log.rotate();
     }
   }
 
@@ -157,54 +164,68 @@ export class ConnectReads {
         payload: encodeWireError({ code, retryable: wireRetryable[code] }) });
     };
     const envelope = body(frame.payload);
-    if (frame.lane === 3) {
-      if (envelope.get(1) !== 1 || ![2, 4].includes(frame.frameType)
-        || (frame.frameType === 2 && (envelope.get(2) !== Id.THREAD_LIST || envelope.get(3) !== null))) return session.close();
-      let events = this.feeds.get(session);
-      if (!events) {
-        events = new EventStream(session, async () => this.sequence);
-        this.feeds.set(session, events);
-      }
-      return events.handle(frame, signal);
+    let feed = this.feeds.get(session);
+    if (!feed) {
+      feed = new ConnectFeed(session);
+      this.feeds.set(session, feed);
     }
+    if (frame.lane === 3) {
+      if (envelope.has(5) || !await feed.server.handle(frame, signal, session)) session.close();
+      return;
+    }
+    // A direct device pin never authorizes a route or delegated caller.
+    if (envelope.has(5)) return refuse(E.ERR_SCOPE_DENIED);
+    const method = envelope.get(1);
+    if (method !== "collection.read" && method !== "thread.history"
+      && method !== "command.dispatch" && method !== "command.receipt") return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
       if (await this.rpc.handle(session, frame, signal, async (request, abort, page) => {
-        if (request.collection_id !== Id.THREAD_LIST || request.scope_params !== null) return failure(E.ERR_SCOPE_DENIED);
-        this.watching.delete(session);
+        if (request.collection_id !== Id.THREAD_LIST || !(request.scope_params instanceof Map)
+          || !encodeCbor(request.scope_params).equals(encodeCbor(tuple("lens", "compact", tuple("inventory"))))) {
+          return failure(E.ERR_SCOPE_DENIED);
+        }
+        const cursor = feed.select();
         const { snapshot } = await this.inventory(abort);
         session.refresh();
         abort.throwIfAborted();
         return this.collections.read("connect:" + session.peer, request, {
-          ...deniedSources, [Id.THREAD_LIST]: () => snapshot,
+          ...deniedSources, [Id.THREAD_LIST]: () => ({ ...snapshot, ...cursor }),
         }, page, true);
       })) return;
-      const method = envelope.get(1);
-      const reply = method === "thread.reply" || method === "thread.receipt";
-      if ((!reply && method !== "thread.readPage") || (session.scopes & 3n) !== 3n) return refuse(E.ERR_SCOPE_DENIED);
       const args = record(envelope.get(3));
-      const id = string(args.get(1));
-      const source = string(args.get(2));
+      const dispatch = method === "command.dispatch";
+      const reply = method !== "thread.history";
+      const target = record(args.get(reply ? dispatch ? 6 : 4 : 1));
+      const id = string(target.get(1)), source = string(target.get(2));
       if (reply) {
         const commands = this.owner.replies;
         const peer = session.peer;
-        if (!commands || !peer || (session.scopes & 7n) !== 7n) return refuse(E.ERR_SCOPE_DENIED);
+        if (!commands || !peer || (session.scopes & 7n) !== 7n || args.get(1) !== "turn.start"
+          || args.get(2) !== session.localId || args.has(dispatch ? 8 : 5)) return refuse(E.ERR_SCOPE_DENIED);
         const requestId = string(args.get(3));
-        if (!hostId.test(requestId) || args.size !== (method === "thread.reply" ? 5 : 3)) return refuse(E.ERR_INVALID_REQUEST);
+        if (!hostId.test(requestId)) return refuse(E.ERR_INVALID_REQUEST);
         const thread = (await this.inventory(signal)).members.get(JSON.stringify([source, id]));
         session.refresh();
         signal.throwIfAborted();
         if (!thread || (session.scopes & 7n) !== 7n) return refuse(E.ERR_SCOPE_DENIED);
-        // This persisted caller identity predates the Lite route. Both lookup
-        // and retry must address the same receipt across host upgrades.
+        // Keep the existing durable identity and canonical local payload hash
+        // so an interrupted submission survives the wire protocol upgrade.
         const scope = `phone:${peer}`;
         let receipt: DurableTurnReceipt | null;
-        if (method === "thread.reply") {
+        if (dispatch) {
+          const input = record(args.get(7));
+          if (input.has(2) || input.get(3) !== "queue") return refuse(E.ERR_SCOPE_DENIED);
           const createdAt = args.get(4);
-          const text = string(args.get(5));
-          if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)
-            || !text.trim() || Buffer.byteLength(text) > 16384) return refuse(E.ERR_INVALID_REQUEST);
+          const text = string(input.get(1));
+          const digest = createHash("sha256").update(encodeCbor(tuple("turn.start", session.localId,
+            undefined, undefined, undefined, target, input))).digest();
+          const hash = args.get(5);
+          if (!(hash instanceof Uint8Array) || !digest.equals(hash) || typeof createdAt !== "number"
+            || !Number.isSafeInteger(createdAt) || !text.trim() || Buffer.byteLength(text) > 16384) {
+            return refuse(E.ERR_INVALID_REQUEST);
+          }
           // Construct a local text-only turn. No caller-selected modes, tools,
           // attachments, owner override or arbitrary backend request fields.
           const request: DurableTurnPayload = {
@@ -213,26 +234,36 @@ export class ConnectReads {
           const clientRequest = { version: 1 as const, id: requestId, createdAt };
           const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });
           const payloadHash = createHash("sha256").update(canonical).digest("hex");
-          receipt = await commands.submit(scope, { request, clientRequest: { ...clientRequest, payloadHash } });
+          receipt = await commands.submit(scope, { request, clientRequest: { ...clientRequest, payloadHash } }, digest.toString("hex"));
         } else {
           receipt = await commands.get(scope, { id: requestId, backend: thread.source, threadId: thread.id });
         }
         session.refresh();
         signal.throwIfAborted();
-        session.send({ lane: 2, streamId, flags: 0, frameType: 2,
-          payload: fields(tuple(receipt?.state ?? "missing", receipt?.outcome, requestId, receipt?.result?.queueStatus)) });
+        if (!receipt) return refuse(E.ERR_RESOURCE_NOT_FOUND);
+        if (receipt.id !== requestId || receipt.threadId !== id || receipt.backend !== source
+          || receipt.ownerInstanceId !== commands.ownerId()) return refuse(E.ERR_SCOPE_DENIED);
+        const result = receipt.result?.turnId ? tuple(receipt.result.turnId) : undefined;
+        const queued = receipt.result?.queueStatus === "queued";
+        const hash = dispatch ? args.get(5) : Buffer.from(receipt.nativePayloadHash ?? receipt.payloadHash, "hex");
+        const snapshot = tuple(requestId, session.localId, hash, receipt.state, receipt.acceptedAt, receipt.updatedAt,
+          receipt.expiresAt, queued ? receipt.queueEntryId : undefined, result, receipt.outcome, "turn.start", target);
+        // Receipt lookup has no replay stream. Each immutable receipt version
+        // has its own epoch, independent of navigation and connection changes.
+        const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
+        snapshot.set(13, tuple(epoch, 0n));
+        session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(snapshot) });
         return;
       }
-      const before = args.has(3) ? string(args.get(3)) : undefined;
-      if (args.size > 3 || !id || !source || (before !== undefined && (!before || before.length > 4096))) {
-        return refuse(E.ERR_INVALID_REQUEST);
-      }
+      if ((session.scopes & 3n) !== 3n || args.has(4)) return refuse(E.ERR_SCOPE_DENIED);
       const key = JSON.stringify([source, id]);
-      this.watching.set(session, key);
+      const before = args.has(3) ? feed.resolve(key, string(args.get(3))) : undefined;
+      if (args.has(3) && !before) return refuse(E.ERR_CURSOR_EXPIRED);
       const thread = (await this.inventory(signal)).members.get(key);
       if (!thread) return refuse(E.ERR_SCOPE_DENIED);
+      const { epoch, seq } = feed.select({ threadId: id, backend: source });
       const { replay } = await this.owner.read({
-        backend: thread.source, threadId: thread.id, before, limit: 10, viewOnly: true,
+        backend: thread.source, threadId: thread.id, before, limit: Math.min(10, Number(args.get(2))), viewOnly: true,
         includeTurns: true, countsAsActivity: false, includeAccounting: false, preserveAutomaticArchive: true,
       });
       if (!replay) return refuse(E.ERR_RESOURCE_NOT_FOUND);
@@ -241,12 +272,23 @@ export class ConnectReads {
       session.refresh();
       const current = latest.members.get(key);
       if (!current || signal.aborted) return refuse(E.ERR_SCOPE_DENIED);
-      const messages = replay.messages.map(message =>
-        tuple(message.id, message.role, message.text, connectOrigin(message.origin?.kind)));
-      const cursor = replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined;
-      const maySend = this.owner.replies && (session.scopes & 7n) === 7n;
-      session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(tuple(messages, cursor, maySend, current.title)) });
+      const turns = replay.messages.map(message => {
+        if (Buffer.byteLength(message.text) > 262144) throw new CborSizeError();
+        const items = [];
+        for (let offset = 0; offset < message.text.length || !offset;) {
+          const text = boundedText(message.text.slice(offset), 10000);
+          items.push(tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset));
+          if (!text) break;
+          offset += text.length;
+        }
+        return tuple(message.id, items);
+      });
+      const cursor = replay.pagination.hasPreviousPage ? feed.anchor(key, replay.pagination.previousCursor) : undefined;
+      const maySend = !!this.owner.replies && (session.scopes & 7n) === 7n;
+      session.send({ lane: 2, streamId, flags: 0, frameType: 2,
+        payload: fields(tuple(turns, cursor, undefined, tuple(epoch, seq), wireTitle(current.title), maySend)) });
     } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "request_conflict") return refuse(E.ERR_CONFLICT);
       refuse(error instanceof CborSizeError ? E.ERR_ITEM_TOO_LARGE : E.ERR_INVALID_REQUEST);
     } finally {
       this.busy--;

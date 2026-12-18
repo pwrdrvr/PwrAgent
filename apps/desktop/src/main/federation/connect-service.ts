@@ -233,7 +233,7 @@ class ManagedConnect {
       replies: {
         ownerId: () => getDesktopFederationRuntime().localFederationInstanceId(),
         get: (scope, lookup) => getDesktopFederationRuntime().getDurableTurnRequest(scope, lookup),
-        submit: (scope, request) => getDesktopFederationRuntime().submitDurableTurnRequest(scope, request),
+        submit: (scope, request, digest) => getDesktopFederationRuntime().submitDurableTurnRequest(scope, request, undefined, digest),
       },
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);

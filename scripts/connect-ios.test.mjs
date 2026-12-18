@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -30,9 +31,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetModules();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
 });
 
 async function phone({ page, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+  // Keep digest completion on the same microtask clock as the bridge mock.
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
+    Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
   dom = new JSDOM(source("Web/index.html"));
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
@@ -67,11 +72,12 @@ async function phone({ page, write, reply, pending, updated, width = 3, multiple
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
-      calls.push([_host.id, method, args.get(1), args.get(2)]);
-      if (method === "thread.reply") return reply?.(args.get(3)) ?? tuple("dispatched", undefined, args.get(3));
+      const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
+      calls.push([_host.id, method, target.get(1), target.get(2)]);
+      if (method === "command.dispatch") return reply?.(args.get(3)) ?? tuple(args.get(3), _host.id, args.get(5), "dispatched");
       const cursor = Number(args.get(3) ?? 0);
       reads.push([method, cursor]);
-      const list = method === "navigation.read";
+      const list = method === "collection.read";
       const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
         if (!list) return tuple(id, "assistant", id);
@@ -83,7 +89,7 @@ async function phone({ page, write, reply, pending, updated, width = 3, multiple
         return row;
       });
       const next = String(cursor + 1);
-      if (!list) return tuple(rows, next, _host.id !== "office");
+      if (!list) return tuple(rows.map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0), undefined, _host.id !== "office");
       const result = new Map([[6, rows], [7, next]]);
       return page ? page(result, cursor) : result;
     } };
@@ -126,7 +132,7 @@ it("keeps the earlier page after a double tap on its cursor", async () => {
   main.firstElementChild.click();
   main.firstElementChild.click();
   await tick(500);
-  expect(reads.slice(1)).toEqual([["thread.readPage", 0], ["thread.readPage", 1]]);
+  expect(reads.slice(1)).toEqual([["thread.history", 0], ["thread.history", 1]]);
   expect(main.querySelectorAll("article")).toHaveLength(5);
 });
 
@@ -135,7 +141,7 @@ it("does not replay the list's pending refresh on a newly opened thread", async 
   invalidate();
   main.querySelector(".thread").click();
   await tick(600);
-  expect(reads).toEqual([["navigation.read", 0], ["thread.readPage", 0]]);
+  expect(reads).toEqual([["collection.read", 0], ["thread.history", 0]]);
 });
 
 it("refreshes an active transcript during a steady stream of invalidations", async () => {
@@ -166,7 +172,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   ]);
   rows()[1].click();
   await tick();
-  expect(calls.at(-1)).toEqual(["office", "thread.readPage", "0", "codex"]);
+  expect(calls.at(-1)).toEqual(["office", "thread.history", "0", "codex"]);
   expect(document.querySelector("footer").hidden).toBe(true);
   document.getElementById("back").click();
   await tick();
@@ -180,7 +186,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   document.getElementById("send").click();
   document.getElementById("send").click();
   await tick();
-  expect(calls.filter(call => call[1] === "thread.reply")).toEqual([["owner", "thread.reply", "0", "codex"]]);
+  expect(calls.filter(call => call[1] === "command.dispatch")).toEqual([["owner", "command.dispatch", "0", "codex"]]);
 });
 
 it("reconciles one disconnected owner without refreshing its live sibling", async () => {
@@ -213,7 +219,7 @@ it("immediately disables reply on a directional grant downgrade even with an old
   await tick(500);
   expect(document.querySelector("footer").hidden).toBe(true);
   send.click();
-  expect(calls.every(([, method]) => method !== "thread.reply")).toBe(true);
+  expect(calls.every(([, method]) => method !== "command.dispatch")).toBe(true);
 });
 
 it("keeps local watches and drafts on the right owner after reload", async () => {
@@ -228,7 +234,7 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
   document.getElementById("back").click();
   await first.tick();
   expect([...local.keys()]).toEqual(["owner"]);
-  expect(first.calls.every(([, method]) => method !== "thread.reply")).toBe(true);
+  expect(first.calls.every(([, method]) => method !== "command.dispatch")).toBe(true);
   dom.window.close();
   vi.resetModules();
   const second = await phone({ multiple: true, local });
@@ -267,7 +273,7 @@ it("never offers a previous device's receipt for recovery after re-pairing", asy
   await tick();
   expect(document.getElementById("receipt").textContent).toBe("");
   expect(document.getElementById("send").disabled).toBe(false);
-  expect(calls.map(([, method]) => method)).toEqual(["navigation.read", "thread.readPage"]);
+  expect(calls.map(([, method]) => method)).toEqual(["collection.read", "thread.history"]);
 });
 
 it("keeps focused reviews attached across overlapping pages and live invalidations", async () => {
@@ -313,7 +319,7 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   expect(main.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
   main.querySelector(".notice").click();
   await tick();
-  expect(calls.at(-1)).toEqual(["owner", "thread.readPage", change === "thread" ? "1" : "0", "codex"]);
+  expect(calls.at(-1)).toEqual(["owner", "thread.history", change === "thread" ? "1" : "0", "codex"]);
 });
 
 it("keeps queue, checks in progress, revision and known zero changes separate", async () => {
@@ -347,8 +353,8 @@ it.each(["dispatched", "failed", "manual"])("persists draft before dropping the 
         if (deleting === (outcome === "dispatched")) return gate.promise;
       }
     },
-    reply: id => outcome === "failed" ? tuple("completed", "failed", id)
-      : tuple(outcome === "manual" ? "missing" : outcome, undefined, id),
+    reply: id => outcome === "failed" ? tuple(id, "owner", undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, "owner", undefined, outcome === "manual" ? "uncertain" : outcome),
   });
   main.querySelector(".thread").click();
   await tick();
@@ -401,7 +407,7 @@ it("keeps the browsed range and signals freshness until explicit refresh", async
   main.querySelector(".notice").click();
   await tick();
   expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
-  expect(reads.at(-1)).toEqual(["navigation.read", 0]);
+  expect(reads.at(-1)).toEqual(["collection.read", 0]);
   expect(main.textContent).not.toContain("New activity");
 });
 

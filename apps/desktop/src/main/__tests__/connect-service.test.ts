@@ -391,7 +391,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   expect(restored.status.devices).toEqual([{ key, send }]);
   const admitted = await connect("device-" + key);
   expect(admitted).toBeDefined();
-  admitted!.session.request(1, "navigation.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, null), AbortSignal.timeout(3000));
+  admitted!.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, tuple("lens", "compact", tuple("inventory"))), AbortSignal.timeout(3000));
   expect(await read.promise).toBe(2);
   expect(admitted!.session.scopes).toBe(send ? 7n : 3n);
   await restored.run({ action: "connect-revoke", key });

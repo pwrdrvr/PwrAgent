@@ -99,7 +99,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
     replies: {
       ownerId: () => id,
-      submit: async (scope, submission) => {
+      submit: async (scope, submission, digest) => {
         const { clientRequest, request } = submission;
         assert.equal(scope, "phone:device-" + approved);
         if (request.input[0].text === "Recover this draft.") {
@@ -109,7 +109,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         }
         assert.deepEqual(request, { backend: "codex", threadId: "a", input: [{ type: "text", text: "Check pairing first." }] });
         requestId = clientRequest.id;
-        const receipt = await ledger.submit(durableFederationCallerScope(id, scope), submission);
+        const receipt = await ledger.submit(durableFederationCallerScope(id, scope), submission, digest);
         // Lose the reply after dispatch. Reconnect must query the receipt,
         // without resubmitting the user's text.
         drop();
