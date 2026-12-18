@@ -230,6 +230,8 @@ export type CloudflareSetupStatus = {
    * connected through it, in the terms Federation health uses.
    */
   clientConnection?: CloudflareClientConnection;
+  /** Profile enrollment and private credentials are independent of socket state. */
+  computerPairing?: "available" | "enrolled" | "private-credentials";
   /** A browser sign-in is waiting for the person to finish it. */
   signInPending?: boolean;
   /** `oauth` gate only: the people the Access policy lets sign in. */

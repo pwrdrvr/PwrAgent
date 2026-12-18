@@ -188,7 +188,7 @@ export function CloudflareSetup(props: Props) {
   const emails = parseEmails(emailsText);
   const disabled = Boolean(listenerBusy) || Boolean(busy) || !api?.configureFederationCloudflare;
   const loaded = Boolean(status);
-  // A manual policy save changes the client even on a dual-mode computer.
+  // A manual policy save or Forget gateway changes the client even in dual mode.
   // Refresh just that side without reloading a gateway draft or relying on
   // the published-gateway poll, which doesn't run on client-only profiles.
   useEffect(() => {
@@ -196,10 +196,10 @@ export function CloudflareSetup(props: Props) {
     const configure = api?.configureFederationCloudflare;
     if (!revision || revision === refreshedPolicy.current || !loaded || disabled || !configure) return;
     let active = true;
-    void configure({ action: "status" }).then(({ signIn, clientConnection }) => {
+    void configure({ action: "status" }).then(({ signIn, clientConnection, computerPairing }) => {
       if (!active) return;
       refreshedPolicy.current = revision;
-      setStatus(current => current && { ...current, signIn, clientConnection });
+      setStatus(current => current && { ...current, signIn, clientConnection, computerPairing });
       if (signIn || clientConnection) {
         setTab("client");
         requestAnimationFrame(() => clientFlow.current?.scrollIntoView?.({ block: "nearest" }));
@@ -954,8 +954,10 @@ export function CloudflareSetup(props: Props) {
             </AutomationStage>
           </> : null}
         </div> : null}
-        {!connection && api?.configureFederationCloudflare && <JoinComputer configure={api.configureFederationCloudflare}
-          disabled={disabled} connected={next => {
+        {status && (status.computerPairing ? status.computerPairing === "available" : !connection)
+          && api?.configureFederationCloudflare && <JoinComputer configure={api.configureFederationCloudflare}
+          disabled={disabled} connected={(next, recovered) => {
+            setError(recovered ? { message: "Pairing was saved. Check the connection status before trying again." } : undefined);
             adopt(next);
             void onSettingsChanged();
           }} />}

@@ -34,7 +34,7 @@ export function ComputerCode({ session, api, panel }: {
 export function JoinComputer({ configure, disabled, connected }: {
   configure: NonNullable<DesktopApi["configureFederationCloudflare"]>;
   disabled: boolean;
-  connected: (next: CloudflareSetupStatus) => void;
+  connected: (next: CloudflareSetupStatus, recovered?: boolean) => void;
 }) {
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
@@ -84,6 +84,17 @@ export function JoinComputer({ configure, disabled, connected }: {
       }
     } catch (err) {
       if (attempt.current !== id) return;
+      if (!signingIn) {
+        // Restart and the final connection read can fail after the profile
+        // already holds the pins. Never offer a consumed code in that case.
+        const current = await configure({ action: "status" }).catch(() => undefined);
+        if (attempt.current !== id) return;
+        if (current?.computerPairing === "enrolled") {
+          reset();
+          connected(current, true);
+          return;
+        }
+      }
       if (signingIn) attempt.current = undefined;
       setStep(signingIn ? "confirm" : "code");
       setError(err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "") : "Could not pair. Try again.");

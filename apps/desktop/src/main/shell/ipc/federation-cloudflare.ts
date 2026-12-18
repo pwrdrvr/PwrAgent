@@ -30,6 +30,7 @@ import { authorizeCloudflareAccount, setupClientId } from "../../federation/clou
 import { CloudflareSignInCancelledError } from "../../federation/cloudflare-access-oauth";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
+import { getRuntimeLeaseManager } from "../../runtime-lease-manager";
 import { getMainLogger } from "../../log";
 import { bundleGate, decryptCloudflareBundle, encryptCloudflareBundle } from "../../federation/cloudflare-client-bundle";
 import { decodeFederationInvite, encodeFederationInvite } from "../../federation/federation-enrollment";
@@ -73,18 +74,30 @@ const computerJoin = new ConnectComputerJoin({
   },
   enroll: async (session, invite) => {
     const { gatewayInstanceId } = decodeFederationInvite(invite);
-    const previous = await loadCloudflareAccessSession();
-    await saveCloudflareAccessSession(session);
+    // The IPC latch is local. Hold a separate claim through grant rollback
+    // even if restart releases the Federation runtime's own claim.
+    const manager = getRuntimeLeaseManager();
+    if (!manager.acquire("federation", "connect_enrollment").acquired) {
+      throw new Error("Another PwrAgent instance owns Federation for this profile. Pair there instead.");
+    }
     try {
-      await getDesktopFederationRuntime().importInvite(invite, session.endpoint);
-    } catch (error) {
-      // A restart failure after the pins were saved must leave the new
-      // grant available to the runtime on its next connection.
-      const enrollment = getDesktopFederationRuntime().clientEnrollment();
-      if (enrollment?.gatewayInstanceId !== gatewayInstanceId || enrollment.gatewayUrl !== session.endpoint) {
-        await saveCloudflareAccessSession(previous);
+      const runtime = getDesktopFederationRuntime();
+      if (runtime.clientEnrollment()) throw new Error("This profile is already paired.");
+      const previous = await loadCloudflareAccessSession();
+      await saveCloudflareAccessSession(session);
+      try {
+        await runtime.importInvite(invite, session.endpoint);
+      } catch (error) {
+        // A restart failure after the pins were saved must leave the new
+        // grant available to the runtime on its next connection.
+        const enrollment = runtime.clientEnrollment();
+        if (enrollment?.gatewayInstanceId !== gatewayInstanceId || enrollment.gatewayUrl !== session.endpoint) {
+          await saveCloudflareAccessSession(previous);
+        }
+        throw error;
       }
-      throw error;
+    } finally {
+      manager.release("federation", "connect_enrollment");
     }
   },
 });
@@ -147,6 +160,8 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
   return {
     ...status, connectorVersion, connectorUpdate, connectorHealth, gatewayListening, gatewayEnabled, gatewayConnection,
     draft, signIn, clientConnection, signInPending, gatewayProgress,
+    computerPairing: getDesktopFederationRuntime().clientEnrollment() ? "enrolled"
+      : federation.cloudflareAccessServiceAuthEnabled || federation.cloudflareMtlsEnabled ? "private-credentials" : "available",
     browserAuthorization: Boolean(setupClientId),
     ...(message ? { message } : {}),
   };
@@ -382,7 +397,15 @@ export function registerCloudflareSetupIpc(): void {
           break;
         }
         case "authorize-computer":
-          await computerJoin.authorize(_event.sender.id, request.attempt, request.address);
+          await computerJoin.authorize(_event.sender.id, request.attempt, request.address, cancel => {
+            const sender = _event.sender;
+            sender.once("destroyed", cancel);
+            sender.once("render-process-gone", cancel);
+            return () => {
+              sender.removeListener("destroyed", cancel);
+              sender.removeListener("render-process-gone", cancel);
+            };
+          });
           return emptyStatus();
         case "join-computer": {
           const endpoint = await computerJoin.join(_event.sender.id, request.attempt, request.code);

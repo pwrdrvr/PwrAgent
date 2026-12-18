@@ -8,6 +8,7 @@ type Attempt = {
   endpoint: string;
   controller: AbortController;
   session?: CloudflareAccessSession;
+  unwatch?: () => void;
   expiresAt?: number;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -32,6 +33,7 @@ export class ConnectComputerJoin {
   }
 
   private clear() {
+    this.attempt?.unwatch?.();
     clearTimeout(this.attempt?.timer);
     this.attempt = undefined;
   }
@@ -45,7 +47,10 @@ export class ConnectComputerJoin {
     }
   }
 
-  async authorize(owner: number, id: string, address: string) {
+  async authorize(
+    owner: number, id: string, address: string,
+    watch?: (cancel: () => void) => () => void,
+  ) {
     const endpoint = connectComputerEndpoint(address);
     if (!endpoint || typeof id !== "string" || !id || id.length > 100) throw new Error("Check the gateway address.");
     this.expireStaleAttempt();
@@ -54,6 +59,7 @@ export class ConnectComputerJoin {
     const attempt: Attempt = { owner, id, endpoint, controller: new AbortController() };
     this.attempt = attempt;
     try {
+      attempt.unwatch = watch?.(() => this.cancel(owner, id));
       await this.deps.checkClient(endpoint);
       attempt.controller.signal.throwIfAborted();
       await this.deps.access().signIn(endpoint, { stage: session => { attempt.session = session; } });

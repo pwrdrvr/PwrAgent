@@ -424,6 +424,50 @@ describe("Cloudflare setup flow", () => {
     },
   );
 
+  it("offers code pairing after Forget gateway even with a retained disconnected Access endpoint", async () => {
+    let enrolled = true;
+    const call = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+      ...connected, computerPairing: enrolled ? "enrolled" : "available",
+      clientConnection: { state: "disconnected", endpoint: "wss://studio.example.test" },
+    }));
+    const api = { configureFederationCloudflare: call } as DesktopApi;
+    const pane = (revision: number) => <CloudflareSetup api={api} edgePolicyRevision={revision}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />;
+    const view = render(pane(0));
+    await statusApplied(call);
+    expect(screen.queryByLabelText("Connect address")).toBeNull();
+    enrolled = false;
+    view.rerender(pane(1));
+    expect(await screen.findByLabelText("Connect address")).toBeEnabled();
+  });
+
+  it("refreshes saved enrollment after a failed restart instead of retrying the consumed code", async () => {
+    let pinned = false;
+    const call = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+      if (request.action === "join-computer") {
+        pinned = true;
+        throw new Error("Runtime restart failed");
+      }
+      return pinned ? { ...connected, computerPairing: "enrolled",
+        clientConnection: { state: "disconnected", endpoint: "wss://studio.example.test" } } : connected;
+    });
+    const refresh = vi.fn(async () => {});
+    render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={refresh} />);
+    await statusApplied(call);
+    const click = async (name: string) => act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+    await click("Connect to a gateway");
+    fireEvent.change(screen.getByLabelText("Connect address"), { target: { value: "studio.example.test" } });
+    await click("Review address");
+    await click("Confirm and sign in");
+    fireEvent.change(screen.getByLabelText("Connect pairing code"), { target: { value: "ABCD-2345" } });
+    await click("Pair this computer");
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(screen.queryByLabelText("Connect pairing code")).toBeNull();
+    expect(screen.getByLabelText("Cloudflare client connection")).toHaveTextContent("not connected");
+    expect(screen.getByRole("alert")).toHaveTextContent(/saved/i);
+  });
+
   it("requires explicit address confirmation, ignores a cancelled login and retries the code without another login", async () => {
     const first = Promise.withResolvers<CloudflareSetupStatus>();
     let logins = 0;

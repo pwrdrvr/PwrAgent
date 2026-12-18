@@ -109,8 +109,12 @@ function FederationReach() {
   </div>;
 }
 
+function ShowConnectCode({ className }: { className: string }) {
+  const focus = useFocusSettingsSection();
+  return <button type="button" className={className} onClick={() => focus?.("connect")}>Show code</button>;
+}
+
 export function FederationSettings(props: FederationSettingsProps) {
-  const focusSection = useFocusSettingsSection();
   const pairPhone = useRef<(() => void) | null>(null);
   const [edgePolicyRevision, setEdgePolicyRevision] = useState(0);
   const [health, setHealth] = useState<FederationHealthStatus>();
@@ -495,6 +499,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       .then(async () => {
         setConfirmingForget(false);
         setForgetPinImpact(undefined);
+        setEdgePolicyRevision(revision => revision + 1);
         await props.onSettingsChanged();
         await loadHealth();
       })
@@ -703,6 +708,7 @@ export function FederationSettings(props: FederationSettingsProps) {
     : undefined;
   const isUnpairedClient =
     federation.mode.value === "client" && !effectiveHealth.clientEnrollment;
+  const pairingButtonClass = isUnpairedClient ? "button button--secondary" : "button button--primary";
   const savedGatewayMode =
     federation.mode.value === "gateway" || federation.mode.value === "dual";
   const savedDirectRoute =
@@ -802,24 +808,21 @@ export function FederationSettings(props: FederationSettingsProps) {
             control={
               <div className="pairing-task">
                 <div className="settings-button-row">
-                  <button
-                    className={
-                      isUnpairedClient
-                        ? "button button--secondary"
-                        : "button button--primary"
-                    }
-                    type="button"
-                    disabled={!launchGuidedSetup}
-                    onClick={() => activePairingCodeOpen && pairingSession.connectEndpoint
-                      ? focusSection?.("connect")
-                      : launchGuidedSetup?.({
+                  {activePairingCodeOpen && pairingSession.connectEndpoint ? (
+                    <ShowConnectCode className={pairingButtonClass} />
+                  ) : (
+                    <button
+                      className={pairingButtonClass}
+                      type="button"
+                      disabled={!launchGuidedSetup}
+                      onClick={() => launchGuidedSetup?.({
                         flow: "federation-pair-host",
                         startAt: activePairingCodeOpen ? "code" : undefined,
-                      })
-                    }
-                  >
-                    {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
-                  </button>
+                      })}
+                    >
+                      {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
+                    </button>
+                  )}
                   {activePairingCodeOpen ? (
                     <button
                       className="button button--ghost"

@@ -19,7 +19,7 @@ const RUNTIME_BOOT_TIME_TOLERANCE_MS = 5_000;
  * enabled, disabled or fail independently of the others.
  */
 export type RuntimeLeaseKind = "messaging" | "federation" | "mcp_connections" | "background" | "factory";
-export type RuntimeLeaseClaim = "runtime" | "thread_owner" | "connect";
+export type RuntimeLeaseClaim = "runtime" | "thread_owner" | "connect" | "connect_enrollment";
 
 export type RuntimeLeaseHolder = {
   instanceId: string;

@@ -89,6 +89,14 @@ for (const viewport of [{ width: 1440, height: 920 }, { width: 650, height: 640 
     await expect.poll(() => shown(section.getByRole("button", { name: "Copy pairing code" }))).toBe(true);
     await checkPairing();
 
+    // Show code must reopen Connect even when its section was collapsed.
+    const header = section.locator(".settings-section__header-button").first();
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await page.getByRole("button", { name: "Show code", exact: true }).click();
+    await expect(header).toHaveAttribute("aria-expanded", "true", { timeout: 2000 });
+    await expect(section.getByText("ABCD-2345", { exact: true })).toBeVisible();
+
     await page.goto("/settings-nav.html?pane=federation&sheet=1");
     await click("Connect to a gateway");
     await section.getByLabel("Connect address", { exact: true }).fill("studio.example.test");
