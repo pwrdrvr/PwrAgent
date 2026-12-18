@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
@@ -47,6 +49,8 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   reviewedStart: ReviewedTodoWorkflow;
   store?: CommandReceiptStore;
   inbox?: string;
+  turnViewers: import("./turn-input-viewers").TurnInputViewers;
+  preview: import("./federation-file-pull").FederationFilePullReader;
   receiveAttachment(viewer: string, destination: Destination, bytes: Buffer): Promise<boolean>;
 }
 
@@ -117,18 +121,47 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // Install a viewer-specific producer before the read. Keep the history
   // index's invalidation cursor separate from the subscription replay log.
   type Feed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
-  const feeds = new Map<string, Map<string, Feed>>();
+  type Producer = Feed & { users: number };
+  type Producers = { all: Map<string, Producer>; idle: Set<string> };
+  const feeds = new Map<string, Producers>();
+  // Only idle replay logs enter the eviction queue. Captures and subscribers
+  // pin the producer until the read settles or the subscription ends.
+  function retain(group: Producers, id: string, producer: Producer) {
+    group.idle.delete(id);
+    producer.users++;
+    return () => {
+      if (--producer.users || group.all.get(id) !== producer) return;
+      group.idle.add(id);
+      if (group.idle.size > 4) {
+        const oldest = group.idle.values().next().value!;
+        group.idle.delete(oldest);
+        group.all.get(oldest)?.close();
+      }
+    };
+  }
   const sessions = new Map<string, Session>();
   const historySearch: NonNullable<Host["historySearch"]> = viewer => {
     const source = projections(viewer);
     if (!source) return;
     return {
-      index: source.index,
+      async *index(request, signal) {
+        if (request.scope.kind === "thread") return yield* source.index(request, signal);
+        // Desktop project results count threads, not matching items. The
+        // stream projection stops pulling at the requested distinct limit.
+        const seen = new Set<string>();
+        for await (const hit of source.index({ ...request, limit: Number.MAX_SAFE_INTEGER }, signal)) {
+          const id = key(hit.thread.backend, hit.thread.threadId);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          yield hit;
+          if (seen.size === request.limit) return;
+        }
+      },
       async capture(thread, signal) {
         const link = ingress(viewer);
         if (!link || !visible(viewer, thread)) return;
         if (sessions.get(viewer) !== link) {
-          for (const old of feeds.get(viewer)?.values() ?? []) old.close();
+          for (const old of feeds.get(viewer)?.all.values() ?? []) old.close();
           feeds.delete(viewer);
           sessions.set(viewer, link);
           link.signal.addEventListener("abort", () => {
@@ -139,25 +172,21 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }, { once: true });
         }
         const id = key(thread.backend, thread.threadId);
-        const group = feeds.get(viewer) ?? new Map<string, Feed>();
+        const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
         feeds.set(viewer, group);
-        let feed = group.get(id);
-        if (feed) group.delete(id);
-        else {
-          if (group.size >= 4) {
-            const oldest = group.keys().next().value!;
-            group.get(oldest)?.close();
-            group.delete(oldest);
-          }
-          feed = publisher.thread(viewer, thread, link.signal);
+        const feed = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal), users: 0 };
+        group.all.set(id, feed);
+        const release = retain(group, id, feed);
+        try {
+          const snapshot = feed.cursor();
+          const result = await source.capture(thread, signal);
+          if (link.signal.aborted || group.all.get(id) !== feed || !result) return;
+          const current = feed.cursor();
+          if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          return { ...result, snapshot };
+        } finally {
+          release();
         }
-        group.set(id, feed);
-        const snapshot = feed.cursor();
-        const result = await source.capture(thread, signal);
-        if (link.signal.aborted || group.get(id) !== feed || !result) return;
-        const current = feed.cursor();
-        if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-        return { ...result, snapshot };
       },
     };
   };
@@ -233,11 +262,27 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }
   let domain: ReturnType<typeof dispatcher> | undefined;
   const get = () => domain ??= dispatcher();
+  const resources = createDesktopResourceAdapter(access);
   const app: Application = bindApplication(policy, carrier, {
     ...host,
     domain: {
       read: (...args) => get().read(...args),
-      dispatch: (...args) => get().dispatch(...args),
+      async dispatch(request, context) {
+        const receipt = await get().dispatch(request, context);
+        if (receipt.tag === "turn.start" || receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
+          const { backend, threadId } = receipt.target;
+          const turnId = receipt.result && "turnId" in receipt.result && receipt.result.turnId;
+          if (isAppServerBackendKind(backend)) {
+            const viewer = context.authenticatedOrigin;
+            if (turnId && receipt.state === "dispatched") {
+              desktop.turnViewers.accepted(viewer, { backend, threadId }, { kind: "turn", turnId });
+            } else if (receipt.state === "accepted" && receipt.queueEntryId) {
+              desktop.turnViewers.accepted(viewer, { backend, threadId }, { kind: "queued", queueEntryId: receipt.queueEntryId });
+            }
+          }
+        }
+        return receipt;
+      },
       receipt(request, context) {
         const receipt = get().receipt(request, context);
         const { authenticatedOrigin: viewer, callerNamespace } = context;
@@ -264,7 +309,20 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         return receipt;
       },
     },
-    historySearch, resources: createDesktopResourceAdapter(access),
+    historySearch,
+    resources: {
+      ...resources,
+      async download(request, viewer) {
+        if (request.purpose !== "preview") return resources.download!(request, viewer);
+        const { target, selector } = request;
+        if (target.kind !== "thread" || !("path" in selector) || !access.canRead(viewer, target.thread)) {
+          throw new CommandError(E.ERR_SCOPE_DENIED);
+        }
+        const result = await desktop.preview.readPreview({ thread: target.thread, path: selector.path });
+        if (!access.canRead(viewer, target.thread)) throw new CommandError(E.ERR_SCOPE_DENIED);
+        return { bytes: result.bytes, name: basename(result.path), mediaType: "text/plain" };
+      },
+    },
     nativeScopes: (viewer, target, caps) => nativeScopes(viewer, target, caps, host.permissions()),
   });
 
@@ -291,6 +349,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
     if (federationTarget) return;
+    if (notification.method === "thread/turnQueue/updated") {
+      const { threadId, queueEntryId, status, turnId } = notification.params;
+      if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
+        desktop.turnViewers.queueEntryChanged({ backend, threadId, queueEntryId, status, turnId: turnId ?? undefined });
+      }
+    }
     const params = notification.params;
     if ("threadId" in params && typeof params.threadId === "string") {
       const current = cursors.get(key(backend, params.threadId));
@@ -301,7 +365,21 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     owner, registry,
     server: {
       register(viewer, target, source) {
-        const unregister = app.subscriptions.register(viewer, target, source);
+        const unregister = app.subscriptions.register(viewer, target, {
+          get current() { return source.current; },
+          follow(after, abort, ack, deliver, expired) {
+            const group = feeds.get(viewer);
+            const scope = target.scope;
+            if (group && target.topic === "thread" && scope && typeof scope === "object"
+              && "backend" in scope && typeof scope.backend === "string"
+              && "threadId" in scope && typeof scope.threadId === "string" && !abort.aborted) {
+              const id = key(scope.backend, scope.threadId);
+              const feed = group.all.get(id);
+              if (feed) abort.addEventListener("abort", retain(group, id, feed), { once: true });
+            }
+            source.follow(after, abort, ack, deliver, expired);
+          },
+        });
         // Publication can independently detach on grant loss or a cursor
         // gap. Retire the cached handle before resetting followers, so
         // even a synchronous resubscribe gets a new producer.
@@ -310,7 +388,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (scope && typeof scope === "object") {
             if (target.topic === "thread" && "backend" in scope && typeof scope.backend === "string"
               && "threadId" in scope && typeof scope.threadId === "string") {
-              feeds.get(viewer)?.delete(key(scope.backend, scope.threadId));
+              const id = key(scope.backend, scope.threadId);
+              const group = feeds.get(viewer);
+              group?.idle.delete(id);
+              group?.all.delete(id);
             }
             if (target.topic === "command" && "requestId" in scope && typeof scope.requestId === "string") {
               const namespace = "callerScope" in scope && typeof scope.callerScope === "string" ? scope.callerScope : undefined;
@@ -339,6 +420,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   });
   // Different desktop windows obtain different backend objects. Coalesce
   // only outstanding reads on this engine and authenticated route.
+  const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
   const pending = new Map<string, { link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
     ...app, publisher,
@@ -350,7 +432,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       // Test transport identity before authorization. A denied native call
       // must never become an envelope request on the same route.
       if (!app.navigation(peer) && !app.reader(peer)) return;
-      return desktopClient(app, peer, async (request, load) => {
+      return desktopClient(app, peer, digests, async (request, load) => {
         const link = ingress(peer);
         if (!link || link.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
         const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
@@ -381,14 +463,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 type ThreadRead = ReturnType<Backend["readThread"]>;
 type ShareRead = (request: Input<"readThread">, load: () => ThreadRead) => ThreadRead;
 
-function desktopClient(app: Application, peer: string, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, digests: SubmissionDigests, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, domain, history, navigation, transfers, shareRead, subscriptions: app.subscriptions,
+    peer, domain, history, navigation, transfers, shareRead, digests, resources: app.resources, subscriptions: app.subscriptions,
     subscribeCommand(scope: Lookup, changed: (receipt: Receipt) => void, failed: (error: unknown) => void) {
       if (scope.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       return app.subscriptions.create<Receipt, Receipt>({
@@ -519,13 +601,92 @@ type Args = ConstructorParameters<typeof FederationRemoteBackendClient>;
 type Input<K extends keyof Backend> = Backend[K] extends (request: infer R, ...args: never[]) => unknown ? R : never;
 const identity = ({ backend, threadId }: ThreadKey) => ({ backend, threadId });
 
+// Choose the operation before dispatch. An explicit false, null, or
+// recovery payload is part of the request, even when it looks like a default.
+function representable(request: object, ...fields: string[]) {
+  return Object.entries(request).every(([name, value]) => value === undefined
+    || name === "backend" || name === "threadId" || fields.includes(name));
+}
+
+function nativeDurable({ request }: Durable, steer: boolean) {
+  const [item] = request.input;
+  return representable(request, "input", "expectedTurnId") && steer === ("expectedTurnId" in request)
+    && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
+}
+
 function admission(client: Client, requestId: string = randomUUID()) {
   return { owner: client.peer, requestId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
 }
 
 type Durable = Input<"submitTurnRequest"> | Input<"submitSteerRequest">;
-type RequestKey = Input<"getTurnRequest">;
+type RequestKey = ThreadKey & Pick<Input<"getTurnRequest">, "id" | "callerScope">;
 type TurnReceipt = Extract<Receipt, { tag: "turn.start" | "turn.steer" }>;
+
+function digest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+// Native receipts contain only the CBOR digest. Keep the caller's digest
+// beside it, never the text, resource handles or local paths. The owner
+// remains authoritative for grants, expiry and every recovered outcome.
+class SubmissionDigests {
+  private readonly pending = new Map<string, { hash: string; result: Promise<Receipt> }>();
+  private nextSweep = 0;
+
+  constructor(private readonly root: string) {}
+
+  key(request: Lookup | Dispatch) {
+    const { owner, tag, target, requestId } = request;
+    return digest([owner, tag, target, requestId, request.callerScope]);
+  }
+
+  async read(id: string) {
+    const day = 86400000;
+    const today = Math.floor(Date.now() / day);
+    for (let n = today; n >= today - DURABLE_TURN_REQUEST_RETENTION_MS / day; n--) {
+      try {
+        const data = await readFile(join(this.root, String(n), id), "utf8");
+        const record = JSON.parse(data) as { hash: string; native: string; expires: number };
+        if (!/^[a-f0-9]{64}$/.test(record.hash) || !/^[a-f0-9]{64}$/.test(record.native)) throw new CommandError(E.ERR_CONFLICT);
+        if (record.expires > Date.now()) return record;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+
+  async save(id: string, hash: string, command: Dispatch) {
+    const day = 86400000;
+    const today = Math.floor(Date.now() / day);
+    const folder = join(this.root, String(today));
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    if (this.nextSweep <= today) {
+      this.nextSweep = today + 1;
+      for (const name of await readdir(this.root)) {
+        if (/^\d+$/.test(name) && Number(name) < today - DURABLE_TURN_REQUEST_RETENTION_MS / day) {
+          await rm(join(this.root, name), { recursive: true, force: true });
+        }
+      }
+    }
+    const native = Buffer.from(await commandHash(command, encodeCbor)).toString("hex");
+    const expires = Number(command.createdAtMs) + DURABLE_TURN_REQUEST_RETENTION_MS;
+    const temp = join(folder, randomUUID());
+    await writeFile(temp, JSON.stringify({ hash, native, expires }), { mode: 0o600, flag: "wx" });
+    await rename(temp, join(folder, id));
+  }
+
+  async run(id: string, hash: string, submit: () => Promise<Receipt>) {
+    const active = this.pending.get(id);
+    if (active) {
+      if (active.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
+      return active.result;
+    }
+    const result = submit();
+    this.pending.set(id, { hash, result });
+    try { return await result; }
+    finally { this.pending.delete(id); }
+  }
+}
 
 function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
   return { tag, requestId: key.id, target: identity(key), owner: client.peer,
@@ -540,13 +701,25 @@ async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["ta
   return receipt;
 }
 
-function durableReceipt(receipt: TurnReceipt, hash?: string): DurableTurnReceipt | DurableSteerReceipt {
+async function recoverDurable(client: Client, request: RequestKey, tag: TurnReceipt["tag"]) {
+  const saved = await client.digests.read(client.digests.key(durableLookup(client, request, tag)));
+  // The full owner service admits richer submissions and owns their lookup.
+  if (!saved) return undefined;
+  const receipt = await readReceipt(client, request, tag);
+  if (!receipt) return null;
+  const actual = Buffer.from(receipt.payloadHash).toString("hex");
+  // Pre-cutover rows carry the original JSON hash in the receipt itself.
+  if (actual !== saved.native && actual !== saved.hash) throw new DurableTurnRequestError("request_conflict");
+  return durableReceipt(receipt, saved.hash);
+}
+
+function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt | DurableSteerReceipt {
   const { backend, threadId } = receipt.target;
   if (!isAppServerBackendKind(backend) || !receipt.queueEntryId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
   const digest = Buffer.from(receipt.payloadHash).toString("hex");
   const base: DurableTurnReceipt = {
     version: 1, id: receipt.requestId, ownerInstanceId: receipt.owner, backend, threadId,
-    payloadHash: hash ?? digest, nativePayloadHash: digest, queueEntryId: receipt.queueEntryId,
+    payloadHash: hash, nativePayloadHash: digest, queueEntryId: receipt.queueEntryId,
     acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
     expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
   };
@@ -562,17 +735,14 @@ function durableReceipt(receipt: TurnReceipt, hash?: string): DurableTurnReceipt
 
 // Keep the caller's canonical digest separate from the owner's typed CBOR
 // digest. Only a receipt lookup can recover a submission predating cutover.
-async function submitDurable(client: Client, submission: Durable, steer: boolean) {
+async function submitDurable(client: Client, submission: Durable) {
   const { request, clientRequest, callerScope } = submission;
   const { id, version, createdAt, payloadHash } = clientRequest;
   if (version !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
     || !Number.isSafeInteger(createdAt) || createdAt > Date.now() + 300000) throw new DurableTurnRequestError("request_invalid");
   if (createdAt + DURABLE_TURN_REQUEST_RETENTION_MS <= Date.now()) throw new DurableTurnRequestError("request_expired");
-  const allowed = steer ? ["backend", "threadId", "input", "expectedTurnId"] : ["backend", "threadId", "input"];
   const [item] = request.input;
-  if (Object.entries(request).some(([key, value]) => value !== undefined && !allowed.includes(key))
-    || request.input.length !== 1 || item?.type !== "text" || Object.keys(item).some(key => key !== "type" && key !== "text")
-    || steer !== ("expectedTurnId" in request)) unsupported();
+  if (item?.type !== "text") unsupported();
   const canonical = "expectedTurnId" in request
     ? canonicalDurableSteerRequest(client.peer, { clientRequest, request })
     : canonicalDurableTurnRequest(client.peer, { clientRequest, request });
@@ -584,7 +754,13 @@ async function submitDurable(client: Client, submission: Durable, steer: boolean
     ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
     : { ...key, tag: "turn.start", typedInput: { input: item.text, queuePolicy: "queue" } };
   try {
-    const result = await client.command(command);
+    const record = client.digests.key(command);
+    const result = await client.digests.run(record, payloadHash, async () => {
+      const saved = await client.digests.read(record);
+      if (saved && saved.hash !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+      if (!saved) await client.digests.save(record, payloadHash, command);
+      return client.command(command);
+    });
     if (result.tag !== command.tag) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return durableReceipt(result, payloadHash);
   } catch (error) {
@@ -593,7 +769,7 @@ async function submitDurable(client: Client, submission: Durable, steer: boolean
     if (!previous || Buffer.from(previous.payloadHash).toString("hex") !== payloadHash) {
       throw new DurableTurnRequestError("request_conflict");
     }
-    return durableReceipt(previous);
+    return durableReceipt(previous, payloadHash);
   }
 }
 
@@ -635,7 +811,7 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
 // Select on every call. A backend can outlive the connection it was created
 // on, including a successful migration from the standalone listener.
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
-  private readonly searches = new Map<string, AbortController>();
+  private readonly searches = new Map<string, AbortController | null>();
 
   constructor(private readonly native: () => Client | undefined,
     private readonly roots: () => readonly string[], ...args: Args) {
@@ -689,9 +865,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async setThreadTokenMiser(request: Input<"setThreadTokenMiser">) {
     const client = this.native();
-    if (!client) return super.setThreadTokenMiser(request);
+    if (!client || request.enabled === null) return super.setThreadTokenMiser(request);
     const { backend = "codex", threadId, enabled } = request;
-    if (enabled === null) unsupported();
     const receipt = await client.command({
       ...admission(client), tag: "thread.tokenMiser", target: { backend, threadId }, typedInput: { enabled },
     });
@@ -701,7 +876,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
     const client = this.native();
-    if (!client) return super.readThread(request);
+    if (!client || !representable(request, "limit", "before", "federationTarget")) return super.readThread(request);
     return client.shareRead(request, () => this.readNativeThread(client, request));
   }
 
@@ -735,6 +910,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         }
         items.push(...suffix);
       }
+      // Non-message origins include summaries and individual tool details.
+      // Only the owner replay has the full entries and parent relationships.
+      if (items.some(item => item.origin !== "message")) return super.readThread(request);
       const part = await transcript(client, thread, turnId, items, signal);
       entries.push(...part.entries);
       messages.push(...part.messages);
@@ -759,6 +937,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       thread, turnId: request.turnId, text: request.text, itemId: request.itemId,
     }, 30000, signal));
     if (!items) return { message: null };
+    if (items.some(item => item.origin !== "message")) return super.readTurnAssistantReply(request);
     const result = await transcript(client, thread, request.turnId, items, signal);
     return { message: result.messages[0] ?? null };
   }
@@ -770,58 +949,83 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { ...request, ...result };
   }
 
-  private prepare(client: Client, request: ThreadKey & { input: AppServerTurnInputItem[] }, signal: AbortSignal) {
+  private async submitInput(client: Client, request: ThreadKey & { input: AppServerTurnInputItem[] },
+    requestId: string | undefined, expectedTurnId?: string) {
+    const signal = AbortSignal.timeout(60000);
     const sender = this.localId?.();
-    return prepareDesktopTurnInput(client.transfers, identity(request), request.input.map(item =>
+    const staged = await prepareDesktopTurnInput(request.input.map(item =>
       sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
+    const target = identity(request);
+    const base = { ...admission(client, requestId), target };
+    const command: Dispatch = expectedTurnId === undefined
+      ? { ...base, tag: "turn.start", typedInput: { input: staged.input, queuePolicy: "queue" } }
+      : { ...base, tag: "turn.steer", typedInput: { input: staged.input, expectedTurnId, fallback: "none" } };
+    if (!staged.fingerprints.length) return client.command(command, signal);
+    const upload = async () => {
+      command.typedInput.resources = await staged.upload(client.resources, client.peer, target);
+    };
+    if (!requestId) {
+      await upload();
+      return client.command(command, signal);
+    }
+    // The wire hash includes random transfer identities. Recover a verified
+    // receipt by stable content before preparing any replacement transfers.
+    const record = client.digests.key(command);
+    const hash = digest([command.typedInput, staged.fingerprints]);
+    return client.digests.run(record, hash, async () => {
+      const saved = await client.digests.read(record);
+      if (saved) {
+        if (saved.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
+        const prior = await readReceipt(client, { ...target, id: requestId }, command.tag);
+        if (prior) {
+          if (saved.native !== Buffer.from(prior.payloadHash).toString("hex")) throw new CommandError(E.ERR_CONFLICT);
+          return prior;
+        }
+      }
+      await upload();
+      await client.digests.save(record, hash, command);
+      return client.command(command, signal);
+    });
   }
 
   override async submitTurnRequest(request: Input<"submitTurnRequest">) {
     const client = this.native();
-    if (!client) return super.submitTurnRequest(request);
-    const result = await submitDurable(client, request, false);
+    if (!client || !nativeDurable(request, false)) return super.submitTurnRequest(request);
+    const result = await submitDurable(client, request);
     if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result;
   }
 
-  override async getTurnRequest(request: RequestKey) {
+  override async getTurnRequest(request: Input<"getTurnRequest">) {
     const client = this.native();
-    if (!client) return super.getTurnRequest(request);
-    const receipt = await readReceipt(client, request, "turn.start");
-    const result = receipt && durableReceipt(receipt);
-    if (result && "operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    const result = client && await recoverDurable(client, request, "turn.start");
+    if (result === undefined) return super.getTurnRequest(request);
+    if (!result) return null;
+    if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result;
   }
 
   override async submitSteerRequest(request: Input<"submitSteerRequest">) {
     const client = this.native();
-    if (!client) return super.submitSteerRequest(request);
-    const result = await submitDurable(client, request, true);
+    if (!client || !nativeDurable(request, true)) return super.submitSteerRequest(request);
+    const result = await submitDurable(client, request);
     if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result;
   }
 
-  override async getSteerRequest(request: RequestKey) {
+  override async getSteerRequest(request: Input<"getSteerRequest">) {
     const client = this.native();
-    if (!client) return super.getSteerRequest(request);
-    const receipt = await readReceipt(client, request, "turn.steer");
-    if (!receipt) return null;
-    const result = durableReceipt(receipt);
+    const result = client && await recoverDurable(client, request, "turn.steer");
+    if (result === undefined) return super.getSteerRequest(request);
+    if (!result) return null;
     if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result;
   }
 
   override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
     const client = this.native();
-    if (!client) return super.startTurn(request);
-    if (request.boundedStart || request.factoryBuilderIsolation || request.executionMode || request.approvalPolicy
-      || request.sandbox || request.collaborationMode || request.acpRuntime || request.model || request.serviceTier
-      || request.reasoningEffort || request.reasoningSummary || request.fastMode !== undefined || request.reviewFix) unsupported();
-    const signal = AbortSignal.timeout(60000);
-    const input = await this.prepare(client, request, signal);
-    const result = await client.command({
-      ...admission(client, request.queueEntryId), tag: "turn.start", target: identity(request), typedInput: { ...input, queuePolicy: "queue" },
-    }, signal);
+    if (!client || !representable(request, "input", "queueEntryId", "federationTarget")) return super.startTurn(request);
+    const result = await this.submitInput(client, request, request.queueEntryId);
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
       || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",
@@ -830,14 +1034,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async steerTurn(request: Input<"steerTurn">): ReturnType<Backend["steerTurn"]> {
     const client = this.native();
-    if (!client) return super.steerTurn(request);
-    if (request.fallback || request.delivery === "now") unsupported();
-    const signal = AbortSignal.timeout(60000);
-    const input = await this.prepare(client, request, signal);
-    const result = await client.command({
-      ...admission(client, request.requestId), tag: "turn.steer", target: identity(request),
-      typedInput: { ...input, expectedTurnId: request.expectedTurnId, fallback: "none" },
-    }, signal);
+    if (!client || !representable(request, "input", "expectedTurnId", "requestId", "federationTarget")) {
+      return super.steerTurn(request);
+    }
+    const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId);
     if (result.tag !== "turn.steer" || !result.result?.turnId) throw new Error("Steer was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, turnId: result.result.turnId };
   }
@@ -854,8 +1054,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async renameThread(request: Input<"renameThread">) {
     const client = this.native();
-    if (!client) return super.renameThread(request);
-    if (request.expectedName !== undefined) unsupported();
+    if (!client || request.expectedName !== undefined) return super.renameThread(request);
     const result = await client.command({
       ...admission(client), tag: "thread.rename", target: identity(request), typedInput: { title: request.name },
     });
@@ -866,7 +1065,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async cancelThreadContentSearch(request: Input<"cancelThreadContentSearch">) {
     const controller = this.searches.get(request.searchId);
     if (controller) controller.abort();
-    else if (!this.native()) await super.cancelThreadContentSearch(request);
+    else if (controller === null || !this.native()) await super.cancelThreadContentSearch(request);
   }
 
   override async searchThreadContent(...args: Parameters<Backend["searchThreadContent"]>): Promise<ThreadSearchResponse> {
@@ -875,8 +1074,16 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ request, searchId }, options] = args;
     const query = request.query?.trim() ?? "";
     const filters = request.filters ?? {};
-    if (!query || request.contentMode === "metadata" || request.semanticMode === "required"
-      || filters.models?.length || filters.directoryIds?.length || filters.directoryPaths?.length || filters.dateRange) unsupported();
+    // Project selectors have no backend field. Filtering truncated hits
+    // on the viewer would hide eligible results from the owner.
+    if ((filters.projectKeys?.length && filters.backend && filters.backend !== "all")
+      || !query || request.contentMode === "metadata" || request.semanticMode === "required"
+      || filters.models?.length || filters.directoryIds?.length || filters.directoryPaths?.length || filters.dateRange) {
+      this.searches.get(searchId)?.abort();
+      this.searches.set(searchId, null);
+      try { return await super.searchThreadContent(...args); }
+      finally { if (this.searches.get(searchId) === null) this.searches.delete(searchId); }
+    }
     const limit = normalizeThreadSearchLimit(request.limit);
     const results: ThreadSearchResponse["results"] = [];
     const deadline = options?.deadlineAt ?? Date.now() + 30000;

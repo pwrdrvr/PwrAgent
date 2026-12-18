@@ -6493,6 +6493,8 @@ export class DesktopFederationRuntime {
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
             desktop: {
               registry: getDesktopBackendRegistry(),
+              turnViewers: this.turnViewers,
+              preview: filePullReader,
               overlay: {
                 getThreadOverlayState: (...args) => getDesktopOverlayStore().getThreadOverlayState(...args),
                 readThreadToolAccounting: (...args) => getDesktopOverlayStore().readThreadToolAccounting(...args),

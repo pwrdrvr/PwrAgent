@@ -746,14 +746,13 @@ function transferKey(
 // Stage under exactly the same local-file policy as the standalone bridge.
 // The native command carries only text and owner-committed references.
 export async function prepareDesktopTurnInput(
-  transfers: ReturnType<typeof import("./pwf3-desktop-resource-adapter").desktopTransfers>,
-  thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey,
   input: readonly AppServerTurnInputItem[],
   privateStorageRoots: readonly string[],
   signal: AbortSignal,
 ) {
   const text: string[] = [];
-  const resources = [];
+  const files = [];
+  if (input.filter(item => item.type !== "text").length > 8) throw new Error("Attach at most eight files.");
   let remaining = MAX_TURN_INPUT_ATTACHMENT_BYTES;
   for (const item of input) {
     signal.throwIfAborted();
@@ -761,7 +760,6 @@ export async function prepareDesktopTurnInput(
       text.push(item.text);
       continue;
     }
-    if (resources.length >= 8) throw new Error("Attach at most eight files.");
     const staged = await stageTransferableInput(item, { privateStorageRoots });
     if (!staged) throw new Error("This turn input cannot be represented by PWF3.");
     const file = staged.type === "localFile" && staged.mimeType === THREAD_FILE_MIME
@@ -772,7 +770,7 @@ export async function prepareDesktopTurnInput(
     const bytes = await readFile(file.path, { signal });
     if ((remaining -= bytes.length) < 0) throw new Error("Turn attachments exceed 128 MiB.");
     if (file.type === "localFile" && file.mimeType === THREAD_FILE_MIME) {
-      resources.push(await transfers.threadFile(thread, name, bytes, signal));
+      files.push({ purpose: "threadFile" as const, name, bytes, mediaType: THREAD_FILE_MIME });
     } else {
       const mediaType = file.type === "localFile" ? file.mimeType ?? "application/octet-stream"
         : bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) ? "image/png"
@@ -780,8 +778,41 @@ export async function prepareDesktopTurnInput(
         : bytes.toString("ascii", 0, 3) === "GIF" ? "image/gif"
         : bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
       if (!mediaType) throw new Error("Unsupported turn image.");
-      resources.push(await transfers.turnInput(thread, name, mediaType, bytes, signal));
+      files.push({ purpose: "turnInput" as const, name, bytes, mediaType });
     }
   }
-  return { input: text.join("\n"), ...(resources.length && { resources }) };
+  const batch = files.map(({ bytes, ...file }) => ({
+    bytes, meta: { ...file, length: BigInt(bytes.length), digest: createHash("sha256").update(bytes).digest() },
+  }));
+  return {
+    input: text.join("\n"),
+    fingerprints: batch.map(({ meta }) => [meta.purpose, meta.name, meta.mediaType, meta.digest.toString("hex")]),
+    async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "abort">,
+      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey) {
+      const refs = [];
+      try {
+        // Keep every reservation abortable until the final upload succeeds.
+        for (const { bytes, meta } of batch) {
+          const { ref } = await rpc.prepare(owner, {
+            ...meta, target: { kind: "thread", thread }, direction: "upload", requestedLifetime: 600000n,
+          }, signal);
+          refs.push(ref);
+          if (ref.name !== meta.name || ref.mediaType !== meta.mediaType) throw new Error("Attachment identity changed.");
+          await rpc.upload(ref, bytes, 0, signal);
+        }
+        for (const ref of refs) {
+          const saved = await rpc.commit(ref, signal);
+          if (saved.transferId !== ref.transferId || saved.owner !== ref.owner || saved.purpose !== ref.purpose
+            || saved.length !== ref.length || saved.name !== ref.name || saved.mediaType !== ref.mediaType
+            || saved.lifetime !== ref.lifetime || !Buffer.from(saved.digest).equals(ref.digest)) {
+            throw new Error("Attachment verification failed.");
+          }
+        }
+        return refs;
+      } catch (error) {
+        await Promise.allSettled(refs.map(ref => rpc.abort(ref)));
+        throw error;
+      }
+    },
+  };
 }

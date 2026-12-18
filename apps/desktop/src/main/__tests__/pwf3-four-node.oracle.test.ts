@@ -627,6 +627,9 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
     expect(snapshot.migrations).toEqual([]);
     for (const direct of Object.values(snapshot.direct)) expect(direct).toMatchObject({ checkout: 2, barrier: true });
   }
+  await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({
+    payloadHash: receipt.payloadHash, nativePayloadHash: receipt.nativePayloadHash,
+  });
   await expect(backend("D", "A", "submitTurnRequest", submission)).resolves.toMatchObject({
     state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt, nativePayloadHash: receipt.nativePayloadHash,
   });
