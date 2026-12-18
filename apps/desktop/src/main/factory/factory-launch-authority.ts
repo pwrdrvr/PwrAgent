@@ -30,13 +30,13 @@ export function factoryLaunchAuthority(ports: Ports) {
   const ledger = factoryLaunchSpend(ports.store, readAutomation);
   return {
     readAutomation,
-    reserveSpend: ledger.reserveSpend,
-    async readRiskAutomation(projectKey: string, threadRef: string) {
+    reserveSpend: (input: Parameters<typeof ledger.reserveSpend>[0]) => ledger.reserveSpend(input),
+    async readRiskAutomation(this: void, projectKey: string, threadRef: string) {
       const automation = await readAutomation(projectKey, threadRef);
       if (!automation) return;
       return { ...automation, spendUsd: ledger.remaining(projectKey, automation.spendUsd) };
     },
-    async readPublicationAuthority(gate: FactoryConditionalMergeGate): Promise<"observe" | "auto_low" | "blocked"> {
+    async readPublicationAuthority(this: void, gate: FactoryConditionalMergeGate): Promise<"observe" | "auto_low" | "blocked"> {
       if (!gate.publication || !ports.leaseHeld() || !isAppServerBackendKind(gate.threadBackend)
         || gate.threadInstanceId || gate.threadRef !== buildThreadUrl({ backend: gate.threadBackend, threadId: gate.threadId })) {
         return "blocked";

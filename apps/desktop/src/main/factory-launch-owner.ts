@@ -57,6 +57,6 @@ export function createFactoryLaunchOwner(options: {
   });
   return {
     scheduler: factoryLaunchStages(readSetup, review, verify, publish),
-    verifyRecovery: verify.verifyRecovery,
+    verifyRecovery: (input: Parameters<typeof verify.verifyRecovery>[0]) => verify.verifyRecovery(input),
   };
 }
