@@ -4020,7 +4020,7 @@ export class DesktopFederationRuntime {
     return fallbackUrl ? [fallbackUrl] : [];
   }
 
-  async importInvite(invite: string): Promise<{
+  async importInvite(invite: string, connectEndpoint?: string): Promise<{
     accepted: boolean;
     gatewayInstanceId: FederationInstanceId;
     gatewayUrl: string;
@@ -4028,6 +4028,36 @@ export class DesktopFederationRuntime {
   }> {
     const payload = decodeFederationInvite(invite);
     const state = desktopFederationState;
+    if (connectEndpoint && (state.read("gatewayInstanceId") || payload.gatewayUrl !== connectEndpoint
+      || payload.gatewayEndpoints?.some(url => url !== connectEndpoint))) {
+      throw new Error("The gateway changed during pairing. Check this computer’s Federation settings.");
+    }
+    // Importing on a listening instance must not silently kill its
+    // listener: gateway/dual become dual, everything else becomes client.
+    const currentMode = this.readRuntimeConfig().mode;
+    const gatewayEndpoints = payload.gatewayEndpoints ?? [payload.gatewayUrl];
+    const configure = () => getDesktopSettingsService().writeConfigPatchTargeted({
+      federation: {
+        mode:
+          currentMode === "gateway" || currentMode === "dual"
+            ? "dual"
+            : "client",
+        gatewayUrl: payload.gatewayUrl,
+        gatewayEndpoints,
+        ...(connectEndpoint ? {
+          cloudflareEndpoint: connectEndpoint,
+          cloudflareAccessOAuthEnabled: true,
+          cloudflareAccessServiceAuthEnabled: false,
+          cloudflareMtlsEnabled: false,
+        } : {}),
+      },
+    });
+    // Connect refuses to replace an enrolled peer. A failed config save
+    // must not leave pins that would block the next pairing attempt.
+    if (connectEndpoint) {
+      await configure();
+      if (state.read("gatewayInstanceId")) throw new Error("The gateway changed during pairing.");
+    }
     // A new pairing starts with no assignment; the gateway states its own.
     clearGatewayAssignedMemberRole();
     this.pendingGatewayMigration = undefined;
@@ -4042,20 +4072,7 @@ export class DesktopFederationRuntime {
     state.write("gatewayLastEndpoint", "");
     state.write("pendingInviteToken", payload.token);
     state.write("gatewayEnrolledAt", String(Date.now()));
-    // Importing on a listening instance must not silently kill its
-    // listener: gateway/dual become dual, everything else becomes client.
-    const currentMode = this.readRuntimeConfig().mode;
-    const gatewayEndpoints = payload.gatewayEndpoints ?? [payload.gatewayUrl];
-    await getDesktopSettingsService().writeConfigPatchTargeted({
-      federation: {
-        mode:
-          currentMode === "gateway" || currentMode === "dual"
-            ? "dual"
-            : "client",
-        gatewayUrl: payload.gatewayUrl,
-        gatewayEndpoints,
-      },
-    });
+    if (!connectEndpoint) await configure();
     await this.restart();
     return {
       accepted: true,

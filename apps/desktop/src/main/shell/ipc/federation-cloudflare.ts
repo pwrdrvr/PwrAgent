@@ -1,4 +1,8 @@
 import { dialog, ipcMain } from "electron";
+import { connectComputerEndpoint } from "@pwragent/shared/federation-pairing";
+import { ConnectComputerJoin } from "../../federation/connect-computer";
+import { startConnectComputerPairing } from "./federation-pairing";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import { openExternal } from "../open-external";
 import fs from "node:fs/promises";
 import type {
@@ -9,6 +13,9 @@ import { FEDERATION_CLOUDFLARE_SETUP_CHANNEL } from "../../../shared/ipc";
 import { CloudflareSetupService, cloudflareSetupGate, cloudflareSetupResources } from "../../federation/cloudflare-setup-service";
 import {
   clearCloudflareSetup,
+  loadCloudflareAccessSession,
+  saveCloudflareAccessSession,
+  requireSecureStorage,
   loadCloudflareSetup,
   loadCloudflareSetupDraft,
   saveCloudflareSetup,
@@ -50,6 +57,36 @@ const setup = new CloudflareSetupService({
   },
   probeSignIn: (endpoint) => getCloudflareAccessSignIn().probe(endpoint),
   revokeEnrollment: (enrollmentId) => getDesktopFederationRuntime().revokeEnrollment(enrollmentId),
+});
+
+const computerJoin = new ConnectComputerJoin({
+  access: getCloudflareAccessSignIn,
+  checkClient: async (endpoint) => {
+    requireSecureStorage();
+    const health = await getDesktopFederationRuntime().health();
+    const cfg = getDesktopSettingsService().readFederationConfig();
+    if (health.clientEnrollment) throw new Error("This profile is already paired. Disconnect its gateway before pairing another.");
+    if (cfg.cloudflareAccessServiceAuthEnabled || cfg.cloudflareMtlsEnabled
+      || (cfg.cloudflareEndpoint && connectComputerEndpoint(cfg.cloudflareEndpoint) !== endpoint)) {
+      throw new Error("This profile has a different Access configuration. Check Federation settings before pairing.");
+    }
+  },
+  enroll: async (session, invite) => {
+    const { gatewayInstanceId } = decodeFederationInvite(invite);
+    const previous = await loadCloudflareAccessSession();
+    await saveCloudflareAccessSession(session);
+    try {
+      await getDesktopFederationRuntime().importInvite(invite, session.endpoint);
+    } catch (error) {
+      // A restart failure after the pins were saved must leave the new
+      // grant available to the runtime on its next connection.
+      const enrollment = (await getDesktopFederationRuntime().health()).clientEnrollment;
+      if (enrollment?.gatewayInstanceId !== gatewayInstanceId || enrollment.gatewayUrl !== session.endpoint) {
+        await saveCloudflareAccessSession(previous);
+      }
+      throw error;
+    }
+  },
 });
 
 const log = getMainLogger("pwragent:federation-cloudflare");
@@ -143,6 +180,14 @@ export function registerCloudflareSetupIpc(): void {
   ipcMain.removeHandler(FEDERATION_CLOUDFLARE_SETUP_CHANNEL);
   ipcMain.handle(FEDERATION_CLOUDFLARE_SETUP_CHANNEL, async (_event, request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (!request || typeof request !== "object") throw new Error("Invalid Cloudflare setup request.");
+    if (request.action === "start-computer" || request.action === "authorize-computer"
+      || request.action === "join-computer" || request.action === "cancel-computer") {
+      if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Pair from a local window.");
+      if (request.action === "cancel-computer") {
+        computerJoin.cancel(_event.sender.id, request.attempt);
+        return connectStatus();
+      }
+    }
     if (request.action === "status") return describe(undefined, { refreshConnector: request.refresh === true });
     if (request.action === "gateway-progress") {
       return { connected: false, connectorRunning: false, connectorInstalled: false, clients: [], gatewayProgress };
@@ -316,6 +361,30 @@ export function registerCloudflareSetupIpc(): void {
           await getCloudflareAccessSignIn().signOut();
           await getDesktopFederationRuntime().restart();
           return describe("Signed out of Cloudflare Access on this instance.");
+        case "start-computer": {
+          const status = await setup.status();
+          const endpoint = connectComputerEndpoint(request.hostname);
+          if (!endpoint || status.hostname !== request.hostname || status.gate !== "oauth"
+            || status.dnsCheckAfter || status.dnsValidationDue || status.phase !== "Published") {
+            throw new Error("Wait for the sign-in gateway to finish setup before pairing.");
+          }
+          const state = await setup.assertShareable();
+          if (!state.teamDomain || !state.applicationAud || state.hostname !== request.hostname
+            || (await getDesktopFederationRuntime().cloudflareGatewayStatus()).state !== "connected") {
+            throw new Error("Check this gateway’s connection and Access settings before pairing.");
+          }
+          setup.requirePhonePairingAllowed();
+          await startConnectComputerPairing(endpoint);
+          break;
+        }
+        case "authorize-computer":
+          await computerJoin.authorize(_event.sender.id, request.attempt, request.address);
+          return connectStatus();
+        case "join-computer": {
+          const endpoint = await computerJoin.join(_event.sender.id, request.attempt, request.code);
+          await awaitCloudflareConnection(endpoint);
+          return describe();
+        }
         case "export-client": {
           if (typeof request.password !== "string" || request.password.length < 12 || request.password.length > 1024) throw new Error("Use a bundle password with at least 12 characters.");
           const hours = Number.isInteger(request.inviteTtlHours) ? Math.min(24, Math.max(1, request.inviteTtlHours as number)) : 1;

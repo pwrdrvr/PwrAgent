@@ -3,6 +3,7 @@ import { hostname } from "node:os";
 import {
   federationEndpointAcceptsCloudflareCredentials,
   parseFederationGatewayEndpoint,
+  type CancelFederationPairingRequest,
   type CancelFederationPairingResponse,
   type CheckFederationRoutesRequest,
   type CheckFederationRoutesResponse,
@@ -196,6 +197,11 @@ export async function resolveCloudflarePairingHeaders(params: {
   return Object.keys(headers).length > 0 ? { ok: true, headers } : undefined;
 }
 
+export async function startConnectComputerPairing(connectEndpoint: string): Promise<void> {
+  if (!pairingService) throw new Error("Federation pairing is unavailable.");
+  await pairingService.startPairing({ connectEndpoint, permissionRole: "contained" });
+}
+
 export function invalidateFederationRouteChecks(): void {
   pairingService?.invalidateRouteCheckCache();
 }
@@ -291,10 +297,11 @@ export function registerFederationPairingIpc(): void {
 
   ipcMain.handle(
     FEDERATION_PAIRING_CANCEL_CHANNEL,
-    async (event): Promise<CancelFederationPairingResponse> => {
+    async (event, request?: CancelFederationPairingRequest): Promise<CancelFederationPairingResponse> => {
       if (isFederationWindowWebContents(event?.sender)) {
         throw new Error("A remote window cannot stop pairing on this computer.");
       }
+      if (request?.sessionId && service.readPairing().session?.id !== request.sessionId) return { cancelled: false };
       return await service.cancelPairing();
     },
   );

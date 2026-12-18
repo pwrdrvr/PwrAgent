@@ -125,6 +125,10 @@ export type CloudflareSetupRequest =
       /** Lifetime of the enrollment invite inside the file, 1–24 hours. */
       inviteTtlHours?: number;
     }
+  | { action: "start-computer"; hostname: string }
+  | { action: "authorize-computer"; address: string; attempt: string }
+  | { action: "cancel-computer"; attempt: string }
+  | { action: "join-computer"; attempt: string; code: string }
   | { action: "import-client"; password: string }
   | { action: "revoke-client"; id: string }
   | { action: "sign-in" }
