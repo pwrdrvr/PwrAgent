@@ -54,6 +54,37 @@ describe("Cloudflare setup flow", () => {
     await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
   });
 
+  it("resumes the DNS countdown on the card without polling or leaving a second validation timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const deadline = Date.now() + 120_000;
+      const requests: string[] = [];
+      const call = async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+        requests.push(request.action);
+        return { ...connected, hostname: "lab.example.com", phase: "Published", gate: "oauth", gatewayListening: true,
+          dnsCheckAfter: Date.now() < deadline ? deadline : undefined };
+      };
+      const open = () => render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+        listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+      const first = open();
+      await act(async () => {});
+      expect(screen.getByRole("button", { name: "Check now" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Check gateway status" })).toBeDisabled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(55_000); });
+      first.unmount();
+      const reopened = open();
+      await act(async () => {});
+      expect(screen.getByRole("timer")).toHaveTextContent("1:05");
+      expect(requests).toEqual(["status", "status"]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+      expect(requests).toEqual(["status", "status", "validate"]);
+      expect(screen.queryByRole("timer")).toBeNull();
+      reopened.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refreshes edge readiness and removes a green status if refreshing fails", async () => {
     const saved: CloudflareSetupStatus = {
       ...connected, hostname: "federation.example.com", phase: "Published", connectorRunning: true,
@@ -96,10 +127,13 @@ describe("Cloudflare setup flow", () => {
     }));
     render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
       listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
-    await screen.findByText("Gateway setup saved · federation.example.com");
+    await screen.findByText("Gateway setup saved");
+    expect(screen.getByText("federation.example.com")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy hostname" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Copy address" })).toBeEnabled();
     expect(screen.getByText(message)).toBeInTheDocument();
     expect(screen.getByText("Optional · manage endpoint")).toBeInTheDocument();
-    expect(screen.getByText(/No account API token is loaded/)).toBeInTheDocument();
+    expect(screen.getByText(/The gateway keeps running without setup access/)).toBeInTheDocument();
     expect(screen.queryByText("Incomplete.")).not.toBeInTheDocument();
     if (!running) expect(screen.getByRole("button", { name: "Start connector" })).toBeEnabled();
   });
@@ -847,4 +881,182 @@ describe("Cloudflare partial-operation recovery", () => {
     expect(screen.queryByRole("button", { name: "Remove endpoint" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+});
+
+it("reviews a browser-authorized domain without writes and gates pairing on live admission, including retry", async () => {
+  const events: CloudflareSetupRequest[] = [];
+  let checked = 0;
+  let current: CloudflareSetupStatus = { ...connected, connected: false, browserAuthorization: true };
+  const name = "phone.example.com";
+  const call = async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    events.push(request);
+    switch (request.action) {
+      case "authorize-account":
+        return current = { ...current, zones: [{ key: "choice", account: "Team", name: "example.com" }] };
+      case "select-zone":
+        return current = { ...connected, suggestedHostname: name };
+      case "plan-gateway":
+        return { ...current, gatewayPlan: { hostname: request.hostname, emails: request.emails,
+          teamDomain: "team.cloudflareaccess.com", resources: ["A tunnel"] } };
+      case "provision":
+        return current = { ...current, gate: "oauth", hostname: request.hostname, phase: "Published", emails: request.emails,
+          dnsCheckAfter: Date.now() + 120_000 };
+      case "validate":
+        checked++;
+        return current = { ...current, dnsCheckAfter: undefined, admissionVerified: checked === 2,
+          checks: [{ label: "WebSocket upgrade without sign-in", passed: checked === 2, detail: "Fixture" }] };
+      default: return current;
+    }
+  };
+  const write = vi.fn(async () => true);
+  const pair = vi.fn();
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi} onPair={pair}
+    listenPort="47830" onWriteConfig={write} onSettingsChanged={async () => {}} />);
+  await waitFor(() => expect(screen.getByText("Set up PwrAgent Connect")).toBeEnabled());
+  fireEvent.click(screen.getByText("Set up PwrAgent Connect"));
+  const dialog = within(await screen.findByRole("dialog", { name: "Set up PwrAgent Connect" }));
+  const click = async (label: string) => {
+    const button = await dialog.findByRole("button", { name: label });
+    await act(async () => { fireEvent.click(button); });
+  };
+  expect(dialog.queryByLabelText(/account ID|zone ID|API token/i)).toBeNull();
+  await click("Sign in with Cloudflare");
+  await click("example.com · Team");
+  const input = await dialog.findByRole("textbox", { name: /Who can sign in/ });
+  expect(input).toHaveValue("");
+  fireEvent.change(input, { target: { value: "me@example.com" } });
+  await click("Review changes");
+  await dialog.findByText("A tunnel");
+  expect(dialog.getByRole("button", { name: "Copy hostname" })).toBeEnabled();
+  expect(write).not.toHaveBeenCalled();
+  expect(events.map(request => request.action)).toEqual(["status", "authorize-account", "select-zone", "plan-gateway"]);
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Create in Cloudflare" })); });
+    expect(checked).toBe(0);
+    expect(dialog.getByRole("timer")).toHaveTextContent("2:00");
+    expect(dialog.getByRole("button", { name: "Copy hostname" })).toBeEnabled();
+    expect(dialog.queryByText("Check again")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(119_999); });
+    expect(dialog.getByRole("timer")).toHaveTextContent("0:01");
+    expect(checked).toBe(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(checked).toBe(1);
+    expect(dialog.queryByRole("timer")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+  await dialog.findByText("FAIL");
+  expect(dialog.queryByText("Continue to pairing")).toBeNull();
+  await click("Check again");
+  await click("Continue to pairing");
+  expect(dialog.getByRole("button", { name: "Copy hostname" })).toBeEnabled();
+  await click("Pair iPhone");
+  expect(pair).toHaveBeenCalledOnce();
+  expect(events.filter(request => request.action === "provision")).toEqual([
+    { action: "provision", gate: "oauth", emails: ["me@example.com"], hostname: name, listenPort: 47830, reviewedTeamDomain: "team.cloudflareaccess.com" },
+  ]);
+});
+
+it("offers the prefilled account template and accepts a single token when this build lacks a client", async () => {
+  const events: CloudflareSetupRequest[] = [];
+  const call = async (request: CloudflareSetupRequest) => {
+    events.push(request);
+    return { ...connected, connected: request.action === "connect" };
+  };
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  await waitFor(() => expect(screen.getByText("Set up PwrAgent Connect")).toBeEnabled());
+  fireEvent.click(screen.getByText("Set up PwrAgent Connect"));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.queryByText("Sign in with Cloudflare")).toBeNull();
+  fireEvent.click(dialog.getByText("Create account token in Cloudflare"));
+  const token = dialog.getByLabelText("API token");
+  await waitFor(() => expect(token).toBeEnabled());
+  fireEvent.change(token, { target: { value: "synthetic" } });
+  fireEvent.click(dialog.getByText("Connect Cloudflare"));
+  await dialog.findByText("Review changes");
+  expect(events.slice(1)).toEqual([
+    { action: "account-token-link", gate: "oauth" },
+    { action: "connect", gate: "oauth", accountId: "", zoneId: "", token: "synthetic" },
+  ]);
+});
+
+it("resumes a saved gateway after restart and keeps pairing locked when the policy audit stops publication", async () => {
+  let current: CloudflareSetupStatus = {
+    ...connected, connected: false, hostname: "saved.example.com", gate: "oauth",
+    phase: "Setup incomplete — resume creation", emails: ["original@example.com"],
+  };
+  const call = async (request: CloudflareSetupRequest) => {
+    switch (request.action) {
+      case "connect": return current = { ...current, connected: true };
+      case "plan-gateway":
+        return { ...current, gatewayPlan: { hostname: request.hostname, emails: request.emails,
+          teamDomain: "team.cloudflareaccess.com", resources: ["Reuse the saved tunnel"] } };
+      case "provision":
+        current = { ...current, checks: [{ label: "Policy audit", passed: false, detail: "Unexpected policy" }] };
+        throw new Error("Policy audit failed");
+      default: return current;
+    }
+  };
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  fireEvent.click(await screen.findByText("Resume setup"));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.change(dialog.getByLabelText("API token"), { target: { value: "synthetic" } });
+  fireEvent.click(dialog.getByText("Connect Cloudflare"));
+  expect(await dialog.findByLabelText("Gateway hostname")).toBeDisabled();
+  expect(dialog.getByLabelText("Who can sign in")).toHaveValue("original@example.com");
+  fireEvent.click(dialog.getByRole("button", { name: "Review changes" }));
+  await dialog.findByText("Reuse the saved tunnel");
+  fireEvent.click(dialog.getByText("Resume in Cloudflare"));
+  await dialog.findByText("Unexpected policy");
+  expect(dialog.getByText("Remove what was created…")).toBeEnabled();
+  expect(dialog.queryByText("Continue to pairing")).toBeNull();
+});
+
+it("can select a parent domain beyond the first page of matching subdomains", async () => {
+  const zones = Array.from({ length: 9 }, (_, index) => ({
+    key: String(index), name: index === 8 ? "example.com" : "sub" + index + ".example.com", account: "Example",
+  }));
+  const configure = vi.fn(async (request: CloudflareSetupRequest) =>
+    request.action === "select-zone" ? connected : { ...connected, connected: false, zones });
+  render(<CloudflareSetup api={{ configureFederationCloudflare: configure } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  await waitFor(() => expect(screen.getByText("Set up PwrAgent Connect")).toBeEnabled());
+  fireEvent.click(screen.getByText("Set up PwrAgent Connect"));
+  const dialog = within(await screen.findByRole("dialog"));
+  const search = dialog.getByLabelText("Choose your Cloudflare domain");
+  fireEvent.change(search, { target: { value: "example.com" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Next domains" }));
+  expect(dialog.getByText("example.com · Example")).toBeEnabled();
+  fireEvent.change(search, { target: { value: "sub0" } });
+  expect(dialog.getByText("sub0.example.com · Example")).toBeEnabled();
+  fireEvent.change(search, { target: { value: "" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Next domains" }));
+  fireEvent.click(dialog.getByText("example.com · Example"));
+  await dialog.findByLabelText("Gateway hostname");
+  expect(configure).toHaveBeenCalledWith({ action: "select-zone", key: "8" });
+});
+
+it("requires explicit gateway enablement before reviewing a new gateway on a disabled profile", async () => {
+  let enabled = false;
+  const configure = vi.fn(async (request: CloudflareSetupRequest) => {
+    if (request.action === "set-gateway-enabled") enabled = request.enabled;
+    return { ...connected, suggestedHostname: "test.example.com", gatewayEnabled: enabled };
+  });
+  const write = vi.fn(async () => true);
+  render(<CloudflareSetup api={{ configureFederationCloudflare: configure } as DesktopApi}
+    listenPort="47830" onWriteConfig={write} onSettingsChanged={async () => {}} />);
+  await waitFor(() => expect(screen.getByText("Set up PwrAgent Connect")).toBeEnabled());
+  fireEvent.click(screen.getByText("Set up PwrAgent Connect"));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.change(dialog.getByLabelText("Who can sign in"), { target: { value: "me@example.com" } });
+  const review = dialog.getByRole("button", { name: "Review changes" });
+  expect(review).toBeDisabled();
+  expect(configure.mock.calls.map(([r]) => r.action)).toEqual(["status"]);
+  fireEvent.click(dialog.getByRole("button", { name: "Enable gateway" }));
+  await waitFor(() => expect(review).toBeEnabled());
+  expect(configure).toHaveBeenCalledWith({ action: "set-gateway-enabled", enabled: true });
+  expect(write).not.toHaveBeenCalled();
 });

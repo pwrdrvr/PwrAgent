@@ -45,9 +45,9 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
    [Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
    is required for development builds.
 2. Run the desktop from this branch on the computer that owns your threads.
-   Under **Settings → Federation → Cloudflare Access**, use an online gateway
+   Under **Settings → Federation → PwrAgent Connect**, use an online gateway
    set up on this profile with **Sign in with an identity**. First-time users
-   can jump there from **PwrAgent Connect → Set up Cloudflare Access**.
+   can choose **Set up PwrAgent Connect** and follow the guide.
    Keep Managed OAuth and the 127.0.0.1 callback enabled. The Access application
    must cover the whole hostname including `/v3/fed/lite`. Keep the gateway's
    validation service token active. The phone receives no service token.
