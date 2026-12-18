@@ -15386,7 +15386,8 @@ describe("app server ipc", () => {
     ] });
   });
 
-  async function checkAutomaticMergeBuildWatch(input: {
+  async function checkMergeBuildWatch(input: {
+    explicit?: boolean;
     workspace: "missing" | "moved";
     conclusion: "success" | "failure";
     otherPrFirst: boolean;
@@ -15424,7 +15425,22 @@ describe("app server ipc", () => {
         const summary: AppServerThreadSummary = { id: thread.threadId, source: thread.backend,
           title: "Fixture thread", titleSource: "explicit", gitOriginUrl: "https://github.com/fixture/project.git", linkedDirectories: [] };
         const coordinator = internal.getThreadDependencyCoordinator();
-        if (input.restoreWait) {
+        if (input.explicit) {
+          getCachedThreadSummary.mockReturnValue({ ...summary, gitOriginUrl: "https://github.com/fixture/other.git" });
+          internal.prStatusRegistry.set(key, { pr: open, fetchedAt: now });
+          const create = (prUrl: string) => appServerService.manageThreadDependencies({
+            ...thread, action: "create", conditions: [{ ...condition, prUrl }], deliver: "agent",
+            continuation: "Report the secondary build result.", coalesceWindowMs: 0,
+          });
+          expect(await coordinator.armMergeBuild(thread, open)).toBe("ineligible");
+          await create(merged.url);
+          expect(latest()?.evidence[0]).toMatchObject({ prUrl: merged.url, reason: "Waiting for PR merge" });
+          expect(await appServerService["collectPrPollTargetsWithWatches"]()).toContainEqual(expect.objectContaining({ prKey: key }));
+          await expect(create("https://github.com/fixture/missing/pull/42")).rejects.toThrow(/attach_thread_pull_request/);
+          expect(dependencies.list(thread.backend, thread.threadId)).toHaveLength(1);
+          internal.prStatusRegistry.set(key, { pr: merged, fetchedAt: now });
+          await coordinator.handlePrEvent(merged.url);
+        } else if (input.restoreWait) {
           dependencies.register({
             ...thread, id: "stuck-merge-build", conditions: [condition], mode: "all", onFailure: "notify",
             deliver: "agent", wakeOn: "failure", automatic: true, status: "waiting",
@@ -15459,11 +15475,37 @@ describe("app server ipc", () => {
           mergedAt: now - 120_000, checkedAt: now,
           checks: { total: 1, passed: failed ? 0 : 1, failed: failed ? 1 : 0, cancelled: 0, running: 0, queued: 0, skipped: 0 },
         };
-        await coordinator.handleMergeBuildObservation(merged.url, observation);
+        if (input.explicit) {
+          const terminal = vi.spyOn(appServerService["getPrStatusWatchCoordinator"](), "resolveTerminalDetails")
+            .mockResolvedValue({
+              outcome: "merged", prKey: key, prUrl: merged.url, prNumber: merged.number,
+              baseBranch: "main", mergeMethod: "squash", mergeCommitSha: observation.mergeCommitSha,
+              mergedAt: new Date(observation.mergedAt).toISOString(),
+            });
+          const github = vi.spyOn(appServerService["getForgeCiClient"](), "requestGithub")
+            .mockImplementation(async (_, { path }) => path.includes("check-runs")
+              ? { check_runs: [{ id: 1, name: "main", status: "completed", conclusion: "success" }] }
+              : { statuses: [] });
+          try {
+            const build = await appServerService["readDependencyMergeBuild"](merged.url);
+            expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ url: merged.url }));
+            expect(github.mock.calls.map(([, { path }]) => path)).toEqual([
+              `repos/fixture/project/commits/${observation.mergeCommitSha}/check-runs?filter=latest&per_page=100&page=1`,
+              `repos/fixture/project/commits/${observation.mergeCommitSha}/status?per_page=100`,
+            ]);
+            expect(build).toMatchObject({ mergeCommitSha: observation.mergeCommitSha, conclusion: "success" });
+            await coordinator.handleMergeBuildObservation(merged.url, build);
+          } finally {
+            terminal.mockRestore();
+            github.mockRestore();
+          }
+        } else {
+          await coordinator.handleMergeBuildObservation(merged.url, observation);
+        }
         await coordinator.handleMergeBuildObservation(merged.url, observation);
         expect(latest()).toMatchObject({ status: "delivered", outcome: input.conclusion });
         expect(coordinator.mergeBuildUrls()).toEqual([]);
-        expect(submitTurnIfIdle).toHaveBeenCalledTimes(failed ? 1 : 0);
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(failed || input.explicit ? 1 : 0);
       } finally {
         service.setThreadPrAttachment(`codex:${thread.threadId}`, undefined);
         getCachedThreadSummary.mockReset();
@@ -15477,14 +15519,18 @@ describe("app server ipc", () => {
     });
   }
 
+  it("wakes once for an explicit secondary merge build despite a same-number primary PR", async () => {
+    await checkMergeBuildWatch({ explicit: true, workspace: "moved", conclusion: "success", otherPrFirst: true, restoreWait: false });
+  });
+
   it("clears a stranded automatic merge build watch when its merge build passed", async () => {
-    await checkAutomaticMergeBuildWatch({ workspace: "missing", conclusion: "success", otherPrFirst: false, restoreWait: true });
+    await checkMergeBuildWatch({ workspace: "missing", conclusion: "success", otherPrFirst: false, restoreWait: true });
   });
 
   it.each((["missing", "moved"] as const).flatMap(workspace => (["success", "failure"] as const).flatMap(conclusion =>
     [false, true].flatMap(otherPrFirst => [false, true].map(restoreWait => ({ workspace, conclusion, otherPrFirst, restoreWait }))))))(
     "settles a $conclusion build for the named PR ($workspace checkout, other PR first=$otherPrFirst, restored=$restoreWait)",
-    checkAutomaticMergeBuildWatch,
+    checkMergeBuildWatch,
   );
 
   it("validates the Git default branch before arming or recovering an unverified automatic merge build watch", async () => {
