@@ -291,9 +291,12 @@ retained for the protected npm job; failure prevents desktop packaging.
    set `PWRAGENT_REQUIRE_ACTOOL=1`, so the icon compile test cannot silently skip.
    Each lane uses the same completion check and targeted retry as macOS CI.
    A run that shuts down cleanly with up to 20 failed tests can retry those
-   tests once. The retry must also shut down cleanly.
-   Incomplete runs, errors outside individual tests, and failed retries block
-   release. The lane retains JSON timings and retry reports for seven days.
+   tests once in the lane. The retry must also shut down cleanly.
+   The macOS replay job checks all four lane manifests and installs dependencies
+   only if individual failures remain. If those tests fail again, rerun the
+   replay job to retry just that selection. Missing results, incomplete runs
+   and errors outside individual tests block release. Lane manifests, JSON
+   timings and retry reports are retained for seven days.
 4. `Prepare macOS signing input` runs independent x64 and arm64 jobs alongside
    lint/typecheck and the unit tests. Each job builds and archives only its
    target stage with the toolchain. Each archive has its own artifact and SHA-256

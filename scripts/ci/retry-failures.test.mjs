@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ABNORMAL_ELECTRON_CLOSE_LIMIT, advanceElectronShutdownCircuit, recordElectronShutdownCircuit, resetElectronShutdownCircuit } from "../../apps/desktop/e2e/fixtures/electron-shutdown-policy.ts";
-import { canRetryAfterShutdown, describeUnfinishedUnitRun, groupUnitRetries, isUnitRunComplete, planE2eRetry, planUnitRetry, shutdownRetryRefusal, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { canRetryAfterShutdown, describeUnfinishedUnitRun, groupUnitRetries, isUnitRunComplete, planE2eRetry, planUnitRetry, shutdownRetryRefusal, unresolvedUnitTests, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun } from "./retry-failures.mjs";
 
 const test = (id, name, state = "failed") => ({ id, name, state });
 const CLOSES = ["healthy", "slow", "force-killed"];
@@ -34,6 +34,78 @@ const report = (tests, overrides = {}) => ({
 });
 
 describe("unit retry selection", () => {
+  it("rejects duplicate replay identities even when one matching result passed", () => {
+    const plan = planUnitRetry(report([test("a", "one")]), 20);
+    const retry = report([test("a", "one", "passed")], { reason: "passed" });
+    expect(() => unresolvedUnitTests({ tests: [...plan.tests, ...plan.tests] }, retry, 0)).toThrow();
+  });
+
+  it.each([20, 40])("bounds name lookups for %i failures with a budget of 20", (failures) => {
+    let reads = 0;
+    const cases = Array.from({ length: 40 }, (_, index) => ({
+      id: String(index), state: index < failures ? "failed" : "passed",
+      get name() {
+        reads++;
+        return String(index);
+      },
+    }));
+    if (failures > 20) expect(() => planUnitRetry(report(cases), 20)).toThrow(/budget/);
+    else expect(planUnitRetry(report(cases), 20).tests).toHaveLength(failures);
+    expect(reads).toBeLessThanOrEqual(4 * cases.length);
+  });
+
+  it("hands off exactly the tests still failing after a fully accounted retry", () => {
+    const tests = [test("a", "one"), test("b", "two")];
+    const plan = planUnitRetry(report(tests), 20);
+    for (const a of ["passed", "failed", "skipped"]) {
+      for (const b of ["passed", "failed", "skipped"]) {
+        const results = [test("a", "one", a), test("b", "two", b)];
+        const failed = results.filter((result) => result.state === "failed");
+        const retry = report(results, { reason: failed.length ? "failed" : "passed" });
+        const status = failed.length ? 1 : 0;
+        const pending = () => unresolvedUnitTests(plan, retry, status);
+        if ([a, b].includes("skipped")) expect(pending).toThrow();
+        else expect(pending().map(({ id }) => id)).toEqual(failed.map(({ id }) => id));
+      }
+    }
+    const retry = report(tests, { reason: "failed" });
+    for (const status of [0, null, 2]) expect(() => unresolvedUnitTests(plan, retry, status)).toThrow();
+    for (const override of [{ complete: false }, { shutdownComplete: false }, { unhandledErrors: 1 },
+      { reason: "interrupted" }, { suites: [] }, { suites: [...retry.suites, ...retry.suites] }]) {
+      expect(() => unresolvedUnitTests(plan, { ...retry, ...override }, 1)).toThrow();
+    }
+  });
+
+  it("collects exactly the selected lanes and rejects missing or mismatched results before installation", () => {
+    const workflow = readFileSync(new URL("../../.github/workflows/unit-replay.yml", import.meta.url), "utf8");
+    const source = workflow.split("node <<'NODE'\n")[1].split("\n          NODE")[0];
+    const collect = new Function("require", "process", "console", source);
+    const env = {
+      LANES: JSON.stringify({ "windows-main": [3], "windows-renderer": [1] }),
+      RUNNER_TEMP: "/tmp", GITHUB_OUTPUT: "output",
+    };
+    const files = new Map();
+    const fs = {
+      readFileSync: (file) => JSON.stringify(files.get(path.basename(file))),
+      writeFileSync: (file, contents) => files.set(path.basename(file), JSON.parse(contents)),
+      appendFileSync: (file, contents) => files.set(file, contents),
+    };
+    const run = () => collect((id) => ({ "node:fs": fs, "node:path": path })[id], { env }, { log() {} });
+    files.set("windows-main-3.json", { lane: "windows-main-3", tests: [] });
+    expect(run).toThrow();
+    files.set("windows-renderer-1.json", { lane: "windows-main-3", tests: [] });
+    expect(run).toThrow();
+    files.set("windows-renderer-1.json", { lane: "windows-renderer-1", tests: [] });
+    run();
+    expect(files.get("output")).toBe("count=0\n");
+    const pending = [test("b", "two")];
+    files.set("windows-main-3.json", { lane: "windows-main-3", tests: pending });
+    files.set("windows-main-2.json", { lane: "windows-main-2", tests: [test("a", "one")] });
+    run();
+    expect(files.get("output")).toBe("count=1\n");
+    expect(files.get("unit-replay.json")).toEqual(pending);
+  });
+
   it("requires every scheduled module and test to reach a result", () => {
     const module = { key: "project:file", tests: [{ id: "test", state: "passed", completed: true }] };
     const run = { reason: "failed", planned: [module.key], finished: [module.key], modules: [module], collected: [{ key: module.key, ids: ["test"] }] };
@@ -75,12 +147,13 @@ describe("unit retry selection", () => {
 
   it("accepts a retry only when every selected case passes and no other case runs", () => {
     const plan = planUnitRetry(report([test("a", "a"), test("b", "b")]), 20);
-    const pass = report([test("a", "a", "passed"), test("b", "b", "passed")]);
-    expect(verifyUnitRetry(plan, pass)).toBe(true);
-    expect(verifyUnitRetry(plan, report([test("a", "a", "passed")]))).toBe(false);
-    expect(verifyUnitRetry(plan, report([test("a", "a", "passed"), test("b", "b", "skipped")]))).toBe(false);
-    expect(verifyUnitRetry(plan, report([...pass.suites[0].tests, test("extra", "extra", "passed")]))).toBe(false);
-    expect(verifyUnitRetry(plan, { ...pass, unhandledErrors: 1 })).toBe(false);
+    const pass = report([test("a", "a", "passed"), test("b", "b", "passed")], { reason: "passed" });
+    expect(unresolvedUnitTests(plan, pass, 0)).toEqual([]);
+    const verify = (tests) => unresolvedUnitTests(plan, report(tests, { reason: "passed" }), 0);
+    expect(() => verify([test("a", "a", "passed")])).toThrow();
+    expect(() => verify([test("a", "a", "passed"), test("b", "b", "skipped")])).toThrow();
+    expect(() => verify([...pass.suites[0].tests, test("extra", "extra", "passed")])).toThrow();
+    expect(() => unresolvedUnitTests(plan, { ...pass, unhandledErrors: 1 }, 0)).toThrow();
   });
 
   it("batches files only when their name filters cannot select a passing test", () => {

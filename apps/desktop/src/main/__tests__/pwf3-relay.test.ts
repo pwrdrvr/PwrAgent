@@ -20,11 +20,19 @@ it("admits exactly a simple path of at most eight links ending at the authentica
   }
 });
 
+function relayCleanup() {
+  return {
+    discardQueuedRealtime: vi.fn<Session["discardQueuedRealtime"]>(),
+    retireRelayStream: vi.fn<Session["retireRelayStream"]>(),
+  };
+}
+
 function fixture() {
   const signal = new AbortController();
   const send = vi.fn<(frame: Pwf3Frame) => void>();
+  const cleanup = relayCleanup();
   const session = { peer: "C", features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 64n, signal: signal.signal,
-    streamSignal: () => signal.signal, send } as unknown as Session;
+    streamSignal: () => signal.signal, send, ...cleanup } as unknown as Session;
   let authorized = true;
   const clear = vi.fn();
   const relay = new StreamRelay({
@@ -39,7 +47,7 @@ function fixture() {
   const data = (frameType: number) => relay.forward(session, {
     lane: 4, flags: 0, streamId: id, frameType, payload: Buffer.alloc(0),
   });
-  return { open, send, data, clear, revoke: () => { authorized = false; }, disconnect: () => signal.abort() };
+  return { id, open, send, data, clear, cleanup, revoke: () => { authorized = false; }, disconnect: () => signal.abort() };
 }
 
 it.each(["reset", "disconnect", "revoke"])("retires the binding once after %s and drops late bytes", async reason => {
@@ -52,6 +60,8 @@ it.each(["reset", "disconnect", "revoke"])("retires the binding once after %s an
   expect(await fixtureState.data(1)).toBeUndefined();
   fixtureState.disconnect();
   expect(fixtureState.clear).toHaveBeenCalledTimes(1);
+  expect(fixtureState.cleanup.discardQueuedRealtime).toHaveBeenCalledExactlyOnceWith(fixtureState.id);
+  expect(fixtureState.cleanup.retireRelayStream).toHaveBeenCalledExactlyOnceWith(fixtureState.id);
 });
 
 it.each(["split horizon", "missing source capability"])("denies %s before stream admission", async reason => {
@@ -72,7 +82,7 @@ it.each([25, 100])("charges %i ms of gateway work and settles setup on downstrea
   const request = vi.fn();
   const leg = (peer: string, signal: AbortSignal) => ({
     peer, signal, features: 384n, profiles: new Map([[10, 1], [11, 1]]), scopes: 64n, streamSignal: () => signal,
-    send, request, allocateRpcId: () => 1,
+    send, request, allocateRpcId: () => 1, ...relayCleanup(),
   }) as unknown as Session;
   const from = leg("A", inbound.signal);
   const next = leg("D", downstream.signal);

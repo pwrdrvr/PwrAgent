@@ -8,7 +8,7 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
+import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
@@ -218,6 +218,7 @@ export function createFederationAgentToolsHandler(
      * card that shows the mode is the approval, so no caller ceiling applies.
      */
     operatorApproved?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     /** The operator opened Star Map intake with the project's launch defaults. */
     operatorProjectDefaults?: true;
   } = {},
@@ -285,7 +286,7 @@ export function createFederationAgentToolsHandler(
         if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
         return await createInstanceThread(
           runtime(),
-          args,
+          { ...args, cyberAccessProgram: options.cyberAccessProgram },
           caller,
           collectHostInfo,
           options.targetStore,
@@ -700,7 +701,7 @@ async function listAttentionThreads(
 
 async function createInstanceThread(
   runtime: DesktopFederationRuntime,
-  args: CreateInstanceThreadToolArgs,
+  args: CreateInstanceThreadToolArgs & { cyberAccessProgram?: CyberAccessProgram },
   context: PwrAgentFederationContext,
   collectHostInfo: () => Promise<FederationHostInfo>,
   targetStore: FederationAgentThreadStore | undefined,
@@ -781,6 +782,9 @@ async function createInstanceThread(
   }
   if (args.model) {
     const options = catalog?.models ?? [];
+    if (args.cyberAccessProgram && !options.some(model => model.id === args.model)) {
+      return failure("invalid_arguments", "The selected Daybreak model is no longer in the destination catalog.");
+    }
     const reference = resolveModelOptionReference(options, args.model);
     if (reference.candidates.length > 1) {
       return failure(
@@ -797,6 +801,10 @@ async function createInstanceThread(
     if (modelOption?.supportsReasoning && !modelOption.reasoningEfforts && catalog?.reasoningEfforts) {
       modelOption = { ...modelOption, reasoningEfforts: catalog.reasoningEfforts };
     }
+  }
+  if (args.cyberAccessProgram !== undefined && (!operatorApproved || projectBackend !== "codex"
+    || !modelCyberPrograms(modelOption).includes(args.cyberAccessProgram))) {
+    return failure("invalid_arguments", "The selected OpenAI model must offer the operator’s Daybreak choice.");
   }
   // Both spellings must use the same menu and replace the saved speed.
   // Preserve both values when present so resolution can reject conflicts.
@@ -1422,7 +1430,7 @@ function resolveGroupingParent(
 export function buildLaunchpadDraft(params: {
   config: NavigationLaunchpadConfigResponse;
   directory: NavigationDirectoryRow;
-  args: CreateInstanceThreadToolArgs;
+  args: CreateInstanceThreadToolArgs & { cyberAccessProgram?: CyberAccessProgram };
   /** The owner's option for `args.model`, when the caller named one. */
   modelOption?: BackendModelOption;
 }): NavigationLaunchpadDraft {
@@ -1488,6 +1496,9 @@ export function buildLaunchpadDraft(params: {
     ...(args.backend !== undefined ? { backend: args.backend } : {}),
     ...(args.model !== undefined ? { model: args.model } : {}),
     ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
+    // A card starts a fresh thread, including when switching to a saved Codex provider.
+    ...(args.cyberAccessProgram !== undefined || (args.backend ?? backend) === "codex"
+      ? { cyberAccessProgram: args.cyberAccessProgram } : {}),
     ...(args.executionMode !== undefined ? { executionMode: args.executionMode } : {}),
     // A speed selection replaces the saved speed, including its other representation.
     ...(args.modelOptions?.fastMode !== undefined ? { serviceTier: undefined } : {}),

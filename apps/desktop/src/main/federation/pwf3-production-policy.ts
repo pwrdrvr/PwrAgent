@@ -13,7 +13,48 @@ import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
 const applicationLanes = [2, 3, 4, 5];
-const ceiling = 1n | 2n | 16n | 64n | 128n | Pwf3GrantScope.SCOPE_BLOB_READ | 512n;
+const ceiling = Object.values(Pwf3GrantScope).reduce<bigint>((mask, scope) => mask | scope, 0n);
+
+type Permissions = FederationReceiverPermissions & {
+  // No legacy receiver setting delegates membership or host administration.
+  peerAdmin?: (viewer: string, target: string) => boolean;
+};
+
+const grants = {
+  SCOPE_NAV_READ: caps => caps.has("thread_navigation") || caps.has("thread_detail"),
+  SCOPE_TRANSCRIPT_READ: caps => caps.has("thread_detail"),
+  SCOPE_THREAD_OPERATE: caps => caps.has("turn_control"),
+  SCOPE_THREAD_MANAGE: caps => caps.has("remote_project_management_v1"),
+  SCOPE_GIT_READ: caps => caps.has("thread_navigation"),
+  SCOPE_GIT_WRITE: caps => caps.has("thread_git_actions_v1"),
+  SCOPE_PTY_OPERATE: (caps, p) => p.remoteShells === true && caps.has("remote_pty"),
+  SCOPE_TCP_FORWARD: (caps, p) => p.portForwarding === true && caps.has("service_forward_v2"),
+  SCOPE_BLOB_READ: (caps, p) => p.filePull === true && caps.has("file_pull"),
+  // ResourceRpc additionally checks the exact purpose at every hop. Inbox
+  // and messaging transfers cannot be redeemed as arbitrary file pushes.
+  SCOPE_BLOB_WRITE: (caps, p) => caps.has("turn_input_blobs") || caps.has("messaging_files")
+    || (p.filePush === true && caps.has("file_push")),
+  SCOPE_FACTORY_OPERATE: caps => caps.has("factory_federation_v2"),
+  SCOPE_MESSAGING_MANAGE: caps => caps.has("messaging_route"),
+  SCOPE_PEER_ADMIN: (caps, p, viewer, target) => caps.has("peer_roles_v1") && p.peerAdmin?.(viewer, target) === true,
+} satisfies Record<keyof typeof Pwf3GrantScope, (caps: ReadonlySet<FederationCapability>,
+  permissions: Permissions, viewer: string, target: string) => boolean>;
+
+export function nativeScopes(viewer: string, target: string, capabilities: readonly FederationCapability[],
+  permissions: Permissions = { remoteShells: false, filePush: false }): bigint {
+  if (!viewer || !target || viewer === target) return 0n;
+  return capabilityMask(viewer, target, capabilities, permissions);
+}
+
+function capabilityMask(viewer: string, target: string, capabilities: readonly FederationCapability[], permissions: Permissions) {
+  const caps = new Set(capabilities);
+  let mask = 0n;
+  for (const name of Object.keys(grants) as (keyof typeof grants)[]) {
+    if (grants[name](caps, permissions, viewer, target)) mask |= Pwf3GrantScope[name];
+  }
+  return mask;
+}
+
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
 
@@ -32,24 +73,26 @@ export function pairingAuthorities(bound: string, advertised: readonly string[])
   return [...hosts];
 }
 
-export function gatewayPin(id: string, pem: string): Pin {
+// The configured gateway pin doubles as the migration offer. Preserve its
+// existing duplex transport limits. In particular, expanding the native
+// ceiling must not grant new authority to an already configured gateway.
+export const gatewayOffer = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
+  | Pwf3GrantScope.SCOPE_GIT_READ | Pwf3GrantScope.SCOPE_PTY_OPERATE | Pwf3GrantScope.SCOPE_TCP_FORWARD
+  | Pwf3GrantScope.SCOPE_BLOB_READ | Pwf3GrantScope.SCOPE_BLOB_WRITE;
+
+export function gatewayPin(id: string, pem: string, scopes: bigint = gatewayOffer): Pin {
   const key = createPublicKey(pem);
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Expected Ed25519 gateway");
-  return { id, key: key.export({ type: "spki", format: "der" }).subarray(-32), scopes: ceiling };
+  return { id, key: key.export({ type: "spki", format: "der" }).subarray(-32), scopes: scopes & ceiling };
 }
 
 export function trustedPeerPin(id: string, pem: string, role: FederationPeerRole | undefined,
-  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions): Pin {
+  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions, threadManage = false): Pin {
   const pin = gatewayPin(id, pem);
-  let scopes = 1n;
-  if (role === "full") {
-    if (capabilities.includes("thread_detail")) scopes |= 2n;
-    if (capabilities.includes("thread_navigation")) scopes |= 16n;
-    if (permissions.remoteShells && capabilities.includes("remote_pty")) scopes |= 64n;
-    if (permissions.portForwarding && capabilities.includes("service_forward_v2")) scopes |= 128n;
-    if (permissions.filePull && capabilities.includes("file_pull")) scopes |= Pwf3GrantScope.SCOPE_BLOB_READ;
-    if (capabilities.includes("turn_input_blobs") || (permissions.filePush && capabilities.includes("file_push"))) scopes |= 512n;
-  }
+  // A legacy trust record has no explicit native administration grant.
+  const scopes = role === "full"
+    ? capabilityMask(id, "", capabilities, { ...permissions, peerAdmin: undefined }) | (threadManage ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n)
+    : Pwf3GrantScope.SCOPE_NAV_READ;
   return { ...pin, scopes };
 }
 

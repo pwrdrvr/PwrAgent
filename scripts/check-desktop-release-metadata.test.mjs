@@ -105,7 +105,7 @@ describe.each([
 
 test.each([
   ...["sign", "windows-sign", "publish-release-assets"].flatMap((job) =>
-    ["outpost-validate", "lint", "test"].map((dependency) => ({ job, dependency })),
+    ["outpost-validate", "lint", "test", "unit-replay"].map((dependency) => ({ job, dependency })),
   ),
   ...["sign", "windows-sign"].map((job) => ({ job, dependency: "prepare" })),
   { job: "windows-sign", dependency: "windows-prepare" },

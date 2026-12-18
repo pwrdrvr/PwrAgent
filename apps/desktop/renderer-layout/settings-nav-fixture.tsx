@@ -218,10 +218,27 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   return current;
 }
 
+type PairingListener = Parameters<NonNullable<DesktopApi["onFederationPairingEvent"]>>[0];
+const pairingListeners = new Set<PairingListener>();
 const desktopApi: DesktopApi = {
+  onFederationPairingEvent: (listener: PairingListener) => {
+    pairingListeners.add(listener);
+    return () => pairingListeners.delete(listener);
+  },
   platform: "darwin",
   configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };
+    if (request.action === "start-computer") {
+      for (const listener of pairingListeners) listener({ kind: "snapshot", session: {
+        id: "synthetic", code: "ABCD2345", formattedCode: "ABCD-2345", state: "open", permissionRole: "contained",
+        connectEndpoint: `wss://${request.hostname}`, attemptsLeft: 5, createdAt: Date.now(), expiresAt: Date.now() + 300_000,
+      } });
+      if (params.has("connectProgress")) return { ...base, connected: true, gate: "oauth", hostname: request.hostname,
+        phase: "Published", admissionVerified: true, gatewayListening: true,
+        gatewayConnection: { state: "connected", connector: "pwragent" } };
+    }
+    if (request.action === "join-computer") return { ...base,
+      clientConnection: { endpoint: "wss://studio.example.test", state: "connected", gateway: "Studio Mac" } };
     const scenario = await connectScenario(request);
     if (scenario) return scenario;
     if (!params.has("connectProgress") && !params.has("connect")) return base;
@@ -259,7 +276,8 @@ const desktopApi: DesktopApi = {
       }
     }
     if (request.action === "provision" || request.action === "validate") return {
-      ...connected, hostname: "lab.example.test", phase: "Published",
+      ...connected, hostname: "lab.example.test", phase: "Published", gate: "oauth", gatewayListening: true,
+      gatewayConnection: { state: "connected", connector: "pwragent" },
       gatewayProgress: window.connectProgress,
       // `?connectDns=1`: Cloudflare published the record, and the first lookup waits.
       dnsCheckAfter: request.action === "provision" && params.has("connectDns") ? Date.now() + 95_000 : undefined,
@@ -630,6 +648,7 @@ function checkConnectLayout(selector: string) {
   if (!root) throw new Error(`${selector} is not on the page`);
   const surface = `Connect ${selector}`;
   const stacks = [...root.querySelectorAll(".cloudflare-setup, .connect-gateway, .cloudflare-setup__notice, .cloudflare-setup__funnel .automation-stage__body")];
+  if (root.matches(".connect-gateway")) stacks.unshift(root);
   const gaps = stacks.map(stack => checkStackedSectionGaps(stack, { surface, minGap: 8 }));
   const clearance = checkTextControlClearance(root, { surface, minGap: 6, controlSelector: CONNECT_CONTROLS });
   const overflow = checkNoHorizontalOverflow(root, { surface });

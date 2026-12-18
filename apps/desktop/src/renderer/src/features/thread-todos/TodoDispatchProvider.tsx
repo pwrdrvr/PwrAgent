@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -22,6 +23,7 @@ export type TodoDispatchChoices = {
   /** Absent: the card's owner. */
   machine?: string;
   models?: Readonly<Record<string, ThreadTodoModelSettings>>;
+  cyber?: Readonly<Record<string, { model: string; program: Exclude<CyberAccessProgram, "standard"> } | undefined>>;
   speeds?: Readonly<Record<string, CodexSpeed>>;
   /** An environment id, or `none`. */
   environments?: Readonly<Record<string, string>>;
@@ -163,7 +165,9 @@ export function useTodoMachineBackends(machineKey: string, refresh = false): Bac
     if (remote) load({ scope: "remote", instanceId: machineKey }, refresh);
     else if (!suppliedLocal) load({ scope: "local" }, refresh);
   }, [remote, suppliedLocal, machineKey, load, refresh]);
-  return remote || !suppliedLocal ? context.ownerBackends.get(machineKey) : context.backends;
+  const suppliedKey = context.backendsTarget?.scope === "remote" ? context.backendsTarget.instanceId : "local";
+  if (!remote && suppliedLocal) return context.backends;
+  return context.ownerBackends.get(machineKey) ?? (machineKey === suppliedKey ? context.backends : undefined);
 }
 
 /** Why a machine's provider catalog failed to load, if its last read rejected. */
@@ -176,11 +180,5 @@ export function useTodoMachineBackendsError(machineKey: string): string | undefi
 
 /** The chip and its provenance use the same owner catalog, including on mounted peer cards. */
 export function useTodoDispatchBackends(todo: ThreadTodo, refresh = false): BackendSummary[] {
-  const context = useTodoDispatchContext();
-  const target = todo.federationTarget;
-  const load = context.loadOwnerBackends;
-  useEffect(() => {
-    if (target) load(target, refresh);
-  }, [target, load, refresh]);
-  return (target ? context.ownerBackends.get(target.instanceId) : undefined) ?? context.backends;
+  return useTodoMachineBackends(todo.federationTarget?.instanceId ?? "local", refresh) ?? [];
 }

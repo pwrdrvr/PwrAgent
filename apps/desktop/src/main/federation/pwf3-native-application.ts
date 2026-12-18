@@ -5,13 +5,13 @@ import { NativeSubscriptionClient, type SubscriptionView } from "@pwragent/feder
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
-import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
 import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
-import { validPath, type Routing } from "./pwf3-stream-relay";
+import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 
 export interface NativeHost {
   routing?: Routing;
@@ -21,6 +21,7 @@ export interface NativeHost {
   // index must constrain project searches at the producer for this viewer.
   historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex } | undefined;
   domain?: DomainServer["owner"];
+  allowThreadManage?(peer: string): boolean;
   nativeScopes?(viewer: string, target: string, capabilities: FederationCapability[]): bigint;
 }
 
@@ -66,7 +67,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (session && !session.signal.aborted) return session;
   }
 
-  function access(session: Session, path: readonly string[], target: string) {
+  function access(session: Session, path: readonly string[], target: string, reviewed = false) {
     const from = session.peer;
     const source = path[0];
     const state = sessions.get(session);
@@ -82,7 +83,15 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (!caps) return;
     const onward = target === local ? undefined : next(target);
     if (target !== local && (!onward?.peer || path.includes(onward.peer) || path.length >= 8)) return;
-    const grants = session.receiveScopes & (host.nativeScopes?.(source, target, caps) ?? scopes(caps));
+    let mask = host.nativeScopes?.(source, target, caps) ?? scopes(caps);
+    if (reviewed && host.allowThreadManage) {
+      const manage = Pwf3GrantScope.SCOPE_THREAD_MANAGE;
+      if (!(session.receiveScopes & manage) || (host.nativeScopes && !(mask & manage))
+        || !host.allowThreadManage(from)
+        || (source !== from && !host.allowThreadManage(source))) return;
+      mask |= manage;
+    }
+    const grants = session.receiveScopes & mask;
     return { source, grants, caps, onward, role: transit ? PeerRole.client : session.peerRole };
   }
 
@@ -101,7 +110,10 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
   function refresh() {
     // A restored route starts a new grant lifetime, even on the same
     // gateway session. A prior viewer's gap cursors must not survive it.
+    const relayRefresh = { next: (peer: string) => routing?.next(peer), cache: new Map<string, string | undefined>(),
+      checked: new Set<(skip?: Session) => void>() };
     for (const session of peers.values()) {
+      StreamRelay.refresh(session, relayRefresh);
       const owners = sessions.get(session)?.owners;
       if (!owners) continue;
       for (const [source, { path }] of owners) {
@@ -178,13 +190,14 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           authenticate(link, route, call) {
             const path = route?.path ?? [link.peer!];
             const target = route?.target ?? local;
-            const current = access(link, path, target);
+            const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
+            const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
             const { source, grants, role, onward } = current;
             const required = call.method === "command.receipt" ? grants & (route?.effectiveScopeMask ?? grants)
               : call.operation.requiredGrantScopes;
             authorized = () => {
-              const live = access(link, path, target);
+              const live = access(link, path, target, reviewed);
               return !!live && live.onward === onward && !(required & ~live.grants);
             };
             // Device IDs are key-bound by enrollment. Only a verified transit

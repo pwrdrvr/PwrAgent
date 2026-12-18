@@ -31,8 +31,11 @@ test("every Windows desktop-main run keeps native diagnostic build products on t
   const job = workflow.split(/\n  (?=[\w-]+:\n)/).find((block) => block.startsWith("windows-desktop-main:"));
   expect(job).toBeDefined();
   const testSteps = job.split("\n      - ").filter((step) =>
-    /--project desktop-main\b|run-retry-failures\.mjs unit$/.test(step.trim()));
-  expect(testSteps).toHaveLength(2);
+    /--project desktop-main\b|run-retry-failures\.mjs unit windows-main-/.test(step.trim()));
+  const replay = readFileSync(new URL("../.github/workflows/unit-replay.yml", import.meta.url), "utf8");
+  testSteps.push(...replay.split("\n      - ").filter((step) => step.includes("run-retry-failures.mjs unit-replay")));
+  expect(testSteps).toHaveLength(3);
+  for (const step of testSteps) expect(step).toMatch(/^ {8}shell: bash$/m);
   for (const step of testSteps) {
     expect(step).toMatch(/^ {10}TEMP: \$\{\{ runner\.temp \}\}$/m);
     expect(step).toMatch(/^ {10}TMP: \$\{\{ runner\.temp \}\}$/m);

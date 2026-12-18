@@ -7,6 +7,7 @@ import http from "node:http";
 import net from "node:net";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
+import { ConnectComputerJoin } from "../federation/connect-computer";
 import { CloudflareAccessJwtVerifier } from "@pwragent/federation/cloudflare-access-jwt";
 import {
   buildCpaceGeneratorString,
@@ -23,11 +24,13 @@ import {
   type FederationInstanceId,
 } from "@pwragent/shared/contracts/federation";
 import {
+  connectComputerEndpoint,
   FEDERATION_PAIRING_CODE_ALPHABET,
   FEDERATION_PAIRING_PROTOCOL_VERSION,
 } from "@pwragent/shared/federation-pairing";
 import {
   createFederationEnrollmentInvite,
+  decodeFederationInvite,
   encodeFederationInvite,
   type FederationInvitePayload,
 } from "@pwragent/federation/federation-enrollment";
@@ -1344,6 +1347,53 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     expect(await res.json()).toEqual({ error: "body-too-large" });
   });
 
+  it("only accepts a single secure Connect hostname, with no URL credentials, port, path or fallback", () => {
+    for (const scheme of ["", "https://", "wss://", "http://", "ws://"]) {
+      for (const host of ["Studio.example.test", "user@studio.example.test", "localhost", "127.0.0.1", "a..test", "studio.test:443"]) {
+        for (const suffix of ["", "/", "/other", "?redirect=other", "#secret", "/../", "\\evil.test"]) {
+          const value = scheme + host + suffix;
+          const allowed = ["", "https://", "wss://"].includes(scheme)
+            && host === "Studio.example.test" && ["", "/"].includes(suffix);
+          expect(connectComputerEndpoint(value), value).toBe(allowed ? "wss://studio.example.test" : undefined);
+        }
+      }
+    }
+  });
+
+  it("does not enroll a correctly claimed code for another host or with a fallback route", async () => {
+    const endpoint = "wss://studio.example.test";
+    const other = "wss://elsewhere.example.test";
+    for (const [gatewayUrl, gatewayEndpoints] of [[other, [other]], [endpoint, [endpoint, other]]] as const) {
+      const sessions = new FederationPairingSessions();
+      const { session } = sessions.start({
+        invite: makeSampleInvite({ gatewayUrl, gatewayEndpoints: [...gatewayEndpoints] }), permissionRole: "contained",
+      });
+      let writes = 0;
+      const join = new ConnectComputerJoin({
+        access: () => ({
+          signIn: async (address, options) => options?.stage?.({ version: 1, endpoint: address, accessToken: "synthetic" }),
+          cancel: () => {},
+        }),
+        checkClient: async () => {},
+        fetch: async (url, init) => {
+          const request = { body: JSON.parse(String(init?.body)), remoteAddress: "127.0.0.1" };
+          const response = url.endsWith("/start") ? sessions.handleStart(request) : await sessions.handleClaim(request);
+          return new Response(JSON.stringify(response.body), { status: response.status });
+        },
+        enroll: async () => { writes++; },
+      });
+      try {
+        await join.authorize(1, "attempt", endpoint);
+        await expect(join.join(1, "attempt", session.code)).rejects.toThrow(/another gateway/);
+        expect(sessions.getSnapshot().session?.state).toBe("claimed");
+        expect(writes).toBe(0);
+      } finally {
+        join.cancel(1, "attempt");
+        sessions.dispose();
+      }
+    }
+  });
+
   it("allows authenticated Cloudflare Access short-code pairing only with cryptographically verified JWT, loopback ingress, and gateway verifier", async () => {
     const gatewayStore = createMemoryFederationStore();
     const gatewayIdentity = generateFederationIdentityKeyPair();
@@ -1421,6 +1471,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
 
     let cloudflareEnabled = true;
     let cfVerifierActive = true;
+    const incoming = Promise.withResolvers<{ peerId: string; sessionId: string; via?: string }>();
     const server = new FederationGatewayWebSocketServer({
       store: gatewayStore,
       gatewayInstanceId,
@@ -1429,6 +1480,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       noiseStatic: gatewayNoise,
       host: "127.0.0.1",
       port: 0,
+      onConnection: connection => incoming.resolve(connection),
       cloudflareEnabled: () => cloudflareEnabled,
       verifyCloudflareAccessAssertion: async ({ token }) =>
         cfVerifierActive
@@ -1511,6 +1563,67 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     });
     expect(handshake.ok).toBe(true);
     expect(pairingSessions.getSnapshot().session?.claimedBy?.remoteAddress).toBe("203.0.113.42");
+
+    // A clean Connect client must establish a real session with the same
+    // incoming peer. The synthetic edge terminates HTTPS/WSS at loopback.
+    const endpoint = "wss://gateway.example.com";
+    const enrollment = createFederationEnrollmentInvite({
+      store: gatewayStore, token: randomBytes(24).toString("base64url"), gatewayInstanceId,
+      generatedAt: Date.now(), expiresAt: Date.now() + 300_000,
+      permissionRole: "contained", role: "client", endpoint,
+    });
+    const session = pairingSessions.start({
+      invite: { ...invite, token: enrollment.token }, connectEndpoint: endpoint,
+      permissionRole: "contained", enrollmentId: enrollment.id,
+    }).session;
+    const peerInstanceId = "pwr_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" as FederationInstanceId;
+    const identity = generateFederationIdentityKeyPair();
+    let installed = false;
+    const join = new ConnectComputerJoin({
+      access: () => ({
+        signIn: async (address, options) => options?.stage?.({ version: 1, endpoint: address, accessToken: "synthetic" }),
+        cancel: () => {},
+      }),
+      checkClient: async () => {},
+      fetch: (url, init) => {
+        expect(url).toMatch(/^https:\/\/gateway\.example\.com\/pwragent-federation\/pair\/(start|claim)$/);
+        expect(init?.redirect).toBe("manual");
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer synthetic");
+        return cfFetch(`http://127.0.0.1:${started.port}${new URL(url).pathname}`, init);
+      },
+      enroll: async (grant, encoded) => {
+        const claimed = decodeFederationInvite(encoded);
+        expect(claimed.gatewayEndpoints).toEqual([endpoint]);
+        expect(claimed.gatewayUrl).toBe(grant.endpoint);
+        const client = await connectFederationClient({
+          url: started.url, mode: "enroll",
+          headers: { "cf-ray": "synthetic", "cf-connecting-ip": "203.0.113.42", "cf-access-jwt-assertion": validJwt },
+          gatewayInstanceId: claimed.gatewayInstanceId, gatewayPublicKeyPem: claimed.gatewayPublicKeyPem,
+          gatewayNoisePublicKey: Buffer.from(claimed.gatewayNoisePublicKey, "base64"),
+          peerInstanceId, label: "Clean desktop", privateKeyPem: identity.privateKeyPem, publicKeyPem: identity.publicKeyPem,
+          noiseStatic: generateNoiseStaticKeyPair(), role: "client", capabilities: ["thread_navigation"], inviteToken: claimed.token,
+        });
+        closers.push(async () => { client.close(); });
+        expect(await incoming.promise).toMatchObject({ peerId: peerInstanceId, sessionId: client.sessionId, via: "cloudflare-tunnel" });
+        installed = true;
+      },
+    });
+    await join.authorize(1, "first", endpoint);
+    await expect(join.join(2, "first", session.code)).rejects.toThrow(/expired/);
+    join.cancel(1, "first");
+    await expect(join.join(1, "first", session.code)).rejects.toThrow(/expired/);
+    await join.authorize(1, "retry", endpoint);
+    const wrong = (session.code.startsWith("A") ? "B" : "A") + session.code.slice(1);
+    await expect(join.join(1, "retry", wrong)).rejects.toThrow(/didn’t match/);
+    expect(installed).toBe(false);
+    await expect(join.join(1, "retry", session.formattedCode)).resolves.toBe(endpoint);
+    expect(installed).toBe(true);
+    expect(pairingSessions.getSnapshot().session?.enrolledPeer).toMatchObject({
+      peerId: peerInstanceId, label: "Clean desktop", permissionRole: "contained",
+    });
+    await join.authorize(1, "replay", endpoint);
+    await expect(join.join(1, "replay", session.code)).rejects.toThrow(/closed/);
+    join.cancel(1, "replay");
   });
 
   it("classifies only HTTPS Cloudflare Access challenges as auth-required (not generic 401/403) and never attaches auth headers to http:// URLs", async () => {

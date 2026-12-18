@@ -70,9 +70,11 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     const routes = new Map<string, string>();
     const revoked = new Set<string>();
     const grants = new Map<string, FederationCapability[]>();
+    const manage = new Set<string>();
+    const allowThreadManage = vi.fn((peer: string) => manage.has(peer));
     const app = bindApplication(policy, carrier, {
       originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
-      full: () => true, capabilities: id => grants.get(id) ?? capabilities,
+      allowThreadManage, full: () => true, capabilities: id => grants.get(id) ?? capabilities,
       routing: {
         local, next: id => routes.get(id), revoked: id => revoked.has(id),
         source: (id, via) => routes.get(id) === via ? grants.get(id) ?? capabilities : undefined,
@@ -84,7 +86,7 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
       ...(local === "owner" && { historySearch, domain }),
     });
     onTestFinished(() => app.dispose());
-    return { app, carrier, policy, routes, revoked, grants, identity: identity(local) };
+    return { app, carrier, policy, routes, revoked, grants, manage, allowThreadManage, identity: identity(local) };
   }
   type Node = ReturnType<typeof node>;
   async function link(left: Node, right: Node) {
@@ -141,6 +143,29 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
   return { app: viewer.app, viewer, unrelated, owner, gateway, inbound: last.server, last, first, capture, historySearch, methods, turnActive, turnQueue,
     bytes: () => bytes, turns };
 }
+
+it("requires both current routed grants when reading a reviewed start receipt", async () => {
+  const { app, owner, gateway } = await network(true);
+  const client = app.domain("owner")!;
+  const receipt = { ...lookup, tag: "todo.action", target: { kind: "thread", thread } } as const;
+  gateway!.manage.add("viewer");
+  owner.manage.add("viewer");
+  owner.manage.add("gateway");
+  for (const [peer, allowed] of [["gateway", false], ["gateway", true], ["viewer", false], ["viewer", true]] as const) {
+    if (allowed) owner.manage.add(peer);
+    else owner.manage.delete(peer);
+    const result = await client.receipt(receipt, 3000, signal);
+    expect(result).toMatchObject({ ok: false, error: { code: allowed ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_SCOPE_DENIED } });
+  }
+});
+
+it("skips the Daybreak policy lookup on unrelated reads", async () => {
+  const { app, owner } = await network(false);
+  const client = app.domain("owner")!;
+  owner.allowThreadManage.mockClear();
+  expect(await client.read(active, 3000, signal)).toMatchObject({ ok: true });
+  expect(owner.allowThreadManage).not.toHaveBeenCalled();
+});
 
 it.each([false, true])("negotiates only native history, search and domain operations (routed %s)", async routed => {
   const net = await network(routed);

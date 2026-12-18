@@ -1,3 +1,11 @@
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { reviewedTodoOwner, dispatchReviewedTodoStart } from "../federation/pwf3-todo-start";
+import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
+import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import type { ThreadTodo, RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
@@ -5,7 +13,7 @@ import { body, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { commandHash, type CommandReceiptStore, type StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { commands, PeerRole, queries, type Dispatch, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
+import { commands, dispatchHashInput, PeerRole, queries, type Dispatch, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import {
   commandHandlers, DomainDispatcher, queryHandlers, type OwnerCommands, type OwnerQueries,
 } from "../app-server/pwf3-domain-dispatch";
@@ -39,7 +47,7 @@ async function connect(from: string, server: DomainServer, scopes = 8191n, dual 
   const a = identity(from);
   const b = identity(server.local);
   const ready = Promise.withResolvers<void>();
-  const options = { features: 0x1a8n, profiles: new Map([[1, 1], [2, 2]]), scopes, now: Date.now };
+  const options = { features: 0x1a8n, profiles: new Map([[1, 1], [2, 2], [3, 1]]), scopes, now: Date.now };
   const methods: string[] = [];
   const paths: unknown[] = [];
   const keys: unknown[] = [];
@@ -120,7 +128,7 @@ function host() {
       }
     },
   };
-  return { server, turnActive, turnQueue, policy };
+  return { server, turnActive, turnQueue, policy, store };
 }
 
 it.each(["direct", "dual", "gateway"])("uses only native Lane 2 and preserves owner identity (%s)", async mode => {
@@ -259,4 +267,150 @@ it("withholds a routed receipt if origin policy narrows before the reply", async
     return result;
   };
   expect(await first.rpc.receipt(lookup, 3000, signal, hop)).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+});
+
+it("carries the reviewed Daybreak choice over native dispatch and replays the same started thread", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const tmp = createTempStateDb("reviewed-start");
+  const db = StateDb.open(tmp.dbPath);
+  onTestFinished(() => { db.close(); removeTempStateDbDir(tmp.tempDir); vi.unstubAllEnvs(); });
+  const card: ThreadTodo = { id: "c", threadId: "t", backend: "claude", title: "Run", kind: "handoff",
+    status: "open", action: { type: "start_thread", prompt: "Go" }, createdAt: 1, updatedAt: 2 };
+  const startedThread = { backend: "codex" as const, threadId: "child", instanceId: "destination" };
+  const run = vi.fn(async (_request: RunThreadTodoActionRequest) => ({ todo: {
+    ...card, updatedAt: 3, status: "done" as const, startedThread, result: "Started thread",
+  } }));
+  const server: DomainServer = { local: "owner",
+    owner: reviewedTodoOwner("owner", () => createPwf3ReceiptStore(db), () => card, run),
+    authenticate: () => ({ authenticatedOrigin: "viewer", grants: 8n, role: PeerRole.client }),
+  };
+  const link = await connect("viewer", server, 8n);
+  const { rpc, methods } = link;
+  const request: RunThreadTodoActionRequest = {
+    id: card.id, reviewedCard: card, cyberAccessProgram: "daybreakRed", seenPrompt: "Go", seenExecutionMode: "inherit",
+    modelSettings: { backend: "codex", model: "sol", reasoningEffort: "high" }, startOnInstanceId: "destination",
+  };
+  const dispatch = vi.spyOn(rpc, "dispatch");
+  const client = { dispatch: rpc.dispatch.bind(rpc), receipt: rpc.receipt.bind(rpc) };
+  link.dropNext();
+  const { result, writes } = await measureSqliteWrites(() => dispatchReviewedTodoStart("owner", client, request));
+  expect(result).toMatchObject({ status: "done", startedThread });
+  expect(await dispatchReviewedTodoStart("owner", client, request)).toEqual(result);
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    modelSettings: request.modelSettings, cyberAccessProgram: "daybreakRed", startOnInstanceId: "destination",
+  }));
+  expect(methods).toEqual(["command.dispatch", "command.receipt", "command.dispatch"]);
+  const command = dispatch.mock.calls[0]![0];
+  const revision = Buffer.alloc(16);
+  revision[15] = 2;
+  const start = tuple("sol", "daybreakRed", createHash("sha256").update("Go").digest(), "inherit", undefined, "destination", "high");
+  const hashInput = tuple("todo.action", "owner", undefined, undefined, undefined,
+    tuple("thread", tuple("t", "claude")), tuple("c", revision, "start_thread", start));
+  expect(encodeCbor(dispatchHashInput(command))).toEqual(encodeCbor(hashInput));
+  const stale = { ...request, reviewedCard: { ...card, updatedAt: 1 } };
+  await expect(dispatchReviewedTodoStart("owner", client, stale)).rejects.toThrow("declined");
+  expect(run).toHaveBeenCalledTimes(1);
+  const denied = await connect("viewer", server, 1n);
+  await expect(dispatchReviewedTodoStart("owner", denied.rpc, request)).rejects.toThrow("has not granted");
+  expect(denied.methods).toEqual([]);
+  expectSqliteWriteBudget({ scenario: "native-reviewed-daybreak-start", writes,
+    note: "Durable acceptance, dispatch and terminal receipt for one reviewed to-do start." });
+});
+
+function reviewedStart(run: Parameters<typeof reviewedTodoOwner>[3], prompt = "Start") {
+  const card: ThreadTodo = { id: "card", threadId: "parent", backend: "codex", title: "Start",
+    kind: "handoff", status: "open", action: { type: "start_thread", prompt }, createdAt: 1, updatedAt: 2 };
+  const { store } = host();
+  const request: RunThreadTodoActionRequest = { id: card.id, reviewedCard: card, seenPrompt: prompt,
+    seenExecutionMode: "inherit", modelSettings: { backend: "codex", model: "sol" }, cyberAccessProgram: "daybreakBlue" };
+  const link = connect("viewer", { local: "owner", owner: reviewedTodoOwner("owner", () => store, () => card, run),
+    authenticate: () => ({ authenticatedOrigin: "viewer", grants: 8n, role: PeerRole.client }) }, 8n);
+  return { card, request, link };
+}
+
+it("sends a full-length multibyte prompt only after matching the owner's copy", async () => {
+  const prompt = "界".repeat(20000);
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>(async () => ({ todo: {
+    ...fixture.card, status: "done", startedThread: { backend: "codex", threadId: "child" },
+  } }));
+  const fixture = reviewedStart(run, prompt);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, { ...fixture.request, seenPrompt: "改" + prompt.slice(1) }))
+    .rejects.toThrow("proposal changed");
+  expect(run).not.toHaveBeenCalled();
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).resolves.toHaveProperty("startedThread.threadId", "child");
+  expect(run.mock.calls[0]?.[0].seenPrompt).toBe(prompt);
+});
+
+it("returns the owner failure and accepts a corrected pre-launch choice on the same revision", async () => {
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>()
+    .mockRejectedValueOnce(new ThreadTodoError("invalid_arguments", "Choose a top-level thread."))
+    .mockImplementationOnce(async () => ({ todo: { ...fixture.card, error: "Project miami is unavailable." } }));
+  const fixture = reviewedStart(run);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).rejects.toThrow("Choose a top-level thread.");
+  const corrected = { ...fixture.request, placement: "top_level" as const };
+  await expect(dispatchReviewedTodoStart("owner", rpc, corrected)).rejects.toThrow("Project miami is unavailable.");
+  await expect(dispatchReviewedTodoStart("owner", rpc, corrected)).rejects.toThrow("Project miami is unavailable.");
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+it("shows a failed runner's reason at the viewer", async () => {
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>(async () => ({
+    todo: { ...fixture.card, error: "Environment nightly is unavailable." },
+  }));
+  const fixture = reviewedStart(run);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).rejects.toThrow("Environment nightly is unavailable.");
+});
+
+it("refuses a changed selection when the original launch is uncertain", async () => {
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>().mockRejectedValue(new Error("Lost owner result"));
+  const fixture = reviewedStart(run);
+  const { rpc } = await fixture.link;
+  await expect(dispatchReviewedTodoStart("owner", rpc, fixture.request)).rejects.toThrow("unconfirmed");
+  await expect(dispatchReviewedTodoStart("owner", rpc, { ...fixture.request, placement: "top_level" }))
+    .rejects.toThrow("Another selection");
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("follows a still-dispatching receipt after a deadline and returns one started thread", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const run = vi.fn<Parameters<typeof reviewedTodoOwner>[3]>(async () => {
+    entered.resolve();
+    await finish.promise;
+    return { todo: { ...fixture.card, status: "done", startedThread: { backend: "codex", threadId: "child" } } };
+  });
+  const fixture = reviewedStart(run);
+  const { rpc, methods } = await fixture.link;
+  const client: Pick<DomainCommandRpc, "dispatch" | "receipt"> = {
+    async dispatch(...args) {
+      void rpc.dispatch(...args);
+      await entered.promise;
+      return { ok: false, error: { code: E.ERR_DEADLINE_EXCEEDED, retryable: true } };
+    },
+    async receipt(...args) {
+      const result = await rpc.receipt(...args);
+      finish.resolve();
+      return result;
+    },
+  };
+  expect(await dispatchReviewedTodoStart("owner", client, fixture.request)).toHaveProperty("startedThread.threadId", "child");
+  expect(methods).toEqual(["command.dispatch", "command.receipt", "command.receipt"]);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("stops following a pending receipt when the viewer cancels", async () => {
+  const controller = new AbortController();
+  const fixture = reviewedStart(vi.fn());
+  await fixture.link;
+  const receipt = vi.fn(async () => {
+    controller.abort();
+    return { ok: false, error: { code: E.ERR_PEER_OFFLINE, retryable: true } } as const;
+  });
+  const dispatch = vi.fn(async () => ({ ok: false, error: { code: E.ERR_DEADLINE_EXCEEDED, retryable: true } } as const));
+  await expect(dispatchReviewedTodoStart("owner", { dispatch, receipt }, fixture.request, controller.signal)).rejects.toThrow();
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(receipt).toHaveBeenCalledOnce();
 });

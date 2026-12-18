@@ -3,6 +3,7 @@ import type { IncomingMessage } from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import { CloudflareOriginProbes } from "@pwragent/federation/cloudflare-origin-probes";
 import {
+  decodeFederationInvite,
   encodeFederationInvite,
   type FederationInvitePayload,
 } from "@pwragent/federation/federation-enrollment";
@@ -571,6 +572,27 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
     expect(service.readPairing().session?.permissionRole).toBe("contained");
     expect(revoked).toContain("enroll-race-2");
     expect(revoked).toContain("enroll-race-3");
+
+    // Connect may not silently replace the ad hoc session, change its
+    // listener, or include its advertised LAN endpoints in a new code.
+    const connectEndpoint = "wss://studio.example.test";
+    await expect(service.startPairing({ connectEndpoint })).rejects.toThrow(/current pairing/);
+    expect(service.readPairing().session?.id).toBe(activeAfterRestart.session.id);
+    await service.cancelPairing();
+    const opening = service.startPairing({ connectEndpoint, permissionRole: "full" });
+    pendingMints[4]!.resolve({
+      invite: encodeFederationInvite(makeInvitePayload()),
+      expiresAt: Date.now() + 300_000,
+      enrollmentId: pendingMints[4]!.enrollmentId,
+    });
+    const connect = await opening;
+    expect(connect.session).toMatchObject({ connectEndpoint, permissionRole: "contained" });
+    expect(decodeFederationInvite(connect.fullInvite)).toMatchObject({
+      gatewayUrl: connectEndpoint, gatewayEndpoints: [connectEndpoint],
+    });
+    await expect(service.updatePairing({ permissionRole: "full" })).rejects.toThrow(/contained/);
+    await service.cancelPairing();
+    expect(revoked).toContain(pendingMints[4]!.enrollmentId);
     service.sessions.dispose();
   });
 

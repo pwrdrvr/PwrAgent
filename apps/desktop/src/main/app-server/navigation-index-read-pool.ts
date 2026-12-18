@@ -94,7 +94,10 @@ class HandOff extends Error {}
  * way never hands them on, so a reader waits for at most two scans.
  */
 export class NavigationIndexReadPool {
-  private readonly slots = new Map<string, Slot>();
+  // A projection passes its scan signal to every nested read. Keep those reads
+  // in the same owner generation even when a queued loader starts after reset.
+  private readonly scanSlots = new WeakMap<AbortSignal, Map<string, Slot>>();
+  private slots = new Map<string, Slot>();
   private readonly physical = new Set<Pending>();
   private readers = 0;
   private readonly retained = new Map<string, { index: NavigationQueryIndex; backing: Charge; threads?: ThreadCharge; completedAt: number; expires: number;
@@ -197,14 +200,22 @@ export class NavigationIndexReadPool {
     return { entries: this.retained.size, bytes };
   }
 
-  /** A change landed: the running scan stops admitting readers. */
-  invalidate(key: string): void {
-    const current = this.slots.get(key)?.current;
-    if (current) current.stale = true;
-    this.stopServing(key);
+  /** Detach outgoing scans without rejecting their readers or retaining late results. */
+  reset(): void {
+    this.slots = new Map();
+    for (const key of this.retained.keys()) this.evict(key);
   }
 
-  private start(key: string, slot: Slot, owned: Pending): void {
+  /** A change landed: the running scan stops admitting readers. */
+  invalidate(key: string, signal?: AbortSignal): void {
+    const slots = (signal && this.scanSlots.get(signal)) ?? this.slots;
+    const current = slots.get(key)?.current;
+    if (current) current.stale = true;
+    if (slots === this.slots) this.stopServing(key);
+  }
+
+  private start(slots: Map<string, Slot>, key: string, slot: Slot, owned: Pending): void {
+    this.scanSlots.set(owned.controller.signal, slots);
     owned.started = true;
     slot.current = owned;
     if (!owned.projection) this.physical.add(owned);
@@ -219,11 +230,13 @@ export class NavigationIndexReadPool {
     };
     const stage = owned.projection ? "viewer-index" : "index";
     const previous = () => {
+      if (slots !== this.slots) return;
       const entry = this.retained.get(key);
       if (entry && entry.discardAt > Date.now()) return entry.index;
     };
     // A derived snapshot cannot serve past the lease of the backing it read.
     const limitReuseTo = (dependencyKey: string, index: NavigationQueryIndex) => {
+      if (slots !== this.slots) return;
       const entry = this.retained.get(dependencyKey);
       owned.reuseUntil = Math.min(owned.reuseUntil ?? Infinity, entry?.index === index ? entry.expires : 0);
     };
@@ -231,7 +244,7 @@ export class NavigationIndexReadPool {
     listingDiagnostics.remember(owned.promise, traced);
     traced.then((index) => {
       try {
-        if (!owned.stale) this.retain(key, index, owned);
+        if (slots === this.slots && !owned.stale) this.retain(key, index, owned);
         settle.resolve(index);
       } catch (error) {
         settle.reject(error);
@@ -257,8 +270,8 @@ export class NavigationIndexReadPool {
       if (slot.current === owned) slot.current = undefined;
       const next = slot.next;
       slot.next = undefined;
-      if (next) this.start(key, slot, next);
-      else if (!slot.current && this.slots.get(key) === slot) this.slots.delete(key);
+      if (next) this.start(slots, key, slot, next);
+      else if (!slot.current && slots.get(key) === slot) slots.delete(key);
     });
   }
 
@@ -288,7 +301,8 @@ export class NavigationIndexReadPool {
     signal?.throwIfAborted();
     const projection = kind === "projection";
     const stage = projection ? "viewer-index" : "index";
-    const retained = this.retained.get(key);
+    const slots = (signal && this.scanSlots.get(signal)) ?? this.slots;
+    const retained = slots === this.slots ? this.retained.get(key) : undefined;
     const now = Date.now();
     if (retained && retained.owner.version === version && retained.expires > now) {
       if (retained.completedAt + retentionMs > now) {
@@ -300,7 +314,7 @@ export class NavigationIndexReadPool {
       this.stopServing(key);
     }
     if (this.readers >= 256) return Promise.reject(new Error("Navigation index consumer admission is full."));
-    let slot = this.slots.get(key);
+    let slot = slots.get(key);
     let owned: Pending;
     const current = slot?.current;
     if (slot && current && !current.stale && current.version === version) {
@@ -317,9 +331,9 @@ export class NavigationIndexReadPool {
     } else {
       if (!projection && this.physical.size >= 8) return Promise.reject(new Error("Navigation index source admission is full."));
       slot = {};
-      this.slots.set(key, slot);
+      slots.set(key, slot);
       owned = this.create(load, version, projection, retentionMs);
-      this.start(key, slot, owned);
+      this.start(slots, key, slot, owned);
     }
     owned.retentionMs = Math.max(owned.retentionMs, retentionMs);
     const ownedSlot = slot;
