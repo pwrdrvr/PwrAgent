@@ -182,10 +182,10 @@ beforeAll(() => {
 
 // jsdom shares an interval between focus fixup and animation frames. Restoring
 // real timers can discard that interval and strand every subsequent focus
-// request. Mock only the timeouts we advance, or just use vi.setSystemTime
-// when the test needs a fixed date.
+// request. Advance Date.now() with the timeouts for elapsed-time checks.
+// For a fixed date alone, use vi.setSystemTime.
 function mockTimeouts(): void {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
 }
 
 /**
