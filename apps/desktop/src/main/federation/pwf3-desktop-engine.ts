@@ -18,6 +18,7 @@ import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
 import { FederationRemoteBackendClient } from "./federation-backend-bridge";
+import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
@@ -167,8 +168,26 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // it by the receipt store's caller-specific key, never requestId alone.
   const commands = new Map<string, { session: Session; feed: Feed; changed(): void }>();
   function observe(store: CommandReceiptStore): CommandReceiptStore {
+    // Drain each commit before the next queue event can advance the
+    // durable cursor. Publishing from write() exposes uncommitted data,
+    // while a microtask can skip an entire intermediate receipt.
+    let pending: Set<string> | undefined;
     return {
-      transaction: run => store.transaction(run),
+      transaction(run) {
+        if (pending) return store.transaction(run);
+        const changed = new Set<string>();
+        pending = changed;
+        let result;
+        try { result = store.transaction(run); }
+        finally { pending = undefined; }
+        for (const id of changed) {
+          const watch = commands.get(id);
+          if (!watch) continue;
+          try { watch.changed(); }
+          catch { watch.feed.close(); }
+        }
+        return result;
+      },
       read: key => store.read(key),
       readLegacy: (...args) => store.readLegacy(...args),
       writeLegacy: (...args) => store.writeLegacy(...args),
@@ -177,14 +196,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       pruneExpired: now => store.pruneExpired(now),
       write(id, record) {
         store.write(id, record);
-        // The enclosing SQLite transaction is synchronous. Re-read only
-        // committed progress and re-check authorization before publishing.
-        const watch = commands.get(id);
-        if (watch) queueMicrotask(() => {
-          if (commands.get(id) !== watch) return;
-          try { watch.changed(); }
-          catch { watch.feed.close(); }
-        });
+        if (commands.has(id)) pending?.add(id);
       },
     };
   }
@@ -286,7 +298,30 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     }
   });
   const publisher = createDesktopEventPublisher({
-    owner, registry, server: app.subscriptions,
+    owner, registry,
+    server: {
+      register(viewer, target, source) {
+        const unregister = app.subscriptions.register(viewer, target, source);
+        // Publication can independently detach on grant loss or a cursor
+        // gap. Retire the cached handle before resetting followers, so
+        // even a synchronous resubscribe gets a new producer.
+        const scope = target.scope;
+        return reason => {
+          if (scope && typeof scope === "object") {
+            if (target.topic === "thread" && "backend" in scope && typeof scope.backend === "string"
+              && "threadId" in scope && typeof scope.threadId === "string") {
+              feeds.get(viewer)?.delete(key(scope.backend, scope.threadId));
+            }
+            if (target.topic === "command" && "requestId" in scope && typeof scope.requestId === "string") {
+              const namespace = "callerScope" in scope && typeof scope.callerScope === "string" ? scope.callerScope : undefined;
+              const id = JSON.stringify([owner, durableFederationCallerScope(viewer, namespace), scope.requestId]);
+              commands.get(id)?.feed.close();
+            }
+          }
+          unregister(reason);
+        };
+      },
+    },
     authorized(viewer, target) {
       const caps = capabilities(viewer);
       switch (target.topic) {
@@ -294,19 +329,44 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "collection": return caps.includes("thread_navigation");
         case "research": return caps.includes("thread_research");
         case "command": return target.scope.owner === owner && caps.length > 0;
+        case "operator":
+        case "notifications":
+        case "factory":
+        case "checkout":
         case "terminal": return false;
       }
     },
   });
+  // Different desktop windows obtain different backend objects. Coalesce
+  // only outstanding reads on this engine and authenticated route.
+  const pending = new Map<string, { link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
     ...app, publisher,
+    refreshNative() {
+      pending.clear();
+      app.refreshNative();
+    },
     client(peer: string) {
       // Test transport identity before authorization. A denied native call
       // must never become an envelope request on the same route.
       if (!app.navigation(peer) && !app.reader(peer)) return;
-      return desktopClient(app, peer);
+      return desktopClient(app, peer, async (request, load) => {
+        const link = ingress(peer);
+        if (!link || link.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+        const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
+        const prior = pending.get(id);
+        if (prior?.link === link) return prior.read;
+        if (pending.size >= 32) return load();
+        const entry = { link, read: load() };
+        pending.set(id, entry);
+        try { return await entry.read; }
+        finally {
+          if (pending.get(id) === entry) pending.delete(id);
+        }
+      });
     },
     dispose() {
+      pending.clear();
       unsubscribe();
       for (const watch of commands.values()) watch.feed.close();
       publisher.dispose();
@@ -318,14 +378,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
 }
 
-function desktopClient(app: Application, peer: string) {
+type ThreadRead = ReturnType<Backend["readThread"]>;
+type ShareRead = (request: Input<"readThread">, load: () => ThreadRead) => ThreadRead;
+
+function desktopClient(app: Application, peer: string, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, domain, history, navigation, transfers, subscriptions: app.subscriptions,
+    peer, domain, history, navigation, transfers, shareRead, subscriptions: app.subscriptions,
     subscribeCommand(scope: Lookup, changed: (receipt: Receipt) => void, failed: (error: unknown) => void) {
       if (scope.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       return app.subscriptions.create<Receipt, Receipt>({
@@ -639,6 +702,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
     const client = this.native();
     if (!client) return super.readThread(request);
+    return client.shareRead(request, () => this.readNativeThread(client, request));
+  }
+
+  private async readNativeThread(client: Client, request: Input<"readThread">): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const signal = AbortSignal.timeout(30000);
