@@ -304,6 +304,8 @@ export type DesktopDomainOptions = Policy & {
   tcp?: {
     services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove">;
     threads(viewer: string): Iterable<ThreadKey>;
+    // Point lookup against the same live visibility index as threads().
+    hasThread(viewer: string, thread: ThreadKey): boolean;
   };
   pty?: {
     service: Pick<FederationPtyService, "resize" | "close">;
@@ -649,7 +651,9 @@ function bindProjects(projects: NonNullable<DesktopDomainOptions["projects"]>, r
 
 function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<OwnerQueries>, writes: Partial<OwnerCommands>) {
   const { services } = tcp;
-  const leases = new Map<string, { viewer: string; serviceId: string; port: number; expiresAtMs: bigint }>();
+  const leases = new Map<string, {
+    viewer: string; thread: ReturnType<typeof local>; serviceId: string; port: number; expiresAtMs: bigint;
+  }>();
   async function* visible(viewer: string, signal?: AbortSignal) {
     for (const key of tcp.threads(viewer)) {
       signal?.throwIfAborted();
@@ -657,10 +661,12 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
       for (const service of await services.list(thread)) yield { thread, service };
     }
   }
-  function owns(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1]) {
+  function ownedLease(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1], cleanup = false) {
     const lease = leases.get(input.lease);
-    return lease && lease.viewer === viewer && serviceId === input.serviceId && serviceId === lease.serviceId
-      && lease.port === input.port && input.expiresAtMs === lease.expiresAtMs && lease.expiresAtMs > BigInt(Date.now());
+    if (!lease || lease.viewer !== viewer || serviceId !== input.serviceId || serviceId !== lease.serviceId
+      || lease.port !== input.port || input.expiresAtMs !== lease.expiresAtMs || lease.expiresAtMs <= BigInt(Date.now())) return;
+    // A viewer that lost access can still close its streams and release the lease.
+    if (cleanup || tcp.hasThread(viewer, lease.thread)) return lease;
   }
   reads.tcpServices = async (selector, context) => {
     const items = [];
@@ -674,39 +680,45 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
-      if (requestedExpiry <= now) return failed;
+      if (requestedExpiry <= now || !tcp.hasThread(viewer, thread)) return failed;
       const { leaseId } = await services.lease(viewer, thread, serviceId);
       const expiresAtMs = now + BigInt(SERVICE_LEASE_MS);
-      leases.set(leaseId, { viewer, serviceId, port, expiresAtMs });
+      if (!tcp.hasThread(viewer, thread) || expiresAtMs <= BigInt(Date.now())) {
+        services.release(viewer, leaseId);
+        return failed;
+      }
+      leases.set(leaseId, { viewer, thread, serviceId, port, expiresAtMs });
       return { ...completed, result: { serviceId, lease: leaseId, port, expiresAtMs } };
     }
     return failed;
   };
   writes.tcpRenew = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
-    if (!owns(viewer, serviceId, input)) return failed;
+    const lease = ownedLease(viewer, serviceId, input);
+    if (!lease) return failed;
     services.renew(viewer, input.lease);
     const expiresAtMs = BigInt(Date.now() + SERVICE_LEASE_MS);
-    leases.set(input.lease, { viewer, serviceId, port: input.port, expiresAtMs });
+    leases.set(input.lease, { ...lease, expiresAtMs });
     return { ...completed, result: { ...input, expiresAtMs } };
   };
   writes.tcpRelease = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
-    if (!owns(viewer, serviceId, input)) return failed;
+    if (!ownedLease(viewer, serviceId, input, true)) return failed;
     services.release(viewer, input.lease);
     leases.delete(input.lease);
     return completed;
   };
   writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
-    for await (const { thread, service } of visible(viewer)) {
-      if (service.serviceId !== serviceId || service.port !== input.port) continue;
-      // Discovery can yield to release, renewal or expiry. Keep the last
-      // ownership check and the synchronous removal in one turn.
-      if (!owns(viewer, serviceId, input)) return failed;
-      services.remove(thread, serviceId);
-      return completed;
-    }
-    return failed;
+    const lease = ownedLease(viewer, serviceId, input);
+    if (!lease) return failed;
+    const current = await services.list(lease.thread);
+    if (!current.some(service => service.serviceId === serviceId && service.port === input.port)) return failed;
+    // A release, renewal or visibility change can race the authoritative lookup.
+    if (ownedLease(viewer, serviceId, input) !== lease) return failed;
+    services.remove(lease.thread, serviceId);
+    // FederationServices removes this service for all viewers in the same turn.
+    for (const [id, entry] of leases) if (entry.serviceId === serviceId) leases.delete(id);
+    return completed;
   };
-  return owns;
+  return ownedLease;
 }
 
 function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<OwnerCommands>) {
@@ -890,7 +902,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         }
         if (command.tag === "tcp.open" || command.tag === "tcp.close" || command.tag === "tcp.remove") {
           const { serviceId } = command.target;
-          if (!ownsLease?.(context.authenticatedOrigin, serviceId, { serviceId, ...command.typedInput })) {
+          if (!ownsLease?.(context.authenticatedOrigin, serviceId, { serviceId, ...command.typedInput }, command.tag === "tcp.close")) {
             return Promise.resolve(failed);
           }
         }

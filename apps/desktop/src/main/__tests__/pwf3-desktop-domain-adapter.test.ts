@@ -11,6 +11,7 @@ import { commands, queries, PeerRole, type Dispatch, type DomainRead } from "@pw
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { FederationServices } from "../federation/federation-services";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 import { createDesktopDomainAdapter, createDesktopDomainDispatcher, type DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
@@ -371,7 +372,7 @@ it("rejects use of a different caller's TCP lease before invoking the stream ser
   const tcpOpen = vi.fn(async (_target, input) => ({ state: "completed", outcome: "completed", result: input } as const));
   const owner = profile()({
     tcp: {
-      threads: () => [target],
+      threads: () => [target], hasThread: () => true,
       services: {
         list: async () => [{ serviceId: "s", port: 8080 }], lease: async () => ({ leaseId: "lease" }),
       } as unknown as NonNullable<DesktopDomainOptions["tcp"]>["services"],
@@ -456,7 +457,7 @@ it("rejects a TCP removal if the viewer released its lease during discovery", as
   const remove = vi.fn();
   const onList = vi.fn<() => Promise<void>>();
   const deps = { tcp: {
-    threads: () => [target],
+    threads: () => [target], hasThread: () => true,
     services: {
       list: async () => {
         await onList();
@@ -478,4 +479,112 @@ it("rejects a TCP removal if the viewer released its lease during discovery", as
   command.payloadHash = await commandHash(command, encodeCbor);
   expect((await owner.dispatch(command, context)).outcome).toBe("failed");
   expect(remove).not.toHaveBeenCalled();
+});
+
+function tcpOwner(threadCount = 1) {
+  const thread = { ...target, backend: "codex" } as const;
+  const visible = new Set([thread.threadId]);
+  const threadExists = vi.fn(async () => true);
+  const services = new FederationServices({ instanceId: "owner", allowForwarding: () => true, threadExists });
+  onTestFinished(() => services.dispose());
+  const list = vi.spyOn(services, "list");
+  const threads = vi.fn(function* () {
+    for (let i = 1; i < threadCount; i++) yield { ...thread, threadId: String(i) };
+    if (visible.has(thread.threadId)) yield thread;
+  });
+  const tcpOpen = vi.fn(async (_target, input) => ({ state: "completed", outcome: "completed", result: input } as const));
+  const owner = profile()({
+    tcp: { services, threads, hasThread: (_viewer, key) => key.backend === thread.backend && visible.has(key.threadId) },
+    writes: { tcpOpen },
+  });
+  let next = 0;
+  type Lease = Extract<Dispatch, { tag: "tcp.renew" }>["typedInput"];
+  const common = (serviceId: string) => ({
+    owner: "owner", target: { serviceId }, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32), requestId: String(++next),
+  });
+  async function dispatch(command: Dispatch, viewer: string) {
+    command.payloadHash = await commandHash(command, encodeCbor);
+    return owner.dispatch(command, { ...context, authenticatedOrigin: viewer });
+  }
+  function requestLease({ serviceId, port }: { serviceId: string; port: number }, viewer = "viewer") {
+    return dispatch({
+      ...common(serviceId), tag: "tcp.lease", typedInput: { port, requestedExpiry: BigInt(Date.now() + 5000) },
+    }, viewer);
+  }
+  return {
+    list, threads, threadExists, visible, services, tcpOpen,
+    advertise: (port: number) => services.advertise(thread, { name: "dev", protocol: "tcp", port }),
+    requestLease,
+    async lease(service: { serviceId: string; port: number }, viewer = "viewer") {
+      const receipt = await requestLease(service, viewer);
+      if (receipt.tag !== "tcp.lease" || !receipt.result) throw new Error("Missing lease");
+      return receipt.result;
+    },
+    async renew(input: Lease, viewer = "viewer") {
+      const receipt = await dispatch({ ...common(input.serviceId), tag: "tcp.renew", typedInput: input }, viewer);
+      if (receipt.tag !== "tcp.renew" || !receipt.result) throw new Error("Missing renewal");
+      return receipt.result;
+    },
+    remove: (input: Lease, viewer = "viewer") =>
+      dispatch({ ...common(input.serviceId), tag: "tcp.remove", typedInput: input }, viewer),
+    open: ({ serviceId, lease, port, expiresAtMs }: Lease, viewer = "viewer") =>
+      dispatch({ ...common(serviceId), tag: "tcp.open", typedInput: { lease, port, expiresAtMs, streamId: 2 } }, viewer),
+  };
+}
+
+it("retires TCP leases for every viewer of a removed service and keeps other services live", async () => {
+  const owner = tcpOwner();
+  const service = await owner.advertise(8080);
+  const first = await owner.lease(service);
+  const other = await owner.lease(service, "other");
+  const independent = await owner.lease(await owner.advertise(8081));
+  expect((await owner.remove(first)).outcome).toBe("completed");
+  expect(owner.services.leaseHolders(service.serviceId)).toEqual([]);
+  expect([
+    (await owner.open(first)).outcome,
+    (await owner.open(other, "other")).outcome,
+    (await owner.open(independent)).outcome,
+  ]).toEqual(["failed", "failed", "completed"]);
+  expect(owner.tcpOpen).toHaveBeenCalledOnce();
+});
+
+it("removes a renewed TCP lease's service without rediscovering unrelated threads", async () => {
+  const owner = tcpOwner(16);
+  const input = await owner.renew(await owner.lease(await owner.advertise(8080)));
+  owner.list.mockClear();
+  owner.threads.mockClear();
+  expect((await owner.remove(input)).outcome).toBe("completed");
+  expect(owner.list.mock.calls.length).toBeLessThanOrEqual(1);
+  expect(owner.threads).not.toHaveBeenCalled();
+});
+
+it("rejects TCP removal if the viewer loses thread visibility during the owner lookup", async () => {
+  const owner = tcpOwner();
+  const service = await owner.advertise(8080);
+  const input = await owner.lease(service);
+  owner.threadExists.mockImplementationOnce(async () => {
+    owner.visible.clear();
+    return true;
+  });
+  expect((await owner.remove(input)).outcome).toBe("failed");
+  expect(owner.services.leaseHolders(service.serviceId)).toEqual(["viewer"]);
+});
+
+it("releases a TCP lease if visibility changes while the service issues it", async () => {
+  const owner = tcpOwner();
+  const service = await owner.advertise(8080);
+  owner.threadExists.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+    owner.visible.clear();
+    return true;
+  });
+  expect((await owner.requestLease(service)).outcome).toBe("failed");
+  expect(owner.services.leaseHolders(service.serviceId)).toEqual([]);
+});
+
+it("rejects new TCP streams after the viewer loses thread visibility", async () => {
+  const owner = tcpOwner();
+  const input = await owner.lease(await owner.advertise(8080));
+  owner.visible.clear();
+  expect((await owner.open(input)).outcome).toBe("failed");
+  expect(owner.tcpOpen).not.toHaveBeenCalled();
 });
