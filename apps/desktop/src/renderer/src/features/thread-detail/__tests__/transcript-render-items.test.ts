@@ -432,6 +432,28 @@ describe("buildTranscriptRenderItems", () => {
     },
   );
 
+  it.each(["stale turn", "partial", "blank tail"] as const)(
+    "keeps the last readable OpenCode reply when replay has a %s",
+    (shape) => {
+      const turn = completedTurn("turn-1", 233_448);
+      const answer = reply(
+        "answer",
+        "Checks passed.",
+        shape === "stale turn" ? { id: "turn-1", status: "in_progress" } : turn,
+        shape === "partial" ? "partial" : "final",
+      );
+      const entries = [
+        tool("read", turn),
+        answer,
+        tool("late", turn),
+        ...(shape === "blank tail" ? [reply("empty", "  ", turn, "final")] : []),
+      ];
+
+      expect(buildTranscriptRenderItems({ backend: "acp:opencode", entries }))
+        .toContainEqual({ type: "entry", entry: answer });
+    },
+  );
+
   it("folds an ACP turn's mid-turn progress messages even when thoughts carry commentary phase", () => {
     // ACP normalizes thoughts as commentary and every agent_message_chunk as
     // final, so commentary thoughts must not exempt mid-turn progress updates.
