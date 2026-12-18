@@ -1,4 +1,6 @@
+import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
+import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { CommandError, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
@@ -13,6 +15,8 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
+import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
+import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { local, page, revision, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import type { FederationPtyService } from "./federation-pty-service";
 
@@ -47,9 +51,10 @@ type Lifecycle = QueryResult<"admin.update">;
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
+  overlay: Pick<DesktopOwnerStorage, "getThreadOverlayState" | "readThreadToolAccounting">;
   registry: DesktopServices["registry"] & Pick<DesktopBackendRegistry,
-    "analyzeThreadToolHistory" | "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
-    | "readMcpApp" | "callMcpAppTool" | "previewThreadRewind" | "rewindThread" | "undoThreadRewind"
+    "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
+    | "readMcpApp" | "callMcpAppTool" | "previewThreadRewind" | "rewindThread"
     | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
     | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
     | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
@@ -311,6 +316,69 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   return { session: { sessionId, lease, columns: cols, rows, outputSeq }, screen, reset: last !== outputSeq };
 }
 
+function boundedBody(value: string) {
+  const limit = 32768;
+  if (Buffer.byteLength(value) <= limit) return value;
+  let end = 0;
+  let bytes = 0;
+  for (const character of value) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > limit) break;
+    end += character.length;
+  }
+  return value.slice(0, end);
+}
+
+function operatorText({ method, params }: ListOperatorRequestsResponse["serverRequests"][number]["notification"]) {
+  const lines = params.prompt ? [params.prompt] : [];
+  if (method === "item/tool/requestUserInput" && Array.isArray(params.questions)) {
+    for (const question of params.questions) {
+      if (typeof question?.question !== "string") continue;
+      lines.push(question.question);
+      if (!Array.isArray(question.options)) continue;
+      for (const option of question.options) {
+        if (typeof option?.label !== "string") continue;
+        const detail = typeof option.description === "string" && option.description ? " — " + option.description : "";
+        lines.push("- " + option.label + detail);
+      }
+    }
+  }
+  return boundedBody(lines.join("\n") || method);
+}
+
+// A history read must not run an operator-initiated analysis or persist any
+// invocations. Retain only the projected summaries (at most 50 per read).
+function historyReader(d: DesktopPlatformServices): PlatformReads["toolsHistory"] {
+  type Items = QueryResult<"tools.history">["items"];
+  const snapshots = new Map<string, { scope: string; items: Items }>();
+  return async ({ thread, cursor, limit = 200 }, caller) => {
+    const scope = JSON.stringify([caller.authenticatedOrigin, caller.callerNamespace, thread.backend, thread.threadId]);
+    let items: Items;
+    let token: Buffer;
+    let start = 0;
+    if (cursor) {
+      if (cursor.length !== 20) reject(E.ERR_CURSOR_EXPIRED);
+      token = Buffer.from(cursor);
+      start = token.readUInt32BE();
+      const saved = snapshots.get(token.toString("hex", 4));
+      if (!saved || saved.scope !== scope || !start || start >= saved.items.length) reject(E.ERR_CURSOR_EXPIRED);
+      items = saved.items;
+    } else {
+      const accounting = await d.overlay.readThreadToolAccounting(local(thread));
+      items = accounting.summaries.map(row => ({
+        tool: row.toolName, calls: row.invocationCount, tokens: BigInt(row.estimatedOutputTokens),
+      }));
+      if (items.length <= limit) return { items };
+      token = randomBytes(20);
+      if (snapshots.size >= 64) snapshots.delete(snapshots.keys().next().value!);
+      snapshots.set(token.toString("hex", 4), { scope, items });
+    }
+    const end = start + limit;
+    token.writeUInt32BE(end);
+    return { items: items.slice(start, end), ...(end < items.length && { nextCursor: token }) };
+  };
+}
+
 function readsFor(d: DesktopPlatformServices): PlatformReads {
   const { registry, files, usage, git, messaging, host, research, factory, todos } = d;
   return {
@@ -333,14 +401,10 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async outputInspect({ thread, outputId, offset }) {
       const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: "original" });
       if (!result.available) reject(E.ERR_RESOURCE_NOT_FOUND);
-      return { text: result.text, end: result.nextOffset === undefined };
+      const text = boundedBody(result.text);
+      return { text, end: result.nextOffset === undefined && text.length === result.text.length };
     },
-    async toolsHistory(s) {
-      const { accounting } = await registry.analyzeThreadToolHistory(local(s.thread));
-      return page(accounting.summaries.map(row => ({
-        tool: row.toolName, calls: row.invocationCount, tokens: BigInt(row.estimatedOutputTokens),
-      })), s);
-    },
+    toolsHistory: historyReader(d),
     async rewindPreview({ thread, turnId }, c) {
       const t = local(thread);
       const messageId = await d.turns.messageId(t, turnId) ?? reject(E.ERR_RESOURCE_NOT_FOUND);
@@ -426,13 +490,14 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const { questions, serverRequests, errors, unavailableInstances } = await d.operator.requests(thread, s.filter, c);
       if (errors?.length || unavailableInstances?.length) reject(E.ERR_INTERNAL);
       const items = serverRequests.flatMap(({ backend, federationTarget, notification, createdAt }) => {
-        const { threadId, requestId, prompt } = notification.params;
+        const { threadId, requestId } = notification.params;
         return federationTarget || !same(thread, { backend, threadId }) ? []
-          : [{ requestId, thread, text: prompt ?? notification.method, createdAtMs: BigInt(createdAt) }];
+          : [{ requestId, thread, text: operatorText(notification), createdAtMs: BigInt(createdAt) }];
       });
       for (const q of questions) {
         if (q.federationTarget || !same(thread, q)) continue;
-        items.push({ requestId: q.messageId, thread, text: q.questions.map(item => item.title).join("\n"), createdAtMs: BigInt(q.createdAt) });
+        const text = q.questions.flatMap(item => [item.title, ...(item.options ?? [])]).join("\n");
+        items.push({ requestId: q.messageId, thread, text: boundedBody(text), createdAtMs: BigInt(q.createdAt) });
       }
       return page(items, s);
     },
@@ -474,8 +539,17 @@ async function confirm(result: Promise<boolean>) {
   return await result ? completed : failed;
 }
 
+// Different dispatchers can submit commands against the same registry.
+// Queue revisions are checked after the preceding PWF3 edit has settled.
+const queueLocks = new WeakMap<DesktopPlatformServices["registry"], PerKeyAsyncLock>();
+
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
+  function editQueue<T>(thread: ThreadKey, edit: () => Promise<T>) {
+    let lock = queueLocks.get(registry);
+    if (!lock) queueLocks.set(registry, lock = new PerKeyAsyncLock());
+    return lock.run(JSON.stringify([thread.backend, thread.threadId]), edit);
+  }
   function queued(t: ThreadKey, input: Input<"queue.cancel">) {
     const thread = local(t);
     const version = turns.queueRevision(thread, input.queueEntryId);
@@ -512,32 +586,32 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadOrder: (t, i, c, w) => confirm(placement.order({ ...local(t), ...i }, { ...c, ...w })),
     threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
     turnRestart: (t, i, c, w) => confirm(turns.restart({ ...local(t), ...i }, { ...c, ...w })),
-    async queueEdit(t, i, c) {
+    queueEdit: (t, i, c) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       const items = i.resources?.length ? await d.input(c, t, i.input, i.resources) : [{ type: "text" as const, text: i.input }];
       if (!queued(t, i)) return failed;
       registry.updateQueuedTurnInput(i.queueEntryId, items);
       return completed;
-    },
-    async queueCancel(t, i) {
+    }),
+    queueCancel: (t, i) => editQueue(t, async () => {
       return queued(t, i) && registry.cancelQueuedTurnWithDisposition(i.queueEntryId).cancelled ? completed : failed;
-    },
-    async queueRelease(t, i) {
+    }),
+    queueRelease: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       return (await registry.releaseQueuedTurnWithDisposition(i.queueEntryId)).disposition === "started" ? completed : failed;
-    },
-    async queueReorder(t, i) {
+    }),
+    queueReorder: (t, i) => editQueue(t, async () => {
       const rows = queued(t, i);
       if (!rows || i.position >= rows.length) return failed;
       const before = rows.filter(row => row.queueEntryId !== i.queueEntryId)[i.position];
       const { disposition } = await registry.moveQueuedTurn({ queueEntryId: i.queueEntryId, beforeQueueEntryId: before?.queueEntryId });
       return disposition === "moved" || disposition === "unchanged" ? completed : failed;
-    },
-    async queuePause(t, i) {
+    }),
+    queuePause: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       const result = await registry.setQueuedTurnPaused({ queueEntryId: i.queueEntryId, paused: i.paused });
       return result.disposition === "updated" || result.disposition === "unchanged" ? completed : failed;
-    },
+    }),
     turnRecover: (t, i, c, w) => confirm(turns.recover({ ...local(t), ...i }, { ...c, ...w })),
     reviewStart: (t, i, c, w) => confirm(turns.review({ ...local(t), ...i }, { ...c, ...w })),
     reviewPr: (t, i, c, w) => confirm(turns.reviewPr({ ...local(t), ...i }, { ...c, ...w })),
@@ -556,12 +630,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const thread = local(t);
       const messageId = await turns.messageId(thread, toTurnId);
       if (!messageId || turns.latestTurnId(thread) !== expectedTurnId) return failed;
-      await registry.rewindThread({ ...thread, target: { messageId, turnId: toTurnId }, mode: "conversation" });
-      return completed;
-    },
-    async threadUndoRewind(t, { requestId }) {
-      await registry.undoThreadRewind({ ...local(t), rewindId: requestId });
-      return completed;
+      const { rewindId } = await registry.rewindThread({ ...thread, target: { messageId, turnId: toTurnId }, mode: "conversation" });
+      // The UUID identifies this revision of the owner's rewind log. Store
+      // its 16 bytes in the existing durable result, never the prompt text.
+      if (!rewindId) return completed;
+      const bytes = Buffer.from(rewindId.replaceAll("-", ""), "hex");
+      if (bytes.length !== 16) reject(E.ERR_INTERNAL);
+      return { ...completed, result: { revision: bytes } };
     },
     async scheduleUpsert(t, i, c, w) {
       const actionId = await turns.schedule({ ...local(t), ...i }, { ...c, ...w });
@@ -602,7 +677,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     environmentContinue: (t, i, c, w) => confirm(turns.continueEnvironment({ ...local(t), ...i }, { ...c, ...w })),
     environmentAcknowledge: (t, i, c, w) => confirm(turns.acknowledgeEnvironment({ ...local(t), ...i }, { ...c, ...w })),
     async environmentStop(t, i) {
-      await registry.stopCodexEnvironmentAction({ ...local(t), runId: i.actionId, mode: "stop" });
+      const thread = local(t);
+      const overlay = await d.overlay.getThreadOverlayState(thread);
+      const runs = readCodexEnvironmentActionRuns(overlay?.codexEnvironmentRuntime)
+        .filter(run => run.actionId === i.actionId && run.status === "started");
+      // A definition can have concurrent invocations. Never guess which
+      // process to kill when the wire request cannot distinguish them.
+      if (runs.length !== 1) return failed;
+      await registry.stopCodexEnvironmentAction({ ...thread, runId: runs[0]!.runId, mode: "stop" });
       return completed;
     },
     launchpadEnsure: (t, _, c, w) => confirm(workspace.ensure(t.dirId, { ...c, ...w })),
@@ -653,18 +735,6 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result };
     },
     tcpClose: (t, i, c, w) => confirm(d.streams.close(t.serviceId, i, { ...c, ...w })),
-    async tcpRemove(t, i, c) {
-      if (i.serviceId !== t.serviceId) return failed;
-      for (const key of d.tcp.threads(c.authenticatedOrigin)) {
-        const thread = local(key);
-        const services = await d.tcp.services.list(thread);
-        if (services.some(service => service.serviceId === i.serviceId && service.port === i.port)) {
-          d.tcp.services.remove(thread, i.serviceId);
-          return completed;
-        }
-      }
-      return failed;
-    },
     dependencyWrite: (t, i, c, w) => confirm(turns.dependency({ ...local(t), ...i }, { ...c, ...w })),
     todoWrite: (scope, i, c, w) => confirm(todos.write({ scope, ...i }, { ...c, ...w })),
     async todoReview(scope, i, c, w) {

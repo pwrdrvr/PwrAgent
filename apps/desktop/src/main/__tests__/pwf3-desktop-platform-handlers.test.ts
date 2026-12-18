@@ -26,11 +26,12 @@ it("partitions every registry tag exactly once across built-ins, platform servic
     "thread.settle", "thread.snooze", "directory.pin", "turn.start", "turn.queue", "turn.steer", "turn.interrupt",
     "mcp.configure", "thread.tokenMiser", "thread.jobMonitor", "thread.model", "model.record", "environment.run",
     "environment.set", "git.clone", "git.cancelClone", "pty.resize", "pty.close", "tcp.lease", "tcp.renew", "tcp.release",
+    "tcp.remove", "thread.undoRewind",
   ];
   const outpost = ["outpost.modelSync", "outpost.update", "outpost.shutdown"];
   const method = (tag: string) => tag.replace(/\.([a-z])/, (_, initial: string) => initial.toUpperCase());
   expect(Object.keys(reads)).toHaveLength(53);
-  expect(Object.keys(writes)).toHaveLength(127);
+  expect(Object.keys(writes)).toHaveLength(125);
   expect([...Object.keys(reads), ...builtin.map(method)].sort()).toEqual(Object.keys(queries).map(method).sort());
   expect([...Object.keys(writes), ...bound.map(method), ...outpost.map(method)].sort()).toEqual(Object.keys(commands).map(method).sort());
   for (const fn of [...Object.values(reads), ...Object.values(writes)]) expect(typeof fn).toBe("function");
@@ -109,4 +110,93 @@ it("rechecks the terminal lease after taking the screen snapshot", async () => {
   await expect(reads.ptySnapshot({ sessionId: "s", lease: "l", lastOutputSeq: 3n }, caller))
     .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(snapshot).toHaveBeenCalledWith("alice", { sessionId: "s" });
+});
+
+it("serializes competing edits against the same advertised queue revision", async () => {
+  let current = version;
+  const applied: string[] = [];
+  async function apply(name: string) {
+    await Promise.resolve();
+    applied.push(name);
+    current = new Uint8Array(16).fill(1);
+    return { disposition: name === "move" ? "moved" : "updated" };
+  }
+  const deps = {
+    turns: { queueRevision: () => current },
+    registry: {
+      getQueuedTurnsForThread: () => [{ queueEntryId: "a" }, { queueEntryId: "b" }],
+      moveQueuedTurn: () => apply("move"), setQueuedTurnPaused: () => apply("pause"),
+    },
+  };
+  const input = { queueEntryId: "a", expectedRevision: version };
+  const results = await Promise.all([
+    handlers(deps).writes.queueReorder(thread, { ...input, position: 1 }, caller, work),
+    handlers(deps).writes.queuePause(thread, { ...input, paused: true }, caller, work),
+  ]);
+  expect(applied).toEqual(["move"]);
+  expect(results[1]).toEqual(refused);
+});
+
+it("stops a unique running action by run ID and refuses ambiguous runs", async () => {
+  const stopCodexEnvironmentAction = vi.fn();
+  const actionRuns = [
+    { actionId: "build", runId: "done", status: "exited" },
+    { actionId: "build", runId: "run", status: "started" },
+  ];
+  const { writes } = handlers({
+    registry: { stopCodexEnvironmentAction },
+    overlay: { getThreadOverlayState: () => ({ codexEnvironmentRuntime: { actionRuns } }) },
+  });
+  const stop = () => writes.environmentStop(thread, { actionId: "build" }, caller, work);
+  await stop();
+  expect(stopCodexEnvironmentAction).toHaveBeenCalledWith({ ...thread, runId: "run", mode: "stop" });
+  actionRuns.push({ actionId: "build", runId: "another", status: "started" });
+  expect(await stop()).toEqual(refused);
+  expect(stopCodexEnvironmentAction).toHaveBeenCalledOnce();
+});
+
+it("renders blocking operator questions and choices within the wire body budget", async () => {
+  const serverRequests = [{ backend: thread.backend, createdAt: 1, notification: {
+    method: "item/tool/requestUserInput", params: {
+      threadId: thread.threadId, requestId: "r", questions: [
+        { question: "Which build?", options: [{ label: "Stable", description: "Recommended" }] },
+        { question: "界".repeat(16000) },
+      ],
+    },
+  } }];
+  const { reads } = handlers({ operator: { requests: () => ({ serverRequests, questions: [] }) } });
+  const { items } = await reads.operatorRequests({ thread, filter: "pending" }, caller);
+  expect(items[0]?.text).toContain("Which build?");
+  expect(items[0]?.text).toContain("Stable");
+  expect(items[0]?.text).toContain("Recommended");
+  expect(Buffer.byteLength(items[0]!.text)).toBeLessThanOrEqual(32768);
+});
+
+it("pages inspected output at UTF-8 boundaries without losing a surrogate pair", async () => {
+  const original = "界".repeat(10922) + "🚀end";
+  const { reads } = handlers({ registry: {
+    inspectTokenMiserOutput: ({ offset }: { offset: number }) => ({ available: true, text: original.slice(offset) }),
+  } });
+  const read = (offset: number) => reads.outputInspect({ thread, outputId: "o", offset }, caller);
+  const first = await read(0);
+  expect([Buffer.byteLength(first.text), first.end]).toEqual([32766, false]);
+  const next = await read(first.text.length);
+  expect(next.end).toBe(true);
+  expect(first.text + next.text).toBe(original);
+});
+
+it("pages stored accounting once without reanalyzing, writing or sharing a cursor", async () => {
+  const summaries = ["one", "two", "three"].map(toolName => ({ toolName, invocationCount: 1, estimatedOutputTokens: 4 }));
+  const readThreadToolAccounting = vi.fn(async () => ({ summaries }));
+  const analyzeThreadToolHistory = vi.fn(async () => ({ accounting: { summaries } }));
+  const { reads } = handlers({ registry: { analyzeThreadToolHistory }, overlay: { readThreadToolAccounting } });
+  const first = await reads.toolsHistory({ thread, limit: 1 }, caller);
+  const query = { thread, limit: 1, cursor: first.nextCursor };
+  const second = await reads.toolsHistory(query, caller);
+  const third = await reads.toolsHistory({ ...query, cursor: second.nextCursor }, caller);
+  expect([first, second, third].map(page => page.items[0]?.tool)).toEqual(["one", "two", "three"]);
+  expect(analyzeThreadToolHistory).not.toHaveBeenCalled();
+  expect(readThreadToolAccounting).toHaveBeenCalledOnce();
+  await expect(reads.toolsHistory(query, { ...caller, authenticatedOrigin: "bob" }))
+    .rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
 });

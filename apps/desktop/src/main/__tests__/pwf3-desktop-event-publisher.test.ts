@@ -309,3 +309,82 @@ it("ends live streams once before unregistering their sources during disposal", 
   for (const receiver of receivers) expect(receiver.types()).toEqual([SUB_ACK, SUB_RESET]);
   expect(access.mock.calls.length).toBeLessThanOrEqual(receivers.length);
 });
+
+it("expires live and replay cursors on rewind or undo for just the replaced history", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const other = publisher.thread("b", thread, signal);
+  const unaffected = other.cursor();
+  for (const updatedAt of [1, 2]) {
+    const before = feed.cursor();
+    const live = await watch("a", "thread", thread, before);
+    publisher.agent("a", { backend: "codex", notification: {
+      method: "thread/rewound", params: { threadId: thread.threadId, updatedAt },
+    } });
+    expect(live.types()).toEqual([SUB_ACK, SUB_RESET]);
+    expect((await watch("a", "thread", thread, before)).types()).toEqual([SUB_RESET]);
+  }
+  expect(other.cursor()).toEqual(unaffected);
+  publisher.dispose();
+});
+
+it("continues the same item after a mid-turn snapshot refresh", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turn: { id: "t" } } } });
+  const send = (delta: string) => publisher.agent("a", { backend, notification: {
+    method: "item/agentMessage/delta", params: { threadId, itemId: "i", turnId: "t", delta },
+  } });
+  send("λ");
+  publisher.agent("a", { backend, notification: { method: "agentNotifications/updated", params: { threadId } } });
+  const refreshed = await watch("a", "thread", thread, feed.cursor());
+  send("more");
+  expect(refreshed.batches()).toMatchObject([{ events: [{ turnId: "t", items: [{ offset: 2, content: "more" }] }] }]);
+  publisher.dispose();
+});
+
+it("requires a fresh snapshot for recovered terminal output without deltas", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const live = await watch("a", "thread", thread, feed.cursor());
+  publisher.agent("a", { backend: "codex", notification: { method: "turn/completed", params: {
+    threadId: thread.threadId, turnId: "t",
+    turn: { id: "t", status: "completed", output: [{ type: "text", text: "Recovered" }] },
+  } } });
+  expect(live.types()).toEqual([SUB_ACK, SUB_RESET]);
+  publisher.dispose();
+});
+
+it("refreshes only interested exact rows on seen, queue and question changes", () => {
+  const { publisher, signal } = fixture();
+  const scope = { collectionId: Id.THREAD_LIST, scope: { kind: "exact", projection: "compact", selector: thread } } as const;
+  const a = publisher.collection("a", scope, signal, todoPage);
+  const b = publisher.collection("b", scope, signal, todoPage);
+  const { backend, threadId } = thread;
+  publisher.agent("a", { backend, notification: { method: "navigation/thread/seen", params: { threadId } } });
+  publisher.agent("a", { backend, notification: { method: "thread/turnQueue/updated", params: {
+    threadId, queueEntryId: "q", origin: "manual", status: "queued",
+  } } });
+  publisher.agent("a", { backend, notification: { method: "thread/operatorQuestions/changed", params: thread } });
+  expect([a.cursor().seq, b.cursor().seq]).toEqual([3n, 0n]);
+  publisher.dispose();
+});
+
+it.each(["λβ", "λδ"])("compares streamed text with the full terminal output %s", async answer => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turn: { id: "t" } } } });
+  for (const delta of ["λ", "β"]) {
+    publisher.agent("a", { backend, notification: {
+      method: "item/agentMessage/delta", params: { threadId, itemId: "i", turnId: "t", delta },
+    } });
+  }
+  const live = await watch("a", "thread", thread, feed.cursor());
+  publisher.agent("a", { backend, notification: { method: "turn/completed", params: {
+    threadId, turnId: "t", turn: { id: "t", status: "completed", output: [{ type: "text", text: answer }] },
+  } } });
+  expect(live.types()).toEqual([SUB_ACK, answer === "λβ" ? EVENT_BATCH : SUB_RESET]);
+  publisher.dispose();
+});

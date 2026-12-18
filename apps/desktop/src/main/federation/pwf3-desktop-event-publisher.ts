@@ -1,3 +1,4 @@
+import { createHash, type Hash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
@@ -136,15 +137,17 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const log = new ReplayLog<HistoryWindow["turns"][number], null>(null, () => null, 128);
     const offsets = new Map<string, number>();
     let active: string | undefined;
+    let streamed: Hash | undefined;
     function reset() {
       offsets.clear();
       active = undefined;
+      streamed = undefined;
       log.rotate();
     }
     return install<Change>(viewer, { topic: "thread", scope }, signal, log, change => {
       // These domains have no transcript payload. Expire only this view and
       // let its owner read refresh the corresponding sensitive snapshots.
-      if (typeof change === "string") return reset();
+      if (typeof change === "string") return log.rotate();
       if ("items" in change) {
         const { turnId, gapAfterOffset } = change;
         const items = historySegments(change.items);
@@ -162,6 +165,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           if (active === turn.id) return;
           active = turn.id;
           offsets.clear();
+          streamed = createHash("sha256");
           log.append({ turnId: active, items: [] });
           return;
         }
@@ -171,6 +175,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           // History keeps the first segment at an offset. An empty segment
           // would shadow the next real text at that same byte position.
           if (!delta) return;
+          streamed?.update(delta);
           const offset = offsets.get(itemId) ?? 0;
           offsets.set(itemId, offset + Buffer.byteLength(delta));
           for (const item of historySegments([{ itemId, offset, content: delta, role: "assistant", origin: "message" }])) {
@@ -178,19 +183,35 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           }
           return;
         }
-        case "turn/completed":
+        case "turn/completed": {
           if (!notification.params.turnId) return reset();
           if (active && notification.params.turnId !== active) return;
-          log.append({ turnId: notification.params.turnId, items: [] });
+          // A recovered answer has no canonical item ID here. If the text
+          // differs, recover it from history instead of inventing an ID.
+          const { turn } = notification.params;
+          if (!turn || typeof turn !== "object" || !("output" in turn) || !Array.isArray(turn.output)) return reset();
+          let final: Hash | undefined;
+          for (const part of turn.output) {
+            if (typeof part?.text !== "string") return reset();
+            if (part.text) (final ??= createHash("sha256")).update(part.text);
+          }
+          if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
           offsets.clear();
           active = undefined;
+          streamed = undefined;
+          log.append({ turnId: notification.params.turnId, items: [] });
           return;
+        }
         case "turn/failed":
         case "turn/cancelled":
           if (active && notification.params.turnId && notification.params.turnId !== active) return;
           return reset();
+        case "thread/rewound":
+          return reset();
         default:
-          reset();
+          // Metadata and completed items require a snapshot, but the
+          // current turn can continue without another start notification.
+          log.rotate();
       }
     });
   }
@@ -232,23 +253,28 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       case "thread/todos/changed":
       case "thread/todoDetails/changed":
         return notify(threadKey("todo", t));
+      case "navigation/thread/seen":
+      case "thread/turnQueue/updated":
+      case "thread/turnQueue/reordered":
+        return notify(threadKey("row", t));
+      case "thread/rewound":
+      case "thread/operatorRequests/changed":
+      case "thread/operatorRequestDetails/changed":
+      case "thread/operatorQuestions/changed":
+      case "turn/started":
+      case "turn/completed":
+      case "turn/failed":
+      case "turn/cancelled":
       case "thread/name/updated":
       case "thread/status/changed":
       case "thread/archived":
       case "thread/reactions/updated":
         notify(threadKey("row", t));
         break;
-      case "turn/started":
-      case "turn/completed":
       case "item/agentMessage/delta":
       case "item/transientMessage/updated":
       case "item/completed":
-      case "thread/operatorRequests/changed":
-      case "thread/operatorRequestDetails/changed":
-      case "thread/operatorQuestions/changed":
       case "agentNotifications/updated":
-      case "turn/failed":
-      case "turn/cancelled":
         break;
       default:
         return;

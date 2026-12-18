@@ -266,7 +266,7 @@ type Registry = Pick<DesktopBackendRegistry,
   "getActiveTurnForThread" | "isThreadLocked" | "listBackends" | "listThreadMcpServers" | "describeThreadMcpConnections"
   | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
-  | "runCodexEnvironmentAction" | "setCodexThreadEnvironment"
+  | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
 
 type Request = DomainRead | Dispatch | Lookup;
@@ -695,6 +695,17 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     leases.delete(input.lease);
     return completed;
   };
+  writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
+    for await (const { thread, service } of visible(viewer)) {
+      if (service.serviceId !== serviceId || service.port !== input.port) continue;
+      // Discovery can yield to release, renewal or expiry. Keep the last
+      // ownership check and the synchronous removal in one turn.
+      if (!owns(viewer, serviceId, input)) return failed;
+      services.remove(thread, serviceId);
+      return completed;
+    }
+    return failed;
+  };
   return owns;
 }
 
@@ -763,7 +774,8 @@ export type PlatformWrites = Omit<OwnerCommands,
   "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
   | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
   | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
-  | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "ptyResize" | "ptyClose"
+  | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
+  | "threadUndoRewind"
   | "outpostModelSync" | "outpostUpdate" | "outpostShutdown">;
 
 export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {
@@ -778,6 +790,26 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
   const { admin, recents } = options;
+  const registry = options.registry;
+  if (registry) {
+    writes.threadUndoRewind = async (target, { requestId }, caller) => {
+      if (target.backend !== "claude") return failed;
+      let receipt;
+      try {
+        receipt = dispatcher.receipt({
+          tag: "thread.rewind", owner: options.owner, target, requestId, callerScope: caller.callerNamespace,
+        }, caller);
+      } catch (error) {
+        if (error instanceof CommandError) return failed;
+        throw error;
+      }
+      if (receipt.tag !== "thread.rewind" || receipt.outcome !== "completed" || !receipt.result) return failed;
+      const hex = Buffer.from(receipt.result.revision).toString("hex");
+      const rewindId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+      await registry.undoThreadRewind({ ...local(target), rewindId });
+      return completed;
+    };
+  }
   if (admin) {
     reads.adminApplications = async selector => {
       const { terminals, editors } = await admin.readApplications();
