@@ -464,7 +464,11 @@ type Comparison = { cwd: string; mode: "desktop" | "cli" };
 type Capture = { metrics: MeasuredTurn; requests: Sample[]; toolRequests?: Sample[] };
 type BenchmarkOptions = {
   projectInstructionsCwd?: string;
-  workspaceIsolation?: { ownerCwd: string; workspaces: Record<string, string | undefined> };
+  workspaceIsolation?: {
+    ownerCwd: string;
+    workspaces: Record<string, string | undefined>;
+    launchRows: string[];
+  };
   comparison?: Comparison;
   extraAcpExecutable?: string;
   largeMcpCatalog?: "measure" | "exercise" | "reuse";
@@ -1440,6 +1444,8 @@ async function captureModelRequests(
     const overlayStore = new SqliteOverlayStore(db);
     const acpSessionLifecycle: string[] = [];
     const acpTransports: AcpStdioJsonRpcTransport[] = [];
+    const workspaceLaunches = new Map<string, AcpStdioJsonRpcTransport["antigravityLaunch"]>();
+    let phasePrompts: Array<{ name: string; text: string }> = [];
     registry = createDesktopBackendRegistry({
       ...(isCustomCodex(scenario) || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
       ...(capabilities ? { acpSessionIdleCloseMs: 0 } : {}),
@@ -1455,6 +1461,12 @@ async function captureModelRequests(
           acpTransports.push(transport);
           const request = transport.request.bind(transport);
           vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+            if (provider === antigravity && workspaceIsolation && method === "session/prompt") {
+              const prompt = contentText(params?.prompt);
+              for (const { name, text } of phasePrompts) {
+                if (prompt.includes(text)) workspaceLaunches.set(name, transport.antigravityLaunch);
+              }
+            }
             if (method === "session/close" || method === "session/load" || method === "session/resume") {
               acpSessionLifecycle.push(method);
             }
@@ -1517,13 +1529,15 @@ async function captureModelRequests(
       const frontCount = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION ? 3 : 1;
       const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
       for (const [index, phase] of phases.entries()) {
+        workspaceLaunches.clear();
         if (phase === "post-compact") {
           const { threadId } = sessions[0]!;
           await registry.compactThread({ backend: provider, threadId });
           await waitForWorkspaceTurn(registry, { backend: provider, threadId }, terminal, index);
           terminal.get(threadId)!.pop();
         }
-        const turns = sessions.map(({ name, threadId }) => ({ text: workspacePrompt(name, phase), threadId }));
+        const turns = sessions.map(({ name, threadId }) => ({ name, text: workspacePrompt(name, phase), threadId }));
+        phasePrompts = turns;
         await Promise.all(turns.map(async ({ threadId, text }) => {
           const identity = { backend: provider, threadId };
           await registry!.startTurn({ ...identity, input: [{ type: "text", text }] });
@@ -1531,6 +1545,20 @@ async function captureModelRequests(
         }));
         const requests = endpoint.requests.slice(offset);
         offset = endpoint.requests.length;
+        if (provider === antigravity) {
+          for (const { name, text } of turns) {
+            const first = firstProjectRequest(requests, text);
+            const definitions = modelToolDefinitions(first);
+            const scoped = /"name":"mcp_pwragent-s-[0-9a-f]+_call_pwragent_tool"/u.test(definitions);
+            const unscoped = /"name":"mcp_pwragent_call_pwragent_tool"/u.test(definitions);
+            const launch = workspaceLaunches.get(name);
+            workspaceIsolation.launchRows.push(
+              `| ${name} | ${phase} | ${launch?.mode ?? "unknown"} | ${launch?.probe ?? "unknown"} | ${launch?.probeMs ?? "–"} | ${scoped} | ${unscoped} |`,
+            );
+            expect.soft(launch?.mode, `${name} ${phase} launch`).toBe(scopedAntigravity ? "plain" : "worker");
+            expect.soft(scopedAntigravity ? scoped : unscoped, `${name} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
+          }
+        }
         captures.push({ metrics: turnMetrics(requests, turns[0]!.text), requests });
         if (phase === "first" && provider === antigravity) {
           await registry.whenThreadTitleGenerationSettledForTests();
@@ -2145,6 +2173,7 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
     if (!codexExecutable || !antigravityExecutable) throw new Error("Set both pinned agent executable paths.");
     const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-rule-isolation-")));
     const names = ["owner", "orchard", "garden"] as const;
+    const launchRows: string[] = [];
     const rows = [
       "### Workspace isolation (pinned harnesses)", "",
       "| Route | Workspace (phase) | Primary bytes | System text bytes | Tool bytes | Owner rule | Owner skill |",
@@ -2182,6 +2211,7 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
           workspaceIsolation: {
             ownerCwd: path.join(fixture, "owner"),
             workspaces,
+            launchRows,
           },
         });
         for (const [index, capture] of captures.entries()) {
@@ -2199,13 +2229,6 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
               expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(ownsWorkspace);
               expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(ownsWorkspace);
             }
-            if (provider === antigravity) {
-              const dispatcher = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION
-                ? /"name":"mcp_pwragent-s-[0-9a-f]+_call_pwragent_tool"/u
-                : /"name":"mcp_pwragent_call_pwragent_tool"/u;
-              const definitions = modelToolDefinitions(first);
-              expect.soft(dispatcher.test(definitions), `${workspace} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
-            }
             const configuredCodex = (provider === "codex" || isCustomCodex(provider)) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
             for (const name of Object.keys(workspaces)) {
@@ -2219,6 +2242,11 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         }
       }
     } finally {
+      if (launchRows.length) {
+        rows.push("", "### Antigravity workspace launches", "",
+          "| Workspace | Phase | Mode | Version probe | Probe ms | Scoped dispatcher | Unscoped dispatcher |",
+          "| --- | --- | --- | --- | ---: | --- | --- |", ...launchRows);
+      }
       const report = rows.join("\n") + "\n";
       if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
       console.info(report);
