@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
@@ -259,8 +259,11 @@ export function desktopFilePush(resources: Pick<ResourceRpc, "deliverFilePush">,
         await writeFile(source, bytes, { flag: "wx", mode: 0o600 });
         const ext = path.extname(name);
         const stem = name.slice(0, name.length - ext.length);
-        for (let i = 0; i < 1000; i++) {
-          const destination = path.join(root, i ? `${stem} (${i})${ext}` : name);
+        // Keep the first numbered copy familiar. After that, avoid probing
+        // every previous download, even when several writers race.
+        for (let i = 0; i < 6; i++) {
+          const suffix = i < 2 ? i : randomUUID();
+          const destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
           if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
           authorize();
           try {

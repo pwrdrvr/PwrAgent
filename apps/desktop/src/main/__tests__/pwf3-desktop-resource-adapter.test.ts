@@ -439,3 +439,34 @@ it("claims launchpad attachments for the authenticated project and resolves reta
   expect((await transfers.transcriptUrl(target.thread, selector)).bytes).toEqual(png);
   expect(owner.retainedMedia).toHaveBeenCalledExactlyOnceWith("viewer", target.thread, selector);
 });
+
+it.each([1, 4])("bounds exclusive publish attempts with %i concurrent writers of the same filename", async writers => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = true;
+  const transfers = desktopTransfers(resources, "owner");
+  const directory = join(realpathSync(owner.originRoot), "downloads");
+  let attempts = 0;
+  const deliver = desktopFilePush({
+    deliverFilePush(session, caller, ref, publish) {
+      return owner.app.resources.deliverFilePush(session, caller, ref, (bytes, authorize) =>
+        publish(bytes, () => { authorize(); attempts++; }));
+    },
+  }, () => links[0].server, { directory: () => directory, onCompleted() {} });
+  const paths: string[] = [];
+  const sizes = [8, 16, 32];
+  const work: number[] = [];
+  for (const size of sizes) {
+    while (paths.length < size) {
+      const refs = [];
+      for (let i = 0; i < writers; i++) {
+        refs.push(await transfers.filePush("report.bin", Buffer.from([paths.length + i])));
+      }
+      const results = await Promise.all(refs.map(ref => deliver(viewer, ref)));
+      paths.push(...results.map(result => result.path));
+    }
+    work.push(attempts);
+  }
+  expect(readdirSync(directory)).toHaveLength(paths.length);
+  paths.forEach((file, i) => expect(readFileSync(file)).toEqual(Buffer.from([i])));
+  for (const [i, size] of sizes.entries()) expect(work[i], JSON.stringify(work)).toBeLessThanOrEqual(4 * size);
+});
