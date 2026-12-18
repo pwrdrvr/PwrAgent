@@ -154,7 +154,6 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       },
     };
   };
-  let app: Application;
   const turn = desktopTurnInput({ redeemTurn: (...args) => app.resources.redeemTurn(...args) }, ingress);
   const inbox = desktopThreadFileInput({ threadPrompt: (...args) => app.resources.threadPrompt(...args) }, ingress);
   const attachment = desktopMessagingAttachment({ redeemUpload: (...args) => app.resources.redeemUpload(...args) }, ingress);
@@ -182,7 +181,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
           const origin = app.origins.get(target.backend, target.threadId);
-          if (origin !== viewer || !capabilities(viewer).includes("turn_control")) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+          if (!origin || (origin !== viewer && origin !== ingress(viewer)?.peer)
+            || !capabilities(viewer).includes("turn_control")) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
         }
         return host.full(viewer) && !routing.revoked(viewer);
       },
@@ -190,7 +190,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }
   let domain: ReturnType<typeof dispatcher> | undefined;
   const get = () => domain ??= dispatcher();
-  app = bindApplication(policy, carrier, {
+  const app: Application = bindApplication(policy, carrier, {
     ...host,
     domain: {
       read: (...args) => get().read(...args),
@@ -211,8 +211,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       if (links.get(peer)?.session === session) links.delete(peer);
     }, { once: true });
   }
-  const ready = carrier.ready!;
-  const adapt = carrier.adaptClient!;
+  const ready = carrier.ready!.bind(carrier);
+  const adapt = carrier.adaptClient!.bind(carrier);
   carrier.ready = session => {
     ready(session);
     if (!session.peer || links.get(session.peer)?.session !== session) track(session, false);
@@ -270,6 +270,21 @@ function desktopClient(app: Application, peer: string) {
   const transfers = desktopTransfers(app.resources, peer);
   return {
     peer, domain, history, navigation, transfers, subscriptions: app.subscriptions,
+    subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void) {
+      return app.subscriptions.create<null, HistoryWindow["turns"][number]>({
+        owner: peer, topic: "thread", scope: thread, failed,
+        async read(signal) {
+          const current = app.history(peer);
+          if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
+          return { cursor: page.snapshot, state: null };
+        },
+        apply(_state, batch) {
+          for (const turn of batch.events) changed(turn);
+          return null;
+        },
+      });
+    },
     async sendAttachment(target: Destination, data: Uint8Array, mediaType: string, signal: AbortSignal) {
       const ref = await transfers.messagingAttachment(target, "original", mediaType, data, signal);
       const result = await this.command({
@@ -285,7 +300,7 @@ function desktopClient(app: Application, peer: string) {
       if (result.ok) return result.value;
       if (result.error.retryable && !signal.aborted) {
         const { owner, tag, target, requestId, callerScope } = request;
-        const identity = { owner, tag, target, requestId, callerScope } as Lookup;
+        const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
         const found = await app.domain(peer)?.receipt(identity, 5000, signal);
         if (found?.ok && Buffer.from(payloadHash).equals(found.value.payloadHash)) return found.value;
       }

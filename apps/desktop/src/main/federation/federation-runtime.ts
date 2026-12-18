@@ -2035,15 +2035,22 @@ export class DesktopFederationRuntime {
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
     const { gatewayInstanceId: id, gatewayPublicKeyPem: pem } = options;
-    const pin = gatewayPin(id, pem, this.nativeManagePeers().has(id) && this.peerRole(id) === "full" ? gatewayOffer | 8n : gatewayOffer);
+    // A migrated full gateway already has a negotiated desktop capability
+    // set. Carry only those operations into the reverse native direction.
+    const full = this.peerRole(id) === "full";
+    const migrated = full && this.gatewayCapabilities
+      ? trustedPeerPin(id, pem, "full", this.gatewayCapabilities, this.receiverPermissions()).scopes : 0n;
+    const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
+      | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
+    const manage = full && this.nativeManagePeers().has(id) ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n;
+    const pin = gatewayPin(id, pem, gatewayOffer | manage | (migrated & operations));
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
-      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
-        | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE,
+      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | operations,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
