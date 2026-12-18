@@ -28,6 +28,26 @@ it("selects the exact artifact from the successful main publisher", async () => 
   });
 });
 
+it("gives the macOS unit job read access to restore the relay for both attempts", () => {
+  const workflow = parse(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));
+  const { permissions, steps } = workflow.jobs["test-macos"];
+  expect(permissions).toMatchObject({ actions: "read", contents: "read" });
+  const xcode = steps.findIndex((step) => step.parallel?.some((setup) => setup.id === "xcode"));
+  expect(xcode).toBeGreaterThanOrEqual(0);
+  const restore = steps.findIndex((step) => step.id === "mcp-stdio");
+  expect(restore).toBeGreaterThan(xcode);
+  expect(steps[restore]).toMatchObject({
+    if: "github.event_name == 'pull_request'",
+    uses: "./.github/actions/restore-mcp-stdio-test-fixture",
+    env: { DEVELOPER_DIR: "${{ steps.xcode.outputs.developer-dir }}" },
+  });
+  for (const id of ["unit-tests", "unit-retry"]) {
+    const attempt = steps.findIndex((step) => step.id === id);
+    expect(attempt).toBeGreaterThan(restore);
+    expect(steps[attempt].env.PWRAGENT_MCP_STDIO_TEST_ARTIFACT).toBe("${{ steps.mcp-stdio.outputs.directory }}");
+  }
+});
+
 it("ignores missing, expired, mismatched, branch and fork artifacts", async () => {
   for (const artifacts of [
     [],

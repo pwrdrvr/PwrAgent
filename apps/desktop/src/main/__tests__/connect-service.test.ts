@@ -3,15 +3,17 @@ import http, { type IncomingMessage } from "node:http";
 import https from "node:https";
 import { once } from "node:events";
 import WebSocket from "ws";
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
 import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { Pwf3PeerRole, Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { Pwf3PeerRole, Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
-import { disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
+import { connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
 import { ConnectReads } from "../federation/connect-reads";
 
 const deviceHeaders = { "x-pwragent-device": "1" };
@@ -25,11 +27,11 @@ const setup = {
 const state = vi.hoisted(() => ({
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
-  version: 1, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
+  version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
-vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ liteGateway: () => gateway }) }));
+vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ connectGateway: () => (state.offline ? undefined : gateway) }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: state.subscribe }) }));
@@ -80,6 +82,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await gateway?.stop();
   state.saved = undefined;
+  state.offline = false;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -373,7 +376,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
     socket.once("close", () => ready.reject(new Error("Connection closed")));
     const session = bindSocket(socket, {
       identity: { ...phone, id }, pins: () => [pin], now: () => performance.now(),
-      role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: 7n,
+      role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 2], [2, 1]]), scopes: 7n,
       ready: () => ready.resolve(),
       handle: async frame => { if (frame.streamId === 1) read.resolve(frame.frameType); },
     }, pin);
@@ -383,6 +386,8 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   // A pairing proposal authenticates the candidate but receives no SESSION_ROLE.
   await expect(connect("pair-" + params.get("nonce"))).rejects.toThrow("Connection closed");
   expect(state.saved?.devices).toEqual([]);
+  // Ending a pairing proposal is not evidence of a build mismatch.
+  expect(service.status.compatibility).toBeUndefined();
   expect(service.status.invite?.candidate?.key).toBe(key);
   await service.run({ action: "connect-approve", nonce: invitation.nonce, key, send });
   expect(service.status.invite).toBeUndefined();
@@ -391,11 +396,12 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   expect(restored.status.devices).toEqual([{ key, send }]);
   const admitted = await connect("device-" + key);
   expect(admitted).toBeDefined();
-  admitted!.session.request(1, "navigation.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, null), AbortSignal.timeout(3000));
+  admitted!.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, tuple("lens", "summary", tuple("inventory"))), AbortSignal.timeout(3000));
   expect(await read.promise).toBe(2);
   expect(admitted!.session.scopes).toBe(send ? 7n : 3n);
   await restored.run({ action: "connect-revoke", key });
   await admitted!.closed;
+  expect(restored.status.compatibility).toBeUndefined();
   await disposeManagedConnect();
   expect((await restore()).status.devices).toEqual([]);
   await expect(connect("device-" + key)).rejects.toBeDefined();
@@ -411,4 +417,236 @@ it("never restarts a tunnel with no edge authentication, even with approved phon
     expect(getManagedConnect().status.state).toBe("failed");
     expect(getManagedConnect().status.invite).toBeUndefined();
   }
+});
+
+it("explains an older sign-in gateway without Access verification values, then links once an audit saved them", async () => {
+  await prepare();
+  // Saved before PwrAgent recorded the Access audience and team domain; no account API token is loaded.
+  state.load.mockResolvedValue({ ...setup, applicationAud: undefined, teamDomain: undefined });
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({
+    linked: false, state: "failed", readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] },
+  });
+  expect(service.status.detail).toContain("computer federation keep working");
+  expect(service.status.detail).toContain("Choose Repair and pair iPhone");
+  expect(service.status.detail).toContain("Nothing in Cloudflare changes");
+  expect(service.status.detail).not.toMatch(/from scratch|version|build/i);
+  expect(JSON.stringify(service.status)).not.toMatch(/private|fixture/);
+  expect(state.boundary).not.toHaveBeenCalled();
+  expect(state.saved).toBeUndefined();
+  // An audit wrote the values back into the same saved gateway; nothing else changed.
+  state.load.mockResolvedValue(setup);
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({ linked: true, state: "online" });
+  expect(service.status.readiness).toBeUndefined();
+  await service.run({ action: "connect-pair" });
+  expect(new URL(service.status.invite!.url).searchParams.get("team")).toBe(setup.teamDomain);
+});
+
+const failing = (label: string, transient = false) => [
+  { label, passed: false, transient }, ...Array.from({ length: 3 }, (_, index) => ({ label: "passing " + index, passed: true })),
+];
+it.each([
+  ["no sign-in gateway", () => state.load.mockResolvedValue(undefined), { kind: "no-gateway" }],
+  ["service-token gateway", () => state.load.mockResolvedValue({ ...setup, gate: "service-token" }),
+    { kind: "not-sign-in", gate: "service-token" }],
+  ["client-certificate gateway", () => state.load.mockResolvedValue({ ...setup, gate: undefined }), { kind: "not-sign-in", gate: "mtls" }],
+  ["unfinished endpoint", () => state.load.mockResolvedValue({ ...setup, dnsId: undefined }), { kind: "unpublished" }],
+  ["revoked validator", () => state.load.mockResolvedValue({ ...setup, verifier: { ...setup.verifier, revoked: true } }),
+    { kind: "validator", revoked: true }],
+  ["missing validator", () => state.load.mockResolvedValue({ ...setup, verifier: { clientId: "fixture" } }),
+    { kind: "validator", revoked: false }],
+  ["missing team domain", () => state.load.mockResolvedValue({ ...setup, teamDomain: undefined }),
+    { kind: "verification-metadata", missing: ["team-domain"] }],
+  ["gateway not listening", () => { state.offline = true; }, { kind: "gateway-unavailable" }],
+  ["failed Access check", () => state.boundary.mockResolvedValue(failing("WebSocket upgrade without sign-in")),
+    { kind: "access-checks", failed: ["WebSocket upgrade without sign-in"] }],
+  ["unreachable edge", () => state.boundary.mockResolvedValue(failing("HTTPS request with service token", true)),
+    { kind: "edge-unavailable" }],
+  ["sign-in discovery", () => state.probe.mockRejectedValue(new Error("private")), { kind: "sign-in-discovery" }],
+] as const)("names why a %s cannot pair phones, without exposing credentials", async (_name, arrange, readiness) => {
+  await prepare();
+  arrange();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({ linked: false, state: "failed", readiness });
+  expect(service.status.detail).toBeTruthy();
+  expect(service.status.compatibility).toBeUndefined();
+  expect(JSON.stringify(service.status)).not.toMatch(/private|fixture/);
+  if (readiness.kind !== "no-gateway") expect(service.status.detail).not.toMatch(/from scratch|version|build/i);
+  expect(state.saved).toBeUndefined();
+});
+
+it("keeps retrying a linked gateway through transient problems and says why", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  await disposeManagedConnect();
+  state.boundary.mockResolvedValueOnce(failing("HTTPS request with service token", true));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const service = getManagedConnect();
+  await service.run({ action: "restore" });
+  expect(service.status).toMatchObject({ linked: true, state: "reconnecting", readiness: { kind: "edge-unavailable" } });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(service.status).toMatchObject({ linked: true, state: "online" });
+  expect(service.status.readiness).toBeUndefined();
+});
+
+it("notes a likely build mismatch only for a paired phone that broke the session role exchange", async () => {
+  const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
+  await prepare();
+  state.saved = {
+    host: randomUUID(), hostname, privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+    gateway: { applicationId: "app", audience: "aud", team: setup.teamDomain }, devices: [{ key: "a", send: false }],
+  };
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  const closed = (session: Pick<Session, "peer" | "peerRole" | "closeCode">) => {
+    expect(connectSessionShowsMismatch(session)).toBe(
+      session.peer !== undefined && session.peerRole === undefined && session.closeCode === WireErrorCode.ERR_PROTOCOL_VIOLATION);
+    attach.mock.calls[0][1].closed?.(session as Session);
+  };
+  const violation = WireErrorCode.ERR_PROTOCOL_VIOLATION;
+  const dropped = WireErrorCode.ERR_PEER_DISCONNECTED;
+  closed({ peer: undefined, peerRole: undefined, closeCode: violation });
+  closed({ peer: "device-a", peerRole: undefined, closeCode: dropped });
+  closed({ peer: "device-a", peerRole: undefined, closeCode: undefined });
+  expect(service.status.compatibility).toBeUndefined();
+  closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
+  expect(service.status).toMatchObject({
+    linked: true, state: "online", compatibility: { detail: expect.stringContaining("matching PwrAgent builds") },
+  });
+  expect(service.status.readiness).toBeUndefined();
+  closed({ peer: "device-a", peerRole: undefined, closeCode: dropped });
+  expect(service.status.compatibility).toBeDefined();
+  closed({ peer: "device-a", peerRole: Pwf3PeerRole.client, closeCode: violation });
+  expect(service.status.compatibility).toBeUndefined();
+  // A request arrives only after the role exchange: a matching build is now
+  // connected, and the note goes before that session ever closes.
+  closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
+  expect(service.status.compatibility).toBeDefined();
+  const handle = attach.mock.calls[0][1].handle as (...args: unknown[]) => Promise<void>;
+  await handle({ streamId: 1, lane: 1, frameType: 0, flags: 0 }, new AbortController().signal, { peer: "device-a" })
+    .catch(() => {});
+  expect(service.status.compatibility).toBeUndefined();
+  // Unlinking discards the evidence along with the link.
+  closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
+  await service.run({ action: "connect-unlink" });
+  expect(service.status).toMatchObject({ linked: false, state: "off" });
+  expect(service.status.compatibility).toBeUndefined();
+});
+
+type Phone = "a" | "b";
+type PhoneStep =
+  | { kind: "close"; phone: Phone; outcome: "mismatch" | "dropped" | "compatible" }
+  | { kind: "request"; phone: Phone }
+  | { kind: "revoke"; phone: Phone }
+  | { kind: "setup-failure" }
+  | { kind: "repair" }
+  | { kind: "unlink" };
+
+const phone = fc.constantFrom<Phone>("a", "b");
+const phoneStep: fc.Arbitrary<PhoneStep> = fc.oneof(
+  fc.record({ kind: fc.constant("close" as const), phone,
+    outcome: fc.constantFrom("mismatch" as const, "dropped" as const, "compatible" as const) }),
+  fc.record({ kind: fc.constant("request" as const), phone }),
+  fc.record({ kind: fc.constant("revoke" as const), phone }),
+  fc.constant({ kind: "setup-failure" as const }),
+  fc.constant({ kind: "repair" as const }),
+  fc.constant({ kind: "unlink" as const }),
+);
+
+/**
+ * Replays phone sessions, revokes, setup failures and unlinks against the real
+ * service. The note is evidence about one phone: it shows while Connect is
+ * online and a phone still paired last broke the role exchange, and no other
+ * phone's session or request speaks for it.
+ */
+async function replayPhones(steps: PhoneStep[]) {
+  const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
+  const keys = { a: Buffer.alloc(32, 1).toString("base64url"), b: Buffer.alloc(32, 2).toString("base64url") };
+  state.saved = {
+    host: randomUUID(), hostname, privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+    gateway: { applicationId: "app", audience: "aud", team: setup.teamDomain },
+    devices: [{ key: keys.a, send: false }, { key: keys.b, send: false }],
+  };
+  const model = { linked: true, online: true, paired: new Set<Phone>(["a", "b"]), mismatched: new Set<Phone>() };
+  const service = getManagedConnect();
+  try {
+    await service.run({ action: "restore" });
+    for (const [index, step] of steps.entries()) {
+      const options = attach.mock.lastCall?.[1];
+      if (step.kind === "close" || step.kind === "request") {
+        // Only a paired phone reaches an online Connect.
+        if (!model.online || !options || !model.paired.has(step.phone)) continue;
+        const peer = "device-" + keys[step.phone];
+        if (step.kind === "request") {
+          await options.handle({ streamId: 1, lane: 1, frameType: 0, flags: 0 } as never,
+            new AbortController().signal, { peer } as Session).catch(() => {});
+          model.mismatched.delete(step.phone);
+        } else {
+          options.closed?.({
+            peer, peerRole: step.outcome === "compatible" ? Pwf3PeerRole.client : undefined,
+            closeCode: step.outcome === "dropped" ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_PROTOCOL_VIOLATION,
+          } as Session);
+          if (step.outcome === "mismatch") model.mismatched.add(step.phone);
+          else if (step.outcome === "compatible") model.mismatched.delete(step.phone);
+        }
+      } else if (step.kind === "revoke") {
+        if (!model.online) continue;
+        await service.run({ action: "connect-revoke", key: keys[step.phone] });
+        model.paired.delete(step.phone);
+      } else if (step.kind === "setup-failure" || step.kind === "repair") {
+        if (!model.linked) continue;
+        state.secure.mockImplementation(() => {
+          if (step.kind === "setup-failure") throw new Error("No credential storage");
+        });
+        await service.run({ action: "connect-retry" });
+        model.online = step.kind === "repair";
+      } else {
+        await service.run({ action: "connect-unlink" });
+        model.linked = model.online = false;
+        model.paired.clear();
+        model.mismatched.clear();
+      }
+      const noted = model.online && [...model.mismatched].some(paired => model.paired.has(paired));
+      expect({ index, state: service.status.state, noted: service.status.compatibility !== undefined })
+        .toEqual({ index, state: model.online ? "online" : model.linked ? "failed" : "off", noted });
+    }
+  } finally {
+    await disposeManagedConnect();
+    attach.mockRestore();
+    state.secure.mockReset();
+    state.saved = undefined;
+  }
+}
+
+it("keeps one phone's mismatch while another paired phone connects", async () => {
+  await prepare();
+  await replayPhones([
+    { kind: "close", phone: "a", outcome: "mismatch" },
+    { kind: "close", phone: "b", outcome: "compatible" },
+    { kind: "request", phone: "b" },
+  ]);
+});
+
+it("drops the note with the phone that showed the mismatch", async () => {
+  await prepare();
+  await replayPhones([{ kind: "close", phone: "a", outcome: "mismatch" }, { kind: "revoke", phone: "a" }]);
+});
+
+it("never shows the note beside a setup failure without a readiness", async () => {
+  await prepare();
+  await replayPhones([
+    { kind: "close", phone: "a", outcome: "mismatch" },
+    { kind: "setup-failure" },
+    { kind: "repair" },
+  ]);
+});
+
+it("shows the mismatch note only for a paired phone's latest evidence while online", async () => {
+  await prepare();
+  await fc.assert(fc.asyncProperty(fc.array(phoneStep, { minLength: 1, maxLength: 12 }), replayPhones), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
 });

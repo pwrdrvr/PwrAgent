@@ -5,10 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  StaleWorkflowCheckpoint, workflowSummary, type WorkflowActor, type WorkflowRun, type WorkflowStep, type WorkflowStore, type WorkflowSummary,
+  StaleWorkflowCheckpoint, workflowStepId, workflowSummary, type WorkflowActor, type WorkflowRun, type WorkflowStep, type WorkflowStore, type WorkflowSummary,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { AutomationSavingsStore } from "./automation-savings-store";
+import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
+import type { WorkflowAccounting } from "@pwragent/owner-core/workflow-graph-engine";
 import type { StateDb } from "./state-db";
 
 export const WORKFLOW_GRAPH_SCHEMA = `
@@ -24,6 +26,15 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS workflow_due ON workflow_bindings(next_at) WHERE next_at IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_events ON workflow_bindings(scope, turn_id) WHERE turn_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS workflow_event_rules (
+    selector TEXT NOT NULL, scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY (selector, scope, slug)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS workflow_event_owner ON workflow_event_rules(scope, slug);
+  CREATE TABLE IF NOT EXISTS workflow_event_claims (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, rule_key BLOB, at INTEGER NOT NULL,
+    PRIMARY KEY (scope, slug, source, fingerprint)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS workflow_forge_bindings (
     scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
     event TEXT NOT NULL, filter TEXT NOT NULL, projects TEXT NOT NULL,
@@ -43,12 +54,35 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS workflow_graph_history ON workflow_graph_runs(scope, seq);
   CREATE INDEX IF NOT EXISTS workflow_graph_slug_history ON workflow_graph_runs(scope, json_extract(summary, '$.slug'), seq);
+  CREATE INDEX IF NOT EXISTS workflow_pr_runs ON workflow_graph_runs(json_extract(summary, '$.prKey'), seq)
+    WHERE json_extract(summary, '$.prKey') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_graph_active ON workflow_graph_runs(active) WHERE active = 1;
+  CREATE TABLE IF NOT EXISTS workflow_action_journal (
+    task TEXT PRIMARY KEY, scope TEXT NOT NULL, identity TEXT NOT NULL,
+    run TEXT NOT NULL, owner INTEGER NOT NULL, state TEXT NOT NULL, metadata TEXT NOT NULL,
+    UNIQUE(scope, identity)
+  );
+  CREATE INDEX IF NOT EXISTS workflow_action_step ON workflow_action_journal(run, json_extract(metadata, '$.seq'));
+  CREATE INDEX IF NOT EXISTS workflow_action_pending ON workflow_action_journal(owner)
+    WHERE state IN ('dispatching', 'running');
   CREATE TABLE IF NOT EXISTS workflow_graph_steps (
     run TEXT NOT NULL, seq INTEGER NOT NULL, status TEXT NOT NULL, metadata TEXT NOT NULL,
     PRIMARY KEY (run, seq)
   ) WITHOUT ROWID;
 `;
+
+export type WorkflowEntry = WorkflowTaskDetail & {
+  actor: WorkflowActor;
+  kind: "child" | "action" | "handoff";
+  detached: boolean;
+  assigned?: true;
+  seq: number;
+  result?: string;
+  receipt?: WorkflowAccounting;
+  evidence?: Pick<WorkflowStep, "prompts" | "routes">;
+  fingerprint?: string;
+  project?: string;
+};
 
 type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
 
@@ -73,6 +107,84 @@ export class WorkflowGraphStore implements WorkflowStore {
     this.setup = new WorkflowSetupStore(state, {
       write: value => this.write(value), read: key => this.read(key), remove: key => this.remove(key),
     });
+  }
+
+  journalComplete(run: WorkflowRun, step: WorkflowStep, count: number) {
+    const get = this.state.raw.prepare(`SELECT 1 FROM workflow_action_journal WHERE scope = ? AND identity = ?
+      AND (state NOT IN ('dispatching', 'running') OR (state = 'running' AND json_extract(metadata, '$.detached') = 1))`);
+    const stepId = workflowStepId(step, run.frames[0]!.slug);
+    for (let i = 0; i < count; i++) {
+      if (!get.get(scope(run.actor), JSON.stringify([run.id, stepId, step.iteration, i]))) return false;
+    }
+    return count > 0;
+  }
+
+  // The external call must happen strictly after this claim commits. A missing
+  // acknowledgement is not permission to try again, even after owner death.
+  claimTask(entry: WorkflowEntry) {
+    const db = this.state.raw;
+    const { actor, runId, stepId, iteration, itemIndex, taskId } = entry;
+    const key = JSON.stringify([runId, stepId, iteration, itemIndex]);
+    return db.transaction(() => {
+      const row = db.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND identity = ?")
+        .get(scope(actor), key) as { metadata: string } | undefined;
+      if (row) return JSON.parse(row.metadata) as WorkflowEntry;
+      db.prepare(`INSERT INTO workflow_action_journal (task, scope, identity, run, owner, state, metadata)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(taskId, scope(actor), key, runId, process.pid, entry.status, JSON.stringify(entry));
+      return entry;
+    }).immediate();
+  }
+
+  task(actor: WorkflowActor, taskId: string): WorkflowEntry {
+    const row = this.state.raw.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND task = ?")
+      .get(scope(actor), taskId) as { metadata: string } | undefined;
+    if (!row) throw new Error("Unknown workflow task");
+    return JSON.parse(row.metadata);
+  }
+
+  // Commit the admission callback (lineage/spend) and task ID together.
+  transitionTask(entry: WorkflowEntry, status: WorkflowTaskStatus, patch: Partial<WorkflowEntry>, admitted?: () => void) {
+    const db = this.state.raw;
+    return db.transaction(() => {
+      const next = { ...entry, ...patch, status };
+      const changed = db.prepare(`UPDATE workflow_action_journal SET state = ?, metadata = ?
+        WHERE task = ? AND state = ? AND state IN ('dispatching', 'running')`)
+        .run(status, JSON.stringify(next), entry.taskId, entry.status).changes;
+      if (!changed) return this.task(entry.actor, entry.taskId);
+      admitted?.();
+      if (status === "completed" && next.kind === "child" && next.detached && next.turn) {
+        this.savings().creditTurn("workflow:" + next.runId + ":" + next.seq + ":" + next.itemIndex, 1);
+      }
+      return next;
+    }).immediate();
+  }
+
+  // Cancellation can win while the provider is accepting a request. Bind
+  // the exact turn for interruption and pricing without reopening the task.
+  lateAdmission(entry: WorkflowEntry, turn: WorkflowActor, admitted: () => void) {
+    const db = this.state.raw;
+    db.transaction(() => {
+      const changed = db.prepare(`UPDATE workflow_action_journal SET metadata = json_set(metadata, '$.turn', json(?))
+        WHERE task = ? AND state IN ('cancelled', 'timeout') AND json_extract(metadata, '$.turn') IS NULL`)
+        .run(JSON.stringify(turn), entry.taskId).changes;
+      if (changed) admitted();
+    }).immediate();
+  }
+
+  pendingTasks(alive: (pid: number) => boolean) {
+    const db = this.state.raw;
+    const rows = db.prepare(`SELECT DISTINCT owner FROM workflow_action_journal
+      WHERE state IN ('dispatching', 'running')`).all() as { owner: number }[];
+    const dead = rows.filter(row => !alive(row.owner));
+    if (!dead.length) return [];
+    // Only the winner may install a watcher. Compare the old PID under
+    // the write lock and return the current state, including late admissions.
+    return db.transaction(() => {
+      const claim = db.prepare(`UPDATE workflow_action_journal SET owner = ?
+        WHERE owner = ? AND state IN ('dispatching', 'running') RETURNING metadata`);
+      return dead.flatMap(row => (claim.all(process.pid, row.owner) as { metadata: string }[])
+        .map(item => JSON.parse(item.metadata) as WorkflowEntry));
+    }).immediate();
   }
 
   // The fingerprint belongs to the incident, not the current binding. Changing
@@ -168,9 +280,12 @@ export class WorkflowGraphStore implements WorkflowStore {
 
   private recordReceipt(run: WorkflowRun, step: WorkflowStep, index: number, admission = false) {
     // Admission and spend belong exclusively to the original attempt.
-    if (step.replayedFrom) return;
+    if (step.replayedFrom || !step.accounting?.[index]) return;
     const receipt = step.accounting![index]!;
-    const id = "workflow:" + run.id + ":" + step.seq + ":" + index;
+    if (receipt.taskId && !receipt.turn) return;
+    if (step.journaled && !receipt.turn && !receipt.units && !receipt.measuredMicros
+      && !receipt.estimatedMicros && !receipt.tokens) return;
+    const id = "workflow:" + run.id + ":" + step.seq + ":" + (receipt.itemIndex ?? index);
     if (receipt.turn && !admission) return this.savings().creditTurn(id, receipt.units);
     this.savings().record(id, {
       ...receipt, at: Date.now(), runId: run.id, slug: run.frames[0]!.slug, kind: "workflow",
@@ -198,6 +313,23 @@ export class WorkflowGraphStore implements WorkflowStore {
     }
   }
 
+  // Retire only the duplicate journal payload, never the run's frame
+  // outputs or a standalone handoff answer. Unlink only after COMMIT.
+  private retireResults(id: string, files: string[], seq?: number) {
+    const db = this.state.raw;
+    const rows = seq === undefined
+      ? db.prepare(`SELECT task, json_extract(metadata, '$.result') AS file FROM workflow_action_journal
+          WHERE run = ? AND json_type(metadata, '$.result') = 'text'`).all(id)
+      : db.prepare(`SELECT task, json_extract(metadata, '$.result') AS file FROM workflow_action_journal
+          WHERE run = ? AND json_extract(metadata, '$.seq') = ? AND json_type(metadata, '$.result') = 'text'`).all(id, seq);
+    if (!rows.length) return;
+    const clear = db.prepare("UPDATE workflow_action_journal SET metadata = json_remove(metadata, '$.result') WHERE task = ?");
+    for (const row of rows as { task: string; file: string }[]) {
+      clear.run(row.task);
+      files.push(row.file);
+    }
+  }
+
   save(run: WorkflowRun, ...steps: WorkflowStep[]) {
     const db = this.state.raw;
     const revision = run.revision + 1;
@@ -206,6 +338,7 @@ export class WorkflowGraphStore implements WorkflowStore {
     const summary = JSON.stringify(workflowSummary(run));
     const active = Number(["waiting", "approval", "running"].includes(run.status));
     const prior = this.committed.get(run);
+    const retired: string[] = [];
     let previous: string | undefined;
     let checkpoint: string | undefined;
     try {
@@ -222,7 +355,7 @@ export class WorkflowGraphStore implements WorkflowStore {
             // json_insert leaves an existing origin unchanged.
             db.prepare(`INSERT INTO workflow_graph_steps (run, seq, status, metadata)
               SELECT ?, seq, status, json_insert(metadata, '$.replayedFrom', run) FROM workflow_graph_steps
-              WHERE run = ? AND status = 'succeeded' ORDER BY seq DESC LIMIT 100`)
+              WHERE run = ? AND status = 'succeeded'`)
               .run(run.id, run.retryOf);
           }
           if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
@@ -238,6 +371,7 @@ export class WorkflowGraphStore implements WorkflowStore {
         }
         const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
         for (const step of completed) {
+          if (step.journaled && (!active || step.status === "succeeded")) this.retireResults(run.id, retired, step.seq);
           for (const index of step.accounting?.keys() ?? []) this.recordReceipt(run, step, index);
         }
         // Failed and cancelled frames still own their in-flight steps. Their
@@ -261,11 +395,16 @@ export class WorkflowGraphStore implements WorkflowStore {
       }
       throw error;
     }
+    for (const file of retired) this.remove(file);
     run.revision = revision;
     const current = references(run);
     this.committed.set(run, current);
     if (previous) this.remove(previous);
     if (prior) for (const key of prior) if (!current.has(key)) this.remove(key);
+  }
+
+  discardTaskResult(key: string) {
+    this.remove(key);
   }
 
   private remove(key: string) {
@@ -304,7 +443,8 @@ export class WorkflowGraphStore implements WorkflowStore {
   // and close its active steps in SQLite without requiring another file.
   failActive(id: string, revision: number, error: "checkpoint_unavailable" | "persistence_failed") {
     const db = this.state.raw;
-    return db.transaction(() => {
+    const retired: string[] = [];
+    const failed = db.transaction(() => {
       const row = db.prepare("SELECT summary FROM workflow_graph_runs WHERE id = ? AND revision = ? AND active = 1")
         .get(id, revision) as { summary: string } | undefined;
       if (!row) return false;
@@ -320,8 +460,11 @@ export class WorkflowGraphStore implements WorkflowStore {
         .run(JSON.stringify(summary), id);
       db.prepare("UPDATE workflow_graph_steps SET status = 'failed' WHERE run = ? AND status IN ('running', 'approval', 'waiting')")
         .run(id);
+      this.retireResults(id, retired);
       return true;
     }).immediate();
+    for (const file of retired) this.remove(file);
+    return failed;
   }
 
   recover(alive: (pid: number) => boolean, report?: (id: string, revision: number, pending: boolean) => void) {
@@ -330,6 +473,11 @@ export class WorkflowGraphStore implements WorkflowStore {
     const runs: WorkflowRun[] = [];
     for (const row of rows) {
       if (alive(row.owner)) continue;
+      // A peer may already own the replacement observer and be about to
+      // advance this run. Never race that observer for its awaited turn.
+      if (this.state.raw.prepare(`SELECT 1 FROM workflow_action_journal WHERE run = ?
+        AND state = 'running' AND owner <> ? AND json_extract(metadata, '$.detached') = 0 LIMIT 1`)
+        .get(row.id, process.pid)) continue;
       try {
         runs.push(this.checkpoint(row));
       } catch {
@@ -346,7 +494,20 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
-  runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular"): {
+  prRuns(prKey: string) {
+    const rows = this.state.raw.prepare(`SELECT scope, summary FROM workflow_graph_runs
+      WHERE json_extract(summary, '$.prKey') = ? ORDER BY seq DESC LIMIT 100`).all(prKey) as {
+        scope: string; summary: string;
+      }[];
+    return rows.map(row => {
+      const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
+      const { id, slug, version, status } = JSON.parse(row.summary) as WorkflowSummary;
+      return { actor: { backend, threadId }, id, slug, version, status };
+    });
+  }
+
+  runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular", beforeSeq = 10001): {
+    beforeSeq?: number;
     runs: WorkflowSummary[]; steps?: WorkflowStep[]; spend?: ReturnType<typeof workflowSpend>;
   } {
     const db = this.state.raw;
@@ -359,24 +520,37 @@ export class WorkflowGraphStore implements WorkflowStore {
       return { runs: rows.map(row => JSON.parse(row.summary) as WorkflowSummary) };
     }
     // Another owner can finish the run between the summary and its receipts.
-    return db.transaction(() => this.runDetail(scope(actor), id, slug, baseline)).deferred();
+    return db.transaction(() => this.runDetail(scope(actor), id, slug, baseline, beforeSeq)).deferred();
   }
 
-  private runDetail(owner: string, id: string, slug: string | undefined, baseline: SavingsRequest["baseline"]) {
+  private runDetail(owner: string, id: string, slug: string | undefined, baseline: SavingsRequest["baseline"], beforeSeq: number) {
     const db = this.state.raw;
     const row = db.prepare("SELECT summary FROM workflow_graph_runs WHERE id = ? AND scope = ?")
       .get(id, owner) as { summary: string } | undefined;
     if (!row) return { runs: [] };
     const summary = JSON.parse(row.summary) as WorkflowSummary;
     if (slug !== undefined && summary.slug !== slug) return { runs: [] };
-    const rows = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? ORDER BY seq DESC LIMIT 100")
-      .all(id) as { metadata: string; status: WorkflowStep["status"] }[];
-    const steps = rows.map(({ metadata, status }) => ({ ...(JSON.parse(metadata) as WorkflowStep), status }));
+    const rows = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? AND seq < ? ORDER BY seq DESC LIMIT 101")
+      .all(id, beforeSeq) as { metadata: string; status: WorkflowStep["status"] }[];
+    const steps = rows.slice(0, 100).map(({ metadata, status }) => ({ ...(JSON.parse(metadata) as WorkflowStep), status }));
+    const bySequence = new Map(steps.map(step => [step.seq, step]));
+    const tasks = db.prepare(`SELECT metadata FROM workflow_action_journal WHERE run = ?
+      AND json_extract(metadata, '$.kind') = 'child' AND json_extract(metadata, '$.seq') >= ? AND json_extract(metadata, '$.seq') < ?`)
+      .all(id, steps.at(-1)?.seq ?? beforeSeq, beforeSeq) as { metadata: string }[];
+    for (const row of tasks) {
+      const child = JSON.parse(row.metadata) as WorkflowEntry;
+      const step = bySequence.get(child.seq);
+      if (!step) continue;
+      const accounting = step.accounting ??= [];
+      const i = child.itemIndex;
+      const current = accounting[i] ?? child.receipt ?? { units: 0, measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
+      accounting[i] = { ...current, turn: child.turn, itemIndex: i, taskId: child.taskId, taskStatus: child.status };
+    }
     const savings = this.savings();
     const events = savings.workflowReceipts(id);
     // Resolve late prices once per distinct admission owner in the visible
     // history. Spend below counts only this attempt's own ledger entries.
-    const origins = new Set(steps.flatMap(step => step.replayedFrom && step.accounting?.some(item => item.turn)
+    const origins = new Set(steps.flatMap(step => step.replayedFrom && step.accounting?.some(item => item?.turn)
       ? [step.replayedFrom] : []));
     const inherited = [...origins].flatMap(origin => savings.workflowReceipts(origin));
     // A turn can be admitted after the dispatch checkpoint, even if the
@@ -391,10 +565,13 @@ export class WorkflowGraphStore implements WorkflowStore {
       const { backend, threadId, turnId, units, measuredMicros, estimatedMicros, tokens } = event;
       const accounting = step.accounting ??= [];
       const turn = backend && threadId && turnId ? { backend, threadId, turnId } : accounting[index]?.turn;
-      accounting[index] = { ...accounting[index], units, measuredMicros, estimatedMicros, tokens, turn };
+      accounting[index] = {
+        ...accounting[index], units, measuredMicros, estimatedMicros, tokens, turn,
+        promptCacheSavedMicros: event.promptCacheSavedMicros,
+      };
     }
     // Some sibling receipts may not have arrived or may have expired.
     for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);
-    return { runs: [summary], steps, spend: events.length ? workflowSpend(events, baseline) : undefined };
+    return { runs: [summary], steps, beforeSeq: rows.length > 100 ? steps.at(-1)?.seq : undefined, spend: events.length ? workflowSpend(events, baseline) : undefined };
   }
 }

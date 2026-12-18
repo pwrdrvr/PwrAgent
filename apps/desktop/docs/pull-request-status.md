@@ -124,6 +124,12 @@ repair claim. Sandbox cleanup validates attachment membership before treating
 terminal PRs as completion evidence. Forge project rules resolve the checkout
 on demand. Stored polling identity supplies status ownership and poll targets.
 
+New assigned workers start with Auto-fix off, even when the desktop default
+is on. An isolated worker or a singleton can discover a PR from its checkout
+without becoming a repair candidate. Reusing a singleton preserves its own
+Auto-fix setting. Check that setting separately on existing workers because
+disabling Auto-fix on the caller only removes the caller from the election.
+
 The sidebar's PR disclosure and row menu request the owner's complete list through the paged
 selected-detail collection, with one restart on an expired cursor. The owner
 canonicalizes the overlay attachments before serving those pages. The
@@ -173,10 +179,13 @@ gap it alone can see**:
 - `broadcastAgentEvent` drops a remote-stamped `pullRequest/status/updated`
   before it reaches any non-federation window when
   `registry.isPullRequestLocallyMonitored(prKey)` — the PR is attached to
-  a local thread's primary workspace, so our own poller owns it. The
-  resolver is injected from `DesktopAppServerService` and uses the same
-  test as `collectPrPollTargets`. Terminal PRs still count as ours: they
-  leave the poll rotation, but our last observation of them is final.
+  a local thread's primary workspace or covered by an eligible secondary
+  merge-build wait. The resolver in `DesktopAppServerService` shares the
+  poller's eligibility checks. Primary attachments retain authority after
+  the PR becomes terminal. An explicitly attached secondary github.com PR
+  retains authority through merge and build checks while its explicit
+  `merge_build` wait remains active and polling is enabled. This grants
+  no primary auto-dispatch eligibility.
 - Federation windows always receive the event. The peer is their only
   source of truth, and their renderer-side target filter decides whether
   it belongs to the instance they front.
@@ -198,8 +207,8 @@ Two deliberate cases where we defer to the peer rather than claim
 ownership, both because claiming it would assert a freshness we do not
 have:
 
-- **Non-primary attachments.** The test is the PR matching a local
-  thread's *primary* repository, matching `collectPrPollTargets`. Fork
+- **Non-primary attachments without an eligible merge-build wait.**
+  Primary ownership follows the thread's *primary* repository. Fork
   contributions match their separate `sourceRepository`; an explicitly attached
   contribution also matches its destination repository. Use the shared
   `pullRequestMatchesRepositoryKey` predicate. Keep `explicitlyAttached` on the

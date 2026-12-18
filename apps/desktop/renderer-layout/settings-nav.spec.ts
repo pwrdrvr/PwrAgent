@@ -225,6 +225,30 @@ async function scrollPastProviders(page: Page) {
   await waitForSettingsLayout(page);
 }
 
+test("the Dry run heading leaves Selection reachable above an ordered model group", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 850 });
+  for (const theme of ["dark", "light"]) {
+    await page.goto(`/settings-nav.html?sheet=1&pane=saved-prompts&theme=${theme}`);
+    const selection = page.getByRole("combobox", { name: "Selection", exact: true });
+    await selection.click();
+    await page.getByRole("option", { name: "Ordered group" }).click();
+    const add = page.getByRole("button", { name: "Add model" });
+    await add.click();
+    await add.click();
+    await expect(page.getByRole("combobox", { name: "Model 2" })).toHaveText("Codex · Blue");
+    // Return to the first field with the section heading scrolled out of view.
+    await selection.evaluate(field => field.scrollIntoView({ block: "start" }));
+    await selection.focus();
+    await waitForSettingsLayout(page);
+    const hits = await page.evaluate(() => window.checkModelSelectorHits());
+    expect(hits.checked).toBeGreaterThan(6);
+    expect(hits.violations).toEqual([]);
+    await selection.click();
+    await page.getByRole("option", { name: "Defaults" }).click();
+    await expect(selection).toHaveText("Defaults");
+  }
+});
+
 test("AI providers opens on the Providers list with Refresh and Set up an agent in view", async ({ page }) => {
   for (const [width, theme, platforms] of [[650, "dark", 6], [960, "light", 6], [1440, "dark", 0]] as const) {
     await page.setViewportSize({ width, height: 540 });

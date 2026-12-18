@@ -9,4 +9,5 @@ export function workflowGraphStorage(builtins: WorkflowGraph[]) {
 }
 
 export type { WorkflowGraphStore };
+export type { WorkflowEntry } from "@pwragent/sqlite-storage/workflow-graph-store";
 export type { WorkflowDelivery } from "@pwragent/sqlite-storage/workflow-setup-store";

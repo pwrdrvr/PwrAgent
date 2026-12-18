@@ -2695,6 +2695,8 @@ export type AppServerMcpElicitationResponse = {
 export type AppServerMcpElicitationRequestNotification = {
   method: "mcpServer/elicitation/request";
   params: AppServerPendingRequestNotification["params"] & {
+    /** Set only by the owner for a workflow gate independent of the provider turn. */
+    workflowApproval?: true;
     turnId: string | null;
     serverName: string;
     mode: "form" | "url";

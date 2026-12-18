@@ -46,6 +46,7 @@ import type {
 import type { DecisionModelListing } from "@pwragent/shared/decision-models";
 import { buildProviderPickerEntries } from "@pwragent/shared/provider-picker";
 import {
+  DEFAULT_MERGE_CONFLICT_WORKFLOW,
   DESKTOP_APPEARANCE_FONTS_DEFAULT,
   GIT_LFS_UNAVAILABLE_REASON,
 } from "@pwragent/shared/contracts/settings";
@@ -601,6 +602,42 @@ describe("SettingsScreen", () => {
     });
     expect(screen.getByText("sudo apt install ./beta.deb")).toBeInTheDocument();
     expect(screen.getByText(/Update failed: download interrupted/)).toBeInTheDocument();
+  });
+
+  it("uses the current window catalog for model selector previews as backends arrive and leave", async () => {
+    const target = { backend: "codex" as const, model: "fixture-mini" };
+    const factoryRouting = vi.fn<NonNullable<DesktopApi["factoryRouting"]>>(async request => ({
+      rules: [],
+      decision: request.action === "preview" ? {
+        original: target, effective: target, matchedRuleIds: [], matchedRules: [],
+        changed: false, auditReason: "unchanged", diagnostics: [],
+      } : undefined,
+    }));
+    const settings = createSettingsState();
+    const view = (cachedBackends: BackendSummary[]) => (
+      <SettingsScreen initialSection="saved-prompts" settings={settings} cachedBackends={cachedBackends}
+        desktopApi={{ factoryRouting }} onClose={() => undefined} />
+    );
+    const { rerender } = render(view([]));
+    const preview = await screen.findByRole("button", { name: "Dry run" });
+    expect(preview).toBeDisabled();
+    const catalog = {
+      kind: target.backend, label: "Codex", available: true,
+      launchpadOptions: { models: [{ id: target.model, label: "Fixture Mini" }] },
+    } as BackendSummary;
+    rerender(view([catalog]));
+    const picker = screen.getByRole("combobox", { name: "Caller's model" });
+    expect(picker).toHaveTextContent("Codex · Fixture Mini");
+    chooseSelectOption(screen.getByRole("combobox", { name: "Selection" }), "One model");
+    expect(preview).toBeEnabled();
+    await act(async () => { fireEvent.click(preview); });
+    expect(factoryRouting).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "preview",
+      selection: { worker: { kind: "unassigned" }, model: { kind: "concrete", target } },
+    }));
+    rerender(view([{ ...catalog, available: false }]));
+    expect(preview).toBeDisabled();
+    expect(picker).not.toHaveTextContent("Fixture Mini");
   });
 
   it.each([
@@ -12236,6 +12273,25 @@ describe("SettingsScreen", () => {
       expect(settings.refresh).toHaveBeenCalledOnce();
       expect(control).not.toBeChecked();
     });
+  });
+
+  it("keeps the workflow entry available while Auto-fix is off and explains legacy limits separately", () => {
+    const onOpenWorkflows = vi.fn();
+    const settings = createSettingsState(createSnapshot({
+      git: {
+        ...createSnapshot().git,
+        prAutoDispatchAllowed: { value: false, source: "config" },
+        mergeConflictWorkflow: { ...DEFAULT_MERGE_CONFLICT_WORKFLOW, enabled: true },
+      },
+    }));
+    render(<SettingsScreen initialSection="git" settings={settings} onClose={() => undefined}
+      onOpenWorkflows={onOpenWorkflows} />);
+    expect(screen.getByText(/No workflow or repair turn starts/)).toBeInTheDocument();
+    expect(screen.getByText(/Choose templates for merge conflicts/)).toBeInTheDocument();
+    expect(screen.getByText(/legacy Git setting no longer starts rebases/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open workflows" }));
+    expect(onOpenWorkflows).toHaveBeenCalledOnce();
+    expect(settings.writeConfig).not.toHaveBeenCalled();
   });
 
   it("configures GitHub Auto-fix PR and gates it on background PR status", async () => {

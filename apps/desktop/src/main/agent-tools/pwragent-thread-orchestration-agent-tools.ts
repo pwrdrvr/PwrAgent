@@ -57,12 +57,16 @@ import {
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { normalizePullRequestUrl, PULL_REQUEST_SET_MAX, PULL_REQUEST_SET_MIN, pullRequestSetProblem } from "../../shared/pull-request-review";
 
+import { factorySelectionSchema, parseFactorySelection } from "@pwragent/shared/turn-routing";
 export const PWRAGENT_THREAD_ORCHESTRATION_UNAVAILABLE_MESSAGE =
   "PwrAgent thread handoff tools are not available.";
 
 export type LocalThreadOrchestrationRequest<
   Operation extends PwrAgentThreadOrchestrationOperationName = PwrAgentThreadOrchestrationOperationName,
-> = PwrAgentThreadOrchestrationRequest<Operation> & { signal?: AbortSignal };
+> = PwrAgentThreadOrchestrationRequest<Operation> & {
+  signal?: AbortSignal;
+  scriptRouting?: import("./agent-tool-definition").AgentToolCallContext["scriptRouting"];
+};
 
 export type PwrAgentThreadOrchestrationHandler = (
   request: LocalThreadOrchestrationRequest,
@@ -214,6 +218,7 @@ export function buildPwrAgentThreadOrchestrationToolDefinitions(
           turnId: context.turnId,
         },
         ...(operation === "handoff_task" && context.signal ? { signal: context.signal } : {}),
+        ...(operation === "handoff_task" && context.scriptRouting ? { scriptRouting: context.scriptRouting } : {}),
         args: normalizedArgs,
       } as LocalThreadOrchestrationRequest);
       return threadOrchestrationResponseToAgentToolResult(response);
@@ -228,7 +233,7 @@ function descriptionForOperation(
     case "register_thread_worktree":
       return "Register a known current-profile thread's existing linked checkout for snapshot and cleanup, including outside PwrAgent roots. Use only when the operator explicitly requests ownership registration. Pass the target backend, threadId and exact canonical worktreePath. Find them with search_threads/get_thread_status. Register and unregister always show an operator approval card, including in Full Access. Registration changes no files and grants no immediate removal: idle, activity, shared-owner and snapshot protections still apply. Tracked edits and non-ignored untracked files are saved before removal. Ignored files are deleted without recovery. Main checkouts, aliases and unrelated paths are refused. Use action=inspect to read the receipt and validity without writes, or action=unregister to revoke authorization. Provider cwd, PR links, directory trust and to-project moves never authorize registration.";
     case "handoff_task":
-      return "Delegate to a PwrAgent child thread. Check turnStartFailure and turnError before proceeding. Reuse the returned child ID after a failure. Prefer this to backend spawning unless requested or required. Agent settings inherit from the current turn. Same-project handoffs create grouped subthreads in new worktrees by default. Children must edit, build and run Git only in their assigned worktree, even if another holds the branch. For any named or linked local project or directory, pass its path as cwd. For an isolated worktree in that project, set workspaceMode=new_worktree. Set branchName only to an existing base ref. Omit cwd only to inherit the current project. Cross-project handoffs are not grouped. Use fork or same_workspace only when the user requests them. Use project_local for the project checkout. workspaceMode=none creates an unscoped scratch workspace. Do not use none as a fallback for work in a named project. Provider overrides need a registered backend and exact model ID. Set environment to an environment id or name from the project's .codex/environments, or environment=none for no environment. Omit it to give a same-project child this thread's environment. Report a failed setup from the result's environment field. For PR investigations, follow the waiting-on-work guide. With continueAfter the child waits on the parent by default. To wake the parent, call manage_thread_dependencies after handoff with the child backend and threadId in conditions. Do not retry while startup is pending. Inspect pendingHandoffs and return threadLink verbatim.";
+      return "Delegate to a PwrAgent child thread. Prefer this to backend spawning unless requested or required. For any named or linked local project, pass its path as cwd and set workspaceMode=new_worktree for isolation. workspaceMode=none creates an unscoped scratch workspace. Children must edit, build and run Git only in their assigned worktree. Use fork or same_workspace only on user request. Inherit turn settings unless overridden. Set environment=none to skip setup. Check environment, turnStartFailure and turnError. Reuse the child ID on failure. Never retry pendingHandoffs. Return threadLink verbatim. With continueAfter the child waits on the parent by default. To wake the parent use manage_thread_dependencies with the child backend and threadId. For PR investigations follow the waiting-on-work guide. For Factory selection see routing_rule_test. Assigned workers require Full Access and accept only task, selection and optional title.";
     case "attach_thread_directory":
       return "Attach another Git directory to the current PwrAgent thread. Use this for user-requested cross-project work. Omit backend for the current thread. Use workspaceMode=local for the repository or new_worktree for a managed worktree. Default Access requires confirmation for an untrusted path. This tool does not change the primary cwd. To continue this thread in an existing worktree, use move_thread_workspace with direction=to-project and targetPath. Use detach_thread_directory to remove a temporary link.";
     case "detach_thread_directory":
@@ -330,10 +335,11 @@ function inputSchemaForOperation(
         required: ["task"],
         properties: {
           attachments: threadFilesSchema,
+          selection: factorySelectionSchema,
           task: {
             type: "string",
             description:
-              "Give the child a concrete task in its assigned checkout. Select the workspace with cwd and workspaceMode. Do not ask the child to create a worktree.",
+              "Task in the assigned checkout. Do not ask the child to create a worktree.",
           },
           title: {
             type: "string",
@@ -349,40 +355,40 @@ function inputSchemaForOperation(
             type: "string",
             enum: HANDOFF_TASK_SEED_MODES,
             description:
-              "`clean` starts a new thread and is the default. `fork` copies this transcript. Use `fork` only when the user requests it.",
+              "Default clean. Fork copies this transcript only on user request.",
           },
           groupingMode: {
             type: "string",
             enum: HANDOFF_TASK_GROUPING_MODES,
             description:
-              "`subthread` is the same-project default. `none` does not group the thread. Cross-project handoffs are never grouped.",
+              "subthread is the same-project default. Cross-project always ungrouped.",
           },
           workspaceMode: {
             type: "string",
             enum: HANDOFF_TASK_WORKSPACE_MODES,
             description:
-              "`new_worktree` is the default for workspace handoffs. Combine it with cwd when the user selects another local project. `same_workspace` requires groupingMode=subthread. `project_local` uses the selected project checkout. `none` creates an unscoped scratch workspace. Do not use `none` as a fallback for work in a named project. `same` aliases `same_workspace`.",
+              "Default new_worktree. Combine it with cwd for another project. same_workspace (alias same) requires groupingMode=subthread. project_local uses the checkout. none creates an unscoped scratch workspace. Do not use `none` as a fallback for named projects.",
           },
           cwd: {
             type: "string",
             description:
-              "Filesystem path of the workspace source. This field is required when the user names another local project. It is also required when the user links or references a local directory. Combine it with workspaceMode=new_worktree for an isolated worktree. Omit it only to inherit the current project. A path in task or context does not select cwd.",
+              "Path required when the user names another local project and required when the user links or references a local directory. A path in task or context does not select cwd. Omit only to inherit the project.",
           },
           messagingAttachment: {
             type: "string",
             enum: HANDOFF_TASK_MESSAGING_ATTACHMENT_MODES,
             description:
-              "Whether to attach the created thread to the current messaging location. Defaults to `auto` for messaging-originated turns and `none` otherwise.",
+              "Attach to this messaging location. Default auto for messaging turns, none otherwise.",
           },
           backend: {
             type: "string",
             description:
-              "Registered backend override. Omit it to inherit the current backend. Use `acp:grok` for Grok or `acp:opencode` for OpenCode.",
+              "Registered backend, e.g. `acp:grok` or `acp:opencode`. Defaults to current.",
           },
           model: {
             type: "string",
             description:
-              "Match the UI label in list_instance_projects backends[].modelOptions and pass its exact id, including aliases.",
+              "Exact model ID for the UI label in list_instance_projects backends[].modelOptions.",
           },
           modelOptions: modelOptionsSchema,
           reasoningEffort: {
@@ -397,17 +403,17 @@ function inputSchemaForOperation(
           branchName: {
             type: "string",
             description:
-              "For new_worktree. An existing local branch for attached mode, or an existing base ref such as origin/main for detached mode.",
+              "Use an existing local branch for attached mode or a base ref such as origin/main.",
           },
           worktreeBranchMode: {
             type: "string",
             enum: [...ATTACH_THREAD_DIRECTORY_WORKTREE_BRANCH_MODES],
-            description: "For new_worktree. Omit for a detached HEAD with legacy branch-name parsing. Set detached to resolve branchName as an exact ref or revision in the source checkout. Set attached with the exact name of an existing local branch.",
+            description: "Omit for legacy parsing and detached HEAD. detached uses an exact ref or revision. attached requires an existing local branch name.",
           },
           environment: {
             type: "string",
             description:
-              "Environment id or name from the project's `.codex/environments/*.toml`, or `none`. PwrAgent runs its setup in the child's workspace before the first turn. The child gets its Run commands and captured shell environment, such as PATH. Omit it and a same-project child inherits the parent thread's environment. A cross-project child gets none. An unknown name fails before a child exists and lists the available environments.",
+              "Project .codex/environments/*.toml ID or name, or none. By default a same-project child inherits the parent thread's environment, others get none. Setup supplies Run commands and shell environment before the first turn. Unknown names fail before creation and list choices.",
           },
           continueAfter: buildInitialContinueAfterInputSchema(
             "The child waits after its first turn starts.",
@@ -766,6 +772,12 @@ function normalizeHandoffTaskArgs(
 ): HandoffTaskToolArgs | undefined {
   const attachments = readThreadFiles(args.attachments);
   if (args.attachments !== undefined && !attachments) return undefined;
+  let selection;
+  try {
+    selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection, args);
+  } catch {
+    return undefined;
+  }
   const task = readTrimmedString(args.task);
   const worktreeBranchMode = readChoice(args.worktreeBranchMode, ATTACH_THREAD_DIRECTORY_WORKTREE_BRANCH_MODES);
   if (!task || (args.worktreeBranchMode !== undefined && !worktreeBranchMode)) {
@@ -781,6 +793,7 @@ function normalizeHandoffTaskArgs(
   return {
     ...(args.modelOptions !== undefined ? { modelOptions: args.modelOptions } : {}),
     task,
+    ...(selection ? { selection } : {}),
     ...(attachments ? { attachments } : {}),
     ...(readTrimmedString(args.title)
       ? { title: readTrimmedString(args.title) }

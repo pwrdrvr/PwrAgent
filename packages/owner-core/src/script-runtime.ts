@@ -1,19 +1,25 @@
+import { parseFactorySelection, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { createHash } from "node:crypto";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { promptSchema, type ScriptData, type ScriptPrompt } from "@pwragent/shared/scripts";
 import { scriptObject, type ScriptStorePort } from "./script-registry";
 
 export type ScriptCaller = {
+  routes?: TurnRouteDecision[];
+  /** Live selection checks finish before the model budget is charged. */
+  deferPromptAdmission?: boolean;
   project: string;
+  parentRunId?: string;
+  nested?(args: ScriptData, parentRunId: string, signal: AbortSignal): Promise<unknown>;
   workflow?: boolean;
   /** Absolute usage for this step. Reserve on admission and replace with measured spend. */
-  reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; tokens: number }): void;
+  reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }): void;
   decisionsAvailable?(): boolean | Promise<boolean>;
   toolAllowlist?: readonly string[];
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
   decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;
   select?(spec: ScriptData, signal: AbortSignal): Promise<unknown>;
-  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number): Promise<string>;
+  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number, admit?: () => void): Promise<string>;
 };
 
 export function scriptScope(project: string, slug: string): string {
@@ -33,7 +39,8 @@ export function scriptPrompt(args: ScriptData): ScriptPrompt {
     || [backend, model, reasoningEffort, selector, role, serviceTier, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > fields.model.maxLength))) {
     throw new ScriptToolError("VALIDATION_ERROR");
   }
-  return { prompt, backend, model, reasoningEffort, selector, role, serviceTier, cwd, maxTokens } as ScriptPrompt;
+  const selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection, args);
+  return { ...(selection ? { selection } : {}), prompt, backend, model, reasoningEffort, selector, role, serviceTier, cwd, maxTokens } as ScriptPrompt;
 }
 
 export function decisionArgs(name: string, args: ScriptData): ScriptData {

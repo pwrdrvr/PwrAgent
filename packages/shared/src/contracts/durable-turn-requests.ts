@@ -34,6 +34,8 @@ export type GetDurableTurnRequest = {
   threadId: string;
 };
 export type DurableTurnReceipt = {
+  /** Owner-verified PWF3 digest, retained alongside the local deduplication hash. */
+  nativePayloadHash?: string;
   version: 1;
   id: string;
   payloadHash: string;

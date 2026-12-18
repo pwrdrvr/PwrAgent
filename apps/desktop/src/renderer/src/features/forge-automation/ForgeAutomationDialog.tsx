@@ -197,7 +197,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
             <p className="forge-automation-dialog__hint">
               {unsaved
                 ? "Save or undo changes before opening workflows."
-                : "Choose a pull request template and set its scope for this project."}
+                : "Check which templates include this project or set up a workflow."}
             </p>
           </div>
         )}
@@ -258,12 +258,12 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
           </div>
         ) : (
           <fieldset className="forge-automation-dialog__group forge-automation-dialog__fieldset">
-            <legend className="forge-automation-dialog__label">Start turns automatically for</legend>
+            <legend className="forge-automation-dialog__label">Handle automatically</legend>
             {option({
               id: `${optionId}-conflicts`,
               type: "checkbox",
               title: "Merge conflicts",
-              description: "Auto-fix rebases a PR that can no longer merge.",
+              description: "Auto-fix runs the matching enabled workflow first. A successful rebase stays quiet. The thread takes over if resolution fails or no workflow applies.",
               checked: draft.autoFixMergeConflicts,
               onChange: () => update({ autoFixMergeConflicts: !draft.autoFixMergeConflicts }),
             })}
@@ -271,7 +271,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
               id: `${optionId}-ci`,
               type: "checkbox",
               title: "Failing CI",
-              description: "Auto-fix repairs a failed check on the PR's head commit.",
+              description: "Auto-fix sends the failure to the matching enabled workflow. Without a match, the thread handles the repair.",
               checked: draft.autoFixCiFailures,
               onChange: () => update({ autoFixCiFailures: !draft.autoFixCiFailures }),
             })}
@@ -284,7 +284,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
               onChange: () => update({ prWatches: !draft.prWatches }),
             })}
             <p className="forge-automation-dialog__hint">
-              These only turn things off for this project. A thread whose own Auto-fix is off stays off.
+              For CI failures and merge conflicts, Auto-fix PR must also be on in Git Settings and on the thread.
             </p>
           </fieldset>
         )}

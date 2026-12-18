@@ -38,8 +38,6 @@ export interface Options extends crypto.Negotiation {
   directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
-  /** Local transcript and reply operations must never fall through to peer RPC. */
-  handleThread?: (frame: Pwf3Frame, signal: AbortSignal, session: Session) => Promise<void>;
   pins(): readonly crypto.Pin[];
   observePairing?: (peer: crypto.Peer) => void;
   now(): number;
@@ -70,9 +68,6 @@ const methods = new Map<string, readonly [bigint, number, number]>([
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
-  ["thread.readPage", [2n, 2, 1]],
-  ["thread.reply", [7n, 2, 1]],
-  ["thread.receipt", [7n, 2, 1]],
   ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
 ]);
@@ -938,9 +933,7 @@ export class Session {
       || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
       return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
-    const localThread = method === "thread.readPage" || method === "thread.reply" || method === "thread.receipt";
-    if (!rule || (localThread && (!this.options.handleThread || envelope.has(5)))
-      || (this.localGrant & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
+    if (!rule || (this.localGrant & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }
     if (!native && rule[0] & 1n && !this.profiles?.get(1)) {
@@ -952,8 +945,7 @@ export class Session {
     this.running.set(streamId, { task, required: rule[0], native });
     const timer = setTimeout(() => this.cancelReply(streamId), Math.min(left, 2147483647));
     try {
-      if (localThread) await this.options.handleThread!(frame, task.signal, this);
-      else await this.options.handle(frame, task.signal, this);
+      await this.options.handle(frame, task.signal, this);
     } catch (error) {
       // A rejected sendStream wakes a producer blocked on the cancelled RPC.
       if (!task.signal.aborted) throw error;

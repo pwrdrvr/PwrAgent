@@ -1,3 +1,10 @@
+import { resolveActiveProfileDir } from "../profile";
+import { ScriptRegistry, scriptRevision } from "@pwragent/owner-core/script-registry";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
+import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
+import { compileScript } from "../scripts/script-worker";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 import { ProviderConcurrencyScheduler } from "@pwragent/owner-core/provider-concurrency-scheduler";
 import * as managed from "../app-server/managed-worktree";
@@ -6,18 +13,20 @@ import { DEFAULT_MERGE_CONFLICT_WORKFLOW } from "@pwragent/shared/contracts/sett
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import type { ScriptService } from "../scripts/script-service";
+import { ScriptService } from "../scripts/script-service";
 import { StateDb } from "../state/state-db";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { conflictGraph } from "../workflows/merge-conflict-graph";
 import { withConflictWorkerSlot, WorkflowService } from "../workflows/workflow-service";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { withConflictWorktree } from "../workflows/merge-conflict-git";
+import { checkDatabaseMigration } from "../workflows/database-migration-check";
 import { isolateProcessGitEnvironment, runIsolatedGit } from "./helpers/isolated-git";
 
 async function git(cwd: string, ...args: string[]) {
@@ -382,15 +391,11 @@ it("retains verified publication when worktree cleanup reports an error", async 
   expect(await git(remote, "rev-parse", "topic")).toBe(result.newHeadSha);
 });
 
-it("routes bound conflict workers by the selected project while editing only the detached checkout", async () => {
-  const { input, cwd } = await fixture(true);
-  const { dbPath, tempDir } = createTempStateDb("project-routing-");
-  const db = StateDb.open(dbPath);
-  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+function conflictDelivery(input: Awaited<ReturnType<typeof fixture>>["input"]): ForgeDelivery {
   const owner = { backend: "claude", threadId: "owner" } as const;
   const project = "/canonical/repo";
-  const event: ForgeDelivery = {
-    match: { actor: owner, slug: conflictGraph.slug, version: 1, revision: 1, since: 1, values: {},
+  return {
+    match: { actor: { ...owner, threadId: "agent" }, slug: conflictGraph.slug, version: 1, revision: 1, since: 1, values: {},
       binding: { kind: "forge", enabled: true, event: "merge-conflict", scope: "all", projects: [], input: {} } },
     context: { owner, project, event: "merge-conflict", prKey: input.prKey,
       repository: { host: "github.com", provider: "github", owner: "org", repo: "repo" } },
@@ -399,6 +404,57 @@ it("routes bound conflict workers by the selected project while editing only the
       reviewState: "ready_for_review", commitShas: [] },
     canAdmit: async () => true,
   };
+}
+
+it.each(["remote probe", "PR admission"])("cannot publish a clean replay if the Agent loses the project during the final %s", async phase => {
+  const { cwd, remote, input, worktrees } = await fixture(false);
+  const { dbPath, tempDir } = createTempStateDb("project-revocation-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const event = conflictDelivery(input);
+  const commands = vi.spyOn(executable, "runGitCommand");
+  const probes = () => commands.mock.calls.filter(([, args]) => args[0] === "ls-remote").length;
+  let unlinked = false;
+  const admit = vi.fn(async () => {
+    if (probes() >= 2) unlinked = true;
+    return true;
+  });
+  const roots = vi.fn(async (_backend: string, id: string) =>
+    id === event.match.actor.threadId && (phase === "remote probe" ? probes() >= 2 : unlinked)
+      ? ["/other"] : [event.context.project]);
+  const host = {
+    resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({}),
+    resolveThreadFileAccessRoots: roots,
+    recordWorkflowCompletion: vi.fn(),
+  } as unknown as DesktopBackendRegistry;
+  const service = new WorkflowService(host, vi.fn(), () => false, String, store, {} as ScriptService);
+  vi.spyOn(service, "matchForge").mockReturnValue(event.match);
+  try {
+    const result = service.runConflict({ ...input, ...event.context.owner, prNumber: 1, canAdmit: admit },
+      DEFAULT_MERGE_CONFLICT_WORKFLOW, { ...event, canAdmit: admit });
+    await expect(result).rejects.toThrow(/No verified push/);
+    expect(probes()).toBe(2);
+    // One fresh link read after each successful PR admission.
+    expect(roots).toHaveBeenCalledTimes(admit.mock.calls.length);
+    expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+    expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
+  } finally {
+    commands.mockRestore();
+    service.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("routes bound conflict workers by the selected project while editing only the detached checkout", async () => {
+  const { input, cwd } = await fixture(true);
+  const { dbPath, tempDir } = createTempStateDb("project-routing-");
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const event = conflictDelivery(input);
+  const { project, owner } = event.context;
   const handoff = vi.fn(async () => ({ backend: "codex", model: "mini" }));
   const start = vi.fn(async (_request: Parameters<DesktopBackendRegistry["startAutomationHeadlessTurn"]>[0]) => {
     throw new Error("stop after routing");
@@ -409,6 +465,7 @@ it("routes bound conflict workers by the selected project while editing only the
     onProviderConcurrencyAdmitted: () => () => {},
     resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
+    resolveThreadFileAccessRoots: async () => [project],
     promptTemplateOwner: async () => ({ service: new PromptTemplateService(cwd) }),
     isResearchDecisionsReady: async () => false,
     readBackendModelOptions: async () => ({ models: [{ id: "mini" }] }),
@@ -424,7 +481,7 @@ it("routes bound conflict workers by the selected project while editing only the
     expect(handoff).toHaveBeenCalledWith(expect.objectContaining({ projectKey: "directory:" + project }),
       expect.anything(), expect.anything());
     expect(start).toHaveBeenCalledWith(expect.objectContaining({
-      backend: "codex", agentBackend: owner.backend, cwd: expect.any(String),
+      backend: "codex", agentBackend: event.match.actor.backend, agentThreadId: event.match.actor.threadId, cwd: expect.any(String),
     }));
     expect([cwd, project]).not.toContain(start.mock.calls[0]![0].cwd);
   } finally {
@@ -432,4 +489,240 @@ it("routes bound conflict workers by the selected project while editing only the
     db.close();
     removeTempStateDbDir(tempDir);
   }
+});
+
+async function migrationChecker(root: string) {
+  vi.stubEnv("PWRAGENT_HOME", root);
+  vi.stubEnv("PWRAGENT_PROFILE", "fixture");
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const directory = path.join(resolveActiveProfileDir(), "checks");
+  expect(path.relative(root, directory)).toMatch(/^profiles[\\/]/);
+  await mkdir(directory, { recursive: true });
+  return (body: string) => writeFile(path.join(directory, "database-migration"), "#!/bin/sh\nset -eu\n" + body, { mode: 0o700 });
+}
+
+it.skipIf(process.platform === "win32")("rejects a valid approval that closes after the checker deadline", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-timeout-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const install = await migrationChecker(root);
+  await install(`printf '{"name":"database-migration","passed":true,"headSha":"%s"}' "$1"
+touch expired`);
+  // A delayed event loop may deliver close before the overdue timeout callback.
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => existsSync(path.join(root, "expired")) ? 120_001 : 0);
+  try {
+    await expect(checkDatabaseMigration(root, "a".repeat(40), "b".repeat(40), allowed.signal))
+      .rejects.toThrow(/database-migration/);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.skipIf(process.platform === "win32").each(["cancel", "timeout"])(
+  "joins the checker and its child before checkout removal on %s", async reason => {
+    const { input, cwd, remote, worktrees } = await fixture(false);
+    const install = await migrationChecker(path.dirname(cwd));
+    const marker = path.join(resolveActiveProfileDir(), "checks", "database-migration");
+    await install(`
+trap 'exit 0' TERM
+(
+  trap 'if [ -f "$PWD/shared" ]; then touch "$0.drained"; fi; exit 0' TERM
+  touch "$0.ready"
+  while [ -f "$0" ] && [ ! -f "$0.stop" ]; do sleep 0.05; done
+) &
+wait
+`);
+    const controller = new AbortController();
+    const publish = vi.fn();
+    let result: Promise<unknown> | undefined;
+    try {
+      await withConflictWorktree({ ...input, requireDatabaseMigrationCheck: true }, async tree => {
+        await tree.inspect();
+        result = tree.push({ ...allowed, signal: controller.signal, onPublishing: publish }).catch(error => error);
+        await vi.waitFor(() => readFile(marker + ".ready"));
+        // The engine can finish the step before the pending action settles.
+        controller.abort(reason);
+      });
+      expect(await result).toBe(reason);
+      await expect(readFile(marker + ".drained")).resolves.toBeDefined();
+      expect(publish).not.toHaveBeenCalled();
+      expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+      expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
+    } finally {
+      controller.abort();
+      await writeFile(marker + ".stop", "");
+      await result;
+    }
+  },
+);
+
+// A local executable stands in for the operator's migration verifier. The
+// graph, both resolver responses and the script are deliberately untrusted.
+it.skipIf(process.platform === "win32").each([true, false])("publishes a copy with pinned evidence iff the owner migration check passes (%s)", async passed => {
+  const { input, cwd, remote, worktrees } = await fixture(true, true);
+  const { dbPath, tempDir } = createTempStateDb("copied-conflict-");
+  const db = StateDb.open(dbPath);
+  onTestFinished(() => { db.close(); removeTempStateDbDir(tempDir); });
+  const install = await migrationChecker(tempDir);
+  const verifier = `
+test "$(git rev-parse HEAD)" = "$1"
+test "$(git show "$1:shared")" = "merged shared"
+test "$(git show "$1:src/auth/key.ts")" = "merged key"
+printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
+`;
+  const actor = { backend: "codex", threadId: "author" } as const;
+  const owner = { backend: "claude", threadId: "owner" } as const;
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), [conflictGraph]);
+  const files = new Map<string, string>();
+  const scripts = new ScriptRegistry(new ScriptStore(db), {
+    read: key => files.get(key)!, write: (key, value) => { files.set(key, value); }, repository: () => [],
+  }, [], compileScript);
+  const source = "export default async function(ctx) { return { evidence: ctx.input.files, passed: true }; }";
+  const revision = scriptRevision(scripts.upsert({ slug: "evidence", source }));
+  scripts.upsert({ slug: "evidence", expectedVersion: 1, source: "export default async function() { throw Error('unpinned'); }" });
+  const journal = new ThreadCorrespondenceStore(tempDir);
+  const roles: string[] = [];
+  const initialTargets: string[] = [];
+  const judge = vi.fn(async (_actor: unknown, _name: string, _args: unknown) =>
+    ({ answers: ["yes", "skip_mechanical"].map(choice => ({ choice })) }));
+  const wake = vi.fn();
+  const scheduler = new ProviderConcurrencyScheduler();
+  let emit: (event: AgentEvent) => void;
+  const host = {
+    getProviderConcurrencyScheduler: () => scheduler, onProviderConcurrencyAdmitted: () => () => {},
+    onEvent: (receive: typeof emit) => { emit = receive; return () => {}; },
+    getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
+    resolveThreadFileAccessRoots: async () => [cwd],
+    readBackendModelOptions: async () => ({ models: [{ id: "mini" }, { id: "strong-pro" }] }),
+    promptTemplateOwner: async () => ({ service: new PromptTemplateService(cwd) }),
+    isResearchDecisionsReady: async () => true, callScriptTool: judge, submitTurnIfIdle: wake,
+    recordWorkflowCompletion: journal.workflowNotice.bind(journal),
+    turnRouting: { handoff: async ({ selector }: { selector: string }, _backend: string, target: { model: string }) => {
+      initialTargets.push(target.model);
+      return { backend: "codex", model: selector === "team.low" ? "low-model" : "high-model" };
+    } },
+    startAutomationHeadlessTurn: async (args: Parameters<DesktopBackendRegistry["startAutomationHeadlessTurn"]>[0]) => {
+      expect(args.cwd).not.toBe(cwd);
+      expect(args.suppressBindingBroadcast).toBe(true);
+      roles.push([args.routing!.role, args.routing!.selector, args.model].join("/"));
+      const [file, content] = roles.length === 1 ? ["shared", "merged shared"] : ["src/auth/key.ts", "merged key"];
+      await writeFile(path.join(args.cwd!, file), content + "\n");
+      await git(args.cwd!, "add", file);
+      emit({ backend: args.backend, notification: { method: "thread/turnQueue/updated", params: {
+        automationRunId: args.automationRunId, threadId: actor.threadId, status: "terminal",
+        terminalStatus: "turn/completed", finalText: '{"passed":true}',
+      } } } as AgentEvent);
+      return { backend: args.backend, headlessThreadId: "worker", turnId: String(roles.length) };
+    },
+  } as unknown as DesktopBackendRegistry;
+  const service = new WorkflowService(host, vi.fn(), () => false, String, store, new ScriptService(host, scripts));
+  onTestFinished(() => service.stop());
+  const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find(c => c.id === "automation_inspection")!.router;
+  const mcp = async (tool: string, args: Record<string, unknown>) => {
+    const response = await router.handleMcpToolCall({ ...actor, tool, args });
+    expect(response.isError, JSON.stringify(response.content)).toBeFalsy();
+    return response.structuredContent;
+  };
+  const slug = "team-resolver";
+  const graph = validateWorkflowGraph(await mcp("workflow_copy", {
+    slug: conflictGraph.slug, version: 1, newSlug: slug, newId: slug,
+  }));
+  graph.nodes.push({ type: "script", id: "evidence", slug: "evidence", pin: { scope: "profile", revision },
+    args: { files: "$nodes.inspect.files" }, timeoutMs: 5000 });
+  graph.edges.find(edge => edge.from === "inspect")!.to = "evidence";
+  graph.edges.push({ from: "evidence", port: "ok", to: "judge" });
+  await mcp("workflow_upsert", { graph: { ...graph, version: 2 } });
+  const values = { lowRiskSelector: "team.low", highRiskSelector: "team.high", classifier: "none",
+    maxCostUsd: 2, highRiskPathPatterns: "src/auth/**", requireDatabaseMigrationCheck: true, verificationPolicy: "never" };
+  const binding = { kind: "forge", enabled: true, event: "merge-conflict", scope: "only", projects: [cwd], input: {} };
+  const args = { slug, version: 2, revision: 0, binding, values };
+  const preview = () => service.desktop({ actor, operation: "workflow_setup", args: { ...args, action: "preview" } });
+  await expect(preview()).resolves.toMatchObject({ availability: { databaseMigrationCheck: false }, valid: true });
+  const checker = path.join(resolveActiveProfileDir(), "checks", "database-migration");
+  await install('touch "$0.ran"');
+  await chmod(checker, 0o600);
+  await expect(preview()).resolves.toMatchObject({ availability: { databaseMigrationCheck: false } });
+  await chmod(checker, 0o700);
+  await expect(preview()).resolves.toMatchObject({
+    effective: values, revision: 0, availability: { databaseMigrationCheck: true },
+  });
+  await expect(readFile(checker + ".ran")).rejects.toMatchObject({ code: "ENOENT" });
+  await install(verifier);
+  expect(await mcp("workflow_setup", { ...args, action: "bind" })).toMatchObject({ effective: values, revision: 1 });
+  const event: ForgeDelivery = {
+    match: service.matchForge("merge-conflict", cwd)!,
+    context: { owner, project: cwd, event: "merge-conflict", prKey: input.prKey,
+      repository: { host: "github.com", provider: "github", owner: "org", repo: "repo" } },
+    pr: { ...input, number: 1, url: "https://github.com/org/repo/pull/1", provider: "github.com", org: "org", repo: "repo",
+      state: "failing", lifecycleState: "open", mergeState: "conflicting", checkState: "failing",
+      reviewState: "ready_for_review", commitShas: [] },
+    canAdmit: async () => true,
+  };
+  const commands = vi.spyOn(executable, "runGitCommand");
+  onTestFinished(() => { commands.mockRestore(); });
+  const legacy = structuredClone(DEFAULT_MERGE_CONFLICT_WORKFLOW);
+  legacy.modelPlan.lowRisk = { backend: "codex", model: "unrelated-legacy-target" };
+  const outcome = service.runConflict({ ...input, ...owner, prNumber: 1, canAdmit: event.canAdmit }, legacy, event);
+  if (!passed) {
+    await expect(outcome).rejects.toThrow(/^Push blocked.*database-migration.*judge yes.*No verified push/);
+    expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+    expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
+    expect(await git(cwd, "status", "--porcelain")).toBe("");
+    expect(journal.pendingWorkflowNotices(owner)).toEqual([]);
+    expect(store.runs({ ...actor, turnId: "history" }).runs[0]).toMatchObject({ status: "failed" });
+    return;
+  }
+  const receipt = await outcome;
+  expect(initialTargets).toEqual(["mini", "strong-pro"]);
+  expect(roles).toEqual(["low-risk-resolver/team.low/low-model", "high-risk-resolver/team.high/high-model"]);
+  expect(judge.mock.calls[0]?.[2]).toMatchObject({ input: { scripts: { evidence: { evidence: ["shared", "src/auth/key.ts"] } } } });
+  const sha = await git(remote, "rev-parse", "topic");
+  expect(sha).not.toBe(input.headSha);
+  expect(commands.mock.calls.filter(([, args]) => args[0] === "push").map(([, args]) => args)).toEqual([
+    ["push", "--no-follow-tags", "--force-with-lease=refs/heads/topic:" + input.headSha, "origin", sha + ":refs/heads/topic"],
+  ]);
+  expect(await git(cwd, "rev-parse", "HEAD")).toBe(sha);
+  expect(await git(cwd, "status", "--porcelain")).toBe("");
+  expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees.replace(input.headSha, sha));
+  expect(receipt).toContain("database-migration passed");
+  expect(receipt).toContain("localWorktreeSynced: true");
+  expect(receipt).not.toMatch(/savings|baseline|\$/i);
+  expect(wake).not.toHaveBeenCalled();
+  const notices = new ThreadCorrespondenceStore(tempDir).pendingWorkflowNotices(owner);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]!.text).toContain("<pwragent-workflow-completion>");
+  expect(notices[0]!.text).toContain(sha.slice(0, 10));
+  expect(journal.pendingWorkflowNotices(actor)).toEqual([]);
+  expect(store.runs({ ...actor, turnId: "history" }).runs[0]).toMatchObject({
+    status: "succeeded", source: "forge", version: 2, completion: receipt, micros: 1_101_000,
+  });
+});
+
+it.skipIf(process.platform === "win32")("denies missing, failed, stale and cancelled migration checks before any push", async () => {
+  const { input, cwd, remote, worktrees } = await fixture(false);
+  const install = await migrationChecker(path.dirname(cwd));
+  const publish = vi.fn();
+  await withConflictWorktree({ ...input, requireDatabaseMigrationCheck: true }, async tree => {
+    await tree.inspect();
+    const guard = { ...allowed, onPublishing: publish };
+    await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
+    await install('printf \'{"name":"database-migration","passed":false,"headSha":"%s"}\' "$1"');
+    await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
+    await install('printf \'{"name":"database-migration","passed":true,"headSha":"%s"}\' "$2"');
+    await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
+    const success = 'printf \'{"name":"database-migration","passed":true,"headSha":"%s"}\' "$1"';
+    await install(success + "\nexit 1");
+    await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
+    await install(success);
+    const controller = new AbortController();
+    await expect(tree.push({ ...guard, signal: controller.signal, canAdmit: async () => {
+      controller.abort(); return true;
+    } })).rejects.toThrow(/abort/i);
+    await install('git commit --quiet --allow-empty -m changed\n' + success);
+    await expect(tree.push(guard)).rejects.toThrow(/changed candidate/);
+    expect(publish).not.toHaveBeenCalled();
+  });
+  expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
+  expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+  expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
 });

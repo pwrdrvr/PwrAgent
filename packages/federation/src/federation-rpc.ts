@@ -9,9 +9,12 @@ import type {
   FederationServiceDataEnvelope,
 } from "@pwragent/shared/contracts/federation";
 import type { ServiceStreamData } from "@pwragent/shared/contracts/federation-services";
+import type { CodexEnvironmentSetupProgressEvent } from "@pwragent/shared/contracts/agent";
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
 import { serviceDataEnvelope } from "./federation-service-envelope";
 import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
+import { setupProgressDemandForRequest, setupProgressDemandKey, setupProgressMatchesDemand,
+  type FederationSetupProgressDemand } from "./federation-setup-progress";
 
 type WaiterDeadlineSpec =
   | { kind: "none" }
@@ -30,6 +33,8 @@ type RequestWaiter = {
 type PendingRequest = {
   id: string;
   method: string;
+  setupProgressDemand?: FederationSetupProgressDemand;
+  setupProgressIndexed: boolean;
   singleFlightKey?: string;
   dispatched: boolean;
   waiters: Set<RequestWaiter>;
@@ -67,6 +72,7 @@ export function hasFederationErrorCode(
 export class FederationRpcEndpoint {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly singleFlight = new Map<string, PendingRequest>();
+  private readonly setupProgressDemandCounts = new Map<string, number>();
   private readonly notificationPrefix = `federation-notification:${randomUUID()}:`;
   private notificationCount = 0;
 
@@ -158,6 +164,8 @@ export class FederationRpcEndpoint {
     const entry: PendingRequest = {
       id,
       method: params.method,
+      setupProgressDemand: setupProgressDemandForRequest(params.method, params.params),
+      setupProgressIndexed: false,
       singleFlightKey: params.singleFlightKey,
       dispatched: false,
       waiters: new Set(),
@@ -239,6 +247,14 @@ export class FederationRpcEndpoint {
     this.singleFlight.delete(key);
   }
 
+  /** Receiver-side demand for a notification produced by an active RPC. */
+  hasDispatchedSetupProgressDemand(event: CodexEnvironmentSetupProgressEvent): boolean {
+    if (!event || typeof event !== "object" || typeof event.directoryKey !== "string") return false;
+    const demand = { directoryKey: event.directoryKey, operationId: event.operationId };
+    return setupProgressMatchesDemand(demand, event)
+      && (this.setupProgressDemandCounts.get(setupProgressDemandKey(demand)) ?? 0) > 0;
+  }
+
   /** One-way message to the remote instance. A returned promise is transport backpressure. */
   notify(method: string, params: unknown): void | Promise<void> {
     const envelope: FederationNotificationEnvelope = {
@@ -307,6 +323,7 @@ export class FederationRpcEndpoint {
         settled = true;
         cleanup();
         entry.waiters.delete(waiter);
+        if (entry.waiters.size === 0) this.unindexSetupProgressDemand(entry);
         if (entry.waiters.size === 0 && this.pending.get(entry.id) === entry) {
           // If the envelope is still queued locally (not yet on the wire), drop
           // it from the send queue now. If a single-flight request is ALREADY
@@ -363,6 +380,7 @@ export class FederationRpcEndpoint {
         timeoutNow,
       };
       entry.waiters.add(waiter);
+      if (entry.dispatched) this.indexSetupProgressDemand(entry);
       options.signal?.addEventListener("abort", onAbort, { once: true });
       if (options.deadline.kind === "absolute") {
         armTimer(options.deadline.deadlineAt - this.now());
@@ -377,6 +395,7 @@ export class FederationRpcEndpoint {
     if (this.pending.get(entry.id) !== entry) {
       return;
     }
+    this.indexSetupProgressDemand(entry);
     for (const waiter of [...entry.waiters]) {
       waiter.armRelativeTimer();
     }
@@ -402,6 +421,7 @@ export class FederationRpcEndpoint {
   }
 
   private detachPending(entry: PendingRequest, cancelQueued: boolean): void {
+    this.unindexSetupProgressDemand(entry);
     if (this.pending.get(entry.id) === entry) {
       this.pending.delete(entry.id);
     }
@@ -414,6 +434,22 @@ export class FederationRpcEndpoint {
     if (cancelQueued && !entry.dispatched) {
       this.options.cancelEnvelope?.(entry.id);
     }
+  }
+
+  private indexSetupProgressDemand(entry: PendingRequest): void {
+    if (entry.setupProgressIndexed || !entry.setupProgressDemand || entry.waiters.size === 0) return;
+    const key = setupProgressDemandKey(entry.setupProgressDemand);
+    this.setupProgressDemandCounts.set(key, (this.setupProgressDemandCounts.get(key) ?? 0) + 1);
+    entry.setupProgressIndexed = true;
+  }
+
+  private unindexSetupProgressDemand(entry: PendingRequest): void {
+    if (!entry.setupProgressIndexed || !entry.setupProgressDemand) return;
+    const key = setupProgressDemandKey(entry.setupProgressDemand);
+    const count = this.setupProgressDemandCounts.get(key) ?? 0;
+    if (count <= 1) this.setupProgressDemandCounts.delete(key);
+    else this.setupProgressDemandCounts.set(key, count - 1);
+    entry.setupProgressIndexed = false;
   }
 
   private rejectWaiters(entry: PendingRequest, error: Error): void {

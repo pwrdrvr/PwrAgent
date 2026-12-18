@@ -6,7 +6,7 @@ import {
 } from "@pwragent/shared/workflow-setup";
 
 export type WorkflowEntry = Pick<WorkflowGraph, "id" | "slug" | "version"> & { builtin?: boolean };
-export type WorkflowTarget = { slug: string; action: "use" | "copy" | "inspect" | "triggers"; event?: WorkflowForgeEvent };
+export type WorkflowTarget = { runId?: string; slug: string; action: "use" | "copy" | "inspect" | "triggers"; event?: WorkflowForgeEvent };
 
 export const forgeLabels: Record<WorkflowForgeEvent, string> = {
   "merge-conflict": "Merge conflict",
@@ -15,10 +15,10 @@ export const forgeLabels: Record<WorkflowForgeEvent, string> = {
   "pr-merged": "Pull request merged",
 };
 const descriptions: Record<WorkflowForgeEvent, [string, string]> = {
-  "merge-conflict": ["Resolve merge conflicts", "Review a conflicting pull request and decide how to repair it."],
-  "ci-failure": ["Investigate failing CI", "Check failed builds and decide which failures need a fix."],
-  "pr-review": ["Screen pull request reviews", "Sort incoming feedback and identify comments that need action."],
-  "pr-merged": ["Continue after merge", "Resume follow-up work when a pull request merges."],
+  "merge-conflict": ["Resolve merge conflicts", "Auto-fix tries a rebase first. A verified push leaves a receipt. If resolution fails, the thread takes over."],
+  "ci-failure": ["Investigate failing CI", "Compare failures with recent base builds. For nonconflicting PRs, Auto-fix PR uses the bound workflow instead of starting a repair turn."],
+  "pr-review": ["Screen pull request reviews", "Screen untrusted feedback by topic. Screening never authorizes a repair or a reply."],
+  "pr-merged": ["Continue after merge", "Draft a follow-up after a verified merge. The proposal runs no actions."],
 };
 
 export function stockEvent(slug: string) {

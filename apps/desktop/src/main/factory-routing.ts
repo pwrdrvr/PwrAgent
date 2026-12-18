@@ -1,13 +1,13 @@
 import { checkRouteScope, checkRoutingVersion } from "@pwragent/owner-core/turn-routing-engine";
 import {
-  parseTurnRouteContext, parseTurnRoutingRule, routeId, routeObject, type FactoryRoutingResult,
+  parseFactorySelection, parseTurnRouteContext, parseTurnRoutingRule, routeId, routeObject, type FactoryRoutingResult,
 } from "@pwragent/shared/turn-routing";
 import type { TurnRoutingService } from "./turn-routing";
 
 // The settings editor manages named selectors only. Leave unrelated profile
 // rules and credential routing to the existing full-access routing tools.
 export async function factoryRouting(service: TurnRoutingService, request: unknown): Promise<FactoryRoutingResult> {
-  const input = routeObject(request, ["action", "rule", "id", "context", "expectedVersion"]);
+  const input = routeObject(request, ["action", "rule", "id", "context", "expectedVersion", "selection"]);
   const store = service.storage;
   const editableVersion = (id: string) => {
     const previous = store.get(id);
@@ -43,10 +43,12 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
       const proposed = input.rule === undefined ? undefined : { ...candidate(), version: 0 };
       if (proposed) editableVersion(proposed.id);
       snapshot = store.list();
-      decision = await service.preview(parseTurnRouteContext(input.context), proposed, snapshot);
+      const selection = input.selection === undefined ? undefined : parseFactorySelection(input.selection);
+      decision = await service.preview(parseTurnRouteContext(input.context), proposed, snapshot, selection);
       break;
     }
     default: throw new Error("Invalid selector action.");
   }
-  return { rules: (snapshot ?? store.list()).filter(rule => rule.match.selector && !rule.set.apiKeyId && !rule.set.authProfileId), decision };
+  const recent = input.action === "list" ? store.recentSelections?.() : undefined;
+  return { ...(recent?.length ? { recent } : {}), rules: (snapshot ?? store.list()).filter(rule => rule.match.selector && !rule.set.apiKeyId && !rule.set.authProfileId), decision };
 }

@@ -1044,7 +1044,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       <CloudflareSetup
         pairingSession={pairingSession}
         edgePolicyRevision={edgePolicyRevision}
-        phones={(enabled, checking) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} pairRef={pairPhone} />}
+        phones={(enabled, checking, repair) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} repair={repair} pairRef={pairPhone} />}
         onPair={() => pairPhone.current?.()}
         api={props.desktopApi}
         // The saved listener, not the form's unsaved edits: Create writes

@@ -14567,6 +14567,65 @@ describe("useThreadSessionState", () => {
     expect(result.current.pendingStatusText).toBe("Thinking");
   });
 
+  it("keeps a workflow approval through provider completion without reviving the turn on reload", async () => {
+    let emit!: (event: AgentEvent) => void;
+    const threadId = "thread-1";
+    const thread = buildThread({ id: threadId, updatedAt: 1_000 });
+    const request = {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId, turnId: null, requestId: "workflow-approval", workflowApproval: true,
+        serverName: "PwrAgent Workflow", mode: "form", message: "Continue?", _meta: null,
+        requestedSchema: { type: "object", properties: {} },
+      },
+    } as const;
+    let pendingRequest: AppServerPendingRequestNotification | undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: listener => { emit = listener; return () => undefined; },
+      readThread: async () => ({ ...readThreadResponse({ entries: [], hasPreviousPage: false }), pendingRequest }),
+    };
+    const { result } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+    await waitForThreadHydration(result);
+    const turnId = "trigger";
+    act(() => emit({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId, turnId, turn: { id: turnId, status: "inProgress" } },
+    } }));
+    pendingRequest = request;
+    act(() => emit({ backend: "codex", notification: request }));
+    expect(result.current.activeTurnId).toBe(turnId);
+    expect(result.current.pendingMcpInteraction?.requestId).toBe(request.params.requestId);
+    act(() => emit({ backend: "codex", notification: {
+      method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+    } }));
+    expect(result.current.activeTurnId).toBeUndefined();
+    expect(result.current.pendingMcpInteraction?.requestId).toBe(request.params.requestId);
+    expect(result.current.pendingStatusText).toBe("Waiting for MCP approval");
+    act(() => emit({ backend: "codex", notification: {
+      method: "thread/status/changed", params: { threadId, status: { type: "notLoaded" } },
+    } }));
+    expect(result.current.pendingStatusText).toBe("Waiting for MCP approval");
+    act(() => emit({ backend: "codex", notification: {
+      method: "turn/cancelled", params: { threadId, turnId, turn: { id: turnId, status: "cancelled" } },
+    } }));
+    expect(result.current.pendingMcpInteraction?.requestId).toBe(request.params.requestId);
+    // An authoritative idle read must also clear a subsequently missed turn
+    // completion without dropping the still-outstanding workflow card.
+    act(() => emit({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId, turnId: "next", turn: { id: "next", status: "inProgress" } },
+    } }));
+    expect(result.current.activeTurnId).toBe("next");
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.activeTurnId).toBeUndefined();
+    expect(result.current.pendingMcpInteraction?.requestId).toBe(request.params.requestId);
+    pendingRequest = undefined;
+    act(() => emit({ backend: "codex", notification: {
+      method: "serverRequest/resolved", params: { threadId, requestId: request.params.requestId },
+    } }));
+    expect(result.current.pendingMcpInteraction).toBeUndefined();
+    expect(result.current.pendingStatusText).toBeUndefined();
+    expect(result.current.thinkingThreadKeys["codex:thread-1"]).toBeUndefined();
+  });
+
   it("clears pending MCP interactions when the turn is cancelled", async () => {
     const agentEventListeners = new Set<
       Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]

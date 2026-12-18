@@ -44,17 +44,34 @@ function typeOfSchema(value: unknown): string {
   return parts.join(" & ") || "unknown";
 }
 
+const taskOutput = '{ taskId: string; runId: string; stepId: string; iteration: number; itemIndex: number; version: number; deadline: number; '
+  + 'status: "dispatching" | "running" | "completed" | "failed" | "timeout" | "cancelled" | "redirected_to_todo" | "unknown"; '
+  + 'turn?: { backend: string; threadId: string; turnId: string }; redirectedToTodo?: true; todoId?: string; output?: unknown }';
+const templateOutput = "{ id?: string; filePath?: string; projectPath?: string; updatedAt?: number; name: string; scope: Scope | 'builtin'; source: 'personal' | 'repository' | 'builtin'; version: string; body: string; description?: string; mode?: 'render' | 'skip' | 'fallback'; variables?: Array<{ name: string; required?: boolean; default?: string; description?: string; enum?: string[] }> }";
+const revisionOutput = "{ author: string; version: string; timestamp: number; reason: string; deleted?: boolean; restoredFrom?: string }";
+const renderOutput = "{ text: string; receipt: { selections: Array<{ key: string; scope: Scope | 'builtin'; version: string }>; digest: string; skipped?: boolean } }";
+
 const outputs = new Map<string, [string, string]>([
+  ["workflow_task_start", ["Durable task handle or terminal receipt. Check status before using output.", taskOutput]],
+  ["workflow_task_get", ["Current state of a single task, without output.", taskOutput]],
+  ["workflow_task_cancel", ["Task state after requesting interruption.", taskOutput]],
   ["handoff_task", ["Child handle or a redirected to-do. For a child, save backend, threadId and turnId for status or Continue After. Starting a child does not wait for its answer.",
-    "{ redirectedToTodo: true; disposition: \"redirected_to_todo\"; backend: string; todo: unknown } | { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string; handoffId?: string; threadUrl: string; [key: string]: unknown }"]],
+    "{ redirectedToTodo: true; disposition: \"redirected_to_todo\"; backend: string; todo: unknown } | { redirectedToTodo?: false; backend: string; threadId: string; turnId?: string; handoffId?: string; threadUrl?: string; route?: Record<string, unknown>; [key: string]: unknown }"]],
   ["get_thread_status", ["Current thread metadata, outstanding approvals and PR automation status.",
     "{ thread: Record<string, unknown> }"]],
   ["prompt_template_preview", ["Rendered text with unresolved variables and errors. Check errors before using text.",
-    "{ text: string; missing: string[]; resolved: string[]; errors: string[] }"]],
+    renderOutput + " & { missing: string[]; resolved: string[]; errors: string[] }"]],
+  ["prompt_template_render", ["Rendered prompt or skip receipt.", renderOutput]],
+  ["prompt_template_list", ["Templates and revisions by scope.", "{ prompts: Array<Omit<" + templateOutput + ", 'body' | 'variables' | 'id' | 'filePath' | 'projectPath' | 'updatedAt'>>; errors?: Array<{ filePath: string; message: string }>; unreadable: number }"]],
+  ["prompt_template_get", ["Effective definition or saved revision.", templateOutput + " | (" + revisionOutput + " & { snapshot?: Pick<" + templateOutput + ", 'body' | 'variables' | 'mode' | 'description'> })"]],
+  ["prompt_template_history", ["Changes in reverse publication order.", "{ history: Array<" + revisionOutput + ">; next?: string }"]],
+  ["prompt_template_upsert", ["New definition.", templateOutput]],
+  ["prompt_template_restore", ["Restored definition.", templateOutput]],
+  ["prompt_template_delete", ["Reset key.", "{ deleted: string }"]],
   ["get_forge_status", ["PR/MR observations with source, freshness and errors.",
     "{ observations: Array<{ pr: Record<string, unknown>; freshness: string; fetchedAt: number | null }>; source: string; truncated: boolean; error: { code: string; message: string } | null }"]],
   ["routing_rule_test", ["Routing preview without dispatch or an audit write.",
-    "{ original: Record<string, unknown>; effective: Record<string, unknown>; diagnostics: string[]; [key: string]: unknown }"]],
+    "{ original: Record<string, unknown>; effective: Record<string, unknown>; trace?: { phase: string; worker: Record<string, unknown>; chosenIndex?: number; source: string; skipped: Array<{ index: number; reason: string }>; hops: number[]; [key: string]: unknown }; diagnostics: string[]; [key: string]: unknown }"]],
   ["decisions_list", ["Registered decisions available to this caller, with input schemas and versions.",
     "{ decisions: Array<{ decisionId: string; name: string; version: number; [key: string]: unknown }> }"]],
   ["decisions_invoke", ["One structured answer or a batch summary with indexed results.", "Record<string, unknown>"]],
@@ -84,7 +101,7 @@ function scriptDetail(tool: AgentMcpTool) {
     capability: decision ? { decisions: true } : { tools: [name] },
     usage: decision ? "ctx.decisions.invoke(id, input), invokeBatch(id, inputs) or classify(spec)"
       : name === "call_mcp_tool"
-        ? "Also declare mcp__<connectionId>__<toolName> from search_mcp_tools. Use the current schemaRevision. Optional providers such as embeddings require a selected tool."
+        ? "From search_mcp_tools declare mcp__<connectionId>__<toolName> in tools and capabilities.connectorGrants: [{connectionId,toolName,schemaRevision:scriptSchemaRevision}]. Pass that same scriptSchemaRevision as schemaRevision to ctx.tools.call_mcp_tool. Requires a live Agent turn, current selection and approval."
         : "await ctx.tools." + name + "(args)",
   };
 }
@@ -113,9 +130,12 @@ function scriptDefinitions(details: Detail[]): string {
   const agent: string[] = [];
   const template = available.has("prompt_template_render");
   for (const [action, signature] of [
-    ["list", "()"], ["get", "(name: string)"], ["delete", "(name: string, expectedVersion?: string)"],
+    ["list", "(scope?: Scope)"], ["get", "(name: string, scope?: Scope, version?: string)"],
+    ["delete", "(name: string, expectedVersion?: string, reason?: string, scope?: Scope)"],
+    ["history", '(spec: Definitions["prompt_template_history"]["input"])'],
+    ["restore", '(spec: Definitions["prompt_template_restore"]["input"])'],
     ["upsert", '(spec: Definitions["prompt_template_upsert"]["input"])'],
-    ["preview", "(name: string, vars?: Vars)"], ["render", "(name: string, vars?: Vars)"],
+    ["preview", '(name: string | Definitions["prompt_template_preview"]["input"], vars?: Vars)'], ["render", "(name: string, vars?: Vars)"],
   ] as const) {
     const name = "prompt_template_" + action;
     if (available.has(name)) {
@@ -141,7 +161,10 @@ ${entries.join("\n")}
 };
 type Args<T> = Record<never, never> extends T ? [args?: T] : [args: T];
 type Prompt = ${typeOfSchema(promptSchema)};
-type Vars = Record<string, string | number | boolean>;
+type Scope = "agent" | "repository" | "global";
+type PromptValue = string | number | boolean | { [key: string]: Binding };
+type Binding = PromptValue | Binding[] | null;
+type Vars = { [key: string]: PromptValue };
 type Template = { template: string; vars?: Vars };
 type Model = Omit<Prompt, "prompt" | "cwd" | "maxTokens">;
 export type ScriptContext = {
@@ -149,6 +172,7 @@ export type ScriptContext = {
   tools: { [K in keyof Definitions]: (...args: Args<Definitions[K]["input"]>) => Promise<Definitions[K]["output"]> } & {
     call<K extends keyof Definitions>(name: K, ...args: Args<Definitions[K]["input"]>): Promise<Definitions[K]["output"]>;
   };
+  scripts: { run(spec: { slug: string; revision: string; version?: number; sourceHash?: string; scope?: "agent" | "profile" | "builtin" | "repository"; input?: Record<string, unknown> }): Promise<unknown> };
   ${decisions}
   agent: { ${agent.join("; ")} };
   ${prompts.length ? "prompts: { " + prompts.join("; ") + " };" : ""}
@@ -161,7 +185,7 @@ export type ScriptContext = {
 }
 
 const methods = new Map([
-  ["routing_rule_test", "ctx.agent.select({selector,role,backend,model,reasoningEffort,serviceTier,stepKind})"],
+  ["routing_rule_test", "ctx.agent.select({selection,stepKind}) or legacy {selector,role,backend,model,reasoningEffort,serviceTier,stepKind}"],
   ["handoff_task", "ctx.agent.start({task,selector,continueAfter})"],
   ["get_thread_status", "ctx.agent.status(handle)"],
   ["prompt_template_render", "ctx.prompts.render(name,vars) or {template,vars} instead of task or prompt"],
@@ -169,7 +193,9 @@ const methods = new Map([
   ["prompt_template_get", "ctx.prompts.get(name)"],
   ["prompt_template_preview", "ctx.prompts.preview(name,vars)"],
   ["prompt_template_upsert", "ctx.prompts.upsert(spec)"],
-  ["prompt_template_delete", "ctx.prompts.delete(name,expectedVersion?)"],
+  ["prompt_template_delete", "ctx.prompts.delete(name,expectedVersion?,reason?,scope?)"],
+  ["prompt_template_history", "ctx.prompts.history(spec)"],
+  ["prompt_template_restore", "ctx.prompts.restore(spec)"],
   ["decisions_invoke", "ctx.decisions.available()/invoke(id,input)/invokeBatch(id,inputs)/classify(spec)"],
   ["call_mcp_tool", "ctx.embeddings.embed({connectionId,toolName,schemaRevision,arguments})"],
 ]);
@@ -184,6 +210,8 @@ export function describeScriptSdk(tools: AgentMcpTool[], names?: string[]) {
     usage: "Pass tool for details or tools for TypeScript declarations. Declare exact capabilities with script_upsert. Use script_test with fixtures before script_run.",
     agentPrompt: { capability: "agentPrompt", usage: "ctx.agent.prompt(spec)", inputSchema: promptSchema,
       outputDescription: "One bounded text answer per run. Creates no child thread." },
+    scripts: { capability: "scripts", usage: "ctx.scripts.run({slug, revision, input})",
+      outputDescription: "Returns the pinned script result within the calling script's authority and deadline." },
     kv: { capability: "kv", methods: ["get", "set", "delete", "digest"] },
   };
   const details = tools.map(scriptDetail);

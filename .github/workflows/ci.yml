@@ -534,7 +534,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ steps.model-runtime-path.outputs.directory }}
-          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-opencode1.19.6-agy1.5.16-1.5.20
+          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-opencode1.19.6-agy1.5.16-1.6.0
 
       - name: Restore dependency-cruiser content cache
         if: steps.lint-toolchain.outcome == 'success'
@@ -569,8 +569,8 @@ jobs:
           rm -f "$runtime/antigravity.tar.gz"
           curl --fail --silent --show-error --retry 2 \
             --output "$runtime/antigravity-plain.tar.gz" \
-            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
-          echo "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c  $runtime/antigravity-plain.tar.gz" | sha512sum --check
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/linux-x64/cli_linux_x64.tar.gz"
+          echo "213ec4765c6d34a570a65755ab67ffb3f64888be7481e2359873aaaa828a99bda23e8b982375a560d05026b52fa12a4750e791b129b78659a35a4fc0669ca843  $runtime/antigravity-plain.tar.gz" | sha512sum --check
           tar -xOzf "$runtime/antigravity-plain.tar.gz" antigravity > "$runtime/agy-plain"
           chmod +x "$runtime/agy-plain"
           rm -f "$runtime/antigravity-plain.tar.gz"
@@ -1801,7 +1801,7 @@ jobs:
     # Free GitHub-hosted Apple Silicon (standard size). Every Mac job uses
     # macos-26: actool 26 compiles build/icon.icon and needs a macOS 26 host.
     # configure-nodejs keys the store on runner.os + runner.arch, so this
-    # primes the cache the unit and E2E lanes restore when dependencies change.
+    # primes the cache the E2E lanes restore when dependencies change.
     # Do not use macos-26-intel or a paid larger size.
     if: >-
       needs.changes.outputs.code_impacting == 'true'
@@ -1843,14 +1843,13 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-    needs: [changes, macos-install-deps, pr-test-impact-plan]
+    needs: [changes, pr-test-impact-plan]
     # Exercise the release unit-test platform before a tag is cut. Pull
     # requests and main pushes scope to Darwin-native unit tests unless
     # `changes` sets `full_platforms`.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
       && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true')
-      && (needs.macos-install-deps.result == 'success' || needs.macos-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.unit_macos_lanes != '[]') }}
     # The four-lane matrix repeatedly hit this deadline during unit tests.
     # Six give the full suite more headroom with the same worker isolation.
@@ -1866,30 +1865,35 @@ jobs:
       # (16-20 to 7) in run 41734854288; peak load and lane time did not
       # change. Nothing in the suite uses Spotlight, so a failure here must
       # not stop the tests.
-      - name: Turn off Spotlight indexing
-        continue-on-error: true
-        timeout-minutes: 2
-        run: sudo mdutil -a -i off
+      - parallel:
+          - name: Turn off Spotlight indexing
+            continue-on-error: true
+            timeout-minutes: 2
+            run: sudo mdutil -a -i off
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
-        with:
-          persist-credentials: false
+          - name: Checkout repository
+            uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+            with:
+              persist-credentials: false
 
-      - name: Install Node.js and dependencies
-        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
-        timeout-minutes: 10
-        with:
-          node-version: "^24.22.1"
-          cache-electron: "true"
+      # Join checkout before reading the lockfile or loading the local action.
+      # The store restore plus install was slower than a fresh install in run 50305832476.
+      - parallel:
+          - name: Install Node.js and dependencies
+            uses: pwrdrvr/configure-nodejs@2b052650176a940c4aaf67b88ba87b4f58ed5c46 # v1.8.0
+            timeout-minutes: 10
+            with:
+              node-version: "^24.22.1"
+              dependency-cache: none
+              cache-electron: "true"
 
-      # electron-builder compiles build/icon.icon with actool 26. The macos-26
-      # host supplies the matching AssetCatalogAgent runtime; this action
-      # verifies the selected Xcode still has actool 26+. Only the test step
-      # sets DEVELOPER_DIR, so native setup keeps the image toolchain and SDK.
-      - name: Select an Xcode with actool 26
-        id: xcode
-        uses: ./.github/actions/select-xcode-for-actool
+          # electron-builder compiles build/icon.icon with actool 26. The macos-26
+          # host supplies the matching AssetCatalogAgent runtime; this action
+          # verifies the selected Xcode still has actool 26+. Only the test step
+          # sets DEVELOPER_DIR, so native setup keeps the image toolchain and SDK.
+          - name: Select an Xcode with actool 26
+            id: xcode
+            uses: ./.github/actions/select-xcode-for-actool
 
       - name: Download the test plan
         if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_mode == 'selected'

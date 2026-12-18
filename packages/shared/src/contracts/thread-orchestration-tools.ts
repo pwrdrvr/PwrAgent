@@ -110,6 +110,7 @@ export const HANDOFF_TASK_MESSAGING_ATTACHMENT_MODES = [
 export type ThreadFileSource = { sourcePath: string };
 
 export type HandoffTaskToolArgs = {
+  selection?: import("../turn-routing").FactorySelection;
   attachments?: ThreadFileSource[];
   modelOptions?: import("./backend").ModelOptionSelections;
   task: string;
@@ -524,6 +525,7 @@ export type HandoffTaskContinueAfterResult =
     };
 
 export type HandoffTaskResult = {
+  route?: import("../turn-routing").TurnRouteDecision;
   /** Accepted, but failed before dispatch returned. */
   turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
@@ -742,6 +744,7 @@ export type PwrAgentThreadOrchestrationResponse =
         | AttachThreadDirectoryResult
         | DetachThreadDirectoryResult
         | HandoffTaskResult
+        | { assigned: true; backend: AppServerBackendKind; threadId: string; turnId: string; route?: import("../turn-routing").TurnRouteDecision }
         | HandoffTaskRedirectedToTodoResult
         | MoveThreadWorkspaceResult
         | RegisterThreadWorktreeResult

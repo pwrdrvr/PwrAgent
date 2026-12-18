@@ -168,6 +168,24 @@ function modelToolDefinitions(body: RequestBody): string {
   return JSON.stringify([body.tools, ...(body.input ?? []).filter(isToolInventory)]);
 }
 
+// 1.6.0 lists lazy tools in the system instruction and exposes a single
+// native dispatcher. A pooled session must see only its own registration.
+function antigravityLazyCatalog(body: RequestBody) {
+  const catalog = contentText(body.systemInstruction).split("<mcp_servers>")[1]?.split("</mcp_servers>")[0] ?? "";
+  const servers = [...catalog.matchAll(/^# (pwragent[^\n]*)$/gmu)].map((match) => match[1]!);
+  const tools = catalog.split(`# ${servers[0]}\nLazy:\n`)[1]?.split("\n");
+  return { servers, tools };
+}
+
+function antigravityLazyServer(body: RequestBody, scoped = true): string {
+  expect(modelToolDefinitions(body)).toContain('"name":"call_mcp_tool"');
+  const { servers, tools } = antigravityLazyCatalog(body);
+  expect(servers).toEqual([scoped ? expect.stringMatching(/^pwragent-s-[0-9a-f]{16}$/u) : "pwragent"]);
+  expect(tools).toContain("tool_search");
+  expect(tools).toContain("call_pwragent_tool");
+  return servers[0]!;
+}
+
 function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkCase) {
   const conversation = requests.filter(({ body }) => !isTitleRequest(body)
     && (provider !== antigravity || JSON.stringify(body.tools ?? []).includes("mcp_pwragent_tool_search")));
@@ -464,7 +482,12 @@ type Comparison = { cwd: string; mode: "desktop" | "cli" };
 type Capture = { metrics: MeasuredTurn; requests: Sample[]; toolRequests?: Sample[] };
 type BenchmarkOptions = {
   projectInstructionsCwd?: string;
-  workspaceIsolation?: { ownerCwd: string; workspaces: Record<string, string | undefined> };
+  workspaceIsolation?: {
+    ownerCwd: string;
+    workspaces: Record<string, string | undefined>;
+    launchRows: string[];
+    signal: AbortSignal;
+  };
   comparison?: Comparison;
   extraAcpExecutable?: string;
   largeMcpCatalog?: "measure" | "exercise" | "reuse";
@@ -1221,6 +1244,28 @@ describe("workspace benchmark Git configuration", () => {
   });
 });
 
+// The desktop can fall back to a worker after two seconds. This fixture must
+// exercise verified plain launches, so give the real probe the test's deadline.
+function pinnedAntigravityProbe(
+  signal: AbortSignal,
+  run: (command: string, args: string[], options: {
+    cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; maxBuffer: number; windowsHide: boolean;
+  }) => Promise<{ stdout: string }> = promisify(execFile),
+) {
+  return async (command: string, cwd: string, env: NodeJS.ProcessEnv) =>
+    (await run(command, ["--version"], { cwd, env, signal, maxBuffer: 4096, windowsHide: true })).stdout;
+}
+
+it("keeps a slow pinned Antigravity probe under the workspace test deadline", async ({ signal }) => {
+  const read = pinnedAntigravityProbe(signal, async (command, args, options) => {
+    expect([command, args]).toEqual(["fixture-agy", ["--version"]]);
+    expect(options.signal).toBe(signal);
+    expect(options).not.toHaveProperty("timeout");
+    return { stdout: "1.5.20\n" };
+  });
+  await expect(read("fixture-agy", "/fixture", {})).resolves.toBe("1.5.20\n");
+});
+
 async function captureModelRequests(
   scenario: BenchmarkCase,
   codexExecutable: string,
@@ -1439,7 +1484,10 @@ async function captureModelRequests(
     }
     const overlayStore = new SqliteOverlayStore(db);
     const acpSessionLifecycle: string[] = [];
+    const aliasesBySession = new Map<string, string>();
     const acpTransports: AcpStdioJsonRpcTransport[] = [];
+    const workspaceLaunches = new Map<string, AcpStdioJsonRpcTransport["antigravityLaunch"]>();
+    let phasePrompts: Array<{ name: string; text: string }> = [];
     registry = createDesktopBackendRegistry({
       ...(isCustomCodex(scenario) || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
       ...(capabilities ? { acpSessionIdleCloseMs: 0 } : {}),
@@ -1450,15 +1498,36 @@ async function captureModelRequests(
       ...(scopedAntigravity ? { acpRolloutStore: new AcpRolloutStore(path.join(home, "acp-rollouts")) } : {}),
       createAcpTransport: (agent) => {
         if (!agent.launchDescriptor) throw new Error("Missing benchmark ACP launch descriptor.");
-        const transport = new AcpStdioJsonRpcTransport({ launchDescriptor: agent.launchDescriptor, baseEnv: env });
+        const transport = new AcpStdioJsonRpcTransport({
+          launchDescriptor: agent.launchDescriptor, baseEnv: env,
+          ...(scopedAntigravity && workspaceIsolation
+            ? { readAntigravityVersion: pinnedAntigravityProbe(workspaceIsolation.signal) } : {}),
+        });
         if (capabilities || workspaceIsolation) {
           acpTransports.push(transport);
           const request = transport.request.bind(transport);
           vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+            if (provider === antigravity && workspaceIsolation && method === "session/prompt") {
+              const prompt = contentText(params?.prompt);
+              for (const { name, text } of phasePrompts) {
+                if (prompt.includes(text)) workspaceLaunches.set(name, transport.antigravityLaunch);
+              }
+            }
             if (method === "session/close" || method === "session/load" || method === "session/resume") {
               acpSessionLifecycle.push(method);
             }
             const result = await request(method, params, timeoutMs);
+            if (scopedAntigravity && transport.antigravityPlain
+              && (method === "session/new" || method === "session/load" || method === "session/resume")) {
+              // A new session gets its protocol ID in the reply. A load names
+              // the existing ID in the request, even when the alias rotates.
+              const id = method === "session/new" ? (result as { sessionId: string }).sessionId : params?.sessionId;
+              const servers = params?.mcpServers as Array<{ name: string }>;
+              const aliases = servers.map(({ name }) => name).filter((name) => name.startsWith("pwragent-s-"));
+              expect(aliases).toHaveLength(1);
+              expect(id).toBeTypeOf("string");
+              aliasesBySession.set(String(id), aliases[0]!);
+            }
             if (provider === antigravity && workspaceIsolation
               && process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION && method === "initialize") {
               await request("authenticate", { methodId: "gemini-api-key" });
@@ -1517,13 +1586,15 @@ async function captureModelRequests(
       const frontCount = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION ? 3 : 1;
       const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
       for (const [index, phase] of phases.entries()) {
+        workspaceLaunches.clear();
         if (phase === "post-compact") {
           const { threadId } = sessions[0]!;
           await registry.compactThread({ backend: provider, threadId });
           await waitForWorkspaceTurn(registry, { backend: provider, threadId }, terminal, index);
           terminal.get(threadId)!.pop();
         }
-        const turns = sessions.map(({ name, threadId }) => ({ text: workspacePrompt(name, phase), threadId }));
+        const turns = sessions.map(({ name, threadId }) => ({ name, text: workspacePrompt(name, phase), threadId }));
+        phasePrompts = turns;
         await Promise.all(turns.map(async ({ threadId, text }) => {
           const identity = { backend: provider, threadId };
           await registry!.startTurn({ ...identity, input: [{ type: "text", text }] });
@@ -1531,11 +1602,39 @@ async function captureModelRequests(
         }));
         const requests = endpoint.requests.slice(offset);
         offset = endpoint.requests.length;
+        if (provider === antigravity) {
+          const backend = registry.constructionPorts().acpBackend;
+          const aliases = new Set<string>();
+          for (const { name, text, threadId } of turns) {
+            const first = firstProjectRequest(requests, text);
+            const definitions = modelToolDefinitions(first);
+            const { servers, tools } = antigravityLazyCatalog(first);
+            const lazy = definitions.includes('"name":"call_mcp_tool"') && tools?.includes("call_pwragent_tool");
+            const scoped = Boolean(lazy && servers[0]?.startsWith("pwragent-s-"));
+            const unscoped = definitions.includes('"name":"mcp_pwragent_call_pwragent_tool"');
+            const launch = workspaceLaunches.get(name);
+            workspaceIsolation.launchRows.push(
+              `| ${name} | ${phase} | ${launch?.mode ?? "unknown"} | ${launch?.probe ?? "unknown"} | ${launch?.probeMs ?? "–"} | ${scoped} | ${unscoped} |`,
+            );
+            expect.soft(launch?.mode, `${name} ${phase} launch`).toBe(scopedAntigravity ? "plain" : "worker");
+            expect.soft(scopedAntigravity ? scoped : unscoped, `${name} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
+            if (scopedAntigravity) {
+              const session = backend.getSession(antigravity, threadId)!;
+              const expected = aliasesBySession.get(session.agentSessionId ?? session.sessionId);
+              const actual = antigravityLazyServer(first);
+              expect(actual, `${name} ${phase} uses its session's ACP registration`).toBe(expected);
+              aliases.add(actual);
+            }
+          }
+          if (scopedAntigravity) expect(aliases.size).toBe(turns.length);
+        }
         captures.push({ metrics: turnMetrics(requests, turns[0]!.text), requests });
         if (phase === "first" && provider === antigravity) {
           await registry.whenThreadTitleGenerationSettledForTests();
           expect(acpTransports).toHaveLength(frontCount);
+          for (const transport of acpTransports) expect(transport.antigravityPlain).toBe(Boolean(scopedAntigravity));
           await Promise.all(acpTransports.map((transport) => transport.close()));
+          aliasesBySession.clear();
         }
       }
       if (provider === antigravity) {
@@ -1559,10 +1658,9 @@ async function captureModelRequests(
         endpoint.setReply((body) => {
           const last = body.contents?.at(-1);
           if (!JSON.stringify(last)?.includes(toolPrompt)) return undefined;
-          const tool = modelToolDefinitions(body).match(/"name":"(mcp_pwragent-s-[0-9a-f]+_tool_search)"/u)?.[1];
-          expect(tool).toBeDefined();
-          return { gemini: { functionCall: { name: tool!, args: {
-            query: "read_tool_guide", limit: 1, toolSummary: "Find tool guide",
+          const server = antigravityLazyServer(body);
+          return { gemini: { functionCall: { name: "call_mcp_tool", args: {
+            ServerName: server, ToolName: "tool_search", Arguments: { query: "read_tool_guide", limit: 1 },
           } } } };
         });
         const discovery = await turn(orchard.threadId, toolPrompt);
@@ -1571,15 +1669,21 @@ async function captureModelRequests(
           functionResponse?.response.output?.includes("read_tool_guide")))).toBe(true);
         await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, [workspaceIsolation.workspaces.garden!]);
         const peerPrompt = "Reply OK from the original single-root workspace.";
-        await turn(orchard.threadId, "Reply OK from the thread with an extra root.");
+        const extraPrompt = "Reply OK from the thread with an extra root.";
+        const extra = firstProjectRequest(await turn(orchard.threadId, extraPrompt), extraPrompt);
+        antigravityLazyServer(extra, false);
+        expect(JSON.stringify(extra)).toContain("garden-instruction-marker");
         const peerRequest = firstProjectRequest(await turn(peer.threadId, peerPrompt), peerPrompt);
-        expect(JSON.stringify(peerRequest).includes("garden-instruction-marker")).toBe(false);
+        antigravityLazyServer(peerRequest);
+        expect(JSON.stringify(peerRequest)).not.toContain("garden-instruction-marker");
         await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, []);
         const source = backend.getSession(antigravity, orchard.threadId)!;
         backend.upsertSession({ ...source, cwd: workspaceIsolation.workspaces.garden!, requiresAgentSessionRebind: true });
         const movedPrompt = "Reply OK from the destination workspace.";
         const moved = firstProjectRequest(await turn(orchard.threadId, movedPrompt), movedPrompt);
-        expect(JSON.stringify(moved).includes("garden-instruction-marker")).toBe(true);
+        antigravityLazyServer(moved, false);
+        expect(JSON.stringify(moved)).toContain("garden-instruction-marker");
+        expect(JSON.stringify(moved)).not.toContain("orchard-instruction-marker");
         expect(backend.getSession(antigravity, orchard.threadId)?.antigravityPrimaryCwd).toBe(workspaceIsolation.workspaces.garden);
 
         const archived = backend.getSession(antigravity, peer.threadId)!;
@@ -1590,7 +1694,9 @@ async function captureModelRequests(
         backend.upsertSession(restored);
         const restoredPrompt = "Reply OK after restoring the original workspace.";
         const restoredRequest = firstProjectRequest(await turn(peer.threadId, restoredPrompt), restoredPrompt);
-        expect(JSON.stringify(restoredRequest).includes("garden-instruction-marker")).toBe(false);
+        antigravityLazyServer(restoredRequest);
+        expect(JSON.stringify(restoredRequest)).toContain("orchard-instruction-marker");
+        expect(JSON.stringify(restoredRequest)).not.toContain("garden-instruction-marker");
       }
       return captures;
     }
@@ -2141,10 +2247,16 @@ function projectRulesInRequest(body: RequestBody, files: { root: string; child: 
 const workspacePrompt = (workspace: string, phase: string) => `Reply OK. Fixture workspace ${workspace}, phase ${phase}.`;
 
 it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
-  "keeps owner and sibling instructions and skills outside each model request", async () => {
+  "keeps owner and sibling instructions and skills outside each model request", async ({ signal }) => {
     if (!codexExecutable || !antigravityExecutable) throw new Error("Set both pinned agent executable paths.");
+    const pinnedVersion = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION;
+    if (pinnedVersion) {
+      const { stdout } = await promisify(execFile)(antigravityExecutable, ["--version"], { signal });
+      expect(stdout.trim()).toBe(pinnedVersion);
+    }
     const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-rule-isolation-")));
     const names = ["owner", "orchard", "garden"] as const;
+    const launchRows: string[] = [];
     const rows = [
       "### Workspace isolation (pinned harnesses)", "",
       "| Route | Workspace (phase) | Primary bytes | System text bytes | Tool bytes | Owner rule | Owner skill |",
@@ -2182,6 +2294,8 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
           workspaceIsolation: {
             ownerCwd: path.join(fixture, "owner"),
             workspaces,
+            launchRows,
+            signal,
           },
         });
         for (const [index, capture] of captures.entries()) {
@@ -2199,13 +2313,6 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
               expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(ownsWorkspace);
               expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(ownsWorkspace);
             }
-            if (provider === antigravity) {
-              const dispatcher = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION
-                ? /"name":"mcp_pwragent-s-[0-9a-f]+_call_pwragent_tool"/u
-                : /"name":"mcp_pwragent_call_pwragent_tool"/u;
-              const definitions = modelToolDefinitions(first);
-              expect.soft(dispatcher.test(definitions), `${workspace} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
-            }
             const configuredCodex = (provider === "codex" || isCustomCodex(provider)) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
             for (const name of Object.keys(workspaces)) {
@@ -2219,6 +2326,11 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         }
       }
     } finally {
+      if (launchRows.length) {
+        rows.push("", "### Antigravity workspace launches", "",
+          "| Workspace | Phase | Mode | Version probe | Probe ms | Scoped dispatcher | Unscoped dispatcher |",
+          "| --- | --- | --- | --- | ---: | --- | --- |", ...launchRows);
+      }
       const report = rows.join("\n") + "\n";
       if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
       console.info(report);

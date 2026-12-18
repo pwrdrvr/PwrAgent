@@ -5,13 +5,14 @@ import { workflowRequiresFullAccess } from "../agent-tools/pwragent-workflow-gra
 import { automationMcpToolAllowed, type AutomationMcpServer, selectAutomationMcpServers } from "../automations/automation-mcp-policy";
 import type { AutomationExecutionProfile } from "@pwragent/shared/contracts/automations";
 import type { ScriptCapabilities, ScriptData } from "@pwragent/shared/scripts";
-import { SCRIPT_CONNECTOR_GRANT_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
+import { SCRIPT_CONNECTOR_GRANT_PATTERN, SCRIPT_SCHEMA_REVISION_PATTERN, scriptConnectorGrant, scriptToolName } from "@pwragent/shared/script-tools";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 
 export type ScriptPolicy = {
   capabilities: ScriptCapabilities;
   profile?: AutomationExecutionProfile;
   scriptProject?: string;
+  scriptRouting?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"];
   readThrough?: (load: () => Promise<unknown>) => Promise<unknown>;
 };
 
@@ -25,7 +26,7 @@ export function scriptOperationSupported(name: string): boolean {
 export function scriptOperationAllowed(name: string, mode: unknown): boolean {
   return isThreadExecutionMode(mode) && scriptOperationSupported(name)
     && (mode === "full-access" || (!assignedAgentRequiresFullAccess(name) && !workflowRequiresFullAccess(name)
-      && !/^(prompt_template|routing_rule)_(upsert|delete)$/.test(name)));
+      && !/^(prompt_template|routing_rule)_(upsert|delete|restore)$/.test(name)));
 }
 
 /** Check saved selections without opening a connector. The exact tool and
@@ -41,12 +42,18 @@ export function scriptGatewayAvailable(connectionIds: readonly string[], role?: 
   return false;
 }
 
-export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData) {
+export function scriptDeclared(capabilities: ScriptCapabilities, name: string, args: ScriptData, pinnedScript = false) {
   if (name === "decisions_invoke") return capabilities.decisions === true;
   if (!scriptOperationSupported(name) || !capabilities.tools?.includes(name)) return false;
   if (name !== "call_mcp_tool") return true;
   const grant = scriptConnectorGrant(args.connectionId, args.toolName);
-  return Boolean(grant && capabilities.tools.includes(grant));
+  if (!grant || !capabilities.tools.includes(grant)) return false;
+  // Older direct scripts can present a live session revision. Never let one
+  // opt into a durable pin just by supplying it as an argument.
+  const pinned = typeof args.schemaRevision === "string" && SCRIPT_SCHEMA_REVISION_PATTERN.test(args.schemaRevision);
+  if (capabilities.connectorGrants === undefined) return !pinnedScript && !pinned;
+  return pinned && capabilities.connectorGrants.some(entry => entry.connectionId === args.connectionId
+    && entry.toolName === args.toolName && entry.schemaRevision === args.schemaRevision);
 }
 
 export function scriptRequestAllowed(
@@ -58,6 +65,11 @@ export function scriptRequestAllowed(
     || (profile?.executionMode && (!scriptOperationAllowed(name, profile.executionMode)
       || checkAgentAccessRequest(profile.executionMode, args)))) return false;
   if (capabilities && !scriptDeclared(capabilities, name, args)) return false;
+  if ((name === "handoff_task" || name === "workflow_task_start") && args.selection) {
+    const worker = (args.selection as { worker?: { kind?: string } }).worker;
+    if (worker && worker.kind !== "unassigned"
+      && !scriptRequestAllowed(mode, "assigned_agent_dispatch", args, profile, servers, capabilities, role)) return false;
+  }
   if (role && !role.includes(name)) return false;
   if (name === EMBEDDINGS_EMBED_TOOL) return automationMcpToolAllowed(profile?.toolAllowlist, ["pwragent"], name);
   if (name !== "call_mcp_tool") return !profile?.toolAllowlist?.length || profile.toolAllowlist.includes(name);
