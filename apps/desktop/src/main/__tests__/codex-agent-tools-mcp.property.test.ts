@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -6,6 +9,8 @@ import {
   PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME,
 } from "../app-server/codex-thread-config";
 import { MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS } from "../mcp-connections/mcp-connection-timeouts";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { createAgentOverlay, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 const thread = { backend: "codex", threadId: "thread-1" } as const;
@@ -142,6 +147,76 @@ it("retains native IPC after restart and permits HTTP on an explicit owner rollb
     } finally {
       await fixture.registry.close();
     }
+  }
+});
+
+it("applies the Settings native IPC switch at owner restart and rolls back with new-thread MCP off", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-native-ipc-"));
+  const configPath = path.join(root, "config.toml");
+  fs.writeFileSync(configPath, "[experimental]\ncodex_agent_tools_mcp = true\n");
+  // Each settings service and registry pair stands for one owner lifetime.
+  const boot = async (patch?: { codexAgentToolsMcp?: boolean; codexAgentToolsNativeIpc?: boolean }) => {
+    const settings = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    if (patch) await settings.writeConfigPatchTargeted({ experimental: patch });
+    return settings;
+  };
+  const overlayStore = createOverlayStoreMock({ overlays: {} });
+  try {
+    // A save in a running owner does not change the transport of its next thread.
+    const first = await boot();
+    const firstNativeIpc = first.pinCodexAgentToolsNativeIpc();
+    await first.writeConfigPatchTargeted({ experimental: { codexAgentToolsNativeIpc: true } });
+    const running = transportFixture({ mcp: true, nativeIpc: first.pinCodexAgentToolsNativeIpc(), overlayStore });
+    try {
+      expect(firstNativeIpc).toBe(false);
+      await running.registry.startThread({ backend: "codex" });
+      expect(running.codexClient.lastStartThreadParams?.config?.mcp_servers).toEqual(running.httpServers);
+      expect((await overlayStore.getThreadOverlayState(thread))?.codexAgentToolsMcpTransport).toBeUndefined();
+    } finally {
+      await running.registry.close();
+    }
+
+    const restarted = await boot();
+    const native = transportFixture({ mcp: true, nativeIpc: restarted.pinCodexAgentToolsNativeIpc(), overlayStore: createOverlayStoreMock({ overlays: {} }) });
+    let nativeOverlay: ThreadOverlayState | undefined;
+    try {
+      await native.registry.startThread({ backend: "codex" });
+      expect(native.codexClient.lastStartThreadParams?.config?.mcp_servers).toEqual(native.stdioServers("new"));
+      nativeOverlay = await native.overlayStore.getThreadOverlayState(thread);
+      expect(nativeOverlay?.codexAgentToolsMcpTransport).toBe("stdio");
+    } finally {
+      await native.registry.close();
+    }
+
+    // Both switches must be on: native IPC alone gives new threads dynamic tools.
+    const mcpOff = await boot({ codexAgentToolsMcp: false });
+    const dynamic = transportFixture({ mcp: mcpOff.resolveCodexAgentToolsMcp(), nativeIpc: mcpOff.pinCodexAgentToolsNativeIpc() });
+    try {
+      await dynamic.registry.startThread({ backend: "codex" });
+      expect(dynamic.codexClient.lastStartThreadParams?.config?.mcp_servers).toBeUndefined();
+      expect(dynamic.codexClient.lastStartThreadParams?.dynamicTools).toBeDefined();
+    } finally {
+      await dynamic.registry.close();
+    }
+
+    // Rollback stays available with new-thread MCP off: the native thread resumes over HTTP.
+    const rolledBack = await boot({ codexAgentToolsNativeIpc: false });
+    expect(rolledBack.resolveCodexAgentToolsMcp()).toBe(false);
+    const fixture = transportFixture({
+      mcp: rolledBack.resolveCodexAgentToolsMcp(),
+      nativeIpc: rolledBack.pinCodexAgentToolsNativeIpc(),
+      relayUnavailable: true,
+      savedOverlay: nativeOverlay,
+    });
+    try {
+      await fixture.registry.startTurn({ ...thread, input });
+      expect(fixture.codexClient.lastStartTurnParams?.config?.mcp_servers).toEqual(fixture.httpServers);
+      expect(fixture.registerCodexClient).not.toHaveBeenCalled();
+    } finally {
+      await fixture.registry.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

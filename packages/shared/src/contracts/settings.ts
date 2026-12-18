@@ -867,6 +867,17 @@ export type DesktopSettingsValue<T> = {
   error?: string;
 };
 
+/**
+ * `[experimental].codex_agent_tools_native_ipc`. The owner reads it once at
+ * startup, so a saved change applies after the owner restarts.
+ */
+export type DesktopCodexAgentToolsNativeIpcSetting = DesktopSettingsValue<boolean> & {
+  /** The owner can run the native relay (macOS and Linux). */
+  supported: boolean;
+  /** The value the running owner started with; absent before it reads one. */
+  active?: boolean;
+};
+
 export type DesktopGithubEnterpriseHostsSetting = DesktopSettingsValue<string[]> & {
   /** Identifies the saved field value the editor started from. */
   revision: string;
@@ -1988,6 +1999,8 @@ export type DesktopSettingsSnapshot = {
     tokenMiserDefaultEnabled?: DesktopSettingsValue<boolean>;
     /** Load PwrAgent tool schemas on demand in Codex Code Mode. */
     codexAgentToolsMcp?: DesktopSettingsValue<boolean>;
+    /** Deliver MCP PwrAgent tools to new Codex threads over private IPC. */
+    codexAgentToolsNativeIpc?: DesktopCodexAgentToolsNativeIpcSetting;
     /** Opt-in native research UI and tools. Defaults to off. */
     researchEnabled?: DesktopSettingsValue<boolean>;
     fileOutlineEnabled?: DesktopSettingsValue<boolean>;
@@ -2479,6 +2492,7 @@ export type DesktopSettingsConfigPatch = {
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
     tokenMiserDefaultEnabled?: boolean;
     codexAgentToolsMcp?: boolean;
+    codexAgentToolsNativeIpc?: boolean;
     researchEnabled?: boolean;
     fileOutlineEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;

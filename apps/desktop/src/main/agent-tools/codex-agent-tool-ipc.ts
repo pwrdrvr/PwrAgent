@@ -5,6 +5,7 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { nativeStdioRelayPath } from "../native-relay-path";
+import { codexAgentToolsNativeIpcSupported } from "./codex-agent-tool-ipc-support";
 
 // Keep Codex's recursive config merge away from user-defined servers.
 // The name stays stable across replacement App Servers of this owner.
@@ -72,7 +73,7 @@ export class CodexAgentToolIpc {
 
   async configuration(token: string): Promise<CodexAgentToolStdioConfig> {
     if (this.closed) throw new Error("PwrAgent MCP is shutting down.");
-    if (process.platform !== "darwin" && process.platform !== "linux") {
+    if (!codexAgentToolsNativeIpcSupported()) {
       throw new Error("PwrAgent tools via MCP require verified local Codex process ancestry, currently available on macOS and Linux.");
     }
     this.starting ??= this.start().catch(async (error) => {

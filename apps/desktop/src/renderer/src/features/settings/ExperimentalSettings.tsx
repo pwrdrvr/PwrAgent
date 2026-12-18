@@ -14,6 +14,7 @@ import {
   SettingsSectionGroup,
   SettingsSectionStack,
   ToggleField,
+  settingsChipClassName,
 } from "./SettingsLayout";
 import { sourceBadge } from "./settings-fields";
 import { FederationProtocolSettings } from "./FederationProtocolSettings";
@@ -43,6 +44,7 @@ export function ExperimentalSettings(props: {
   onTokenMiserPollingReviewsEnabledChange: (enabled: boolean) => Promise<void>;
   onTokenMiserDefaultEnabledChange: (enabled: boolean) => Promise<void>;
   onCodexAgentToolsMcpChange: (enabled: boolean) => Promise<void>;
+  onCodexAgentToolsNativeIpcChange: (enabled: boolean) => Promise<void>;
   onResearchEnabledChange: (enabled: boolean) => Promise<void>;
   onWriteConfig: (patch: DesktopSettingsConfigPatch, onError?: (message: string) => void) => Promise<boolean>;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
@@ -53,6 +55,10 @@ export function ExperimentalSettings(props: {
 }) {
   const codexAgentToolsMcp = props.snapshot.experimental.codexAgentToolsMcp
     ?? { value: false, source: "default" as const };
+  const codexAgentToolsNativeIpc = props.snapshot.experimental.codexAgentToolsNativeIpc
+    ?? { value: false, source: "default" as const, supported: false };
+  const nativeIpcRestartPending = codexAgentToolsNativeIpc.active !== undefined
+    && codexAgentToolsNativeIpc.active !== codexAgentToolsNativeIpc.value;
   const researchEnabled = props.snapshot.experimental.researchEnabled
     ?? { value: false, source: "default" as const };
   const fileOutlineEnabled = props.snapshot.experimental.fileOutlineEnabled
@@ -95,6 +101,29 @@ export function ExperimentalSettings(props: {
             help="Applies to new Codex threads. Each thread keeps the tool transport it started with."
             source={sourceBadge(codexAgentToolsMcp)}
             onChange={props.onCodexAgentToolsMcpChange}
+          />
+          <ToggleField
+            checked={codexAgentToolsNativeIpc.value}
+            disabled={props.saving}
+            label="Use native IPC for PwrAgent tools"
+            sub="New Codex threads use native IPC only when both switches are on. Takes effect after the owner restarts."
+            help="To roll back, turn this off and restart the owner: threads already on native IPC resume over HTTP, even when MCP is off for new threads."
+            source={sourceBadge(codexAgentToolsNativeIpc)}
+            // An unsupported owner can still turn a saved opt-in off.
+            lockedReason={!codexAgentToolsNativeIpc.supported && !codexAgentToolsNativeIpc.value
+              ? "Native IPC needs an owner on macOS or Linux."
+              : undefined}
+            actions={!codexAgentToolsNativeIpc.supported && codexAgentToolsNativeIpc.value ? (
+              // A hand-edited opt-in fails every new MCP thread on this owner.
+              <span className={settingsChipClassName("err")} data-testid="codex-agent-tools-native-ipc-unsupported">
+                Not supported on this owner
+              </span>
+            ) : nativeIpcRestartPending ? (
+              <span className={settingsChipClassName("warn")} data-testid="codex-agent-tools-native-ipc-restart">
+                {codexAgentToolsNativeIpc.value ? "On after owner restart" : "Off after owner restart"}
+              </span>
+            ) : undefined}
+            onChange={props.onCodexAgentToolsNativeIpcChange}
           />
         </div>
       </SettingsSection>
