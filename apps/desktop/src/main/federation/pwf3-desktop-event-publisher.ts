@@ -5,6 +5,7 @@ import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
 import { openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
   subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
@@ -15,6 +16,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { historySegments, type HistoryWindow } from "../app-server/pwf3-history-projection";
 import { getMainLogger } from "../log";
+import type { OwnerQueueEvents } from "../owner-queue-services";
 import type { FederationPtyExitParams } from "./federation-pty-service";
 
 type Collection = typeof Id.THREAD_LIST | typeof Id.PROJECT_DIRS | typeof Id.THREAD_TODOS;
@@ -47,6 +49,8 @@ interface Options {
   // Optional owner bus. The index below visits only viewers that registered
   // the specific projection changed by an owner-local notification.
   registry?: Pick<DesktopBackendRegistry, "onEvent">;
+  // The queue also publishes threadless changes to pending requests and seen marks.
+  queueEvents?: Pick<OwnerQueueEvents, "on" | "off">;
   // Include exact interest, thread visibility, caller namespace and live leases.
   // For inbox changes, check target.thread visibility when present without
   // requiring a live transcript. This runs on publication and again on replay.
@@ -64,7 +68,7 @@ function key(viewer: string, target: Target) {
 
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
-export function createDesktopEventPublisher({ owner, server, authorized, registry }: Options) {
+export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents }: Options) {
   type Feed = { close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
   let disposed = false;
@@ -121,16 +125,23 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     });
     const topic = dependency(target);
     function close() {
+      detach(E.ERR_CURSOR_EXPIRED);
+    }
+    function detach(reason: typeof E.ERR_SCOPE_DENIED | typeof E.ERR_CURSOR_EXPIRED) {
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
       if (unindex) unindex();
       feeds.delete(id);
-      unregister();
+      unregister(reason);
     }
     const feed: Feed = { close, emit(value) {
       if (feeds.get(id) !== feed) return;
       try {
-        if (!authorized(viewer, target)) return close();
+        if (!authorized(viewer, target)) return detach(E.ERR_SCOPE_DENIED);
+      } catch {
+        return detach(E.ERR_SCOPE_DENIED);
+      }
+      try {
         emit(value as T);
       } catch (error) {
         // A failed projection cannot leave a replayable gap.
@@ -269,6 +280,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   function operatorChanged(viewer: string | undefined, kind: SubscriptionChange["operator"]["kind"], thread?: ThreadKey) {
     publish(viewer, "operator", { owner, kind, ...(thread && { thread }) });
   }
+  function queueChanged({ reason, backend, threadId, federationTarget }: OperatorRequestsChangedEvent) {
+    if (federationTarget) return;
+    if (backend === undefined && threadId === undefined) return operatorChanged(undefined, reason);
+    if (backend && threadId) operatorChanged(undefined, reason, { backend, threadId });
+  }
   function notificationsChanged(viewer: string | undefined, thread?: ThreadKey) {
     publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
   }
@@ -294,9 +310,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (method === "thread/operatorRequests/changed" || method === "thread/operatorRequestDetails/changed") {
       const { reason } = params;
       if (reason !== "requests" && reason !== "questions" && reason !== "seen") return;
-      operatorChanged(viewer, reason, t);
+      // When the queue is connected, the registry echo only refreshes the row.
+      if (viewer !== undefined || !queueEvents) operatorChanged(viewer, reason, t);
     } else if (method === "thread/operatorQuestions/changed") {
-      operatorChanged(viewer, "questions", t);
+      if (viewer !== undefined || !queueEvents) operatorChanged(viewer, "questions", t);
     } else if (method === "agentNotifications/updated") {
       return notificationsChanged(viewer, t);
     }
@@ -342,6 +359,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     else notify(threadKey("thread", t));
   }
   const unsubscribe = registry?.onEvent(event => agent(event));
+  queueEvents?.on("operatorRequestsChanged", queueChanged);
 
   return {
     thread,
@@ -437,6 +455,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     dispose() {
       if (disposed) return;
       disposed = true;
+      queueEvents?.off("operatorRequestsChanged", queueChanged);
       unsubscribe?.();
       for (const feed of feeds.values()) feed.close();
     },

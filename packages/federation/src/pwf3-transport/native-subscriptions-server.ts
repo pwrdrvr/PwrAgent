@@ -18,7 +18,16 @@ type Source<T = unknown> = Pick<ReplayLog<T, unknown>, "current" | "follow"> & {
   // Without an event, check access to the projection itself.
   authorized?(event?: T): boolean;
 };
-type Registration = { source: Source; checks: Set<() => boolean> };
+type Registration = { source: Source; resets: Set<(code: E) => void> };
+
+function permits(source?: Source, event?: unknown) {
+  try {
+    return !source?.authorized || source.authorized(event);
+  } catch {
+    // A failed owner projection must not interrupt revocation of other feeds.
+    return false;
+  }
+}
 
 export interface SubscriptionPolicy {
   localId: string;
@@ -60,12 +69,14 @@ export class NativeSubscriptionServer {
     if (this.sources.has(key)) throw new Error("Duplicate subscription source");
     // The same log may back several projections or be registered again
     // after a detach. Only this registration owns its followers.
-    const registration: Registration = { source, checks: new Set() };
+    const registration: Registration = { source, resets: new Set() };
     this.sources.set(key, registration);
-    return () => {
+    return (reason: typeof E.ERR_SCOPE_DENIED | typeof E.ERR_CURSOR_EXPIRED = E.ERR_CURSOR_EXPIRED) => {
       if (this.sources.get(key) !== registration) return;
       this.sources.delete(key);
-      for (const check of registration.checks) check();
+      // A failed projection can unregister from inside its authorization
+      // callback. Detach followers without invoking the removed policy again.
+      for (const reset of registration.resets) reset(reason);
     };
   }
 
@@ -134,14 +145,14 @@ export class NativeSubscriptionServer {
       return error;
     };
     if (owner === localId && !source) return reject(E.ERR_RESOURCE_NOT_FOUND);
-    if (source?.authorized?.() === false) return reject(E.ERR_SCOPE_DENIED);
+    if (!permits(source)) return reject(E.ERR_SCOPE_DENIED);
     const leg = owner !== localId ? upstream() : undefined;
     if (typeof leg === "number") return reject(leg);
 
     const task = new AbortController();
     const stop = () => {
       this.checks.delete(check);
-      registration?.checks.delete(check);
+      registration?.resets.delete(reset);
       signal.removeEventListener("abort", stop);
       task.abort();
     };
@@ -163,17 +174,17 @@ export class NativeSubscriptionServer {
       }
       const current = access();
       if (!current || current.caller !== identity.caller || (mask(current.grants) & required) !== required
-        || source?.authorized?.(pendingEvent) === false) {
+        || !permits(source, pendingEvent)) {
         reset(E.ERR_SCOPE_DENIED);
       } else if (leg) {
         const selected = upstream();
         if (typeof selected === "number") reset(selected);
         else if (selected.next !== leg.next) reset(E.ERR_PEER_DISCONNECTED);
-      } else if (this.sources.get(key) !== registration) reset(E.ERR_CURSOR_EXPIRED);
+      }
       return !task.signal.aborted;
     };
     this.checks.add(check);
-    registration?.checks.add(check);
+    registration?.resets.add(reset);
     signal.addEventListener("abort", stop, { once: true });
     const send = (type: number, value: DetCbor) => {
       if (!check()) return;

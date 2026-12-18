@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
@@ -6,12 +7,16 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, eventFrame, openParams, subscriptionMethod } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, validatePwf3StreamItem, type Receipt, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { OperatorRequestService } from "../operator-requests/operator-request-service";
+import type { OwnerQueueEvents } from "../owner-queue-services";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 
 const { SUB_OPEN, SUB_RESET, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
 const thread = { backend: "codex", threadId: "same" } as const;
 
-function fixture(onAccess?: () => void) {
+function fixture(onAccess?: () => void, sources: Pick<Parameters<typeof createDesktopEventPublisher>[0],
+  "queueEvents" | "registry"> = {}) {
   const abort = new AbortController();
   const server = new NativeSubscriptionServer({
     localId: "owner",
@@ -22,7 +27,7 @@ function fixture(onAccess?: () => void) {
   });
   type Authorized = Parameters<typeof createDesktopEventPublisher>[0]["authorized"];
   const authorized = vi.fn<Authorized>(() => true);
-  const publisher = createDesktopEventPublisher({ owner: "owner", server, authorized });
+  const publisher = createDesktopEventPublisher({ owner: "owner", server, authorized, ...sources });
   async function watch(peer: string, topic: string, scope: unknown, resume: ReplayCursor) {
     const frames: Pwf3Frame[] = [];
     const session = {
@@ -707,4 +712,89 @@ it("bounds inbox work independently of transcript viewers and burst size", () =>
   } finally {
     publisher.dispose();
   }
+});
+
+it("publishes pending, seen and question changes from the owner queue exactly once", async () => {
+  const queueEvents: OwnerQueueEvents = new EventEmitter();
+  let notify!: (event: AgentEvent) => void;
+  const { publisher, signal, watch } = fixture(undefined, {
+    queueEvents,
+    registry: { onEvent(listener) { notify = listener; return () => {}; } },
+  });
+  const feed = publisher.operator("a", signal);
+  const live = await watch("a", "operator", { owner: "owner" }, feed.cursor());
+  const requests = new OperatorRequestService({
+    registry: {
+      getThreadInfo: () => undefined,
+      listPendingServerRequests: () => [{
+        backend: thread.backend,
+        notification: { method: "permission", params: { threadId: thread.threadId, requestId: "r" } },
+      }],
+      onEvent: () => () => {},
+    },
+    store: {
+      markSeen: () => 1, dismissQuestion: () => true, listOpenQuestions: () => [], prune() {},
+      insertQuestion: vi.fn(), resolveQuestions: vi.fn(), dismissQuestionsForThread: vi.fn(),
+      listDismissedQuestionMessageIds: vi.fn(), listSeenKeys: vi.fn(), listTodoItemKeys: vi.fn(),
+    },
+    broadcast(event) {
+      // The owner also echoes a thread-specific question to navigation.
+      if (event.reason === "questions") notify({ backend: thread.backend,
+        notification: { method: "thread/operatorRequests/changed", params: event } });
+      queueEvents.emit("operatorRequestsChanged", event);
+    },
+  });
+  try {
+    requests.start();
+    requests.markSeen(["key"]);
+    requests.dismissQuestion({ ...thread, messageId: "question" });
+    queueEvents.emit("operatorRequestsChanged", { reason: "seen", federationTarget: { scope: "remote", instanceId: "other" } });
+    expect(feed.cursor().seq).toBe(3n);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(live.batches()).toMatchObject([
+      { events: [{ kind: "requests" }] }, { events: [{ kind: "seen" }] }, { events: [{ kind: "questions", thread }] },
+    ]);
+  } finally {
+    requests.stop();
+    publisher.dispose();
+  }
+  expect(queueEvents.listenerCount("operatorRequestsChanged")).toBe(0);
+});
+
+it("detaches a throwing owner projection without invoking its callback again", async () => {
+  const { publisher, signal, watch, authorized, server } = fixture();
+  const failed = publisher.operator("a", signal);
+  const healthy = publisher.operator("b", signal);
+  const a = await watch("a", "operator", { owner: "owner" }, failed.cursor());
+  const b = await watch("b", "operator", { owner: "owner" }, healthy.cursor());
+  authorized.mockClear();
+  authorized.mockImplementation(viewer => {
+    if (viewer === "a") throw new Error("Projection unavailable");
+    return true;
+  });
+  publisher.operatorChanged(undefined, "requests");
+  expect(a.types()).toEqual([SUB_ACK, SUB_RESET]);
+  expect(a.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  expect(b.types()).toEqual([SUB_ACK, EVENT_BATCH]);
+  server.refresh();
+  expect(authorized.mock.calls.filter(([viewer]) => viewer === "a")).toHaveLength(1);
+  publisher.dispose();
+});
+
+it("fails closed on a throwing source at open and refresh without skipping later revocations", async () => {
+  const { publisher, signal, watch, authorized, server } = fixture();
+  const open = (viewer: string, resume: ReplayCursor) => watch(viewer, "notifications", { owner: "owner" }, resume);
+  const first = publisher.notifications("a", signal);
+  const second = publisher.notifications("b", signal);
+  const a = await open("a", first.cursor());
+  const b = await open("b", second.cursor());
+  authorized.mockImplementation(viewer => {
+    if (viewer === "a") throw new Error("Projection unavailable");
+    return false;
+  });
+  server.refresh();
+  expect(a.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  expect(b.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  expect((await open("a", first.cursor())).reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  publisher.dispose();
 });
