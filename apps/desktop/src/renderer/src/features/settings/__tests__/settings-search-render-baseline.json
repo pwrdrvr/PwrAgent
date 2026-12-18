@@ -179,9 +179,12 @@
     "Document prefix",
     "Let agents request embeddings",
     "Local setup",
+    "Managed local model",
     "Model",
+    "Model download",
     "Ollama",
     "Query prefix",
+    "Runtime download",
     "llama.cpp"
   ],
   "models/grok": [

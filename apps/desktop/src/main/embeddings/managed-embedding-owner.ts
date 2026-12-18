@@ -1,0 +1,125 @@
+import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
+import type { ManagedEmbeddingStatus } from "@pwragent/shared/managed-embeddings";
+import type { InstalledEmbeddingArtifacts } from "./managed-embedding-artifacts";
+import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_RUNTIME } from "./managed-embedding-manifest";
+import type { ManagedEmbeddingConnection } from "./managed-embedding-process";
+
+type Server = ManagedEmbeddingConnection & { stop(): Promise<void> };
+
+type Ports = {
+  readSelection(): EmbeddingSettings | undefined;
+  enableSelection(): Promise<void>;
+  findInstalled(signal: AbortSignal): Promise<InstalledEmbeddingArtifacts | undefined>;
+  install(signal: AbortSignal, onProgress: (bytes: number) => void): Promise<InstalledEmbeddingArtifacts>;
+  start(files: InstalledEmbeddingArtifacts, signal: AbortSignal): Promise<Server>;
+};
+
+export function createManagedEmbeddingOwner(ports: Ports) {
+  let server: Server | undefined;
+  let operation: { abort: AbortController; selection: string; activating: boolean } | undefined;
+  let phase: ManagedEmbeddingStatus["phase"] = "idle";
+  let downloadedBytes = 0;
+  let error: string | undefined;
+  let disposed = false;
+  let completion: Promise<void> | undefined;
+  let closing: Promise<void> | undefined;
+  const selected = () => ports.readSelection()?.managedLocal === true;
+  const readSelection = () => JSON.stringify(ports.readSelection());
+
+  function status(): ManagedEmbeddingStatus {
+    return {
+      model: { name: MANAGED_EMBEDDING_MODEL.label, bytes: MANAGED_EMBEDDING_MODEL.bytes, context: MANAGED_EMBEDDING_MODEL.context },
+      runtime: { name: MANAGED_EMBEDDING_RUNTIME.label, bytes: MANAGED_EMBEDDING_RUNTIME.bytes },
+      selected: selected(), phase, downloadedBytes, error,
+    };
+  }
+
+  function cancel() {
+    if (!operation || operation.activating) return;
+    phase = "cancelling";
+    operation.abort.abort();
+  }
+
+  function stopServer() {
+    const child = server;
+    server = undefined;
+    if (child) closing = child.stop();
+    return closing;
+  }
+
+  function begin(allowDownload: boolean) {
+    if (disposed || operation || (server && !server.closed.aborted)) return;
+    const run = { abort: new AbortController(), selection: readSelection(), activating: false };
+    operation = run;
+    downloadedBytes = 0;
+    error = undefined;
+    phase = allowDownload ? "downloading" : "starting";
+    const { signal } = run.abort;
+    let pendingServer: Server | undefined;
+    completion = (async () => {
+      try {
+        const files = await (allowDownload
+          ? ports.install(signal, (bytes) => {
+            if (!signal.aborted && operation === run) downloadedBytes = bytes;
+          })
+          : ports.findInstalled(signal));
+        if (!files) throw new Error("The pinned local embedding files are unavailable.");
+        signal.throwIfAborted();
+        phase = "starting";
+        await closing;
+        signal.throwIfAborted();
+        pendingServer = await ports.start(files, signal);
+        signal.throwIfAborted();
+        pendingServer.closed.throwIfAborted();
+        if (readSelection() !== run.selection) throw new Error("The embedding setting changed during setup.");
+        if (allowDownload && !selected()) {
+          // Stop accepting cancellation during the one configuration commit.
+          run.activating = true;
+          phase = "activating";
+          await ports.enableSelection();
+        }
+        signal.throwIfAborted();
+        pendingServer.closed.throwIfAborted();
+        if (!selected()) throw new Error("The local embedding setting is no longer selected.");
+        const ready = pendingServer;
+        server = ready;
+        pendingServer = undefined;
+        phase = "ready";
+        ready.closed.addEventListener("abort", () => {
+          if (server !== ready) return;
+          server = undefined;
+          phase = "failed";
+          error = "The local embedding server stopped. Retry to start it again.";
+        }, { once: true });
+      } catch {
+        await pendingServer?.stop();
+        phase = signal.aborted ? "idle" : "failed";
+        error = signal.aborted ? undefined : "Local embedding setup failed. Retry the download or start.";
+      } finally {
+        if (operation === run) operation = undefined;
+      }
+    })();
+  }
+
+  return {
+    status,
+    connection: () => !disposed && selected() && !server?.closed.aborted ? server : undefined,
+    enable: () => begin(true),
+    cancel,
+    reconcile: () => {
+      if (disposed) return;
+      if (operation && !operation.activating && operation.selection !== readSelection()) cancel();
+      if (!selected()) {
+        stopServer();
+        if (!operation) phase = "idle";
+        return;
+      }
+      if (phase === "idle") begin(false);
+    },
+    dispose: async () => {
+      disposed = true;
+      operation?.abort.abort();
+      await Promise.all([stopServer(), completion]);
+    },
+  };
+}

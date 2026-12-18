@@ -56,6 +56,7 @@ function embeddingsNav(snapshot: DesktopSettingsSnapshot): {
   const settings = snapshot.models.embeddings;
   const provider = settings?.provider ?? "off";
   if (provider === "off") return { keyReady: true, nav: OFF_NAV };
+  if (settings?.managedLocal === true) return { keyReady: true, nav: { chip: "Managed" } };
   const endpointProblem = normalizeEmbeddingEndpoint(provider, settings?.endpoint)
     ? undefined
     : "invalid";

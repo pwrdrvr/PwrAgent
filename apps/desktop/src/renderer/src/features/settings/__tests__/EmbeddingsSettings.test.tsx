@@ -63,6 +63,7 @@ function recordingApi(overrides: Partial<DesktopApi> = {}) {
       if (typeof name !== "string" || name === "then") return undefined;
       const override = overrides[name as keyof DesktopApi];
       if (override) return override;
+      if (name === "managedEmbeddings") return undefined;
       return vi.fn(async () => {
         calls.push(name);
         return undefined;
@@ -428,5 +429,30 @@ describe("Embeddings nav entry", () => {
     expect(local?.nav).toEqual({});
     expect(entry({ provider: "openai" }, false)?.keyReady).toBe(false);
     expect(entry({ provider: "openai" }, true)?.keyReady).toBe(true);
+  });
+});
+
+describe("managed local model settings", () => {
+  it("discloses both pinned downloads before an explicit activation", async () => {
+    const status = {
+      model: { name: "BGE Small English v1.5", bytes: 67_582_560, context: 512 },
+      runtime: { name: "llama.cpp b13435", bytes: 17_775_148 },
+      selected: false, phase: "idle" as const, downloadedBytes: 0,
+    };
+    let current: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus = status;
+    const setup = vi.fn(async (action: string) => {
+      if (action === "enable") current = { ...status, phase: "downloading", downloadedBytes: 100 };
+      return current;
+    });
+    renderScreen(undefined, {}, { managedEmbeddings: setup });
+    expect(await screen.findByText("67.6 MB")).toBeVisible();
+    expect(screen.getByText("17.8 MB")).toBeVisible();
+    expect(setup.mock.calls.map(([action]) => action)).toEqual(["status"]);
+    fireEvent.click(screen.getByRole("button", { name: "Set up local embeddings" }));
+    expect(screen.getByText(/Downloads up to 85.4 MB/)).toBeVisible();
+    expect(setup.mock.calls.map(([action]) => action)).toEqual(["status"]);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Download and enable" })));
+    expect(setup.mock.calls.filter(([action]) => action === "enable")).toHaveLength(1);
+    expect(screen.getByRole("progressbar", { name: "Local embedding download" })).toBeVisible();
   });
 });

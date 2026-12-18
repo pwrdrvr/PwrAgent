@@ -1648,6 +1648,7 @@ import {
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
   SETTINGS_WRITE_CONFIG_CHANNEL,
+  SETTINGS_MANAGED_EMBEDDINGS_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCES_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCE_THREADS_CHANNEL,
   THREAD_MIGRATION_RETRY_CHANNEL,
@@ -2794,6 +2795,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
   discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
+  managedEmbeddings: async (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ): Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null> =>
+    await ipcRenderer.invoke(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL, action),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>

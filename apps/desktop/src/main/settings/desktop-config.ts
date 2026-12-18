@@ -4970,13 +4970,14 @@ function appendDecisionAndOpenAIModelPatchEdits(
     if (!normalized && input?.provider !== "off") throw new Error("Invalid embedding provider settings.");
     const keys: [string, TomlEditScalar | undefined][] = [
       ["provider", normalized?.provider ?? "off"],
-      ["model", normalized?.model],
-      ["dimensions", normalized ? input.dimensions : undefined],
-      ["endpoint", normalized?.provider === "local" || normalized?.provider === "custom" ? normalized.endpoint : undefined],
+      ["managed_local", normalized?.managedLocal],
+      ["model", normalized?.managedLocal ? undefined : normalized?.model],
+      ["dimensions", normalized && !normalized.managedLocal ? input.dimensions : undefined],
+      ["endpoint", !normalized?.managedLocal && (normalized?.provider === "local" || normalized?.provider === "custom") ? normalized.endpoint : undefined],
       ["api_key_id", normalized?.apiKeyId],
-      ["query_prefix", normalized?.queryPrefix],
-      ["document_prefix", normalized?.documentPrefix],
-      ["config_version", normalized?.configVersion],
+      ["query_prefix", normalized?.managedLocal ? undefined : normalized?.queryPrefix],
+      ["document_prefix", normalized?.managedLocal ? undefined : normalized?.documentPrefix],
+      ["config_version", normalized?.managedLocal ? undefined : normalized?.configVersion],
       ["mcp_access", normalized?.mcpAccess],
     ];
     for (const [key, value] of keys) {
@@ -5313,6 +5314,9 @@ function readEmbeddingsTable(table?: Record<string, TomlScalar>): EmbeddingSetti
     return undefined;
   }
   const access = table?.mcp_access;
+  if (provider === "local" && table?.managed_local === true) {
+    return { provider, managedLocal: true, mcpAccess: access === "local" ? "local" : "off" };
+  }
   const dimensions = readNumber(table?.dimensions);
   const resolved = resolveEmbeddingSettings({
     provider,

@@ -25,6 +25,7 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { SettingsTestBlock } from "./SettingsTestBlock";
+import { ManagedEmbeddingsSettings } from "./ManagedEmbeddingsSettings";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import { useSettingsDraft } from "./useSettingsDraft";
 
@@ -154,6 +155,7 @@ export function embeddingProviderDefaults(provider: EmbeddingProviderChoice): Em
     documentPrefix: "",
     configVersion: "",
     agentAccess: false,
+    managedLocal: false,
   };
   if (provider === "openai") return { ...base, model: EMBEDDING_OPENAI_DEFAULT_MODEL };
   if (provider === "local") {
@@ -178,6 +180,7 @@ export type EmbeddingDraft = {
   documentPrefix: string;
   configVersion: string;
   agentAccess: boolean;
+  managedLocal: boolean;
 };
 
 function draftFromSaved(
@@ -196,6 +199,7 @@ function draftFromSaved(
     queryPrefix: saved?.queryPrefix ?? "",
     documentPrefix: saved?.documentPrefix ?? "",
     configVersion: saved?.configVersion ?? "",
+    managedLocal: saved?.managedLocal === true,
     agentAccess: saved?.mcpAccess !== undefined && saved.mcpAccess === mcpAccessFor(provider),
   };
 }
@@ -214,6 +218,9 @@ export function embeddingSettingsFromDraft(
 ): { ok: true; settings: EmbeddingSettings } | { ok: false; error: FieldError } {
   const provider = draft.provider;
   if (provider === "off") return { ok: true, settings: { provider: "off" } };
+  if (provider === "local" && draft.managedLocal) {
+    return { ok: true, settings: { provider, managedLocal: true, mcpAccess: draft.agentAccess ? "local" : "off" } };
+  }
 
   let endpoint: string | undefined;
   if (provider === "custom" || provider === "local") {
@@ -371,7 +378,19 @@ export function EmbeddingsScreen(props: {
     }
   };
 
-  const disclosure = embeddingDisclosure(provider, values.endpoint);
+  const managed = provider === "local" && values.managedLocal;
+  const switchToManual = () => {
+    const defaults = embeddingProviderDefaults("local");
+    for (const key of Object.keys(defaults) as Array<keyof EmbeddingDraft>) draft.set(key, defaults[key] as never);
+  };
+  const { desktopApi, onApplySnapshot } = props;
+  const refreshManagedSelection = useCallback(() => {
+    const read = desktopApi?.readSettings?.();
+    if (read) void read.then(({ snapshot }) => onApplySnapshot?.(snapshot)).catch(() => {});
+  }, [desktopApi, onApplySnapshot]);
+  const disclosure = managed
+    ? { destination: "Private server on this Mac", destinationSub: "PwrAgent runs this model locally.", cost: "No API charges", costSub: "" }
+    : embeddingDisclosure(provider, values.endpoint);
   const keyPresent = props.snapshot.models.embeddingsKeyPresent === true;
   const sectionChip = provider === "off"
     ? "Off"
@@ -388,6 +407,8 @@ export function EmbeddingsScreen(props: {
         title="Embeddings"
         help="Turns text into vectors for PwrAgent features that ask for them and, when you allow it, for agents. This returns embeddings only. It does not index or search anything."
       />
+      <ManagedEmbeddingsSettings desktopApi={desktopApi} selected={saved?.managedLocal === true}
+        locked={disabled || draft.dirty} onEnabled={refreshManagedSelection} onManual={switchToManual} />
       <SettingsSection
         title="Provider"
         sectionId="embeddings-provider"
@@ -422,7 +443,7 @@ export function EmbeddingsScreen(props: {
             sub={disclosure.costSub}
             control={<span data-testid="embeddings-cost">{disclosure.cost}</span>}
           />
-          {provider === "custom" || provider === "local" ? (
+          {!managed && (provider === "custom" || provider === "local") ? (
             <SettingsField
               layout="stacked"
               label="Base URL"
@@ -487,7 +508,7 @@ export function EmbeddingsScreen(props: {
           ) : null}
         </div>
       </SettingsSection>
-      {provider !== "off" ? (
+      {provider !== "off" && !managed ? (
         <SettingsSection
           title="Model"
           sectionId="embeddings-model"
@@ -639,7 +660,7 @@ export function EmbeddingsScreen(props: {
         ) : null}
       </div>
       {error && !error.field ? <p className="settings-row__error" role="alert">{error.message}</p> : null}
-      {savedProvider !== "off" ? (
+      {savedProvider !== "off" && !saved?.managedLocal ? (
         <SettingsSection
           title="Connection test"
           sectionId="embeddings-test"
@@ -659,12 +680,12 @@ export function EmbeddingsScreen(props: {
           />
         </SettingsSection>
       ) : null}
-      {provider === "local" ? (
+      {provider === "local" && !managed ? (
         <SettingsSection
           title="Local setup"
           sectionId="embeddings-local-setup"
           searchRequires="embeddings-local"
-          description="PwrAgent downloads nothing and starts nothing. Run an OpenAI-compatible embeddings server yourself."
+          description="Run an OpenAI-compatible embeddings server yourself."
         >
           <div className="settings-fields">
             <SettingsField
