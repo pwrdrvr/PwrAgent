@@ -1206,6 +1206,7 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
+export const SCRIPT_WORKBENCH_CHANNEL = "app-server:script-workbench";
 export const WORKFLOW_CHANNEL = "app-server:workflow";
 export const DREAMING_CHANNEL = "usage-activity:dreaming";
 export const DREAMING_SCHEDULE_CHANNEL = "usage-activity:dreamingSchedule";
