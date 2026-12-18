@@ -129,3 +129,19 @@
 .wf-connectors code { font: 12px/1.5 var(--font-mono); user-select: text; }
 .wf-connector [data-state] { color: var(--text-secondary); font-size: 12px; }
 .wf-connector [data-state="not_selected"], .wf-connector [data-state="role_denied"] { color: var(--danger-text); }
+
+.wf-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-block: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.wf-identity > span { flex: 0 1 128px; }
+.wf-identity > code { flex: 1 1 180px; min-width: 0; color: var(--text-primary); user-select: text; }
+.wf-identity > div { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.wf-identity button { padding: 3px 8px; }
+.wf button[aria-disabled="true"] { color: var(--text-muted); cursor: default; }
+.wf-step summary:focus { outline: 2px solid var(--focus-ring); outline-offset: 2px; }

@@ -318,7 +318,7 @@ it("runs the private pin with desktop setup after reopening and shares its curso
   expect(run.id).toEqual(expect.any(String));
   await vi.waitFor(async () => {
     expect(await call("workflow_runs", { runId: run.id })).toMatchObject({
-      runs: [{ id: run.id, status: "succeeded", exit: "verified" }], steps: [{ port: "true" }, { port: "ok" }],
+      runs: [{ id: run.id, status: "succeeded", exit: "verified" }], steps: [{ port: "true" }, { port: "ok", script: { slug, ...pin } }],
     });
   }, { timeout: 4000 });
   expect(await call("script_runs", { slug })).toMatchObject({

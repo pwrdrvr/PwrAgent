@@ -55,6 +55,8 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS workflow_graph_history ON workflow_graph_runs(scope, seq);
   CREATE INDEX IF NOT EXISTS workflow_graph_slug_history ON workflow_graph_runs(scope, json_extract(summary, '$.slug'), seq);
+  CREATE INDEX IF NOT EXISTS workflow_retries ON workflow_graph_runs(scope, json_extract(summary, '$.retryOf'), seq)
+    WHERE json_extract(summary, '$.retryOf') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_pr_runs ON workflow_graph_runs(json_extract(summary, '$.prKey'), seq)
     WHERE json_extract(summary, '$.prKey') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_graph_active ON workflow_graph_runs(active) WHERE active = 1;
@@ -580,6 +582,10 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
+  hasRun(actor: WorkflowActor, id: string) {
+    return !!this.state.raw.prepare("SELECT 1 FROM workflow_graph_runs WHERE id = ? AND scope = ?").get(id, scope(actor));
+  }
+
   prRuns(prKey: string) {
     const rows = this.state.raw.prepare(`SELECT scope, summary FROM workflow_graph_runs
       WHERE json_extract(summary, '$.prKey') = ? ORDER BY seq DESC LIMIT 100`).all(prKey) as {
@@ -587,13 +593,14 @@ export class WorkflowGraphStore implements WorkflowStore {
       }[];
     return rows.map(row => {
       const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
-      const { id, slug, version, status } = JSON.parse(row.summary) as WorkflowSummary;
-      return { actor: { backend, threadId }, id, slug, version, status };
+      const { id, slug, version, status, headSha } = JSON.parse(row.summary) as WorkflowSummary;
+      return { actor: { backend, threadId }, id, slug, version, status, headSha };
     });
   }
 
   runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular", beforeSeq = 10001): {
     beforeSeq?: number;
+    retries?: { id: string; status: string }[];
     runs: WorkflowSummary[]; steps?: WorkflowStep[]; spend?: ReturnType<typeof workflowSpend>;
   } {
     const db = this.state.raw;
@@ -658,6 +665,9 @@ export class WorkflowGraphStore implements WorkflowStore {
     }
     // Some sibling receipts may not have arrived or may have expired.
     for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);
-    return { runs: [summary], steps, beforeSeq: rows.length > 100 ? steps.at(-1)?.seq : undefined, spend: events.length ? workflowSpend(events, baseline) : undefined };
+    const retries = db.prepare(`SELECT id, json_extract(summary, '$.status') AS status FROM workflow_graph_runs
+      WHERE scope = ? AND json_extract(summary, '$.retryOf') = ? ORDER BY seq DESC LIMIT 100`)
+      .all(owner, id) as { id: string; status: string }[];
+    return { runs: [summary], ...(retries.length && { retries }), steps, beforeSeq: rows.length > 100 ? steps.at(-1)?.seq : undefined, spend: events.length ? workflowSpend(events, baseline) : undefined };
   }
 }

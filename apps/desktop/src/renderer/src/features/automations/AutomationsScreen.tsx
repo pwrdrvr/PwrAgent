@@ -52,7 +52,8 @@ import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
 import { BrandLockup } from "../chrome/BrandLockup";
 
 type AutomationsScreenProps = {
-  workflowTarget?: { project?: string; prKey?: string };
+  workflowTarget?: import("../workflows/workflow-navigation").WorkflowDestination;
+  onOpenWorkflowTurn?: (turn: NonNullable<import("@pwragent/shared/workflow-setup").WorkflowTaskDetail["turn"]>) => void;
   onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
   onOpenWorkflowAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   desktopApi?: DesktopApi;
@@ -72,6 +73,9 @@ type EditorMode =
 export function AutomationsScreen(props: AutomationsScreenProps) {
   const automations = useAutomations(props.desktopApi);
   const [workflows, setWorkflows] = useState(!!props.workflowTarget);
+  useEffect(() => {
+    if (props.workflowTarget) setWorkflows(true);
+  }, [props.workflowTarget]);
   // The screen is a two-level stack: the list, and one editor pushed over it.
   // The editor used to open as a panel above the table on the same page, with
   // the breadcrumb and heading unchanged, so the only exit on screen was
@@ -232,6 +236,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
 
         {workflows && props.desktopApi?.workflow
           ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
+            setupTarget={props.workflowTarget?.setup} headSha={props.workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
             directories={props.directories} prKey={props.workflowTarget?.prKey} project={props.workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
             onOpenAgent={props.onOpenWorkflowAgent} />
           : <div className="automations-content" ref={contentRef}>

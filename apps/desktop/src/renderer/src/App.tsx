@@ -245,7 +245,7 @@ import {
 import { ArchiveGroupConfirmation, useArchiveGroupConfirmation } from "./features/navigation/ArchiveGroupConfirmation";
 import { detachedRestoreNotice, detachedRestoreNotices } from "./features/workspace-recovery/detached-restore-notice";
 import { usePwrAgentProfiles } from "./lib/usePwrAgentProfiles";
-import { WorkflowNavigation } from "./features/workflows/workflow-navigation";
+import { WorkflowNavigation, type WorkflowDestination, type WorkflowSetupTarget } from "./features/workflows/workflow-navigation";
 import { PullRequestMergeProvider } from "./features/pr-status/pull-request-merge-context";
 import { usePullRequestRefresh } from "./features/pr-status/usePullRequestRefresh";
 import { useThreadGitWorkingStateRefresh } from "./features/navigation/useThreadGitWorkingStateRefresh";
@@ -627,7 +627,8 @@ function DesktopAppShell(props: {
     turnId?: string;
   }>();
   const [messageLinkRequest, setMessageLinkRequest] = useState<{
-    messageId: string;
+    messageId?: string;
+    turnId?: string;
     nonce: number;
     threadKey: string;
   }>();
@@ -4374,6 +4375,7 @@ function DesktopAppShell(props: {
         findInitialQuery: threadFindInitialQuery,
         findTurnId: threadFindTurnId,
         findFocusNonce,
+        linkedTurnId: messageLinkRequest?.threadKey === navigation.selectedThreadKey ? messageLinkRequest?.turnId : undefined,
         linkedMessageId:
           messageLinkRequest?.threadKey === navigation.selectedThreadKey
             ? messageLinkRequest?.messageId
@@ -5149,6 +5151,15 @@ function DesktopAppShell(props: {
                   section: "saved-prompts",
                   reveal: { kind: "section", sectionSlug, label: sectionSlug === "model-selectors" ? "Model selectors" : "Stock prompts" },
                 })}
+                onOpenWorkflowTurn={target => {
+                  setMainView("thread", () => {
+                    setMessageLinkRequest({
+                      turnId: target.turnId, nonce: ++messageLinkNonceRef.current,
+                      threadKey: buildThreadIdentityKey(target.backend, target.threadId),
+                    });
+                    void navigation.showThread({ backend: target.backend, threadId: target.threadId });
+                  });
+                }}
                 onOpenWorkflowAgent={target => {
                   setMainView("thread");
                   void navigation.showThread(target);
@@ -6041,7 +6052,7 @@ function useMainView() {
   const [savedView, setMainViewState] = useRecoverableState<MainView | "resources">("app.mainView", "thread");
   const mainView = savedView === "resources" ? "thread" : savedView;
   const mainViewRef = useRef<MainView>(mainView);
-  const [workflowTarget, setWorkflowTarget] = useState<{ project?: string; prKey?: string }>();
+  const [workflowTarget, setWorkflowTarget] = useState<WorkflowDestination>();
   // The control that opened Settings or Automations. The layer covers the
   // sidebar and main, which go inert under it, so focus returns here on
   // close rather than dropping to <body>.
@@ -6125,8 +6136,8 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  const openWorkflows = useCallback((project?: string, prKey?: string) => {
-    setMainView("automations", () => setWorkflowTarget({ project, prKey }));
+  const openWorkflows = useCallback((project?: string, prKey?: string, setup?: WorkflowSetupTarget, headSha?: string) => {
+    setMainView("automations", () => setWorkflowTarget({ project, prKey, setup, headSha }));
   }, [setMainView]);
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,

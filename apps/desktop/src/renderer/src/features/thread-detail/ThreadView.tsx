@@ -1063,6 +1063,7 @@ export type ThreadViewProps = {
   /** Turn id to load+scroll to when deep-linking a search match. */
   findTurnId?: string;
   /** Message id to reveal after opening a transcript deep link. */
+  linkedTurnId?: string;
   linkedMessageId?: string;
   linkedMessageRequestKey?: number;
   onLinkedMessageHandled?: () => void;
@@ -3729,6 +3730,7 @@ export function ThreadView(props: ThreadViewProps) {
                 : undefined}
               onRetryLoad={props.onReloadThread}
               loadingMore={props.loadingMore}
+              linkedTurnId={props.linkedTurnId}
               linkedMessageId={props.linkedMessageId}
               linkedMessageRequestKey={props.linkedMessageRequestKey}
               pagination={visibleTranscriptPagination}

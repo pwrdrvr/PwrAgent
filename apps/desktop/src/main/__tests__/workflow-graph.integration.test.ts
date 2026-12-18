@@ -115,6 +115,10 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
     await measure("workflow-nested", "Enter child, finish CI and commit approval with parent exit", async () => {
       expect(await nested.drive(run)).toMatchObject({ status: "succeeded", exit: "delivered", count: 3 });
     });
+    // A returned frame is still addressable in both directions.
+    expect(store.runs(actor, run.id).steps).toMatchObject([
+      { seq: 3, parentSeq: 1 }, { seq: 2, parentSeq: 1 }, { seq: 1, childSeq: 2 },
+    ]);
     expect(store.runs(actor, run.id).steps?.map((s) => [s.node, s.status])).toEqual([
       ["sign", "succeeded"], ["ci", "succeeded"], ["child", "succeeded"],
     ]);
@@ -485,6 +489,10 @@ it("forks a pinned failed step once, keeping child outputs, receipts and admissi
     expect(calls).toEqual([["report", { value: "PRIVATE BODY" }]]);
     const attempt = await terminal.promise;
     const result = store.runs(actor, attempt.id);
+    expect(store.runs(actor, source.id).retries).toEqual([{ id: middle.id, status: "failed" }]);
+    expect(store.runs(actor, middle.id).retries).toEqual([{ id: attempt.id, status: "succeeded" }]);
+    expect(result.runs[0]?.retryOf).toBe(middle.id);
+    expect(store.runs({ ...actor, threadId: "other" }, middle.id)).toEqual({ runs: [] });
     expect(result.steps?.map(s => [s.node, s.status])).toEqual([
       ["finish", "succeeded"], ["sign", "succeeded"], ["ci", "succeeded"], ["inner", "succeeded"],
     ]);

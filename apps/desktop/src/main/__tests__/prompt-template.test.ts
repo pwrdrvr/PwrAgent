@@ -50,17 +50,25 @@ it("refuses unscoped edits when the same personal key exists in two scopes", asy
   await service.upsert({ name, scope: "global", body: "global" });
   const local = await service.upsert({ name, scope: "repository", body: "local" });
   expect(await service.render(name)).toBe("local");
+  const receipt = (await service.resolve({ template: name })).receipt;
+  expect(receipt.selections).toEqual([{ key: name, scope: "repository", project: repo, version: local.version }]);
   expect.soft((await call("delete", { name })).isError).toBe(true);
   expect.soft((await call("upsert", { name, body: "oops" })).isError).toBe(true);
   expect((await service.get(name, undefined, "global")).body).toBe("global");
   expect((await service.get(name, undefined, "repository")).body).toBe("local");
   await service.delete(name, local.version, "repository");
+  expect((await call("get", { name, scope: "repository", version: local.version })).structuredContent)
+    .toMatchObject({ version: local.version, snapshot: { body: "local" } });
   expect(await service.render(name)).toBe("global");
 });
 
 it("lists only the active stock override unless the editor requests shadowed defaults", async () => {
   const name = "merge-verify";
+  const stock = await service.get(name);
   const saved = await service.upsert({ name, body: "check", scope: "global" });
+  expect((await call("get", { name, scope: "builtin", version: stock.version })).structuredContent)
+    .toMatchObject({ version: stock.version, body: stock.body });
+  expect((await call("get", { name, scope: "builtin", version: saved.version })).isError).toBe(true);
   async function listed(options: Record<string, unknown>) {
     const result = await call("list", options);
     const { prompts } = result.structuredContent as { prompts: { name: string; version: string }[] };

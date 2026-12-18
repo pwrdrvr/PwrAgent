@@ -9,7 +9,7 @@ import {
 } from "@pwragent/shared/workflow-graph";
 
 import { workflowEventWhere, type WorkflowEventDelivery } from "@pwragent/shared/workflow-event-catalog";
-import { effectiveSetup, type WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
+import { effectiveSetup, type WorkflowTaskStatus, type WorkflowStepLinks, type WorkflowOriginReceipt } from "@pwragent/shared/workflow-setup";
 import { workflowStepPreview } from "./workflow-step-preview";
 import { decisionSpend } from "./automation-savings-ledger";
 
@@ -24,7 +24,7 @@ export type WorkflowRequest = {
   scriptRevision?: string;
   effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
 };
-export type WorkflowStep = {
+export type WorkflowStep = WorkflowStepLinks & {
   attempt?: number;
   retryOfSeq?: number;
   retryAt?: number;
@@ -89,11 +89,10 @@ export type WorkflowForgeContext = {
   prKey: string;
   owner: Pick<WorkflowActor, "backend" | "threadId">;
 };
-export type WorkflowRun = {
+export type WorkflowRun = WorkflowOriginReceipt & {
   id: string;
   actor: WorkflowActor;
   forge?: WorkflowForgeContext;
-  prKey?: string;
   source?: "event" | "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
@@ -110,7 +109,7 @@ export type WorkflowRun = {
   exit?: string;
   error?: string;
 };
-export type WorkflowSummary = Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
+export type WorkflowSummary = WorkflowOriginReceipt & Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
   & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
   & { slug: string; version: number; node: string; rootNode?: string; activeChild?: { slug: string; version: number; node: string } };
 
@@ -363,6 +362,7 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { slug, version } = run.frames[0]!;
   const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
+    headSha: run.headSha, prOwner: run.prOwner, feedbackRevision: run.forge?.feedbackRevision,
     prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
     failedStepRetry: run.source === "event" ? undefined : run.failedStepRetry, node: leaf.node,
     ...(run.frames.length > 1 && { rootNode: run.frames[0]!.node }),
@@ -386,7 +386,7 @@ export class WorkflowEngine {
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
   create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
-    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "prKey" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
+    setup: WorkflowData = {}, receipt: WorkflowOriginReceipt & Pick<WorkflowRun, "forge" | "prKey" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
       id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",
@@ -780,8 +780,12 @@ export class WorkflowEngine {
           const micros = this.reserve(run, prepared.tasks, node.type === "foreach");
           const started = this.ports.now();
           run.status = node.type === "wait" ? "waiting" : node.type === "approval" ? "approval" : "running";
+          const parent = run.frames.at(-2)?.step;
+          const action = node.type === "foreach" ? node.action : node;
           f.step = {
             ...(node.retry && { attempt: 1 }),
+            ...(parent && { parentSeq: parent.seq }),
+            ...(action.type === "script" && action.pin && { script: { ...action.pin, slug: action.slug } }),
             seq: run.count, slug: graph.slug, version: graph.version, node: f.node, started,
             deadline: Math.min(started + node.timeoutMs, run.frames.at(-2)?.step?.deadline ?? Infinity),
             status: run.status, micros,
@@ -791,6 +795,7 @@ export class WorkflowEngine {
             inputShape: prepared.tasks.length === 1 ? shape(prepared.tasks[0]!.args)
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
+          if (parent) parent.childSeq ??= f.step.seq;
           // Incident fencing above still forbids automatic replay. A delegated
           // action needs a handle and supervision even inside such a graph.
           if (this.ports.journaled && prepared.tasks.length

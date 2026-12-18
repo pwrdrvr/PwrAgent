@@ -214,7 +214,10 @@ it("returns the handle before completion, then cancels just that turn from deskt
     expect(run.status).toBe("succeeded");
     const taskId = owner.store.runs(actor, run.id).steps![0]!.accounting![0]!.taskId!;
     const request = { actor, operation: "workflow_task_get" as const, args: { taskId } };
-    expect(await owner.service.desktop(request)).toMatchObject({ taskId, status: "running", runId: run.id });
+    const turn = { backend: "codex", threadId: "worker", turnId: taskId };
+    expect(await owner.service.desktop(request)).toMatchObject({ taskId, status: "running", runId: run.id, turn });
+    expect(await owner.service.desktop({ operation: "workflow_runs", actor, args: { runId: run.id } }))
+      .toMatchObject({ steps: [{ accounting: [{ taskId, turn }] }] });
     await expect(owner.service.desktop({ ...request, actor: { ...actor, threadId: "other" } })).rejects.toThrow();
     expect((await owner.call("workflow_task_get", { taskId })).structuredContent).toMatchObject({ status: "running" });
     expect(await owner.service.desktop({ ...request, operation: "workflow_task_cancel" })).toMatchObject({ status: "cancelled" });

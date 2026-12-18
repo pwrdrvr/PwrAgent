@@ -2,6 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   PromptCommand, PromptCommandResult, PromptDefinition, PromptMode, PromptRevision, PromptScope,
 } from "@pwragent/shared/prompt-template";
+import { PromptRevisionDetails } from "./PromptRevisionDetails";
+import { copyText } from "../../lib/copy-text";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SettingsSection } from "../settings/SettingsLayout";
@@ -40,6 +42,8 @@ export function PromptLibrary({ command, listAgents, onChange, copy }: {
   const [catalog, setCatalog] = useState<Catalog>();
   const [saved, setSaved] = useState<PromptDefinition>();
   const [history, setHistory] = useState<History>();
+  const [cursors, setCursors] = useState<string[]>([]);
+  const [copied, setCopied] = useState<string>();
   const [inspected, setInspected] = useState<Extract<PromptCommandResult, { snapshot?: unknown }>>();
   const [values, setValues] = useState("{}");
   const [event, setEvent] = useState("");
@@ -92,6 +96,8 @@ export function PromptLibrary({ command, listAgents, onChange, copy }: {
     setBusy(true);
     setError("");
     setHistory(undefined);
+    setCursors([]);
+    setCopied(undefined);
     setSaved(undefined);
     setPreview(undefined);
     setInspected(undefined);
@@ -129,6 +135,17 @@ export function PromptLibrary({ command, listAgents, onChange, copy }: {
     } finally {
       setBusy(false);
     }
+  }
+
+  function pageHistory(pages: string[]) {
+    void perform(async () => {
+      const next = await call("history", { name, scope, before: pages.at(-1) });
+      if ("history" in next) {
+        setInspected(undefined);
+        setCursors(pages);
+        setHistory(next);
+      }
+    });
   }
 
   function spec() {
@@ -257,7 +274,7 @@ export function PromptLibrary({ command, listAgents, onChange, copy }: {
           {preview && <div>
             <div role="status">{preview.errors.length ? "Preview blocked" : preview.receipt.skipped
               ? "Skipped · no model call" : "Rendered " + preview.text.length + " characters"}</div>
-            {preview.receipt.selections.map(s => <div key={s.key}>{s.key} · {s.scope} · {s.version.slice(0, 12)}</div>)}
+            {preview.receipt.selections.map(s => <div key={s.key}>{s.key} · {s.scope} · {s.version}</div>)}
             {preview.errors.map(e => <div key={e} className="settings-row__error">{e}</div>)}
             {!preview.errors.length && !preview.receipt.skipped && <>
               {preview.missing.length > 0 && <span>Empty optional values · {preview.missing.join(", ")}</span>}
@@ -298,27 +315,30 @@ export function PromptLibrary({ command, listAgents, onChange, copy }: {
           {!history.history.length && <span>No changes recorded for this key.</span>}
           <ul className="saved-prompts-settings__rows">
           {history.history.map(row => <li className="prompt-library__actions" key={row.version}>
-            <span>{new Date(row.timestamp).toLocaleString()} · {row.author} · {row.reason} · {row.version.slice(0, 12)}
+            <span>{new Date(row.timestamp).toLocaleString()} · {row.author} · {row.reason} · {row.version}
               {row.deleted ? " · Reset" : row.version === revision ? " · Current" : row.restoredFrom ? " · Restored" : ""}</span>
+            <button type="button" className="button button--secondary" onClick={() => {
+              void copyText(row.version).then(() => setCopied(row.version), () => setError("Select the revision to copy it."));
+            }}>{copied === row.version ? "Copied" : "Copy revision"}</button>
             {!row.deleted && <button type="button" className="button button--secondary" disabled={busy}
               onClick={() => void perform(async () => {
                 const entry = await call("get", { name, scope, version: row.version });
-                if ("snapshot" in entry) setInspected(entry);
+                if (!("snapshot" in entry) || !entry.snapshot || entry.version !== row.version) throw new Error("Revision unavailable.");
+                setInspected(entry);
               })}>Inspect</button>}
           </li>)}
           </ul>
           {inspected?.snapshot && <div>
-            <strong>Revision {inspected.version.slice(0, 12)}</strong>
-            <pre>{inspected.snapshot.body}</pre>
-            <pre>{JSON.stringify(inspected.snapshot.variables ?? [], null, 2)}</pre>
+            <PromptRevisionDetails version={inspected.version} snapshot={inspected.snapshot} />
             {!readOnly && inspected.version !== revision && <button type="button" className="button button--secondary" disabled={locked}
               onClick={() => { setPending(inspected); reasonField.current?.focus(); }}>Restore revision…</button>}
           </div>}
-          {history.next && <button type="button" className="button button--secondary" disabled={busy}
-            onClick={() => void perform(async () => {
-              const next = await call("history", { name, scope, before: history.next });
-              if ("history" in next) setHistory({ ...next, history: [...history.history, ...next.history] });
-            })}>Older changes</button>}
+          {(history.next || cursors.length > 0) && <div className="prompt-library__actions">
+            <button type="button" className="button button--secondary" aria-disabled={busy || !history.next}
+              onClick={() => { if (!busy && history.next) pageHistory([...cursors, history.next]); }}>Older changes</button>
+            <button type="button" className="button button--secondary" aria-disabled={busy || !cursors.length}
+              onClick={() => { if (!busy && cursors.length) pageHistory(cursors.slice(0, -1)); }}>Newer changes</button>
+          </div>}
         </>}
       </div>
     </SettingsSection>

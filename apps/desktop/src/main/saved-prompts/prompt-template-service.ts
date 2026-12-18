@@ -180,6 +180,13 @@ export class PromptTemplateService {
     };
   }
 
+  builtinRevision(name: string, version: string) {
+    const prompt = factoryPrompt(name);
+    const saved = prompt && builtin(prompt);
+    if (!saved || saved.name !== name || saved.version !== version) throw new Error("Unknown built-in revision.");
+    return saved;
+  }
+
   async get(name: string, context = this.context, scope?: PromptScope): Promise<Selected> {
     const index = await this.index(context, undefined, !!factoryPrompt(name));
     if (!scope) return index.find(name);
@@ -255,7 +262,10 @@ export class PromptTemplateService {
     let skipped = false;
     function select(p: Selected) {
       if ("mode" in p && p.mode === "skip") skipped = true;
-      selections.set(p.name, { key: p.name, scope: p.scope, version: p.version! });
+      selections.set(p.name, {
+        key: p.name, scope: p.scope, version: p.version!,
+        ...(p.scope === "repository" && { project: context.projectPath ?? context.repo?.path }),
+      });
       return p;
     }
     const prompt = name ? select(find(name)) : undefined;

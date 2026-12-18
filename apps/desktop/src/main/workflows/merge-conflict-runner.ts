@@ -191,6 +191,7 @@ export async function resolveConflict(
       }, undefined, signal);
       pendingDecision = undefined;
       workflowCheck(result.status === "succeeded", "verification policy");
+      step.verificationRevision = pin.revision;
       const approved = workflowObject(result.result).approved === true;
       next = approved ? "push" : "verify";
       return { approved, revision: pin.revision };
@@ -322,7 +323,8 @@ export async function resolveConflict(
     },
   });
   const run = engine.create(graph, match?.input ?? { prKey, headSha, baseRefName, baseSha }, actor, match?.values,
-    match ? { source: "forge", setupRevision: match.revision, prKey } : { prKey });
+    { prKey, headSha, prOwner: { backend: input.backend, threadId: input.threadId },
+      ...(match && { source: "forge", setupRevision: match.revision }) });
   active.set(run.id, engine);
   try {
     const result = await engine.drive(run);

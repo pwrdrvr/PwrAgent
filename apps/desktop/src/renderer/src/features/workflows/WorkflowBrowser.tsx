@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { savingsPresets } from "@pwragent/shared/automation-savings";
@@ -14,7 +14,11 @@ import { WorkflowRunPlan } from "./WorkflowRunPlan";
 import { ScriptStepHistory } from "../scripts/ScriptStepHistory";
 import { WorkflowInspector, workflowCount } from "./WorkflowInspector";
 import { WorkflowCatalog, WorkflowCopy, stockEvent, type WorkflowEntry, type WorkflowTarget } from "./WorkflowCatalog";
-import { WorkflowStepDetails, WorkflowTask, stepMode, type TaskRequest } from "./WorkflowStepDetails";
+import { WorkflowStepDetails, TurnLink, WorkflowTask, stepMode, type TaskRequest } from "./WorkflowStepDetails";
+import { ReceiptDisclosure } from "./ReceiptDisclosure";
+import { Identity, ReceiptAction, ReceiptNavigation, RunIdentity, RunLinks, type OpenTurn } from "./WorkflowReceiptLinks";
+import { linkedRun, readRunPage, type ReceiptStep } from "./receipt-links";
+import type { WorkflowSetupTarget } from "./workflow-navigation";
 import { WorkflowWebhook, type EndpointRequest } from "./WorkflowWebhook";
 import { WorkflowRead } from "./workflow-draft";
 import type { WorkflowProjects } from "./WorkflowProjects";
@@ -30,6 +34,10 @@ const money = (micros: number) => "$" + (micros / 1e6).toFixed(micros > 0 && mic
 const cacheSavings = (micros?: number) => micros == null ? "unavailable" : money(micros);
 const message = (error: unknown) => error instanceof Error ? error.message : "Workflow request failed";
 
+function waitReason(node: WorkflowGraph["nodes"][number] | undefined, fallback: string) {
+  return node?.type === "wait" ? node.when.replaceAll("_", " ") + " · " + node.id : fallback;
+}
+
 function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskRequest }) {
   const { requested, turn } = charge;
   const routed = requested?.effective;
@@ -41,9 +49,11 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
     <small>Measured {charge.estimatedMicros && !charge.measuredMicros ? "unpriced" : money(charge.measuredMicros)}
       {" · Estimated "}{money(charge.estimatedMicros)}
       {" · Prompt cache savings "}{cacheSavings(charge.promptCacheSavedMicros)}
-      {turn && " · Child " + turn.threadId + " / " + turn.turnId}</small>
+    </small>
+    {turn && !charge.taskId && <TurnLink turn={turn} />}
     {charge.itemIndex !== undefined && <small>Item {charge.itemIndex + 1}</small>}
-    {requested?.scriptRevision && <small>Script revision {requested.scriptRevision}</small>}
+    {requested?.scriptRevision && <Identity label="Requested script revision" value={requested.scriptRevision} />}
+    {requested?.renderedSha256 && <Identity label="Rendered prompt digest" value={requested.renderedSha256} />}
     {charge.taskId && <WorkflowTask charge={charge} request={request} />}
     <ScriptStepHistory steps={charge.scriptSteps} />
     {source && <small>{source}</small>}
@@ -53,7 +63,10 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
   </div>;
 }
 
-export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent, prKey }: WorkflowProjects & {
+export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, setupTarget }: WorkflowProjects & {
+  setupTarget?: WorkflowSetupTarget;
+  headSha?: string;
+  onOpenTurn?: OpenTurn;
   prKey?: string;
   onOpenAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   request: Request; threads: NavigationThreadSummary[]; onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
@@ -76,13 +89,23 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   // Pin the mounted definition across catalog refreshes while any tab has edits.
   const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
   const [actorKey, setActorKey] = useState("");
+  const [setupRoute, setSetupRoute] = useState<WorkflowSetupTarget>();
+  const applied = useRef<WorkflowSetupTarget | undefined>(undefined);
+  useEffect(() => {
+    if (!setupTarget || applied.current === setupTarget || draftEntry) return;
+    applied.current = setupTarget;
+    setSetupRoute(setupTarget);
+    setActorKey(buildThreadIdentityKey(setupTarget.actor.backend, setupTarget.actor.threadId));
+    navigate(value => value + 1);
+    open({ action: "use", slug: setupTarget.slug });
+  }, [setupTarget, draftEntry]);
   const [generation, refresh] = useState(0);
   const inventoryAgents = useMemo(() => (desktopApi.getNavigationQueryPage
     ? (page?.entries ?? []).map(({ row }) => row) : threads).flatMap(t => t.agent && !t.federation
     ? [{ label: t.agent.name + " · " + t.source + " · " + t.id.slice(-8), value: buildThreadIdentityKey(t.source, t.id),
       actor: { backend: t.source, threadId: t.id } }] : []), [threads, page, desktopApi]);
   const agents = [...inventoryAgents];
-  const linked = links?.find(row => buildThreadIdentityKey(row.actor.backend, row.actor.threadId) === actorKey);
+  const linked = [setupRoute, ...links ?? []].find(row => row && buildThreadIdentityKey(row.actor.backend, row.actor.threadId) === actorKey);
   if (linked && !agents.some(option => option.value === actorKey)) {
     agents.push({ label: "Agent · " + linked.actor.backend + " · " + linked.actor.threadId.slice(-8), actor: linked.actor, value: actorKey });
   }
@@ -94,17 +117,16 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
       const rows = result as WorkflowPrRun[];
       setLinkError(false);
       setLinks(rows);
-      if (generation === 0 && rows.length) {
-        const active = rows.filter(row => ["running", "waiting", "approval"].includes(row.status));
-        const link = active.length === 1 ? active[0]! : rows[0]!;
+      const link = linkedRun(rows, headSha);
+      if (generation === 0 && link) {
         setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
         open({ action: "inspect", slug: link.slug, runId: link.id });
       }
     }, () => {
-      if (current) setLinkError(true);
+      if (current) { setLinks([]); setLinkError(true); }
     });
     return () => { current = false; };
-  }, [prKey, request, generation]);
+  }, [prKey, headSha, request, generation]);
   const agent = agents.find(a => a.value === actorKey) ?? (!actorKey && agents.length === 1 ? agents[0] : undefined);
   useEffect(() => {
     void catalogRead.load(request({ operation: "workflow_list", args: {} }), result => {
@@ -114,7 +136,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     return () => catalogRead.invalidate();
   }, [generation, request, catalogRead]);
   const latest = catalog?.find(item => item.slug === target?.slug);
-  const entry = draftEntry ?? latest;
+  const requestedVersion = target?.action === "use" && target.slug === setupRoute?.slug
+    && actorKey === buildThreadIdentityKey(setupRoute.actor.backend, setupRoute.actor.threadId) ? setupRoute.version : undefined;
+  const entry = useMemo(() => draftEntry ?? (latest && requestedVersion !== undefined
+    ? { ...latest, version: requestedVersion } : latest), [draftEntry, latest, requestedVersion]);
   const newer = draftEntry && latest && latest.version > draftEntry.version ? latest : undefined;
   const published = (graph: WorkflowGraph) => {
     catalogRead.invalidate();
@@ -125,13 +150,17 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   };
   if (prKey && !links && !linkError && !error) return <p role="status">Loading pull request runs…</p>;
   return <section className="wf" aria-label="Workflow browser">
+    {setupTarget && draftEntry && applied.current !== setupTarget && <p role="status">Save or discard the current edits to open {setupTarget.slug}.</p>}
+    {target && catalog && !entry && <p role="alert">This workflow is unavailable.</p>}
     {prKey && <div className="wf-tools">
       <span title={prKey}>{prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1")} · {workflowCount(links?.length ?? 0, "run")}</span>
       {draftEntry && <span>Save or discard edits to switch runs.</span>}
       {linkError && <span role="alert">Couldn’t load pull request runs. Refresh to try again.</span>}
+      {headSha && <Identity label="PR rail head" value={headSha} />}
+      {!!links?.length && !target && <span>Choose an exact run to inspect.</span>}
       {links?.length ? <Select aria-label="Pull request workflow run" disabled={!!draftEntry}
         value={links.some(row => row.id === target?.runId) ? target?.runId ?? "" : ""} placeholder="Open a run"
-        options={links.map(link => ({ value: link.id, label: link.slug + " · v" + link.version + " · " + link.status + " · " + link.id.slice(0, 8) }))}
+        options={links.map(link => ({ value: link.id, label: link.slug + " · v" + link.version + " · " + link.status + " · " + (link.headSha ?? "No head") + " · " + link.id }))}
         onChange={id => {
           const link = links.find(row => row.id === id)!;
           setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
@@ -140,10 +169,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
         }} /> : !linkError && <span role="status">{links ? "No accessible workflow runs for this pull request." : "Loading runs…"}</span>}
     </div>}
     <div className="wf-tools">
-      {target && <button type="button" disabled={!!draftEntry} onClick={() => open(undefined)}>All templates</button>}
+      {target && <button type="button" disabled={!!draftEntry} onClick={() => { setSetupRoute(undefined); open(undefined); }}>All templates</button>}
       <Select aria-label="Workflow definition" disabled={!!draftEntry} placeholder="Browse workflows" value={entry?.slug ?? ""}
-        onChange={slug => open({ slug, action: "inspect" })}
-        options={(catalog ?? []).map(item => ({ value: item.slug, label: item.slug + " · v" + (item.slug === draftEntry?.slug ? draftEntry.version : item.version) }))} />
+        onChange={slug => { setSetupRoute(undefined); open({ slug, action: "inspect" }); }}
+        options={(catalog ?? []).map(item => ({ value: item.slug, label: item.slug + " · v" + (item.slug === entry?.slug ? entry.version : item.version) }))} />
       {(filter || page?.nextCursor) && <input type="search" disabled={!!draftEntry} aria-label="Find local Agent"
         value={filter} onChange={e => setFilter(e.target.value)} placeholder="Find Agent" />}
       <Select aria-label="Run as Agent" disabled={!!draftEntry} value={agent?.value ?? ""} placeholder="Choose a local Agent"
@@ -170,6 +199,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {catalog && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog}
       actor={agent?.actor} request={request} project={project} open={open} />}
     {catalog && entry && target && <WorkflowView catalog={catalog} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
+      headSha={headSha} onOpenTurn={onOpenTurn}
       changeRun={id => open(active => active === target ? { ...target, runId: id } : active)}
       entry={entry} setDraftEntry={setDraftEntry} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
@@ -179,8 +209,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
 }
 
 function WorkflowView({
-  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, changeRun,
+  catalog, entry, setDraftEntry, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, headSha, changeRun,
 }: {
+  onOpenTurn?: OpenTurn;
+  headSha?: string;
   changeRun: (id: string) => void;
   setDraftEntry: (entry?: WorkflowEntry) => void;
   onOpenAgent?: () => void;
@@ -206,21 +238,27 @@ function WorkflowView({
   const [setup, setSetup] = useState<WorkflowPreview>();
   const [runs, setRuns] = useState<WorkflowRunInfo[]>([]);
   const runId = target.runId;
-  const [jump, setJump] = useState<{ node: string }>();
+  const [jump, setJump] = useState<{ node: string; graph?: WorkflowGraph }>();
   const [pages, setPages] = useState<number[]>([]);
+  const [reveal, setReveal] = useState<number>();
+  const ledger = useRef<HTMLDivElement>(null);
   const beforeSeq = pages.at(-1);
   function selectRun(id: string) {
     setJump(undefined);
     setPages([]);
+    setReveal(undefined);
     changeRun(id);
   }
-  const [receipt, setReceipt] = useState<WorkflowReceipt>();
+  const [page, setPage] = useState<{ receipt: WorkflowReceipt; graph: WorkflowGraph; cursor?: number }>();
+  const [pageError, setPageError] = useState(false);
+  const [paging, setPaging] = useState(false);
   const [baseline, setBaseline] = useState("regular");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [revision, reload] = useState(0);
   const { slug, version } = entry;
-  const [pinned, setPinned] = useState<WorkflowGraph>();
+  const receipt = page?.receipt;
+  const pinned = page?.graph;
   const stepNodes = useMemo(() => new Map(pinned?.nodes.map(node => [node.id, node])), [pinned]);
   const requestTask: TaskRequest = (operation, taskId) =>
     request({ operation, actor, args: { taskId } });
@@ -235,7 +273,9 @@ function WorkflowView({
     setError("");
     void Promise.all([call("workflow_get", { slug, version }), call("workflow_versions", { slug })]).then(([g, list]) => {
       if (!current) return;
-      setGraph(g as WorkflowGraph);
+      const result = g as WorkflowGraph;
+      if (result.slug !== slug || result.version !== version) throw new Error("The selected workflow version is unavailable.");
+      setGraph(result);
       setVersions(list as number[]);
     }).catch(e => { if (current) setError(message(e)); });
     if (threadId) {
@@ -252,18 +292,53 @@ function WorkflowView({
   const id = runId || runs[0]?.id;
   useEffect(() => {
     let current = true;
-    setReceipt(undefined);
-    setPinned(undefined);
-    if (id && threadId && (section === "Runs" || section === "Savings")) void (async () => {
-      const detail = await call("workflow_runs", { slug, runId: id, baseline, ...(beforeSeq && { beforeSeq }) }) as WorkflowReceipt;
-      const run = detail.runs[0];
-      if (!current) return;
-      if (!run || run.id !== id) throw new Error("The selected run is unavailable.");
-      const definition = await call("workflow_get", { slug, version: run.version }) as WorkflowGraph;
-      if (current) { setReceipt(detail); setPinned(definition); }
-    })().catch(e => { if (current) setError(message(e)); });
+    setPageError(false);
+    if (id && threadId && (section === "Runs" || section === "Savings")) {
+      setPaging(true);
+      void readRunPage(id, slug,
+        call("workflow_runs", { slug, runId: id, baseline, ...(beforeSeq && { beforeSeq }) }),
+        version => call("workflow_get", { slug, version }), () => current,
+      ).then(result => {
+        if (current && result) setPage({ ...result, cursor: beforeSeq });
+      }).catch(() => {
+        if (current) { setPage(undefined); setPageError(true); }
+      }).finally(() => { if (current) setPaging(false); });
+    } else setPage(undefined);
     return () => { current = false; };
   }, [id, generation, revision, section, slug, baseline, threadId, call, beforeSeq]);
+
+  function openStep(seq: number) {
+    if (paging || !Number.isSafeInteger(seq) || seq < 1 || seq > 10000) return;
+    if (!receipt?.steps?.some(step => step.seq === seq)) {
+      // Start directly at the target. A child may have hundreds of pages
+      // between it and the call site. No walking the graph or fetching gaps.
+      setPages([seq + 1]);
+    }
+    setReveal(seq);
+  }
+
+  useEffect(() => {
+    if (!reveal || paging || page?.cursor !== beforeSeq || !ledger.current) return;
+    const row = ledger.current.querySelector<HTMLDetailsElement>('[data-step="' + reveal + '"]');
+    if (row) {
+      row.open = true;
+      row.querySelector("summary")?.focus();
+    } else setError("The requested step is unavailable.");
+    setReveal(undefined);
+  }, [page, reveal, paging, beforeSeq]);
+
+  async function authorize() {
+    if (!id || await call("workflow_receipt_check", { runId: id }) !== true) throw new Error("Run unavailable");
+  }
+
+  async function childGraph(step: ReceiptStep) {
+    await authorize();
+    const result = await call("workflow_get", { slug: step.slug, version: step.version }) as WorkflowGraph;
+    if (result.slug !== step.slug || result.version !== step.version || !result.nodes.some(n => n.id === step.node)) {
+      throw new Error("Child definition unavailable");
+    }
+    return () => setJump({ graph: result, node: step.node });
+  }
 
   async function save(args: WorkflowValues) {
     setBusy(true);
@@ -309,12 +384,13 @@ function WorkflowView({
   }
 
   const run = receipt?.runs[0]?.id === id ? receipt?.runs[0] : undefined;
+  const eventOnly = run?.source === "inbound_message" || run?.source === "event";
   const options = runs.map(item => {
     const r = run?.id === item.id ? run : item;
-    return { value: r.id, label: (r.source ?? "Run") + " · " + r.status + " · v" + r.version + " · " + r.id.slice(0, 8) };
+    return { value: r.id, label: (r.source ?? "Run") + " · " + r.status + " · v" + r.version + " · " + r.id };
   });
   if (id && !runs.some(r => r.id === id)) {
-    options.unshift({ value: id, label: (run?.status ?? "Selected run") + " · " + id.slice(0, 8) });
+    options.unshift({ value: id, label: (run?.status ?? "Selected run") + " · " + id });
   }
   const proposal = run && receipt?.proposal;
   const spend = receipt?.spend;
@@ -409,29 +485,44 @@ function WorkflowView({
           {" · "}{new Date(row.at).toLocaleString()}</p>)}</>}
     </>}
     {form && (section === "Runs" || section === "Savings") && <>
+      {pageError && id && <div role="alert">
+        <Identity label="Run ID" value={id} />
+        This receipt is unavailable. Check the owner and run ID.
+        <button type="button" onClick={() => reload(value => value + 1)}>Retry receipt</button>
+      </div>}
       {!id && <p>No runs for this Agent.</p>}
       {id && <div className="wf-tools"><Select aria-label="Workflow run" value={id} onChange={selectRun} options={options} />
         {section === "Savings" && <Select aria-label="Savings baseline" value={baseline} onChange={setBaseline}
           options={savingsPresets.map(value => ({ label: value[0]!.toUpperCase() + value.slice(1), value }))} />}
-        {run && run.source !== "inbound_message" && ["failed", "cancelled"].includes(run.status) && <button type="button" disabled={busy}
+        {run && !eventOnly && ["failed", "cancelled"].includes(run.status) && <button type="button" disabled={busy}
           onClick={() => void control("workflow_retry", { runId: id, from: run.failedStepRetry ? "failed_step" : "entry" })}>
           {run.failedStepRetry ? "Retry " + run.node : "Rerun from entry"}
         </button>}
         {run && ["waiting", "approval", "running"].includes(run.status) && <button type="button" disabled={busy}
           onClick={() => void control("workflow_cancel", { runId: id })}>Cancel run</button>}
       </div>}
+      {run && actor && <ReceiptNavigation.Provider value={{
+        actor, runId: run.id, openRun: selectRun, openStep, openTurn: dirty ? undefined : onOpenTurn,
+        prompt: projects.desktopApi.factoryPrompt,
+        authorize,
+      }}>
+      <RunLinks run={run} headSha={headSha} />
+      {receipt?.retries?.map(child => <RunIdentity key={child.id} label={"Retry · " + child.status} id={child.id} />)}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
         {" · "}{run.node} · {workflowCount(run.count, "step")}
-        {run.exit && " · " + run.exit}{run.retryOf && " · Retry of " + run.retryOf}
+        {run.exit && " · " + run.exit}
         {run.retryFrom && (run.retryFrom === "entry" ? " · From entry" : " · From failed step")}</p>}
       {run?.error && run.error !== "maxIterations" && <p role="alert">{run.error}</p>}
-      {run?.source === "inbound_message" && ["failed", "cancelled"].includes(run.status) && <p>
-        A new matching message starts a new run. You can’t retry the original message.
+      {run && eventOnly && ["failed", "cancelled"].includes(run.status) && <p>
+        A new matching {run.source === "event" ? "event" : "message"} starts a new run. Manual replay is unavailable.
       </p>}
       {run?.completion && <><h3>Completion</h3><pre>{run.completion}</pre></>}
       {proposal && <><h3>Proposal</h3><pre>{proposal}</pre></>}
+      {run.status === "waiting" && <p>Waiting for {waitReason(run.activeChild ? undefined : stepNodes.get(run.node), run.activeChild?.node ?? run.node)}</p>}
+      {run.status === "approval" && <p>Waiting for approval at {run.node}</p>}
+      {run.status === "cancelled" && <p>Stopped by cancellation at {run.node}</p>}
       {run?.activeChild && <p>Running sub-workflow · {run.activeChild.slug} v{run.activeChild.version} · {run.activeChild.node}</p>}
-      {run && run.source !== "inbound_message" && ["failed", "cancelled"].includes(run.status) && <p>
+      {run && !eventOnly && ["failed", "cancelled"].includes(run.status) && <p>
         {run.failedStepRetry ? "Retry reuses completed steps and resumes at " + run.node + "."
           : "Rerunning from entry may repeat earlier effects."}
         {" "}The pinned version is used. The owner can refuse an unsafe retry.
@@ -450,29 +541,47 @@ function WorkflowView({
       {section === "Runs" && run && pinned && receipt && <>
         {run.version !== version && <p>This run stays on v{run.version}. The latest definition is v{version}.</p>}
         {run.error === "maxIterations" && <p role="alert">Iteration limit reached. Check the loop and its limit in Definition before retrying.</p>}
-        <WorkflowInspector key={run.id} graph={pinned} steps={receipt.steps} current={run.activeChild ? run.rootNode : run.node} jump={jump}
-          focusCurrent={target.runId === run.id && !pages.length} />
+        {jump?.graph && <div className="wf-tools">
+          <strong>{jump.graph.slug} · v{jump.graph.version}</strong>
+          <button type="button" onClick={() => setJump({ node: run.rootNode ?? run.node })}>Return to root graph</button>
+        </div>}
+        <WorkflowInspector key={run.id + ":" + (jump?.graph?.slug ?? pinned.slug)} graph={jump?.graph ?? pinned}
+          steps={receipt.steps} current={jump?.graph ? undefined : run.activeChild ? run.rootNode : run.node} jump={jump}
+          focusCurrent={target.runId === run.id && !pages.length} openStep={openStep} />
         <div className="wf-tools">
           <h3>Step receipts</h3>
-          {receipt.beforeSeq !== undefined && <button type="button" onClick={() => { setJump(undefined); setPages([...pages, receipt.beforeSeq!]); }}>Earlier steps</button>}
-          {pages.length > 0 && <button type="button" onClick={() => { setJump(undefined); setPages(pages.slice(0, -1)); }}>Later steps</button>}
+          {!!receipt.steps?.length && <span>#{receipt.steps.at(-1)!.seq}–#{receipt.steps[0]!.seq}</span>}
+          <button type="button" aria-disabled={paging || receipt.beforeSeq === undefined} onClick={() => {
+            if (paging || receipt.beforeSeq === undefined) return;
+            setJump(undefined);
+            setPages([...pages, receipt.beforeSeq]);
+          }}>Earlier steps</button>
+          <button type="button" aria-disabled={paging || !pages.length} onClick={() => {
+            if (paging || !pages.length) return;
+            setJump(undefined);
+            setPages(pages.slice(0, -1));
+          }}>Later steps</button>
         </div>
         {!!receipt.steps?.length && <small>Step text is redacted. Unpriced usage is excluded.</small>}
-        {[...(receipt.steps ?? [])].reverse().map(step => <details key={step.seq} className="wf-step">
-          <summary>
+        <div ref={ledger} key={run.id}>
+        {[...(receipt.steps ?? [])].reverse().map((step: ReceiptStep) => <ReceiptDisclosure key={step.seq} step={step} timeline summary={<>
           <strong>#{step.seq} {step.slug} / {step.node} · {step.status} {step.port && "→ " + step.port}</strong>
           {!!step.recovered && <strong> · {step.recovered} recovered failure{step.recovered === 1 ? "" : "s"}</strong>}
           {step.slug === pinned.slug && step.version === pinned.version && <span> · {stepMode(stepNodes.get(step.node))}</span>}
+          {step.attempt && <span> · Attempt {step.attempt}</span>}
           {step.iteration !== undefined && <span> · iteration {step.iteration}</span>}
-          </summary>
+          </>}>
           <small>{new Date(step.started).toLocaleString()} · Reserved {money(step.micros)}</small>
           {step.deadline !== undefined && <small>Deadline {new Date(step.deadline).toLocaleString()}</small>}
-          {step.slug === pinned.slug && step.version === pinned.version && <button type="button"
-            onClick={() => setJump({ node: step.node })}>Show in graph</button>}
+          {step.slug === pinned.slug && step.version === pinned.version
+            ? <button type="button" onClick={() => setJump({ node: step.node })}>Show in graph</button>
+            : <ReceiptAction label="Show child graph" resolve={() => childGraph(step)} />}
           <WorkflowStepDetails step={step} />
           {step.accounting?.map((charge, i) => <StepCost key={charge.taskId ?? i} charge={charge} request={setup?.availability.tasks ? requestTask : undefined} />)}
-        </details>)}
+        </ReceiptDisclosure>)}
+        </div>
       </>}
+      </ReceiptNavigation.Provider>}
     </>}
   </>;
 }

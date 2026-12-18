@@ -182,7 +182,7 @@ export type WorkflowRunPreview = {
 };
 
 export type WorkflowDesktopRequest = {
-  operation: "workflow_event_endpoint" | "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
+  operation: "workflow_receipt_check" | "workflow_event_endpoint" | "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
     | "workflow_copy" | "workflow_upsert" | "workflow_patch_node" | "workflow_run_preview";
   actor?: { backend: AppServerBackendKind; threadId: string };
@@ -258,7 +258,22 @@ export function effectiveSetup(schema: WorkflowSchema, values: WorkflowValues) {
   return { effective, missing };
 }
 
-export type WorkflowRunInfo = {
+/** Captured by the owner at admission, never from graph arguments. */
+export type WorkflowOriginReceipt = {
+  prKey?: string;
+  headSha?: string;
+  prOwner?: NonNullable<WorkflowDesktopRequest["actor"]>;
+  feedbackRevision?: string;
+};
+
+export type WorkflowStepLinks = {
+  parentSeq?: number;
+  childSeq?: number;
+  script?: WorkflowPin & { slug: string };
+  verificationRevision?: string;
+};
+
+export type WorkflowRunInfo = WorkflowOriginReceipt & {
   completion?: string;
   slug: string; id: string; version: number; node: string; count: number; micros: number;
   exit?: string; status: string; error?: string; source?: string; setupRevision?: number; retryOf?: string;
@@ -267,15 +282,16 @@ export type WorkflowRunInfo = {
   activeChild?: { slug: string; version: number; node: string };
   failedStepRetry?: boolean;
 };
-export type WorkflowPrRun = Pick<WorkflowRunInfo, "id" | "slug" | "version" | "status">
+export type WorkflowPrRun = Pick<WorkflowRunInfo, "id" | "slug" | "version" | "status" | "headSha">
   & { actor: NonNullable<WorkflowDesktopRequest["actor"]> };
 
 export type WorkflowReceipt = {
   beforeSeq?: number;
   proposal?: string;
   runs: WorkflowRunInfo[];
+  retries?: { id: string; status: string }[];
   spend?: { measured: number; promptCacheSavedMicros?: number; estimated: number; saved: number; baseline: string };
-  steps?: {
+  steps?: (WorkflowStepLinks & {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
     inputPreview?: string; outputPreview?: string; answerStatus?: "valid" | "invalid";
     iteration?: number; deadline?: number; replayedFrom?: string;
@@ -286,12 +302,13 @@ export type WorkflowReceipt = {
     accounting?: {
       scriptSteps?: import("./scripts").ScriptStepReceipt[];
       taskId?: string; taskStatus?: string; itemIndex?: number; replayed?: boolean;
-      turn?: { threadId: string; turnId: string };
+      turn?: { backend?: AppServerBackendKind; threadId: string; turnId: string };
       measuredMicros: number;
       promptCacheSavedMicros?: number;
       estimatedMicros: number;
       requested?: {
         scriptRevision?: string;
+        renderedSha256?: string;
         template?: string;
         selector?: string;
         backend?: string;
@@ -300,5 +317,5 @@ export type WorkflowReceipt = {
         effective?: { backend: string; model: string; reasoningEffort?: string; skipped?: string[] };
       };
     }[];
-  }[];
+  })[];
 };

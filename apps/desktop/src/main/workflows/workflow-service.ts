@@ -366,6 +366,13 @@ export class WorkflowService {
       const owner = { backend: actor.backend, threadId: actor.threadId, turnId: randomUUID() };
       return this.endpoints.configure(owner, args.action, () => this.authorize(owner));
     }
+    if (operation === "workflow_receipt_check") {
+      workflowCheck(actor && isAppServerBackendKind(actor.backend) && typeof actor.threadId === "string"
+        && actor.threadId.trim() && typeof args.runId === "string", "local run");
+      const owner = { backend: actor.backend, threadId: actor.threadId, turnId: randomUUID() };
+      await this.authorize(owner);
+      return !this.stopped && this.store.hasRun(owner, args.runId);
+    }
     if (operation === "workflow_pr_runs") {
       workflowCheck(!this.stopped && typeof args.prKey === "string" && args.prKey.length <= 2048, "PR key");
       // Desktop-only jump list. Never trust graph inputs to establish a PR link.
@@ -550,7 +557,7 @@ export class WorkflowService {
       claim: (key, current) => this.store.admitForge(key, current, () => {
         const graph = this.store.get(match.slug, match.version);
         return engine.create(graph, forgeInput(graph, event), actor, match.values,
-          { source: "forge", setupRevision: match.revision, forge: context });
+          { source: "forge", setupRevision: match.revision, forge: context, headSha: event.pr.headSha, prOwner: context.owner });
       }),
     });
     if (run) return this.launch(run, engine);

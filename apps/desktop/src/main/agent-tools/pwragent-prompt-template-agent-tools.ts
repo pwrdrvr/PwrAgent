@@ -36,7 +36,7 @@ const vars = { type: "object", additionalProperties: { anyOf: [stringField, { ty
 const ruleMode = { type: "string", enum: ["render", "skip", "fallback"] };
 const inputs = {
   list: objectSchema({ scope, includeShadowed: { type: "boolean" } }, []),
-  get: objectSchema({ name: nameField, scope, version }, ["name"]),
+  get: objectSchema({ name: nameField, scope: { ...scope, enum: [...scope.enum, "builtin"] }, version }, ["name"]),
   upsert: objectSchema({
     name: nameField, body: stringField, description: stringField, variables, expectedVersion, reason, scope,
     mode: ruleMode,
@@ -71,6 +71,9 @@ async function executePromptCommand(
   }
   checkPromptData(args);
   const { name, vars, version, scope: requested } = args;
+  if (action === "get" && requested === "builtin" && typeof name === "string" && typeof version === "string") {
+    return service.builtinRevision(name, version);
+  }
   if (requested !== undefined && requested !== "global" && requested !== "repository" && requested !== "agent") {
     throw new Error("Unknown prompt scope.");
   }

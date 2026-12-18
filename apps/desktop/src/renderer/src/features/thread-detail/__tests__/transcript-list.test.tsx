@@ -7272,6 +7272,25 @@ Implementation notes remain in a readable bubble.`;
     expect(onLinkedMessageHandled).toHaveBeenCalledTimes(1);
   });
 
+  it("pages a receipt to its exact turn despite identical text and an entry with the same ID", async () => {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+    const load = vi.fn(async () => undefined);
+    const handled = vi.fn();
+    const view = (ids: string[]) => <TranscriptList
+      entries={ids.map(id => ({ type: "message", id, role: "assistant", text: "Same output",
+        turn: { id: id === "target-entry" ? "target-turn" : "other", status: "completed" } }))}
+      linkedTurnId="target-turn" linkedMessageRequestKey={5} threadId="codex:thread-1"
+      loading={false} loadingMore={false} onLinkedMessageHandled={handled} onLoadOlder={load}
+      pagination={{ supportsPagination: true, hasPreviousPage: true, previousCursor: "page" }} />;
+    const { rerender, container } = render(view(["target-turn"]));
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    expect(handled).not.toHaveBeenCalled();
+    rerender(view(["target-entry", "target-turn"]));
+    await waitFor(() => expect(handled).toHaveBeenCalledOnce());
+    expect(container.querySelector('[data-linked-message="true"]')?.getAttribute("data-entry-id")).toBe("target-entry");
+    expect(load).toHaveBeenCalledOnce();
+  });
+
   it("loads older transcript pages while resolving a message deep link", async () => {
     const onLoadOlder = vi.fn(async () => undefined);
     render(

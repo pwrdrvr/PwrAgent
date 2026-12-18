@@ -134,7 +134,7 @@ it("reopens a 106-node PR review at approval on v1, pages to a recovered failure
   try {
     const result = await call("workflow_upsert", { graph });
     expect(result.isError, JSON.stringify(result.structuredContent)).toBeFalsy();
-    const original = first.create(store.get(ref.slug), input, actor, {}, { source: "forge", forge });
+    const original = first.create(store.get(ref.slug), input, actor, {}, { source: "forge", forge, headSha: input.headSha });
     expect(await first.drive(original)).toMatchObject({ status: "approval" });
     const edit = { ...ref, node: { ...graph.nodes.at(-1), message: "Updated approval" } };
     expect((await call("workflow_patch_node", edit)).isError).toBeFalsy();
@@ -152,7 +152,15 @@ it("reopens a 106-node PR review at approval on v1, pages to a recovered failure
     expect(JSON.stringify(latest)).not.toContain("sensitive");
     const reopened = service(store);
     expect(await reopened.owner.desktop({ operation: "workflow_pr_runs", args: { prKey: forge.prKey } }))
-      .toMatchObject([{ id: original.id, version: 1, status: "succeeded" }]);
+      .toMatchObject([{ id: original.id, version: 1, status: "succeeded", headSha: input.headSha }]);
+    const cycle = latest.steps!.filter(s => s.node === "review");
+    expect(cycle.map(s => s.accounting?.[0]?.turn)).toEqual([
+      { ...actor, turnId: "child2" }, { ...actor, turnId: "child1" },
+    ]);
+    const jump = await reopened.owner.desktop({ operation: "workflow_runs", actor,
+      args: { runId: original.id, beforeSeq: cycle[1]!.seq + 1 } });
+    expect(jump).toMatchObject({ runs: [{ prKey: forge.prKey, headSha: input.headSha, version: 1 }],
+      steps: expect.arrayContaining([expect.objectContaining({ seq: cycle[1]!.seq, node: "review" })]) });
     const earlier = await reopened.call("workflow_runs", { runId: original.id, beforeSeq: latest.steps!.at(-1)!.seq });
     expect(earlier.structuredContent).toMatchObject({ steps: expect.arrayContaining([
       expect.objectContaining({ seq: 3, port: "partial", recovered: 1 }),
